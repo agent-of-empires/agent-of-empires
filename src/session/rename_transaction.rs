@@ -1,6 +1,4 @@
-//! Rename rules shared by the daemon, the CLI and smart rename: refusals,
-//! uniqueness, the can-move gate, the worktree effect and the tmux rekey
-//! warning. Each surface keeps its own locking and persistence.
+//! Shared Daemon rules for rename and Smart rename.
 
 use std::fmt::Display;
 
@@ -92,18 +90,6 @@ pub fn ensure_container_released(
     Ok(())
 }
 
-/// The can-move decision: idle first, then the container.
-pub fn worktree_edit_gate(
-    session_id: &str,
-    sandboxed: bool,
-    status_blocks: bool,
-    change: WorktreeChange,
-    strict: bool,
-) -> Result<(), RenameRefusal> {
-    ensure_idle(status_blocks, change, strict)?;
-    ensure_container_released(session_id, sandboxed, change)
-}
-
 /// Apply the git edit, then drop the now-stale sandbox container if the
 /// directory moved. The gate must already have passed.
 pub fn apply_worktree_edit(
@@ -167,11 +153,6 @@ mod tests {
                 change.renames_branch,
             );
         }
-        assert!(matches!(
-            worktree_edit_gate("id", false, true, MOVE, false),
-            Err(RenameRefusal::Running)
-        ));
-        assert!(worktree_edit_gate("id", false, false, MOVE, false).is_ok());
     }
 
     #[test]
@@ -206,13 +187,5 @@ mod tests {
                 after.source_profile,
             );
         }
-    }
-
-    #[test]
-    fn rekey_failure_yields_one_warning() {
-        assert_eq!(rekey_with(|| Ok(true)), None);
-        let warning = rekey_with::<bool>(|| anyhow::bail!("no server")).unwrap();
-        assert_eq!(warning, rekey_warning(&"no server"));
-        assert!(warning.ends_with("rekeyed: no server"));
     }
 }

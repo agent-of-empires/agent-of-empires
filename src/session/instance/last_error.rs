@@ -11,7 +11,7 @@ pub struct LastError {
 /// Why tmux can't show a Session's pane. Only [`LastError::latch_tmux`] records one, so no text a
 /// pane prints can pass for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TmuxAbsence {
+pub enum TmuxAbsence {
     /// tmux reports no such session.
     Gone,
     /// The tmux server stayed unreachable past its window.
@@ -31,7 +31,7 @@ impl LastError {
     }
 
     /// `message` explains a pane tmux can't show, for `absence`.
-    pub(crate) fn latch_tmux(&mut self, absence: TmuxAbsence, message: impl Into<String>) {
+    pub fn latch_tmux(&mut self, absence: TmuxAbsence, message: impl Into<String>) {
         self.message = Some(message.into());
         self.absence = Some(absence);
         self.kept = false;

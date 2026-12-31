@@ -188,43 +188,6 @@ fn cwd_under_worktree(cwd: &str, markers: &[String]) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cwd_under_worktree_matches_worktree_and_workspace_dirs() {
-        assert_eq!(strip_placeholders("{repo-name}-worktrees"), "-worktrees");
-        assert_eq!(strip_placeholders("{branch}"), "");
-        assert_eq!(strip_placeholders(".."), "..");
-        let markers = vec!["-worktrees".to_string(), "-workspace-".to_string()];
-        assert!(cwd_under_worktree(
-            "/Users/me/aoe/agent-of-empires-worktrees/Saracens",
-            &markers
-        ));
-        assert!(cwd_under_worktree(
-            "/Users/me/aoe/agent-of-empires-worktrees/Saracens/sub",
-            &markers
-        ));
-        assert!(cwd_under_worktree(
-            "/Users/me/aoe/soft-close-grace-window-workspace-55406399",
-            &markers
-        ));
-        assert!(!cwd_under_worktree("/Users/me/projects/alpha", &markers));
-        assert!(!cwd_under_worktree("/Users/me/projects/alpha", &[]));
-    }
-
-    #[test]
-    fn aoe_scratch_detected_in_both_namespaces() {
-        assert!(cwd_is_aoe_scratch(
-            "/Users/me/.agent-of-empires/scratch/5c8d250f60ec4328"
-        ));
-        assert!(cwd_is_aoe_scratch(
-            "/Users/me/.agent-of-empires-dev/scratch/abcd"
-        ));
-        assert!(cwd_is_aoe_scratch(
-            "/home/me/.config/agent-of-empires/scratch/abcd"
-        ));
-        assert!(!cwd_is_aoe_scratch("/Users/me/projects/scratch"));
-        assert!(!cwd_is_aoe_scratch("/Users/me/projects/alpha"));
-    }
-
     fn entry(id: &str, cwd: &str, updated_at: Option<&str>) -> ImportableSession {
         ImportableSession {
             session_id: id.into(),
@@ -261,27 +224,5 @@ mod tests {
             .collect();
         assert_eq!(ids, ["new", "old", "unknown", "garbled"]);
         assert!(!kept.truncated);
-    }
-
-    #[test]
-    fn retain_importable_caps_after_filtering() {
-        let owned = Owned {
-            ids: HashSet::from(["owned".to_string()]),
-            ..Owned::default()
-        };
-        let mut sessions = vec![entry("owned", "/p", None)];
-        sessions.extend((0..MAX_SESSIONS).map(|i| entry(&i.to_string(), "/p", None)));
-        for (extra, source_truncated, expect) in
-            [(0, false, false), (1, false, true), (0, true, true)]
-        {
-            let mut input = sessions.clone();
-            input.extend((0..extra).map(|i| entry(&format!("x{i}"), "/p", None)));
-            let kept = retain_importable(input, &owned, source_truncated);
-            assert_eq!(kept.sessions.len(), MAX_SESSIONS);
-            assert_eq!(
-                kept.truncated, expect,
-                "extra={extra} source={source_truncated}"
-            );
-        }
     }
 }

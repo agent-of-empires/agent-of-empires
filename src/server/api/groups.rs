@@ -12,7 +12,8 @@ use axum::{
 
 use super::AppState;
 use crate::daemon::{
-    ApiErrorCode, CollapseGroupBody, CreateGroupBody, GroupLocation, MoveGroupBody, RuntimeHealth,
+    ApiErrorCode, CollapseGroupBody, CreateGroupBody, GroupLocation, HideGroupBody, MoveGroupBody,
+    RuntimeHealth,
 };
 use crate::server::session_store::NativeSessionStore;
 use crate::session::{GroupMovePlan, GroupTree, Instance, SessionStore, Status};
@@ -70,6 +71,11 @@ fn check_siblings_structured(rows: &[Instance], parent: &str) -> Result<()> {
         .try_for_each(check_structured)
 }
 
+/// Ends an update that would change nothing, before it writes.
+#[derive(Debug, thiserror::Error)]
+#[error("nothing to change")]
+struct AlreadyDone;
+
 fn check_row(row: &Instance, cityhall: bool) -> Result<()> {
     if cityhall {
         check_structured(row)?;
@@ -82,22 +88,53 @@ fn check_row(row: &Instance, cityhall: bool) -> Result<()> {
     Ok(())
 }
 
-fn check_members(rows: &[Instance], root: &str, ids: &[String], cityhall: bool) -> Result<()> {
+fn membership_changed() -> anyhow::Error {
+    reject_with_code(
+        ApiErrorCode::GroupMembershipChanged,
+        "Group membership changed",
+    )
+}
+
+/// `membership_first`, set when the client named its Sessions, compares ids before any state check, as prepare does.
+fn check_members(
+    rows: &[Instance],
+    root: &str,
+    ids: &[String],
+    cityhall: bool,
+    membership_first: bool,
+) -> Result<()> {
+    if membership_first {
+        let members: Vec<_> = rows
+            .iter()
+            .filter(|row| belongs(&row.group_path, root))
+            .collect();
+        if members.len() != ids.len()
+            || members
+                .iter()
+                .any(|row| ids.binary_search(&row.id).is_err())
+        {
+            return Err(membership_changed());
+        }
+    }
     let mut count = 0;
     for row in rows.iter().filter(|row| belongs(&row.group_path, root)) {
         check_row(row, cityhall)?;
         if ids.binary_search(&row.id).is_err() {
-            return Err(reject(StatusCode::CONFLICT, "Group membership changed"));
+            return Err(membership_changed());
         }
         count += 1;
     }
     if count != ids.len() {
-        return Err(reject(StatusCode::CONFLICT, "Group membership changed"));
+        return Err(membership_changed());
     }
     Ok(())
 }
 
 async fn failure(state: &AppState, error: anyhow::Error) -> Response {
+    let error = match error.downcast_ref::<crate::session::ProfileMoveRejected>() {
+        Some(rejected) if rejected.is_membership_change() => membership_changed(),
+        _ => error,
+    };
     if let Some(rejected) = error.downcast_ref::<GroupRejected>() {
         let mut response = (
             rejected.status,
@@ -173,21 +210,30 @@ pub async fn move_group(
                 None,
             )?)
         };
-        let mut ids = source
+        let rows: Vec<_> = source
             .load()?
             .into_iter()
             .filter(|row| belongs(&row.group_path, &body.source.path))
-            .map(|row| {
-                check_row(&row, worker_state.cityhall_mode)?;
-                Ok(row.id)
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
+        let mut ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
         ids.sort_unstable();
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(reject(
                 StatusCode::CONFLICT,
                 "Group contains duplicate session identities",
             ));
+        }
+        if let Some(expected) = &body.expected_session_ids {
+            let mut expected = expected.clone();
+            expected.sort_unstable();
+            expected.dedup();
+            if expected != ids {
+                return Err(membership_changed());
+            }
+        }
+        // After the comparison, so a Session that joined while still being created is a membership change.
+        for row in &rows {
+            check_row(row, worker_state.cityhall_mode)?;
         }
         Ok((body, source, target, ids))
     })
@@ -223,7 +269,13 @@ pub async fn move_group(
         }
         if let Some(target) = target {
             let rows = source.load()?;
-            check_members(&rows, &body.source.path, &ids, cityhall)?;
+            check_members(
+                &rows,
+                &body.source.path,
+                &ids,
+                cityhall,
+                body.expected_session_ids.is_some(),
+            )?;
             let changes: Vec<_> = rows
                 .into_iter()
                 .filter(|row| belongs(&row.group_path, &body.source.path))
@@ -261,7 +313,13 @@ pub async fn move_group(
             )?;
         } else {
             (&source as &dyn SessionStore).update(|rows, groups| {
-                check_members(rows, &body.source.path, &ids, cityhall)?;
+                check_members(
+                    rows,
+                    &body.source.path,
+                    &ids,
+                    cityhall,
+                    body.expected_session_ids.is_some(),
+                )?;
                 let mut tree = GroupTree::new_with_groups(rows, groups);
                 if !tree.group_exists(&body.source.path) {
                     return Err(reject(
@@ -269,6 +327,7 @@ pub async fn move_group(
                         "Source group no longer exists",
                     ));
                 }
+                tree.drop_unfinished_rename(&body.source.path, &body.target.path, rows);
                 if body.source.path != body.target.path && tree.group_exists(&body.target.path) {
                     return Err(reject(StatusCode::CONFLICT, "Target group already exists"));
                 }
@@ -330,6 +389,7 @@ enum GroupMetadataChange {
     /// Create the Group and move these Sessions into it, sorted and deduplicated.
     Create(Vec<String>),
     Collapse(bool),
+    Hide(bool),
 }
 
 async fn commit_group_metadata(
@@ -361,10 +421,11 @@ async fn commit_group_metadata(
     let (status, op) = match &change {
         GroupMetadataChange::Create(_) => (StatusCode::CREATED, "group created"),
         GroupMetadataChange::Collapse(_) => (StatusCode::OK, "group collapsed"),
+        GroupMetadataChange::Hide(_) => (StatusCode::OK, "group hidden"),
     };
     let members: &[String] = match &change {
         GroupMetadataChange::Create(ids) => ids,
-        GroupMetadataChange::Collapse(_) => &[],
+        GroupMetadataChange::Collapse(_) | GroupMetadataChange::Hide(_) => &[],
     };
     let mut submission_guards = Vec::with_capacity(members.len());
     let mut instance_guards = Vec::with_capacity(members.len());
@@ -384,7 +445,7 @@ async fn commit_group_metadata(
     let worker_state = state.clone();
     let committed = tokio::task::spawn_blocking(move || -> Result<()> {
         let store = NativeSessionStore::open(worker_state.clone(), &group.profile, None)?;
-        (&store as &dyn SessionStore).update(|rows, groups| {
+        let updated = (&store as &dyn SessionStore).update(|rows, groups| {
             if worker_state.cityhall_mode
                 && rows
                     .iter()
@@ -428,10 +489,20 @@ async fn commit_group_metadata(
                     }
                     tree.set_collapsed(&group.path, collapsed);
                 }
+                GroupMetadataChange::Hide(hidden) => {
+                    if !tree.group_exists(&group.path) {
+                        return Err(reject(StatusCode::NOT_FOUND, "Group no longer exists"));
+                    }
+                    if tree.group_hidden_at(&group.path).is_some() == hidden {
+                        return Err(AlreadyDone.into());
+                    }
+                    tree.set_hidden(&group.path, hidden);
+                }
             }
             *groups = tree.get_all_groups();
             Ok(())
-        })
+        });
+        updated.or_else(|error| error.downcast::<AlreadyDone>().map(|AlreadyDone| ()))
     })
     .await;
     drop(instance_guards);
@@ -498,6 +569,22 @@ pub async fn collapse_group(
         GroupMetadataChange::Collapse(body.collapsed),
     )
     .await
+}
+
+/// Hide or unhide a group: it and every session under it, later ones included,
+/// move to the Hidden section.
+pub async fn hide_group(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<HideGroupBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if state.read_only {
+        return super::read_only_response();
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    commit_group_metadata(state, body.group, GroupMetadataChange::Hide(body.hidden)).await
 }
 
 pub async fn delete_group(
@@ -616,7 +703,7 @@ async fn delete_group_owned(
         }
         let mut detached = Vec::with_capacity(ids.len());
         (&store as &dyn SessionStore).update(|rows, groups| {
-            check_members(rows, &body.group.path, &ids, cityhall)?;
+            check_members(rows, &body.group.path, &ids, cityhall, false)?;
             let mut tree = GroupTree::new_with_groups(rows, groups);
             if !tree.group_exists(&body.group.path) {
                 return Err(reject(StatusCode::NOT_FOUND, "Group no longer exists"));
@@ -1014,7 +1101,7 @@ pub(crate) fn same_sibling_order(stored: &[crate::session::Group], base: &[Strin
 
 /// The shared order write a moved reorder makes once its membership commits.
 enum OrderPlacement {
-    /// The order a move under Name or Newest first showed, and its Repository header order
+    /// The order a move under any sort but Custom showed, and its Repository header order
     /// when it froze that too.
     Frozen(Vec<String>, Option<Vec<String>>),
     /// The carried workspace at the edge of the destination it entered, in the stored order
@@ -1226,8 +1313,13 @@ fn apply_canonical_reorder(
             };
             check_row(&rows[anchor], cityhall)?;
             // In place, the move commits only the header and row orders it carries.
+            // No carry enters or leaves the Hidden section, where rows sit apart from their group.
+            let hidden = |path: &str| crate::session::hiding_group(path, groups).is_some();
             if destination.as_ref().is_some_and(|destination| {
                 destination == source_group
+                    || rows[anchor].is_hidden()
+                    || hidden(source_group)
+                    || hidden(destination)
                     || !(destination.is_empty()
                         || groups.iter().any(|group| &group.path == destination)
                         || rows.iter().any(|row| {
@@ -1280,34 +1372,27 @@ fn apply_canonical_reorder(
 
 #[cfg(test)]
 mod tests {
-    use super::place_at_entering_edge;
-    use crate::daemon::MoveDirection::{Down, Up};
+    use super::*;
 
     #[test]
-    fn carried_workspace_lands_at_the_entering_edge() {
-        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        for (order, peers, direction, expected) in [
-            (
-                &["m", "a", "p", "b", "q"][..],
-                &["p", "q"][..],
-                Down,
-                Some(&["a", "m", "p", "b", "q"][..]),
-            ),
-            (
-                &["m", "a", "p", "b", "q", "c"],
-                &["p", "q"],
-                Up,
-                Some(&["a", "p", "b", "q", "m", "c"]),
-            ),
-            (&["p", "m", "q"], &["q", "p"], Down, Some(&["m", "p", "q"])),
-            (&["p", "m", "q"], &["p", "q"], Up, Some(&["p", "q", "m"])),
-            (&["a", "m"], &["m"], Down, None),
-            (&["a", "m"], &[], Up, None),
+    fn a_named_move_reports_a_joining_session_as_a_membership_change() {
+        let known = Instance::new("known", "/tmp/group-known");
+        let mut joining = Instance::new("joining", "/tmp/group-joining");
+        joining.status = Status::Creating;
+        let mut rows = [known, joining];
+        for row in &mut rows {
+            row.group_path = "team/a".into();
+        }
+        let ids = [rows[0].id.clone()];
+        for (membership_first, code) in [
+            (true, Some(ApiErrorCode::GroupMembershipChanged)),
+            (false, None),
         ] {
+            let error = check_members(&rows, "team/a", &ids, false, membership_first).unwrap_err();
+            let rejected = error.downcast_ref::<GroupRejected>().unwrap();
             assert_eq!(
-                place_at_entering_edge(list(order), "m", &list(peers), direction),
-                expected.map(list),
-                "{order:?} into {peers:?} moving {direction:?}"
+                (rejected.status, rejected.code),
+                (StatusCode::CONFLICT, code)
             );
         }
     }

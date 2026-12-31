@@ -1,7 +1,6 @@
 //! Bringing the server up: auth mode, fd limits, the listener, and the
 //! background loops it owns.
 
-use crate::cli::serve::AuthMode;
 use crate::file_watch::FileWatchService;
 use crate::server::push::{PushState, STATUS_CHANNEL_CAPACITY};
 use crate::server::rate_limit::RateLimiter;
@@ -15,9 +14,13 @@ use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use super::access::{authority_from_url, resolve_access_policy};
+use super::access::{
+    authority_from_url, evaluate_access, is_wildcard_bind, norm_host, norm_origin,
+    resolve_access_policy, AccessDecision,
+};
 use super::acp_events::{acp_event_listener, seed_acp_statuses};
 use super::disk_watch::{disk_watcher_consumer, init_disk_watch_subscriptions};
+use super::exposure_auth::AuthMode;
 use super::ip_discovery::{classify_host, local_published_hosts, IpKind};
 use super::reload::load_all_instances;
 use super::router::build_router;
@@ -57,6 +60,67 @@ pub(super) fn remote_serve_url_contents(
     let remote_url = with_token(remote_base_url);
     let loopback_url = with_token(&format!("http://127.0.0.1:{local_port}"));
     format!("{remote_url}\nlocalhost\t{loopback_url}\n")
+}
+
+fn https_base_of_host(entry: &str) -> Option<String> {
+    let name = norm_host(entry);
+    let is_address = name.parse::<std::net::IpAddr>().is_ok() || is_wildcard_bind(&name);
+    if name.is_empty() || name == "localhost" || name.ends_with(".localhost") || is_address {
+        return None;
+    }
+    let port = entry
+        .trim()
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .filter(|port| *port != 443);
+    Some(match port {
+        Some(port) => format!("https://{name}:{port}"),
+        None => format!("https://{name}"),
+    })
+}
+
+fn mcp_callback_base(
+    tunnel_url: Option<&str>,
+    allowed_origins: &[String],
+    allowed_hosts: &[String],
+    host: &str,
+    local_port: Option<u16>,
+    behind_proxy: bool,
+) -> Option<String> {
+    let https = |url: &str| {
+        url.starts_with("https://")
+            .then(|| url.trim_end_matches('/').to_string())
+    };
+    if let Some(base) = tunnel_url.and_then(https) {
+        return Some(base);
+    }
+    let (gate_hosts, _) =
+        resolve_access_policy(host, local_port.unwrap_or(0), allowed_hosts, &[], None);
+    let passes_host_gate = |base: &String| {
+        behind_proxy
+            || authority_from_url(base).is_some_and(|authority| {
+                evaluate_access(Some(&authority), None, &gate_hosts, &[]) == AccessDecision::Allow
+            })
+    };
+    if let Some(base) = allowed_origins
+        .iter()
+        .filter_map(|origin| https(&norm_origin(origin)))
+        .find(passes_host_gate)
+    {
+        return Some(base);
+    }
+    if behind_proxy {
+        return allowed_hosts
+            .iter()
+            .find_map(|entry| https_base_of_host(entry));
+    }
+    let loopback = match norm_host(host).as_str() {
+        "::1" => "[::1]",
+        "localhost" | "127.0.0.1" => "127.0.0.1",
+        _ if is_wildcard_bind(host) => "127.0.0.1",
+        _ => return None,
+    };
+    local_port.map(|port| format!("http://{loopback}:{port}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +180,11 @@ impl RemoteServeUrl {
             .map_or(self.healthy, |reach| *reach.borrow())
     }
 
+    /// The public URL without the token, while other devices can open it.
+    pub(super) fn advertised(&self) -> Option<&str> {
+        advertises_url(self.reach()).then_some(self.base_url.as_str())
+    }
+
     fn contents(&self, reach: FunnelReach, token: Option<&str>) -> String {
         if advertises_url(reach) {
             return remote_serve_url_contents(&self.base_url, self.local_port, token);
@@ -132,7 +201,7 @@ impl RemoteServeUrl {
     /// without the marker that says why.
     async fn publish(&self, tokens: &TokenManager) {
         let _write = self.write.lock().await;
-        let token = tokens.current_token().await;
+        let token = tokens.url_token().await;
         let reach = self.reach();
         let Ok(app_dir) = crate::session::get_app_dir() else {
             return;
@@ -310,6 +379,7 @@ pub(crate) struct ServerConfig<'a> {
     /// `--auth=none` (no gate) and refuse to bind when the requested
     /// mode's gate is missing. See #3843.
     pub auth_mode: AuthMode,
+    pub host_token: Option<String>,
     pub read_only: bool,
     pub remote: bool,
     pub tunnel_name: Option<&'a str>,
@@ -335,6 +405,9 @@ pub(crate) struct ServerConfig<'a> {
     /// Operator-supplied `--allowed-origin` entries (normalized to the browser
     /// `Origin` form), for reverse proxies on nonstandard ports. See #2735.
     pub extra_allowed_origins: Vec<String>,
+    /// Plugin sources from the startup CityHall bundle, provisioned as a tracked plugin job
+    /// after readiness so a slow first install does not block startup.
+    pub cityhall_plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
 }
 
 /// Resolve the coarse auth-mode label the same way `/api/about` reports it, so
@@ -356,11 +429,8 @@ pub(crate) async fn resolve_auth_mode(
 /// Refuse to bind when the requested [`AuthMode`] has no live gate.
 ///
 /// Each mode names one thing that must exist: `token` a URL token,
-/// `passphrase` the login wall. `none` is the only mode allowed to have
-/// neither, and the CLI already confines it to a loopback bind or an
-/// explicit `--behind-proxy`. Asking for a stronger mode must never
-/// resolve to a weaker one than the default, so an unwired gate is a
-/// startup failure rather than a warning over an open port. See #3843.
+/// `passphrase` the login wall. Exposure policy has already validated `none`.
+/// An unwired requested gate fails startup rather than opening a port. See #3843.
 fn check_auth_gate(
     auth_mode: AuthMode,
     token_gate: bool,
@@ -377,7 +447,7 @@ fn check_auth_gate(
     anyhow::bail!(
         "--auth={} was requested but its gate did not come up; refusing to serve \
          unauthenticated. Use --auth=none if an unauthenticated port is intended.",
-        auth_mode.as_cli_str()
+        auth_mode.as_str()
     )
 }
 
@@ -514,6 +584,7 @@ pub(crate) async fn start_server(
         core_only,
         read_acquisition,
         auth_mode,
+        host_token,
         read_only,
         remote,
         tunnel_name,
@@ -528,6 +599,7 @@ pub(crate) async fn start_server(
         open_browser,
         extra_allowed_hosts,
         extra_allowed_origins,
+        cityhall_plugins,
     } = config;
 
     // Before anything can create a session scope.
@@ -540,8 +612,11 @@ pub(crate) async fn start_server(
         }
     }
 
-    // Single live `FileWatchService` per daemon.
-    let file_watch = FileWatchService::new().unwrap_or_else(|e| {
+    // Single live `FileWatchService` per daemon. The token is the one
+    // `state.shutdown.cancel()` fires, created here so the dispatcher can
+    // watch it before `SessionService` exists.
+    let shutdown = CancellationToken::new();
+    let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
             error = %e,
@@ -591,11 +666,6 @@ pub(crate) async fn start_server(
         }
     };
 
-    // Only `--auth=token` issues a URL token.
-    let auth_token = match auth_mode {
-        AuthMode::Token => Some(load_or_generate_token().await?),
-        AuthMode::Passphrase | AuthMode::None => None,
-    };
     if matches!(auth_mode, AuthMode::None) && !core_only {
         eprintln!(
             "WARNING: Running without authentication. \
@@ -603,20 +673,23 @@ pub(crate) async fn start_server(
         );
     }
 
-    let token_lifetime = test_token_lifetime_override().unwrap_or_else(|| {
-        if remote || tailnet {
-            Duration::from_secs(4 * 60 * 60) // 4 hours
-        } else {
-            Duration::from_secs(24 * 60 * 60) // 24 hours (existing behavior)
+    let test_lifetime = test_token_lifetime_override();
+    let token_lifetime = test_lifetime.unwrap_or_else(|| dashboard_token_lifetime(remote, tailnet));
+    let token_grace = test_token_grace_override().unwrap_or(DEFAULT_TOKEN_GRACE);
+    let pinned = matches!(auth_mode, AuthMode::Token) && host_token.is_some();
+    let token_manager = Arc::new(match (auth_mode, host_token) {
+        (AuthMode::Token, Some(token)) => TokenManager::pinned(token, token_lifetime, token_grace),
+        (AuthMode::Token, None) => TokenManager::with_grace(
+            Some(load_or_generate_token().await?),
+            token_lifetime,
+            token_grace,
+        ),
+        (AuthMode::Passphrase | AuthMode::None, _) => {
+            TokenManager::with_grace(None, token_lifetime, token_grace)
         }
     });
-    let token_grace = test_token_grace_override().unwrap_or(DEFAULT_TOKEN_GRACE);
-
-    let token_manager = Arc::new(TokenManager::with_grace(
-        auth_token.clone(),
-        token_lifetime,
-        token_grace,
-    ));
+    let token_gate = !token_manager.is_no_auth().await;
+    let url_token = token_manager.url_token().await;
     super::token::register_daemon_tokens(Arc::clone(&token_manager));
     let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
     // Feed the unread-feature gate from this daemon's resolved config.
@@ -647,7 +720,7 @@ pub(crate) async fn start_server(
     let rate_limiter = Arc::new(RateLimiter::new());
 
     // Fail closed before anything binds.
-    check_auth_gate(auth_mode, auth_token.is_some(), login_manager.is_enabled())?;
+    check_auth_gate(auth_mode, token_gate, login_manager.is_enabled())?;
 
     if matches!(auth_mode, AuthMode::Passphrase) {
         eprintln!(
@@ -671,7 +744,10 @@ pub(crate) async fn start_server(
     let push_state = if push_enabled {
         match crate::session::get_app_dir() {
             Ok(dir) => match PushState::init(&dir) {
-                Ok(s) => Some(Arc::new(s)),
+                Ok(mut s) => {
+                    s.expo.shutdown = shutdown.clone();
+                    Some(Arc::new(s))
+                }
                 Err(e) => {
                     tracing::warn!(target: "http.middleware",
                         "Push notifications disabled: failed to init VAPID/state: {}",
@@ -690,9 +766,14 @@ pub(crate) async fn start_server(
         None
     };
 
-    let mcp_session_secret = mcp_session_secret(
+    let plugin_endpoints =
+        mcp_endpoints_wanted(config.mcp.enabled, crate::plugin::registry().all());
+    let crate::server::session_credential::McpSecrets {
+        session: mcp_session_secret,
+        oauth_proxy: mcp_oauth_proxy_secret,
+    } = crate::server::session_credential::McpSecrets::load(
         crate::session::get_app_dir(),
-        mcp_endpoints_wanted(config.mcp.enabled, crate::plugin::registry().all()),
+        plugin_endpoints,
     );
 
     let acp_events_tx = broadcast::channel(ACP_CHANNEL_CAPACITY).0;
@@ -746,6 +827,7 @@ pub(crate) async fn start_server(
             event_store: acp_event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        shutdown,
     ));
     // Before any producer of a hold (plugin workers, the reconcilers) can run.
     let login_notices = session_service.sandbox_login.subscribe();
@@ -759,26 +841,38 @@ pub(crate) async fn start_server(
     } else {
         match crate::session::get_app_dir() {
             Ok(app_dir) => {
-                // Session RPCs need the automation-policy ledger; if it cannot
-                // open, workers still run but session RPCs answer
-                // service_unavailable (fail closed on limits, not open).
-                let session_rpc = match crate::plugin::automation_policy::AutomationPolicy::open(
-                    &app_dir.join("plugin_events.db"),
-                ) {
-                    Ok(policy) => Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
-                        session_service: Arc::clone(&session_service),
-                        policy: Arc::new(policy),
-                        profile: profile.to_string(),
-                        cityhall_mode,
-                    })),
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "plugin.host",
-                            "plugin session RPCs disabled: automation policy store failed: {e:#}"
-                        );
-                        None
-                    }
-                };
+                // Session RPCs need the automation-policy ledger and the message key
+                // store; if either cannot open, workers still run but session RPCs
+                // answer service_unavailable (fail closed on limits, not open).
+                let plugin_db = app_dir.join("plugin_events.db");
+                let session_rpc: Option<Arc<dyn crate::plugin::session_rpc::SessionRpc>> =
+                    match crate::plugin::automation_policy::AutomationPolicy::open(&plugin_db)
+                        .context("automation policy store")
+                        .and_then(|policy| {
+                            Ok((
+                                policy,
+                                crate::plugin::message_keys::MessageKeys::open(&plugin_db)
+                                    .context("message key store")?,
+                            ))
+                        }) {
+                        Ok((policy, message_keys)) => Some(Arc::new(
+                            crate::server::plugin_session_api::SessionRpcDeps {
+                                session_service: Arc::clone(&session_service),
+                                policy: Arc::new(policy),
+                                message_keys,
+                                profile: profile.to_string(),
+                                cityhall_mode,
+                                acp_events_tx: acp_events_tx.clone(),
+                            },
+                        )),
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "plugin.host",
+                                "plugin session RPCs disabled: {e:#}"
+                            );
+                            None
+                        }
+                    };
                 match crate::plugin::host::PluginHost::new(
                     &app_dir,
                     profile,
@@ -820,11 +914,6 @@ pub(crate) async fn start_server(
         .unwrap_or(0);
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
-
-    {
-        let instances = instances.read().await;
-        crate::acp::version_probe::warn_for_structured_sessions(&instances, !is_daemon).await;
-    }
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
     let tunnel_handle = if remote || tailnet {
@@ -873,13 +962,6 @@ pub(crate) async fn start_server(
         }))
         .await?;
 
-        let tunnel_url_with_token = if let Some(ref token) = auth_token {
-            format!("{}/?token={}", handle.url, token)
-        } else {
-            handle.url.clone()
-        };
-
-        // Print QR code unless running as daemon
         if !is_daemon {
             eprintln!(
                 "Remote access via {} (URL is {}).",
@@ -895,7 +977,11 @@ pub(crate) async fn start_server(
                     "temporary; rotates on restart"
                 }
             );
-            tunnel::print_qr_code(&tunnel_url_with_token);
+            if let Some(token) = url_token.as_deref() {
+                tunnel::print_qr_code(&format!("{}/?token={token}", handle.url));
+            } else {
+                tunnel::print_qr_code(&handle.url);
+            }
             if !handle.is_stable_origin() {
                 eprintln!(
                     "\nNote: this Cloudflare quick tunnel URL changes on every restart.\n\
@@ -948,7 +1034,7 @@ pub(crate) async fn start_server(
         }
         None
     } else {
-        let make_url = |h: &str| dashboard_url(h, local_port, auth_token.as_deref());
+        let make_url = |h: &str| dashboard_url(h, local_port, url_token.as_deref());
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
         // When bound to 0.0.0.0 we're reachable on all three; on a specific
@@ -974,7 +1060,7 @@ pub(crate) async fn start_server(
             for (_, u) in &labeled_urls {
                 println!("  {}", u);
             }
-            if auth_token.is_some() && cfg!(feature = "web") {
+            if url_token.is_some() && cfg!(feature = "web") {
                 println!();
                 if allow_plaintext_remote {
                     println!(
@@ -1067,15 +1153,19 @@ pub(crate) async fn start_server(
     // CityHall denies plugin endpoints, so sessions get no entries for them.
     let plugin_listener = listener.as_ref().filter(|_| !cityhall_mode);
     let plugin_socket =
-        bind_plugin_socket(mcp_session_secret.is_some() && plugin_listener.is_some());
+        bind_plugin_socket(mcp_oauth_proxy_secret.is_some() && plugin_listener.is_some());
     if let Some(listener) = plugin_listener {
         record_daemon_endpoint(
             listener.local_addr()?,
             &allowed_hosts,
             allow_plaintext_remote,
             plugin_socket_probe(plugin_socket.is_some()),
-            config.mcp.enabled,
-            mcp_session_secret.clone(),
+            mcp_oauth_proxy_secret.clone(),
+            EndpointServes {
+                mcp: config.mcp.enabled,
+                plugin_endpoints: mcp_session_secret.is_some(),
+                oauth_local_only: login_manager.is_enabled(),
+            },
         );
     }
 
@@ -1089,6 +1179,12 @@ pub(crate) async fn start_server(
         .await?
         .and_then(|path| path.to_str().map(str::to_owned));
     let shutdown = session_service.work.shutdown.clone();
+    let mcp_auth = Arc::new(super::mcp_auth::LoginManager::new(
+        &crate::session::get_app_dir()?,
+        plugin_host
+            .clone()
+            .map(|host| host as Arc<dyn super::mcp_auth::LoginNotifier>),
+    )?);
     let state = Arc::new(AppState {
         profile: if profile.is_empty() {
             canonical_metadata.default_profile.clone()
@@ -1101,10 +1197,13 @@ pub(crate) async fn start_server(
         cityhall_mode,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(canonical_metadata),
         canonical_health: RwLock::new(canonical_health),
         canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),
@@ -1118,6 +1217,7 @@ pub(crate) async fn start_server(
         token_manager: Arc::clone(&token_manager),
         login_manager: Arc::clone(&login_manager),
         mcp_session_secret,
+        mcp_oauth_proxy_secret,
         passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
         behind_tunnel: remote || tailnet || behind_proxy,
@@ -1131,7 +1231,13 @@ pub(crate) async fn start_server(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
+        plugin_prompts: Default::default(),
         create_progress: Default::default(),
+        pane_approvals: match crate::session::get_app_dir() {
+            Ok(dir) => super::api::PaneApprovals::with_store(dir.join("pane_approvals.json")),
+            Err(_) => Default::default(),
+        },
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1141,6 +1247,7 @@ pub(crate) async fn start_server(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -1166,12 +1273,24 @@ pub(crate) async fn start_server(
         acp_control_cache: acp_control_cache.clone(),
         acp_supervisor: acp_supervisor.clone(),
         plugin_host: plugin_host.clone(),
+        mcp_auth,
+        mcp_callback_base: mcp_callback_base(
+            tunnel_handle.as_ref().map(|handle| handle.url.as_str()),
+            &extra_allowed_origins,
+            &extra_allowed_hosts,
+            host,
+            listener.as_ref().map(|_| local_port),
+            behind_proxy,
+        ),
+        remote_serve_url: remote_serve_url.clone(),
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: push_state,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled,
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
+        unused: Default::default(),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),
@@ -1179,26 +1298,43 @@ pub(crate) async fn start_server(
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
+        acp_worker_retirements: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown,
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
+    if let Some(host) = &plugin_host {
+        host.set_suggestions_rpc(Arc::new(api::SuggestionRpc::new(Arc::downgrade(&state))));
+    }
 
     let app = build_router(state.clone());
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
-    // Seed acp sessions' status from the on-disk event log before any background task runs.
-    seed_acp_statuses(state.clone()).await;
+    // Seed structured sessions' status before workers start; quiet sessions
+    // without a usable checkpoint finish in the background, then the connect
+    // seeds warm, so the boot fold of a session is not repeated.
+    let boot_seed = seed_acp_statuses(state.clone()).await;
+    crate::task_util::spawn_supervised(
+        "acp.warm_connect_seeds",
+        crate::task_util::PanicPolicy::Log,
+        {
+            let state = state.clone();
+            async move {
+                let _ = boot_seed.await;
+                super::acp_ws::warm_connect_seeds(state).await;
+            }
+        },
+    );
     let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
     let mut failed_repairs = std::collections::HashSet::new();
     if !state.read_only {
         if pending_tool_retirements.is_some() {
             crate::server::api::sessions::recover_pending_purges(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
+            super::attach_project::recover_pending_moves(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
             crate::server::api::recover_pending_terminal_handoffs(
                 &state,
@@ -1248,6 +1384,26 @@ pub(crate) async fn start_server(
                     }
                 }
             });
+    }
+
+    if !state.read_only {
+        let work = &state.runtime.work;
+        work.spawn("server.unused", super::unused::watch(state.clone()));
+        work.spawn("server.dead_worker_logs", async {
+            let removed =
+                tokio::task::spawn_blocking(crate::process::worker_registry::remove_dead_logs)
+                    .await
+                    .unwrap_or_else(|error| Err(error.into()));
+            match removed {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(target: "acp.registry", removed, "deleted logs of deleted sessions");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "acp.registry", "failed to delete logs of deleted sessions: {error:#}");
+                }
+            }
+        });
     }
 
     // Trash retention sweep.
@@ -1337,12 +1493,28 @@ pub(crate) async fn start_server(
 
     super::systemd_reconcile::spawn(state.clone());
 
+    // Created before the maintenance loop, whose reconciler publishes statuses the listener applies.
+    let acp_event_listener = acp_event_listener(state.clone());
+
     let maintenance_state = state.clone();
     state
         .runtime
         .work
         .spawn("server.maintenance_loop", async move {
             maintenance_loop(maintenance_state, sandbox_health_tx).await;
+        });
+
+    // Per-call-site counts of event-store reads, logged once a minute. Diagnostic only.
+    let read_stats_shutdown = state.shutdown.clone();
+    state
+        .runtime
+        .work
+        .spawn("server.event_store_read_stats", async move {
+            crate::acp::event_store::read_stats::report_every(
+                std::time::Duration::from_secs(60),
+                read_stats_shutdown,
+            )
+            .await;
         });
 
     // File-watch wire-up: register the initial per-profile subscriptions
@@ -1375,18 +1547,15 @@ pub(crate) async fn start_server(
     }
 
     // Acp broadcast listener.
-    {
-        let listener_state = state.clone();
-        state
-            .runtime
-            .work
-            .spawn("server.acp_event_listener", async move {
-                acp_event_listener(listener_state).await;
-            });
-    }
+    state
+        .runtime
+        .work
+        .spawn("server.acp_event_listener", acp_event_listener);
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
+    super::plugin_push::spawn_consumer(state.clone());
+    super::push_expo::spawn_receipts(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;
@@ -1432,6 +1601,9 @@ pub(crate) async fn start_server(
     }
 
     // Opt-in clean-only plugin auto-update sweep (off by default).
+    // Signal completion so bundle provisioning can wait out the sweep before taking the
+    // plugin storage lock.
+    let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1440,11 +1612,12 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            crate::plugin::auto_update::run_if_enabled(
+            let _ = crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
             )
             .await;
+            let _ = auto_update_complete_tx.send(());
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1457,16 +1630,17 @@ pub(crate) async fn start_server(
                 serve_url.follow_funnel(state.token_manager.clone(), state.shutdown.clone()),
             );
         }
-        state.runtime.work.spawn(
-            "server.token_rotation",
-            remote_rotation_loop(
-                state.token_manager.clone(),
-                state.push.clone(),
-                state.shutdown.clone(),
-                remote_serve_url,
-            ),
-        );
-    } else if test_token_lifetime_override().is_some() && auth_token.is_some() {
+        if !pinned && dashboard_token_rotates(remote, tailnet) {
+            state.runtime.work.spawn(
+                "server.token_rotation",
+                remote_rotation_loop(
+                    state.token_manager.clone(),
+                    state.shutdown.clone(),
+                    remote_serve_url,
+                ),
+            );
+        }
+    } else if !pinned && test_lifetime.is_some() && token_gate {
         // Debug-build test path.
         token_manager.spawn_rotation_task();
     }
@@ -1520,6 +1694,25 @@ pub(crate) async fn start_server(
         "daemon ready"
     );
     notify_ready("daemon ready").await;
+    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+    // slow first install never holds the readiness deadline. The job waits out the auto-update
+    // sweep itself, so the daemon is not blocked while plugins download/build.
+    if !cityhall_plugins.is_empty() {
+        let started = super::api::plugins::start_bundle_plugins_job(
+            state.clone(),
+            cityhall_plugins,
+            crate::session::cityhall_bundle::PluginApproval::Publisher,
+            crate::session::cityhall_bundle::ApplyReport::default(),
+            None,
+            Some(auto_update_complete_rx),
+        );
+        if !started {
+            tracing::warn!(
+                target: "serve.cityhall",
+                "another plugin operation is running; CityHall bundle plugins were not provisioned"
+            );
+        }
+    }
     // Publish counts after readiness so its initial status cannot overwrite them.
     super::systemd_reconcile::push_status(&state).await;
 
@@ -1527,12 +1720,12 @@ pub(crate) async fn start_server(
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
-    let tcp_app = app.clone();
+    let unix_app = app.clone();
     let serve_result = tokio::try_join!(
         async {
             axum::serve(
                 unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
             )
             .with_graceful_shutdown(unix_shutdown.cancelled_owned())
             .await
@@ -1541,7 +1734,7 @@ pub(crate) async fn start_server(
             if let Some(listener) = listener {
                 axum::serve(
                     listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
                 .await
@@ -1685,17 +1878,28 @@ fn browser_url(
     chosen.map(|(_, url)| url.as_str())
 }
 
+/// Only `--remote` rotates: tailnet-only serving is not public exposure and
+/// reuses its token across restarts while its file is fresh.
+fn dashboard_token_rotates(remote: bool, tailnet: bool) -> bool {
+    remote && !tailnet
+}
+
+fn dashboard_token_lifetime(remote: bool, tailnet: bool) -> Duration {
+    if dashboard_token_rotates(remote, tailnet) {
+        Duration::from_secs(4 * 60 * 60)
+    } else {
+        Duration::from_secs(24 * 60 * 60)
+    }
+}
+
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
-/// the grace window before clearing the previous token and dropping the push
-/// subscriptions bound only to its hash.
+/// the grace window before clearing the previous token.
 ///
 /// Runs here rather than in `TokenManager::spawn_rotation_task` so rotation can
-/// also refresh `serve.url` and prune the push store. Both deadlines come from
-/// the manager, so the previous token's state and its subscriptions cannot
-/// outlive the window `validate` accepts it in.
+/// also refresh `serve.url`. The deadline comes from the manager, so the previous
+/// token cannot outlive the window `validate` accepts it in.
 async fn remote_rotation_loop(
     token_manager: Arc<TokenManager>,
-    push: Option<Arc<PushState>>,
     shutdown: CancellationToken,
     serve_url: Option<Arc<RemoteServeUrl>>,
 ) {
@@ -1706,43 +1910,14 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
 
-        // Capture the hashes of the current and (about-to-be) previous tokens BEFORE
-        // rotating, so we know which owner-hashes are still valid in the store.
-        let pre_rotate_current = token_manager.current_token().await;
-        let grace_expires = token_manager.rotate().await;
-        let post_rotate_current = token_manager.current_token().await;
+        let Some(grace_expires) = token_manager.rotate().await else {
+            break;
+        };
 
         // Refresh `serve.url` so the TUI display and the QR-code URL stay in sync with the
         // rotated token.
-        if let (Some(serve_url), Some(_)) = (serve_url.as_ref(), post_rotate_current.as_ref()) {
+        if let Some(serve_url) = serve_url.as_ref() {
             serve_url.publish(&token_manager).await;
-        }
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = &post_rotate_current {
-                valid_hashes.push(push::sha256_token(t));
-            }
-            if let Some(t) = &pre_rotate_current {
-                // The old token is still inside the grace window, so devices
-                // that have not picked up the new one keep receiving pushes.
-                valid_hashes.push(push::sha256_token(t));
-            }
-            // In no-auth mode the token is None and we use a zero hash;
-            // preserve that so zero-hash subs survive.
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            match push.store.retain_owners(&valid_hashes).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(target: "http.middleware",
-                    removed = n,
-                    "push: dropped subscriptions whose owner-hash is no longer valid after rotation"
-                ),
-                Err(e) => {
-                    tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed")
-                }
-            }
         }
 
         tokio::select! {
@@ -1752,19 +1927,6 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
         token_manager.clear_previous().await;
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = token_manager.current_token().await {
-                valid_hashes.push(push::sha256_token(&t));
-            }
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            if let Err(e) = push.store.retain_owners(&valid_hashes).await {
-                tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed");
-            }
-        }
     }
 }
 
@@ -1776,8 +1938,8 @@ fn install_mcp_rewriter(plugin_host: Option<std::sync::Arc<crate::plugin::host::
     )));
 }
 
-/// Whether the daemon needs the session credential secret: for `/mcp`, or for the plugin
-/// endpoints when any installed plugin, active or not, holds `mcp.serve`.
+/// Whether the daemon serves the plugin endpoints: with `/mcp`, or when any installed plugin,
+/// active or not, holds `mcp.serve`.
 fn mcp_endpoints_wanted(mcp_enabled: bool, plugins: &[crate::plugin::LoadedPlugin]) -> bool {
     mcp_enabled
         || plugins.iter().any(|p| {
@@ -1788,33 +1950,15 @@ fn mcp_endpoints_wanted(mcp_enabled: bool, plugins: &[crate::plugin::LoadedPlugi
         })
 }
 
-/// The session credential secret, loaded or generated only when `wanted`, so a daemon that
-/// serves no MCP endpoint never gets this file on disk.
-fn mcp_session_secret(
-    app_dir: anyhow::Result<std::path::PathBuf>,
-    wanted: bool,
-) -> Option<Arc<crate::server::session_credential::McpSessionSecret>> {
-    if !wanted {
-        return None;
-    }
-    let loaded = app_dir.and_then(|dir| {
-        crate::server::session_credential::McpSessionSecret::load_or_generate(
-            &dir.join("mcp_session_secret"),
-        )
-    });
-    match loaded {
-        Ok(secret) => Some(Arc::new(secret)),
-        Err(e) => {
-            tracing::warn!(target: "http.middleware",
-                error = format!("{e:#}"),
-                "MCP session credentials disabled: failed to load the secret");
-            None
-        }
-    }
+#[derive(Clone, Copy)]
+struct EndpointServes {
+    mcp: bool,
+    plugin_endpoints: bool,
+    oauth_local_only: bool,
 }
 
-/// Plugin entries need session credentials; none without the secret. Sandboxes use the plugin
-/// socket when bound, else the sandbox URL, which needs a wildcard bind,
+/// No endpoint without the secret; plugin entries also need `plugin_endpoints`. Sandboxes use
+/// the plugin socket when bound, else the sandbox URL, which needs a wildcard bind,
 /// `host.containers.internal` in `allowed_hosts` (the list the DNS-rebinding gate enforces)
 /// and `allow_plaintext_remote`: a URL the plaintext gate would reject is not published.
 fn record_daemon_endpoint(
@@ -1822,18 +1966,25 @@ fn record_daemon_endpoint(
     allowed_hosts: &[String],
     allow_plaintext_remote: bool,
     sandbox_socket: Option<fn(&str) -> crate::server::daemon_endpoint::SandboxSocket>,
-    mcp: bool,
     secret: Option<Arc<crate::server::session_credential::McpSessionSecret>>,
+    serves: EndpointServes,
 ) {
     use crate::server::daemon_endpoint::{
         host_url_for, sandbox_url_for, set_daemon_endpoint, DaemonEndpoint,
     };
+    let EndpointServes {
+        mcp,
+        plugin_endpoints,
+        oauth_local_only,
+    } = serves;
     set_daemon_endpoint(secret.map(|secret| DaemonEndpoint {
         host_url: host_url_for(addr, allow_plaintext_remote),
         sandbox_url: sandbox_url_for(addr, allowed_hosts, allow_plaintext_remote),
         sandbox_socket,
         mcp,
         secret,
+        plugin_endpoints,
+        oauth_local_only,
     }));
 }
 
@@ -1962,15 +2113,22 @@ mod tests {
             .unwrap(),
         );
         let allowed = vec!["host.containers.internal".to_string()];
+        let all = EndpointServes {
+            mcp: true,
+            plugin_endpoints: true,
+            oauth_local_only: false,
+        };
         record_daemon_endpoint(
             "0.0.0.0:8123".parse().unwrap(),
             &allowed,
             true,
             None,
-            true,
             Some(secret.clone()),
+            all,
         );
         let endpoint = daemon_endpoint().expect("recorded");
+        assert!(endpoint.plugin_endpoints);
+        assert!(endpoint.mcp);
         assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
         assert_eq!(
             endpoint.sandbox_url.as_deref(),
@@ -1984,8 +2142,8 @@ mod tests {
             &allowed,
             false,
             None,
-            true,
             Some(secret.clone()),
+            all,
         );
         let endpoint = daemon_endpoint().expect("recorded");
         assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
@@ -1995,8 +2153,8 @@ mod tests {
             &allowed,
             false,
             None,
-            true,
-            Some(secret),
+            Some(secret.clone()),
+            all,
         );
         let endpoint = daemon_endpoint().expect("recorded");
         assert_eq!(endpoint.host_url, None);
@@ -2007,15 +2165,32 @@ mod tests {
             &allowed,
             true,
             None,
+            Some(secret),
+            EndpointServes {
+                mcp: false,
+                plugin_endpoints: false,
+                oauth_local_only: true,
+            },
+        );
+        let endpoint = daemon_endpoint().expect("an OAuth-only daemon still records its URL");
+        assert!(!endpoint.plugin_endpoints);
+        assert!(!endpoint.mcp);
+        assert!(endpoint.oauth_local_only);
+        assert_eq!(endpoint.host_url.as_deref(), Some("http://127.0.0.1:8123"));
+
+        record_daemon_endpoint(
+            "127.0.0.1:8123".parse().unwrap(),
+            &allowed,
             true,
             None,
+            None,
+            all,
         );
         assert!(daemon_endpoint().is_none(), "no secret clears the endpoint");
     }
 
-    /// The secret exists only when `/mcp` is on or an installed plugin serves MCP servers.
     #[test]
-    fn the_session_secret_is_created_only_when_an_mcp_endpoint_is_served() {
+    fn the_session_secret_is_always_created_but_plugin_endpoints_only_when_served() {
         let manifest = |caps: &str| {
             aoe_plugin_api::PluginManifest::from_toml_str(&format!(
                 "id = \"acme.p\"\nname = \"N\"\nversion = \"1.0.0\"\napi_version = 26\ncapabilities = [{caps}]\n\n[runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n"
@@ -2052,16 +2227,26 @@ mod tests {
                 "{case}"
             );
             let dir = tempfile::tempdir().unwrap();
-            let secret = mcp_session_secret(Ok(dir.path().to_path_buf()), wanted);
+            let secrets = crate::server::session_credential::McpSecrets::load(
+                Ok(dir.path().to_path_buf()),
+                wanted,
+            );
             let file = dir.path().join("mcp_session_secret");
-            assert_eq!(secret.is_some(), wanted, "{case}");
-            assert_eq!(file.exists(), wanted, "{case}: no file unless wanted");
-            if wanted {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600, "{case}");
-            }
+            assert_eq!(secrets.session.is_some(), wanted, "{case}");
+            assert!(secrets.oauth_proxy.is_some(), "{case}");
+            assert!(
+                file.exists(),
+                "{case}: the OAuth proxy always needs the file"
+            );
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{case}");
         }
+        let failed = crate::server::session_credential::McpSecrets::load(
+            Err(anyhow::anyhow!("no app dir")),
+            true,
+        );
+        assert!(failed.session.is_none() && failed.oauth_proxy.is_none());
     }
 
     #[tokio::test]
@@ -2071,6 +2256,12 @@ mod tests {
 
         sync_passphrase_file(&path, Some("hunter2")).await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hunter2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         sync_passphrase_file(&path, None).await;
         assert!(!path.exists());
@@ -2198,6 +2389,197 @@ mod tests {
     }
 
     #[test]
+    fn mcp_callback_base_comes_only_from_the_daemons_own_addresses() {
+        let proxy = vec![
+            "http://proxy.example.test".to_string(),
+            "HTTPS://Proxy.Example.Test:443/".to_string(),
+        ];
+        let cases: [(Option<&str>, &[String], &str, Option<u16>, Option<&str>); 9] = [
+            (
+                Some("https://aoe.ts.example/"),
+                &proxy,
+                "127.0.0.1",
+                Some(8080),
+                Some("https://aoe.ts.example"),
+            ),
+            (
+                Some("http://tunnel.example.test"),
+                &[],
+                "192.0.2.4",
+                Some(8080),
+                None,
+            ),
+            (None, &proxy, "192.0.2.4", Some(8080), None),
+            (
+                None,
+                &[],
+                "127.0.0.1",
+                Some(8080),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (
+                None,
+                &[],
+                "localhost",
+                Some(8080),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (None, &[], "::1", Some(8080), Some("http://[::1]:8080")),
+            (
+                None,
+                &[],
+                "0.0.0.0",
+                Some(8080),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (None, &[], "192.0.2.4", Some(8080), None),
+            (None, &[], "127.0.0.1", None, None),
+        ];
+        for (tunnel, origins, host, port, expected) in cases {
+            assert_eq!(
+                mcp_callback_base(tunnel, origins, &[], host, port, false).as_deref(),
+                expected,
+                "{tunnel:?} {origins:?} {host} {port:?}"
+            );
+        }
+        let names = |hosts: &[&str]| hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>();
+        for (origins, hosts, host, expected) in [
+            (
+                &proxy,
+                names(&[]),
+                "0.0.0.0",
+                Some("https://proxy.example.test"),
+            ),
+            (
+                &proxy,
+                names(&[]),
+                "127.0.0.1",
+                Some("https://proxy.example.test"),
+            ),
+            (
+                &proxy,
+                names(&["agent.example.test"]),
+                "127.0.0.1",
+                Some("https://proxy.example.test"),
+            ),
+            (&Vec::new(), names(&[]), "0.0.0.0", None),
+            (&Vec::new(), names(&[]), "127.0.0.1", None),
+            (
+                &Vec::new(),
+                names(&["agent.example.test"]),
+                "127.0.0.1",
+                Some("https://agent.example.test"),
+            ),
+            (
+                &Vec::new(),
+                names(&["Agent.Example.Test."]),
+                "0.0.0.0",
+                Some("https://agent.example.test"),
+            ),
+            (
+                &Vec::new(),
+                names(&["agent.example.test:8443"]),
+                "127.0.0.1",
+                Some("https://agent.example.test:8443"),
+            ),
+            (
+                &Vec::new(),
+                names(&["agent.example.test:443"]),
+                "127.0.0.1",
+                Some("https://agent.example.test"),
+            ),
+            (
+                &Vec::new(),
+                names(&[
+                    "localhost",
+                    "127.0.0.1",
+                    "192.0.2.4",
+                    "[::1]:8080",
+                    "::",
+                    "0.0.0.0:80",
+                ]),
+                "127.0.0.1",
+                None,
+            ),
+            (
+                &Vec::new(),
+                names(&[
+                    "localhost",
+                    "192.0.2.4",
+                    "first.example.test",
+                    "second.example.test",
+                ]),
+                "127.0.0.1",
+                Some("https://first.example.test"),
+            ),
+        ] {
+            assert_eq!(
+                mcp_callback_base(None, origins, &hosts, host, Some(8080), true).as_deref(),
+                expected,
+                "behind a proxy: {origins:?} {hosts:?} {host}"
+            );
+        }
+        let gated = mcp_callback_base(
+            None,
+            &proxy,
+            &names(&["proxy.example.test"]),
+            "192.0.2.4",
+            Some(8080),
+            false,
+        );
+        assert_eq!(gated.as_deref(), Some("https://proxy.example.test"));
+        let (hosts, _) = resolve_access_policy(
+            "192.0.2.4",
+            8080,
+            &names(&["proxy.example.test"]),
+            &[],
+            None,
+        );
+        assert_eq!(
+            evaluate_access(Some("proxy.example.test"), None, &hosts, &[]),
+            AccessDecision::Allow,
+            "the advertised callback host passes the host gate"
+        );
+        assert_eq!(
+            mcp_callback_base(
+                None,
+                &proxy,
+                &names(&["other.example.test"]),
+                "127.0.0.1",
+                Some(8080),
+                false
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:8080"),
+            "an origin whose host the gate would deny is not advertised"
+        );
+        assert_eq!(
+            mcp_callback_base(
+                None,
+                &[],
+                &names(&["agent.example.test"]),
+                "192.0.2.4",
+                Some(8080),
+                false
+            ),
+            None,
+            "a directly bound daemon does not guess https from a host name"
+        );
+        assert_eq!(
+            mcp_callback_base(
+                None,
+                &[],
+                &names(&["agent.example.test"]),
+                "127.0.0.1",
+                Some(8080),
+                false
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+    }
+
+    #[test]
     fn remote_serve_url_contents_handles_trailing_slash_and_no_auth() {
         assert_eq!(
             remote_serve_url_contents("https://aoe.example.test/", 8080, None),
@@ -2298,7 +2680,7 @@ mod tests {
         assert!(!read().contains("ts.net"), "{}", read());
         assert_eq!(marker().as_deref(), Some("lost\n"));
 
-        tokens.rotate().await;
+        tokens.rotate().await.unwrap();
         url.publish(&tokens).await;
         assert!(!read().contains("ts.net"), "{}", read());
         let rotated = tokens.current_token().await.unwrap();
@@ -2359,6 +2741,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tailnet_never_rotates_the_dashboard_token() {
+        assert!(!dashboard_token_rotates(false, true));
+        assert!(!dashboard_token_rotates(true, true));
+        assert_eq!(
+            dashboard_token_lifetime(false, true),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert!(dashboard_token_rotates(true, false));
+        assert_eq!(
+            dashboard_token_lifetime(true, false),
+            Duration::from_secs(4 * 60 * 60)
+        );
+    }
+
     #[tokio::test]
     async fn resolve_auth_mode_matches_about_precedence() {
         let token = TokenManager::new(Some("abc123".to_string()), Duration::from_secs(3600));
@@ -2378,6 +2775,35 @@ mod tests {
         assert_eq!(resolve_auth_mode(&no_token, &no_passphrase).await, "none");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pinned_token_stays_accepted_and_unpublished_past_rotation() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir().unwrap();
+        let token = "a".repeat(64);
+        let lifetime = Duration::from_secs(60);
+        let grace = Duration::from_secs(8);
+        let manager = Arc::new(TokenManager::pinned(token.clone(), lifetime, grace));
+        let url = Arc::new(RemoteServeUrl::new(
+            "https://aoe.example.test".to_owned(),
+            8080,
+            None,
+            FunnelReach::Ours,
+        ));
+        url.publish(&manager).await;
+        tokio::time::timeout(
+            lifetime + grace,
+            remote_rotation_loop(manager.clone(), CancellationToken::new(), Some(url)),
+        )
+        .await
+        .expect("rotation must stop without replacing the host bearer");
+        assert_eq!(manager.accepted_tokens().await, [token]);
+        assert!(!app.join("serve.token").exists());
+        assert_eq!(
+            std::fs::read_to_string(app.join("serve.url")).unwrap(),
+            "https://aoe.example.test/\nlocalhost\thttp://127.0.0.1:8080/\n"
+        );
+    }
+
     /// Post-rotation cleanup runs at the deadline `rotate()` set, the one
     /// `validate` enforces: on the configured grace rather than a default, and
     /// however long the work after rotating takes (#3731).
@@ -2393,46 +2819,31 @@ mod tests {
             grace,
         ));
 
-        let dir = tempfile::tempdir().unwrap();
-        let push = Arc::new(PushState::init(dir.path()).unwrap());
-        push.store
-            .upsert(push::Subscription {
-                endpoint: "https://push.example.test/old".to_string(),
-                p256dh: "pk".into(),
-                auth: "auth".into(),
-                owner_token_hash: push::sha256_token("old_token"),
-                user_agent: "UA".into(),
-                created_at: crate::time::Timestamp::now(),
-                generation: 0,
-                origin: "https://aoe.example.test".into(),
-            })
-            .await
-            .unwrap();
-
-        // Stands in for slow push-store I/O.
-        let store_lock = push.store.hold_for_test().await;
+        // Stands in for a slow write of `serve.url`.
+        let base_url = "https://aoe.example.test".to_string();
+        let url = RemoteServeUrl::new(base_url, 8080, None, FunnelReach::Ours);
+        let url = Arc::new(url);
+        let slow_write = url.write.lock().await;
         let deadline = tokio::time::Instant::now() + lifetime + grace;
         let shutdown = CancellationToken::new();
         let rotation = tokio::spawn(remote_rotation_loop(
             manager.clone(),
-            Some(push.clone()),
             shutdown.clone(),
-            None,
+            Some(url.clone()),
         ));
 
         tokio::time::sleep(lifetime + stall).await;
         assert!(manager.holds_previous().await, "rotation has happened");
-        drop(store_lock);
+        drop(slow_write);
 
         // Just before the deadline.
         tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
         assert!(manager.validate("old_token").await.0);
         assert!(manager.holds_previous().await);
-        assert_eq!(push.store.snapshot().await.len(), 1);
 
         // Validation and cleanup agree.
         tokio::time::timeout_at(deadline + stall / 2, async {
-            while manager.holds_previous().await || !push.store.snapshot().await.is_empty() {
+            while manager.holds_previous().await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

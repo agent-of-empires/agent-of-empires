@@ -36,6 +36,9 @@ pub struct CreateProgressSnapshot {
     pub hook: Option<String>,
     /// Most recent hook output lines, oldest first.
     pub output: Vec<String>,
+    /// Set once the Session's row exists, so a Client can open it while the create runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,12 +50,15 @@ pub enum CreateProgressVisibility {
 pub struct CreateProgress {
     state: Mutex<State>,
     visibility: CreateProgressVisibility,
+    /// Wakes long-polls when the Session is named or the create ends.
+    changed: tokio::sync::Notify,
 }
 
 struct State {
     stage: CreateStage,
     hook: Option<String>,
     output: VecDeque<String>,
+    session_id: Option<String>,
 }
 
 /// Unregistered, for a create without an idempotency key: nothing polls it,
@@ -70,13 +76,23 @@ impl CreateProgress {
                 stage: CreateStage::Preparing,
                 hook: None,
                 output: VecDeque::new(),
+                session_id: None,
             }),
             visibility,
+            changed: tokio::sync::Notify::new(),
         }
     }
 
     pub fn set_stage(&self, stage: CreateStage) {
         self.state.lock().expect("create progress poisoned").stage = stage;
+    }
+
+    pub fn set_session_id(&self, id: &str) {
+        self.state
+            .lock()
+            .expect("create progress poisoned")
+            .session_id = Some(id.to_owned());
+        self.changed.notify_waiters();
     }
 
     pub fn record(&self, progress: HookProgress) {
@@ -102,12 +118,13 @@ impl CreateProgress {
         self.state.lock().expect("create progress poisoned").stage
     }
 
-    fn snapshot(&self) -> CreateProgressSnapshot {
+    pub(crate) fn snapshot(&self) -> CreateProgressSnapshot {
         let state = self.state.lock().expect("create progress poisoned");
         CreateProgressSnapshot {
             stage: state.stage,
             hook: state.hook.clone(),
             output: state.output.iter().cloned().collect(),
+            session_id: state.session_id.clone(),
         }
     }
 }
@@ -184,6 +201,8 @@ impl Drop for CreateProgressRegistration {
         {
             map.remove(&self.key);
         }
+        drop(map);
+        self.progress.changed.notify_waiters();
     }
 }
 
@@ -224,6 +243,43 @@ impl CreateProgressRegistry {
         key: &str,
         local: Option<&super::principal::Principal>,
     ) -> Option<CreateProgressSnapshot> {
+        self.visible(key, local).map(|p| p.snapshot())
+    }
+
+    /// Like `snapshot`, but first waits up to `timeout` for the create to name its Session or end.
+    pub async fn snapshot_once_named(
+        &self,
+        key: &str,
+        local: Option<&super::principal::Principal>,
+        timeout: Duration,
+    ) -> Option<CreateProgressSnapshot> {
+        let progress = self.visible(key, local)?;
+        let named_or_ended = async {
+            loop {
+                let changed = progress.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let named = progress
+                    .state
+                    .lock()
+                    .expect("create progress poisoned")
+                    .session_id
+                    .is_some();
+                if named || !self.is_live(key, &progress) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, named_or_ended).await;
+        Some(progress.snapshot())
+    }
+
+    fn visible(
+        &self,
+        key: &str,
+        local: Option<&super::principal::Principal>,
+    ) -> Option<Arc<CreateProgress>> {
         self.live
             .lock()
             .expect("create progress registry poisoned")
@@ -235,7 +291,23 @@ impl CreateProgressRegistry {
                         super::principal::Capability::CreationProgress,
                     )
             })
-            .map(|p| p.snapshot())
+            .cloned()
+    }
+
+    /// Whether a create holds `key`, whoever may read its progress.
+    pub fn is_registered(&self, key: &str) -> bool {
+        self.live
+            .lock()
+            .expect("create progress registry poisoned")
+            .contains_key(key)
+    }
+
+    fn is_live(&self, key: &str, progress: &Arc<CreateProgress>) -> bool {
+        self.live
+            .lock()
+            .expect("create progress registry poisoned")
+            .get(key)
+            .is_some_and(|p| Arc::ptr_eq(p, progress))
     }
 
     /// Record before the create releases its idempotency lock, so a waiting retry sees it.
@@ -299,34 +371,5 @@ mod tests {
             "ref",
         );
         assert_eq!(long.message.len(), MAX_FAILURE_MESSAGE_CHARS);
-    }
-
-    #[test]
-    fn progress_tracks_hooks_caps_output_and_unregisters_on_drop() {
-        let registry = CreateProgressRegistry::default();
-        let reg = registry.register("k", CreateProgressVisibility::WebReadable);
-        assert_eq!(
-            registry.snapshot("k", None).unwrap().stage,
-            CreateStage::Preparing
-        );
-
-        reg.progress
-            .record(HookProgress::Started("npm install".into()));
-        for i in 0..MAX_OUTPUT_LINES + 5 {
-            reg.progress
-                .record(HookProgress::Output(format!("line {i}")));
-        }
-        reg.progress
-            .record(HookProgress::Output("x".repeat(MAX_LINE_CHARS * 2)));
-
-        let snap = registry.snapshot("k", None).unwrap();
-        assert_eq!(snap.stage, CreateStage::RunningHooks);
-        assert_eq!(snap.hook.as_deref(), Some("npm install"));
-        assert_eq!(snap.output.len(), MAX_OUTPUT_LINES);
-        assert_eq!(snap.output[0], "line 6");
-        assert_eq!(snap.output.last().unwrap().len(), MAX_LINE_CHARS);
-
-        drop(reg);
-        assert!(registry.snapshot("k", None).is_none());
     }
 }

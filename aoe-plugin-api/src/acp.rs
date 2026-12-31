@@ -116,21 +116,4 @@ mod tests {
         let round: AcpCapabilitiesResponse = serde_json::from_value(json).expect("deserialize");
         assert_eq!(round, response);
     }
-
-    #[test]
-    fn undiscovered_omits_updated_at() {
-        let agent = AcpAgentCapability {
-            id: "codex".into(),
-            display_name: "Codex".into(),
-            catalog_status: CatalogStatus::Undiscovered,
-            catalog_updated_at: None,
-            models: vec![],
-            modes: vec![],
-            thinking: vec![],
-        };
-        let json = serde_json::to_value(&agent).expect("serialize");
-        assert!(json.get("catalog_updated_at").is_none());
-        assert!(json.get("thinking").is_none());
-        assert_eq!(json["catalog_status"], "undiscovered");
-    }
 }

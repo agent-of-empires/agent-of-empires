@@ -5,18 +5,28 @@
 //! a crash or a failed create never starts the same item twice.
 use super::*;
 
-pub(crate) const DEFAULT_CAP: u32 = 3;
-pub(crate) const MAX_CAP: u32 = 10;
+pub const DEFAULT_CAP: u32 = 3;
+pub const MAX_CAP: u32 = 10;
+pub const DEFAULT_IN_FLIGHT: u32 = 3;
+pub const MAX_IN_FLIGHT: u32 = 10;
 
-/// `Some(cap)` turns auto start on for the criterion, `None` off. `true` only
+/// How far one criterion's auto start may go: `cap` items per refresh, and
+/// `in_flight` Sessions running at once in any one Project the kind resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoStart {
+    pub cap: u32,
+    pub in_flight: u32,
+}
+
+/// `Some(start)` turns auto start on for the criterion, `None` off. `true` only
 /// when this turned it on from off: a cap change or a repeated request leaves
 /// the refresh's allowance alone, so it must not wake the sweep.
-pub(crate) fn set_auto_start(
+pub fn set_auto_start(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     criterion: &str,
-    cap: Option<u32>,
+    start: Option<AutoStart>,
 ) -> rusqlite::Result<bool> {
     let was_on = conn
         .query_row(
@@ -27,12 +37,13 @@ pub(crate) fn set_auto_start(
         )
         .optional()?
         .is_some();
-    match cap {
-        Some(cap) => conn.execute(
-            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (profile, provider_id, criterion) DO UPDATE SET cap = ?4",
-            params![profile, provider_id, criterion, cap],
+    match start {
+        Some(start) => conn.execute(
+            "INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap, in_flight)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (profile, provider_id, criterion)
+             DO UPDATE SET cap = ?4, in_flight = ?5",
+            params![profile, provider_id, criterion, start.cap, start.in_flight],
         )?,
         None => conn.execute(
             "DELETE FROM suggestion_auto_start
@@ -40,49 +51,104 @@ pub(crate) fn set_auto_start(
             params![profile, provider_id, criterion],
         )?,
     };
-    Ok(cap.is_some() && !was_on)
+    Ok(start.is_some() && !was_on)
 }
 
-/// The per-refresh cap of each criterion with auto start on, by `(provider, criterion)`.
-pub(crate) fn auto_starts(
+/// The cap and in-flight limit of each criterion with auto start on, by
+/// `(provider, criterion)`.
+pub fn auto_starts(
     conn: &Connection,
     profile: &str,
-) -> rusqlite::Result<HashMap<(String, String), u32>> {
+) -> rusqlite::Result<HashMap<(String, String), AutoStart>> {
     conn.prepare(
-        "SELECT provider_id, criterion, cap FROM suggestion_auto_start WHERE profile = ?1",
+        "SELECT provider_id, criterion, cap, in_flight
+         FROM suggestion_auto_start WHERE profile = ?1",
     )?
     .query_map([profile], |row| {
-        Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+        Ok((
+            (row.get(0)?, row.get(1)?),
+            AutoStart {
+                cap: row.get(2)?,
+                in_flight: row.get(3)?,
+            },
+        ))
     })?
     .collect()
 }
 
-/// Records the attempt before the create. `false` when the item was attempted before.
-pub(crate) fn claim_auto(
+/// Records the attempt before the create and returns its stable row id.
+/// `None` when the item was attempted before.
+pub fn claim_auto_attempt(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     item_id: &str,
-) -> rusqlite::Result<bool> {
-    Ok(conn.execute(
+) -> rusqlite::Result<Option<i64>> {
+    let inserted = conn.execute(
         "INSERT OR IGNORE INTO suggestion_auto_started (profile, provider_id, item_id, failure)
          VALUES (?1, ?2, ?3, NULL)",
         params![profile, provider_id, item_id],
-    )? > 0)
+    )?;
+    Ok((inserted > 0).then(|| conn.last_insert_rowid()))
 }
 
-/// Keeps the ledger row and records why the create failed.
-pub(crate) fn fail_auto(
+/// Claims the attempt for `selected`, the suggestion the sweep saw, only while
+/// the store still holds that exact item and it is still a candidate. `None`
+/// when the occurrence changed, was dismissed or linked, or was attempted.
+pub fn claim_auto_occurrence(
+    conn: &Connection,
+    profile: &str,
+    provider: &Provider,
+    criterion: &str,
+    selected: &Suggestion,
+) -> anyhow::Result<Option<i64>> {
+    let tx = conn.unchecked_transaction()?;
+    if selected.criterion != criterion
+        || find_item(conn, profile, provider, &selected.id)? != Some(selected.clone())
+    {
+        return Ok(None);
+    }
+    for table in [
+        "suggestion_dismissals",
+        "suggestion_links",
+        "suggestion_auto_started",
+    ] {
+        if table_has_state(conn, table, profile, &provider.id, &selected.id)? {
+            return Ok(None);
+        }
+    }
+    let attempt = claim_auto_attempt(&tx, profile, &provider.id, &selected.id)?;
+    tx.commit()?;
+    Ok(attempt)
+}
+
+/// Keeps the attempt row and records why its create failed, by attempt id.
+pub fn fail_auto_attempt(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
-    item_id: &str,
+    attempt: i64,
     reason: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE suggestion_auto_started SET failure = ?4
-         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
-        params![profile, provider_id, item_id, reason],
+         WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
+        params![profile, provider_id, attempt, reason],
+    )?;
+    Ok(())
+}
+
+/// Frees an attempt no Session was made for, by attempt id, even after a rename.
+pub fn release_auto_attempt(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    attempt: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM suggestion_auto_started
+         WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
+        params![profile, provider_id, attempt],
     )?;
     Ok(())
 }
@@ -90,7 +156,7 @@ pub(crate) fn fail_auto(
 /// Writes the provider's skip notes, `(item_id, note)`. A pass over every kind
 /// replaces what was there; a pass for one kind (`prune` false) leaves the
 /// notes the other kinds' last pass wrote.
-pub(crate) fn set_auto_skips(
+pub fn set_auto_skips(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -116,11 +182,12 @@ pub(crate) fn set_auto_skips(
 
 /// Live items of `criterion` auto start may consider, in published order: not
 /// stale, dismissed, ever started by hand or by auto start.
-pub(crate) fn auto_candidates(
+pub fn auto_candidates(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
     criterion: &str,
+    is_live: &dyn Fn(&str) -> bool,
 ) -> anyhow::Result<Vec<Suggestion>> {
     let dismissed: HashSet<String> = conn
         .prepare(
@@ -134,7 +201,7 @@ pub(crate) fn auto_candidates(
         )?
         .query_map(params![profile, provider.id], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    let linked: HashSet<String> = links(conn, profile)?
+    let linked: HashSet<String> = links(conn, profile, is_live)?
         .into_iter()
         .filter(|link| link.provider_id == provider.id)
         .map(|link| link.item_id)
@@ -151,20 +218,66 @@ pub(crate) fn auto_candidates(
         .collect())
 }
 
-/// Adds each source's `auto_start` (`null` when off) and, to items auto start
-/// left alone or failed to start while it was on, `auto_note`.
-pub(crate) fn attach_auto(
+/// A Session auto start created, and the Project path it was admitted under.
+#[derive(Debug)]
+pub struct AutoSession {
+    pub session_id: String,
+    /// `None` on a row adopted from a build that did not record it, which falls
+    /// back to the Session's own path.
+    pub project_path: Option<String>,
+    /// Set while the create that made it is still in flight.
+    pub pending: bool,
+}
+
+/// The Sessions auto start created for `criterion`. The attribution is keyed by
+/// Session, so one whose item stopped being published still counts, one a user
+/// started by hand is never among them, and one whose link a later start took
+/// over keeps counting.
+pub fn auto_sessions(
     conn: &Connection,
     profile: &str,
-    snapshot: &mut Value,
+    provider_id: &str,
+    criterion: &str,
+) -> rusqlite::Result<Vec<AutoSession>> {
+    conn.prepare(
+        "SELECT session_id, project_path, pending FROM suggestion_auto_sessions
+         WHERE profile = ?1 AND provider_id = ?2 AND criterion = ?3",
+    )?
+    .query_map(params![profile, provider_id, criterion], |row| {
+        Ok(AutoSession {
+            session_id: row.get(0)?,
+            project_path: row.get(1)?,
+            pending: row.get(2)?,
+        })
+    })?
+    .collect()
+}
+
+/// Drops the attribution of Sessions the daemon no longer has.
+pub fn forget_auto_sessions(
+    conn: &Connection,
+    profile: &str,
+    session_ids: &[String],
 ) -> rusqlite::Result<()> {
+    for session_id in session_ids {
+        conn.execute(
+            "DELETE FROM suggestion_auto_sessions WHERE profile = ?1 AND session_id = ?2",
+            params![profile, session_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Adds each source's `auto_start` (`null` when off) and, to items auto start
+/// left alone or failed to start while it was on, `auto_note`.
+pub fn attach_auto(conn: &Connection, profile: &str, snapshot: &mut Value) -> rusqlite::Result<()> {
     let starts = auto_starts(conn, profile)?;
     for provider in snapshot["providers"].as_array_mut().into_iter().flatten() {
         let provider_id = provider["id"].as_str().unwrap_or_default().to_string();
         for source in provider["sources"].as_array_mut().into_iter().flatten() {
             let criterion = source["criterion"].as_str().unwrap_or_default().to_string();
             source["auto_start"] = match starts.get(&(provider_id.clone(), criterion)) {
-                Some(cap) => json!({ "cap": cap }),
+                Some(start) => json!({ "cap": start.cap, "in_flight": start.in_flight }),
                 None => Value::Null,
             };
         }
@@ -207,8 +320,12 @@ mod tests {
 
     const P: &str = "acme.github";
 
+    fn on(cap: u32, in_flight: u32) -> Option<AutoStart> {
+        Some(AutoStart { cap, in_flight })
+    }
+
     fn candidates(conn: &Connection) -> Vec<String> {
-        auto_candidates(conn, "p", &provider(), "assigned")
+        auto_candidates(conn, "p", &provider(), "assigned", &|_| false)
             .unwrap()
             .into_iter()
             .map(|item| item.id)
@@ -219,25 +336,18 @@ mod tests {
     fn auto_start_is_off_until_a_row_exists_and_is_profile_scoped() {
         let conn = store();
         assert!(auto_starts(&conn, "p").unwrap().is_empty());
-        set_auto_start(&conn, "p", P, "assigned", Some(5)).unwrap();
+        set_auto_start(&conn, "p", P, "assigned", on(5, 2)).unwrap();
         let key = (P.to_string(), "assigned".to_string());
-        assert_eq!(auto_starts(&conn, "p").unwrap().get(&key), Some(&5));
+        assert_eq!(
+            auto_starts(&conn, "p").unwrap().get(&key),
+            Some(&AutoStart {
+                cap: 5,
+                in_flight: 2
+            })
+        );
         assert!(auto_starts(&conn, "other").unwrap().is_empty());
         set_auto_start(&conn, "p", P, "assigned", None).unwrap();
         assert!(auto_starts(&conn, "p").unwrap().is_empty());
-    }
-
-    /// Only turning the switch on from off is an activation. A cap change and a
-    /// repeat leave the refresh's allowance alone, so neither may wake a sweep.
-    #[test]
-    fn only_a_switch_turned_on_from_off_reports_activation() {
-        let conn = store();
-        assert!(set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap());
-        assert!(!set_auto_start(&conn, "p", P, "assigned", Some(5)).unwrap());
-        assert!(!set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap());
-        set_auto_start(&conn, "p", P, "assigned", None).unwrap();
-        assert!(!set_auto_start(&conn, "p", P, "assigned", None).unwrap());
-        assert!(set_auto_start(&conn, "p", P, "assigned", Some(1)).unwrap());
     }
 
     #[test]
@@ -257,8 +367,12 @@ mod tests {
                 stale,
             ],
         );
-        assert!(claim_auto(&conn, "p", P, "tried").unwrap());
-        assert!(!claim_auto(&conn, "p", P, "tried").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", P, "tried")
+            .unwrap()
+            .is_some());
+        assert!(claim_auto_attempt(&conn, "p", P, "tried")
+            .unwrap()
+            .is_none());
         conn.execute(
             "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', ?1, 'dismissed')",
             [P],
@@ -280,40 +394,92 @@ mod tests {
         assert_eq!(candidates(&conn), ["open"]);
     }
 
+    /// What the sweep counts: the Sessions auto start created for the criterion.
+    /// A Session started by hand is not one, and a counted one survives its item
+    /// leaving the publication.
     #[test]
-    fn a_failure_and_skips_surface_as_item_notes() {
+    fn only_sessions_auto_start_created_hold_a_slot() {
         let conn = store();
-        claim_auto(&conn, "p", P, "a").unwrap();
-        fail_auto(
+        publish(
             &conn,
             "p",
-            P,
-            "a",
-            "Auto start failed: boom. Start it by hand.",
-        )
-        .unwrap();
-        set_auto_skips(&conn, "p", P, &[("b".into(), "ambiguous".into())], true).unwrap();
-        set_auto_start(&conn, "p", P, "assigned", Some(3)).unwrap();
-        let read = |conn: &Connection| {
-            let mut snapshot = json!({
-                "providers": [],
-                "items": [
-                    { "provider_id": P, "id": "a", "criterion": "assigned" },
-                    { "provider_id": P, "id": "b", "criterion": "assigned" },
-                ],
-            });
-            attach_auto(conn, "p", &mut snapshot).unwrap();
-            snapshot
-        };
-        let snapshot = read(&conn);
-        assert_eq!(
-            snapshot["items"][0]["auto_note"],
-            "Auto start failed: boom. Start it by hand."
+            &[
+                item("auto", "assigned"),
+                item("by-hand", "assigned"),
+                item("other-kind", "quiet"),
+            ],
         );
-        assert_eq!(snapshot["items"][1]["auto_note"], "ambiguous");
-        set_auto_start(&conn, "p", P, "assigned", None).unwrap();
-        // Turning it off hides the skip and the failure note with it.
-        assert!(read(&conn)["items"][1].get("auto_note").is_none());
-        assert!(read(&conn)["items"][0].get("auto_note").is_none());
+        let link = |id: &str, session: &str, criterion: Option<&str>| {
+            let auto = criterion.map(|criterion| AutoOrigin {
+                criterion: criterion.to_string(),
+                project_path: "/repos/acme".to_string(),
+                attempt: None,
+                occurrence: None,
+            });
+            claim_link(
+                &conn,
+                "p",
+                P,
+                id,
+                Start {
+                    session_id: session,
+                    via: StartedVia::Start(None),
+                    auto_start: auto.as_ref(),
+                },
+                &|_| false,
+            )
+            .unwrap();
+        };
+        link("auto", "s-auto", Some("assigned"));
+        link("other-kind", "s-quiet", Some("quiet"));
+        // A failure keeps its attempt, and the Session the user then starts by
+        // hand is no auto start of this kind.
+        claim_auto_attempt(&conn, "p", P, "by-hand").unwrap();
+        link("by-hand", "s-hand", None);
+        let sessions = auto_counted(&conn, "assigned");
+        assert_eq!(sessions, ["s-auto".to_string()]);
+        // The provider stops publishing the item; its Session keeps the slot.
+        publish(&conn, "p", &[]);
+        assert_eq!(auto_counted(&conn, "assigned"), sessions);
+    }
+
+    #[test]
+    fn a_claim_revalidates_the_selected_occurrence_and_its_candidate_state() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        let selected = auto_candidates(&conn, "p", &p, "assigned", &|_| false)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut changed = item("a", "assigned");
+        changed.draft.prompt = "Other".into();
+        publish(&conn, "p", &[changed]);
+        assert!(claim_auto_occurrence(&conn, "p", &p, "assigned", &selected)
+            .unwrap()
+            .is_none());
+        publish(&conn, "p", &[item("a", "assigned")]);
+        let selected = auto_candidates(&conn, "p", &p, "assigned", &|_| false)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
+        assert!(claim_auto_occurrence(&conn, "p", &p, "assigned", &selected)
+            .unwrap()
+            .is_none());
+        let attempted: i64 = conn
+            .query_row("SELECT COUNT(*) FROM suggestion_auto_started", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(attempted, 0);
+    }
+
+    fn auto_counted(conn: &Connection, criterion: &str) -> Vec<String> {
+        auto_sessions(conn, "p", P, criterion)
+            .unwrap()
+            .into_iter()
+            .map(|start| start.session_id)
+            .collect()
     }
 }

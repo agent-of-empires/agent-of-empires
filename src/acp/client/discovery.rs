@@ -5,12 +5,12 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::cli::serve::daemon_pid;
+use crate::daemon::status::daemon_pid;
 use crate::daemon::{DaemonEndpoint, Source};
 
 /// Resolve the local dashboard origin without coupling the transport value to disk.
-pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
-    let dashboard_url = crate::cli::serve::read_serve_urls()
+pub fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
+    let dashboard_url = crate::daemon::serve_files::read_serve_urls()
         .into_iter()
         .next()
         .map(|entry| entry.url);
@@ -18,7 +18,7 @@ pub(crate) fn local_unix_endpoint(path: PathBuf) -> DaemonEndpoint {
 }
 
 /// Explicit TCP credentials require HTTPS or a direct loopback transport.
-pub(crate) fn resolved_passphrase(endpoint: &DaemonEndpoint) -> Option<String> {
+pub fn resolved_passphrase(endpoint: &DaemonEndpoint) -> Option<String> {
     if endpoint.unix_path().is_some() || !transport_is_safe_for_passphrase(&endpoint.base_url) {
         return None;
     }
@@ -59,7 +59,7 @@ fn transport_is_safe_for_passphrase(base_url: &str) -> bool {
 
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
-    #[error("no local daemon is running; start one with `aoe serve --core-only --daemon`")]
+    #[error("no local daemon is running; start one with `aoe serve --core-only`")]
     NoLocalDaemon,
     #[error("the local daemon socket path could not be resolved")]
     LocalPath,
@@ -86,6 +86,12 @@ pub fn discover_env() -> Option<DaemonEndpoint> {
     if url.is_empty() {
         return None;
     }
+    Some(remote_endpoint(url))
+}
+
+/// Select a remote endpoint from a validated URL or environment override.
+pub fn remote_endpoint(url: &str) -> DaemonEndpoint {
+    let url = url.trim();
     let token = env::var("AOE_DAEMON_TOKEN")
         .ok()
         .map(|token| token.trim().to_owned())
@@ -94,17 +100,13 @@ pub fn discover_env() -> Option<DaemonEndpoint> {
         .ok()
         .map(|url| url.trim().trim_end_matches('/').to_owned())
         .filter(|url| !url.is_empty());
-    Some(
-        // A `?token=` in the URL is stripped: the credential belongs in
-        // AOE_DAEMON_TOKEN, and a query would make the base URL unusable as
-        // a request target.
-        DaemonEndpoint::new(
-            trim_query(url).trim_end_matches('/').to_string(),
-            token,
-            Source::Env,
-        )
-        .with_dashboard_url(dashboard_url),
+    // A query would make the base URL unusable; credentials belong in AOE_DAEMON_TOKEN.
+    DaemonEndpoint::new(
+        trim_query(url).trim_end_matches('/').to_string(),
+        token,
+        Source::Env,
     )
+    .with_dashboard_url(dashboard_url)
 }
 
 pub fn discover_local() -> Result<DaemonEndpoint, DiscoveryError> {
@@ -131,32 +133,6 @@ fn trim_query(url: &str) -> &str {
 mod tests {
     use super::*;
     use serial_test::serial;
-
-    /// Local dashboard links use the published origin, not the API placeholder.
-    #[test]
-    #[serial]
-    fn local_daemon_separates_transport_from_the_dashboard_origin() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let core_only = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
-        assert!(
-            core_only.dashboard_url().is_none(),
-            "a core-only daemon serves no dashboard to navigate to"
-        );
-
-        let app_dir = crate::session::get_app_dir().expect("app dir");
-        std::fs::write(
-            app_dir.join("serve.url"),
-            "http://127.0.0.1:7777/?token=secret\nlocalhost\thttp://127.0.0.1:7777/\n",
-        )
-        .expect("publish the web daemon URL");
-        let web = local_unix_endpoint(PathBuf::from("/tmp/aoe.sock"));
-        assert_eq!(
-            web.dashboard_url(),
-            Some("http://127.0.0.1:7777/?token=secret")
-        );
-    }
 
     #[test]
     #[serial]

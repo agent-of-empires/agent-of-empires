@@ -25,9 +25,11 @@ import { StatusGlyph } from "../StatusGlyph";
 import { Tooltip } from "../Tooltip";
 import { useContextMenu } from "../useContextMenu";
 import { GroupExpandToggle, RowSubRows, RowTrailingBadges } from "./RowBadges";
+import { subagentSummaryId } from "./format";
 import { NAV_ITEM, onSidebarArrowKey } from "./keyboardNav";
 import { SessionActionsMenu, type SessionActionHandlers, type SessionMenuState } from "./SessionActions";
 import { useSessionRowModel } from "./useSessionRowModel";
+import type { SubagentGroup } from "./rowModel";
 import type { ClickModifiers, RowActivate, RowBulkApi, RowContextScope } from "./types";
 import { useLongPress } from "./useLongPress";
 import { isImeComposing } from "../../lib/ime";
@@ -35,6 +37,7 @@ import { isImeComposing } from "../../lib/ime";
 // A sibling row always navigates and never consults the group's selection.
 const NAVIGATE_ONLY: ClickModifiers = { metaKey: false, ctrlKey: false, shiftKey: false };
 const SINGLE_SCOPE: RowContextScope = { kind: "single" };
+const NO_SUBAGENT_GROUPS: SubagentGroup[] = [];
 
 export interface SessionRowProps extends SessionActionHandlers {
   /** Identity of this rendered row; a workspace split across buckets has one per bucket. */
@@ -62,6 +65,10 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const { model, setNotify } = useSessionRowModel(workspace, props.optimistic, isActive, props);
   const { label, sessionId, isDeleting, navigationSession } = model;
   const [expanded, setExpanded] = useState(false);
+  // A row down to one session has no toggle, so an `expanded` left from two sessions must not hide anything.
+  const shownExpanded = expanded && workspace.sessions.length > 1;
+  // Expanded, each session's own row lists its subagents.
+  const subagentGroups = shownExpanded ? NO_SUBAGENT_GROUPS : model.subagentGroups;
   const siblingBulkApi = useMemo<RowBulkApi>(() => ({ ...bulkApi, prepareScope: () => SINGLE_SCOPE }), [bulkApi]);
   const activateSibling = useCallback<RowActivate>(
     (_siblingId, _e, siblingSessionId) => onActivate(workspace.id, NAVIGATE_ONLY, siblingSessionId),
@@ -107,13 +114,6 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       );
     }
   };
-  // Focus can stay on the row or its ⋯ while the menu is open; Escape there closes it too.
-  const closeOnEscape = (e: KeyboardEvent) => {
-    if (e.key !== "Escape" || !menu) return false;
-    e.preventDefault();
-    closeMenu();
-    return true;
-  };
   // Shift+F10 or the Menu key on the row or its ⋯; handled on keydown so no contextmenu event follows.
   const openOnMenuKey = (e: KeyboardEvent<HTMLElement>) => {
     if (!sessionId || isDeleting || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return false;
@@ -123,7 +123,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     return true;
   };
   const onRowKeyDown = (e: KeyboardEvent<HTMLAnchorElement>) => {
-    if (openOnMenuKey(e) || closeOnEscape(e)) return;
+    if (openOnMenuKey(e)) return;
     onSidebarArrowKey(e);
   };
   // The ⋯ sits beside the row link, not in it, so it takes the row's right-click too.
@@ -174,7 +174,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             if (e.key === "Escape") setRenaming(false);
           }}
           data-testid="sidebar-rename-input"
-          className="w-full bg-surface-900 border border-brand-600 rounded px-2 py-1 text-[17px] md:text-[14px] font-mono text-text-primary focus:outline-none"
+          className="w-full bg-surface-900 border border-brand-600 rounded px-2 py-1 text-[17px] md:text-body font-mono text-text-primary focus:outline-none"
         />
       </div>
     );
@@ -183,12 +183,12 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const attention = model.needsAttention && !model.showUnreadGlyph;
   // Not gated on `attention`: an unread fresh-Idle Session shown first must not hide a Waiting one behind it.
   const waiting = model.hasWaiting;
-  // Only when the tint, weight and spoken hint carry it do the phone line and glyph leave it out.
+  // Only when the row says so in words does the glyph leave it out.
   const statusWaiting = waiting && attention && model.status === "Waiting";
   const labelTone = model.showUnreadGlyph
-    ? "text-status-unread font-semibold"
+    ? "text-status-unread-text font-semibold"
     : waiting
-      ? "text-status-waiting"
+      ? "text-status-waiting-text"
       : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
         ? model.textClass
         : isActive
@@ -206,11 +206,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const errorLine = tooltip.detail;
   // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
   const phoneStatusLine = [
-    statusWaiting
-      ? null
-      : attention
-        ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
-        : model.status,
+    attention ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1) : model.status,
+    model.unusedDays != null ? `unused for ${model.unusedDays} days` : null,
     model.branchLabel,
   ]
     .filter(Boolean)
@@ -231,11 +228,19 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           aria-current={isActive && sessionPath === window.location.pathname ? "page" : undefined}
           data-active-session-row={isActive || undefined}
           data-testid="sidebar-session-row"
-          aria-describedby={glyphTip ? glyphTipId : undefined}
+          aria-describedby={
+            [
+              glyphTip ? glyphTipId : null,
+              !compact && subagentGroups.length > 0 && model.firstSession
+                ? subagentSummaryId(model.firstSession.id)
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" ") || undefined
+          }
           draggable={false}
           {...{ [NAV_ITEM]: "" }}
           onKeyDown={onRowKeyDown}
-          data-owns-escape={menu ? "open" : undefined}
           aria-keyshortcuts={sessionId ? "Shift+F10" : undefined}
           onFocus={(e) => {
             if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) setGlyphTip("focus");
@@ -256,57 +261,61 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           } ${sessionRowChromeClass(isActive, isSelected, waiting)} ${isDeleting ? "opacity-50 pointer-events-none" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
         >
           {isSelected && <span className="sr-only">Selected</span>}
-          <div className="flex items-center gap-2">
-            <Tooltip
-              text={tooltip.text}
-              detail={
-                // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
-                // and Error already say it in the glyph's meaning, so only other attention adds a line.
-                [
-                  errorLine,
-                  // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
-                  // and the reason still has to show.
-                  model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
-                    ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
-                    : null,
-                  glyphTip === "focus" ? "Press Enter to open" : null,
-                ]
-                  .filter(Boolean)
-                  .join(" \u00b7 ") || undefined
-              }
-              id={glyphTipId}
-              open={glyphTip !== null}
-              // A recorded error's first line can be a long path or token.
-              multiline={errorLine !== null}
-              bubbleClassName={errorLine !== null ? "break-words" : ""}
-            >
-              <span
-                className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
-                  attention ? "motion-safe:animate-pulse font-semibold" : ""
-                }`}
-                data-attention={attention ? "true" : undefined}
-                data-testid="sidebar-status-glyph"
-                aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
-                aria-hidden={statusWaiting || undefined}
-                aria-describedby={errorLine ? errorLineId : undefined}
-                // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
-                onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
-                onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+          <div className="flex items-start gap-2">
+            {/* One title line high (the zero-width ::before takes the title's font), so the glyph stays beside the
+                title however many lines the row grows below it. */}
+            <span className="flex shrink-0 items-center self-start text-[17px] md:text-body before:content-['\200b']">
+              <Tooltip
+                text={tooltip.text}
+                detail={
+                  // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
+                  // and Error already say it in the glyph's meaning, so only other attention adds a line.
+                  [
+                    errorLine,
+                    // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
+                    // and the reason still has to show.
+                    model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
+                      ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+                      : null,
+                    glyphTip === "focus" ? "Press Enter to open" : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" \u00b7 ") || undefined
+                }
+                id={glyphTipId}
+                open={glyphTip !== null}
+                // A recorded error's first line can be a long path or token.
+                multiline={errorLine !== null}
+                bubbleClassName={errorLine !== null ? "break-words" : ""}
               >
-                {model.showUnreadGlyph ? (
-                  <span aria-label="Unread" data-testid="sidebar-unread-dot">
-                    ●
-                  </span>
-                ) : (
-                  <StatusGlyph
-                    status={model.status}
-                    createdAt={model.createdAt}
-                    idleEnteredAt={model.idleEnteredAt}
-                    dormant={model.dormant}
-                  />
-                )}
-              </span>
-            </Tooltip>
+                <span
+                  className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
+                    attention ? "motion-safe:animate-pulse font-semibold" : ""
+                  }`}
+                  data-attention={attention ? "true" : undefined}
+                  data-testid="sidebar-status-glyph"
+                  aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
+                  aria-hidden={statusWaiting || undefined}
+                  aria-describedby={errorLine ? errorLineId : undefined}
+                  // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
+                  onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
+                  onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+                >
+                  {model.showUnreadGlyph ? (
+                    <span aria-label="Unread" data-testid="sidebar-unread-dot">
+                      ●
+                    </span>
+                  ) : (
+                    <StatusGlyph
+                      status={model.status}
+                      createdAt={model.createdAt}
+                      idleEnteredAt={model.idleEnteredAt}
+                      dormant={model.dormant}
+                    />
+                  )}
+                </span>
+              </Tooltip>
+            </span>
             {errorLine && (
               <span id={errorLineId} hidden>
                 {errorLine}
@@ -314,7 +323,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             )}
             <div className="min-w-0 flex-1">
               <span
-                className={`flex items-center gap-1.5 text-[17px] md:text-[14px] ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
+                className={`flex items-center gap-1.5 text-[17px] md:text-body ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
               >
                 {!compact && model.effectivePinned && (
                   <Tooltip text={meaningText(MARK_MEANING.pinned)}>
@@ -330,7 +339,10 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                 <span className="truncate" title={label}>
                   {label}
                 </span>
-                {waiting && <span className="sr-only">, waiting for you</span>}
+                {/* A phone's second line says it too, unless another of its Sessions is the one waiting. */}
+                {waiting && (
+                  <span className={`sr-only ${statusWaiting ? "max-md:hidden" : ""}`}>, waiting for you</span>
+                )}
                 {!compact && <RowTrailingBadges workspace={workspace} model={model} />}
                 {!compact && (
                   <GroupExpandToggle
@@ -343,12 +355,12 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               {!compact && phoneStatusLine && (
                 <span
                   data-testid="sidebar-row-status-line"
-                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-dim"
+                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-secondary"
                 >
                   {phoneStatusLine}
                 </span>
               )}
-              {!compact && <RowSubRows first={model.firstSession} />}
+              {!compact && <RowSubRows first={model.firstSession} subagentGroups={subagentGroups} />}
             </div>
           </div>
         </a>
@@ -360,7 +372,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             aria-expanded={!!menu}
             data-owns-escape
             aria-keyshortcuts="Shift+F10"
-            onKeyDown={(e) => openOnMenuKey(e) || closeOnEscape(e)}
+            onKeyDown={openOnMenuKey}
             onContextMenu={onRowContextMenu}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
@@ -390,7 +402,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
         onRename={startRename}
         bulkApi={bulkApi}
       />
-      {expanded && !compact && workspace.sessions.length > 1 && (
+      {shownExpanded && !compact && (
         // The guide line is what reads as "these rows belong to the header above"; indentation
         // alone is too subtle a shift to carry that on its own.
         <div className="ml-4 border-l border-surface-700/50" data-testid="sidebar-expanded-sessions">

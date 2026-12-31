@@ -3,10 +3,21 @@
 use anyhow::{Context, Result};
 use clap::Subcommand;
 
+use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::AgentRegistry;
+use crate::acp::command_lookup::{
+    command_present, command_present_with, find_in_path, pinned_adapter_block,
+};
+use crate::acp::event_store::store_bytes;
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
+use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
+use crate::acp::version_probe::{core_pins, AcpLaunches, CorePins, PathLaunch};
 use crate::agents::registry_lifecycle;
+use crate::daemon::{
+    DaemonClientError, PruneHistoryBody, PruneHistoryOutcome, PruneHistoryPlan, PruneHistoryResult,
+};
+use crate::migrations::progress::format_bytes;
 
 #[derive(Subcommand)]
 pub enum AcpCommands {
@@ -16,27 +27,23 @@ pub enum AcpCommands {
         /// Emit machine-readable JSON instead of a human report.
         #[arg(long)]
         json: bool,
-        /// Attempt safe remediations: download the bundled Node runtime if
-        /// none is present, then install the pinned npm ACP adapter into the
-        /// data dir with that Node's own npm (no global install, no sudo).
-        /// Installs claude-agent-acp by default; each adapter is a separate
-        /// several-hundred-MB tree, so pick others with --adapter.
+        /// Install ACP adapters now rather than at a Session's first start,
+        /// downloading Node if none fits (no global install, no sudo).
+        /// Installs every declared adapter, including each plugin's own;
+        /// pick others with --adapter.
         #[arg(long)]
         fix: bool,
-        /// Adapter to install with --fix (repeatable). Defaults to
-        /// claude-agent-acp.
-        #[arg(
-            long,
-            requires = "fix",
-            value_parser = clap::builder::PossibleValuesParser::new(bundled_adapter_names())
-        )]
+        /// Agent id, adapter binary, `@aoe:<binary>` for aoe's pinned copy, or
+        /// `<plugin_id>:<agent_id>` for one plugin's agent (repeatable). Defaults to
+        /// every declared adapter.
+        #[arg(long, requires = "fix")]
         adapter: Vec<String>,
-        /// Install every pinned adapter with --fix instead of just the
-        /// default one.
+        /// Install every pinned adapter aoe bundles with --fix, whether or
+        /// not an agent uses it, plus every plugin-declared one.
         #[arg(long, requires = "fix", conflicts_with = "adapter")]
         all_adapters: bool,
     },
-    /// List configured agents (claude-code, aoe-agent, etc.).
+    /// List configured agents (claude, pi, etc.).
     Agents,
     /// Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per
     /// line) against the `_meta.aoe` primitive contract. Exits 1 on any
@@ -51,6 +58,20 @@ pub enum AcpCommands {
         #[arg(long)]
         require_hello: bool,
     },
+    /// Delete structured view history recorded before a date in every profile, then
+    /// shrink the file.
+    /// Each session keeps its last two turns and at least its last 1,000 events. A session
+    /// AoE never ran a turn in, such as an import, keeps everything.
+    Prune {
+        /// Delete events recorded before local midnight starting this date (YYYY-MM-DD).
+        /// It goes by when AoE recorded an event, so an imported conversation counts
+        /// from its import.
+        #[arg(long, value_name = "DATE")]
+        before: String,
+        /// Delete without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Internal: trap for `aoe acp ps`, removed in favour of the unified
     /// `aoe ps --acp`. Redirects rather than 404ing on an unknown subcommand.
     /// Hidden from help.
@@ -64,7 +85,13 @@ pub enum AcpCommands {
     /// Stop an agent worker and settle its owned native processes.
     /// Unlike `aoe serve --stop`, this ends the worker rather than detaching.
     Stop {
-        /// Session id to stop. Mutually exclusive with `--all`.
+        /// Exact Session id. Stops through the Daemon, with no local fallback.
+        /// Refuses if the Daemon cannot verify and take ownership of the exact worker.
+        /// The stop continues if the CLI disconnects, but forced Daemon exit can interrupt it.
+        /// Renaming or deleting the worker's profile waits while the stop settles.
+        /// A profile request can time out after 15 seconds and still run later on the Daemon.
+        /// Check its outcome before retrying.
+        /// Mutually exclusive with `--all`.
         session: Option<String>,
         /// Stop every running agent worker.
         #[arg(long, conflicts_with = "session")]
@@ -93,9 +120,9 @@ pub enum AcpCommands {
         )]
         confirm_worker_stopped: bool,
     },
-    /// SIGKILL the runner, then settle its native workers.
+    /// Stop a Worker without a grace period through the selected Daemon.
     Kill {
-        /// Session id to kill.
+        /// Exact Session ID. Marks the Session Stopped and drops prompts still queued in the Worker.
         session: String,
     },
     /// Tail the runner's log file for an agent session.
@@ -255,15 +282,16 @@ pub enum AcpCommands {
 }
 
 #[tracing::instrument(target = "cli.acp", skip_all)]
-pub async fn run(command: AcpCommands) -> Result<()> {
+pub async fn run(profile: &str, command: AcpCommands) -> Result<()> {
     match command {
         AcpCommands::Doctor {
             json,
             fix,
             adapter,
             all_adapters,
-        } => doctor(json, fix, adapter, all_adapters).await,
+        } => doctor(profile, json, fix, adapter, all_adapters).await,
         AcpCommands::Agents => agents(),
+        AcpCommands::Prune { before, yes } => prune(&before, yes).await,
         AcpCommands::LintStream {
             path,
             json,
@@ -274,13 +302,17 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             session,
             all,
             timeout_secs,
-        } => stop(session, all, timeout_secs).await,
+        } => match (session, all) {
+            (Some(id), false) => shut_down_worker(&id, WorkerShutdown::Stop { timeout_secs }).await,
+            (None, true) => stop_all_from_cli(timeout_secs).await,
+            _ => anyhow::bail!("aoe acp stop requires <session> or --all"),
+        },
         AcpCommands::Recover {
             session,
             confirm_prime_stopped,
             confirm_worker_stopped,
         } => recover(&session, confirm_prime_stopped, confirm_worker_stopped),
-        AcpCommands::Kill { session } => kill_now(&session).await,
+        AcpCommands::Kill { session } => shut_down_worker(&session, WorkerShutdown::Kill).await,
         AcpCommands::Logs { session, follow } => logs(session, follow),
         AcpCommands::Restart { session } => restart(&session).await,
         AcpCommands::History {
@@ -322,11 +354,165 @@ pub async fn run(command: AcpCommands) -> Result<()> {
     }
 }
 
+/// Epoch milliseconds of the local midnight that starts `date`, in the zone of `now`.
+fn prune_before_ms(date: &str, now: &jiff::ZonedDateTime) -> Result<i64> {
+    let midnight = jiff::civil::Date::strptime("%Y-%m-%d", date)
+        .and_then(|day| day.to_zoned_datetime(now.time_zone().clone()))
+        .map_err(|_| {
+            anyhow::anyhow!("`{date}` is not a date. Use YYYY-MM-DD, for example 2026-01-31.")
+        })?;
+    anyhow::ensure!(
+        midnight.timestamp() <= now.timestamp(),
+        "{date} is in the future. Pick today or an earlier date."
+    );
+    Ok(midnight.timestamp().as_millisecond())
+}
+
+async fn prune(before: &str, yes: bool) -> Result<()> {
+    let before_ms = prune_before_ms(before, &jiff::ZonedDateTime::now())?;
+    let (daemon, info) =
+        super::maintenance_daemon("history pruning", |info| info.cli_acp_prune).await?;
+    let body = PruneHistoryBody { before_ms };
+    eprintln!("Checking the stored history...");
+    let plan = daemon
+        .plan_prune_history(&body, &info.epoch)
+        .await
+        .map_err(prune_plan_error)?;
+    let Some((warning, question)) = prune_question(&plan, before) else {
+        println!("There is nothing to delete before {before}.");
+        return Ok(());
+    };
+    println!("{warning}");
+    if !yes
+        && !super::plugin::confirm(
+            question,
+            "Nothing was deleted. AoE can't ask here because this is not a terminal; re-run with --yes to go ahead.",
+        )?
+    {
+        println!("Nothing was deleted.");
+        return Ok(());
+    }
+    eprintln!("Working. A large file can take a few minutes.");
+    let outcome = daemon
+        .apply_prune_history(&body, &info.epoch)
+        .await
+        .map_err(prune_apply_error)?;
+    report_prune(&outcome)
+}
+
+fn counted(count: u64, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    let digits = count.to_string();
+    let groups: Vec<&str> = digits
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|group| std::str::from_utf8(group).expect("ASCII digits"))
+        .collect();
+    format!("{} {noun}{plural}", groups.join(","))
+}
+
+/// Above what the write-ahead log of a healthy store may hold.
+const WORTH_SHRINKING: u64 = 32 * 1024 * 1024;
+
+fn prune_question(plan: &PruneHistoryPlan, before: &str) -> Option<(String, &'static str)> {
+    let size = format_bytes(plan.store_bytes);
+    if plan.events > 0 {
+        let warning = format!(
+            "This deletes about {} in {}, recorded before {before}, across every profile.\n\
+             Each session keeps its last two turns and at least its last 1,000 events.\n\
+             The history file is {size} now. This can't be undone.\n\
+             AoE may pause for every session while the file shrinks.",
+            counted(plan.events, "event"),
+            counted(plan.sessions, "session"),
+        );
+        return Some((warning, "Delete this history?"));
+    }
+    if plan.unused_bytes < WORTH_SHRINKING {
+        return None;
+    }
+    let warning = format!(
+        "There is no history to delete before {before}, but the history file can shrink by about {}.\n\
+         It is {size} now. AoE may pause for every session while it shrinks.",
+        format_bytes(plan.unused_bytes),
+    );
+    Some((warning, "Shrink the file?"))
+}
+
+fn report_prune(outcome: &PruneHistoryOutcome) -> Result<()> {
+    let events = counted(outcome.events, "event");
+    let deleted = match outcome.events {
+        0 => String::new(),
+        _ => format!(
+            "Deleted {events} from {}. ",
+            counted(outcome.sessions, "session")
+        ),
+    };
+    match outcome.result {
+        PruneHistoryResult::Shrunk => {
+            println!(
+                "{deleted}The history file went from {} to {}.",
+                format_bytes(outcome.bytes_before),
+                format_bytes(outcome.bytes_after),
+            );
+            Ok(())
+        }
+        PruneHistoryResult::NotShrunk => anyhow::bail!(
+            "{deleted}The history file could not be shrunk. There may not be enough free disk space, or something is still reading it. Run the command again."
+        ),
+        PruneHistoryResult::DeleteFailed => anyhow::bail!(
+            "Deleted {events}, then stopped on an error. The rest is untouched, and running the command again is safe. See the Daemon's log for the cause."
+        ),
+    }
+}
+
+fn prune_plan_error(error: DaemonClientError) -> anyhow::Error {
+    let failed = match &error {
+        DaemonClientError::Timeout => true,
+        DaemonClientError::Status { status, .. } => status.is_server_error(),
+        _ => false,
+    };
+    if failed {
+        anyhow::anyhow!(
+            "AoE could not check how much history can be deleted. Nothing was deleted. Check the Daemon's log, then run the command again."
+        )
+    } else {
+        super::maintenance_preview_error(error)
+    }
+}
+
+fn prune_apply_error(error: DaemonClientError) -> anyhow::Error {
+    if super::maintenance_outcome_uncertain(&error) {
+        return anyhow::anyhow!("{}", super::terminal_text(&error.to_string())).context(
+            "The result is unknown: history may or may not have been deleted. Running the command again is safe.",
+        );
+    }
+    super::maintenance_apply_error(error)
+}
+
 #[derive(Debug, serde::Serialize)]
 struct DoctorReport {
     node: NodeStatus,
     agents: Vec<AgentDoctorEntry>,
+    plugin_adapters: Vec<PluginAdapterEntry>,
+    event_store: EventStoreSize,
     overall: &'static str,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct EventStoreSize {
+    bytes: u64,
+    large: bool,
+}
+
+const LARGE_EVENT_STORE: u64 = 1024 * 1024 * 1024;
+
+fn event_store_size(app_dir: Option<&std::path::Path>) -> EventStoreSize {
+    let bytes = app_dir.map_or(0, |dir| store_bytes(&dir.join("acp_events.db")));
+    EventStoreSize {
+        bytes,
+        large: bytes >= LARGE_EVENT_STORE,
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -338,261 +524,494 @@ struct NodeStatus {
 }
 
 #[derive(Debug, serde::Serialize)]
+struct PluginAdapterEntry {
+    plugin_id: String,
+    binary: String,
+    installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_command: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
 struct AgentDoctorEntry {
     name: String,
+    source: String,
     command_present: bool,
     description: String,
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     lifecycle: crate::agents::AgentLifecycle,
     #[serde(skip_serializing_if = "Option::is_none")]
     version_issue: Option<AgentVersionIssue>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    maybe_too_old: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct AgentVersionIssue {
     reason: String,
-    install_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_command: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DoctorFixAction {
-    PrintHint { reason: String },
-    Skip,
+fn path_install_hint(command: &str) -> Option<&'static str> {
+    install_hint_for(command.split('/').next_back().unwrap_or(command))
 }
 
-fn doctor_fix_action(
-    gate: Option<crate::acp::agent_compat::VersionGate>,
-    probe: &crate::acp::version_probe::ProbeStatus,
-) -> DoctorFixAction {
-    use crate::acp::version_probe::ProbeStatus;
-    let is_gated = gate.is_some();
-
-    match probe {
-        ProbeStatus::Missing if is_gated => DoctorFixAction::PrintHint {
-            reason: "not found on PATH".to_string(),
-        },
-        ProbeStatus::Missing => DoctorFixAction::Skip,
-        ProbeStatus::Version { parsed, .. } => {
-            let Some(gate) = gate else {
-                return DoctorFixAction::Skip;
-            };
-            let Ok(min) = semver::Version::parse(gate.min_version) else {
-                return DoctorFixAction::Skip;
-            };
-            if parsed >= &min {
-                return DoctorFixAction::Skip;
-            }
-            DoctorFixAction::PrintHint {
-                reason: format!("installed {parsed}; requires >={}", gate.min_version),
-            }
-        }
-        ProbeStatus::Unparseable { raw } if is_gated => DoctorFixAction::PrintHint {
-            reason: format!("reported an unparseable version `{raw}`"),
-        },
-        ProbeStatus::Failed { message } if is_gated => DoctorFixAction::PrintHint {
-            reason: format!("version probe failed: {message}"),
-        },
-        ProbeStatus::TimedOut if is_gated => DoctorFixAction::PrintHint {
-            reason: "version probe timed out".to_string(),
-        },
-        ProbeStatus::Unparseable { .. } | ProbeStatus::Failed { .. } | ProbeStatus::TimedOut => {
-            DoctorFixAction::Skip
+/// The lowest version a session accepts for `row`, and the plugin that declared it.
+fn required_version(row: &ResolvedAcpAgent) -> Option<(semver::Version, Option<&str>)> {
+    let declared = row
+        .proxy
+        .as_ref()
+        .and_then(|proxy| Some((&proxy.plugin_id, proxy.adapter.as_ref()?)));
+    match declared {
+        Some((plugin, compat)) => Some((compat.min_version.clone()?, Some(plugin))),
+        None => {
+            let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&row.spec.command);
+            Some((expected.min_version()?, None))
         }
     }
 }
 
-fn skip_gate_check(binary: &str, on_path: bool) -> bool {
-    !on_path && crate::acp::adapters::is_bundled(binary)
+/// Whether the plugin's declared minimum may be for a program its arguments pick, as in
+/// `npx <package>`, and not for the command itself.
+fn args_may_pick_adapter(row: &ResolvedAcpAgent) -> bool {
+    !row.spec.args.is_empty()
+        && row.proxy.as_ref().is_some_and(|proxy| {
+            let bundled_args = proxy.bundled.as_ref().map(|bundled| &bundled.args);
+            proxy.adapter.is_some() && bundled_args != Some(&row.spec.args)
+        })
 }
 
-fn doctor_version_issue(
-    gate: &crate::acp::agent_compat::VersionGate,
-    probe: &crate::acp::version_probe::ProbeStatus,
-    bundle_ok: bool,
-) -> Option<AgentVersionIssue> {
-    use crate::acp::version_probe::ProbeStatus;
-    if matches!(probe, ProbeStatus::Missing) {
+/// The version a session runs of `adapter`, unknown for one of aoe's not in `core_pins`.
+fn pinned_version(
+    adapter: &crate::acp::adapters::AdapterRef,
+    core_pins: &CorePins,
+) -> Option<semver::Version> {
+    use crate::acp::adapters::AdapterRef;
+    match adapter {
+        AdapterRef::Plugin(a) => semver::Version::parse(&a.upstream_pin).ok(),
+        AdapterRef::Core(binary) => core_pins.get(*binary).cloned(),
+    }
+}
+
+/// Whether `config` gives every session variables the version probe doesn't use, so the
+/// session may run another copy.
+fn config_may_change_copy(config: &crate::session::Config) -> bool {
+    config.session.inherit_host_environment
+        || !config.host_hooks.before_session.is_empty()
+        || !config.environment.is_empty()
+}
+
+/// What this host's running Daemon launches: `None` without a Daemon, empty when it doesn't
+/// answer or predates the route.
+async fn daemon_launches() -> Option<AcpLaunches> {
+    use crate::daemon::status::{daemon_status, DaemonStatus};
+    if matches!(daemon_status(), DaemonStatus::Absent) {
         return None;
     }
-    match doctor_fix_action(Some(*gate), probe) {
-        DoctorFixAction::Skip => None,
-        DoctorFixAction::PrintHint { reason } => {
-            let bundle_backs_spawn = match probe {
-                ProbeStatus::Version { stdout_raw, .. } => semver::Version::parse(gate.min_version)
-                    .is_ok_and(|min| {
-                        crate::acp::version_probe::whitespace_token_below_floor(stdout_raw, min)
-                    }),
-                _ => false,
-            };
-            if bundle_ok && bundle_backs_spawn {
-                return None;
-            }
-            Some(AgentVersionIssue {
-                reason,
-                install_command: gate.install_command.to_string(),
-            })
-        }
-    }
-}
-
-fn bundled_copy_installed(binary: &str) -> bool {
-    crate::session::get_app_dir().is_ok_and(|app_dir| bundled_copy_usable(&app_dir, binary))
-}
-
-fn bundled_copy_usable(app_dir: &std::path::Path, binary: &str) -> bool {
-    crate::acp::adapters::bundled_adapter_bin(app_dir, binary).is_some()
-        && !crate::acp::adapters::installed_copy_is_stale(app_dir, binary)
-        && crate::acp::adapters::runtime_too_old_for(app_dir, binary).is_none()
-}
-
-async fn run_doctor_version_issue(
-    gate: &crate::acp::agent_compat::VersionGate,
-) -> Option<AgentVersionIssue> {
-    let on_path = find_in_path(gate.binary).is_some();
-    let bundle_installed = bundled_copy_installed(gate.binary);
-    if !on_path && !bundle_installed {
-        return None;
-    }
-
-    if !on_path {
-        let strict = bundled_copy_strict_version(gate.binary).await;
-        let min = semver::Version::parse(gate.min_version);
-        if strict
-            .as_ref()
-            .is_some_and(|found| min.as_ref().is_ok_and(|min| found >= min))
-        {
-            return None;
-        }
-        let reason = match (strict, min) {
-            (Some(found), Ok(min)) => {
-                format!("installed {found} (aoe's pinned copy); requires >={min}")
-            }
-            (_, _) => {
-                format!(
-                    "the bundled copy did not report a usable version; requires >={}",
-                    gate.min_version
-                )
-            }
-        };
-        return Some(AgentVersionIssue {
-            reason,
-            install_command: gate.install_command.to_string(),
-        });
-    }
-
-    let probe = crate::acp::version_probe::probe_binary_version(gate.binary).await;
-    let bundle_ok = bundle_installed && bundled_copy_meets_floor(gate).await;
-    doctor_version_issue(gate, &probe, bundle_ok)
-}
-
-async fn bundled_copy_strict_version(binary: &str) -> Option<semver::Version> {
-    let app_dir = crate::session::get_app_dir().ok()?;
-    let path = crate::acp::adapters::bundled_adapter_bin(&app_dir, binary)?;
-    match crate::acp::version_probe::probe_path_version(&path).await {
-        crate::acp::version_probe::ProbeStatus::Version { stdout_raw, .. } => {
-            crate::acp::version_probe::whitespace_token_semver(&stdout_raw)
-        }
-        _ => None,
-    }
-}
-
-async fn bundled_copy_meets_floor(gate: &crate::acp::agent_compat::VersionGate) -> bool {
-    let found = bundled_copy_strict_version(gate.binary).await;
-    semver::Version::parse(gate.min_version).is_ok_and(|min| found.is_some_and(|v| v >= min))
-}
-
-async fn run_doctor_fix_action(binary: &str) {
-    let gate = crate::acp::agent_compat::version_gate_for(
-        crate::acp::agent_compat::ExpectedAgent::from_command(binary),
-    );
-    let probe = crate::acp::version_probe::probe_binary_version(binary).await;
-    match doctor_fix_action(gate, &probe) {
-        DoctorFixAction::PrintHint { reason } => {
-            let hint = install_hint_for(binary).unwrap_or("(see project docs)");
-            let bundle_installed = bundled_copy_installed(binary);
-            if crate::acp::adapters::is_bundled(binary) && !bundle_installed {
-                println!(
-                    "{binary}: {reason}. That copy is on your PATH and no bundled copy is \
-                     installed yet. Upgrade it ({hint}), or run `aoe acp doctor --fix` to \
-                     install the pinned one."
-                );
-            } else if crate::acp::adapters::is_bundled(binary) {
-                println!(
-                    "{binary}: {reason}. aoe will use its pinned bundled copy for new sessions; \
-                     upgrade the PATH copy ({hint}) or remove it to silence this."
-                );
-            } else {
-                println!("{binary}: {reason}. Install manually: {hint}");
-            }
-        }
-        DoctorFixAction::Skip => {}
-    }
-}
-
-fn adapters_to_install(requested: &[String], all: bool) -> Result<Vec<&'static str>, Vec<String>> {
-    use crate::acp::adapters;
-    if all {
-        return Ok(adapters::BUNDLED_ADAPTERS
-            .iter()
-            .map(|a| a.binary)
-            .collect());
-    }
-    if requested.is_empty() {
-        return Ok(vec![adapters::DEFAULT_ADAPTER]);
-    }
-    let (known, unknown): (Vec<_>, Vec<_>) = requested
-        .iter()
-        .partition(|name| adapters::is_bundled(name));
-    if !unknown.is_empty() {
-        return Err(unknown.into_iter().cloned().collect());
-    }
-    Ok(known
-        .into_iter()
-        .filter_map(|name| adapters::lookup(name).map(|a| a.binary))
-        .collect())
-}
-
-/// Resolve the Node an in-tree adapter runs on, downloading the pinned runtime
-/// when none qualifies, then install each named adapter into `app_dir`. Shared
-/// by `doctor --fix` and `aoe setup` so the two cannot drift. Returns whether
-/// every install succeeded.
-pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'static str]) -> bool {
-    let needs_sources = wanted
-        .iter()
-        .any(|binary| crate::acp::adapters::ships_sources(binary));
-    let node = match node::resolve_for("", app_dir, needs_sources) {
-        Ok(node) => {
-            println!("Node available: {} ({})", node.path.display(), node.version);
-            Some(node)
-        }
-        Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
-            println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
-            match node::download(app_dir).await {
-                Ok(node) => {
-                    println!("Installed Node {} at {}", node.version, node.path.display());
-                    Some(node)
-                }
-                Err(e) => {
-                    println!("Node download failed: {e}");
-                    None
-                }
-            }
-        }
-        Err(e) => {
-            println!("Cannot probe Node: {e}");
-            None
-        }
+    let launches = async {
+        let endpoint = crate::acp::client::discovery::discover_local().ok()?;
+        HttpClient::new(endpoint).ok()?.acp_launches().await.ok()
     };
-    let Some(node) = node else {
+    Some(launches.await.unwrap_or_default())
+}
+
+/// Whether a session looks up `row` and its helpers as doctor's probe does, with no variable
+/// the probe lacks. A Daemon started later inherits this shell, so without one this process
+/// answers.
+fn probe_matches_launch(row: &ResolvedAcpAgent, daemon: Option<&AcpLaunches>) -> bool {
+    let Some(here) = PathLaunch::of(&row.spec) else {
         return false;
     };
+    daemon
+        .map_or(Some(&here), |launches| launches.path_tools.get(&row.id))
+        .is_some_and(|there| !there.env_beyond_probe && here.same_lookup(there))
+}
+
+/// What `row` runs for each agent name `policy` allows and `config` still sends to it, and
+/// whether that launch exports an `agent_config_dir`. Empty when no name launches the row.
+fn launches(
+    registry: &AgentRegistry,
+    config: &crate::session::Config,
+    policy: &AgentPolicy,
+    row: &ResolvedAcpAgent,
+) -> Vec<(crate::acp::agent_registry::AgentSpec, bool)> {
+    use crate::acp::supervisor::{
+        apply_agent_command_override, apply_declared_config_dir, command_override_for_spawn,
+    };
+    let session = &config.session;
+    let command_override = row
+        .paired_tool
+        .as_deref()
+        .and_then(|tool| command_override_for_spawn(tool, &session.resolve_tool_command(tool)));
+    let tool = row.paired_tool.as_deref().unwrap_or(&row.id);
+    let own = row.launch_names().map(|name| (tool, name));
+    let custom = session
+        .agent_detect_as
+        .keys()
+        .map(|name| (name.as_str(), name.as_str()));
+    own.chain(custom)
+        .filter(|(_, name)| {
+            policy.allows(name)
+                && registry
+                    .launched_row(name, session)
+                    .is_some_and(|launched| launched.id == row.id)
+        })
+        .map(|(tool, name)| {
+            let base = match registry.get(name) {
+                Some(_) => None,
+                None => registry.inherited_base(name, &session.agent_detect_as),
+            };
+            let mut exported = Vec::new();
+            apply_declared_config_dir(
+                &mut exported,
+                config,
+                tool,
+                name,
+                base.as_deref().unwrap_or(name),
+            );
+            let mut spec = row.spec.clone();
+            if let Some(command_override) = &command_override {
+                // A malformed command leaves the spec as it is; the session reports it.
+                let _ = apply_agent_command_override(name, true, command_override, &mut spec);
+            }
+            (spec, !exported.is_empty())
+        })
+        .collect()
+}
+
+/// [`version_verdict`] for `row` under `config`, probing the command when its version counts.
+async fn check_version(
+    registry: &AgentRegistry,
+    config: &crate::session::Config,
+    policy: &AgentPolicy,
+    daemon: Option<&AcpLaunches>,
+    row: &ResolvedAcpAgent,
+    command_present: bool,
+) -> VersionCheck {
+    let required = required_version(row);
+    let launched = launches(registry, config, policy, row);
+    if launched.is_empty() {
+        let note = required.map(|(min, _)| {
+            format!("your config's `agent_acp_cmd`, `agent_detect_as` or `allowed_agents` keeps sessions from running this agent, so doctor doesn't check >={min}")
+        });
+        return VersionCheck::noted(note.into_iter().collect());
+    }
+    let pinned = row.spec.adapter_ref().is_some();
+    let probed = command_present && !pinned && required.is_some() && !args_may_pick_adapter(row);
+    let probe = if probed {
+        Some(crate::acp::version_probe::probe_binary_version(&row.spec.command).await)
+    } else {
+        None
+    };
+    let runs_checked_copy = launched.iter().any(|(spec, has_config_dir)| {
+        spec.command == row.spec.command
+            && (pinned || spec.args == row.spec.args && !has_config_dir)
+    });
+    let provisional = !runs_checked_copy
+        || !pinned && (config_may_change_copy(config) || !probe_matches_launch(row, daemon));
+    let core_pins = daemon.map_or_else(core_pins, |launches| launches.core_pins.clone());
+    version_verdict(
+        row,
+        command_present,
+        &core_pins,
+        provisional,
+        probe.as_ref(),
+    )
+}
+
+#[derive(Debug, Default)]
+struct VersionCheck {
+    issue: Option<AgentVersionIssue>,
+    notes: Vec<String>,
+    /// The version found is too old, but a session may run another copy.
+    maybe_too_old: bool,
+}
+
+impl VersionCheck {
+    fn noted(notes: Vec<String>) -> Self {
+        Self {
+            notes,
+            ..Default::default()
+        }
+    }
+}
+
+/// The version issue and handshake-only notes for `row`. `probe` is for a tool the user
+/// installs; a pinned copy is judged by its pin. `provisional` means a session may run
+/// another copy.
+fn version_verdict(
+    row: &ResolvedAcpAgent,
+    command_present: bool,
+    core_pins: &CorePins,
+    provisional: bool,
+    probe: Option<&crate::acp::version_probe::ProbeStatus>,
+) -> VersionCheck {
+    use crate::acp::acp_client::ProxyFailurePolicy;
+    use crate::acp::adapters::AdapterRef;
+    use crate::acp::version_probe::ProbeStatus;
+
+    let mut notes: Vec<String> = row
+        .proxy
+        .as_ref()
+        .and_then(|proxy| proxy.adapter.as_ref()?.expected_agent_name.as_ref())
+        .map(|name| format!("agent name `{name}` is only checked at a session's handshake"))
+        .into_iter()
+        .collect();
+    let Some((min, plugin)) = required_version(row) else {
+        return VersionCheck::noted(notes);
+    };
+    let fallback = row
+        .proxy
+        .as_ref()
+        .filter(|proxy| command_present && proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)
+        .and_then(|proxy| proxy.bundled.as_ref());
+    let requires = match (plugin, fallback) {
+        (Some(plugin), Some(bundled)) => format!(
+            "plugin {plugin} requires >={min}, so sessions fall back to aoe's `{}` agent",
+            bundled.command
+        ),
+        (Some(plugin), None) => format!("plugin {plugin} requires >={min}"),
+        (None, _) => format!("requires >={min}"),
+    };
+    let too_old = |version: &semver::Version| version.cmp_precedence(&min).is_lt();
+
+    if let Some(adapter) = row.spec.adapter_ref() {
+        if provisional {
+            notes.push(format!(
+                "a session of `{}` runs a configured command, not the pinned `{}`; only its handshake checks >={min}",
+                row.paired_tool.as_deref().unwrap_or(&row.id),
+                row.spec.command
+            ));
+            return VersionCheck::noted(notes);
+        }
+        let (owner, remedy) = match adapter {
+            AdapterRef::Plugin(_) => ("the plugin's", "the plugin needs an update"),
+            AdapterRef::Core(_) => (
+                "aoe's",
+                "update aoe and restart its Daemon if one runs, or use a plugin version that supports this one",
+            ),
+        };
+        let version = pinned_version(&adapter, core_pins);
+        if version.is_none() && command_present {
+            notes.push(format!(
+                "a session may run a prebuilt copy, or a running Daemon didn't say which version it runs; only a session's handshake checks >={min}"
+            ));
+        }
+        let issue = version.filter(too_old).map(|version| AgentVersionIssue {
+            reason: format!("{owner} pinned version {version}; {requires}; {remedy}"),
+            install_command: None,
+        });
+        return VersionCheck {
+            issue,
+            notes,
+            maybe_too_old: false,
+        };
+    }
+
+    if args_may_pick_adapter(row) {
+        if command_present {
+            notes.push(format!(
+                "`{} --version` may not be the adapter's version, because the plugin passes it arguments; only a session's handshake checks >={min}",
+                row.spec.command
+            ));
+        }
+        return VersionCheck::noted(notes);
+    }
+
+    let maybe_too_old =
+        provisional && matches!(probe, Some(ProbeStatus::Version { parsed }) if too_old(parsed));
+    let reason = match probe {
+        None | Some(ProbeStatus::Missing) => None,
+        Some(ProbeStatus::Version { parsed }) if !provisional => {
+            too_old(parsed).then(|| format!("installed {parsed}; {requires}"))
+        }
+        Some(inconclusive) => {
+            let why = match inconclusive {
+                ProbeStatus::Version { parsed } => format!("reported {parsed}"),
+                ProbeStatus::Unparseable { raw } => {
+                    format!("reported an unparseable version `{raw}`")
+                }
+                ProbeStatus::Failed { message } => format!("version probe failed: {message}"),
+                _ => "version probe timed out".to_string(),
+            };
+            if provisional {
+                notes.push(format!(
+                    "{why}, but your config, a plugin, an exported variable, a relative folder on `PATH`, or a running Daemon with another `PATH`, home or `XDG_*` folder, or an older aoe may make a session run another copy; only its handshake checks >={min}"
+                ));
+                None
+            } else if plugin.is_some() {
+                notes.push(format!("{why}; only a session's handshake checks >={min}"));
+                None
+            } else {
+                Some(why)
+            }
+        }
+    };
+    let issue = reason.map(|reason| AgentVersionIssue {
+        reason,
+        install_command: path_install_hint(&row.spec.command).map(str::to_string),
+    });
+    VersionCheck {
+        issue,
+        notes,
+        maybe_too_old,
+    }
+}
+
+/// What a row whose command is missing says about getting it.
+fn install_hint(row: &ResolvedAcpAgent, config: &crate::session::Config) -> Option<String> {
+    if let Some(adapter) = row.spec.adapter_ref() {
+        return pinned_adapter_block(&adapter, config);
+    }
+    Some(match path_install_hint(&row.spec.command) {
+        Some(hint) => format!("install: {hint}"),
+        None => format!("aoe has no install command for `{}`", row.spec.command),
+    })
+}
+
+/// The bundled adapter core owns for `row`, never a plugin's own copy under the same name.
+fn bundled_owner(row: &ResolvedAcpAgent) -> Option<&'static crate::acp::adapters::BundledAdapter> {
+    match row.spec.adapter_ref()? {
+        crate::acp::adapters::AdapterRef::Core(binary) => crate::acp::adapters::lookup(binary),
+        crate::acp::adapters::AdapterRef::Plugin(_) => None,
+    }
+}
+
+/// The adapters `--fix` installs: aoe's bundled ones and the ones plugins declare.
+/// `resolve` maps a requested name to its row, as `AgentRegistry::resolved` does.
+fn fix_plan<'a>(
+    rows: &[&'a ResolvedAcpAgent],
+    resolve: impl Fn(&str) -> Option<&'a ResolvedAcpAgent>,
+    requested: &[String],
+    all: bool,
+) -> Result<Vec<crate::acp::adapters::AdapterRef>, String> {
+    use crate::acp::adapters;
+    let everything = all || requested.is_empty();
+    let resolve = |n: &str| {
+        let plugin_row = n.split_once(':').and_then(|(plugin, agent)| {
+            rows.iter().copied().find(|r| {
+                r.spec
+                    .plugin_adapter
+                    .as_ref()
+                    .is_some_and(|a| a.plugin_id == plugin && a.agent_id == agent)
+            })
+        });
+        plugin_row.or_else(|| resolve(n))
+    };
+    let find = |n: &str| resolve(n).or_else(|| rows.iter().copied().find(|r| r.spec.command == n));
+    let unknown: Vec<String> = requested
+        .iter()
+        .filter(|n| {
+            !adapters::is_bundled(n) && adapters::core_selector(n).is_none() && find(n).is_none()
+        })
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "Unknown adapter(s): {}. Use an agent id ({}) or one of: {}.",
+            unknown.join(", "),
+            rows.iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            adapters::BUNDLED_ADAPTERS
+                .iter()
+                .map(|a| a.binary)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for n in requested.iter().filter(|n| adapters::is_bundled(n)) {
+        if let Some(row) = resolve(n).filter(|r| bundled_owner(r).is_none()) {
+            return Err(format!(
+                "`{n}` is a bundled adapter and also names agent {}, which runs `{}`. Use the agent id, or `{}{n}` for aoe's copy.",
+                row.id, row.spec.command, adapters::CORE_SELECTOR_PREFIX
+            ));
+        }
+    }
+    let selected: Vec<&ResolvedAcpAgent> = if everything {
+        rows.to_vec()
+    } else {
+        requested
+            .iter()
+            .filter_map(|n| resolve(n).or_else(|| find(n).filter(|_| !adapters::is_bundled(n))))
+            .collect()
+    };
+    let mut install: Vec<adapters::AdapterRef> = if all {
+        adapters::BUNDLED_ADAPTERS
+            .iter()
+            .map(|a| adapters::AdapterRef::Core(a.binary))
+            .collect()
+    } else if requested.is_empty() {
+        Vec::new()
+    } else {
+        requested
+            .iter()
+            .filter_map(|n| {
+                adapters::lookup(n)
+                    .or_else(|| adapters::core_selector(n))
+                    .map(|a| adapters::AdapterRef::Core(a.binary))
+            })
+            .collect()
+    };
+    install.extend(selected.iter().filter_map(|row| row.spec.adapter_ref()));
+    let mut seen = Vec::new();
+    install.retain(|a| {
+        let new = !seen.contains(a);
+        if new {
+            seen.push(a.clone());
+        }
+        new
+    });
+    Ok(install)
+}
+
+/// Failures a row carries before any process runs.
+fn row_problems(row: &ResolvedAcpAgent) -> Vec<String> {
+    row.unavailable.iter().cloned().collect()
+}
+
+fn source_label(row: &ResolvedAcpAgent) -> String {
+    match &row.source {
+        AcpAgentSource::Builtin => "builtin".to_string(),
+        AcpAgentSource::Plugin { plugin_id } => format!("plugin {plugin_id}"),
+    }
+}
+
+/// Install each named adapter into `app_dir`, downloading Node when none fits.
+/// Shared by `doctor --fix` and `aoe setup`. Returns whether every install succeeded.
+pub(crate) async fn install_adapters(
+    app_dir: &std::path::Path,
+    wanted: &[crate::acp::adapters::AdapterRef],
+) -> bool {
+    use crate::acp::adapters::AdapterRef;
+    let prebuilt = crate::acp::adapters::prebuilt_dir();
+    if let Some(dir) = &prebuilt {
+        println!(
+            "AOE_ACP_ADAPTERS_DIR is set, so aoe runs its pinned adapters from {} and installs none of core's.",
+            dir.display()
+        );
+    }
     let mut all_installed = true;
-    for binary in wanted {
-        println!("Installing bundled ACP adapter {binary}...");
-        match crate::acp::adapters::install(app_dir, &node, binary) {
-            Ok(()) => println!("{binary} ready."),
+    for adapter in wanted {
+        if prebuilt.is_some() && matches!(adapter, AdapterRef::Core(_)) {
+            continue;
+        }
+        match adapter {
+            AdapterRef::Core(_) => println!("Installing aoe's pinned {adapter}..."),
+            AdapterRef::Plugin(_) => println!("Installing {adapter}..."),
+        }
+        match crate::acp::adapters::ensure(app_dir, adapter, None).await {
+            Ok(()) => println!("{adapter} ready."),
             Err(e) => {
-                println!("{binary} install failed: {e}");
+                println!("{adapter} install failed: {e}");
                 all_installed = false;
             }
         }
@@ -600,83 +1019,107 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
     all_installed
 }
 
-async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool) -> Result<()> {
+async fn doctor_entry(
+    registry: &AgentRegistry,
+    config: &crate::session::Config,
+    policy: &AgentPolicy,
+    daemon: Option<&AcpLaunches>,
+    row: &ResolvedAcpAgent,
+) -> AgentDoctorEntry {
+    let command_present = command_present_with(&row.spec, || config);
+    let version = check_version(registry, config, policy, daemon, row, command_present).await;
+    AgentDoctorEntry {
+        lifecycle: registry_lifecycle(&row.id),
+        name: row.id.clone(),
+        source: source_label(row),
+        command_present,
+        description: row.spec.description.clone(),
+        version_issue: version.issue,
+        maybe_too_old: version.maybe_too_old,
+        problems: row_problems(row),
+        notes: version.notes,
+        install_hint: (!command_present)
+            .then(|| install_hint(row, config))
+            .flatten(),
+    }
+}
+
+async fn doctor(
+    profile: &str,
+    json: bool,
+    fix: bool,
+    adapter: Vec<String>,
+    all_adapters: bool,
+) -> Result<()> {
+    let mut install_failed = false;
+    let registry = AgentRegistry::with_defaults();
+    let mut rows: Vec<&ResolvedAcpAgent> = registry.agents.values().collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
     if fix {
+        let install = fix_plan(&rows, |n| registry.resolved(n), &adapter, all_adapters)
+            .map_err(anyhow::Error::msg)?;
         match crate::session::get_app_dir() {
             Err(e) => println!(
                 "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
             ),
-            Ok(app_dir) => match adapters_to_install(&adapter, all_adapters) {
-                Err(unknown) => println!(
-                    "Unknown adapter(s): {}. Valid values: {}.",
-                    unknown.join(", "),
-                    crate::acp::adapters::BUNDLED_ADAPTERS
-                        .iter()
-                        .map(|a| a.binary)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                Ok(wanted) => {
-                    install_adapters(&app_dir, &wanted).await;
-                }
-            },
-        }
-        for gate in crate::acp::agent_compat::version_gates() {
-            if skip_gate_check(gate.binary, find_in_path(gate.binary).is_some()) {
-                continue;
-            }
-            run_doctor_fix_action(gate.binary).await;
+            Ok(app_dir) => install_failed = !install_adapters(&app_dir, &install).await,
         }
     }
-    let registry = AgentRegistry::with_defaults();
 
     let node_status = check_node();
-    let mut gate_issues: Vec<(&'static str, Option<AgentVersionIssue>)> = Vec::new();
+    let config = crate::session::config::profile_config::resolve_config_or_warn(
+        &crate::session::config::effective_profile(profile),
+    );
+    let policy = AgentPolicy::load();
+    let daemon = daemon_launches().await;
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
-    for (name, spec) in registry.list() {
-        let command_present = command_present(&spec.command);
-        let version_issue = if command_present {
-            let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command);
-            match crate::acp::agent_compat::version_gate_for(expected) {
-                None => None,
-                Some(gate) => {
-                    match gate_issues
-                        .iter()
-                        .find(|(binary, _)| *binary == gate.binary)
-                    {
-                        Some((_, cached)) => cached.clone(),
-                        None => {
-                            let issue = run_doctor_version_issue(&gate).await;
-                            gate_issues.push((gate.binary, issue.clone()));
-                            issue
-                        }
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        agent_entries.push(AgentDoctorEntry {
-            lifecycle: registry_lifecycle(name),
-            name: name.clone(),
-            command_present,
-            description: spec.description.clone(),
-            version_issue,
-        });
+    for row in &rows {
+        agent_entries.push(doctor_entry(&registry, &config, &policy, daemon.as_ref(), row).await);
     }
 
-    let any_agent_ok = agent_entries.iter().any(|e| e.command_present);
-    let any_version_issue = agent_entries.iter().any(|e| e.version_issue.is_some());
+    let any_agent_ok = agent_entries
+        .iter()
+        .any(|e| e.command_present && e.problems.is_empty());
+    let any_version_issue = agent_entries
+        .iter()
+        .any(|e| e.version_issue.is_some() || !e.problems.is_empty());
     let node_ok = node_status.meets_minimum.unwrap_or(false);
-    let overall = overall_status(node_ok, any_agent_ok, any_version_issue);
+    let overall = match overall_status(node_ok, any_agent_ok, any_version_issue) {
+        "ok" if install_failed => "partial",
+        status => status,
+    };
+    let app_dir = crate::session::get_app_dir().ok();
+    let plugin_adapters = rows
+        .iter()
+        .zip(&agent_entries)
+        .filter_map(|(row, entry)| {
+            let adapter = row.spec.adapter_ref()?;
+            let crate::acp::adapters::AdapterRef::Plugin(a) = &adapter else {
+                return None;
+            };
+            let installed = app_dir
+                .as_deref()
+                .is_some_and(|dir| adapter.installed_bin(dir).is_some());
+            Some(PluginAdapterEntry {
+                plugin_id: a.plugin_id.clone(),
+                binary: a.binary.clone(),
+                installed,
+                install_command: (!installed && entry.command_present)
+                    .then(|| adapter.install_command()),
+            })
+        })
+        .collect();
     let report = DoctorReport {
         node: node_status,
         agents: agent_entries,
+        plugin_adapters,
+        event_store: event_store_size(app_dir.as_deref()),
         overall,
     };
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+        exit_unless_ok(overall);
         return Ok(());
     }
 
@@ -704,39 +1147,73 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     }
     println!();
     println!("Configured agents:");
-    let registry_for_hints = AgentRegistry::with_defaults();
     for entry in &report.agents {
         let mark = agent_mark(entry);
-        println!("{} {}  ({})", mark, entry.name, entry.description);
+        println!(
+            "{} {}  [{}]  ({})",
+            mark, entry.name, entry.source, entry.description
+        );
+        for problem in &entry.problems {
+            println!("    [!! ] {problem}");
+        }
         if let Some(notice) = entry.lifecycle.notice() {
             println!("{}", crate::cli::lifecycle_notice_line("    ", &notice));
         }
-        if !entry.command_present {
-            if let Some(spec) = registry_for_hints.get(&entry.name) {
-                let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
-                if let Some(hint) = install_hint_for(bin) {
-                    println!("    install: {hint}");
-                }
-            }
-        } else if let Some(issue) = &entry.version_issue {
-            println!("    {}", issue.reason);
-            println!("    install: {}", issue.install_command);
+        if let Some(hint) = &entry.install_hint {
+            println!("    {hint}");
         }
+        if let Some(issue) = &entry.version_issue {
+            println!("    {}", issue.reason);
+            if let Some(command) = &issue.install_command {
+                println!("    install: {command}");
+            }
+        }
+        for note in &entry.notes {
+            println!("    {note}");
+        }
+    }
+    if !report.plugin_adapters.is_empty() {
+        println!();
+        println!("Plugin adapters:");
+        for a in &report.plugin_adapters {
+            let (mark, state) = match &a.install_command {
+                _ if a.installed => ("[OK]", "installed".to_string()),
+                Some(command) => (
+                    "[-- ]",
+                    format!("installed at the first session start; now: {command}"),
+                ),
+                None => ("[!! ]", "not installed".to_string()),
+            };
+            println!("{mark} {}  {}  ({state})", a.plugin_id, a.binary);
+        }
+    }
+    if report.event_store.large {
+        println!();
+        println!(
+            "[-- ] Structured view history is {}. To delete old history, run `aoe acp prune --before <YYYY-MM-DD>`.",
+            format_bytes(report.event_store.bytes)
+        );
     }
     println!();
     println!("Overall: {}", overall);
 
-    if overall != "ok" {
-        std::process::exit(if overall == "partial" { 2 } else { 1 });
-    }
+    exit_unless_ok(overall);
     Ok(())
 }
 
+fn exit_unless_ok(overall: &str) {
+    if overall != "ok" {
+        std::process::exit(if overall == "partial" { 2 } else { 1 });
+    }
+}
+
 fn agent_mark(entry: &AgentDoctorEntry) -> &'static str {
-    if entry.command_present && entry.version_issue.is_none() {
-        "[OK]"
-    } else {
+    if !entry.command_present || entry.version_issue.is_some() || !entry.problems.is_empty() {
         "[!! ]"
+    } else if entry.maybe_too_old {
+        "[-- ]"
+    } else {
+        "[OK]"
     }
 }
 
@@ -779,46 +1256,12 @@ fn check_node() -> NodeStatus {
     }
 }
 
-fn find_in_path(binary: &str) -> Option<String> {
-    which::which(binary)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-fn bundled_adapter_names() -> Vec<&'static str> {
-    crate::acp::adapters::BUNDLED_ADAPTERS
-        .iter()
-        .map(|a| a.binary)
-        .collect()
-}
-
-pub(crate) fn command_present(command: &str) -> bool {
-    if command.contains("${aoe_data_dir}") {
-        return crate::session::get_app_dir()
-            .map(|dir| {
-                std::path::Path::new(&command.replace("${aoe_data_dir}", &dir.to_string_lossy()))
-                    .exists()
-            })
-            .unwrap_or(false);
-    }
-    if command.contains("${") {
-        false
-    } else if command.contains('/') || command.contains('\\') {
-        std::path::Path::new(command).exists()
-    } else {
-        find_in_path(command).is_some()
-            || crate::session::get_app_dir()
-                .ok()
-                .is_some_and(|app_dir| bundled_copy_usable(&app_dir, command))
-    }
-}
-
 fn agents() -> Result<()> {
     let registry = AgentRegistry::with_defaults();
     println!("Configured agents:");
     println!();
     for (name, spec) in registry.list() {
-        let present = command_present(&spec.command);
+        let present = command_present(spec);
         let mark = if present { "[OK]" } else { "[!! ]" };
         println!("{} {:<14}  {}", mark, name, spec.description);
         if let Some(notice) = registry_lifecycle(name).notice() {
@@ -870,21 +1313,49 @@ pub(crate) fn ps_trap() -> Result<()> {
     )
 }
 
-async fn stop(session: Option<String>, all: bool, timeout_secs: u64) -> Result<()> {
-    use crate::process::worker_registry;
-    let targets: Vec<crate::process::worker_registry::WorkerRecord> = if all {
-        worker_registry::list().unwrap_or_default()
-    } else {
-        let id = match session {
-            Some(s) => s,
-            None => {
-                anyhow::bail!("aoe acp stop requires <session> or --all");
-            }
-        };
-        worker_registry::load(&id)?
-            .map(|r| vec![r])
-            .unwrap_or_default()
+enum WorkerShutdown {
+    Stop { timeout_secs: u64 },
+    Kill,
+}
+
+async fn shut_down_worker(id: &str, shutdown: WorkerShutdown) -> Result<()> {
+    let (action, body) = match shutdown {
+        WorkerShutdown::Stop { timeout_secs } => ("stop", StopAcpWorkerBody::stop(timeout_secs)),
+        WorkerShutdown::Kill => ("kill", StopAcpWorkerBody::kill()),
     };
+    crate::process::worker::validate_id(id)?;
+    if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
+        let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
+        anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
+    }
+    let client = HttpClient::new(require_daemon().await?)?;
+    match (shutdown, client.stop_acp_worker(id, body).await) {
+        (WorkerShutdown::Stop { .. }, Ok(Some(pid))) => {
+            println!("Stopped agent worker for {id} (PID {pid}).")
+        }
+        (WorkerShutdown::Stop { .. }, Ok(None)) => println!("No matching agent workers."),
+        (WorkerShutdown::Kill, Ok(Some(pid))) => {
+            println!("Killed agent worker for {id} (PID {pid}).")
+        }
+        (WorkerShutdown::Kill, Ok(None)) => {
+            anyhow::bail!("No agent worker registry entry for session {id} on the selected Daemon");
+        }
+        (_, Err(err @ HttpError::AcpWorkerRetirementPending)) => {
+            return Err(err).with_context(|| {
+                format!("ACP {action} committed for {id}; Worker retirement is pending. Check the worker on the selected Daemon before retrying")
+            });
+        }
+        (_, Err(err @ (HttpError::AcpWorkerStopUnsupported | HttpError::AcpWorkerKillUnsupported | HttpError::ReadOnly | HttpError::Unauthorized))) => return Err(err.into()),
+        (_, Err(err @ HttpError::Server { status, .. })) if status.is_client_error() => return Err(err.into()),
+        (_, Err(err)) => return Err(err).with_context(|| {
+            format!("ACP {action} outcome unknown for {id}; check the worker on the selected Daemon before retrying")
+        }),
+    }
+    Ok(())
+}
+
+async fn stop_all_from_cli(timeout_secs: u64) -> Result<()> {
+    let targets = crate::process::worker_registry::list().unwrap_or_default();
     if targets.is_empty() {
         println!("No matching agent workers.");
         return Ok(());
@@ -959,18 +1430,6 @@ fn recover(session: &str, confirm_prime_stopped: bool, confirm_worker_stopped: b
     Ok(())
 }
 
-async fn kill_now(session: &str) -> Result<()> {
-    use crate::process::worker_registry;
-    let Some(record) = worker_registry::load(session)? else {
-        anyhow::bail!("No agent worker registry entry for session {session}");
-    };
-    worker_registry::request_stop(&record)?;
-    signal_and_wait(&record, 0).await?;
-    worker_registry::retire_selected(&record)?;
-    println!("Killed agent worker for {} (PID {}).", session, record.pid);
-    Ok(())
-}
-
 async fn signal_and_wait(
     record: &crate::process::worker_registry::WorkerRecord,
     timeout_secs: u64,
@@ -1035,88 +1494,33 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
 }
 
 async fn restart(session: &str) -> Result<()> {
-    use crate::process::worker_registry;
-    let Some(record) = worker_registry::load(session)? else {
-        // A cleanly stopped worker has no registry entry; start it like the dashboard's Retry.
-        let client = HttpClient::new(require_daemon().await?)?;
-        println!("Starting agent worker for {session}...");
-        client.spawn_acp(session).await.map_err(map_http)?;
-        println!("Started agent worker for {session}.");
-        return Ok(());
-    };
-    let native = match record.source_profile.clone() {
-        Some(profile) => {
-            let id = session.to_owned();
-            Some(
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let storage = crate::session::Storage::open_unwatched(&profile)?;
-                    let _lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
-                    let row = storage
-                        .load()?
-                        .into_iter()
-                        .find(|row| row.id == id)
-                        .ok_or(crate::session::SessionGone)?;
-                    row.ensure_startable()?;
-                    anyhow::ensure!(
-                        row.is_structured() && row.terminal_handoff.is_none(),
-                        "session is no longer an available structured target"
-                    );
-                    Ok((storage, row.lifecycle_generation))
-                })
-                .await??,
-            )
-        }
-        None => None,
-    };
-    let intent = worker_registry::request_stop(&record)?;
-    let pid = record.pid;
-    worker_registry::terminate_record_and_wait(record.clone(), ()).await?;
-    if let Some((storage, generation)) = native {
-        let id = session.to_owned();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let _lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
-            storage.update(|rows, _| {
-                let row = rows
-                    .iter_mut()
-                    .find(|row| row.id == id)
-                    .ok_or(crate::session::SessionGone)?;
-                row.ensure_startable()?;
-                anyhow::ensure!(
-                    row.is_structured() && row.terminal_handoff.is_none(),
-                    "session is no longer an available structured target"
-                );
-                anyhow::ensure!(
-                    row.lifecycle_generation == generation,
-                    crate::session::LifecycleReservationError::Superseded
-                );
-                worker_registry::admit_resume(
-                    &id,
-                    worker_registry::ResumeAuthority::Explicit,
-                    &Some(intent),
-                )?;
-                row.resume_structured_after_retirement(generation)?;
-                Ok(())
-            })
-        })
-        .await??;
-    } else {
-        worker_registry::admit_resume(
-            session,
-            worker_registry::ResumeAuthority::Explicit,
-            &Some(intent),
-        )?;
+    if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
+        let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
+        anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
     }
-    worker_registry::mark_restart_pending(session, record.generation)?;
-
-    println!(
-        "Stopped runner for {} (PID {}). `aoe serve` will respawn on its next reconciler tick.",
-        session, pid
-    );
+    let client = HttpClient::new(require_daemon().await?)?;
+    eprintln!("Restarting agent worker for {session}…");
+    use crate::daemon::DaemonClientError;
+    match client.restart_acp(session).await {
+        Err(
+            err @ HttpError::Daemon(
+                DaemonClientError::InvalidMutationReceipt
+                | DaemonClientError::Decode(_)
+                | DaemonClientError::AuthenticatedDecode
+                | DaemonClientError::ResponseTooLarge { .. },
+            ),
+        ) => {
+            return Err(err).with_context(|| format!("could not confirm ACP restart for {session}"))
+        }
+        result => result?,
+    }
+    println!("Agent worker for {session} is running.");
     Ok(())
 }
 
-use crate::acp::client::{require_daemon, HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
-use crate::acp::protocol::ApprovalDecisionWire;
+use crate::acp::client::{HttpClient, HttpError, WsMessage, REPLAY_PAGE_SIZE};
+use crate::acp::protocol::{ApprovalDecisionWire, StopAcpWorkerBody};
+use crate::cli::daemon_start::require_daemon;
 
 async fn history(
     session: &str,
@@ -1191,7 +1595,6 @@ async fn status(session: &str, json: bool) -> Result<()> {
             "session_id": session,
             "highest_seq": probe.highest_seq,
             "lowest_seq": probe.lowest_seq,
-            "lost": probe.lost,
             "daemon_source": format!("{:?}", endpoint.source),
         });
         println!("{}", serde_json::to_string_pretty(&blob)?);
@@ -1218,7 +1621,13 @@ async fn prompt(session: &str, text: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     client
-        .prompt(session, &body, false, crate::daemon::PromptOrigin::Cli)
+        .prompt(
+            session,
+            &body,
+            None,
+            false,
+            crate::daemon::PromptOrigin::Cli,
+        )
         .await
         .map_err(map_http)?;
     println!("prompt accepted ({} bytes)", body.len());
@@ -1313,7 +1722,19 @@ async fn switch_account(session: &str, tool: &str) -> Result<()> {
         Ok(())
     })
     .await?;
-    println!("switched account for {} -> {tool}", row.title);
+    let (_, _, now) = super::session::daemon_row(None, |rows| {
+        rows.iter()
+            .find(|candidate| candidate.id == row.id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("session '{}' is gone", row.title))
+    })
+    .await?;
+    let account = now.agent_name.as_deref().unwrap_or(&now.tool);
+    if (&now.tool, &now.agent_name) == (&row.tool, &row.agent_name) {
+        println!("account for {} stays {account}", row.title);
+    } else {
+        println!("switched account for {} -> {account}", row.title);
+    }
     Ok(())
 }
 
@@ -1347,7 +1768,10 @@ async fn tail(session: &str, since: u64) -> Result<()> {
             Ok(WsMessage::Lagged) => {
                 eprintln!("warning: ring buffer lagged; some events lost. Refetch with `aoe acp history <session>`.");
             }
-            Ok(WsMessage::TranscriptSnapshot(_))
+            Ok(WsMessage::CursorOutsideRetainedHistory) => {
+                eprintln!("warning: cursor outside retained history; some events lost.");
+            }
+            Ok(WsMessage::TranscriptSnapshot { .. })
             | Ok(WsMessage::TranscriptDelta { .. })
             | Ok(WsMessage::ReducedState { .. }) => {}
             Err(e) => {
@@ -1377,6 +1801,66 @@ fn map_http(e: HttpError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_date_is_local_midnight_and_never_in_the_future() {
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(2));
+        let at = |y, m, d, minute| {
+            let time = jiff::civil::date(y, m, d).at(0, minute, 0, 0);
+            time.to_zoned_datetime(zone.clone()).unwrap()
+        };
+        let midnight = |y, m, d| at(y, m, d, 0);
+        // Still the 29th in UTC.
+        let now = at(2026, 12, 30, 30);
+        for (date, expected) in [
+            ("2026-01-02", Ok(midnight(2026, 1, 2))),
+            ("2026-12-30", Ok(midnight(2026, 12, 30))),
+            ("2026-12-31", Err("future")),
+            ("2026-13-01", Err("YYYY-MM-DD")),
+            ("last week", Err("YYYY-MM-DD")),
+        ] {
+            let got = prune_before_ms(date, &now).map_err(|error| error.to_string());
+            match expected {
+                Ok(at) => assert_eq!(got, Ok(at.timestamp().as_millisecond()), "{date}"),
+                Err(says) => {
+                    let error = got.expect_err(date);
+                    assert!(error.contains(says), "{date}: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_prune_offers_to_shrink_only_when_worth_it_and_fails_unless_it_shrank() {
+        let plan = |events, unused_bytes| PruneHistoryPlan {
+            events,
+            sessions: events,
+            store_bytes: 100 * WORTH_SHRINKING,
+            unused_bytes,
+        };
+        for (plan, question) in [
+            (plan(1, 0), Some("Delete this history?")),
+            (plan(0, WORTH_SHRINKING), Some("Shrink the file?")),
+            (plan(0, WORTH_SHRINKING - 1), None),
+        ] {
+            let asked = prune_question(&plan, "2026-01-31").map(|(_, question)| question);
+            assert_eq!(asked, question);
+        }
+        for (result, ok) in [
+            (PruneHistoryResult::Shrunk, true),
+            (PruneHistoryResult::NotShrunk, false),
+            (PruneHistoryResult::DeleteFailed, false),
+        ] {
+            let outcome = PruneHistoryOutcome {
+                events: 1,
+                sessions: 1,
+                bytes_before: 2,
+                bytes_after: 1,
+                result,
+            };
+            assert_eq!(report_prune(&outcome).is_ok(), ok, "{result:?}");
+        }
+    }
 
     /// A pruned log (first retained seq 5) served in two pages of two frames.
     #[tokio::test]
@@ -1418,138 +1902,6 @@ mod tests {
         assert!(got.partial);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn native_acp_restart_consumes_only_its_retired_observed_generation() {
-        use crate::process::worker_registry::{self, WorkerRecord};
-        use crate::session::{Instance, LifecycleOperation, Status, Storage, View};
-        use tokio::io::AsyncWriteExt as _;
-        for newer_stop in [false, true] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let project = tempfile::tempdir().unwrap();
-            let term = project.path().join("term");
-            let ready = project.path().join("ready");
-            let mut row = Instance::new("native CLI restart", project.path().to_str().unwrap());
-            row.source_profile = "default".into();
-            row.view = View::Structured;
-            crate::server::test_support::select_retained_for_test(&mut row);
-            row.status = Status::Stopped;
-            row.mark_idle_dormant();
-            let observed = row
-                .try_acquire_lifecycle_reservation(
-                    LifecycleOperation::Stop,
-                    Instance::LIFECYCLE_RESERVATION_TTL,
-                    crate::time::Timestamp::now(),
-                )
-                .unwrap();
-            crate::server::test_support::seed_instances_on_disk_for_test(
-                "default",
-                vec![row.clone()],
-            );
-            let mut child = tokio::process::Command::new("sh")
-                .args(["-c", r#"trap 'printf term > "$1"; IFS= read -r release; exit 0' TERM; printf ready > "$2"; IFS= read -r initial"#, "sh"])
-                .arg(&term).arg(&ready).stdin(std::process::Stdio::piped())
-                .process_group(0).kill_on_drop(true).spawn().unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !ready.exists() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let record = WorkerRecord::new(
-                row.id.clone(),
-                child.id().unwrap(),
-                worker_registry::socket_path_for(&row.id).unwrap(),
-                "sh".into(),
-                "claude".into(),
-                project.path().to_owned(),
-                None,
-                Vec::new(),
-                Vec::new(),
-                None,
-                Some("default".into()),
-            )
-            .with_generation(101);
-            assert!(record.runner_identity.is_some());
-            worker_registry::save(&record).unwrap();
-            let id = row.id.clone();
-            let restarting = tokio::spawn(async move { restart(&id).await });
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !term.exists() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let storage = Storage::open_unwatched("default").unwrap();
-            let newest = if newer_stop {
-                Some(
-                    storage
-                        .update(|rows, _| {
-                            let row = &mut rows[0];
-                            row.release_lifecycle_reservation_if_owned(
-                                LifecycleOperation::Stop,
-                                observed,
-                            );
-                            let generation = row.try_acquire_lifecycle_reservation(
-                                LifecycleOperation::Stop,
-                                Instance::LIFECYCLE_RESERVATION_TTL,
-                                crate::time::Timestamp::now(),
-                            )?;
-                            row.status = Status::Stopped;
-                            row.mark_idle_dormant();
-                            Ok(generation)
-                        })
-                        .unwrap(),
-                )
-            } else {
-                None
-            };
-            child.stdin.take().unwrap().write_all(b"\n").await.unwrap();
-            child.wait().await.unwrap();
-            let result = restarting.await.unwrap();
-            assert!(worker_registry::load(&row.id).unwrap().is_none());
-            let stored = storage.load().unwrap().remove(0);
-            if let Some(newest) = newest {
-                let error = result.expect_err("newer native stop wins over earlier restart");
-                assert!(error.is::<crate::session::LifecycleReservationError>());
-                assert_eq!(stored.lifecycle_generation, newest);
-                assert_eq!(stored.status, Status::Stopped);
-                assert!(stored.is_idle_dormant());
-                assert!(worker_registry::stop_intent(&row.id).unwrap().is_some());
-            } else {
-                result.unwrap();
-                assert!(stored.lifecycle_generation > observed);
-                assert_eq!(stored.status, Status::Idle);
-                assert!(!stored.is_idle_dormant());
-                assert!(stored.lifecycle_reservation.is_none());
-                assert!(worker_registry::stop_intent(&row.id).unwrap().is_none());
-                let admission = crate::acp::supervisor::LaunchAdmission {
-                    establishment: None,
-                    store: std::sync::Arc::new(Storage::open_unwatched("default").unwrap()),
-                    generation: stored.lifecycle_generation,
-                    namespace: None,
-                    native_scope: None,
-                };
-                let mut admitted = crate::acp::supervisor::with_durable_launch(
-                    Some(admission),
-                    row.id.clone(),
-                    || {
-                        std::process::Command::new("true").spawn().map_err(|error| {
-                            crate::acp::acp_client::AcpError::Spawn(error.to_string())
-                        })
-                    },
-                )
-                .await
-                .unwrap();
-                assert!(admitted.wait().unwrap().success());
-                let _ = worker_registry::claim_restart_marker(&row.id);
-            }
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn bulk_stop_settles_later_workers_after_native_failure() {
@@ -1589,264 +1941,651 @@ mod tests {
         assert!(worker_registry::load("healthy-worker").unwrap().is_none());
     }
 
+    fn own_adapter_row(base: &ResolvedAcpAgent, command: &str, pin: &str) -> ResolvedAcpAgent {
+        let mut row = base.clone();
+        row.id = "acme".into();
+        row.spec.command = command.into();
+        row.adapter = Some(aoe_plugin_api::agent_integration::AcpAdapter {
+            upstream_package: "@acme/acme-acp".into(),
+            upstream_pin: pin.into(),
+            package_dir: "adapter".into(),
+            binary: None,
+            agent_cli: None,
+        });
+        row.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: "/nonexistent".into(),
+            agent_id: "acme".into(),
+            binary: command.into(),
+            args: Vec::new(),
+            upstream_package: "@acme/acme-acp".into(),
+            upstream_pin: pin.into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: None,
+        });
+        row
+    }
+
+    fn proxied(mut row: ResolvedAcpAgent, compat: Option<Option<&str>>) -> ResolvedAcpAgent {
+        use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
+        row.proxy = Some(ProxySpec {
+            plugin_id: "acme".into(),
+            command: "/nonexistent/proxy".into(),
+            args: Vec::new(),
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "Acme".into(),
+            compat: Default::default(),
+            adapter: compat.map(|min| crate::acp::agent_compat::DeclaredCompat {
+                min_version: min.map(|v| semver::Version::parse(v).unwrap()),
+                ..Default::default()
+            }),
+            bundled: None,
+        });
+        row
+    }
+
     #[test]
-    fn registry_lifecycle_mirrors_agents_registry() {
+    #[serial_test::serial]
+    fn doctor_version_verdict_judges_the_copy_a_session_runs() {
+        use crate::acp::acp_client::ProxyFailurePolicy;
+        use crate::acp::agent_compat::OPENCODE_MIN_VERSION;
+        use crate::acp::version_probe::ProbeStatus;
+
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap();
+        let opencode = reg.resolved("opencode").unwrap();
+        let own = |command, pin, compat| proxied(own_adapter_row(base, command, pin), compat);
+        let tool = |command: &str, compat| {
+            let mut row = base.clone();
+            row.spec.command = command.into();
+            proxied(row, compat)
+        };
+        let ver = |v: &str| {
+            let parsed = semver::Version::parse(v).unwrap();
+            Some(ProbeStatus::Version { parsed })
+        };
+        let weird = Some(ProbeStatus::Unparseable { raw: "?".into() });
+        let min = |v| Some(Some(v));
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let (pins, unknown_pins) = (core_pins(), CorePins::new());
+
         let cases = [
-            ("gemini", false),
-            ("claude", true),
-            ("codex", true),
-            ("opencode", true),
-            ("no-such-adapter", true),
+            (own("claude-agent-acp", "0.1.0", None), None, true),
+            (own("acme-acp", "1.2.3", min("1.2.3")), None, false),
+            (tool("claude-agent-acp", min("99.0.0")), None, true),
+            (tool("wraptool", min("2.0.0")), ver("1.0.0"), true),
+            (tool("opencode", min("1.0.0")), ver("1.2.0"), false),
+            (tool("opencode", Some(None)), ver("1.0.0"), false),
+            (opencode.clone(), ver("1.15.0"), true),
+            (proxied(opencode.clone(), None), ver("1.15.0"), true),
+            (opencode.clone(), ver(OPENCODE_MIN_VERSION), false),
+            (opencode.clone(), weird.clone(), true),
         ];
-        for (key, active) in cases {
-            assert_eq!(registry_lifecycle(key).is_active(), active, "{key}");
+        for (row, probe, has_issue) in cases {
+            let VersionCheck { issue, notes, .. } =
+                version_verdict(&row, true, &pins, false, probe.as_ref());
+            let label = format!("{} {:?} {probe:?}", row.spec.command, row.proxy);
+            assert_eq!(issue.is_some(), has_issue, "{label}: {issue:?}");
+            assert!(notes.is_empty(), "{label}: {notes:?}");
+        }
+        let mut pinned = own("acme-acp", "1.2.3", min("2.0.0"));
+        let proxy = pinned.proxy.as_mut().unwrap();
+        proxy.failure_policy = ProxyFailurePolicy::NeutralBoot;
+        proxy.bundled = Some(base.spec.clone());
+        let issue = version_verdict(&pinned, true, &pins, false, ver("9.0.0").as_ref()).issue;
+        let issue = issue.unwrap();
+        for part in ["1.2.3", ">=2.0.0", "fall back to aoe's `claude-agent-acp`"] {
+            assert!(issue.reason.contains(part), "{issue:?}");
+        }
+        assert!(issue.install_command.is_none());
+        let refused = version_verdict(&pinned, false, &pins, false, None)
+            .issue
+            .unwrap();
+        assert!(!refused.reason.contains("fall back"), "{refused:?}");
+        pinned.proxy.as_mut().unwrap().failure_policy = ProxyFailurePolicy::Refuse;
+        let refused = version_verdict(&pinned, true, &pins, false, None)
+            .issue
+            .unwrap();
+        assert!(!refused.reason.contains("fall back"), "{refused:?}");
+        let unknown = version_verdict(
+            &tool("wraptool", min("2.0.0")),
+            true,
+            &pins,
+            false,
+            weird.as_ref(),
+        );
+        assert!(
+            unknown.issue.is_none() && unknown.notes.len() == 1,
+            "{unknown:?}"
+        );
+        let deferred = version_verdict(opencode, true, &pins, true, weird.as_ref());
+        assert!(
+            deferred.issue.is_none() && deferred.notes.len() == 1,
+            "{deferred:?}"
+        );
+        let mut launcher = tool("npx", min("2.0.0"));
+        launcher.spec.args = vec!["@acme/acme-acp".into()];
+        let deferred = version_verdict(&launcher, true, &pins, false, ver("1.0.0").as_ref());
+        assert!(
+            deferred.issue.is_none() && deferred.notes.len() == 1,
+            "{deferred:?}"
+        );
+        let mut takeover = tool("opencode", min("2.0.0"));
+        takeover.spec.args = opencode.spec.args.clone();
+        takeover.proxy.as_mut().unwrap().bundled = Some(opencode.spec.clone());
+        let judged = version_verdict(&takeover, true, &pins, false, ver("1.0.0").as_ref());
+        assert!(
+            judged.issue.is_some() && judged.notes.is_empty(),
+            "{judged:?}"
+        );
+        for row in [&tool("claude-agent-acp", min("99.0.0")), base] {
+            let VersionCheck { issue, notes, .. } =
+                version_verdict(row, true, &unknown_pins, false, None);
+            assert!(issue.is_none() && notes.len() == 1, "{issue:?} {notes:?}");
+        }
+        assert!(version_verdict(base, false, &unknown_pins, false, None)
+            .notes
+            .is_empty());
+    }
+
+    #[test]
+    fn config_may_change_copy_covers_every_source_a_session_reads() {
+        let adds = |edit: fn(&mut crate::session::Config)| {
+            let mut config = crate::session::Config::default();
+            edit(&mut config);
+            config_may_change_copy(&config)
+        };
+        assert!(!adds(|_| ()));
+        assert!(adds(|c| c.environment = vec!["ACME_OPENCODE=1".into()]));
+        assert!(adds(|c| c.session.inherit_host_environment = true));
+        assert!(adds(|c| c.host_hooks.before_session = vec!["mint".into()]));
+    }
+
+    #[test]
+    fn doctor_marks_a_possibly_outdated_agent_neither_ok_nor_failed() {
+        let issue = AgentVersionIssue {
+            reason: "installed 1.0.0".into(),
+            install_command: None,
+        };
+        for (version_issue, maybe_too_old, mark) in [
+            (None, false, "[OK]"),
+            (None, true, "[-- ]"),
+            (Some(issue), true, "[!! ]"),
+        ] {
+            let entry = AgentDoctorEntry {
+                name: "opencode".into(),
+                source: "builtin".into(),
+                command_present: true,
+                description: String::new(),
+                lifecycle: crate::agents::AgentLifecycle::Active,
+                version_issue,
+                maybe_too_old,
+                problems: vec![],
+                notes: vec![],
+                install_hint: None,
+            };
+            assert_eq!(agent_mark(&entry), mark);
         }
     }
 
-    #[test]
-    fn doctor_entry_json_omits_active_lifecycle() {
-        let active = AgentDoctorEntry {
-            name: "claude".to_string(),
-            command_present: true,
-            description: "claude adapter".to_string(),
-            lifecycle: registry_lifecycle("claude"),
-            version_issue: None,
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_judges_a_path_tool_by_its_probe_unless_another_copy_may_run() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let unrestricted = AgentPolicy::for_test(false, &[]);
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let opencode = reg.resolved("opencode").unwrap();
+        let declaring = |allowlist: &[&str], defaults: &[(&str, &str)]| {
+            let mut row = opencode.clone();
+            let allowlist: Vec<String> = allowlist.iter().map(|key| key.to_string()).collect();
+            row.spec.env_allowlist = Some(allowlist.clone());
+            row.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+                allowlist,
+                defaults: defaults
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..Default::default()
+            });
+            row
         };
-        let value = serde_json::to_value(&active).unwrap();
-        assert!(value.get("lifecycle").is_none(), "{value}");
+        let forwards = declaring(&["ACME_OPENCODE"], &[]);
 
-        let deprecated = AgentDoctorEntry {
-            name: "gemini".to_string(),
-            command_present: false,
-            description: "gemini adapter".to_string(),
-            lifecycle: registry_lifecycle("gemini"),
-            version_issue: None,
-        };
-        let value = serde_json::to_value(&deprecated).unwrap();
-        assert_eq!(value["lifecycle"]["replacement"], "antigravity", "{value}");
-        assert_eq!(value["lifecycle"]["since"], "2026-06-18", "{value}");
+        let dir = tempfile::tempdir().unwrap();
+        for (host, session, too_old) in [("1.15.0", "1.16.0", true), ("1.16.0", "1.15.0", false)] {
+            let sets = declaring(&[], &[("ACME_OPENCODE", session)]);
+            let wrapper = dir.path().join(host).join("opencode");
+            std::fs::create_dir(wrapper.parent().unwrap()).unwrap();
+            let script = format!("echo \"${{GEMINI_API_KEY:-${{ACME_OPENCODE:-{host}}}}}\"");
+            crate::session::test_support::write_script(&wrapper, &script);
+            let same = wrapper.to_str().unwrap();
+            let with_args = format!("{same} --profile modern");
+            for (row, exported, (tool, command), deferred) in [
+                (opencode, "GEMINI_API_KEY", ("", ""), true),
+                (&forwards, "ACME_OPENCODE", ("", ""), true),
+                (&sets, "ACME_UNRELATED", ("", ""), true),
+                (opencode, "ACME_OPENCODE", ("", ""), false),
+                (&forwards, "GEMINI_API_KEY", ("", ""), false),
+                (opencode, "ACME_UNRELATED", ("opencode", "/opt/oc"), true),
+                (opencode, "ACME_UNRELATED", ("claude", "/opt/oc"), false),
+                (opencode, "ACME_UNRELATED", ("opencode", &with_args), true),
+                (opencode, "ACME_UNRELATED", ("opencode", same), false),
+            ] {
+                let builtin = crate::acp::install_hints::env_allowlist_for("opencode");
+                let _env = crate::session::test_support::EnvGuard::unset(builtin)
+                    .and_set(exported, session);
+                let mut row = row.clone();
+                row.spec.command = same.into();
+                let mut config = crate::session::Config::default();
+                config.session.agent_command_override = [(tool.into(), command.into())].into();
+                let VersionCheck {
+                    issue,
+                    notes,
+                    maybe_too_old,
+                } = check_version(&reg, &config, &unrestricted, None, &row, true).await;
+                assert_eq!(
+                    (issue.is_some(), maybe_too_old),
+                    (too_old && !deferred, too_old && deferred),
+                    "{exported} {tool} {command}: {issue:?}"
+                );
+                let noted = notes.iter().any(|note| note.contains(host));
+                assert_eq!(noted, deferred, "{exported} {tool} {command}: {notes:?}");
+            }
+            let external = wrapper.with_file_name("wraptool");
+            std::fs::copy(&wrapper, &external).unwrap();
+            let mut row = proxied(
+                reg.resolved("claude-code").unwrap().clone(),
+                Some(Some("1.16.0")),
+            );
+            row.spec.command = external.to_str().unwrap().into();
+            row.spec.env_allowlist = None;
+            let config = crate::session::Config::default();
+            let VersionCheck { issue, .. } =
+                check_version(&reg, &config, &unrestricted, None, &row, true).await;
+            assert_eq!(issue.is_some(), too_old, "wraptool {host}: {issue:?}");
+        }
     }
 
-    #[test]
-    fn doctor_fix_hints_only_for_a_gated_adapter_off_its_floor() {
-        use crate::acp::agent_compat::{
-            version_gate_for, ExpectedAgent, CLAUDE_AGENT_ACP_MIN_VERSION,
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_judges_a_path_tool_only_when_the_daemon_runs_the_same_copy() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let row = reg.resolved("opencode").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bins = ["old", "new"].map(|name| dir.path().join(name));
+        for (bin, version) in bins.iter().zip(["1.15.0", "99.0.0"]) {
+            std::fs::create_dir(bin).unwrap();
+            let helper = bin.join("opencode-helper");
+            crate::session::test_support::write_script(&helper, &format!("echo {version}"));
+        }
+        let wrapper = dir.path().join("opencode");
+        crate::session::test_support::write_script(&wrapper, "exec opencode-helper");
+        let paths = bins.map(|bin| std::env::join_paths([dir.path(), &bin]).unwrap());
+        let allowlist = crate::acp::install_hints::env_allowlist_for("opencode");
+        let as_daemon = |path: &std::ffi::OsStr, key: Option<&'static str>| {
+            let env = crate::session::test_support::EnvGuard::unset(allowlist)
+                .and_set("PATH", path.to_str().unwrap());
+            let _env = match key {
+                Some(key) => env.and_set(key, "key"),
+                None => env,
+            };
+            let launch = PathLaunch::of(&row.spec).unwrap();
+            AcpLaunches {
+                path_tools: [(row.id.clone(), launch)].into(),
+                ..Default::default()
+            }
         };
-        use crate::acp::version_probe::ProbeStatus;
-
-        let ver = |v: &str| ProbeStatus::Version {
-            raw: v.to_string(),
-            parsed: semver::Version::parse(v).unwrap(),
-            stdout_raw: v.to_string(),
-        };
-        let unparseable = || ProbeStatus::Unparseable {
-            raw: "weird".to_string(),
-        };
-        let claude = version_gate_for(ExpectedAgent::ClaudeAgentAcp);
-        let opencode = version_gate_for(ExpectedAgent::OpenCode);
-
-        let cases = [
-            ("missing gated adapter", claude, ProbeStatus::Missing, true),
-            ("stale gated adapter", claude, ver("0.0.1"), true),
-            ("unparseable gated adapter", claude, unparseable(), true),
-            ("stale non-npm adapter", opencode, ver("1.15.0"), true),
-            (
-                "gated adapter at its floor",
-                claude,
-                ver(CLAUDE_AGENT_ACP_MIN_VERSION),
-                false,
-            ),
-            ("ungated, unparseable", None, unparseable(), false),
-            ("ungated, missing", None, ProbeStatus::Missing, false),
-        ];
-        for (label, gate, probe, hints) in cases {
-            let action = doctor_fix_action(gate, &probe);
+        let same = as_daemon(&paths[0], None);
+        let other = as_daemon(&paths[1], None);
+        let exported = as_daemon(&paths[0], Some("GEMINI_API_KEY"));
+        let data_home = as_daemon(&paths[0], Some("XDG_DATA_HOME"));
+        let home = as_daemon(&paths[0], Some("HOME"));
+        let silent = AcpLaunches::default();
+        let relative = std::env::join_paths([dir.path(), "node_modules/.bin".as_ref()]).unwrap();
+        let relative = &as_daemon(&relative, None).path_tools[&row.id];
+        assert!(!relative.same_lookup(relative), "{relative:?}");
+        let _env = crate::session::test_support::EnvGuard::unset(allowlist)
+            .and_set("PATH", paths[0].to_str().unwrap());
+        let config = crate::session::Config::default();
+        let policy = AgentPolicy::for_test(false, &[]);
+        for (label, daemon, definitive) in [
+            ("no daemon", None, true),
+            ("same copy", Some(&same), true),
+            ("same wrapper, another helper", Some(&other), false),
+            ("daemon's variable", Some(&exported), false),
+            ("daemon's data folder", Some(&data_home), false),
+            ("daemon's home", Some(&home), false),
+            ("no answer", Some(&silent), false),
+        ] {
+            let VersionCheck {
+                issue,
+                maybe_too_old,
+                ..
+            } = check_version(&reg, &config, &policy, daemon, row, true).await;
             assert_eq!(
-                matches!(action, DoctorFixAction::PrintHint { .. }),
-                hints,
-                "{label}: {action:?}"
+                (issue.is_some(), maybe_too_old),
+                (definitive, !definitive),
+                "{label}: {issue:?}"
             );
         }
     }
 
-    #[test]
-    fn skip_gate_check_only_skips_absent_bundled_adapters() {
-        assert!(skip_gate_check("claude-agent-acp", false));
-        assert!(!skip_gate_check("claude-agent-acp", true));
-        assert!(!skip_gate_check("opencode", false));
-        assert!(!skip_gate_check("opencode", true));
-    }
-
-    fn claude_gate() -> crate::acp::agent_compat::VersionGate {
-        crate::acp::agent_compat::version_gate_for(
-            crate::acp::agent_compat::ExpectedAgent::ClaudeAgentAcp,
-        )
-        .expect("claude-agent-acp must carry a version gate")
-    }
-
-    #[test]
-    fn doctor_version_issue_verdicts() {
-        use crate::acp::version_probe::ProbeStatus;
-        let gate = claude_gate();
-        let ver = |v: &str| ProbeStatus::Version {
-            raw: v.to_string(),
-            parsed: semver::Version::parse(v).unwrap(),
-            stdout_raw: v.to_string(),
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_judges_aoes_adapter_by_the_version_the_daemon_runs() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let row = proxied(base, Some(Some("99.0.0")));
+        let config = crate::session::Config::default();
+        let policy = AgentPolicy::for_test(false, &[]);
+        let as_process = |prebuilt: &str| {
+            let _env =
+                crate::session::test_support::EnvGuard::set(&[("AOE_ACP_ADAPTERS_DIR", prebuilt)]);
+            AcpLaunches {
+                core_pins: core_pins(),
+                ..Default::default()
+            }
         };
-        let cases: Vec<(&str, ProbeStatus, bool, bool)> = vec![
-            (
-                "at_floor",
-                ver(crate::acp::agent_compat::CLAUDE_AGENT_ACP_MIN_VERSION),
-                false,
-                false,
-            ),
-            ("above_floor", ver("1.0.0"), false, false),
-            ("stale_but_bundled", ver("0.37.0"), true, false),
-            (
-                "lenient_raw_but_bundled",
-                ProbeStatus::Version {
-                    raw: "version=0.37.0".to_string(),
-                    parsed: semver::Version::parse("0.37.0").unwrap(),
-                    stdout_raw: "version=0.37.0".to_string(),
-                },
-                true,
-                true,
-            ),
-            (
-                "stderr_only_but_bundled",
-                ProbeStatus::Version {
-                    raw: "0.37.0".to_string(),
-                    parsed: semver::Version::parse("0.37.0").unwrap(),
-                    stdout_raw: String::new(),
-                },
-                true,
-                true,
-            ),
-            ("missing_but_bundled", ProbeStatus::Missing, true, false),
-            ("absent_unbundled", ProbeStatus::Missing, false, false),
-            (
-                "unparseable",
-                ProbeStatus::Unparseable {
-                    raw: "junk".to_string(),
-                },
-                false,
-                true,
-            ),
-            (
-                "unparseable_but_bundled",
-                ProbeStatus::Unparseable {
-                    raw: "junk".to_string(),
-                },
-                true,
-                true,
-            ),
-            (
-                "failed",
-                ProbeStatus::Failed {
-                    message: "boom".to_string(),
-                },
-                false,
-                true,
-            ),
-            (
-                "failed_but_bundled",
-                ProbeStatus::Failed {
-                    message: "boom".to_string(),
-                },
-                true,
-                true,
-            ),
-            ("timed_out", ProbeStatus::TimedOut, false, true),
-            ("timed_out_but_bundled", ProbeStatus::TimedOut, true, true),
-        ];
-        for (label, probe, bundled, expect_issue) in cases {
-            let issue = doctor_version_issue(&gate, &probe, bundled);
-            assert_eq!(issue.is_some(), expect_issue, "{label}: {issue:?}");
-        }
-        let opencode = crate::acp::agent_compat::version_gate_for(
-            crate::acp::agent_compat::ExpectedAgent::OpenCode,
-        )
-        .expect("opencode must carry a version gate");
-        let issue = doctor_version_issue(&opencode, &ver("1.15.0"), false)
-            .expect("stale opencode must produce a version issue");
-        assert_eq!(issue.install_command, opencode.install_command);
-
-        let issue = doctor_version_issue(&gate, &ver("0.37.0"), false)
-            .expect("a below-floor adapter must produce a version issue");
-        assert!(issue.reason.contains("0.37.0"), "{}", issue.reason);
-        assert!(
-            issue.reason.contains(gate.min_version),
-            "the reason must name the required floor: {}",
-            issue.reason
-        );
-        assert_eq!(issue.install_command, gate.install_command);
-    }
-
-    #[test]
-    fn agent_mark_demotes_on_version_issue() {
-        let entry = |present: bool, issue: Option<AgentVersionIssue>| AgentDoctorEntry {
-            name: "claude".to_string(),
-            command_present: present,
-            description: String::new(),
-            lifecycle: registry_lifecycle("claude"),
-            version_issue: issue,
-        };
-        let stale_issue = AgentVersionIssue {
-            reason: "installed 0.37.0; requires >=0.103.0".to_string(),
-            install_command: "npm install -g @x/y@latest".to_string(),
-        };
-        let marks = [
-            (entry(true, None), "[OK]"),
-            (entry(true, Some(stale_issue)), "[!! ]"),
-            (entry(false, None), "[!! ]"),
-        ];
-        for (e, mark) in &marks {
-            assert_eq!(&agent_mark(e), mark);
+        let (installs, prebuilt) = (as_process(""), as_process("/opt/adapters"));
+        for (doctor_dir, daemon, definitive) in [
+            ("", None, true),
+            ("", Some(&installs), true),
+            ("", Some(&prebuilt), false),
+            ("/opt/adapters", None, false),
+            ("/opt/adapters", Some(&installs), true),
+        ] {
+            let _env = crate::session::test_support::EnvGuard::set(&[(
+                "AOE_ACP_ADAPTERS_DIR",
+                doctor_dir,
+            )]);
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &policy, daemon, &row, true).await;
+            let label = format!("{doctor_dir:?} {daemon:?}: {issue:?} {notes:?}");
+            assert_eq!(
+                (issue.is_some(), notes.is_empty()),
+                (definitive, definitive),
+                "{label}"
+            );
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_defers_a_path_tool_only_when_every_launch_has_its_own_config_dir() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let unrestricted = AgentPolicy::for_test(false, &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir.path().join("wraptool");
+        crate::session::test_support::write_script(&command, "echo 1.0.0");
+        let mut reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let mut row = proxied(base, Some(Some("2.0.0")));
+        row.source = AcpAgentSource::Plugin {
+            plugin_id: "acme".into(),
+        };
+        row.aliases.clear();
+        row.spec.command = command.to_str().unwrap().into();
+        row.spec.env_allowlist = None;
+        reg.agents
+            .retain(|_, agent| agent.paired_tool.as_deref() != Some("claude"));
+        for (id, replaced, wrapped, (name, config_dir), deferred) in [
+            ("claude", false, false, ("claude", "/opt/acme"), true),
+            ("claude", false, false, ("claude", "rel/dir"), false),
+            ("claude", false, false, ("other", "/opt/acme"), false),
+            ("claude-code", false, false, ("claude", "/opt/acme"), true),
+            ("claude", true, true, ("wrapper", "/opt/acme"), true),
+            ("claude", true, true, ("claude", "/opt/acme"), false),
+            ("claude", false, true, ("wrapper", "/opt/acme"), false),
+            ("claude", false, true, ("claude", "/opt/acme"), false),
+            ("acme", false, false, ("acme", "/opt/acme"), false),
+        ] {
+            row.id = id.into();
+            row.paired_tool = Some(if id == "acme" { id } else { "claude" }.into());
+            reg.agents.insert(row.id.clone(), row.clone());
+            let mut config = crate::session::Config::default();
+            let session = &mut config.session;
+            if replaced {
+                session.agent_acp_cmd = ["claude", "claude-code"]
+                    .map(|name| (name.into(), "my-acme --acp".into()))
+                    .into();
+            }
+            if wrapped {
+                session.agent_detect_as = [("wrapper".into(), "claude".into())].into();
+            }
+            session.agent_config_dir = [(name.into(), config_dir.into())].into();
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &unrestricted, None, &row, true).await;
+            let label =
+                format!("{id} {replaced} {wrapped} {name} {config_dir}: {issue:?} {notes:?}");
+            assert_eq!(issue.is_none(), deferred, "{label}");
+            assert_eq!(notes.len(), usize::from(deferred), "{label}");
+            reg.agents.remove(&row.id);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_skips_the_minimum_of_a_plugin_row_no_session_runs() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let mut reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let mut row = own_adapter_row(&base, "claude-agent-acp", "0.1.0");
+        row.source = AcpAgentSource::Plugin {
+            plugin_id: "acme".into(),
+        };
+        reg.agents
+            .retain(|_, agent| agent.paired_tool.as_deref() != Some("claude"));
+        for (tool, commands, detect_as, allowed, skipped) in [
+            ("acme", &[][..], None, None, false),
+            ("acme", &["acme"], None, None, true),
+            ("acme", &[], Some(("acme", "opencode")), None, true),
+            ("acme", &["acme"], Some(("wrapper", "acme")), None, false),
+            ("acmetool", &["acmetool"], None, None, false),
+            ("acmetool", &["acme"], None, None, false),
+            ("acmetool", &["acme", "acmetool"], None, None, true),
+            ("aliased", &["acme", "aliased"], None, None, false),
+            (
+                "aliased",
+                &["acme", "aliased", "acme-old"],
+                None,
+                None,
+                true,
+            ),
+            (
+                "aliased",
+                &["acme", "aliased"],
+                None,
+                Some(&["acme", "aliased"][..]),
+                true,
+            ),
+            (
+                "aliased",
+                &["acme", "aliased"],
+                None,
+                Some(&["acme-old"]),
+                false,
+            ),
+            ("claude", &["claude"], None, None, false),
+            ("claude", &["claude", "claude-code"], None, None, true),
+        ] {
+            row.id = if tool == "claude" { tool } else { "acme" }.into();
+            row.aliases = Vec::from_iter((tool == "aliased").then(|| "acme-old".to_string()));
+            row.paired_tool = Some(tool.into());
+            reg.agents.insert(row.id.clone(), row.clone());
+            let mut config = crate::session::Config::default();
+            config.session.agent_acp_cmd = commands
+                .iter()
+                .map(|name| (name.to_string(), "my-acme --acp".to_string()))
+                .collect();
+            config.session.agent_detect_as = detect_as
+                .iter()
+                .map(|(name, base)| (name.to_string(), base.to_string()))
+                .collect();
+            let policy = AgentPolicy::for_test(allowed.is_some(), allowed.unwrap_or_default());
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &policy, None, &row, true).await;
+            let label =
+                format!("{tool} {commands:?} {detect_as:?} {allowed:?}: {issue:?} {notes:?}");
+            assert_eq!(issue.is_none(), skipped, "{label}");
+            assert_eq!(notes.len(), usize::from(skipped), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_defers_a_pin_only_when_every_launch_runs_the_configured_command() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let unrestricted = AgentPolicy::for_test(false, &[]);
+        let mut reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("omp").unwrap().clone();
+        let mut row = proxied(own_adapter_row(&base, "omp", "1.0.0"), Some(Some("2.0.0")));
+        row.source = AcpAgentSource::Plugin {
+            plugin_id: "acme".into(),
+        };
+        row.id = "omp".into();
+        for (aliases, command, deferred) in [
+            (&[][..], "/opt/omp/bin/omp", true),
+            (&[], "omp --verbose", false),
+            (&[], "", false),
+            (&["omp-old"], "/opt/omp/bin/omp", false),
+        ] {
+            row.aliases = aliases.iter().map(|alias| alias.to_string()).collect();
+            reg.agents.insert(row.id.clone(), row.clone());
+            let mut config = crate::session::Config {
+                environment: vec!["ACME_OMP=1".into()],
+                ..Default::default()
+            };
+            config.session.agent_command_override = [("omp".into(), command.into())].into();
+            config.session.agent_config_dir = [("omp".into(), "/opt/omp".into())].into();
+            let VersionCheck { issue, notes, .. } =
+                check_version(&reg, &config, &unrestricted, None, &row, true).await;
+            let label = format!("{aliases:?} {command:?}: {issue:?} {notes:?}");
+            assert_eq!(issue.is_none(), deferred, "{label}");
+            assert_eq!(notes.len(), usize::from(deferred), "{label}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn doctor_finds_an_adapters_cli_on_the_profiles_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("work-bin");
+        std::fs::create_dir(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "codex");
+        let _env = crate::session::test_support::isolate_home(tmp.path())
+            .and_set("PATH", "/nonexistent")
+            .and_unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let registry = AgentRegistry::with_defaults();
+        let policy = AgentPolicy::load();
+        let row = registry.resolved("codex").unwrap();
+        let mut config = crate::session::Config::default();
+        for present in [false, true] {
+            let entry = doctor_entry(&registry, &config, &policy, None, row).await;
+            assert_eq!(entry.command_present, present);
+            assert_eq!(entry.install_hint.is_none(), present);
+            config.environment = vec![format!("PATH={}", bin.display())];
+        }
+    }
+
     #[test]
-    fn overall_status_caps_at_partial_on_version_issue() {
+    fn doctor_rows_report_unavailable_and_fix_by_ownership() {
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let plugin = own_adapter_row(&base, "acme-acp-aoe-test-absent", "1.2.3");
+        let mut bare = plugin.clone();
+        bare.id = "bare".into();
+        bare.adapter = None;
+        bare.spec.plugin_adapter = None;
+        let mut unavailable = base.clone();
+        unavailable.unavailable = Some("cannot launch".into());
         let cases = [
-            (true, true, false, "ok"),
-            (true, true, true, "partial"),
-            (true, false, false, "partial"),
-            (false, true, false, "partial"),
-            (false, false, false, "fail"),
+            ("bundled", &base, vec!["claude-code"], 0, 1),
+            ("registry fallback name", &base, vec!["claude"], 0, 1),
+            ("plugin adapter not on PATH", &plugin, vec!["acme"], 0, 1),
+            ("named, no adapter, missing", &bare, vec!["bare"], 0, 0),
+            ("unavailable", &unavailable, vec!["claude-code"], 1, 1),
+            (
+                "row command name",
+                &bare,
+                vec!["acme-acp-aoe-test-absent"],
+                0,
+                0,
+            ),
         ];
-        for (node_ok, agents_ok, stale, expected) in cases {
-            assert_eq!(overall_status(node_ok, agents_ok, stale), expected);
+        for (label, row, names, problems, installs) in cases {
+            let resolve = |n: &str| reg.resolved(n).or(Some(row).filter(|r| r.answers_to(n)));
+            let requested: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let plan = fix_plan(&[row], resolve, &requested, false).unwrap();
+            assert_eq!(row_problems(row).len(), problems, "{label}");
+            assert_eq!(plan.len(), installs, "{label}");
         }
-    }
-
-    #[test]
-    fn cancel_confirmation_message_states_escalation_and_no_op() {
-        let msg =
-            cancel_confirmation_message(crate::acp::acp_client::CANCEL_ESCALATION_GRACE.as_secs());
-        assert!(
-            msg.contains("10s"),
-            "must surface the escalation grace: {msg}"
-        );
-        assert!(
-            msg.contains("restarted automatically"),
-            "must mention the auto-restart escalation: {msg}"
-        );
-        assert!(
-            msg.contains("no-op"),
-            "must spell out the idle no-op case: {msg}"
-        );
-    }
-
-    #[test]
-    fn ps_trap_fails_and_names_the_replacement_flags() {
-        let err = ps_trap().expect_err("the trap must exit non-zero");
-        let msg = err.to_string();
-        for needle in ["aoe ps --acp", "--dead", "--json", "started_at"] {
+        let plan = fix_plan(&[&plugin], |n| reg.resolved(n), &[], false).unwrap();
+        assert_eq!(plan, [plugin.spec.adapter_ref().unwrap()]);
+        let mut foreign = plugin.clone();
+        foreign.spec.command = "pi-acp".into();
+        foreign.spec.plugin_adapter.as_mut().unwrap().binary = "pi-acp".into();
+        assert!(bundled_owner(&foreign).is_none() && bundled_owner(&base).is_some());
+        let plan = fix_plan(&[&foreign], |_| None, &["pi-acp".into()], false).unwrap();
+        assert_eq!(plan, [crate::acp::adapters::AdapterRef::Core("pi-acp")]);
+        let resolve = |n: &str| Some(&foreign).filter(|r| r.answers_to(n));
+        let plan = fix_plan(
+            &[&foreign],
+            resolve,
+            std::slice::from_ref(&foreign.id),
+            false,
+        )
+        .unwrap();
+        let own = foreign.spec.adapter_ref().unwrap();
+        assert!(matches!(own, crate::acp::adapters::AdapterRef::Plugin(_)));
+        assert_eq!(plan, [own]);
+        let mut clash = bare.clone();
+        clash.id = "claude-agent-acp".into();
+        let resolve = |n: &str| Some(&clash).filter(|r| r.answers_to(n));
+        let ambiguous = fix_plan(&[&clash], resolve, &["claude-agent-acp".into()], false);
+        assert!(ambiguous.unwrap_err().contains("acme-acp-aoe-test-absent"));
+        let mut shadow = plugin.clone();
+        shadow.id = "claude-agent-acp".into();
+        shadow.spec.plugin_adapter.as_mut().unwrap().agent_id = shadow.id.clone();
+        let adapter = shadow.spec.adapter_ref().unwrap();
+        let command = adapter.install_command();
+        let selector = command.rsplit(' ').next().unwrap().to_string();
+        let resolve = |n: &str| Some(&shadow).filter(|r| r.answers_to(n));
+        let plan = fix_plan(&[&shadow], resolve, &[selector], false).unwrap();
+        assert_eq!(plan, [adapter]);
+        // So does the built-in's, past the plugin agent of the same id.
+        let core = crate::acp::adapters::AdapterRef::Core("claude-agent-acp");
+        let command = core.install_command();
+        let selector = command.rsplit(' ').next().unwrap().to_string();
+        let plan = fix_plan(&[&shadow], resolve, &[selector], false).unwrap();
+        assert_eq!(plan, [core]);
+        assert_eq!(row_problems(&unavailable), ["cannot launch"]);
+        let opencode = reg.resolved("opencode").unwrap();
+        for (row, part) in [
+            (&bare, bare.spec.command.as_str()),
+            (opencode, install_hint_for("opencode").unwrap()),
+        ] {
+            let hint = install_hint(row, &crate::session::Config::default());
             assert!(
-                msg.contains(needle),
-                "redirect must mention {needle}: {msg}"
+                hint.as_deref().is_some_and(|h| h.contains(part)),
+                "{}: {hint:?}",
+                row.id
             );
         }
-        assert!(!msg.contains('\u{2014}'), "no emdash separators: {msg}");
     }
 }

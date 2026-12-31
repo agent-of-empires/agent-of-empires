@@ -16,14 +16,15 @@ use crate::session::AnchoredDir;
 const RECEIPTS: &str = "sandbox-content-receipts";
 pub(crate) const RECOVERY: &str = ".aoe-sandbox-recovery";
 pub(crate) const CONTENT_POLICY: u8 = 1;
+pub(super) const VERSION: u32 = 33;
 
-#[cfg(test)]
-pub(super) struct TestReconcileGuard {
+#[cfg(any(test, debug_assertions))]
+pub struct TestReconcileGuard {
     content: Option<TestReconcileProbes>,
     layout: Option<layout::TestReconcileProbes>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for TestReconcileGuard {
     fn drop(&mut self) {
         TEST_RECONCILE_PROBES.set(self.content);
@@ -31,8 +32,8 @@ impl Drop for TestReconcileGuard {
     }
 }
 
-#[cfg(test)]
-pub(super) fn install_test_reconcile_probes(
+#[cfg(any(test, debug_assertions))]
+pub fn install_test_reconcile_probes(
     running: fn(&str) -> Result<bool>,
     reap: fn(&str) -> Result<bool>,
     exposure: fn(&str) -> Result<Vec<PathBuf>>,
@@ -49,8 +50,8 @@ pub(super) fn install_test_reconcile_probes(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ContentRoot {
-    pub(crate) path: PathBuf,
+pub struct ContentRoot {
+    pub path: PathBuf,
     pub(crate) host: PathBuf,
     pub(crate) roles: Vec<String>,
 }
@@ -74,7 +75,7 @@ pub(crate) struct SandboxContentReset {
     pub(crate) tool: String,
     pub(crate) agent: String,
     pub(crate) roots: Vec<PathBuf>,
-    pub(crate) recovery: Vec<PathBuf>,
+    pub recovery: Vec<PathBuf>,
     terminal: ResetLane,
     structured: ResetLane,
     /// Pre-retirement candidates; a later isolated context is never cleared
@@ -203,17 +204,34 @@ fn claim_context_reset(
     ))
 }
 
+/// Whether a Structured launch of `agent` would still reset `instance`'s conversation.
+pub(crate) fn structured_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance.sandbox_content_resets.iter().any(|reset| {
+        reset.tool == instance.tool && reset.agent == agent && reset.structured.pending
+    })
+}
+
+pub(crate) fn terminal_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance
+        .sandbox_content_resets
+        .iter()
+        .any(|reset| reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending)
+}
+
 pub(crate) struct AcpLaunchContext {
     pub(crate) profile: String,
     pub(crate) stored_session_id: Option<String>,
     pub(crate) fork_from: Option<String>,
     pub(crate) seed_history_replay: bool,
     pub(crate) notice: Option<(String, Vec<String>)>,
+    /// The store a pending sandboxed fork copies from, and the fork.
+    pub(crate) fork_copy: Option<(PathBuf, Box<crate::session::Instance>)>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum AcpContextUse {
+pub(crate) enum AcpContextUse<'a> {
     Launch,
+    NativeLaunch(&'a crate::acp::establishment::EstablishmentTarget),
     Attach,
 }
 
@@ -224,7 +242,7 @@ pub(crate) fn prepare_acp_context(
     id: &str,
     agent: Option<&str>,
     generation: u64,
-    usage: AcpContextUse,
+    usage: AcpContextUse<'_>,
     continuation: crate::acp::supervisor::SandboxContinuation,
 ) -> Result<AcpLaunchContext> {
     let storage = crate::session::Storage::new_unwatched(profile)?;
@@ -266,6 +284,31 @@ pub(crate) fn prepare_acp_context(
         if matches!(usage, AcpContextUse::Attach) && (pending || unproven_old_id) {
             bail!("runner predates its sandbox content reset; a fresh launch is required");
         }
+        use crate::acp::establishment::EstablishmentTarget;
+        if let AcpContextUse::NativeLaunch(
+            EstablishmentTarget::Load { session_id, .. } | EstablishmentTarget::Fork { session_id },
+        ) = usage
+        {
+            let terminal_import = matches!(
+                continuation,
+                crate::acp::supervisor::SandboxContinuation::ImportTerminal
+            );
+            let denied = instance.sandbox_content_resets.iter().any(|reset| {
+                if reset.tool != instance.tool {
+                    return false;
+                }
+                let retired = reset.retired_structured.contains(session_id);
+                if reset.structured.pending {
+                    agent.is_none_or(|agent| reset.agent == agent)
+                        && (terminal_import || (retired && reset.structured.generation.is_none()))
+                } else {
+                    foreign_adapter && retired
+                }
+            });
+            if denied {
+                bail!("the saved conversation cannot be used after the sandbox history reset");
+            }
+        }
         let notice =
             claim_context_reset(instance, agent, NativeContextView::Structured, generation);
         let (stored_session_id, fork_from, seed_history_replay) = match continuation {
@@ -295,6 +338,10 @@ pub(crate) fn prepare_acp_context(
             fork_from,
             seed_history_replay,
             notice,
+            fork_copy: instance
+                .fork_source_store
+                .clone()
+                .map(|store| (store, Box::new(instance.clone()))),
         })
     })
 }
@@ -303,11 +350,7 @@ pub(crate) fn prepare_terminal_launch_context(
     instance: &mut crate::session::Instance,
     agent: &str,
 ) -> Result<Option<(String, Vec<String>)>> {
-    if !instance.is_sandboxed()
-        || !instance.sandbox_content_resets.iter().any(|reset| {
-            reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending
-        })
-    {
+    if !instance.is_sandboxed() || !terminal_reset_pending(instance, agent) {
         return Ok(None);
     }
     let generation = instance.lifecycle_generation;
@@ -499,7 +542,16 @@ fn identity(path: &Path) -> Result<Option<Identity>> {
             )
         }
         Ok(_) => {
-            let anchor = AnchoredDir::open(path)?;
+            let anchor = AnchoredDir::open(path).map_err(|error| {
+                if error.downcast_ref() == Some(&nix::errno::Errno::EACCES) {
+                    error.context(crate::session::SandboxConfigUnreadable {
+                        path: path.to_path_buf(),
+                        repair: None,
+                    })
+                } else {
+                    error
+                }
+            })?;
             let (device, inode) = anchor.identity()?;
             // Darwin dev_t is signed; MetadataExt and persisted identities use u64.
             #[cfg(target_os = "macos")]
@@ -726,7 +778,7 @@ pub(crate) fn revoke_content_root(app: &Path, instance: &str, root: &AnchoredDir
 pub(crate) fn certify_owned_test_root(app: &Path, instance: &str, path: &Path) -> Result<()> {
     certify_test_content(app, instance, path, &[])
 }
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn certify_test_content(
     app: &Path,
     instance: &str,
@@ -758,12 +810,7 @@ fn root_ready(app: &Path, instance: &str, root: &ContentRoot) -> Result<bool> {
     )
 }
 
-pub(crate) fn roots_ready(
-    app: &Path,
-    instance: &str,
-    tool: &str,
-    roots: &[ContentRoot],
-) -> Result<bool> {
+pub fn roots_ready(app: &Path, instance: &str, tool: &str, roots: &[ContentRoot]) -> Result<bool> {
     if pending_receipt(app, instance, tool)? {
         return Ok(false);
     }
@@ -885,20 +932,14 @@ pub(crate) fn retain_legacy_original(source: &Path, host: &Path) -> Result<Retai
 /// behaves the same on a host that has no runtime installed, which is also why
 /// an unset hook means "nothing is mounted".
 fn live_exposure(id: &str) -> Result<Vec<PathBuf>> {
-    #[cfg(test)]
-    {
-        let _ = id;
-        Ok(EXPOSED_SOURCES
+    if crate::test_mode::on() {
+        return Ok(EXPOSED_SOURCES
             .with(|hook| hook.borrow().clone())
-            .unwrap_or_default())
+            .unwrap_or_default());
     }
-    #[cfg(not(test))]
-    {
-        live_bind_sources(id)
-    }
+    live_bind_sources(id)
 }
 
-#[cfg(test)]
 thread_local! {
     pub(crate) static EXPOSED_SOURCES: std::cell::RefCell<Option<Vec<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
@@ -2148,6 +2189,35 @@ fn migration_targets(app: &Path, roots: &[ContentRoot]) -> Result<Vec<PathBuf>> 
     Ok(targets)
 }
 
+fn report_changed_row(
+    app: &Path,
+    id: &str,
+    row: &Value,
+    home: &Path,
+    config: &crate::session::Config,
+) -> Result<()> {
+    if row
+        .pointer("/sandbox_info/enabled")
+        .and_then(Value::as_bool)
+        != Some(true)
+        || super::v027_isolate_sandbox_stores::row_is_parked(row)
+    {
+        return Ok(());
+    }
+    for tool in row_tools(row) {
+        let mut roots = row_roots(row, &tool, home, config)?;
+        container_config::expand_content_roles(&mut roots, home, &config.session)?;
+        if !roots.is_empty() && !roots_ready(app, id, &tool, &roots)? {
+            progress::sandbox_deferred(
+                id,
+                "session configuration changed during native history isolation",
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn migrate_target(
     app: &Path,
     home: &Path,
@@ -2185,6 +2255,7 @@ fn migrate_target(
     let mut locked_roots = row_roots(&row, tool, home, &config)?;
     container_config::expand_content_roles(&mut locked_roots, home, &config.session)?;
     if locked_roots != roots || !row_tools(&row).contains(tool) {
+        report_changed_row(app, id, &row, home, &config)?;
         return Ok(false);
     }
     if row
@@ -2196,15 +2267,16 @@ fn migrate_target(
         return Ok(false);
     }
     if running(id)? || detached_writer_live(app, id)? {
-        progress::notice(format!(
-            "sandbox {id}: stop its container and structured runner to isolate native history"
-        ));
+        progress::sandbox_deferred(
+            id,
+            "stop its container and structured runner to isolate native history",
+        );
         return Ok(false);
     }
     if let Some(message) =
         recovery_exposure(app, &migration_targets(app, &roots)?, exposure)?.refusal(None)
     {
-        progress::notice(format!("{message}; this sandbox stays pending"));
+        progress::sandbox_deferred(id, format_args!("{message}; this sandbox stays pending"));
         return Ok(false);
     }
     let (path, mut receipt) = checked_receipt(app, &row, tool, &roots)?;
@@ -2251,7 +2323,12 @@ fn migrate_target(
     };
     let mut current_roots = row_roots(current, tool, home, &fresh_config)?;
     container_config::expand_content_roles(&mut current_roots, home, &fresh_config.session)?;
+    let sandbox_enabled = current
+        .pointer("/sandbox_info/enabled")
+        .and_then(Value::as_bool)
+        == Some(true);
     if current_roots != roots
+        || !sandbox_enabled
         || !row_tools(current).contains(tool)
         || current.get("project_path") != row.get("project_path")
         || [
@@ -2271,23 +2348,27 @@ fn migrate_target(
             != row.pointer("/sandbox_info/container_workdir")
         || current.get("workspace_info") != receipt.retired_identity.get("workspace_info")
     {
-        // A container could have started after the stage was seeded, so the
-        // seed is dropped with the plan it was made for.
         discard_stage(app, &mut receipt, &path)?;
+        report_changed_row(app, id, current, home, &fresh_config)?;
         return Ok(false);
     }
     layout::refresh_liveness();
-    if running(id)? || detached_writer_live(app, id)? || !reap(id)? {
-        progress::notice(format!(
-            "sandbox {id}: stop its container and structured runner to isolate native history"
-        ));
+    let liveness_blocker = if running(id)? || detached_writer_live(app, id)? {
+        Some("stop its container and structured runner to isolate native history")
+    } else if !reap(id)? {
+        Some("container runtime could not confirm whether its old container can be removed")
+    } else {
+        None
+    };
+    if let Some(message) = liveness_blocker {
+        progress::sandbox_deferred(id, message);
         discard_stage(app, &mut receipt, &path)?;
         return Ok(false);
     }
     if let Some(message) =
         recovery_exposure(app, &migration_targets(app, &roots)?, exposure)?.refusal(None)
     {
-        progress::notice(format!("{message}; this sandbox stays pending"));
+        progress::sandbox_deferred(id, format_args!("{message}; this sandbox stays pending"));
         discard_stage(app, &mut receipt, &path)?;
         return Ok(false);
     }
@@ -2368,9 +2449,10 @@ fn reconcile_in(
                     return Err(error);
                 }
                 tracing::warn!(target: "session.profile", %error, %id, %tool, "Native source kept changing during content isolation");
-                progress::notice(format!(
-                    "sandbox {id}: native configuration kept changing; content isolation remains pending"
-                ));
+                progress::sandbox_deferred(
+                    &id,
+                    "native configuration kept changing; content isolation remains pending",
+                );
             }
         } else {
             let config = crate::session::config::profile_config::resolve_config(
@@ -2409,7 +2491,7 @@ pub fn run() -> Result<()> {
     reconcile_pending(progress::announced())
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy)]
 struct TestReconcileProbes {
     running: fn(&str) -> Result<bool>,
@@ -2426,7 +2508,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static TEST_RECONCILE_PROBES: std::cell::Cell<Option<TestReconcileProbes>> = const { std::cell::Cell::new(None) };
 }
@@ -2441,7 +2523,7 @@ fn reconcile_pending_with_home(move_stores: bool, home: Option<PathBuf>) -> Resu
         return Ok(());
     };
     let app = crate::session::get_app_dir()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(probes) = TEST_RECONCILE_PROBES.get() {
         return reconcile_in(
             &app,
@@ -2711,6 +2793,11 @@ mod tests {
         let registry = app.join("sessions.json");
         fs::write(&registry, serde_json::to_vec(&vec![row]).unwrap()).unwrap();
         AFTER_STAGE_HOOK.with(|hook| *hook.borrow_mut() = Some(mutate_workspace_after_stage));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _reporter = progress::install(Some(std::sync::Arc::new(move |event| {
+            captured.lock().unwrap().push(event);
+        })));
         let result = migrate_target(
             &app,
             &home,
@@ -2723,12 +2810,90 @@ mod tests {
         AFTER_STAGE_HOOK.with(|hook| *hook.borrow_mut() = None);
 
         assert!(!result, "workspace drift must invalidate the staged carry");
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            progress::Event::SandboxDeferred { id, message }
+                if id == &instance.id && message.contains("session configuration changed")
+        )));
         let receipt = read_receipt(&receipt_path(&app, &instance.id, "codex").unwrap())
             .unwrap()
             .unwrap();
         assert_eq!(receipt.phase, Phase::Planned);
         assert!(identity(&receipt.roots[0].stage).unwrap().is_none());
     }
+    #[test]
+    #[serial_test::serial]
+    fn a_row_that_no_longer_names_the_tool_is_reported_pending_and_then_migrates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
+        instance.tool = "codex".into();
+        let config = crate::session::Config::default();
+        let roots = container_config::sandbox_content_roots(
+            "codex",
+            None,
+            &config.session,
+            &home,
+            &instance.id,
+        )
+        .unwrap();
+        fs::create_dir_all(roots[0].path.join("sessions")).unwrap();
+        fs::write(roots[0].path.join("sessions/a.jsonl"), b"PRIVATE_NATIVE").unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] = serde_json::json!({
+            "enabled": true,
+            "image": "img",
+            "container_name": "aoe-sandbox-fixture",
+        });
+        let registry = app.join("sessions.json");
+        let write_row = |archived: bool| {
+            let mut row = row.clone();
+            if archived {
+                row["archived_at"] = "2026-09-05T00:00:00Z".into();
+            }
+            fs::write(&registry, serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+        };
+        write_row(false);
+
+        let attempt = |tool: &str| {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let _reporter = progress::install(Some(std::sync::Arc::new(move |event| {
+                sink.lock().unwrap().push(event);
+            })));
+            let moved = migrate_target(
+                &app,
+                &home,
+                (registry.as_path(), instance.id.as_str(), tool),
+                &|_| Ok(false),
+                &|_| Ok(true),
+                &|_| Ok(Vec::new()),
+            )
+            .unwrap();
+            let deferred = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, progress::Event::SandboxDeferred { .. }))
+                .count();
+            (moved, deferred)
+        };
+
+        assert_eq!(attempt("gemini"), (false, 1));
+        write_row(true);
+        assert_eq!(
+            attempt("gemini"),
+            (false, 0),
+            "a parked row is not reported"
+        );
+        write_row(false);
+        assert_eq!(attempt("codex"), (true, 0));
+    }
+
     struct SyncFailureGuard;
 
     impl Drop for SyncFailureGuard {
@@ -2796,76 +2961,6 @@ mod tests {
             b"SYNTHETIC_ORIGINAL"
         );
         assert!(!path.exists());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn stage_parent_sync_failure_keeps_planned_original_and_retries() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let mut instance =
-            crate::session::Instance::new("codex", temporary.path().to_str().unwrap());
-        instance.tool = "codex".to_owned();
-        let config = crate::session::Config::default();
-        let roots = container_config::sandbox_content_roots(
-            "codex",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        let root = &roots[0].path;
-        fs::create_dir_all(root.join("sessions")).unwrap();
-        fs::write(root.join("sessions/original.jsonl"), b"SYNTHETIC_ORIGINAL").unwrap();
-        fs::write(root.join("config.toml"), b"model = 'fixture'\n").unwrap();
-        let original = identity(root).unwrap();
-        let row = serde_json::to_value(&instance).unwrap();
-        let (path, mut receipt) = checked_receipt(&app, &row, "codex", &roots).unwrap();
-        let _failure = SyncFailureGuard;
-        crate::session::anchored_fs::FAIL_SYNC_ONCE.set(Some(root.parent().unwrap().to_path_buf()));
-        assert!(
-            stage_receipt(&app, &mut receipt, &path, &home, &config, temporary.path()).is_err()
-        );
-        assert_eq!(receipt.phase, Phase::Planned);
-        assert_eq!(read_receipt(&path).unwrap().unwrap().phase, Phase::Planned);
-        assert_eq!(identity(root).unwrap(), original);
-        assert_eq!(
-            fs::read(root.join("sessions/original.jsonl")).unwrap(),
-            b"SYNTHETIC_ORIGINAL"
-        );
-        assert!(!receipt.roots[0].recovery.exists());
-        crate::session::anchored_fs::FAIL_SYNC_ONCE.set(None);
-        stage_receipt(&app, &mut receipt, &path, &home, &config, temporary.path()).unwrap();
-        publish_receipt(&mut receipt, &path).unwrap();
-        receipt.phase = Phase::Committed;
-        write_receipt(&path, &receipt).unwrap();
-        certify_receipt(&app, &receipt).unwrap();
-        archive_receipt(&path, &receipt).unwrap();
-        assert!(roots_ready(&app, &instance.id, "codex", &roots).unwrap());
-        assert_eq!(identity(&receipt.roots[0].recovery).unwrap(), original);
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn nested_stage_parent_sync_failure_retries_existing_components() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temporary.path()).unwrap();
-        let nested = root.join("new/parents/stages");
-        let _failure = SyncFailureGuard;
-        crate::session::anchored_fs::FAIL_SYNC_ONCE.set(Some(root.clone()));
-        assert!(durable_stage_parent(&nested).is_err());
-        assert!(!nested.exists());
-        crate::session::anchored_fs::FAIL_SYNC_ONCE.set(Some(root.clone()));
-        assert!(durable_stage_parent(&nested).is_err());
-        assert!(!nested.exists());
-        crate::session::anchored_fs::FAIL_SYNC_ONCE.set(None);
-        let parent = durable_stage_parent(&nested).unwrap();
-        assert_eq!(identity(parent.path()).unwrap(), identity(&nested).unwrap());
-        parent.create_child(Path::new("stage/tree/nested")).unwrap();
-        assert!(nested.join("stage/tree/nested").is_dir());
     }
 
     /// The same-kernel mount proof runs only for a running container on a
@@ -3050,28 +3145,6 @@ mod tests {
         assert!(!ordinary_mount_masks_bind(&inspected));
         inspected.ordinary_mounts[0].container_path = "/".into();
         assert!(ordinary_mount_masks_bind(&inspected));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn unavailable_home_preserves_pending_content_for_later_reconciliation() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        let version = super::super::current_schema_version().to_string();
-        fs::write(app.join(".schema_version"), &version).unwrap();
-        let registry = br#"[{"id":"1111111111111111","tool":"codex","sandbox_store_generation":2,"sandbox_info":{"enabled":true}}]"#;
-        fs::write(app.join("sessions.json"), registry).unwrap();
-
-        // Linux falls back to passwd when HOME is unset; inject the genuinely
-        // unavailable result instead of changing process-wide user identity.
-        reconcile_pending_with_home(false, None).unwrap();
-        assert_eq!(fs::read(app.join("sessions.json")).unwrap(), registry);
-        assert_eq!(
-            fs::read(app.join(".schema_version")).unwrap(),
-            version.as_bytes()
-        );
     }
 
     /// A named volume or a relative source is not a host path, so it is dropped
@@ -3335,51 +3408,6 @@ mod tests {
                 "configuration-only seed changed {field}"
             );
         }
-    }
-
-    /// A live mount that reaches the recovery namespace defers retention, and
-    /// the caller has to be able to tell that from "nothing to retain", or the
-    /// deferred root would never be retried.
-    #[test]
-    #[serial_test::serial]
-    fn retention_is_deferred_while_a_mount_reaches_the_recovery_namespace() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        let project = temporary.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut row = serde_json::to_value(crate::session::Instance::new(
-            "codex",
-            project.to_str().unwrap(),
-        ))
-        .unwrap();
-        row["sandbox_info"] = serde_json::json!({ "enabled": true });
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&vec![row]).unwrap(),
-        )
-        .unwrap();
-        let host = home.join(".codex");
-        let source = host.join("sandbox");
-        fs::create_dir_all(source.join("one")).unwrap();
-        fs::write(source.join("one/own"), b"own").unwrap();
-
-        assert!(matches!(
-            retain_legacy_original_with(&source, &host, &|_| Ok(vec![home.clone()])).unwrap(),
-            Retained::Deferred
-        ));
-        assert_eq!(fs::read(source.join("one/own")).unwrap(), b"own");
-        assert!(!recovery_root(&host).unwrap().exists());
-        assert!(matches!(
-            retain_legacy_original_with(&source, &host, &|_| Ok(vec![temporary
-                .path()
-                .join("elsewhere")]))
-            .unwrap(),
-            Retained::Original(_)
-        ));
-        assert!(!source.exists());
     }
 
     /// A mount that reaches the recovery namespace is refused, but refusing it
@@ -4786,6 +4814,18 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(prepare_acp_context(
+            "default",
+            &instance.id,
+            Some("claude"),
+            9,
+            AcpContextUse::NativeLaunch(&crate::acp::establishment::EstablishmentTarget::Load {
+                session_id: "terminal-context".into(),
+                import: true,
+            }),
+            SandboxContinuation::ImportTerminal,
+        )
+        .is_err());
         let reset_import = prepare_acp_context(
             "default",
             &instance.id,
@@ -4881,6 +4921,38 @@ mod tests {
             context.stored_session_id.is_none(),
             "the retired adapter context is not resumed"
         );
+        use crate::acp::establishment::EstablishmentTarget;
+        for target in [
+            EstablishmentTarget::Load {
+                session_id: "retired-adapter-context".into(),
+                import: false,
+            },
+            EstablishmentTarget::Fork {
+                session_id: "retired-adapter-context".into(),
+            },
+        ] {
+            assert!(
+                prepare_acp_context(
+                    "default",
+                    &instance.id,
+                    None,
+                    2,
+                    AcpContextUse::NativeLaunch(&target),
+                    crate::acp::supervisor::SandboxContinuation::Persisted,
+                )
+                .is_err(),
+                "Native launch must not send a retired id to the unproven adapter"
+            );
+        }
+        prepare_acp_context(
+            "default",
+            &instance.id,
+            None,
+            3,
+            AcpContextUse::NativeLaunch(&EstablishmentTarget::New),
+            crate::acp::supervisor::SandboxContinuation::Fresh,
+        )
+        .expect("an explicit fresh launch does not use a retired id");
     }
 
     /// A stage built while a container could still have been writing is not
@@ -5152,208 +5224,6 @@ mod tests {
         assert_eq!(read_receipt(&path).unwrap().unwrap().phase, Phase::Planned);
     }
 
-    /// Death between `publish_receipt`'s rename and its journal write leaves the
-    /// root holding the staged identity with nothing recorded: the stage is
-    /// still what the resume path needs, so it must not be discarded.
-    #[test]
-    #[serial_test::serial]
-    fn a_stage_renamed_into_place_is_not_discarded() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let instance = crate::session::Instance::new("codex", temporary.path().to_str().unwrap());
-        let config = crate::session::Config::default();
-        let roots = container_config::sandbox_content_roots(
-            "codex",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        let root = &roots[0].path;
-        fs::create_dir_all(root.join("sessions")).unwrap();
-        fs::write(root.join("sessions/original.jsonl"), b"PRIVATE").unwrap();
-        let mut row = serde_json::to_value(&instance).unwrap();
-        row["sandbox_info"] = serde_json::json!({
-            "enabled": true,
-            "image": "img",
-            "container_name": "aoe-sandbox-fixture",
-        });
-        let (path, mut receipt) = checked_receipt(&app, &row, "codex", &roots).unwrap();
-        record_retirement(&mut receipt, &row, &home, &config).unwrap();
-        stage_receipt(&app, &mut receipt, &path, &home, &config, temporary.path()).unwrap();
-        let stage = receipt.roots[0].stage.clone();
-        // What the rename leaves behind: the root holds the seeded content and
-        // the journal still says nothing about it.
-        fs::remove_dir_all(root).unwrap();
-        fs::rename(&stage, root).unwrap();
-        assert_eq!(identity(root).unwrap(), receipt.roots[0].staged);
-        assert!(receipt.roots[0].published.is_none());
-
-        discard_stage(&app, &mut receipt, &path).unwrap();
-        assert_eq!(
-            read_receipt(&path).unwrap().unwrap().phase,
-            Phase::Staged,
-            "a rename the journal has not recorded is still mid-publication"
-        );
-    }
-
-    /// The announced runner dispatches through the production wiring from
-    /// schema 28, so an announced first call must certify a fresh store and
-    /// retire its private context, not merely report the row as pending.
-    #[test]
-    #[serial_test::serial]
-    fn first_announced_run_from_schema_28_completes_content_isolation() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let project = temporary.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
-        instance.tool = "codex".to_owned();
-        instance.agent_session_id = Some("old-native-context".to_owned());
-        let config = crate::session::Config::default();
-        let roots = container_config::sandbox_content_roots(
-            "codex",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        let root = &roots[0].path;
-        fs::create_dir_all(root.join("sessions")).unwrap();
-        fs::write(
-            root.join("sessions/original.jsonl"),
-            b"PRIVATE_ORIGINAL_CONTEXT",
-        )
-        .unwrap();
-        let mut row = serde_json::to_value(&instance).unwrap();
-        row["sandbox_info"] = serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-sandbox-fixture"});
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&vec![row]).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(app.join(".schema_version"), "28").unwrap();
-
-        let _probes =
-            install_test_reconcile_probes(|_| Ok(false), |_| Ok(true), |_| Ok(Vec::new()));
-        super::super::run_migrations_announced(None).unwrap();
-        assert!(roots_ready(&app, &instance.id, "codex", &roots).unwrap());
-        assert_eq!(
-            fs::read(root.join("sessions/original.jsonl")).unwrap(),
-            b"PRIVATE_ORIGINAL_CONTEXT"
-        );
-        let receipt = receipt_path(&app, &instance.id, "codex").unwrap();
-        let archives: Vec<_> = fs::read_dir(receipt.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "complete")
-            })
-            .collect();
-        assert_eq!(archives.len(), 1);
-        let archive: Receipt = serde_json::from_slice(&fs::read(&archives[0]).unwrap()).unwrap();
-        assert_eq!(archive.phase, Phase::Committed);
-        assert_eq!(
-            fs::read(archive.roots[0].recovery.join("sessions/original.jsonl")).unwrap(),
-            b"PRIVATE_ORIGINAL_CONTEXT"
-        );
-        assert!(
-            read_receipt(&receipt_path(&app, &instance.id, "codex").unwrap())
-                .unwrap()
-                .is_none()
-        );
-        let rows: Vec<Value> =
-            serde_json::from_slice(&fs::read(app.join("sessions.json")).unwrap()).unwrap();
-        assert_eq!(rows[0]["agent_session_id"], "old-native-context");
-    }
-
-    /// Startup never migrates content on its own: it must advance the schema,
-    /// report the pending row, and leave the original store byte-identical.
-    #[test]
-    #[serial_test::serial]
-    fn startup_from_schema_28_with_reporter_only_reports_content_isolation() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let project = temporary.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
-        instance.tool = "codex".to_owned();
-        instance.agent_session_id = Some("old-native-context".to_owned());
-        let config = crate::session::Config::default();
-        let roots = container_config::sandbox_content_roots(
-            "codex",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        let root = &roots[0].path;
-        fs::create_dir_all(root.join("sessions")).unwrap();
-        fs::write(
-            root.join("sessions/original.jsonl"),
-            b"PRIVATE_ORIGINAL_CONTEXT",
-        )
-        .unwrap();
-        let mut row = serde_json::to_value(&instance).unwrap();
-        row["sandbox_info"] = serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-sandbox-fixture"});
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&vec![row]).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(app.join(".schema_version"), "28").unwrap();
-        let original: Vec<Value> =
-            serde_json::from_slice(&fs::read(app.join("sessions.json")).unwrap()).unwrap();
-
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let captured = events.clone();
-        let reporter: progress::Reporter =
-            std::sync::Arc::new(move |event| captured.lock().unwrap().push(event));
-        let _probes =
-            install_test_reconcile_probes(|_| Ok(false), |_| Ok(true), |_| Ok(Vec::new()));
-        super::super::run_migrations_with(Some(reporter)).unwrap();
-        assert!(
-            read_receipt(&receipt_path(&app, &instance.id, "codex").unwrap())
-                .unwrap()
-                .is_none()
-        );
-        let rows: Vec<Value> =
-            serde_json::from_slice(&fs::read(app.join("sessions.json")).unwrap()).unwrap();
-        assert_eq!(rows[0]["agent_session_id"], original[0]["agent_session_id"]);
-        assert_eq!(rows[0]["agent_session_binding"]["provenance"], "unknown");
-        assert!(rows[0]["agent_session_binding"]["execution"].is_null());
-        assert!(!roots_ready(&app, &instance.id, "codex", &roots).unwrap());
-        assert_eq!(
-            fs::read(root.join("sessions/original.jsonl")).unwrap(),
-            b"PRIVATE_ORIGINAL_CONTEXT"
-        );
-        let notices: Vec<String> = events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|event| match event {
-                crate::migrations::progress::Event::Notice(message) => Some(message.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            notices
-                .iter()
-                .any(|message| message.contains(&format!("sandbox {}", instance.id))),
-            "startup reports the pending row: {notices:?}"
-        );
-    }
-
     /// The window's other sub-state: the retention rename has already moved the
     /// root into the recovery namespace while the stage is still there.
     /// Discarding the stage would leave every later pass refusing the store with
@@ -5397,88 +5267,6 @@ mod tests {
             read_receipt(&path).unwrap().unwrap().phase,
             Phase::Staged,
             "the publish already began, so the stage stays for the resume path"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn hermes_migration_seeds_single_link_controls_into_an_empty_private_store() {
-        use std::os::unix::fs::MetadataExt;
-
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let project = temporary.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        let mut instance = crate::session::Instance::new("hermes", project.to_str().unwrap());
-        instance.tool = "hermes".to_owned();
-        let config = crate::session::Config::default();
-        let roots = container_config::sandbox_content_roots(
-            "hermes",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        let source = &roots[0].host;
-        let destination = &roots[0].path;
-        fs::create_dir_all(source.join("workspace/meetings")).unwrap();
-        fs::create_dir_all(source.join("skills/authored")).unwrap();
-        let nodes = br#"{"nodes":[{"id":"remote","token":"portable"}]}"#;
-        let curator = br#"{"paused":true}"#;
-        fs::write(source.join("workspace/meetings/nodes.json"), nodes).unwrap();
-        fs::write(source.join("skills/.curator_state"), curator).unwrap();
-        fs::write(source.join("skills/authored/SKILL.md"), b"AUTHORED_SKILL").unwrap();
-        assert_eq!(
-            fs::metadata(source.join("workspace/meetings/nodes.json"))
-                .unwrap()
-                .nlink(),
-            1
-        );
-        assert_eq!(
-            fs::metadata(source.join("skills/.curator_state"))
-                .unwrap()
-                .nlink(),
-            1
-        );
-        assert!(!destination.exists());
-        let mut row = serde_json::to_value(&instance).unwrap();
-        row["sandbox_info"] = serde_json::json!({"enabled": true, "image": "img", "container_name": "aoe-sandbox-fixture"});
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&vec![row]).unwrap(),
-        )
-        .unwrap();
-        fs::write(app.join(".schema_version"), "28").unwrap();
-        let _probes =
-            install_test_reconcile_probes(|_| Ok(false), |_| Ok(true), |_| Ok(Vec::new()));
-
-        super::super::run_migrations_announced(None).unwrap();
-        assert!(roots_ready(&app, &instance.id, "hermes", &roots).unwrap());
-        assert_eq!(
-            fs::read(destination.join("workspace/meetings/nodes.json")).unwrap(),
-            nodes
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(
-                &fs::read(destination.join("skills/.curator_state")).unwrap()
-            )
-            .unwrap(),
-            serde_json::json!({"paused": true})
-        );
-        assert_eq!(
-            fs::read(destination.join("skills/authored/SKILL.md")).unwrap(),
-            b"AUTHORED_SKILL"
-        );
-        assert_eq!(
-            fs::read(source.join("workspace/meetings/nodes.json")).unwrap(),
-            nodes
-        );
-        assert_eq!(
-            fs::read(source.join("skills/.curator_state")).unwrap(),
-            curator
         );
     }
 
@@ -5811,116 +5599,6 @@ mod tests {
             !roots_ready(&app, &instance.id, "codex", &roots).unwrap(),
             "copied logical metadata cannot certify a replacement physical directory"
         );
-    }
-    #[test]
-    #[serial_test::serial]
-    fn shared_declared_root_preserves_each_agents_configuration() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let shared = home.join("shared-native-config");
-        fs::create_dir_all(shared.join("agent")).unwrap();
-        fs::write(
-            shared.join("settings.json"),
-            r#"{"permissions":{"allow":["Read"]}}"#,
-        )
-        .unwrap();
-        fs::write(shared.join("agent/settings.json"), r#"{"theme":"light"}"#).unwrap();
-        let mut config = crate::session::Config::default();
-        for tool in ["claude", "omp"] {
-            config
-                .session
-                .agent_config_dir
-                .insert(tool.to_owned(), shared.to_str().unwrap().to_owned());
-        }
-        let instance = crate::session::Instance::new("shared", temporary.path().to_str().unwrap());
-        let roots = container_config::sandbox_content_roots(
-            "claude",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        let guard = ensure_fresh_content(
-            &app,
-            &home,
-            &instance.id,
-            "claude",
-            &roots,
-            &config,
-            temporary.path(),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(roots[0].path.join("settings.json")).unwrap(),
-            fs::read(shared.join("settings.json")).unwrap()
-        );
-        assert_eq!(
-            fs::read(roots[0].path.join("agent/settings.json")).unwrap(),
-            fs::read(shared.join("agent/settings.json")).unwrap()
-        );
-        drop(guard);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn shared_declared_root_never_restages_certified_owned_content() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = dirs::home_dir().unwrap();
-        let app = crate::session::get_app_dir().unwrap();
-        let shared = home.join("shared-native-config");
-        let mut config = crate::session::Config::default();
-        config
-            .session
-            .agent_config_dir
-            .insert("claude".to_owned(), shared.to_str().unwrap().to_owned());
-        let instance = crate::session::Instance::new("shared", temporary.path().to_str().unwrap());
-        let roots = container_config::sandbox_content_roots(
-            "claude",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        drop(
-            ensure_fresh_content(
-                &app,
-                &home,
-                &instance.id,
-                "claude",
-                &roots,
-                &config,
-                temporary.path(),
-            )
-            .unwrap(),
-        );
-        let owned = roots[0].path.join("projects/owned.jsonl");
-        fs::create_dir_all(owned.parent().unwrap()).unwrap();
-        fs::write(&owned, b"OWNED_CONTEXT_MUST_STAY").unwrap();
-        config
-            .session
-            .agent_config_dir
-            .insert("omp".to_owned(), shared.to_str().unwrap().to_owned());
-        let requested = container_config::sandbox_content_roots(
-            "omp",
-            None,
-            &config.session,
-            &home,
-            &instance.id,
-        )
-        .unwrap();
-        let row = serde_json::json!({"id":instance.id,"tool":"omp"});
-        let mut receipt = new_receipt(&app, &row, "omp", &requested)
-            .expect("an owned root the alias shares must plan, not refuse");
-        let path = receipt_path(&app, &instance.id, "omp").unwrap();
-        stage_receipt(&app, &mut receipt, &path, &home, &config, temporary.path())
-            .expect("a role extension of an owned root must stage");
-        publish_receipt(&mut receipt, &path).expect("and publish");
-        assert_eq!(fs::read(&owned).unwrap(), b"OWNED_CONTEXT_MUST_STAY");
     }
 
     #[test]

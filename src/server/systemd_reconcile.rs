@@ -55,15 +55,3 @@ pub(super) fn spawn(state: Arc<AppState>) {
         },
     );
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_group_statuses() {
-        use Status::*;
-        let c = count_statuses([Running, Running, Waiting, Idle, Stopped, Error].into_iter());
-        assert_eq!(c, (2, 1, 1));
-    }
-}

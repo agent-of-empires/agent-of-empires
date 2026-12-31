@@ -113,18 +113,6 @@ mod tests {
     }
 
     #[test]
-    fn log_path_embeds_plugin_id() {
-        let dir = Path::new("/d");
-        let path = log_path(dir, "acme.review-helper", "abc-123").unwrap();
-        assert_eq!(path, dir.join("acme.review-helper_abc-123.log"));
-        assert_eq!(plugin_of(&path), Some("acme.review-helper"));
-        assert!(log_path(dir, "acme.x", "../evil").is_err());
-        for bad in ["", "../x", "a/b", "a_b"] {
-            assert!(log_path(dir, bad, "abc").is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
     fn prune_keeps_newest_per_plugin_and_the_current_log() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();

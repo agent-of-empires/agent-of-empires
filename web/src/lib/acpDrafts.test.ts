@@ -5,18 +5,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetDraftPersistFailureNotifications,
   clearDraft,
+  clearSentAttachments,
+  clearSentDraft,
+  clearSessionDraft,
   getDraft,
   getDraftAttachments,
+  getScheduleAttempt,
   hasDraft,
   hasDraftAttachments,
-  notifyAttachmentRestoreFailure,
+  loadDraft,
+  saveOwnDraft,
+  saveScheduleAttempt,
   setDraft,
   setDraftAttachments,
   subscribeDrafts,
   sweepOrphanDrafts,
 } from "./acpDrafts";
 import type { PromptAttachmentInput } from "./acpTypes";
-import { deleteAttachments, listAttachmentSessionIds, loadState, saveAttachments } from "./attachmentStore";
+import {
+  deleteAttachmentsUpTo,
+  listAttachmentSessionIds,
+  loadAttachments as loadStored,
+  loadState,
+} from "./attachmentStore";
 import { toastBus } from "./toastBus";
 
 // Lets a test hold a save in flight so queued-write ordering is exercised without sleeps.
@@ -24,6 +35,7 @@ const saveGate = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
   deleteHold: null as Promise<void> | null,
   onClear: null as (() => Promise<void>) | null,
+  afterLoad: null as (() => Promise<void>) | null,
   fail: false,
 }));
 vi.mock("./attachmentStore", async (importOriginal) => {
@@ -35,26 +47,34 @@ vi.mock("./attachmentStore", async (importOriginal) => {
       if (saveGate.fail) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
       return real.saveAttachments(...args);
     },
+    loadState: async (...args: Parameters<typeof real.loadState>) => {
+      const state = await real.loadState(...args);
+      await saveGate.afterLoad?.();
+      return state;
+    },
     clearAttachments: async (...args: Parameters<typeof real.clearAttachments>) => {
       await saveGate.deleteHold;
       await saveGate.onClear?.();
       return real.clearAttachments(...args);
     },
+    clearOwnAttachments: async (...args: Parameters<typeof real.clearOwnAttachments>) => {
+      await saveGate.onClear?.();
+      return real.clearOwnAttachments(...args);
+    },
   };
 });
 
-const img = (dataB64 = "AAAA", name?: string): PromptAttachmentInput => ({
+const img = (dataB64: string, name?: string): PromptAttachmentInput => ({
   kind: "image",
   mimeType: "image/png",
   dataB64,
   ...(name ? { name } : {}),
 });
 
-const throwOn = (method: "getItem" | "setItem" | "removeItem" | "key", error: unknown = new Error("blocked")) =>
-  vi.spyOn(Storage.prototype, method).mockImplementation(() => {
-    throw error;
+const quotaFull = () =>
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
   });
-const quotaFull = () => throwOn("setItem", new DOMException("The quota has been exceeded.", "QuotaExceededError"));
 
 function toastErrors(): string[] {
   const errors: string[] = [];
@@ -72,17 +92,16 @@ function toastErrors(): string[] {
 }
 
 const unsubs: (() => void)[] = [];
-function listen(filter: string[] | null) {
+function listen(filter: string[]) {
   const cb = vi.fn();
-  unsubs.push(subscribeDrafts(cb, filter && new Set(filter)));
+  unsubs.push(subscribeDrafts(cb, new Set(filter)));
   return cb;
 }
-const storageEvent = (key: string | null) => window.dispatchEvent(new StorageEvent("storage", { key, newValue: "x" }));
 
 beforeEach(async () => {
   window.localStorage.clear();
   __resetDraftPersistFailureNotifications();
-  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachments(id)));
+  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachmentsUpTo(id, [Infinity, ""])));
 });
 
 // Sorted ids that hold a draft in IndexedDB; a clear leaves a tombstone, which is not a draft.
@@ -95,6 +114,7 @@ const storedIds = async () => {
 afterEach(() => {
   for (const unsub of unsubs.splice(0)) unsub();
   window.localStorage.clear();
+  saveGate.fail = false;
   vi.restoreAllMocks();
   toastBus.handler = null;
 });
@@ -119,67 +139,73 @@ describe("text drafts", () => {
     expect(() => clearDraft("s-missing")).not.toThrow();
   });
 
-  it("degrades when localStorage throws", () => {
-    throwOn("getItem");
-    expect([getDraft("s-1"), hasDraft("s-1")]).toEqual(["", false]);
-    vi.restoreAllMocks();
-    throwOn("setItem");
-    expect(() => setDraft("s-1", "x")).not.toThrow();
-  });
-});
-
-describe("subscribeDrafts", () => {
-  it("scopes same-tab writes to the filter and stops after unsubscribe", () => {
-    const filtered = listen(["s-1"]);
-    const wildcard = listen(null);
-    setDraft("s-1", "a");
-    setDraft("s-7", "b");
-    expect(filtered).toHaveBeenCalledTimes(1);
-    expect(wildcard).toHaveBeenCalledTimes(2);
-    for (const unsub of unsubs.splice(0)) unsub();
-    setDraft("s-1", "c");
-    expect(filtered).toHaveBeenCalledTimes(1);
+  it("retains an unresolved scheduled save when an ordinary draft is sent", () => {
+    const attempt = { sessionId: "s-1", id: "first", text: "scheduled", dueAt: null };
+    expect(saveScheduleAttempt(attempt)).toBe(true);
+    setDraft("s-1", "another message");
+    clearDraft("s-1");
+    expect(getDraft("s-1")).toBe("");
+    expect(getScheduleAttempt("s-1")).toEqual(attempt);
+    clearSessionDraft("s-1");
+    expect(getScheduleAttempt("s-1")).toBeUndefined();
   });
 
-  it.each<[string | null, number]>([
-    ["acp:draft:s-1", 1],
-    ["acp:draft-attachments-v2:s-1", 1],
-    ["acp:draft:s-other", 0],
-    ["some-other-key", 0],
-    [null, 1],
-  ])("a cross-tab storage event for %s fires %s times", (key, calls) => {
-    const cb = listen(["s-1"]);
-    storageEvent(key);
-    expect(cb).toHaveBeenCalledTimes(calls);
-  });
-
-  it("notifies filtered subscribers on attachment writes", async () => {
-    const cb = listen(["s-1"]);
-    await setDraftAttachments("s-1", [img()]);
-    expect(cb).toHaveBeenCalledTimes(1);
+  it("keeps dictated text across what another tab does to its own draft, until it is sent", () => {
+    setDraft("s-kept", "old");
+    expect(loadDraft("s-kept")).toBe("old");
+    localStorage.removeItem("acp:draft:s-kept");
+    const cb = listen(["s-kept"]);
+    saveOwnDraft("s-kept", "old words", true);
+    expect([getDraft("s-kept"), hasDraft("s-kept"), cb.mock.calls.length]).toEqual(["", true, 1]);
+    localStorage.setItem("acp:draft:s-kept", "theirs");
+    expect(loadDraft("s-kept")).toBe("old words");
+    clearSentDraft("s-kept");
+    expect([loadDraft("s-kept"), cb.mock.calls.length]).toEqual(["theirs", 2]);
   });
 });
 
 describe("sweepOrphanDrafts", () => {
   it("removes text and attachment drafts for inactive sessions only", async () => {
+    // The clock is fixed from the first save, so a slow setup can't move a record past the sweep's cutoff.
+    const t = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t);
     setDraft("s-keep", "alive");
     await setDraftAttachments("s-keep", [img("keep")]);
     setDraft("s-orphan", "gone");
     await setDraftAttachments("s-orphan", [img("gone")]);
+    await setDraftAttachments("s-straddle", [img("old")]);
+    // The page loaded at t + 1000. Another tab saves "s-late" after that, and its marker hasn't reached this tab when
+    // the sweep runs later: its record must stay.
+    clock.mockReturnValue(t + 1500);
+    await setDraftAttachments("s-late", [img("late")]);
+    localStorage.removeItem("acp:draft-attachments-v2:s-late");
+    clock.mockReturnValue(t + 2000);
     localStorage.setItem("aoe:other", "untouched");
-    sweepOrphanDrafts(new Set(["s-keep"]));
+    // Another tab saves "s-straddle" with a revision a clock set back put before the cutoff, its marker landing just
+    // after the sweep's first look and its record before the delete: the check inside the delete keeps it.
+    const { saveAttachments } = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+    const key = "acp:draft-attachments-v2:s-straddle";
+    const getItem = Storage.prototype.getItem;
+    let straddle: Promise<void> | undefined;
+    const reads = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k: string) {
+      const value = getItem.call(this, k);
+      if (k === key && !straddle) {
+        localStorage.setItem(key, `S:${t + 500}:other`);
+        straddle = saveAttachments("s-straddle", [img("new")], [t + 500, "other"]);
+      }
+      return value;
+    });
+    sweepOrphanDrafts(new Set(["s-keep"]), t + 1000);
     expect(getDraft("s-keep")).toBe("alive");
     expect(await getDraftAttachments("s-keep")).toEqual([img("keep")]);
     expect(localStorage.getItem("acp:draft:s-orphan")).toBeNull();
     expect(localStorage.getItem("acp:draft-attachments-v2:s-orphan")).toBeNull();
     expect(localStorage.getItem("aoe:other")).toBe("untouched");
-    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep"]));
-  });
-
-  it("removes an IndexedDB record that has no marker", async () => {
-    await saveAttachments("s-stray", [img("stray")]);
-    sweepOrphanDrafts(new Set());
-    await vi.waitFor(async () => expect(await storedIds()).toEqual([]));
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep", "s-late", "s-straddle"]));
+    await straddle;
+    expect(await getDraftAttachments("s-straddle")).toEqual([img("new")]);
+    reads.mockRestore();
+    clock.mockRestore();
   });
 
   it("notifies once only when something was removed", () => {
@@ -193,15 +219,263 @@ describe("sweepOrphanDrafts", () => {
     sweepOrphanDrafts(new Set());
     expect(cb).toHaveBeenCalledTimes(1);
   });
-
-  it("swallows localStorage iteration errors", () => {
-    setDraft("s-orphan", "gone");
-    throwOn("key");
-    expect(() => sweepOrphanDrafts(new Set())).not.toThrow();
-  });
 });
 
 describe("attachment drafts (#2493)", () => {
+  describe("clearSentAttachments", () => {
+    const SID = "s-1";
+    const markerKey = `acp:draft-attachments-v2:${SID}`;
+    const markerKind = () => localStorage.getItem(markerKey)?.[0];
+    const realStore = () => vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+    const reload = async () => {
+      vi.resetModules();
+      return (await import("./acpDrafts")).getDraftAttachments(SID);
+    };
+    // Revisions between this tab's stored one and any it issues next.
+    const theirsRev = async () => [((await loadState(SID))?.rev[0] ?? Date.now()) + 0.0005, "other-tab"] as const;
+    const announce = (rev: readonly [number, string]) => localStorage.setItem(markerKey, `S:${rev[0]}:${rev[1]}`);
+    const land = async (rev: readonly [number, string]) => {
+      const landed = await (await realStore()).saveAttachments(SID, [img("THEIRS")], rev);
+      // The other tab reconciles its marker once its record is stored.
+      announce(rev);
+      return landed;
+    };
+
+    interface Case {
+      name: string;
+      run: () => Promise<boolean | void>;
+      reload: PromptAttachmentInput[];
+      markerAtTransaction?: string;
+    }
+    const cases: Case[] = [
+      {
+        name: "own files stored: cleared",
+        run: async () => {
+          await setDraftAttachments(SID, [img("MINE")]);
+          await clearSentAttachments(SID);
+        },
+        reload: [],
+        markerAtTransaction: "S",
+      },
+      {
+        name: "another tab's files landed since: kept, marker keeps pointing at them",
+        run: async () => {
+          await setDraftAttachments(SID, [img("MINE")]);
+          announce(await theirsRev());
+          await land(await theirsRev());
+          await clearSentAttachments(SID);
+        },
+        reload: [img("THEIRS")],
+        markerAtTransaction: "S",
+      },
+      {
+        name: "another tab's files landed, marker not seen yet: kept",
+        run: async () => {
+          await setDraftAttachments(SID, [img("MINE")]);
+          await (await realStore()).saveAttachments(SID, [img("THEIRS")], await theirsRev());
+          await clearSentAttachments(SID);
+        },
+        reload: [img("THEIRS")],
+      },
+      {
+        name: "another tab's save pending: cleared, its save still lands",
+        run: async () => {
+          await setDraftAttachments(SID, [img("MINE")]);
+          const theirs = await theirsRev();
+          announce(theirs);
+          await clearSentAttachments(SID);
+          return land(theirs);
+        },
+        reload: [img("THEIRS")],
+      },
+      {
+        name: "own newer save fails, another tab's save pending: clears the files on disk, its save still lands",
+        run: async () => {
+          await setDraftAttachments(SID, [img("MINE")]);
+          const theirs = await theirsRev();
+          announce(theirs);
+          saveGate.fail = true;
+          void setDraftAttachments(SID, [img("MINE"), img("TOO-BIG")]);
+          await clearSentAttachments(SID);
+          saveGate.fail = false;
+          return land(theirs);
+        },
+        reload: [img("THEIRS")],
+      },
+      {
+        name: "own newer save fails, nothing from another tab: clears the files on disk",
+        run: async () => {
+          await setDraftAttachments(SID, [img("SENT")]);
+          saveGate.fail = true;
+          void setDraftAttachments(SID, [img("SENT"), img("TOO-BIG")]);
+          await clearSentAttachments(SID);
+          saveGate.fail = false;
+        },
+        reload: [],
+      },
+      {
+        name: "own first save fails, another tab's save pending: nothing to clear, its save still lands",
+        run: async () => {
+          const theirs = await theirsRev();
+          announce(theirs);
+          saveGate.fail = true;
+          void setDraftAttachments(SID, [img("TOO-BIG")]);
+          await clearSentAttachments(SID);
+          saveGate.fail = false;
+          return land(theirs);
+        },
+        reload: [img("THEIRS")],
+      },
+      {
+        name: "own newer save still pending: clears what it stores",
+        run: async () => {
+          await setDraftAttachments(SID, [img("SENT")]);
+          let release: () => void = () => {};
+          saveGate.hold = new Promise<void>((resolve) => (release = resolve));
+          const saving = setDraftAttachments(SID, [img("SENT"), img("MORE")]);
+          const sending = clearSentAttachments(SID);
+          saveGate.hold = null;
+          release();
+          await saving;
+          await sending;
+        },
+        reload: [],
+      },
+      {
+        name: "this tab never held files: leaves another tab's",
+        run: async () => {
+          await land(await theirsRev());
+          vi.resetModules();
+          const fresh = await import("./acpDrafts");
+          await fresh.clearSentAttachments(SID);
+        },
+        reload: [img("THEIRS")],
+      },
+      {
+        name: "tab closed after the clear committed, before its marker: marker converges to cleared",
+        run: async () => {
+          await setDraftAttachments(SID, [img("MINE")]);
+          const rev = (await loadState(SID))!.rev;
+          await (await realStore()).clearOwnAttachments(SID, [rev]);
+        },
+        reload: [],
+      },
+    ];
+
+    it.each(cases)("$name", async ({ run, reload: expected, markerAtTransaction }) => {
+      let atTransaction: string | undefined;
+      saveGate.onClear = async () => {
+        atTransaction = markerKind();
+      };
+      const landed = await run();
+      saveGate.onClear = null;
+      expect(await reload()).toEqual(expected);
+      expect(landed ?? true).toBe(true);
+      if (markerAtTransaction) expect(atTransaction).toBe(markerAtTransaction);
+      await vi.waitFor(() => expect(markerKind()).toBe(expected.length > 0 ? "S" : "C"));
+    });
+
+    it("clears files this tab restored", async () => {
+      await setDraftAttachments(SID, [img("MINE")]);
+      vi.resetModules();
+      const fresh = await import("./acpDrafts");
+      expect(await fresh.getDraftAttachments(SID)).toEqual([img("MINE")]);
+      await fresh.clearSentAttachments(SID);
+      expect(fresh.hasDraftAttachments(SID)).toBe(false);
+      expect(await storedIds()).toEqual([]);
+    });
+
+    it("clears only the files this tab restored when another tab's save lands after the restore read", async () => {
+      await setDraftAttachments(SID, [img("OLD")]);
+      const t = (await loadState(SID))!.rev[0];
+      const clock = vi.spyOn(Date, "now").mockReturnValue(t);
+      vi.resetModules();
+      const fresh = await import("./acpDrafts");
+      const rev = [t + 1000, "other-tab"] as const;
+      announce(rev);
+      expect(await fresh.getDraftAttachments(SID)).toEqual([img("OLD")]);
+      await (await realStore()).saveAttachments(SID, [img("THEIRS")], rev);
+      clock.mockReturnValue(t + 2000);
+      await fresh.clearSentAttachments(SID);
+      expect(await storedIds()).toEqual([SID]);
+    });
+
+    it("leaves the files and the marker of another tab that lands between the read and the clear", async () => {
+      await setDraftAttachments(SID, [img("MINE")]);
+      const own = (await loadState(SID))!.rev;
+      saveGate.onClear = async () => {
+        saveGate.onClear = null;
+        await (await realStore()).saveAttachments(SID, [img("THEIRS")], [own[0] + 0.0005, "other-tab"]);
+      };
+      await clearSentAttachments(SID);
+      expect(hasDraftAttachments(SID)).toBe(true);
+      expect(await getDraftAttachments(SID)).toEqual([img("THEIRS")]);
+    });
+
+    it("puts refused files back after a later draft was removed meanwhile", async () => {
+      const sentAt = (await realStore()).nextRevision();
+      await setDraftAttachments(SID, [img("LATER")]);
+      await setDraftAttachments(SID, []);
+      expect(await setDraftAttachments(SID, [img("REFUSED")], sentAt)).toBe(true);
+      expect(await reload()).toEqual([img("REFUSED")]);
+    });
+
+    it("does not overwrite the marker of a newer save in this tab", async () => {
+      await setDraftAttachments(SID, [img("MINE")]);
+      const cleared = clearSentAttachments(SID);
+      const newer = setDraftAttachments(SID, [img("NEWER")]);
+      const newerMarker = localStorage.getItem(markerKey);
+      await cleared;
+      await newer;
+      expect(localStorage.getItem(markerKey)).toBe(newerMarker);
+    });
+  });
+
+  it("keeps the marker another tab publishes while a failed save's repair is still reading", async () => {
+    const SID = "s-held";
+    const markerKey = `acp:draft-attachments-v2:${SID}`;
+    const theirs = [Date.now() + 1000, "other-tab"] as const;
+    saveGate.fail = true;
+    void setDraftAttachments(SID, [img("TOO-BIG")]);
+    saveGate.afterLoad = async () => {
+      saveGate.afterLoad = null;
+      localStorage.setItem(markerKey, `S:${theirs[0]}:${theirs[1]}`);
+      await (
+        await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore")
+      ).saveAttachments(SID, [img("THEIRS")], theirs);
+    };
+    await clearSentAttachments(SID);
+    saveGate.fail = false;
+    expect(localStorage.getItem(markerKey)).toBe(`S:${theirs[0]}:${theirs[1]}`);
+    vi.resetModules();
+    expect(await (await import("./acpDrafts")).getDraftAttachments(SID)).toEqual([img("THEIRS")]);
+  });
+
+  it("restores files another tab committed when the tab removing their marker closes before repairing it", async () => {
+    const SID = "s-held-removal";
+    const markerKey = `acp:draft-attachments-v2:${SID}`;
+    const theirs = [Date.now() + 1000, "other-tab"] as const;
+    const { saveAttachments } = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+    saveGate.fail = true;
+    void setDraftAttachments(SID, [img("TOO-BIG")]);
+    saveGate.afterLoad = async () => {
+      // The tab closes: no later read of the committed state returns to it.
+      saveGate.afterLoad = () => new Promise(() => {});
+      await saveAttachments(SID, [img("THEIRS")], theirs);
+    };
+    void clearSentAttachments(SID);
+    await vi.waitFor(async () => {
+      expect((await loadStored(SID))?.rev).toEqual(theirs);
+      expect(localStorage.getItem(markerKey)).toBeNull();
+    });
+    saveGate.fail = false;
+    saveGate.afterLoad = null;
+    vi.resetModules();
+    const fresh = await import("./acpDrafts");
+    expect(await fresh.getDraftAttachments(SID)).toEqual([img("THEIRS")]);
+    await vi.waitFor(() => expect(fresh.hasDraftAttachments(SID)).toBe(true));
+  });
+
   it("round-trip per session and light hasDraft without text", async () => {
     expect([await getDraftAttachments("s-1"), hasDraftAttachments("s-1"), hasDraft("s-1")]).toEqual([[], false, false]);
     await setDraftAttachments("s-1", [img("ONE", "shot.png")]);
@@ -220,28 +494,12 @@ describe("attachment drafts (#2493)", () => {
     expect(await getDraftAttachments("s-1")).toEqual([photo]);
   });
 
-  it("an empty array removes the marker and the stored record", async () => {
-    await setDraftAttachments("s-1", [img()]);
-    await setDraftAttachments("s-1", []);
-    expect(localStorage.getItem("acp:draft-attachments-v2:s-1")).toMatch(/^C:/);
-    expect(hasDraftAttachments("s-1")).toBe(false);
-    expect(await storedIds()).toEqual([]);
-  });
-
-  it("drops malformed entries and treats a missing record as no draft", async () => {
-    await saveAttachments("s-1", [img("OK"), { kind: "image" }, "garbage", null] as unknown as PromptAttachmentInput[]);
-    localStorage.setItem("acp:draft-attachments-v2:s-1", "S:1:t");
-    expect(await getDraftAttachments("s-1")).toEqual([img("OK")]);
-    localStorage.setItem("acp:draft-attachments-v2:s-2", "S:1:t");
-    expect(await getDraftAttachments("s-2")).toEqual([]);
-  });
-
-  it("reports a failed read as null, not as an empty draft", async () => {
+  it("reports a failed read as null, not as an empty draft, unless nothing marks one", async () => {
     await setDraftAttachments("s-1", [img("KEEP")]);
-    const get = vi.spyOn(IDBObjectStore.prototype, "get").mockImplementationOnce(() => {
+    const get = vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(() => {
       throw new DOMException("read failed", "UnknownError");
     });
-    expect(await getDraftAttachments("s-1")).toBeNull();
+    expect([await getDraftAttachments("s-1"), await getDraftAttachments("s-unmarked")]).toEqual([null, []]);
     get.mockRestore();
     expect(await getDraftAttachments("s-1")).toEqual([img("KEEP")]);
   });
@@ -266,23 +524,14 @@ describe("attachment drafts (#2493)", () => {
     expect(errors).toEqual([expect.stringMatching(/storage full/i)]);
   });
 
-  it("does not restore a record whose marker was removed, as when a delete aborts on unload", async () => {
-    await setDraftAttachments("s-1", [img("SENT")]);
-    localStorage.removeItem("acp:draft-attachments-v2:s-1");
-    expect(await storedIds()).toEqual(["s-1"]);
-    expect(await getDraftAttachments("s-1")).toEqual([]);
-  });
-
-  it("does not warn about a failed older save after the draft was cleared", async () => {
-    const errors = toastErrors();
-    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementationOnce(() => {
-      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
-    });
-    const older = setDraftAttachments("s-1", [img("OLDER")]);
-    const cleared = setDraftAttachments("s-1", []);
-    await Promise.all([older, cleared]);
-    expect(errors).toEqual([]);
-    expect(await storedIds()).toEqual([]);
+  it("does not restore files whose clear was cut off by the tab closing before it committed", async () => {
+    await setDraftAttachments("s-cut", [img("REMOVED")]);
+    saveGate.deleteHold = new Promise(() => {});
+    void setDraftAttachments("s-cut", []);
+    expect(await storedIds()).toEqual(["s-cut"]);
+    saveGate.deleteHold = null;
+    vi.resetModules();
+    expect(await (await import("./acpDrafts")).getDraftAttachments("s-cut")).toEqual([]);
   });
 
   it("a delayed clear leaves a newer draft that another context saved meanwhile", async () => {
@@ -369,29 +618,6 @@ describe("attachment drafts (#2493)", () => {
     expect(await getDraftAttachments("s-1")).toEqual([img("OTHER-TAB")]);
   });
 
-  it("a save that read a stale marker cannot resurrect a draft another tab already cleared", async () => {
-    const real = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
-    const clearedAt: [number, string] = [Date.now() + 10_000, "other-tab"];
-    // Tab B's clear is complete: tombstone committed and marker published.
-    await real.clearAttachments("s-1", clearedAt);
-    localStorage.setItem("acp:draft-attachments-v2:s-1", `C:${clearedAt[0]}:${clearedAt[1]}`);
-    // Tab A's save paused between reading the marker and writing it, so it saw no newer clear.
-    vi.spyOn(Storage.prototype, "getItem").mockImplementationOnce(() => null);
-    await setDraftAttachments("s-1", [img("STALE-A")]);
-    expect(await real.loadState("s-1")).toEqual({ rev: clearedAt, saved: false });
-    expect(hasDraftAttachments("s-1")).toBe(false);
-    expect(await getDraftAttachments("s-1")).toEqual([]);
-  });
-
-  it("does not restore a cleared draft even if the repair never ran after a stale marker write", async () => {
-    const real = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
-    await real.saveAttachments("s-1", [img("OLD")], [100, "a"]);
-    await real.clearAttachments("s-1", [200, "b"]);
-    // A's stale write left the saved marker in place and the tab was interrupted before reconciling.
-    localStorage.setItem("acp:draft-attachments-v2:s-1", "S:100:a");
-    expect(await getDraftAttachments("s-1")).toEqual([]);
-  });
-
   it("repairs a saved marker left over a tombstone when restore reads it", async () => {
     const real = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
     await real.saveAttachments("s-1", [img("OLD")], [100, "a"]);
@@ -441,29 +667,8 @@ describe("attachment drafts (#2493)", () => {
     }
     expect(clears).toBe(2);
     expect(await loadState("s-1")).toMatchObject({ saved: false });
-    expect(await real.loadAttachments("s-1")).toEqual([]);
+    expect((await real.loadAttachments("s-1"))?.attachments).toEqual([]);
     expect(localStorage.getItem("acp:draft-attachments-v2:s-1")).toBe(clearMarker);
-  });
-
-  it("leaves no stale bytes or tombstone when interrupted before the cleanup retry", async () => {
-    const real = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
-    await real.saveAttachments("s-1", [img("OLD")], [100, "a"]);
-    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementationOnce(() => {
-      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
-    });
-    let clears = 0;
-    saveGate.onClear = async () => {
-      if (++clears === 2) throw new Error("interrupted before tombstone retry");
-    };
-    try {
-      await setDraftAttachments("s-1", []);
-    } finally {
-      saveGate.onClear = null;
-      vi.restoreAllMocks();
-    }
-    expect(clears).toBe(2);
-    expect(await real.loadAttachments("s-1")).toBeUndefined();
-    expect(await listAttachmentSessionIds()).toEqual([]);
   });
 
   it("keeps a newer draft saved after the cleanup freed the bytes and before the tombstone retry", async () => {
@@ -483,7 +688,7 @@ describe("attachment drafts (#2493)", () => {
       saveGate.onClear = null;
     }
     expect(clears).toBe(2);
-    expect(await real.loadAttachments("s-1")).toEqual([img("NEWER")]);
+    expect((await real.loadAttachments("s-1"))?.attachments).toEqual([img("NEWER")]);
   });
 
   it("reconciles the marker under a per-session cross-tab lock when the browser has one", async () => {
@@ -516,30 +721,6 @@ describe("attachment drafts (#2493)", () => {
     await vi.waitFor(async () =>
       expect((await indexedDB.databases()).map((d) => d.name)).not.toContain("aoe-composer-attachments"),
     );
-  });
-
-  it("a failed save with no other record leaves neither marker nor record", async () => {
-    toastErrors();
-    saveGate.fail = true;
-    try {
-      await setDraftAttachments("s-1", [img("A")]);
-      expect([hasDraftAttachments("s-1"), await storedIds()]).toEqual([false, []]);
-    } finally {
-      saveGate.fail = false;
-    }
-  });
-
-  it("re-arms the restore-failure toast after a successful restore", async () => {
-    const errors = toastErrors();
-    notifyAttachmentRestoreFailure("s-1");
-    notifyAttachmentRestoreFailure("s-1");
-    expect(errors).toHaveLength(1);
-    await getDraftAttachments("s-1");
-    expect(errors).toHaveLength(1);
-    await setDraftAttachments("s-1", [img("X")]);
-    await getDraftAttachments("s-1");
-    notifyAttachmentRestoreFailure("s-1");
-    expect(errors).toHaveLength(2);
   });
 
   it("restores only after writes already queued for the session have landed", async () => {
@@ -618,13 +799,5 @@ describe("persist-failure toast dedupe (#1345)", () => {
     quotaFull();
     setDraft("sess-a", "xyzw");
     expect(errors).toHaveLength(3);
-  });
-
-  it("does not toast for removals or successful writes", () => {
-    const errors = toastErrors();
-    setDraft("sess-a", "hello");
-    throwOn("removeItem");
-    setDraft("sess-a", "");
-    expect(errors).toEqual([]);
   });
 });

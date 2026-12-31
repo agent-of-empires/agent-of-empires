@@ -10,6 +10,14 @@ function isUserTurnBoundary(row: ActivityRow): boolean {
   return row.kind === "user_prompt" || row.kind === "user_diff_comments";
 }
 
+/** First user turn in `[from, to)`, or -1. */
+function firstUserBoundaryIndex(rows: readonly ActivityRow[], from: number, to: number): number {
+  for (let i = from; i < to; i += 1) {
+    if (isUserTurnBoundary(rows[i]!)) return i;
+  }
+  return -1;
+}
+
 export function lastUserBoundaryIndex(rows: readonly ActivityRow[]): number {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     if (isUserTurnBoundary(rows[i]!)) return i;
@@ -53,14 +61,41 @@ export function historyWindowStart(rows: readonly ActivityRow[], visibleRows: nu
   if (visibleRows <= 0) return 0;
   const cap = Math.max(0, rows.length - visibleRows);
   if (cap === 0) return 0;
-  let start = cap;
-  for (let i = cap; i < rows.length; i += 1) {
-    if (isUserTurnBoundary(rows[i]!)) {
-      start = i;
-      break;
-    }
+  const boundary = firstUserBoundaryIndex(rows, cap, rows.length);
+  return snapBackToSubagentParent(rows, boundary < 0 ? cap : boundary);
+}
+
+/** `snapBackToSubagentParent` for every row, in one pass. */
+function subagentRoots(rows: readonly ActivityRow[]): number[] {
+  const toolStarts = new Map<string, number>();
+  const roots: number[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const { kind, tool } = rows[i]!;
+    const parent = tool?.parent_tool_call_id ? toolStarts.get(tool.parent_tool_call_id) : undefined;
+    roots.push(parent === undefined ? i : roots[parent]!);
+    if (kind === "tool_start" && tool) toolStarts.set(tool.id, i);
   }
-  return snapBackToSubagentParent(rows, start);
+  return roots;
+}
+
+/**
+ * `visibleRows` for one "Load earlier": a single step inside a long turn would snap forward to `start` again.
+ * Each step scans only the rows it exposes, since a retained turn has no size limit.
+ */
+export function growHistoryWindow(rows: readonly ActivityRow[], visibleRows: number, start: number): number {
+  let grown = visibleRows + HISTORY_WINDOW_STEP;
+  let scanned = rows.length;
+  let boundary = -1;
+  let roots: number[] | undefined;
+  for (; grown < rows.length; grown += HISTORY_WINDOW_STEP) {
+    const cap = rows.length - grown;
+    const exposed = firstUserBoundaryIndex(rows, cap, scanned);
+    if (exposed >= 0) boundary = exposed;
+    scanned = cap;
+    // A user turn is never a sub-agent child, so only a cut without one can snap back.
+    if (boundary >= 0 ? boundary < start : cap < start || (roots ??= subagentRoots(rows))[cap]! < start) break;
+  }
+  return grown;
 }
 
 const clearProjections = new WeakMap<readonly ActivityRow[], readonly ActivityRow[]>();
@@ -111,9 +146,9 @@ export function clearHistoryProjection(rows: readonly ActivityRow[]): readonly A
 
 /** The fold pins to the last `/clear`; the message tree, runtime key, and banner all measure from here. */
 export function lastClearIndex(rows: readonly ActivityRow[]): number {
-  const projected = clearHistoryProjection(rows);
-  for (let i = projected.length - 1; i >= 0; i -= 1) {
-    if (projected[i]!.kind === "session_cleared") return i;
+  rows = clearHistoryProjection(rows);
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i]!.kind === "session_cleared") return i;
   }
   return -1;
 }
@@ -129,7 +164,6 @@ export function historyWindow(
   visibleRows: number,
   showClearedTurns: boolean,
 ): HistoryWindow {
-  rows = clearHistoryProjection(rows);
   const start = historyWindowStart(rows, visibleRows);
   return { start, canLoadEarlier: canLoadEarlierFrom(rows, start, showClearedTurns) };
 }

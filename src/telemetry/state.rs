@@ -203,7 +203,7 @@ pub fn rotate_install_id() -> Result<String> {
 
 pub fn record_cli_command(name: &str) {
     // Never persist a name outside the clap vocabulary; wire filtering does not protect the file.
-    if !crate::cli::CLI_COMMAND_NAMES.contains(&name) {
+    if !super::CLI_COMMAND_NAMES.contains(&name) {
         return;
     }
     let result = update_state_locked(|state| {

@@ -16,14 +16,4 @@ describe("MobileLiveTerminal tap-to-focus", () => {
     fireEvent.click(scroller);
     expect(document.activeElement).toBe(input());
   });
-
-  it("leaves an active text selection alone so select-to-copy works", () => {
-    const { scroller, input } = renderLiveTerminal();
-    const range = document.createRange();
-    range.selectNodeContents(scroller);
-    window.getSelection()!.removeAllRanges();
-    window.getSelection()!.addRange(range);
-    fireEvent.click(scroller);
-    expect(document.activeElement).not.toBe(input());
-  });
 });

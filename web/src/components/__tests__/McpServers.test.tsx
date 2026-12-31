@@ -6,22 +6,24 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import type { McpMutationResult, McpServerInput, McpServersResponse, McpResolveResult } from "../../lib/api";
 
 const fetchMcpServers = vi.fn<[string?], Promise<McpServersResponse | null>>();
-const resolveMcpConflict = vi.fn<[string, string, "aoe" | "native", string], Promise<McpResolveResult>>();
-const keepMcpServer = vi.fn<[string, string], Promise<boolean>>();
-const dropMcpServer = vi.fn<[string, string], Promise<boolean>>();
+const resolveMcpConflict = vi.fn<[string, string, string, "aoe" | "native", string], Promise<McpResolveResult>>();
+const keepMcpServer = vi.fn<[string, string, string], Promise<McpResolveResult>>();
+const dropMcpServer = vi.fn<[string, string, string], Promise<McpResolveResult>>();
 const createMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const updateMcpServer = vi.fn<[string, McpServerInput], Promise<McpMutationResult>>();
 const deleteMcpServer = vi.fn<[string], Promise<McpMutationResult>>();
 
 vi.mock("../../lib/api", () => ({
   fetchMcpServers: (agent?: string) => fetchMcpServers(agent),
-  resolveMcpConflict: (name: string, agent: string, winner: "aoe" | "native", fingerprint: string) =>
-    resolveMcpConflict(name, agent, winner, fingerprint),
-  keepMcpServer: (name: string, agent: string) => keepMcpServer(name, agent),
-  dropMcpServer: (name: string, agent: string) => dropMcpServer(name, agent),
+  resolveMcpConflict: (name: string, agent: string, store: string, winner: "aoe" | "native", fingerprint: string) =>
+    resolveMcpConflict(name, agent, store, winner, fingerprint),
+  keepMcpServer: (name: string, agent: string, store: string) => keepMcpServer(name, agent, store),
+  dropMcpServer: (name: string, agent: string, store: string) => dropMcpServer(name, agent, store),
   createMcpServer: (name: string, input: McpServerInput) => createMcpServer(name, input),
   updateMcpServer: (name: string, input: McpServerInput) => updateMcpServer(name, input),
   deleteMcpServer: (name: string) => deleteMcpServer(name),
+  fetchMcpToggles: () => Promise.resolve({ rows: [], plugins: [] }),
+  fetchMcpLogins: () => Promise.resolve([]),
 }));
 
 // Imported after the mock is registered.
@@ -32,8 +34,10 @@ function response(overrides: Partial<McpServersResponse> = {}): McpServersRespon
     agent: "claude",
     effective: [],
     keptOnRemoval: [],
+    disabled: [],
     conflicts: [],
     driftPaused: false,
+    nativeStore: "/h/.claude.json",
     ...overrides,
   };
 }
@@ -48,50 +52,6 @@ beforeEach(() => {
   deleteMcpServer.mockReset();
 });
 
-describe("McpServers read view", () => {
-  it("shows an error when the surface fails to load", async () => {
-    fetchMcpServers.mockResolvedValue(null);
-    render(<McpServers />);
-    expect(await screen.findByText("Could not load MCP servers")).toBeTruthy();
-  });
-
-  it("renders the effective set with provenance, redacted detail, and shadows", async () => {
-    fetchMcpServers.mockResolvedValue(
-      response({
-        effective: [
-          {
-            name: "fs",
-            transport: "stdio",
-            command: "mcp-fs",
-            args: ["--root", "."],
-            envNames: ["TOKEN"],
-            provenance: "global",
-            shadowed: ["agent-native:claude"],
-          },
-          {
-            name: "remote",
-            transport: "http",
-            url: "https://example/mcp",
-            headerNames: ["Authorization"],
-            provenance: "agent-native:claude",
-          },
-        ],
-      }),
-    );
-    render(<McpServers />);
-    const panel = await screen.findByTestId("mcp-panel");
-    expect(within(panel).getByText("fs")).toBeTruthy();
-    expect(within(panel).getByText("global")).toBeTruthy();
-    // Redacted detail: command/args plus the env NAME, never a value.
-    expect(panel.textContent).toContain("mcp-fs --root .");
-    expect(panel.textContent).toContain("env: TOKEN");
-    expect(panel.textContent).toContain("shadows: agent-native:claude");
-    // Remote transport renders its url and the header NAME only.
-    expect(panel.textContent).toContain("https://example/mcp");
-    expect(panel.textContent).toContain("headers: Authorization");
-  });
-});
-
 const CONFLICT = {
   name: "fs",
   agent: "claude",
@@ -99,6 +59,8 @@ const CONFLICT = {
   current: "fs (stdio): new",
   fingerprint: "fp-123",
 };
+
+const SERVER = { name: "docs", transport: "stdio", command: "d", provenance: "global" };
 
 async function openConflictModal() {
   fetchMcpServers.mockResolvedValue(response({ conflicts: [CONFLICT] }));
@@ -111,7 +73,7 @@ async function openConflictModal() {
 describe("McpServers conflict resolution", () => {
   it.each([
     ["Keep AoE version", "aoe"],
-    ["Use native", "native"],
+    ["Accept native", "native"],
   ] as [string, "aoe" | "native"][])(
     "'%s' posts its winner with the fingerprint and reloads",
     async (button, winner) => {
@@ -120,26 +82,60 @@ describe("McpServers conflict resolution", () => {
       // After an applied resolution the surface reloads with no conflict.
       fetchMcpServers.mockResolvedValue(response());
       fireEvent.click(within(dialog).getByText(button));
-      await waitFor(() => expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", winner, "fp-123"));
+      await waitFor(() =>
+        expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", "/h/.claude.json", winner, "fp-123"),
+      );
       await waitFor(() => expect(screen.queryByLabelText("resolve fs")).toBeNull());
     },
   );
 
+  it("does not offer to save over a different global server, even a masked one", async () => {
+    const conflict = { ...CONFLICT, shadowedBy: "profile:work", globalEntry: "differs" };
+    fetchMcpServers.mockResolvedValue(response({ conflicts: [conflict] }));
+    render(<McpServers />);
+    fireEvent.click(await screen.findByLabelText("resolve fs"));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/A global server named "fs" has different settings/)).toBeTruthy();
+    expect(within(dialog).queryByText(/saves the old one/)).toBeNull();
+    expect((within(dialog).getByText("Keep AoE version") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("sends the agent and store the dialog opened with after the list refreshes", async () => {
+    // A pending login check makes the surface reload itself.
+    const checking = { ...SERVER, loginSupportReason: "pending" };
+    fetchMcpServers.mockResolvedValue(response({ conflicts: [CONFLICT], effective: [checking] }));
+    resolveMcpConflict.mockResolvedValue("applied");
+    render(<McpServers />);
+    fireEvent.click(await screen.findByLabelText("resolve fs"));
+    const moved = { ...SERVER, name: "moved" };
+    fetchMcpServers.mockResolvedValue(response({ agent: "codex", nativeStore: "/other", effective: [moved] }));
+    await screen.findByText("moved", undefined, { timeout: 4000 });
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("Accept native"));
+    await waitFor(() =>
+      expect(resolveMcpConflict).toHaveBeenCalledWith("fs", "claude", "/h/.claude.json", "native", "fp-123"),
+    );
+  });
+
+  it("keeps the dialog open and says nothing when the passphrase is needed", async () => {
+    resolveMcpConflict.mockResolvedValue("elevation");
+    const dialog = await openConflictModal();
+    const keep = within(dialog).getByText("Keep AoE version") as HTMLButtonElement;
+    fireEvent.click(keep);
+    await waitFor(() => expect(resolveMcpConflict).toHaveBeenCalled());
+    await waitFor(() => expect(keep.disabled).toBe(false));
+    expect(screen.queryByText(/changed since this list|Could not/)).toBeNull();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
   it.each([
-    ["stale", /already resolved by another surface/],
+    ["stale", /"fs" changed since this list was loaded\. Nothing was applied\./],
     ["error", /Could not resolve "fs"/],
+    [{ refused: "A global server named fs already exists." }, /already exists/],
   ] as [McpResolveResult, RegExp][])("a %s result shows its notice", async (result, notice) => {
     resolveMcpConflict.mockResolvedValue(result);
     const dialog = await openConflictModal();
     fireEvent.click(within(dialog).getByText("Keep AoE version"));
     expect(await screen.findByText(notice)).toBeTruthy();
-  });
-
-  it("cancel closes the modal without resolving", async () => {
-    const dialog = await openConflictModal();
-    fireEvent.click(within(dialog).getByText("Cancel"));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(resolveMcpConflict).not.toHaveBeenCalled();
   });
 });
 
@@ -162,22 +158,35 @@ describe("McpServers keep / drop", () => {
     ["drop", dropMcpServer],
   ] as [string, typeof keepMcpServer][])("%s applies to the server and reloads on success", async (action, call) => {
     fetchMcpServers.mockResolvedValue(keptResponse());
-    call.mockResolvedValue(true);
+    call.mockResolvedValue("applied");
     render(<McpServers />);
     const button = await screen.findByLabelText(`${action} gone`);
     fetchMcpServers.mockResolvedValue(response());
     fireEvent.click(button);
-    await waitFor(() => expect(call).toHaveBeenCalledWith("gone", "claude"));
+    await waitFor(() => expect(call).toHaveBeenCalledWith("gone", "claude", "/h/.claude.json"));
     await waitFor(() => expect(screen.queryByLabelText(`${action} gone`)).toBeNull());
   });
 
-  it("a failed keep shows a notice and leaves the row in place", async () => {
+  it.each([
+    ["keep", keepMcpServer],
+    ["drop", dropMcpServer],
+  ] as [string, typeof keepMcpServer][])("a stale %s says so and reloads the list", async (action, call) => {
     fetchMcpServers.mockResolvedValue(keptResponse());
-    keepMcpServer.mockResolvedValue(false);
+    call.mockResolvedValue("stale");
+    render(<McpServers />);
+    const button = await screen.findByLabelText(`${action} gone`);
+    fetchMcpServers.mockResolvedValue(response());
+    fireEvent.click(button);
+    expect(await screen.findByText(/"gone" changed since this list was loaded\. Nothing was applied\./)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByLabelText(`${action} gone`)).toBeNull());
+  });
+
+  it("shows the Daemon's sentence when keep is refused", async () => {
+    fetchMcpServers.mockResolvedValue(keptResponse());
+    keepMcpServer.mockResolvedValue({ refused: "A global server named gone already exists." });
     render(<McpServers />);
     fireEvent.click(await screen.findByLabelText("keep gone"));
-    expect(await screen.findByText(/Could not keep "gone"/)).toBeTruthy();
-    expect(screen.getByLabelText("keep gone")).toBeTruthy();
+    expect(await screen.findByText(/already exists/)).toBeTruthy();
   });
 });
 

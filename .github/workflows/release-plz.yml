@@ -30,6 +30,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       startsWith(github.event.pull_request.head.ref, 'release-plz-')
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-release-plz-tag-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: write
@@ -51,7 +52,9 @@ jobs:
           MERGE: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
           set -euo pipefail
-          git fetch -q origin "refs/pull/$PR/head"
+          # A stalled connection holds git for 300 s.
+          retry() { timeout 60 "$@" || timeout 60 "$@" || timeout 60 "$@"; }
+          retry git fetch -q origin "refs/pull/$PR/head"
           BASE="$(git merge-base FETCH_HEAD "$MERGE~1")"
           MISSED="$(git log --oneline "$BASE..$MERGE~1")"
           if [ -n "$MISSED" ]; then
@@ -63,7 +66,7 @@ jobs:
         uses: $/.github/actions/rust-toolchain
 
       - name: Run release-plz
-        uses: release-plz/action@v0.5.148
+        uses: release-plz/action@v0.5.149
         with:
           command: release
         env:
@@ -85,6 +88,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       !(github.event_name == 'push' && contains(toJSON(github.event.commits.*.message), 'chore: release v'))
     runs-on: ${{ (github.event.pull_request.head.repo.fork || vars.RUNS_ON_DISABLED == 'true') && 'ubuntu-latest' || format('runs-on={0}-release-plz-pr-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 45
     # Never cancel: a cancelled run can leave the release PR half-updated.
     concurrency:
       group: release-plz-${{ github.ref }}
@@ -101,8 +105,30 @@ jobs:
         uses: $/.github/actions/rust-toolchain
 
       - name: Run release-plz
-        uses: release-plz/action@v0.5.148
+        id: release-plz
+        uses: release-plz/action@v0.5.149
         with:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+
+      # Each refresh drops this commit, so it is added again. Its author must be a bot:
+      # release-plz closes a release PR that holds another person's commit.
+      - name: Record the plugin API version this release ships
+        if: steps.release-plz.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr).head_branch }}
+        run: |
+          set -euo pipefail
+          FILE=aoe-plugin-api/src/lib.rs
+          NUMBER="$(sed -n 's/^pub const API_VERSION: u32 = \([0-9]*\);$/\1/p' "$FILE")"
+          sed -i "s/^const RELEASED_API_VERSION: u32 = .*/const RELEASED_API_VERSION: u32 = ${NUMBER:?};/" "$FILE"
+          grep -qx "const RELEASED_API_VERSION: u32 = $NUMBER;" "$FILE"
+          if git diff --quiet HEAD -- "$FILE"; then exit 0; fi
+          BOT='github-actions[bot]' EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+          gh api --silent -X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" \
+            -f branch="$BRANCH" -f sha="$(git rev-parse "HEAD:$FILE")" -f content="$(base64 -w0 "$FILE")" \
+            -f message="chore: record plugin API version $NUMBER" \
+            -f "author[name]=$BOT" -f "author[email]=$EMAIL" \
+            -f "committer[name]=$BOT" -f "committer[email]=$EMAIL"

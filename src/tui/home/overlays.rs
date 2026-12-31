@@ -51,7 +51,11 @@ impl HomeView {
                 changed = true;
             }
         }
+        changed |= self.poll_companion_extension();
         changed |= self.tick_sandbox_login();
+        if let Some(dialog) = &mut self.mcp_login_dialog {
+            changed |= dialog.tick();
+        }
 
         // Poll the skills manager's in-flight share.
         if let Some(dialog) = &mut self.skills_manager_dialog {
@@ -66,6 +70,99 @@ impl HomeView {
         }
 
         changed
+    }
+
+    /// Applies the diff view's finished background work. True means redraw.
+    pub(crate) fn poll_diff(&mut self) -> bool {
+        let Some(diff) = &mut self.diff_view else {
+            return false;
+        };
+        let wait = std::time::Duration::ZERO;
+        diff.land_scan(wait) | diff.land_file(wait)
+    }
+
+    /// Apply the Daemon's answer to a pending creation's extension offer, or a
+    /// sent answer to the user. True when anything changed.
+    fn poll_companion_extension(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(pending) = self.pending_extension_offer.as_ref() {
+            let received = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("the offer request worker stopped".to_string()))
+                }
+            };
+            if let Some(result) = received {
+                let pending = self.pending_extension_offer.take().expect("offer pending");
+                if let Some(dialog) = &mut self.new_dialog {
+                    dialog.set_waiting_message(None);
+                }
+                changed = true;
+                match result {
+                    Ok(Some(offer)) => {
+                        self.extension_install_dialog = Some(ExtensionInstallDialog::new(&offer));
+                        self.pending_extension_install_data = Some(pending.data);
+                    }
+                    Ok(None) => self.continue_creation_after_extension(pending.data),
+                    Err(error) => {
+                        tracing::warn!(target: "tui.home", %error, "companion extension offer failed; creating the session without a prompt");
+                        self.continue_creation_after_extension(pending.data);
+                    }
+                }
+            }
+        }
+        if let Some(pending) = self.pending_extension_decision.as_ref() {
+            let received = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("the decision request worker stopped".to_string()))
+                }
+            };
+            if let Some(result) = received {
+                let pending = self
+                    .pending_extension_decision
+                    .take()
+                    .expect("decision pending");
+                if let Some(dialog) = &mut self.new_dialog {
+                    dialog.set_waiting_message(None);
+                }
+                changed = true;
+                match result {
+                    Ok(()) if pending.installed => self.flash_status(format!(
+                        "{} the {} companion extension",
+                        if pending.is_update {
+                            "Updated"
+                        } else {
+                            "Installed"
+                        },
+                        pending.display_name
+                    )),
+                    Ok(()) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "tui.home", %error, "companion extension decision failed");
+                        if pending.installed {
+                            self.info_dialog = Some(InfoDialog::sized_to_fit(
+                                "Companion extension not installed",
+                                &format!(
+                                    "{error}\n\nSome files may have changed already. Session creation continues."
+                                ),
+                            ));
+                        }
+                    }
+                }
+                self.continue_creation_after_extension(pending.data);
+            }
+        }
+        changed
+    }
+
+    /// Carry on with a creation whose extension offer is settled.
+    fn continue_creation_after_extension(&mut self, data: NewSessionData) {
+        if let Some(action) = self.maybe_confirm_volume_ignores_globs(data) {
+            self.pending_dialog_click_action = Some(action);
+        }
     }
 
     /// Whether the user is currently looking at a surface where they're
@@ -85,7 +182,7 @@ impl HomeView {
             || self.info_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self
-                .intro_dialog
+                .welcome_dialog
                 .as_ref()
                 .is_some_and(|d| d.wants_text_selection())
     }
@@ -113,19 +210,22 @@ impl HomeView {
             || self.rename_dialog.is_some()
             || self.worktree_name_dialog.is_some()
             || self.sandbox_login_dialog.is_some()
+            || self.mcp_login_dialog.is_some()
             || self.new_group_dialog.is_some()
             || self.restart_dialog.is_some()
             || self.context_menu.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
+            || self.extension_install_dialog.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
-            || self.intro_dialog.is_some()
+            || self.welcome_dialog.is_some()
             || self.no_agents_dialog.is_some()
             || self.changelog_dialog.is_some()
             || self.info_dialog.is_some()
             || self.connections_view.is_some()
             || self.snooze_duration_dialog.is_some()
+            || self.session_filter_dialog.is_some()
             || self.profile_picker_dialog.is_some()
             || self.group_picker_dialog.is_some()
             || self.sort_picker_dialog.is_some()
@@ -136,11 +236,11 @@ impl HomeView {
             || self.skills_manager_dialog.is_some()
             || self.command_palette.is_some()
             || self.tool_picker_dialog.is_some()
+            || self.plugin_link_picker_dialog.is_some()
             || self.send_message_dialog.is_some()
             || self.permission_response_dialog.is_some()
             || self.agent_question_dialog.is_some()
             || self.update_confirm_dialog.is_some()
-            || self.telemetry_consent_dialog.is_some()
             || self.tips_dialog.is_some()
             || self.serve_view.is_some()
             || self.settings_view.is_some()
@@ -254,6 +354,29 @@ impl HomeView {
     /// host terminal can't; over SSH nothing opens, so the URL is copied via
     /// OSC 52 instead.
     pub(in crate::tui) fn open_link(&mut self, url: &str) {
+        self.open_link_with_fallback(url, true, None);
+    }
+
+    /// Open a Session's associated record without copying plugin-provided text
+    /// to the clipboard when no browser opens it.
+    pub(in crate::tui) fn open_record_link(&mut self, url: &str) {
+        self.open_link_with_fallback(url, false, None);
+    }
+
+    /// Open a plugin link. An absolute link carries no token and copies nothing;
+    /// on failure its URL is shown so it stays reachable. A relative one may
+    /// carry the dashboard token and is copied to the clipboard instead. Both
+    /// name `what` when the link opens.
+    pub(in crate::tui) fn open_plugin_link(&mut self, url: &str, is_absolute: bool, what: &str) {
+        if is_absolute {
+            self.open_link_with_fallback(url, false, Some(what));
+        } else {
+            self.open_dashboard_url(url, what);
+        }
+    }
+
+    /// `what` names the link in the flash when it opens.
+    fn open_link_with_fallback(&mut self, url: &str, copy_on_failure: bool, what: Option<&str>) {
         let opened = if crate::util::is_http_url(url) {
             crate::util::open_url::open_url(url)
         } else if crate::util::is_openable_link(url, &self.preview_link_prefixes) {
@@ -269,11 +392,14 @@ impl HomeView {
             ))
         };
         let status = match opened {
-            Ok(()) => format!("opened {url}"),
-            Err(e) => {
+            Ok(()) => format!("opened {}", what.unwrap_or(url)),
+            Err(e) if copy_on_failure => {
                 crate::tui::clipboard::copy_to_clipboard(url);
                 format!("{e}; copied {url}")
             }
+            // Record and absolute plugin links never copy to clipboard; show the
+            // URL so it is still reachable when opening fails (e.g. over SSH).
+            Err(e) => format!("{e}; {url}"),
         };
         self.flash_status(status);
     }

@@ -1,10 +1,10 @@
-// Profiles settings tab (/settings/profiles): create, set-default, the retired
-// /profiles redirect, and read-only mode, against a stateful in-route store.
-// Descriptions, deep links, and the hooks panel are pinned in ProfilesSection.test.tsx.
+// Settings > Sessions > Profiles (/settings/profiles) against a stateful in-route store: the list and its default
+// tag, New Profile, Make default, and the phone's list then detail, which the browser's Back and Forward and a resize
+// keep on the right Profile. The rest is pinned in ProfilesSection.test.tsx.
 
+import { devices, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
-import type { Page } from "@playwright/test";
 
 interface ProfileState {
   name: string;
@@ -16,22 +16,20 @@ interface ProfilesPageMockHandle {
   profiles: ProfileState[];
   posts: Array<{ name?: string }>;
   defaultPatches: Array<{ name?: string }>;
-  readOnly: boolean;
+  descriptionPatches: Array<{ profile: string; description?: string | null }>;
 }
 
-async function installProfilesPageMocks(
-  page: Page,
-  opts: { profiles?: string[]; readOnly?: boolean } = {},
-): Promise<ProfilesPageMockHandle> {
-  const names = opts.profiles ?? ["main"];
+const nameOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[3] ?? "");
+
+async function installProfilesPageMocks(page: Page, names: string[]): Promise<ProfilesPageMockHandle> {
   const handle: ProfilesPageMockHandle = {
     profiles: names.map((name, i) => ({ name, is_default: i === 0, description: "" })),
     posts: [],
     defaultPatches: [],
-    readOnly: !!opts.readOnly,
+    descriptionPatches: [],
   };
 
-  await mockSettingsApis(page, { about: () => ({ read_only: handle.readOnly }) });
+  await mockSettingsApis(page);
 
   await page.route(
     (url) => url.pathname === "/api/profiles",
@@ -50,8 +48,14 @@ async function installProfilesPageMocks(
   await page.route(
     (url) => /^\/api\/profiles\/[^/]+\/settings$/.test(url.pathname),
     (route) => {
-      const name = decodeURIComponent(new URL(route.request().url()).pathname.split("/")[3]);
+      const name = nameOf(route.request().url());
       const profile = handle.profiles.find((p) => p.name === name);
+      if (route.request().method() === "PATCH") {
+        const body = route.request().postDataJSON() as { description?: string | null };
+        handle.descriptionPatches.push({ profile: name, ...body });
+        if (profile) profile.description = body.description ?? "";
+        return route.fulfill({ json: { ok: true } });
+      }
       return route.fulfill({ json: { description: profile?.description ?? "" } });
     },
   );
@@ -68,54 +72,80 @@ async function installProfilesPageMocks(
   return handle;
 }
 
+const section = (page: Page) => page.getByTestId("profiles-section");
+const list = (page: Page) => section(page).getByRole("group", { name: "Profiles" });
+
 async function openProfiles(page: Page) {
   await page.goto("/settings/profiles");
-  await expect(page.getByRole("heading", { name: "Profiles" })).toBeVisible();
+  await expect(section(page).getByText(/A Profile is a separate set of Sessions/)).toBeVisible();
 }
 
-test("+ New profile POSTs and the rail gains the row; Set as default PATCHes and moves the badge", async ({ page }) => {
-  const handle = await installProfilesPageMocks(page);
+test("the list tags the default; New Profile adds a row and Make default moves the tag", async ({ page }) => {
+  const handle = await installProfilesPageMocks(page, ["main", "work"]);
   await openProfiles(page);
+  await expect(list(page).getByRole("button", { name: "main Opens by default" })).toBeVisible();
 
-  await page.getByRole("button", { name: "+ New profile" }).click();
-  const nameInput = page.getByPlaceholder("Profile name");
-  await nameInput.fill("work");
+  await section(page).getByRole("button", { name: "New Profile" }).click();
+  const nameInput = section(page).getByLabel("New Profile name");
+  await nameInput.fill("qa");
   await nameInput.press("Enter");
+  await expect.poll(() => handle.posts).toEqual([{ name: "qa" }]);
+  await expect(list(page).getByRole("button", { name: "qa", exact: true })).toBeVisible();
 
-  await expect.poll(() => handle.posts).toEqual([{ name: "work" }]);
-  await expect(page.getByRole("button", { name: "work", exact: true })).toBeVisible();
-  expect(handle.profiles.map((p) => p.name).sort()).toEqual(["main", "work"]);
-
-  await page.getByRole("button", { name: "work", exact: true }).click();
-  await page.getByRole("button", { name: "Set as default" }).click();
+  await list(page).getByRole("button", { name: "work", exact: true }).click();
+  await section(page).getByRole("button", { name: "Make default" }).click();
   await expect.poll(() => handle.defaultPatches).toEqual([{ name: "work" }]);
-  // The page re-fetches the list after the PATCH; the badge follows the flag.
-  await expect(page.getByRole("button", { name: "work default" })).toBeVisible();
-  expect(handle.profiles.find((p) => p.name === "main")?.is_default).toBe(false);
+  // The page re-fetches the list after the PATCH; the tag follows the flag.
+  await expect(list(page).getByRole("button", { name: "work Opens by default" })).toBeVisible();
+  await expect(list(page).getByRole("button", { name: "main", exact: true })).toBeVisible();
 });
 
-test("the retired /profiles route redirects into the Settings Profiles tab", async ({ page }) => {
-  await installProfilesPageMocks(page);
-  await page.goto("/profiles");
-  await expect(page).toHaveURL(/\/settings\/profiles$/);
-  await expect(page.getByRole("heading", { name: "Profiles" })).toBeVisible();
+test.describe("phone", () => {
+  const { defaultBrowserType: _ignored, ...iphone } = devices["iPhone 13"];
+  test.use({ ...iphone, viewport: { width: 390, height: 844 } });
 
-  // The redirect preserves any query string (e.g. a ?profile= deep link).
-  await page.goto("/profiles?profile=work");
-  await expect(page).toHaveURL(/\/settings\/profiles\?profile=work$/);
-});
+  const header = (page: Page) => page.getByTestId("settings-header");
 
-test("read-only mode hides every mutation control", async ({ page }) => {
-  await installProfilesPageMocks(page, { profiles: ["main", "work"], readOnly: true });
-  await openProfiles(page);
-  await page.getByRole("button", { name: "work", exact: true }).click();
+  test("the browser's Back and Forward step between the list and a Profile", async ({ page }) => {
+    await installProfilesPageMocks(page, ["main", "work"]);
+    await openProfiles(page);
+    await list(page).getByRole("button", { name: "work", exact: true }).tap();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
 
-  // Scope to the section: the Settings header's ProfileSelector has its own
-  // create/rename/delete controls (tracked separately) that we are not asserting here.
-  const section = page.getByTestId("profiles-section");
-  await expect(section.getByPlaceholder("What this profile is for")).toBeVisible();
-  await expect(section.getByRole("button", { name: "+ New profile" })).toHaveCount(0);
-  await expect(section.getByRole("button", { name: "Set as default" })).toHaveCount(0);
-  await expect(section.getByRole("button", { name: "Rename" })).toHaveCount(0);
-  await expect(section.getByRole("button", { name: "Save" })).toHaveCount(0);
+    await page.goBack();
+    await expect(list(page)).toBeVisible();
+    await expect(page).toHaveURL(/\/settings\/profiles$/);
+
+    await page.goForward();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+    await expect(section(page).getByLabel("Description")).toBeVisible();
+    await expect(list(page)).toBeHidden();
+  });
+
+  test("widening keeps the Profile a description is being typed for", async ({ page }) => {
+    const mocks = await installProfilesPageMocks(page, ["main", "work", "clients"]);
+    await openProfiles(page);
+    await list(page).getByRole("button", { name: "work", exact: true }).tap();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+    await page.goBack();
+    await expect(list(page)).toBeVisible();
+    await page.setViewportSize({ width: 1024, height: 844 });
+    await list(page).getByRole("button", { name: "clients", exact: true }).click();
+    await expect(section(page).getByRole("button", { name: "Rename clients" })).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goForward();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+
+    await section(page).getByLabel("Description").fill("client repos");
+    await page.setViewportSize({ width: 1024, height: 844 });
+    await expect(section(page).getByRole("button", { name: "Rename work" })).toBeVisible();
+    // The list shows only once the wide layout has committed; the detail stays beside it, so typing goes on in
+    // Description.
+    await expect(list(page)).toBeVisible();
+    await expect(section(page).getByLabel("Description")).toBeFocused();
+    await page.keyboard.press("End");
+    await page.keyboard.type("!");
+    await expect(section(page).getByLabel("Description")).toHaveValue("client repos!");
+    await expect.poll(() => mocks.descriptionPatches.at(-1)).toEqual({ profile: "work", description: "client repos!" });
+  });
 });

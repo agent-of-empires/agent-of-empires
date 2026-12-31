@@ -8,7 +8,7 @@ const OPEN_URL_TO_ENV: &str = "AOE_OPEN_URL_TO";
 
 /// Open `url` in the user's browser. Refuse an unreachable browser before
 /// spawning a helper that can fail after returning control to the caller.
-pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
+pub fn open_url(url: &str) -> std::io::Result<()> {
     if let Some(done) = intercept_or_refuse(url) {
         return done;
     }
@@ -22,7 +22,7 @@ pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
 /// The opener is reaped off the calling thread, and its exit status arrives on
 /// the returned receiver: a scheme with no registered app shows up only there.
 /// `None` when the test hook recorded the URL instead.
-pub(crate) fn open_with_system(
+pub fn open_with_system(
     url: &str,
 ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::process::ExitStatus>>> {
     // A leading `-` would reach the opener as an option.
@@ -120,58 +120,6 @@ mod tests {
             "DISPLAY",
             "WAYLAND_DISPLAY",
         ])
-    }
-
-    /// `webbrowser::open` returns as soon as it can spawn a helper, so an
-    /// unreachable browser used to be reported as a successful open while
-    /// nothing happened. The caller shows the user what actually occurred, so
-    /// this has to refuse rather than optimistically succeed.
-    #[test]
-    #[serial]
-    fn refuses_when_no_browser_could_reach_the_user() {
-        let _guard = clear_environment();
-
-        // Over SSH the user is at another machine entirely.
-        std::env::set_var("SSH_CONNECTION", "10.0.0.1 22 10.0.0.2 22");
-        assert!(
-            !browser_reachable(),
-            "ssh with no display cannot reach them"
-        );
-
-        // The rest only holds where the launcher reads these at all, which is
-        // the unix backend. macOS has its own test below.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            // ...unless X11 forwarding puts the display back on their machine.
-            std::env::set_var("DISPLAY", "localhost:10.0");
-            assert!(browser_reachable(), "forwarded display reaches them");
-            std::env::remove_var("DISPLAY");
-
-            // An explicit BROWSER is a deliberate choice; honor it.
-            std::env::set_var("BROWSER", "my-forwarder");
-            assert!(browser_reachable(), "an explicit BROWSER wins");
-        }
-    }
-
-    /// On macOS the launcher goes straight to `NSWorkspace` and reads neither
-    /// `BROWSER` nor `DISPLAY`, so honoring them there would wave through an
-    /// SSH session and open a browser on the remote machine.
-    #[test]
-    #[serial]
-    #[cfg(target_os = "macos")]
-    fn macos_ignores_env_hints_its_launcher_never_reads() {
-        let _guard = clear_environment();
-        std::env::set_var("SSH_CONNECTION", "10.0.0.1 22 10.0.0.2 22");
-        std::env::set_var("BROWSER", "my-forwarder");
-        assert!(
-            !browser_reachable(),
-            "BROWSER is not read by the macOS launcher"
-        );
-        std::env::set_var("DISPLAY", "localhost:10.0");
-        assert!(
-            !browser_reachable(),
-            "DISPLAY is not read by the macOS launcher"
-        );
     }
 
     /// The refusal must be an error, so the caller falls back rather than

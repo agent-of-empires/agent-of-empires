@@ -5,18 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useRespawnSession } from "./useRespawnSession";
 
-function stubFetch(ok: boolean, status: number, text = "") {
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok, status, text: () => Promise.resolve(text) }));
-}
-
-function renderRespawn(resetKey: string | null = "unknown") {
-  return renderHook(({ resetKey }: { resetKey: string | null }) => useRespawnSession("s1", resetKey), {
-    initialProps: { resetKey },
-  });
-}
-
 beforeEach(() => {
-  stubFetch(true, 200);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, text: () => Promise.resolve("") }));
 });
 
 afterEach(() => {
@@ -37,96 +27,53 @@ describe("useRespawnSession request", () => {
     expect(url).toBe(path);
     expect(JSON.parse(String(init?.body))).toEqual({});
   });
-
-  it.each([
-    ["a restart", true, "ok"],
-    ["a spawn", false, "failed"],
-  ])("settles %s refused by another Device's restart in progress as %s", async (_label, restart, state) => {
-    stubFetch(false, 409, "restart_in_progress: a restart is already in progress for this session");
-    const { result } = renderHook(() => useRespawnSession("s1", null, { restart }));
-    await act(async () => {
-      await result.current.respawn();
-    });
-    expect(result.current.state).toBe(state);
-  });
 });
 
-describe("useRespawnSession failure text", () => {
+describe("useRespawnSession recovery refusals", () => {
+  const unknown = "Could not confirm the agent restarted. Check the session before trying again.";
+
   it.each([
-    ["plain text", "spawn failed: boom", "spawn failed: boom"],
+    [409, "sandbox_required", "This server only runs agents in a sandbox. Create a session with the sandbox enabled."],
+    [503, "worker_capacity_full", "Too many agents are running. Stop another session, then try again."],
     [
-      "a JSON refusal",
-      JSON.stringify({ error: "session_archived", message: "session is archived; unarchive it first" }),
-      "session is archived; unarchive it first",
+      403,
+      "agent_not_allowed",
+      'This server does not allow the agent "claude". Switch to another agent, or ask the person who runs the server to allow it.',
     ],
-    ["JSON without a message", JSON.stringify({ error: "not_found" }), JSON.stringify({ error: "not_found" })],
-    ["an empty body", "", ""],
-  ])("keeps %s readable", async (_label, body, detail) => {
-    stubFetch(false, 409, body);
-    const { result } = renderRespawn();
+    [503, "registry_busy", "The session is busy. Try again in a moment."],
+  ])("shows the daemon's %s %s message", async (status, error, message) => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ error, message }), { status }));
+    const { result } = renderHook(() => useRespawnSession("s1", null, { restart: "recovery" }));
     await act(async () => {
-      await result.current.respawn();
+      expect(await result.current.respawn()).toBe(false);
     });
-    expect(result.current.detail).toBe(detail);
-    expect(result.current.error).toBe(`Server returned 409. ${detail}`.trim());
+    expect(result.current.error).toBe(message);
   });
-});
-
-describe("useRespawnSession resetKey", () => {
-  it.each([
-    ["a successful respawn", () => stubFetch(true, 200), "ok", "", ["reset-2"]],
-    ["a failed respawn", () => stubFetch(false, 500, "boom"), "failed", "boom", [null, "reset-2"]],
-  ] as [string, () => void, string, string, (string | null)[]][])(
-    "starts fresh for the next incident after %s",
-    async (_label, stub, settled, errorText, keysAfter) => {
-      stub();
-      const { result, rerender } = renderRespawn();
-
-      await act(async () => {
-        await result.current.respawn();
-      });
-      expect(result.current.state).toBe(settled);
-      expect(result.current.error ?? "").toContain(errorText);
-
-      for (const resetKey of keysAfter) {
-        rerender({ resetKey });
-        expect(result.current.state).toBe("idle");
-        expect(result.current.error).toBeNull();
-      }
-    },
-  );
 
   it.each([
-    ["a null in between", [null, "unknown"] as (string | null)[]],
-    ["another reset in between", ["2099-01-01T09:30:00Z", "unknown"] as (string | null)[]],
-  ])("ignores a request that completed after its incident ended, %s", async (_label, keysAfter) => {
-    let release: (() => void) | undefined;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockImplementation(
-        () =>
-          new Promise((resolve) => {
-            release = () => resolve({ ok: true, status: 200, text: () => Promise.resolve("") });
-          }),
-      ),
-    );
-    const { result, rerender } = renderRespawn();
-
-    let pending: Promise<boolean> | undefined;
+    ["worker_not_stopped: internal details", "The previous agent has not finished stopping. Try again shortly."],
+    ["restart_in_progress: internal details", "An agent restart is already in progress. Wait for it to finish."],
+    ["switch_in_progress: internal details", "An agent switch is already in progress. Wait for it to finish."],
+    ["purge_in_progress: internal details", "This session is being permanently deleted. The agent cannot restart."],
+    ["spawn_cancelled: internal details", "A stop request cancelled the agent restart."],
+    ["restart_in_progress_extra: internal details", unknown],
+    [JSON.stringify({ error: "unknown", message: "worker_not_stopped: internal details" }), unknown],
+    ["worker_not_ready: replacement worker is no longer running", unknown],
+  ])("shows a safe recovery message for %s", async (body, message) => {
+    vi.mocked(fetch).mockResolvedValue(new Response(body, { status: 409 }));
+    const { result } = renderHook(() => useRespawnSession("s1", null, { restart: "recovery" }));
     await act(async () => {
-      pending = result.current.respawn();
+      expect(await result.current.respawn()).toBe(false);
     });
-    expect(result.current.state).toBe("retrying");
+    expect(result.current.error).toBe(message);
+  });
 
-    for (const resetKey of keysAfter) rerender({ resetKey });
-    expect(result.current.state).toBe("idle");
-
+  it("shows uncertainty after a network failure", async () => {
+    vi.mocked(fetch).mockRejectedValue(new Error("network details"));
+    const { result } = renderHook(() => useRespawnSession("s1", null, { restart: "recovery" }));
     await act(async () => {
-      release?.();
-      await pending;
+      expect(await result.current.respawn()).toBe(false);
     });
-
-    expect(result.current.state).toBe("idle");
-    expect(result.current.error).toBeNull();
+    expect(result.current.error).toBe(unknown);
   });
 });

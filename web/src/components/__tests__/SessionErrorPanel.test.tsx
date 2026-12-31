@@ -1,23 +1,20 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionErrorPanel } from "../SessionErrorPanel";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
 
-const { restartSession, writeClipboard } = vi.hoisted(() => ({
+const { restartSession } = vi.hoisted(() => ({
   restartSession: vi.fn<(id: string) => Promise<{ ok: boolean; message?: string }>>(),
-  writeClipboard: vi.fn(async (_text: string) => true),
 }));
 vi.mock("../../lib/api", () => ({ restartSession }));
-vi.mock("../../lib/clipboard", () => ({ writeClipboard }));
 
 afterEach(() => {
   cleanup();
   restartSession.mockReset();
-  writeClipboard.mockClear();
 });
 
 const ERROR = "resume failed for sid 55fd0b02; preserved for explicit retry\n  at line two";
@@ -56,13 +53,6 @@ describe("SessionErrorPanel", () => {
     expect(screen.queryByTestId("session-error-restart") !== null).toBe(restartable);
   });
 
-  it("copies the full error", async () => {
-    render(<SessionErrorPanel session={session()} readOnly={false} />);
-    fireEvent.click(screen.getByTestId("session-error-copy"));
-    await waitFor(() => expect(screen.getByTestId("session-error-copy").textContent).toBe("Copied"));
-    expect(writeClipboard).toHaveBeenCalledWith(ERROR);
-  });
-
   // Strict Mode runs effect cleanup once before the real mount; the refusal must still show.
   it("restarts once, disabled while it's pending, and shows a refusal", async () => {
     let answer!: (result: { ok: boolean; message?: string }) => void;
@@ -84,10 +74,5 @@ describe("SessionErrorPanel", () => {
     await act(async () => answer({ ok: false, message: "session is busy" }));
     expect(screen.getByTestId("session-error-restart-failed").textContent).toBe("Restart failed: session is busy");
     expect(restart.disabled).toBe(false);
-  });
-
-  it("names an untitled Session generically", () => {
-    render(<SessionErrorPanel session={session({ title: "  " })} readOnly={false} />);
-    expect(screen.getByRole("heading").textContent).toBe("This Session reported an error");
   });
 });

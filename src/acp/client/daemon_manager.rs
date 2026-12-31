@@ -1,6 +1,4 @@
-//! Local clients share one private daemon startup path; discovery never spawns.
-
-use std::sync::atomic::{AtomicBool, Ordering};
+//! Finds the daemon a client talks to; never starts one.
 
 use thiserror::Error;
 
@@ -21,20 +19,9 @@ pub enum ManagerError {
     #[error("local daemon unavailable: {0}")]
     NoDaemonRunning(#[from] DiscoveryError),
     #[error(
-        "could not start a local aoe daemon: {0}\n\nStart one by hand with `aoe serve --core-only --daemon`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …"
+        "could not start a local aoe daemon: {0}\n\nStart one by hand with `aoe serve --core-only`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …"
     )]
     AutostartFailed(String),
-}
-
-static AUTOSTART_DISABLED: AtomicBool = AtomicBool::new(false);
-
-/// Set once at startup from `--no-autostart` / `AOE_NO_AUTOSTART`.
-pub fn set_autostart_disabled(disabled: bool) {
-    AUTOSTART_DISABLED.store(disabled, Ordering::Relaxed);
-}
-
-pub(crate) fn autostart_disabled() -> bool {
-    AUTOSTART_DISABLED.load(Ordering::Relaxed)
 }
 
 /// Check the selected endpoint without spawning or changing exposure.
@@ -57,54 +44,4 @@ pub async fn locate_daemon() -> Result<DaemonEndpoint, ManagerError> {
         .await
         .map_err(|_| ManagerError::NoDaemonRunning(DiscoveryError::Unreachable))?;
     Ok(endpoint)
-}
-
-/// Start a local daemon if needed; only its spawning caller receives the PID.
-pub async fn ensure_daemon() -> Result<(DaemonEndpoint, Option<u32>), ManagerError> {
-    if discover_env().is_some() || autostart_disabled() {
-        return locate_daemon().await.map(|endpoint| (endpoint, None));
-    }
-    crate::cli::serve::ensure_local_daemon(Some(""), true)
-        .await
-        .map_err(|error| ManagerError::AutostartFailed(error.to_string()))
-}
-
-/// Announce CLI autostart on stderr, also under `--json`.
-pub async fn require_daemon() -> Result<DaemonEndpoint, ManagerError> {
-    let (endpoint, started) = ensure_daemon().await?;
-    announce_start(started);
-    Ok(endpoint)
-}
-
-/// Read scope is resolved from the snapshot, not the Daemon's startup profile.
-pub(crate) async fn require_local_read_daemon() -> Result<DaemonEndpoint, ManagerError> {
-    let (endpoint, started) = crate::cli::serve::ensure_local_daemon(None, !autostart_disabled())
-        .await
-        .map_err(|error| ManagerError::AutostartFailed(error.to_string()))?;
-    announce_start(started);
-    Ok(endpoint)
-}
-
-/// Acquire configuration authority without requiring an existing session profile.
-pub(crate) async fn require_config_daemon() -> Result<DaemonEndpoint, ManagerError> {
-    if discover_env().is_some() {
-        return require_daemon().await;
-    }
-    require_local_read_daemon().await
-}
-
-fn announce_start(started: Option<u32>) {
-    if let Some(pid) = started {
-        eprintln!("Started aoe daemon (pid {pid})");
-    }
-}
-
-/// Initial native bootstrap and explicit reconnect may start the local Daemon.
-pub async fn ensure_native_daemon(profile: &str) -> anyhow::Result<DaemonEndpoint> {
-    if discover_env().is_some() {
-        return locate_daemon().await.map_err(Into::into);
-    }
-    crate::cli::serve::ensure_local_daemon(Some(profile), !autostart_disabled())
-        .await
-        .map(|(endpoint, _)| endpoint)
 }

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { TabId } from "./settingsTabs";
+import type { TabId } from "./settingsRoutes";
 
 export type SidebarTab = {
   kind: "tab";

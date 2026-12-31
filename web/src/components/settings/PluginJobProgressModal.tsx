@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { fetchPluginJob, type PluginJob } from "../../lib/api";
 import { BUTTON_PRIMARY } from "../../lib/surfaces";
@@ -57,7 +57,7 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
   const failedError = job?.job.status.state === "failed" ? job.job.status.error : null;
   const close = useCallback(() => onClose(!gone && state === "succeeded"), [onClose, gone, state]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!done) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -85,7 +85,7 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
       header={
         <>
           <h2 className="text-[16px] md:text-[15px] font-semibold text-text-primary">{title}</h2>
-          <p className="text-xs text-text-dim" data-testid="plugin-job-status">
+          <p className="text-meta text-text-secondary" data-testid="plugin-job-status">
             {gone ? "Job no longer available." : state === "running" && "Running…"}
             {!gone && state === "succeeded" && "Done."}
             {!gone && state === "failed" && "Failed."}
@@ -101,22 +101,22 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
       }
     >
       {failedError && (
-        <p className="mb-2 text-xs text-status-error" data-testid="plugin-job-error">
+        <p className="mb-2 text-xs md:text-meta text-status-error" data-testid="plugin-job-error">
           {failedError}
         </p>
       )}
-      {error && !done && <p className="mb-2 text-xs text-text-dim">Reconnecting… ({error})</p>}
+      {error && !done && <p className="mb-2 text-meta text-text-secondary">Reconnecting… ({error})</p>}
 
       <pre
         ref={logRef}
-        className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-700/60 bg-surface-950 p-2 font-mono text-[11px] text-text-dim"
+        className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-700/60 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-secondary"
         data-testid="plugin-job-log"
       >
         {job?.log.tail || (state === "running" ? "Starting…" : "")}
       </pre>
       {job?.log.path && (
-        <p className="mt-2 break-all font-mono text-xs text-text-dim" data-testid="plugin-job-host-path">
-          Full log on Daemon host: {job.log.path}
+        <p className="mt-2 break-all text-meta text-text-secondary" data-testid="plugin-job-host-path">
+          Full log on Daemon host: <span className="font-mono">{job.log.path}</span>
         </p>
       )}
     </PluginModal>

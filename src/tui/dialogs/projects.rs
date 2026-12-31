@@ -15,6 +15,28 @@ use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::set_prefixed_input_cursor_position;
 use crate::tui::styles::Theme;
 
+/// The add form's rows, in Tab order; the last five show only while More options is open.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum AddField {
+    Path,
+    Scope,
+    Override,
+    More,
+    BaseBranch,
+    Worktree,
+    Sandbox,
+    SmartRename,
+    DefaultAgent,
+}
+
+/// The configured values a project left on "global default" inherits, shown in brackets.
+#[derive(Copy, Clone, Debug)]
+struct GlobalDefaults {
+    worktree: bool,
+    sandbox: bool,
+    smart_rename: bool,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Mode {
     Browse,
@@ -35,9 +57,15 @@ pub struct ProjectsDialog {
     add_worktree_override: Option<bool>,
     add_smart_rename_override: Option<bool>,
     add_sandbox_override: Option<bool>,
-    /// 0=path, 1=base-branch, 2=scope, 3=allow-override, 4=worktree-override,
-    /// 5=smart-rename-override, 6=sandbox-override.
-    add_focused: usize,
+    add_default_tool: Option<String>,
+    tools: Vec<String>,
+    add_focused: AddField,
+    /// More options unfolded; remembered in `state.toml` across dialogs.
+    more_open: bool,
+    /// First add-form row drawn when the form is taller than the dialog; follows focus.
+    add_scroll: usize,
+    /// `None` when the profile's config can't be read: the rows then say "global default" alone.
+    globals: Option<GlobalDefaults>,
     error: Option<String>,
     info: Option<String>,
     /// One-time "git features unavailable" notice after registering a non-git
@@ -47,8 +75,8 @@ pub struct ProjectsDialog {
     close_on_add_cancel: bool,
     /// `(item index, rect)` per drawn project row.
     row_rects: Vec<(usize, Rect)>,
-    /// Add-form rows, indexed like `add_focused`.
-    field_rects: Vec<Rect>,
+    /// Add-form rows as drawn.
+    field_rects: Vec<(AddField, Rect)>,
     /// Visual only: `d` removes `selected`, so hover must not retarget it.
     hover: HoverState,
     footer: HintButtons,
@@ -68,13 +96,25 @@ impl ProjectsDialog {
             add_worktree_override: None,
             add_smart_rename_override: None,
             add_sandbox_override: None,
-            add_focused: 0,
+            add_default_tool: None,
+            tools: Vec::new(),
+            add_focused: AddField::Path,
+            more_open: crate::session::config::AppStateConfig::load()
+                .is_ok_and(|state| state.projects_more_options.unwrap_or(false)),
+            globals: crate::session::resolve_config(profile)
+                .ok()
+                .map(|config| GlobalDefaults {
+                    worktree: config.worktree.enabled,
+                    sandbox: config.sandbox.enabled_by_default,
+                    smart_rename: config.session.smart_rename,
+                }),
             error: None,
             info: None,
             non_git_notice: None,
             close_on_add_cancel: false,
             row_rects: Vec::new(),
             field_rects: Vec::new(),
+            add_scroll: 0,
             hover: HoverState::default(),
             footer: HintButtons::default(),
         };
@@ -97,9 +137,21 @@ impl ProjectsDialog {
         self.add_worktree_override = None;
         self.add_smart_rename_override = None;
         self.add_sandbox_override = None;
-        self.add_focused = 0;
+        self.add_default_tool = None;
+        self.add_focused = AddField::Path;
+        self.add_scroll = 0;
         self.error = None;
         self.close_on_add_cancel = close_on_cancel;
+    }
+
+    pub fn with_tools(mut self, tools: &crate::tmux::AvailableTools) -> Self {
+        self.tools = tools.for_profile(&self.profile).into_list();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_agents(&self) -> &[String] {
+        &self.tools
     }
 
     fn reload(&mut self) {
@@ -147,13 +199,9 @@ impl ProjectsDialog {
                 }
             }
             Mode::Adding => {
-                if let Some(field) = self
-                    .field_rects
-                    .iter()
-                    .position(|r| super::contains(*r, col, row))
-                {
+                if let Some(field) = super::hit(&self.field_rects, col, row) {
                     self.add_focused = field;
-                    if field >= 2 {
+                    if !matches!(field, AddField::Path | AddField::BaseBranch) {
                         self.handle_add_key(KeyEvent::from(KeyCode::Char(' ')), None);
                     }
                     return None;
@@ -175,7 +223,7 @@ impl ProjectsDialog {
     fn hover_rects(&self) -> Vec<Rect> {
         match self.mode {
             Mode::Browse => super::target_rects(&self.row_rects),
-            Mode::Adding => self.field_rects.clone(),
+            Mode::Adding => super::target_rects(&self.field_rects),
         }
     }
 
@@ -227,71 +275,73 @@ impl ProjectsDialog {
                 self.close_on_add_cancel = false;
                 DialogResult::Continue
             }
-            KeyCode::Tab => {
-                self.add_focused = super::cycle_focus(self.add_focused, 7, false);
+            KeyCode::Tab | KeyCode::BackTab => {
+                let fields = self.add_fields();
+                let at = fields
+                    .iter()
+                    .position(|f| *f == self.add_focused)
+                    .unwrap_or(0);
+                let next = super::cycle_focus(at, fields.len(), key.code == KeyCode::BackTab);
+                self.add_focused = fields[next];
                 DialogResult::Continue
             }
-            KeyCode::BackTab => {
-                self.add_focused = super::cycle_focus(self.add_focused, 7, true);
-                DialogResult::Continue
-            }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 2 => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.add_focused == AddField::Scope =>
+            {
                 self.add_scope = match self.add_scope {
                     ProjectScope::Global => ProjectScope::Profile,
                     ProjectScope::Profile => ProjectScope::Global,
                 };
                 DialogResult::Continue
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 3 => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.add_focused == AddField::Override =>
+            {
                 self.add_allow_override = !self.add_allow_override;
                 DialogResult::Continue
             }
-            KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 4 => {
-                self.add_worktree_override = match self.add_worktree_override {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.add_focused == AddField::More =>
+            {
+                let open = match key.code {
+                    KeyCode::Right => true,
+                    KeyCode::Left => false,
+                    _ => !self.more_open,
+                };
+                self.set_more_open(open);
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if matches!(
+                    self.add_focused,
+                    AddField::Worktree | AddField::Sandbox | AddField::SmartRename
+                ) =>
+            {
+                let back = key.code == KeyCode::Left;
+                let value = match self.add_focused {
+                    AddField::Worktree => &mut self.add_worktree_override,
+                    AddField::Sandbox => &mut self.add_sandbox_override,
+                    _ => &mut self.add_smart_rename_override,
+                };
+                // None, on, off and back to None; Left walks it the other way.
+                *value = match (*value, back) {
+                    (None, false) | (Some(false), true) => Some(true),
+                    (Some(true), false) | (None, true) => Some(false),
+                    (Some(false), false) | (Some(true), true) => None,
                 };
                 DialogResult::Continue
             }
-            KeyCode::Left if self.add_focused == 4 => {
-                self.add_worktree_override = match self.add_worktree_override {
-                    None => Some(false),
-                    Some(false) => Some(true),
-                    Some(true) => None,
-                };
-                DialogResult::Continue
-            }
-            KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 5 => {
-                self.add_smart_rename_override = match self.add_smart_rename_override {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                };
-                DialogResult::Continue
-            }
-            KeyCode::Left if self.add_focused == 5 => {
-                self.add_smart_rename_override = match self.add_smart_rename_override {
-                    None => Some(false),
-                    Some(false) => Some(true),
-                    Some(true) => None,
-                };
-                DialogResult::Continue
-            }
-            KeyCode::Right | KeyCode::Char(' ') if self.add_focused == 6 => {
-                self.add_sandbox_override = match self.add_sandbox_override {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                };
-                DialogResult::Continue
-            }
-            KeyCode::Left if self.add_focused == 6 => {
-                self.add_sandbox_override = match self.add_sandbox_override {
-                    None => Some(false),
-                    Some(false) => Some(true),
-                    Some(true) => None,
-                };
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if self.add_focused == AddField::DefaultAgent =>
+            {
+                let position = self
+                    .add_default_tool
+                    .as_ref()
+                    .and_then(|name| self.tools.iter().position(|t| t == name))
+                    .map_or(0, |i| i + 1);
+                let next =
+                    super::cycle_focus(position, self.tools.len() + 1, key.code == KeyCode::Left);
+                self.add_default_tool = next.checked_sub(1).map(|i| self.tools[i].clone());
                 DialogResult::Continue
             }
             KeyCode::Enter => {
@@ -331,6 +381,7 @@ impl ProjectsDialog {
                     worktree_enabled: self.add_worktree_override,
                     smart_rename: self.add_smart_rename_override,
                     sandbox_enabled: self.add_sandbox_override,
+                    default_tool: self.add_default_tool.clone(),
                     ..Default::default()
                 };
                 let project =
@@ -371,10 +422,10 @@ impl ProjectsDialog {
             _ => {
                 if !key.modifiers.contains(KeyModifiers::CONTROL) {
                     match self.add_focused {
-                        0 => self
+                        AddField::Path => self
                             .add_input
                             .handle_event(&crossterm::event::Event::Key(key)),
-                        1 => self
+                        AddField::BaseBranch => self
                             .add_base_branch
                             .handle_event(&crossterm::event::Event::Key(key)),
                         _ => None,
@@ -382,6 +433,113 @@ impl ProjectsDialog {
                 }
                 DialogResult::Continue
             }
+        }
+    }
+
+    /// The rows Tab visits: the project itself, More options, and its rows while it is open.
+    fn add_fields(&self) -> Vec<AddField> {
+        let mut fields = vec![
+            AddField::Path,
+            AddField::Scope,
+            AddField::Override,
+            AddField::More,
+        ];
+        if self.more_open {
+            fields.extend([
+                AddField::BaseBranch,
+                AddField::Worktree,
+                AddField::Sandbox,
+                AddField::SmartRename,
+                AddField::DefaultAgent,
+            ]);
+        }
+        fields
+    }
+
+    /// Fold or unfold More options, and remember it the way New Session remembers its own.
+    fn set_more_open(&mut self, open: bool) {
+        if self.more_open == open {
+            return;
+        }
+        self.more_open = open;
+        let _ = update_app_state(|state| state.projects_more_options = Some(open));
+    }
+
+    /// Folded More options' one line: what is set, in the rows' order, then what follows the
+    /// global defaults. The web Edit project dialog writes the same line.
+    fn more_summary(&self) -> String {
+        self.summary_with_base(self.add_base_branch.value().trim())
+    }
+
+    /// The summary within `width` columns: only the base branch gives way, its name ending in
+    /// "…", or the whole part once "base …" no longer fits, so ": global" stays readable.
+    fn more_summary_within(&self, width: usize) -> String {
+        use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+        let full = self.more_summary();
+        let base = self.add_base_branch.value().trim();
+        if full.width() <= width || base.is_empty() {
+            return full;
+        }
+        let Some(room) = width.checked_sub(full.width() - base.width() + 1) else {
+            return self.summary_with_base("");
+        };
+        let mut short = String::new();
+        let mut used = 0;
+        for c in base.chars() {
+            used += c.width().unwrap_or(0);
+            if used > room {
+                break;
+            }
+            short.push(c);
+        }
+        short.push('\u{2026}');
+        self.summary_with_base(&short)
+    }
+
+    fn summary_with_base(&self, base: &str) -> String {
+        let mut parts = Vec::new();
+        if !base.is_empty() {
+            parts.push(format!("base {base}"));
+        }
+        let mut inherited = Vec::new();
+        for (name, value) in [
+            ("worktree", self.add_worktree_override),
+            ("container", self.add_sandbox_override),
+            ("rename", self.add_smart_rename_override),
+        ] {
+            match value {
+                Some(on) => parts.push(format!("{name} {}", if on { "on" } else { "off" })),
+                None => inherited.push(name),
+            }
+        }
+        if let Some(tool) = &self.add_default_tool {
+            parts.push(format!("agent {tool}"));
+        }
+        if let Some((last, rest)) = inherited.split_last() {
+            let list = if rest.is_empty() {
+                last.to_string()
+            } else {
+                format!("{} and {last}", rest.join(", "))
+            };
+            parts.push(format!("{list}: global"));
+        }
+        parts.join(" \u{b7} ")
+    }
+
+    /// A tri-state row's value: on, off, or the global default with its value when known. Global
+    /// scope reaches every profile's config, so only Profile scope can name the value.
+    fn override_text(
+        &self,
+        value: Option<bool>,
+        global: impl Fn(&GlobalDefaults) -> bool,
+    ) -> String {
+        let on_off = |on: bool| if on { "on" } else { "off" };
+        match (value, self.globals) {
+            (Some(on), _) => on_off(on).to_string(),
+            (None, Some(globals)) if self.add_scope == ProjectScope::Profile => {
+                format!("global default ({})", on_off(global(&globals)))
+            }
+            (None, _) => "global default".to_string(),
         }
     }
 
@@ -409,32 +567,36 @@ impl ProjectsDialog {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        if matches!(self.mode, Mode::Adding) {
+            self.render_add(frame, area, theme);
+        } else {
+            self.render_browse(frame, area, theme);
+        }
+        if let Some(rect) = self.hover.current_in(&self.hover_rects()) {
+            paint_hover_bg(frame, rect, theme.selection);
+        }
+        // Rendered last so the notice sits on top of the dialog body.
+        if let Some(notice) = &mut self.non_git_notice {
+            notice.render(frame, area, theme);
+        }
+    }
+
+    fn render_browse(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let dialog_width: u16 = 76;
         let list_height: u16 = (self.items.len() as u16).clamp(3, 12);
-        let adding_extra: u16 = if matches!(self.mode, Mode::Adding) {
-            6
-        } else {
-            0
-        };
-        let dialog_height: u16 = list_height + 9 + adding_extra;
+        let dialog_height: u16 = list_height + 9;
         let block = super::dialog_block(" Projects ", theme);
         let (_, inner) =
             super::render_dialog_frame(frame, area, dialog_width, dialog_height, block);
-
-        let constraints = vec![
-            Constraint::Length(list_height),
-            Constraint::Length(1),
-            Constraint::Length(if matches!(self.mode, Mode::Adding) {
-                9
-            } else {
-                1
-            }),
-            Constraint::Min(1),
-        ];
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .margin(1)
-            .constraints(constraints)
+            .constraints([
+                Constraint::Length(list_height),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
             .split(inner);
 
         self.row_rects.clear();
@@ -489,201 +651,253 @@ impl ProjectsDialog {
             chunks[1],
         );
 
-        match self.mode {
-            Mode::Browse => {
-                let mut spans = vec![];
-                if let Some(err) = &self.error {
-                    spans.push(Span::styled(err.clone(), Style::default().fg(theme.error)));
-                } else if let Some(info) = &self.info {
-                    spans.push(Span::styled(
-                        info.clone(),
-                        Style::default().fg(theme.accent),
-                    ));
-                }
-                frame.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
-            }
-            Mode::Adding => {
-                let path_label_style = if self.add_focused == 0 {
-                    Style::default().fg(theme.accent).underlined()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                let path_line = Line::from(vec![
-                    Span::styled("Path: ", path_label_style),
-                    Span::styled(
-                        self.add_input.value().to_string(),
-                        Style::default().fg(theme.text),
-                    ),
-                    if self.add_focused == 0 {
-                        Span::styled("█", Style::default().fg(theme.accent))
-                    } else {
-                        Span::raw("")
-                    },
-                ]);
-                let base_label_style = if self.add_focused == 1 {
-                    Style::default().fg(theme.accent).underlined()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                let base_line = Line::from(vec![
-                    Span::styled("Base branch: ", base_label_style),
-                    Span::styled(
-                        self.add_base_branch.value().to_string(),
-                        Style::default().fg(theme.text),
-                    ),
-                    if self.add_focused == 1 {
-                        Span::styled("█", Style::default().fg(theme.accent))
-                    } else if self.add_base_branch.value().is_empty() {
-                        Span::styled("(auto-detect)", Style::default().fg(theme.dimmed))
-                    } else {
-                        Span::raw("")
-                    },
-                ]);
-                let scope_label_style = if self.add_focused == 2 {
-                    Style::default().fg(theme.accent).underlined()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                let scope_value = match self.add_scope {
-                    ProjectScope::Global => "global (all profiles)",
-                    ProjectScope::Profile => "profile-only",
-                };
-                let scope_line = Line::from(vec![
-                    Span::styled("Scope: ", scope_label_style),
-                    Span::styled(
-                        format!("< {} >", scope_value),
-                        Style::default().fg(theme.accent).bold(),
-                    ),
-                ]);
-                let override_label_style = if self.add_focused == 3 {
-                    Style::default().fg(theme.accent).underlined()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                let override_box = if self.add_allow_override {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
-                let override_line = Line::from(vec![
-                    Span::styled("Override: ", override_label_style),
-                    Span::styled(
-                        format!("{} allow shadowing other scope", override_box),
-                        Style::default().fg(theme.accent).bold(),
-                    ),
-                ]);
-                let worktree_label_style = if self.add_focused == 4 {
-                    Style::default().fg(theme.accent).underlined()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                let worktree_value = match self.add_worktree_override {
-                    None => "(use global default)".to_string(),
-                    Some(true) => "on".to_string(),
-                    Some(false) => "off".to_string(),
-                };
-                let worktree_line = Line::from(vec![
-                    Span::styled("Worktree default: ", worktree_label_style),
-                    Span::styled(
-                        format!("< {} >", worktree_value),
-                        Style::default().fg(theme.accent).bold(),
-                    ),
-                ]);
-                let smart_rename_label_style = if self.add_focused == 5 {
-                    Style::default().fg(theme.accent).underlined()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                let smart_rename_value = match self.add_smart_rename_override {
-                    None => "(use global default)".to_string(),
-                    Some(true) => "on".to_string(),
-                    Some(false) => "off".to_string(),
-                };
-                let smart_rename_line = Line::from(vec![
-                    Span::styled("Smart rename: ", smart_rename_label_style),
-                    Span::styled(
-                        format!("< {} >", smart_rename_value),
-                        Style::default().fg(theme.accent).bold(),
-                    ),
-                ]);
-                let sandbox_label_style = if self.add_focused == 6 {
-                    Style::default().fg(theme.accent).underlined()
-                } else {
-                    Style::default().fg(theme.text)
-                };
-                let sandbox_value = match self.add_sandbox_override {
-                    None => "(use global default)".to_string(),
-                    Some(true) => "on".to_string(),
-                    Some(false) => "off".to_string(),
-                };
-                let sandbox_line = Line::from(vec![
-                    Span::styled("Start in container: ", sandbox_label_style),
-                    Span::styled(
-                        format!("< {} >", sandbox_value),
-                        Style::default().fg(theme.accent).bold(),
-                    ),
-                ]);
-                let mut lines = vec![
-                    path_line,
-                    base_line,
-                    scope_line,
-                    override_line,
-                    worktree_line,
-                    smart_rename_line,
-                    sandbox_line,
-                ];
-                if let Some(err) = &self.error {
-                    lines.push(Line::from(Span::styled(
-                        err.clone(),
-                        Style::default().fg(theme.error),
-                    )));
-                }
-                frame.render_widget(Paragraph::new(lines), chunks[2]);
-                // Each field owns a row in chunks[2], offset by its index.
-                let row = |offset: u16| Rect {
-                    y: chunks[2].y.saturating_add(offset),
-                    height: 1,
-                    ..chunks[2]
-                };
-                self.field_rects = (0..7).map(row).collect();
-                if self.add_focused == 0 {
-                    set_prefixed_input_cursor_position(frame, row(0), "Path: ", &self.add_input);
-                } else if self.add_focused == 1 {
-                    set_prefixed_input_cursor_position(
-                        frame,
-                        row(1),
-                        "Base branch: ",
-                        &self.add_base_branch,
-                    );
-                }
-            }
+        let mut spans = vec![];
+        if let Some(err) = &self.error {
+            spans.push(Span::styled(err.clone(), Style::default().fg(theme.error)));
+        } else if let Some(info) = &self.info {
+            spans.push(Span::styled(
+                info.clone(),
+                Style::default().fg(theme.accent),
+            ));
         }
-
-        if let Some(rect) = self.hover.current_in(&self.hover_rects()) {
-            paint_hover_bg(frame, rect, theme.selection);
-        }
-
-        let hints: &[(&str, &str, KeyCode)] = match self.mode {
-            Mode::Browse => &[
-                ("a", "add", KeyCode::Char('a')),
-                ("d", "remove", KeyCode::Char('d')),
-                ("j/k", "move", KeyCode::Null),
-                ("q/Esc", "close", KeyCode::Esc),
-            ],
-            Mode::Adding => &[
-                ("Tab", "next", KeyCode::Tab),
-                ("Space/←/→", "toggle", KeyCode::Null),
-                ("Enter", "save", KeyCode::Enter),
-                ("Esc", "cancel", KeyCode::Esc),
-            ],
-        };
+        frame.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
+        let hints: &[(&str, &str, KeyCode)] = &[
+            ("a", "add", KeyCode::Char('a')),
+            ("d", "remove", KeyCode::Char('d')),
+            ("j/k", "move", KeyCode::Null),
+            ("q/Esc", "close", KeyCode::Esc),
+        ];
         self.footer
             .render(frame, chunks[3], theme, hints, Alignment::Left);
+    }
 
-        // Rendered last so the notice sits on top of the dialog body.
-        if let Some(notice) = &mut self.non_git_notice {
-            notice.render(frame, area, theme);
+    /// The add form on its own, titled "Add project": the project itself, then More options
+    /// folding what new sessions here inherit. A blank line separates rows, as in New Session.
+    fn render_add(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        let label = |focused: bool| {
+            if focused {
+                Style::default().fg(theme.accent).underlined()
+            } else {
+                Style::default().fg(theme.text)
+            }
+        };
+        let value = Style::default().fg(theme.accent).bold();
+        let dim = Style::default().fg(theme.dimmed);
+        let cycler = |text: &str| Span::styled(format!("< {text} >"), value);
+        let focused = self.add_focused;
+        let dialog_width: u16 = 76;
+        // borders (2) and margins (2)
+        let inner_width = usize::from(dialog_width.min(area.width).saturating_sub(4));
+
+        // (row, its field when it takes focus), a blank line between rows.
+        let mut rows: Vec<(Line, Option<AddField>)> = Vec::new();
+        let row =
+            |rows: &mut Vec<(Line<'static>, Option<AddField>)>, line: Line<'static>, field| {
+                if !rows.is_empty() {
+                    rows.push((Line::default(), None));
+                }
+                rows.push((line, field));
+            };
+        let mut path = vec![
+            Span::styled("Path: ", label(focused == AddField::Path)),
+            Span::styled(
+                self.add_input.value().to_string(),
+                Style::default().fg(theme.text),
+            ),
+        ];
+        if focused == AddField::Path {
+            path.push(Span::styled("\u{2588}", Style::default().fg(theme.accent)));
         }
+        row(&mut rows, Line::from(path), Some(AddField::Path));
+        let scope = match self.add_scope {
+            ProjectScope::Global => "global (all profiles)",
+            ProjectScope::Profile => "profile-only",
+        };
+        row(
+            &mut rows,
+            Line::from(vec![
+                Span::styled("Scope: ", label(focused == AddField::Scope)),
+                cycler(scope),
+            ]),
+            Some(AddField::Scope),
+        );
+        let override_box = if self.add_allow_override {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        row(
+            &mut rows,
+            Line::from(vec![
+                Span::styled("Override: ", label(focused == AddField::Override)),
+                Span::styled(format!("{override_box} allow shadowing other scope"), value),
+            ]),
+            Some(AddField::Override),
+        );
+        let more = if self.more_open {
+            Line::from(vec![
+                Span::styled(
+                    "New sessions in this project",
+                    label(focused == AddField::More),
+                ),
+                Span::styled(" \u{25be}", value),
+            ])
+        } else {
+            let lead = "More options \u{25b8}  ";
+            let summary = self.more_summary_within(
+                inner_width.saturating_sub(unicode_width::UnicodeWidthStr::width(lead)),
+            );
+            Line::from(vec![
+                Span::styled("More options", label(focused == AddField::More)),
+                Span::styled(" \u{25b8}", value),
+                Span::styled(format!("  {summary}"), dim),
+            ])
+        };
+        row(&mut rows, more, Some(AddField::More));
+        if self.more_open {
+            let mut base = vec![
+                Span::raw("  "),
+                Span::styled("Base branch: ", label(focused == AddField::BaseBranch)),
+                Span::styled(
+                    self.add_base_branch.value().to_string(),
+                    Style::default().fg(theme.text),
+                ),
+            ];
+            if focused == AddField::BaseBranch {
+                base.push(Span::styled("\u{2588}", Style::default().fg(theme.accent)));
+            }
+            if self.add_base_branch.value().is_empty() {
+                base.push(Span::styled("global default, then the repo's", dim));
+            }
+            row(&mut rows, Line::from(base), Some(AddField::BaseBranch));
+            rows.push((
+                Line::from(Span::styled(
+                    "  A branch picked for one session still wins.",
+                    dim,
+                )),
+                None,
+            ));
+            for (field, name, text) in [
+                (
+                    AddField::Worktree,
+                    "Worktree: ",
+                    self.override_text(self.add_worktree_override, |g| g.worktree),
+                ),
+                (
+                    AddField::Sandbox,
+                    "Start in container: ",
+                    self.override_text(self.add_sandbox_override, |g| g.sandbox),
+                ),
+                (
+                    AddField::SmartRename,
+                    "Smart rename: ",
+                    self.override_text(self.add_smart_rename_override, |g| g.smart_rename),
+                ),
+            ] {
+                row(
+                    &mut rows,
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(name, label(focused == field)),
+                        cycler(&text),
+                    ]),
+                    Some(field),
+                );
+            }
+            let agent = self
+                .add_default_tool
+                .as_deref()
+                .unwrap_or("(use profile default)");
+            row(
+                &mut rows,
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("Default agent: ", label(focused == AddField::DefaultAgent)),
+                    cycler(agent),
+                ]),
+                Some(AddField::DefaultAgent),
+            );
+        }
+
+        // rows, the gap line (an error, when there is one), the hints, margins (2) and borders (2)
+        let dialog_height = rows.len() as u16 + 6;
+        let block = super::dialog_block(" Add project ", theme);
+        let (_, inner) =
+            super::render_dialog_frame(frame, area, dialog_width, dialog_height, block);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .margin(1)
+            .constraints([
+                Constraint::Length(rows.len() as u16),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner);
+        let body = chunks[0];
+        // A form taller than the dialog scrolls just enough to keep the focused row drawn.
+        let shown = usize::from(body.height);
+        if let Some(i) = rows.iter().position(|(_, field)| *field == Some(focused)) {
+            if i < self.add_scroll {
+                self.add_scroll = i;
+            } else if i >= self.add_scroll + shown {
+                self.add_scroll = i + 1 - shown;
+            }
+        }
+        self.add_scroll = self.add_scroll.min(rows.len().saturating_sub(shown));
+        let scroll = self.add_scroll;
+        let at = |i: usize| Rect {
+            y: body.y.saturating_add((i - scroll) as u16),
+            height: 1,
+            ..body
+        };
+        self.row_rects.clear();
+        // Only drawn rows take clicks, so a clipped row never covers the hints.
+        self.field_rects = rows
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(shown)
+            .filter_map(|(i, (_, field))| field.map(|f| (f, at(i))))
+            .collect();
+        let cursor = |field: AddField| {
+            self.field_rects
+                .iter()
+                .find(|(f, _)| *f == field)
+                .map(|(_, r)| *r)
+        };
+        let path_rect = cursor(AddField::Path);
+        let base_rect = cursor(AddField::BaseBranch);
+        frame.render_widget(
+            Paragraph::new(rows.into_iter().map(|(line, _)| line).collect::<Vec<_>>())
+                .scroll((scroll as u16, 0)),
+            body,
+        );
+        if let Some(err) = &self.error {
+            frame.render_widget(
+                Paragraph::new(Span::styled(err.clone(), Style::default().fg(theme.error))),
+                chunks[1],
+            );
+        }
+        match (focused, path_rect, base_rect) {
+            (AddField::Path, Some(rect), _) => {
+                set_prefixed_input_cursor_position(frame, rect, "Path: ", &self.add_input)
+            }
+            (AddField::BaseBranch, _, Some(rect)) => set_prefixed_input_cursor_position(
+                frame,
+                rect,
+                "  Base branch: ",
+                &self.add_base_branch,
+            ),
+            _ => {}
+        }
+        let hints: &[(&str, &str, KeyCode)] = &[
+            ("Tab", "next", KeyCode::Tab),
+            ("Space/\u{2190}/\u{2192}", "toggle", KeyCode::Null),
+            ("Enter", "save", KeyCode::Enter),
+            ("Esc", "cancel", KeyCode::Esc),
+        ];
+        self.footer
+            .render(frame, chunks[2], theme, hints, Alignment::Left);
     }
 }
 
@@ -712,36 +926,22 @@ mod tests {
         dialog.handle_key(key(KeyCode::Enter), None);
     }
 
-    #[test]
-    #[serial]
-    fn non_git_add_shows_notice_once_then_latches() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
+    /// Tabs until `field` has focus, failing rather than looping when Tab never reaches it.
+    fn tab_to(dialog: &mut ProjectsDialog, field: AddField) {
+        for _ in 0..10 {
+            if dialog.add_focused == field {
+                return;
+            }
+            dialog.handle_key(key(KeyCode::Tab), None);
+        }
+        panic!("Tab never reached {field:?}");
+    }
 
-        let mut dialog = ProjectsDialog::new("test");
-
-        // First non-git add pops the one-time notice.
-        let plain = temp.path().join("plain-one");
-        std::fs::create_dir_all(&plain).unwrap();
-        add_dir(&mut dialog, &plain);
-        let notice = dialog
-            .non_git_notice
-            .as_ref()
-            .expect("non-git add should show the notice");
-        assert_eq!(notice.title(), "Not a Git Repository");
-
-        // Enter dismisses it.
-        dialog.handle_key(key(KeyCode::Enter), None);
-        assert!(dialog.non_git_notice.is_none(), "Enter should dismiss");
-
-        // A second non-git add does not re-show it: the persisted flag latched.
-        let plain2 = temp.path().join("plain-two");
-        std::fs::create_dir_all(&plain2).unwrap();
-        add_dir(&mut dialog, &plain2);
-        assert!(
-            dialog.non_git_notice.is_none(),
-            "notice must not repeat once seen"
-        );
+    /// Tabs to More options, opens it with →, then Tabs on to `field` under it.
+    fn focus_open(dialog: &mut ProjectsDialog, field: AddField) {
+        tab_to(dialog, AddField::More);
+        dialog.handle_key(key(KeyCode::Right), None);
+        tab_to(dialog, field);
     }
 
     /// A `state.toml` that fails to parse must not be clobbered when a
@@ -785,76 +985,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn clicks_select_rows_toggle_form_fields_and_press_hints() {
-        use crate::tui::dialogs::test_render::{draw, find};
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        for name in ["alpha", "beta"] {
-            let dir = temp.path().join(name);
-            std::fs::create_dir_all(dir.join(".git")).unwrap();
-            let mut d = ProjectsDialog::new("test");
-            add_dir(&mut d, &dir);
-        }
-
-        let mut d = ProjectsDialog::new("test");
-        let buf = draw(100, 40, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "beta [");
-        assert!(d.handle_hover(x, y));
-        assert_eq!(d.selected, 0, "hover never retargets `d remove`");
-        assert_eq!(d.handle_click(x, y), None);
-        assert_eq!(d.selected, 1);
-        let (x, y) = find(&buf, "a add");
-        assert_eq!(
-            d.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('a'))
-        );
-
-        d.handle_key(key(KeyCode::Char('a')), None);
-        let buf = draw(100, 40, |f, theme| d.render(f, f.area(), theme));
-        let (x, y) = find(&buf, "Scope:");
-        assert_eq!(d.handle_click(x, y), None);
-        assert_eq!(d.add_focused, 2);
-        assert!(
-            d.add_scope == ProjectScope::Profile,
-            "a click flips like Space"
-        );
-        let (x, y) = find(&buf, "Path:");
-        d.handle_click(x, y);
-        assert_eq!(d.add_focused, 0);
-        let (x, y) = find(&buf, "Esc cancel");
-        assert_eq!(d.handle_click(x, y).map(|k| k.code), Some(KeyCode::Esc));
-    }
-
-    #[test]
-    #[serial]
-    fn add_form_sets_worktree_override_on_submit() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let repo = temp.path().join("overridden");
-        std::fs::create_dir_all(&repo).unwrap();
-
-        let mut dialog = ProjectsDialog::new("test");
-        dialog.handle_key(key(KeyCode::Char('a')), None);
-        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-        // Tab from path(0) -> base(1) -> scope(2) -> allow_override(3) -> worktree_override(4).
-        for _ in 0..4 {
-            dialog.handle_key(key(KeyCode::Tab), None);
-        }
-        assert_eq!(dialog.add_focused, 4);
-        dialog.handle_key(key(KeyCode::Right), None); // None -> Some(true)
-        dialog.handle_key(key(KeyCode::Enter), None);
-
-        let saved = crate::session::projects::load_global().expect("load global");
-        let project = saved
-            .iter()
-            .find(|p| p.name == "overridden")
-            .expect("project should be saved");
-        assert_eq!(project.overrides.worktree_enabled, Some(true));
-        assert_eq!(project.overrides.smart_rename, None);
-    }
-
-    #[test]
-    #[serial]
     fn add_form_sets_sandbox_override_on_submit() {
         let temp = tempdir().unwrap();
         let _home = isolate_home(temp.path());
@@ -864,9 +994,7 @@ mod tests {
         let mut dialog = ProjectsDialog::new("test");
         dialog.handle_key(key(KeyCode::Char('a')), None);
         dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-        // BackTab from path(0) wraps to the last row, sandbox_override(6).
-        dialog.handle_key(key(KeyCode::BackTab), None);
-        assert_eq!(dialog.add_focused, 6);
+        focus_open(&mut dialog, AddField::Sandbox);
         dialog.handle_key(key(KeyCode::Left), None); // None -> Some(false)
         dialog.handle_key(key(KeyCode::Enter), None);
 
@@ -877,46 +1005,6 @@ mod tests {
             .expect("project should be saved");
         assert_eq!(project.overrides.sandbox_enabled, Some(false));
         assert_eq!(project.overrides.worktree_enabled, None);
-    }
-
-    #[test]
-    #[serial]
-    fn add_form_worktree_override_left_cycles_opposite_of_right() {
-        // The rendered `< value >` chevrons promise Left/Right go opposite
-        // directions; Left from None must land on Some(false), the reverse of
-        // what Right/Space give (Some(true)).
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-        let repo = temp.path().join("left-cycle");
-        std::fs::create_dir_all(&repo).unwrap();
-
-        let mut dialog = ProjectsDialog::new("test");
-        dialog.handle_key(key(KeyCode::Char('a')), None);
-        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
-        for _ in 0..4 {
-            dialog.handle_key(key(KeyCode::Tab), None);
-        }
-        assert_eq!(dialog.add_focused, 4);
-        dialog.handle_key(key(KeyCode::Left), None);
-        assert_eq!(dialog.add_worktree_override, Some(false));
-    }
-
-    #[test]
-    #[serial]
-    fn git_add_shows_no_notice() {
-        let temp = tempdir().unwrap();
-        let _home = isolate_home(temp.path());
-
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git2::Repository::init(&repo).expect("git init");
-
-        let mut dialog = ProjectsDialog::new("test");
-        add_dir(&mut dialog, &repo);
-        assert!(
-            dialog.non_git_notice.is_none(),
-            "a git repo add should not warn"
-        );
     }
 
     #[test]

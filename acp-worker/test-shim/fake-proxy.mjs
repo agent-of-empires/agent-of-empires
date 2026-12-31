@@ -10,10 +10,14 @@
  * stopping the adapter); default is a valid hello.
  * FAKE_PROXY_INHERIT_FD: pass this inherited descriptor at its original number.
  * FAKE_PROXY_EMIT_FILE: each time that file appears, its lines are written to
- * the client as the proxy's own frames and the file is removed.
+ * the client as the proxy's own frames and the file is removed. With
+ * FAKE_PROXY_EXIT_AFTER_EMIT set, the proxy then exits.
+ * FAKE_PROXY_KILL_FILE: kill this proxy when the test creates this file.
+ * FAKE_PROXY_HANDLES: comma-separated primitives the hello claims.
  */
 import { spawn } from "node:child_process";
 import {
+  existsSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -64,8 +68,9 @@ if (dir) publish("adapter_pid", String(child.pid));
 
 const hello = {
   plugin_id: mode === "bad-hello" ? "wrong-plugin" : "fake-proxy",
-  protocol_version: 1,
-  primitive_schema_version: 2,
+  protocol_version: 2,
+  handles: (process.env.FAKE_PROXY_HANDLES ?? "").split(",").filter(Boolean),
+  primitive_schema_version: 4,
 };
 
 process.stdin.pipe(child.stdin);
@@ -98,7 +103,18 @@ if (emitFile) {
     } catch {
       return;
     }
-    process.stdout.write(text);
+    process.stdout.write(text, () => {
+      if (process.env.FAKE_PROXY_EXIT_AFTER_EMIT) {
+        child.kill("SIGTERM");
+        process.exit(0);
+      }
+    });
+  }, 20);
+}
+const killFile = process.env.FAKE_PROXY_KILL_FILE;
+if (killFile) {
+  setInterval(() => {
+    if (existsSync(killFile)) process.kill(process.pid, "SIGKILL");
   }, 20);
 }
 child.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));

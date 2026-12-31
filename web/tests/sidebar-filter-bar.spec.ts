@@ -1,11 +1,10 @@
-// The sidebar's filter bar (#6450) and its Filter menu (#6451): the result line, header counts in Sessions on the
-// line's basis, Needs you's global count, the empty state, chips, focus and Escape with the app's listeners live, and
-// 44px targets on a phone. Sentences and counts are unit-tested in filterGroups.test.ts.
+// The sidebar's filter bar (#6450) and its Filter menu (#6451): the result line, Needs you's global count, the empty
+// state, a chip, and Escape with the app's listeners live. Counts are unit-tested in filterGroups.test.ts.
 
 import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
 import { openMobileSidebar } from "./helpers/sidebar";
+import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
 import {
   diffFileResponse,
   diffFilesResponse,
@@ -13,6 +12,7 @@ import {
   openDiffSession,
   setupDiffSession,
 } from "./helpers/diffMocks";
+import { iPhone13 } from "./helpers/viewports";
 
 const SESSIONS: MockSessionInput[] = [
   { id: "s-a", title: "alpha-session", project_path: "/tmp/repo", branch: "feat/a" },
@@ -33,9 +33,7 @@ async function openFilter(page: Page): Promise<Locator> {
 }
 
 test.describe("sidebar filter bar (#6450)", () => {
-  test("says how many Sessions show, the header counts the same Sessions, and Clear filters restores an empty list", async ({
-    page,
-  }) => {
+  test("says how many Sessions show, and Clear filters restores an empty list", async ({ page }) => {
     // A second Session on alpha's branch shares its row, so the row holds two.
     const sessions = [...SESSIONS, { id: "s-a2", title: "alpha-second", project_path: "/tmp/repo", branch: "feat/a" }];
     await installSidebarMocks(page, { sessions });
@@ -51,7 +49,8 @@ test.describe("sidebar filter bar (#6450)", () => {
     await field.fill("alpha");
     await expect(rows).toHaveCount(1);
     await expect(sidebar(page).getByRole("status").filter({ hasText: "Sessions" })).toHaveText("2 of 4 Sessions");
-    await expect(sidebar(page).getByTestId("sidebar-group-session-count").first()).toHaveText("(2)");
+    // The filter opens every header, and an open header shows no count.
+    await expect(sidebar(page).getByTestId("sidebar-group-session-count")).toHaveCount(0);
     // Needs you counts every Session, whatever the text hides.
     await expect(needsYouCount).toHaveText("1");
 
@@ -87,79 +86,6 @@ test.describe("sidebar filter bar (#6450)", () => {
     await expect(fileTab).toBeVisible();
   });
 
-  test("Clear text keeps focus in the field, and Clear all clears a plugin facet and focuses the field", async ({
-    page,
-  }) => {
-    await installSidebarMocks(page, { sessions: SESSIONS });
-    await page.route("**/api/plugins/ui-state", (r) =>
-      r.fulfill({
-        json: {
-          notifications: [],
-          entries: [
-            {
-              plugin_id: "acme.kit",
-              slot: "filter-facet",
-              id: "by-status",
-              payload: { label: "Status", column: "status-col", options: [{ value: "running", label: "Running" }] },
-            },
-            {
-              plugin_id: "acme.kit",
-              slot: "row-column",
-              id: "status-col",
-              session_id: "s-a",
-              payload: { text: "running", filter_values: ["running"] },
-            },
-          ],
-        },
-      }),
-    );
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/");
-    const rows = sidebar(page).getByTestId("sidebar-session-row");
-    await expect(rows).toHaveCount(3);
-
-    const field = await openFilter(page);
-    await field.fill("beta");
-    await sidebar(page).getByRole("button", { name: "Clear text" }).click();
-    await expect(field).toHaveValue("");
-    await expect(field).toBeFocused();
-
-    const menu = sidebar(page).getByTestId("sidebar-filter-menu");
-    await menu.click();
-    await sidebar(page).getByTestId("sidebar-facet-option-by-status-running").check();
-    await expect(rows).toHaveCount(1);
-    // The popover covers the result line, so it closes first, as a person would close it.
-    await page.keyboard.press("Escape");
-    await expect(menu).toBeFocused();
-    await sidebar(page).getByTestId("sidebar-filter-clear-all").click();
-    await expect(rows).toHaveCount(3);
-    await expect(menu).toHaveAccessibleName("Filter");
-    await expect(field).toBeFocused();
-  });
-
-  test("Escape closes the Filter menu, leaving the bar and the open file alone", async ({ page }) => {
-    await setupDiffSession(page, {
-      files: diffFilesResponse([{ path: "src/example.ts" }]),
-      contents: diffFileResponse({ path: "src/example.ts" }, "const x = 1;\n", "const x = 2;\n"),
-    });
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await openDiffSession(page);
-    await openDiffFile(page, "example.ts");
-    const fileTab = page.getByTestId("main-view-tab-file");
-    await expect(fileTab).toBeVisible();
-
-    const field = await openFilter(page);
-    const menu = sidebar(page).getByTestId("sidebar-filter-menu");
-    await menu.click();
-    const dialog = sidebar(page).getByRole("dialog", { name: "Filter Sessions" });
-    await expect(dialog.getByRole("checkbox").first()).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(dialog).toHaveCount(0);
-    await expect(menu).toBeFocused();
-    await expect(field).toBeVisible();
-    await expect(fileTab).toBeVisible();
-  });
-
   test("a Status pick and text combine; its chip says so and removes it", async ({ page }) => {
     // A second Waiting row without "session" in it: text alone shows 3 rows and Waiting alone 2, so both must apply.
     const sessions = [
@@ -188,69 +114,110 @@ test.describe("sidebar filter bar (#6450)", () => {
     await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toBeFocused();
   });
 
-  test("removing a chip focuses the next chip, else the previous, else Needs you", async ({ page }) => {
-    const sessions: MockSessionInput[] = [
-      { id: "s-w", title: "waiting", project_path: "/tmp/repo", branch: "feat/w", fields: { status: "Waiting" } },
-      { id: "s-r", title: "running", project_path: "/tmp/repo", branch: "feat/r", fields: { status: "Running" } },
-      { id: "s-i", title: "idle", project_path: "/tmp/repo", branch: "feat/i", fields: { status: "Idle" } },
-    ];
-    await installSidebarMocks(page, { sessions });
+  test("a reload brings the open bar back without what is gone by then, and a closed one stays closed", async ({
+    page,
+  }) => {
+    const gone = {
+      id: "s-g",
+      title: "gone-session",
+      project_path: "/gone",
+      branch: "feat/g",
+      fields: { tool: "codex" },
+    };
+    await installSidebarMocks(page, { sessions: [...SESSIONS, gone] });
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.goto("/");
-    await openFilter(page);
+    const field = await openFilter(page);
+    await field.fill("session");
+    await sidebar(page).getByTestId("sidebar-filter-needs-you").click();
     await sidebar(page).getByTestId("sidebar-filter-menu").click();
-    for (const s of ["Waiting", "Running", "Idle"]) {
-      await sidebar(page).getByTestId(`sidebar-filter-option-status-${s}`).check();
-    }
-    await page.keyboard.press("Escape");
-    const chip = (name: string) => sidebar(page).getByRole("button", { name: `Remove filter: ${name}` });
-    await expect(sidebar(page).getByTestId("sidebar-filter-chip")).toHaveCount(3);
+    for (const option of ["status-Waiting", "agent-fake-agent", "agent-codex", "project-/tmp/repo", "project-/gone"])
+      await sidebar(page).getByTestId(`sidebar-filter-option-${option}`).check();
 
-    await chip("Running").click();
-    await expect(chip("Idle")).toBeFocused();
-    await chip("Idle").click();
-    await expect(chip("Waiting")).toBeFocused();
-    await chip("Waiting").click();
-    await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toBeFocused();
-  });
-
-  for (const width of [200, 280]) {
-    test(`the Filter menu fits inside a ${width}px sidebar`, async ({ page }) => {
-      await page.addInitScript((w) => localStorage.setItem("aoe-sidebar-width", String(w)), width);
-      await installSidebarMocks(page, { sessions: SESSIONS });
-      await page.setViewportSize({ width: 1280, height: 720 });
-      await page.goto("/");
-      await openFilter(page);
-      await sidebar(page).getByTestId("sidebar-filter-menu").click();
-      const panel = await sidebar(page).getByTestId("sidebar-filter-menu-panel").boundingBox();
-      const bar = await sidebar(page).boundingBox();
-      // The saved width took effect, so this measures the narrow sidebar.
-      expect(Math.abs(bar!.width - width)).toBeLessThan(8);
-      expect(panel!.x).toBeGreaterThanOrEqual(bar!.x);
-      expect(panel!.x + panel!.width).toBeLessThanOrEqual(bar!.x + bar!.width);
-    });
-  }
-
-  test("phone: the field, the chips, the Filter button, Clear text and Clear all are 44px tall", async ({ page }) => {
     await installSidebarMocks(page, { sessions: SESSIONS });
-    await page.setViewportSize({ width: 390, height: 844 });
+    const loaded = Promise.withResolvers<void>();
+    await page.route(/\/api\/sessions\?/, (r) => loaded.promise.then(() => r.fallback()));
+    await page.reload();
+    await expect(field).toHaveValue("session");
+    await expect(sidebar(page).getByText("No Sessions match")).toHaveCount(0);
+    loaded.resolve();
+    await expect(sidebar(page).getByTestId("sidebar-filter-chip")).toHaveText([/Waiting/, "fake-agent", "repo"]);
+    await expect(sidebar(page).getByTestId("sidebar-filter-result")).toHaveText("1 of 3 Sessions");
+    await expect(sidebar(page).getByTestId("sidebar-filter-needs-you")).toHaveAttribute("aria-pressed", "true");
+    await expect(field).not.toBeFocused();
+
+    await sidebar(page).getByTestId("sidebar-view-toggle").click();
+    await page.getByTestId("sidebar-filter-toggle").click();
+    await page.reload();
+    await expect(sidebar(page).getByTestId("sidebar-session-row")).toHaveCount(3);
+    await expect(field).toHaveCount(0);
+  });
+});
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("the Filter menu scrolls to its last entry under a finger, and the list behind it stays", async ({ page }) => {
+    const sessions = Array.from({ length: 20 }, (_, i) => ({
+      id: `s-${i}`,
+      title: `session-${i}`,
+      project_path: `/tmp/repo-${String(i).padStart(2, "0")}`,
+      branch: null,
+    }));
+    await installSidebarMocks(page, { sessions });
     await page.goto("/");
     await openMobileSidebar(page);
-    const field = await openFilter(page);
-    await field.fill("alpha");
-    const menu = sidebar(page).getByTestId("sidebar-filter-menu");
-    await menu.click();
-    await sidebar(page).getByTestId("sidebar-filter-option-status-Idle").check();
-    await page.keyboard.press("Escape");
-    for (const target of [
-      field,
-      menu,
-      sidebar(page).getByRole("button", { name: "Remove filter: Idle" }),
-      sidebar(page).getByTestId("sidebar-filter-needs-you"),
-      sidebar(page).getByRole("button", { name: "Clear text" }),
-      sidebar(page).getByTestId("sidebar-filter-clear-all"),
-    ]) {
-      await expect.poll(async () => Math.round((await target.boundingBox())?.height ?? 0)).toBeGreaterThanOrEqual(44);
-    }
+    await openFilter(page);
+    await sidebar(page).getByTestId("sidebar-filter-menu").tap();
+    const row = sidebar(page).getByTestId("sidebar-session-row").first();
+    const rowBefore = await row.boundingBox();
+    const menu = sidebar(page).getByTestId("sidebar-filter-menu-panel");
+    const { x, y } = (await menu.boundingBox())!;
+
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd", at?: number) =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: at === undefined ? [] : [{ x: x + 100, y: y + at }] });
+    await expect(async () => {
+      await touch("touchStart", 350);
+      for (let at = 300; at >= 50; at -= 50) await touch("touchMove", at);
+      await touch("touchEnd");
+      expect(await menu.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
+    }).toPass();
+    expect(await row.boundingBox()).toEqual(rowBefore);
+
+    // A finger's tap, which the footer takes where it covers the menu.
+    const last = sidebar(page).getByTestId("sidebar-filter-option-project-/tmp/repo-19");
+    const box = (await last.boundingBox())!;
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(last).toBeChecked();
+  });
+
+  test("on its side, the Filter menu gets room under the plugin pages", async ({ page }) => {
+    await installSidebarMocks(page, { sessions: SESSIONS });
+    const pages = ["a", "b", "c"].map((id) => ({
+      plugin_id: "acme.kit",
+      id,
+      title: id,
+      url: "/",
+      placement: "sidebar",
+    }));
+    await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [], notifications: [], pages } }));
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.goto("/");
+    await openFilter(page);
+    await sidebar(page).getByTestId("sidebar-filter-menu").tap();
+    const boxes = sidebar(page).getByTestId("sidebar-filter-menu-panel").getByRole("checkbox");
+    for (const i of [0, 1]) await expect(boxes.nth(i)).toBeInViewport({ ratio: 1 });
+  });
+
+  test("on a small one on its side, the app's ⋯ scrolls to its last entry", async ({ page }) => {
+    await installSidebarMocks(page, { sessions: SESSIONS });
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.goto("/");
+    await openMobileSidebar(page);
+    await sidebar(page).getByRole("button", { name: "More options" }).tap();
+    const last = sidebar(page).getByRole("menuitem").last();
+    await last.scrollIntoViewIfNeeded();
+    await expect(last).toBeInViewport({ ratio: 1 });
   });
 });

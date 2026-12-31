@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { fetchMachineSettings, getSettingsSchema } from "../lib/api";
 import type { SettingsFieldDescriptor } from "../lib/types";
-import { SchemaSection } from "./settings/SchemaSection";
+import { SchemaField } from "./settings/SchemaSection";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 const PLUGIN_PREFIX = "plugin:";
@@ -70,8 +70,8 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
   };
 
   return (
-    <div className="mb-4" data-testid="project-plugin-settings">
-      <h3 className="text-[12px] text-text-dim mb-2">Plugin settings</h3>
+    <div data-testid="project-plugin-settings">
+      <h3 className="text-meta text-text-secondary mb-2">Plugin settings</h3>
       {plugins.map(([id, fields]) => {
         const global = globalValues(settings, id);
         // The effective section as this project sees it, so a control resolves dependencies from it.
@@ -83,7 +83,7 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
         }
         return (
           <div key={id} className="mb-3 space-y-3">
-            <h4 className="text-xs font-mono text-text-secondary">{id}</h4>
+            <h4 className="text-xs md:text-meta font-mono text-text-secondary">{id}</h4>
             {fields
               .filter((d) => d.per_project)
               .map((d) => {
@@ -91,17 +91,15 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
                 const savedValue = stored?.[id]?.[d.field];
                 return (
                   <div key={d.field} data-testid={`project-plugin-setting-${id}.${d.field}`}>
-                    <SchemaSection
-                      section={d.section}
-                      schema={fields.map((f) => ({ ...f, profile_overridable: true }))}
+                    <SchemaField
+                      descriptor={{ ...d, profile_overridable: true }}
                       values={effective}
-                      onlyFields={[d.field]}
-                      onSaveField={(_section, field, value) => {
-                        setKey(id, field, value);
+                      onSave={(value) => {
+                        setKey(id, d.field, value);
                         return true;
                       }}
                     />
-                    <div className="mt-1 flex items-center gap-2 text-[11px] text-text-dim">
+                    <div className="mt-1 flex items-center gap-2 text-meta text-text-secondary">
                       <span>{overridden ? "Set for this project" : "Using the global value"}</span>
                       {overridden && (
                         <button

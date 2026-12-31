@@ -9,9 +9,9 @@ The Daemon and the Clients must build separately so a Client-only build, first t
 - **One binary, in-process modules.** `aoe` stays a single executable. `serve`, the TUI (bare `aoe`) and the CLI (`aoe <options>`) are in-process modes of it, not external `aoe-<name>` executables found on `PATH`.
 - **Layout `daemon/client` and `daemon/backend`.** Following the thread on #4395, the crates are split by which side of the Daemon API they sit on:
   - `aoe-daemon-client`: the wire types and the HTTP client for the Daemon API. Every Client depends on it. It carries no `session`, `tmux`, `nix` or `axum` dependency and compiles on Windows.
-  - `aoe-daemon-backend`: the Daemon itself (`aoe serve`, API, Supervisor, Workers, Pane lifecycle). Unix only.
+  - `aoe-daemon-backend`: the Daemon's server (`aoe serve`, API), on top of `aoe-core`, which holds the rest of the Daemon (Supervisor, Workers, Pane lifecycle). Unix only.
   - `aoe-tui`: the TUI Client. Unix only for now.
-  - Shared crates are added only when two of the above need the same code, and are named for what they hold.
+  - Shared crates are added only when two of the above need the same code, and are named for what they hold. The one exception is `aoe-core`: [ADR 0007](0007-session-tmux-and-agent-hook-placement.md) keeps the Daemon's code outside `src/server` in it, below the planned `aoe-daemon-backend`, to lower compile memory. `aoe-tui` will not depend on it.
 - **Client-only selection is a Cargo feature on the thin `aoe` bin package.** Default features `daemon` and `tui` pull in `aoe-daemon-backend` and `aoe-tui`. A Client-only build, such as the Windows CLI, is `--no-default-features`. The library crates carry no such features.
 - **Bare `aoe` is the TUI**, unchanged. `aoe <options>` is the CLI that manages the Daemon. With the TUI compiled out, bare `aoe` prints help and exits non-zero.
 - **First extraction is `aoe-daemon-client`**, from `src/daemon/`. Move wire types and the portable HTTP client first. Isolate the current `session`, `tmux`, `axum` and Unix-only edges before claiming Client-only Windows support.
@@ -21,7 +21,7 @@ The Daemon and the Clients must build separately so a Client-only build, first t
 
 - **Cargo features on the single `aoe` crate.** Rejected: `src/lib.rs` declares 29 modules unconditionally and `session` is the densest edge (`session -> tmux` 314 use sites, `tmux -> session` 81 back), so a feature flag gates nothing the compiler can enforce. Each feature set also costs a full extra `target/` copy.
 - **Git-style dispatch to external `aoe-<name>` executables.** Rejected: a large refactor for little UX gain. In-process modularity with Rust crates gives the same Client-only install without cross-executable duplication or a new process boundary.
-- **Separate bin names (`aoe`, `aoe-tui`, `aoed`).** Rejected: it breaks the single command name and the rule that `aoe` with no config on one machine keeps working. Auto-start also needs one binary: `aoe serve --daemon` re-execs the current executable.
+- **Separate bin names (`aoe`, `aoe-tui`, `aoed`).** Rejected: it breaks the single command name and the rule that `aoe` with no config on one machine keeps working. Auto-start also needs one binary: a background `aoe serve` re-execs the current executable.
 
 ## Consequences
 

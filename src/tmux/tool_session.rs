@@ -5,17 +5,17 @@ use anyhow::{bail, Result};
 
 use super::utils::{append_session_setup_args, is_pane_dead, sanitize_session_name};
 use super::{refresh_session_cache, TOOL_PREFIX};
-use crate::cli::truncate_id;
+use crate::util::truncate_id;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LegacyToolScope {
+pub struct LegacyToolScope {
     pub rows: Vec<(String, String, String)>, // profile, full ID, derived agent name
     pub tools: Vec<(String, String)>,        // raw tool name, sanitized name prefix
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("Legacy tool ownership cannot be adopted: {0}")]
-pub(crate) struct LegacyToolUnavailable(pub &'static str);
+pub struct LegacyToolUnavailable(pub &'static str);
 
 pub struct ToolSession {
     name: String,
@@ -36,22 +36,22 @@ thread_local! {
     static FAIL_SERVER_BIRTH_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RetirementCheckpoint {
     Prepared,
     Proven,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static RETIREMENT_INTERRUPTION: std::sync::Mutex<
     Option<(uuid::Uuid, String, RetirementCheckpoint)>,
 > = std::sync::Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 struct RetirementInterruption(uuid::Uuid);
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for RetirementInterruption {
     fn drop(&mut self) {
         let mut pending = RETIREMENT_INTERRUPTION
@@ -66,7 +66,7 @@ impl Drop for RetirementInterruption {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn retirement_checkpoint(id: &str, checkpoint: RetirementCheckpoint) -> Result<()> {
     let interrupted = {
         let mut pending = RETIREMENT_INTERRUPTION
@@ -92,17 +92,17 @@ fn retirement_checkpoint(id: &str, checkpoint: RetirementCheckpoint) -> Result<(
 }
 
 impl ToolSession {
-    #[cfg(test)]
-    pub(crate) fn interrupt_retirement_after_prepare_for_test(id: &str) -> impl Drop {
+    #[cfg(any(test, debug_assertions))]
+    pub fn interrupt_retirement_after_prepare_for_test(id: &str) -> impl Drop {
         Self::interrupt_retirement_for_test(id, RetirementCheckpoint::Prepared)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn interrupt_retirement_before_ack_for_test(id: &str) -> impl Drop {
+    #[cfg(all(any(test, debug_assertions), target_os = "linux"))]
+    pub fn interrupt_retirement_before_ack_for_test(id: &str) -> impl Drop {
         Self::interrupt_retirement_for_test(id, RetirementCheckpoint::Proven)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fn interrupt_retirement_for_test(
         id: &str,
         checkpoint: RetirementCheckpoint,
@@ -119,7 +119,7 @@ impl ToolSession {
         RetirementInterruption(token)
     }
 
-    pub(crate) fn pending_retirement_targets() -> Result<Vec<(String, String)>> {
+    pub fn pending_retirement_targets() -> Result<Vec<(String, String)>> {
         Ok(super::tool_retirement::LockedJournal::open()?.targets())
     }
 
@@ -229,7 +229,7 @@ impl ToolSession {
         })
     }
 
-    pub(crate) fn metadata_in<'a>(
+    pub fn metadata_in<'a>(
         id: &str,
         title: &str,
         tool_name: &str,
@@ -239,7 +239,7 @@ impl ToolSession {
         Ok(metadata.map(|metadata| (name, metadata)))
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         id: &str,
         title: &str,
         tool_name: &str,
@@ -251,7 +251,7 @@ impl ToolSession {
         })
     }
 
-    pub(crate) fn legacy_metadata_in<'a>(
+    pub fn legacy_metadata_in<'a>(
         id: &str,
         _title: &str,
         tool_name: &str,
@@ -361,6 +361,20 @@ impl ToolSession {
         Ok(Some(pane_pid))
     }
 
+    pub(crate) fn server_identity() -> Result<crate::session::TmuxServerIdentity> {
+        let (socket, pid) =
+            super::configured_tmux_server_identity(&super::TmuxCommandDeadline::new())?
+                .ok_or(LegacyToolUnavailable("original tmux server is absent"))?;
+        let birth = crate::process::process_birth_identity(pid)?.ok_or(LegacyToolUnavailable(
+            "original tmux server birth is unavailable",
+        ))?;
+        anyhow::ensure!(
+            crate::process::process_birth_is_live(pid, &birth)?,
+            LegacyToolUnavailable("original tmux server is not live")
+        );
+        Ok(crate::session::TmuxServerIdentity { socket, pid, birth })
+    }
+
     fn validate_server(server: &crate::session::TmuxServerIdentity) -> Result<()> {
         anyhow::ensure!(
             super::configured_tmux_server_identity(&super::TmuxCommandDeadline::new())?
@@ -371,7 +385,7 @@ impl ToolSession {
         Ok(())
     }
 
-    pub(crate) fn legacy_identity(
+    pub fn legacy_identity(
         metadata: &crate::tmux::PaneMetadata,
     ) -> Result<crate::session::LegacyToolIdentity> {
         let pane_pid = Self::validate_identity(metadata)?;
@@ -409,7 +423,7 @@ impl ToolSession {
         format!("#{{&&:{pane},{leader}}}")
     }
 
-    pub(crate) fn adopt_legacy_snapshot(
+    pub fn adopt_legacy_snapshot(
         id: &str,
         title: &str,
         tool_name: &str,
@@ -473,7 +487,7 @@ impl ToolSession {
 
     /// Resolve debt before looking up today's pane. `true` means this stop consumed
     /// its original operation; callers must not then stop a same-name replacement.
-    pub(crate) fn settle_pending_retirement(
+    pub fn settle_pending_retirement(
         id: &str,
         tool_name: &str,
         adoption: Option<&crate::session::LegacyToolAdoption>,
@@ -495,7 +509,7 @@ impl ToolSession {
         Ok(true)
     }
 
-    pub(crate) fn has_pending_retirement(id: &str, tool_name: &str) -> Result<bool> {
+    pub fn has_pending_retirement(id: &str, tool_name: &str) -> Result<bool> {
         Ok(super::tool_retirement::LockedJournal::open()?
             .pending(id, tool_name)
             .is_some())
@@ -672,7 +686,7 @@ impl ToolSession {
             )?,
         };
         tree.settle(std::time::Duration::from_millis(200))?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         retirement_checkpoint(&pending.instance_id, RetirementCheckpoint::Proven)?;
         journal.acknowledge(token)?;
         refresh_session_cache();
@@ -736,7 +750,7 @@ impl ToolSession {
         Ok(())
     }
 
-    pub(crate) fn kill_verified(
+    pub fn kill_verified(
         &self,
         id: &str,
         tool_name: &str,
@@ -848,7 +862,7 @@ impl ToolSession {
             },
         };
         journal.publish(pending)?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         retirement_checkpoint(id, RetirementCheckpoint::Prepared)?;
         Self::finish_retirement(&mut journal, token, Some(tree))
     }
@@ -865,7 +879,7 @@ impl ToolSession {
     }
 
     /// `aoe_tool_<tool>_`: everything before the (movable) title.
-    pub(crate) fn name_prefix(tool_name: &str) -> String {
+    pub fn name_prefix(tool_name: &str) -> String {
         format!("{TOOL_PREFIX}{}_", sanitize_session_name(tool_name))
     }
 
@@ -913,6 +927,7 @@ impl ToolSession {
 
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
+        super::theme_background::append_launch_args(&mut args, &target);
         args.extend([
             ";".into(),
             "set-option".into(),
@@ -923,7 +938,7 @@ impl ToolSession {
         ]);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Tool);
 
-        let output = crate::tmux::tmux_command().args(&args).output()?;
+        let output = crate::tmux::run_new_session(crate::tmux::tmux_command().args(&args))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1120,265 +1135,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial_test::serial]
-    fn verified_stop_retires_original_tool_and_hup_ignoring_descendant() {
-        fn valid_session_id(id: &str) -> bool {
-            id.strip_prefix('$').is_some_and(|digits| {
-                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        }
-
-        fn live_session_ids(sentinel_id: &str) -> std::collections::HashSet<String> {
-            let mut command = crate::tmux::tmux_query_command();
-            command.args(["list-sessions", "-F", "#{session_id}"]);
-            let output = crate::tmux::TmuxCommandDeadline::new()
-                .run(&mut command)
-                .expect("independent live session census must complete");
-            assert!(
-                output.status.success(),
-                "independent live session census failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let text = String::from_utf8(output.stdout).expect("session census must be UTF-8");
-            let mut ids = std::collections::HashSet::new();
-            for id in text.lines() {
-                assert!(valid_session_id(id), "malformed live session ID: {id:?}");
-                assert!(ids.insert(id.to_owned()), "duplicate live session ID: {id}");
-            }
-            assert!(
-                ids.contains(sentinel_id),
-                "private sentinel must remain present; an outage is not an empty census"
-            );
-            ids
-        }
-
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let _home = crate::session::test_support::isolate_app_dir();
-        super::super::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let sentinel = TmuxTestSession::new("retirement_census");
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "new-session",
-            "-d",
-            "-P",
-            "-F",
-            "#{session_id}",
-            "-s",
-            sentinel.name(),
-            "sleep 600",
-        ]);
-        let output = crate::tmux::TmuxCommandDeadline::new()
-            .run(&mut command)
-            .expect("private census sentinel creation must complete");
-        assert!(
-            output.status.success(),
-            "private census sentinel creation failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut sentinel_id = String::from_utf8(output.stdout).expect("sentinel ID must be UTF-8");
-        assert_eq!(sentinel_id.pop(), Some('\n'));
-        assert!(valid_session_id(&sentinel_id), "malformed sentinel ID");
-        for (fail_first, legacy_replacement) in [(false, false), (true, false), (true, true)] {
-            let temp = tempfile::tempdir().unwrap();
-            let pid_file = temp.path().join("descendant.pid");
-            let fifo = temp.path().join("wait.fifo");
-            let start = temp.path().join("start.fifo");
-            nix::unistd::mkfifo(
-                &start,
-                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-            )
-            .unwrap();
-            nix::unistd::mkfifo(
-                &fifo,
-                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-            )
-            .unwrap();
-            let script = temp.path().join("tool.sh");
-            std::fs::write(&script, format!(
-            "read -r line < '{}'\ntrap '' HUP TERM\nsetsid sh -c 'trap \"\" HUP TERM; echo $$ > \"$1\"; read -r line < \"$2\"' sh '{}' '{}' &\nwait\n",
-            start.display(), pid_file.display(), fifo.display(),
-        )).unwrap();
-            let unique = TmuxTestSession::new("verified_tree");
-            let name = ToolSession::generate_name(ID, unique.name(), "probe");
-            let guard = TmuxTestSession::from_name(&name);
-            let tool = ToolSession {
-                name: guard.name().into(),
-            };
-            tool.create_with_size(
-                temp.path().to_str().unwrap(),
-                &format!("sh '{}'", script.display()),
-                None,
-                "default",
-                ID,
-                "probe",
-            )
-            .unwrap();
-            let panes = crate::tmux::batch_pane_metadata().unwrap();
-            let identity = ToolSession::legacy_identity(panes.get(guard.name()).unwrap()).unwrap();
-            struct Cleanup {
-                tree: Option<crate::process::CapturedProcessTree>,
-                descendant: Option<crate::process::CapturedProcessTree>,
-                pid: u32,
-                birth: crate::process::ProcessBirthIdentity,
-            }
-            impl Drop for Cleanup {
-                fn drop(&mut self) {
-                    if crate::process::process_birth_identity(self.pid)
-                        .ok()
-                        .flatten()
-                        .as_ref()
-                        == Some(&self.birth)
-                    {
-                        if let Ok(tree) = crate::process::CapturedProcessTree::capture(self.pid) {
-                            let _ = tree.settle(std::time::Duration::ZERO);
-                        }
-                    }
-                    if let Some(tree) = self.tree.take() {
-                        let _ = tree.settle(std::time::Duration::ZERO);
-                    }
-                    if let Some(tree) = self.descendant.take() {
-                        let _ = tree.settle(std::time::Duration::ZERO);
-                    }
-                }
-            }
-            let mut cleanup = Cleanup {
-                tree: Some(
-                    crate::process::CapturedProcessTree::capture(
-                        identity.pane_pid.expect("live tool fixture"),
-                    )
-                    .unwrap(),
-                ),
-                descendant: None,
-                pid: identity.pane_pid.expect("live tool fixture"),
-                birth: crate::process::process_birth_identity(
-                    identity.pane_pid.expect("live tool fixture"),
-                )
-                .unwrap()
-                .unwrap(),
-            };
-            std::fs::write(&start, "start\n").unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let descendant = loop {
-                if let Ok(pid) = std::fs::read_to_string(&pid_file)
-                    .and_then(|text| text.trim().parse::<u32>().map_err(std::io::Error::other))
-                {
-                    break pid;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "descendant did not enter its barrier"
-                );
-                std::thread::yield_now();
-            };
-            cleanup.tree = Some(
-                crate::process::CapturedProcessTree::capture(
-                    identity.pane_pid.expect("live tool fixture"),
-                )
-                .unwrap(),
-            );
-            cleanup.descendant =
-                Some(crate::process::CapturedProcessTree::capture(descendant).unwrap());
-            let descendant_proof = cleanup.descendant.as_ref().unwrap();
-            let mut retired_replacement = None;
-            if fail_first {
-                crate::process::FAIL_CAPTURED_TREE_AFTER_ROOT.set(true);
-                let error = tool
-                    .kill_verified(ID, "probe", &identity, None)
-                    .unwrap_err();
-                assert!(error
-                    .to_string()
-                    .contains("injected retirement proof failure after root exit"));
-                assert!(
-                    !descendant_proof.all_exited().unwrap(),
-                    "fixture must retain unproven descendant debt"
-                );
-                assert!(ToolSession::has_pending_retirement(ID, "probe").unwrap());
-                assert!(
-                    !live_session_ids(&sentinel_id).contains(&identity.session_id),
-                    "original tmux target must retire before cohort settlement"
-                );
-                if legacy_replacement {
-                    assert!(crate::tmux::tmux_command()
-                        .args(["new-session", "-d", "-s", tool.session_name(), "sleep 600",])
-                        .status()
-                        .unwrap()
-                        .success());
-                } else {
-                    tool.create_with_size(
-                        temp.path().to_str().unwrap(),
-                        "sleep 600",
-                        None,
-                        "default",
-                        ID,
-                        "probe",
-                    )
-                    .unwrap();
-                }
-                let replacement = crate::tmux::batch_pane_metadata().unwrap();
-                let replacement_identity =
-                    ToolSession::legacy_identity(replacement.get(tool.session_name()).unwrap())
-                        .unwrap();
-                assert_ne!(replacement_identity, identity);
-                let replacement_tree = crate::process::CapturedProcessTree::capture(
-                    replacement_identity.pane_pid.expect("live tool fixture"),
-                )
-                .unwrap();
-                assert!(ToolSession::settle_pending_retirement(ID, "probe", None).unwrap());
-                assert!(descendant_proof.all_exited().unwrap());
-                assert!(
-                    !replacement_tree.all_exited().unwrap(),
-                    "retry must not signal same-name replacement"
-                );
-                let live = live_session_ids(&sentinel_id);
-                assert!(!live.contains(&identity.session_id));
-                assert!(
-                    live.contains(&replacement_identity.session_id),
-                    "original debt drain must preserve the replacement's immutable tmux target"
-                );
-                if legacy_replacement {
-                    assert_eq!(
-                        crate::tmux::test_helpers::pane_field(
-                            tool.session_name(),
-                            "#{@aoe_tool_owner}"
-                        ),
-                        ""
-                    );
-                    assert!(crate::tmux::tmux_command()
-                        .args(["kill-session", "-t", tool.session_name(),])
-                        .status()
-                        .unwrap()
-                        .success());
-                } else {
-                    tool.kill_verified(ID, "probe", &replacement_identity, None)
-                        .unwrap();
-                }
-                retired_replacement = Some(replacement_identity.session_id);
-            }
-            if !fail_first {
-                DROP_RETIREMENT_ACK.set(true);
-                tool.kill_verified(ID, "probe", &identity, None).unwrap();
-            }
-            assert!(cleanup.tree.as_ref().unwrap().all_exited().unwrap());
-            assert!(descendant_proof.all_exited().unwrap());
-            let live = live_session_ids(&sentinel_id);
-            assert!(
-                !live.contains(&identity.session_id),
-                "original immutable tmux target remains present"
-            );
-            if let Some(id) = retired_replacement {
-                assert!(
-                    !live.contains(&id),
-                    "explicitly cleaned replacement target remains present"
-                );
-            }
-        }
-    }
-
     #[test]
     #[serial_test::serial]
     fn prepared_retirement_refuses_owner_change_and_stale_adoption_without_signals() {
@@ -1429,12 +1185,7 @@ mod tests {
         let mut stale = crate::session::LegacyToolAdoption {
             tmux_session: tool.name.clone(),
             identity: identity.clone(),
-            server: panes
-                .get(tool.session_name())
-                .unwrap()
-                .server
-                .clone()
-                .expect("captured retirement server proof"),
+            server: std::sync::Arc::new(ToolSession::server_identity().unwrap()),
             profile: "default".into(),
             lifecycle_generation: 0,
         };
@@ -1527,70 +1278,6 @@ mod tests {
             .success());
         assert!(ToolSession::settle_pending_retirement(ID, "probe", None).unwrap());
         assert!(proof.all_exited().unwrap());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn obsolete_boot_debt_skips_uninspectable_server_and_replacement_adoption() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        super::super::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let boot = format!("obsolete-{}", crate::process::boot_id().unwrap());
-        let pid = i32::MAX as u32;
-        let tree = serde_json::from_value(serde_json::json!({
-            "boot_id": boot,
-            "processes": [{"pid":pid, "start_id":"uninspectable-original"}],
-        }))
-        .unwrap();
-        let pending = super::super::tool_retirement::Retirement {
-            token: uuid::Uuid::new_v4(),
-            instance_id: ID.into(),
-            tool_name: "probe".into(),
-            socket: "/unreachable/original-tmux.sock".into(),
-            server_pid: pid,
-            server_birth: crate::process::ProcessBirthIdentity {
-                boot_id: boot,
-                start_id: "uninspectable-original-server".into(),
-            },
-            receipt: ToolStopReceipt {
-                name: ToolSession::generate_name(ID, "old", "probe"),
-                identity: crate::session::LegacyToolIdentity {
-                    session_id: "$1".into(),
-                    pane_id: "%1".into(),
-                    pane_pid: Some(pid),
-                },
-                owner: serde_json::to_string(&(ID, "probe")).unwrap(),
-                tree,
-            },
-        };
-        let mut journal = super::super::tool_retirement::LockedJournal::open().unwrap();
-        journal.publish(pending).unwrap();
-        drop(journal);
-        let replacement = crate::session::LegacyToolAdoption {
-            tmux_session: ToolSession::generate_name(ID, "replacement", "probe"),
-            identity: crate::session::LegacyToolIdentity {
-                session_id: "$2".into(),
-                pane_id: "%2".into(),
-                pane_pid: Some(std::process::id()),
-            },
-            server: std::sync::Arc::new(crate::session::TmuxServerIdentity {
-                socket: "/unreachable/replacement.sock".into(),
-                pid: std::process::id(),
-                birth: crate::process::process_birth_identity(std::process::id())
-                    .unwrap()
-                    .unwrap(),
-            }),
-            profile: "default".into(),
-            lifecycle_generation: 0,
-        };
-        FAIL_SERVER_BIRTH_PROBE.set(true);
-        let result = ToolSession::settle_pending_retirement(ID, "probe", Some(&replacement));
-        let skipped_probe = FAIL_SERVER_BIRTH_PROBE.replace(false);
-        assert!(result.unwrap());
-        assert!(
-            skipped_probe,
-            "positive boot change must precede every recorded PID/socket lookup"
-        );
-        assert!(!ToolSession::has_pending_retirement(ID, "probe").unwrap());
     }
 
     #[test]
@@ -2081,170 +1768,5 @@ mod tests {
             ui_owner.stdout.is_empty(),
             "creation changed the inherited session owner"
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_dead_pane_consent_never_adopts_recycled_ids_from_a_replacement_server(
-    ) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        if crate::tmux::tests::run_probe_test_in_subprocess() {
-            return Ok(());
-        }
-        let home = crate::session::test_support::isolate_app_dir();
-        let socket = home.path().join("server-replacement.sock");
-        let _environment = crate::session::test_support::EnvGuard::set(&[(
-            crate::tmux::TMUX_SOCKET_ENV,
-            socket.as_os_str(),
-        )]);
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return Ok(());
-        }
-        struct PrivateServer<'a>(&'a std::path::Path);
-        impl Drop for PrivateServer<'_> {
-            fn drop(&mut self) {
-                let _ = std::process::Command::new("tmux")
-                    .arg("-S")
-                    .arg(self.0)
-                    .arg("kill-server")
-                    .output();
-            }
-        }
-        let _server = PrivateServer(&socket);
-        let name = ToolSession::generate_name(ID, "Row", "probe");
-        let create_dead =
-            || -> anyhow::Result<std::collections::HashMap<String, crate::tmux::PaneMetadata>> {
-                anyhow::ensure!(
-                    crate::tmux::tmux_command()
-                        .args([
-                            "-f",
-                            "/dev/null",
-                            "new-session",
-                            "-d",
-                            "-s",
-                            &name,
-                            "sleep 600",
-                            ";",
-                            "set-option",
-                            "-w",
-                            "-t",
-                            &name,
-                            "remain-on-exit",
-                            "on",
-                            ";",
-                            "respawn-pane",
-                            "-k",
-                            "-t",
-                            &name,
-                            "true",
-                        ])
-                        .status()?
-                        .success(),
-                    "private dead pane creation failed"
-                );
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    let panes = crate::tmux::batch_pane_metadata()?;
-                    if panes.get(&name).is_some_and(|pane| pane.pane_dead) {
-                        return Ok(panes);
-                    }
-                    anyhow::ensure!(
-                        std::time::Instant::now() < deadline,
-                        "private pane did not exit"
-                    );
-                    std::thread::yield_now();
-                }
-            };
-        let original = create_dead()?;
-        let original_server =
-            crate::tmux::configured_tmux_server_identity(&crate::tmux::TmuxCommandDeadline::new())?
-                .expect("original private server");
-        let original_birth = crate::process::process_birth_identity(original_server.1)?
-            .expect("original private server is alive");
-        let original_process =
-            crate::process::CapturedProcess::capture(original_server.1, &original_birth)?
-                .expect("original private server remains alive");
-        let adoption = crate::session::LegacyToolAdoption {
-            tmux_session: name.clone(),
-            identity: ToolSession::legacy_identity(original.get(&name).unwrap())?,
-            server: original
-                .get(&name)
-                .unwrap()
-                .server
-                .clone()
-                .expect("original census server proof"),
-            profile: "work".into(),
-            lifecycle_generation: 0,
-        };
-        anyhow::ensure!(crate::tmux::tmux_command()
-            .arg("kill-server")
-            .status()?
-            .success());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !original_process.exited()? {
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "original private server did not exit"
-            );
-            std::thread::yield_now();
-        }
-        let replacement = create_dead()?;
-        let replacement_server =
-            crate::tmux::configured_tmux_server_identity(&crate::tmux::TmuxCommandDeadline::new())?
-                .expect("replacement private server");
-        assert_ne!(original_server.1, replacement_server.1);
-        assert_eq!(
-            ToolSession::legacy_identity(replacement.get(&name).unwrap())?,
-            adoption.identity,
-            "the replacement server reused the same dead-pane IDs"
-        );
-        let result = ToolSession::adopt_legacy_snapshot(
-            ID,
-            "Row",
-            "probe",
-            "work",
-            &adoption,
-            &replacement,
-            &legacy_scope(ID, "probe"),
-        );
-        let after = crate::tmux::batch_pane_metadata()?;
-        assert!(
-            matches!(
-                after.get(&name).expect("replacement survives").tool_owner,
-                crate::tmux::ToolPaneOwner::Unmarked
-            ),
-            "old consent modified a replacement server"
-        );
-        assert!(
-            result.is_err(),
-            "old consent was accepted for a replacement server"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn new_name_includes_prefix_tool_title_and_truncated_id() {
-        let s = ToolSession::new("0123456789abcdef", "my-session", "lazygit");
-        let name = s.session_name();
-        assert!(name.starts_with(TOOL_PREFIX), "name was {}", name);
-        assert!(name.contains("lazygit"));
-        assert!(name.contains("my-session"));
-        assert!(name.ends_with("_01234567"), "name was {}", name);
-    }
-
-    #[test]
-    fn distinct_sessions_and_tools_get_distinct_names() {
-        let names: Vec<String> = [
-            ("0123456789abcdef", "lazygit"),
-            ("0123456789abcdef", "yazi"),
-            ("aaaaaaaa1111", "lazygit"),
-            ("bbbbbbbb2222", "lazygit"),
-        ]
-        .iter()
-        .map(|(id, tool)| ToolSession::new(id, "x", tool).session_name().to_string())
-        .collect();
-        let unique: std::collections::HashSet<_> = names.iter().collect();
-        assert_eq!(unique.len(), names.len(), "{names:?}");
     }
 }

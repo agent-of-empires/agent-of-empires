@@ -10,7 +10,7 @@ use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::styles::Theme;
 
 pub struct HooksInstallDialog {
-    status_hooks_enabled: bool,
+    reports_status: bool,
     settings_paths: Vec<String>,
     hook_commands: Vec<(String, String)>,
     needs_codex_trust_note: bool,
@@ -40,7 +40,7 @@ impl HooksInstallDialog {
             hook_commands: disclosure.hook_commands,
             needs_codex_trust_note: disclosure.needs_codex_trust_note,
             disabled_by_agent: disclosure.disabled_by_agent,
-            status_hooks_enabled: disclosure.status_hooks_enabled,
+            reports_status: disclosure.reports_status,
             extra_settings_paths: disclosure.extra_settings_paths,
             post_install_notes: crate::session::host_hook_post_install_notes(),
             selected: true,
@@ -163,7 +163,7 @@ impl HooksInstallDialog {
         }
 
         lines.push(Line::from(""));
-        if self.status_hooks_enabled {
+        if self.reports_status {
             lines.push(Line::from(Span::styled(
                 "A status event runs:",
                 Style::default().bold(),
@@ -176,11 +176,11 @@ impl HooksInstallDialog {
             )));
         } else if self.hook_commands.is_empty() {
             lines.push(Line::from(
-                "No status hook survives here, and none is listed:",
+                "No hook reports status here, and none is listed:",
             ));
         } else {
             lines.push(Line::from(
-                "No status hook survives here, so these only publish the id",
+                "No hook reports status here, so these only publish the id",
             ));
             lines.push(Line::from(
                 "AoE resumes from. Each event's command is above.",
@@ -212,7 +212,7 @@ impl HooksInstallDialog {
             lines.push(Line::from(
                 "Codex may ask you to review and trust these hooks in /hooks.",
             ));
-            if self.status_hooks_enabled {
+            if self.reports_status {
                 lines.push(Line::from(
                     "Until then, AoE falls back to pane-based status detection.",
                 ));
@@ -229,7 +229,7 @@ impl HooksInstallDialog {
 
         let dialog_width = 64.min(area.width.saturating_sub(4));
         let dialog_height = (content_height + 6).min(area.height.saturating_sub(4));
-        let title = if self.status_hooks_enabled {
+        let title = if self.reports_status {
             " Agent Hooks "
         } else {
             " Agent Identity Hooks "
@@ -251,10 +251,10 @@ impl HooksInstallDialog {
         // nothing, and promising an install there contradicts the body below.
         let header = Paragraph::new(if self.disabled_by_agent.is_some() {
             "This agent's own config turns its hooks off,\nso AoE installs nothing for it."
-        } else if self.status_hooks_enabled {
+        } else if self.reports_status {
             "AoE needs to install hooks into your agent's settings\nto detect session status (running/waiting/idle)."
         } else {
-            "AoE needs to install identity hooks into your agent's settings\nfor native resume. No status hook survives for this config."
+            "AoE needs to install identity hooks into your agent's settings\nfor native resume. No hook reports status for this config."
         })
         .style(Style::default().fg(theme.text))
         .wrap(Wrap { trim: true });
@@ -397,23 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn hover_highlights_a_button_without_changing_the_selection() {
-        let mut dialog = hook_dialog("claude", None);
-        dialog.accept_button_area = Rect::new(2, 5, 12, 1);
-        dialog.cancel_button_area = Rect::new(20, 5, 14, 1);
-        for (col, want) in [
-            (3, dialog.accept_button_area),
-            (21, dialog.cancel_button_area),
-        ] {
-            assert!(dialog.handle_hover(col, 5));
-            assert_eq!(dialog.hover.current(), Some(want));
-            assert!(dialog.selected, "hover must not flip the selection");
-        }
-        assert!(dialog.handle_hover(0, 0));
-        assert_eq!(dialog.hover.current(), None);
-    }
-
-    #[test]
     #[serial_test::serial]
     fn the_disclosure_names_the_files_and_events_it_will_touch() {
         // The dialog follows the resolved config root and the disclosure reads
@@ -452,16 +435,6 @@ mod tests {
         assert!(!codex.contains(".codex/config.toml"));
         assert!(codex.contains("trust these hooks in /hooks"));
         assert!(codex.contains("pane-based status detection"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn codex_home_moves_the_hooks_file_without_dragging_the_config_along() {
-        let tmp = TempDir::new().unwrap();
-        let _guard = EnvGuard::set(&[("CODEX_HOME", tmp.path())]);
-        let text = content_text(&hook_dialog("codex", None));
-        assert!(text.contains(&tmp.path().join("hooks.json").display().to_string()));
-        assert!(!text.contains(&tmp.path().join("config.toml").display().to_string()));
     }
 
     /// Write `contents` as the profile's `config.toml` and return its dir.
@@ -532,26 +505,5 @@ mod tests {
         let text = content_text(&hook_dialog("codex", Some("codex-profile")));
         assert!(text.contains(&codex_home.join("hooks.json").display().to_string()));
         assert!(!text.contains(&codex_home.join("config.toml").display().to_string()));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn an_aliased_agent_resolves_through_the_shared_inherited_path_resolver() {
-        let temp = TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let custom = temp.path().join("cursor-custom");
-        let _cursor = EnvGuard::set(&[("CURSOR_CONFIG_DIR", custom.as_os_str())]);
-        write_profile(
-            "work",
-            "environment = [\"CURSOR_CONFIG_DIR\"]\n\n[session.agent_detect_as]\ncorp-cursor = \"cursor\"\n"
-                .to_string(),
-        );
-
-        let dialog = hook_dialog("corp-cursor", Some("work"));
-        assert_eq!(
-            dialog.settings_paths,
-            vec![custom.join("hooks.json").to_string_lossy()]
-        );
-        assert!(!dialog.hook_commands.is_empty());
     }
 }

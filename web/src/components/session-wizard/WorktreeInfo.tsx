@@ -16,7 +16,7 @@ export function WorktreeInfo({ onOpenSettings }: { onOpenSettings: () => void })
         A separate copy of the repo on its own branch, so this Session&apos;s changes don&apos;t touch your main
         checkout. Moving the Session to Trash keeps it. Deleting it for good may remove it.
       </p>
-      <a href="/settings/worktree" onClick={open} className={`${BUTTON_INLINE} mt-2`}>
+      <a href="/settings/worktrees" onClick={open} className={`${BUTTON_INLINE} mt-2`}>
         Worktree settings ›
       </a>
     </InfoPopover>

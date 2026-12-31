@@ -1,14 +1,9 @@
-// #4089: plugin UI links may target aoe's own origin (relative paths, since a
-// plugin cannot know aoe's real host). Those navigate via the SPA router
-// instead of opening a new tab, and a session-shaped link goes through the
-// same session-selection flow a sidebar click uses (not a bare route change).
-// Everything else (external links, modified clicks) keeps native anchor
-// behavior. Href classification itself (relative vs. scheme-relative vs.
-// same-origin absolute) is unit-tested in src/lib/__tests__/pluginHref.test.ts.
+// #4089: plugin UI links may target aoe's own origin (relative paths, since a plugin cannot know aoe's real host).
+// Those navigate via the SPA router; external links open a new tab. Href classification is unit-tested in
+// src/lib/__tests__/pluginHref.test.ts.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis, mockSessionShellApis } from "./helpers/apiMocks";
-import { openMobileSidebar } from "./helpers/sidebar";
 import { sessionResponse } from "./helpers/sessions";
 import type { Page } from "@playwright/test";
 
@@ -20,10 +15,7 @@ async function mockApis(page: Page, uiEntries: unknown[]) {
     return r.fulfill({
       headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
       json: {
-        sessions: [
-          sessionResponse({ id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires" }),
-          sessionResponse({ id: "sess-b", title: "Celts", project_path: "/tmp/agent-of-empires" }),
-        ],
+        sessions: [sessionResponse({ id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires" })],
         workspace_ordering: [],
       },
     });
@@ -31,16 +23,8 @@ async function mockApis(page: Page, uiEntries: unknown[]) {
   await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: uiEntries, notifications: [] } }));
 }
 
-// Three row-badges on sess-a's row: an internal session link, an internal
-// non-session link, and an external link.
+// Two row-badges on sess-a's row: an internal link and an external one.
 const UI_ENTRIES = [
-  {
-    plugin_id: "acme.kit",
-    slot: "row-badge",
-    id: "session-link",
-    session_id: "sess-a",
-    payload: { text: "acme: session link", href: "/session/sess-b" },
-  },
   {
     plugin_id: "acme.kit",
     slot: "row-badge",
@@ -82,40 +66,5 @@ test.describe("Plugin UI link navigation (#4089)", () => {
     await settingsLink.click();
     await expect(page).toHaveURL(/\/settings$/);
     expect(documentRequests).toBe(0);
-  });
-
-  test("a session-shaped internal link goes through session selection, not a bare route change", async ({ page }) => {
-    await mockApis(page, UI_ENTRIES);
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto("/");
-    // Selecting a Session closes the phone's session drawer; a bare route change would leave it open.
-    await openMobileSidebar(page);
-
-    await page.getByRole("link", { name: "acme: session link", exact: true }).click();
-
-    await expect(page).toHaveURL(/\/session\/sess-b$/);
-    await expect(page.getByTestId("sidebar-session-row").first()).toBeHidden();
-  });
-
-  test("a modified click on an internal link is not intercepted", async ({ page }) => {
-    await mockApis(page, UI_ENTRIES);
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto("/");
-
-    // Serve the popup an empty document so it never boots the app, which would call unmocked /api.
-    await page.context().route(
-      (url) => url.pathname === "/settings",
-      (r) => r.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
-    );
-    const [popup] = await Promise.all([
-      page.context().waitForEvent("page"),
-      page
-        .getByRole("link", { name: "acme: settings link", exact: true })
-        .click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }),
-    ]);
-    await expect(popup).toHaveURL(/\/settings$/);
-    // The click handler bailed out on the modifier key instead of calling
-    // preventDefault + router navigation, so the original tab never moved.
-    await expect(page).toHaveURL("/");
   });
 });

@@ -29,11 +29,15 @@ self.addEventListener("activate", (e) => {
 const OFFLINE_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#1f1f1f"><title>Agent of Empires: offline</title>
-<style>html,body{height:100%;margin:0;background:#1f1f1f;color:#e5e5e5;font:16px/1.5 system-ui,-apple-system,sans-serif}
+<style>html,body{height:100%;margin:0;background:var(--color-surface-900,#1f1f1f);color:var(--color-text-primary,#e5e5e5);font:16px/1.5 system-ui,-apple-system,sans-serif}
 main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center}
-h1{font-size:20px;margin:0}p{margin:0;color:#a3a3a3;max-width:22rem}
-button{margin-top:8px;height:44px;padding:0 24px;border:0;border-radius:10px;background:#f59e0b;color:#1f1f1f;font:600 15px system-ui,sans-serif}</style>
-</head><body><main><h1>Can't reach Agent of Empires</h1>
+h1{font-size:20px;margin:0}p{margin:0;color:var(--color-text-muted,#a3a3a3);max-width:22rem}
+button{margin-top:8px;height:44px;padding:0 24px;border:0;border-radius:10px;background:#f59e0b;color:#1f1f1f;font:600 15px system-ui,sans-serif}
+#top-edge{position:fixed;inset:0 0 auto;height:12px;pointer-events:none;background-color:var(--color-surface-900,#1f1f1f);-webkit-background-clip:text;background-clip:text}</style>
+<script>try{const t=JSON.parse(localStorage.getItem("aoe-resolved-theme")),v=t.web.cssVars,r=document.documentElement;
+for(const k in v)r.style.setProperty(k,v[k]);r.style.colorScheme=t.appearance;
+document.querySelector('meta[name="theme-color"]').content=v["--color-surface-900"]||"#1f1f1f"}catch{}</script>
+</head><body><div id="top-edge" aria-hidden="true"></div><main><h1>Can't reach Agent of Empires</h1>
 <p>This device is offline or the Daemon is not answering. Your sessions keep running.</p>
 <button onclick="location.reload()">Try again</button></main>
 <script>addEventListener("online",()=>location.reload())</script></body></html>`;
@@ -99,7 +103,8 @@ self.addEventListener("fetch", (e) => {
 // payload goes to it as an in-app toast instead of an OS notification. Not on
 // Apple's push service: WebKit revokes the subscription after a few pushes that
 // show no notification, so those always show one. The server likewise never
-// sends silent "clear" pushes to Apple endpoints.
+// sends silent "clear" pushes to Apple endpoints. A plugin can also ask for no
+// toast (`toast: false`), which shows the OS notification instead.
 // Per-tag high-water mark of the latest seq we've shown or cleared. Lets an
 // out-of-order older notify (delivered AFTER a newer clear) be dropped instead
 // of resurrecting a handled request's notification: getNotifications only sees
@@ -168,6 +173,51 @@ async function mustShowNotification() {
   }
 }
 
+// Two notifications about one item share a link, and a plugin page moves on without changing the address. With the seq
+// in it, the address is never one that a window already has, so each tap loads the link. A declarative payload
+// carries it already.
+function tapUrl({ url, seq }) {
+  if (!url) return "/";
+  if (seq == null || !url.includes("?link=")) return url;
+  try {
+    if (new URL(url, self.location.origin).searchParams.has("push")) return url;
+  } catch {
+    /* a URL the parser rejects is passed on as it came */
+  }
+  return `${url}&push=${seq}`;
+}
+
+// WebKit 18.4+ may show a declarative payload itself and open its `navigate` URL without running this handler. A
+// registered worker can still receive the payload, and older engines deliver it here, so put it back into the shape
+// below reads.
+function readable(payload) {
+  if (!payload || payload.web_push !== 8030 || !payload.notification) return payload;
+  const n = payload.notification;
+  const data = n.data || {};
+  return {
+    title: n.title,
+    body: n.body || "",
+    url: n.navigate || "/",
+    tag: n.tag,
+    seq: data.seq,
+    session_id: data.session_id || "",
+    toast: data.toast,
+  };
+}
+
+// Apple revokes after silent pushes, so there a stale notice is shown under its own tag, keeping the newer one, and
+// closed at once.
+async function handleStale(tag, title) {
+  if (!(await mustShowNotification())) return;
+  const staleTag = `${tag}:stale`;
+  await self.registration.showNotification(title, { tag: staleTag, silent: true });
+  try {
+    for (const n of await self.registration.getNotifications({ tag: staleTag })) n.close();
+  } catch {
+    /* getNotifications may be unsupported; the notice then stays until dismissed */
+  }
+}
+
 self.addEventListener("push", (event) => {
   let payload = {};
   if (event.data) {
@@ -177,12 +227,13 @@ self.addEventListener("push", (event) => {
       payload = { title: "Agent of Empires", body: event.data.text() };
     }
   }
+  payload = readable(payload);
   // Retract path: a "clear" push closes a previously shown approval or
   // question notification once that request was handled on another device,
   // so a backgrounded phone or second computer stops showing a stale alert.
   // It shows nothing (the request is gone) and is NOT focus-gated. The seq
   // guard skips closing a NEWER notification when a clear for an earlier
-  // request in the same session is delivered out of order. See #2491.
+  // request under the same tag is delivered out of order. See #2491.
   if (payload.kind === "clear") {
     const tag = payload.tag;
     // Record the clear's seq even when getNotifications is unsupported, so a
@@ -207,39 +258,30 @@ self.addEventListener("push", (event) => {
     return;
   }
 
-  // Drop an out-of-order notify that is older than a clear (or newer notify)
-  // already seen for this tag: the request it announces was already handled.
   const tag = payload.tag || "aoe";
-  if (isStaleSeq(tag, payload.seq)) {
-    // Apple revokes after silent pushes, so there the stale notice is shown under its own tag, keeping the newer
-    // one, and closed at once.
-    event.waitUntil(
-      (async () => {
-        if (!(await mustShowNotification())) return;
-        const staleTag = `${tag}:stale`;
-        await self.registration.showNotification(payload.title || "Agent of Empires", { tag: staleTag, silent: true });
-        try {
-          for (const n of await self.registration.getNotifications({ tag: staleTag })) n.close();
-        } catch {
-          /* getNotifications may be unsupported; the notice then stays until dismissed */
-        }
-      })(),
-    );
-    return;
-  }
+  const title = payload.title || "Agent of Empires";
   recordSeq(tag, payload.seq);
 
-  const title = payload.title || "Agent of Empires";
+  // Inline response buttons (approval allow/deny, a two-option question). The token
+  // stays in data so a click can resolve it without opening the dashboard.
+  const actions = Array.isArray(payload.actions) ? payload.actions : [];
+  const actionTokens = {};
+  for (const action of actions) {
+    if (action && action.action && action.token) actionTokens[action.action] = action.token;
+  }
   const options = {
     body: payload.body || "",
     tag,
     renotify: true,
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
-    data: { url: payload.url || "/", tag: payload.tag, seq: payload.seq },
+    data: { url: tapUrl(payload), tag: payload.tag, seq: payload.seq, actions: actionTokens },
     icon: "/icon-192.png",
     badge: "/icon-192.png",
   };
+  if (actions.length) {
+    options.actions = actions.map((action) => ({ action: action.action, title: action.title }));
+  }
 
   event.waitUntil(
     (async () => {
@@ -251,7 +293,12 @@ self.addEventListener("push", (event) => {
       // A focus-mode window only takes pushes about its own session; others still reach the OS.
       const focusSession = focused ? focusSessionOf(focused) : null;
       const inScope = !focusSession || focusSession === payload.session_id;
-      if (focused && inScope && !(await mustShowNotification())) {
+      const apple = await mustShowNotification();
+      const toast = focused && inScope && !apple && payload.toast !== false;
+      // Drop a notify older than a clear or notify seen for this tag. Checked last: the newer one may come in while
+      // this one waits above.
+      if (isStaleSeq(tag, payload.seq)) return handleStale(tag, title);
+      if (toast) {
         try {
           focused.postMessage({ type: "aoe-push", payload });
         } catch {
@@ -259,39 +306,121 @@ self.addEventListener("push", (event) => {
         }
         return;
       }
+      // iOS can bring an open app forward without firing notificationclick (WebKit bug 268797), which loses the link.
+      // With `navigate`, WebKit 18.4 and later opens the URL itself.
+      if (apple) options.navigate = options.data.url;
       await self.registration.showNotification(title, options);
     })(),
   );
 });
 
-// Tap-to-open. Look for an existing PWA window first so we focus it
+// Tap-to-open, where the system does not open `navigate` itself. Look for an existing PWA window first so we focus it
 // (and navigate if needed) rather than opening a second instance. A focus-mode
 // window already showing the session is focused as is; other focus windows
 // are never navigated away from their session.
-self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "/";
+async function openTarget(target) {
   const targetSession = sessionOfUrl(target);
-  event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clientList) => {
-      const windows = clientList.filter((c) => "focus" in c);
-      const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
-      if (focusWindow) return focusWindow.focus();
-      for (const client of windows) {
-        if (!focusSessionOf(client)) {
-          if (client.url !== target && "navigate" in client) {
-            try {
-              await client.navigate(target);
-            } catch {
-              /* SW may not be able to navigate across origins etc; ignore */
-            }
-          }
-          return client.focus();
-        }
+  let windows = [];
+  try {
+    const clientList = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    windows = clientList.filter((c) => "focus" in c);
+  } catch (err) {
+    console.error("aoe sw: notificationclick matchAll failed", err);
+  }
+  const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
+  const candidates = focusWindow ? [focusWindow] : windows.filter((c) => !focusSessionOf(c));
+  for (const client of candidates) {
+    let toFocus = client;
+    if (client !== focusWindow && client.url !== target && "navigate" in client) {
+      try {
+        // navigate() resolves with the window's new WindowClient; focus that one, not the stale object.
+        toFocus = (await client.navigate(target)) || client;
+      } catch (err) {
+        console.error("aoe sw: notificationclick navigate failed", err);
+        continue; // Not controlled by this worker, or still starting: try the next window.
       }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(target);
-      }
-    }),
-  );
+    }
+    // focus() spends the click's single window-interaction allowance, so a failure here ends the handler.
+    try {
+      await toFocus.focus();
+    } catch (err) {
+      console.error("aoe sw: notificationclick focus failed", err);
+    }
+    return;
+  }
+  try {
+    if (self.clients.openWindow) await self.clients.openWindow(target);
+  } catch (err) {
+    console.error("aoe sw: notificationclick openWindow failed", err);
+  }
+}
+
+// The click's window interaction token expires ~10s after the last waitUntil, so the
+// POST gets a bounded wait; past that the session opens and the dashboard shows the
+// outcome, whatever the daemon ended up doing with the request.
+const ACTION_TIMEOUT_MS = 4000;
+
+// ACP pushes link to the dashboard session route (/session/<id>). Older payloads may carry
+// the ACP API path (/sessions/<id>/acp); taps and action failures map it to the dashboard
+// page so the user lands on the session.
+function dashboardSessionUrl(target) {
+  try {
+    const url = new URL(target, self.location.origin);
+    const match = /^\/sessions\/([^/]+)\/acp\/*$/i.exec(url.pathname);
+    if (!match) return target;
+    url.pathname = `/session/${match[1]}`;
+    return url.href;
+  } catch {
+    return target;
+  }
+}
+
+// A button press resolves the approval or answer through the daemon, using the
+// signed token the notification carried. Only a refusal opens the session, so a
+// tap that already answered the agent does not steal focus.
+async function resolveAction(token, target) {
+  let resolved = false;
+  const Controller = typeof AbortController !== "undefined" ? AbortController : null;
+  const controller = Controller ? new Controller() : { signal: undefined, abort() {} };
+  const stalled = new Promise((resolve) => {
+    setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, ACTION_TIMEOUT_MS);
+  });
+  try {
+    const response = await Promise.race([
+      fetch("/api/push/action", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token }),
+        signal: controller.signal,
+      }),
+      stalled,
+    ]);
+    // Only a tagged gone-target means another device already resolved it. A bare 404
+    // (push disabled, daemon restarted) answered nothing, so it falls back like a refusal.
+    const goneTarget =
+      response &&
+      response.status === 404 &&
+      response.headers &&
+      response.headers.get("aoe-error-code") === "pending_target_gone";
+    resolved = Boolean(response && (response.ok || goneTarget));
+  } catch {
+    resolved = false;
+  }
+  if (!resolved) await openTarget(dashboardSessionUrl(target));
+}
+
+self.addEventListener("notificationclick", (event) => {
+  const data = event.notification.data || {};
+  event.notification.close();
+  const target = data.url || "/";
+  const token = event.action && data.actions && data.actions[event.action];
+  if (token) {
+    event.waitUntil(resolveAction(token, target));
+    return;
+  }
+  event.waitUntil(openTarget(dashboardSessionUrl(target)));
 });

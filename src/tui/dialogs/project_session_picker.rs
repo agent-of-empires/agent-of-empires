@@ -36,7 +36,7 @@ impl ProjectSessionPickerDialog {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogResult<String> {
         match self.picker.handle_key(key) {
-            ListPickerResult::Continue => DialogResult::Continue,
+            ListPickerResult::Continue | ListPickerResult::Action => DialogResult::Continue,
             ListPickerResult::Cancelled => DialogResult::Cancel,
             ListPickerResult::Selected(label) => match self.path_for_label(&label) {
                 Some(path) => DialogResult::Submit(path),
@@ -47,7 +47,7 @@ impl ProjectSessionPickerDialog {
 
     pub fn handle_click(&mut self, col: u16, row: u16) -> DialogResult<String> {
         match self.picker.handle_click(col, row) {
-            ListPickerResult::Continue => DialogResult::Continue,
+            ListPickerResult::Continue | ListPickerResult::Action => DialogResult::Continue,
             ListPickerResult::Cancelled => DialogResult::Cancel,
             ListPickerResult::Selected(label) => match self.path_for_label(&label) {
                 Some(path) => DialogResult::Submit(path),

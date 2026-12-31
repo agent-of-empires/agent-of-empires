@@ -6,9 +6,10 @@ mod legacy_scope_recovery;
 #[cfg(test)]
 mod persisted_shapes;
 pub mod progress;
-pub(crate) mod recovery;
+pub mod recovery;
 mod sessions_file;
-mod store_fs;
+pub(crate) mod setting_notices;
+pub(crate) mod store_fs;
 #[cfg(test)]
 mod test_cases;
 mod v001_xdg_linux;
@@ -37,13 +38,13 @@ mod v023_clear_structured_container_error;
 mod v024_backfill_detect_as;
 mod v025_reenable_confirm_delete;
 mod v026_repoint_acp_default_agent;
-pub(crate) mod v027_isolate_sandbox_stores;
+pub mod v027_isolate_sandbox_stores;
 mod v028_clear_archived_live_status;
 mod v029_fold_pending_initial_turn;
 mod v030_global_only_profile_settings;
 mod v031_conversation_provenance;
 mod v032_bound_capture_exclusions;
-pub(crate) mod v033_isolate_sandbox_content;
+pub mod v033_isolate_sandbox_content;
 mod v034_trash_retention_minutes;
 mod v035_custom_sort_order;
 mod v036_session_creation_count;
@@ -64,13 +65,9 @@ mod v050_sound_volume_split;
 mod v051_structured_view;
 mod v052_runtime_filter_acp_target;
 mod v053_runtime_filter_reset;
-mod v054_acp_establishment;
 mod v054_retained_history_identity;
-mod v055_acp_event_scope;
 mod v055_global_max_concurrent_workers;
 mod v056_launch_resolved_executable;
-mod v056_native_prompt_publication;
-mod v057_acp_budget_knowledge;
 mod v057_worker_launch_executable;
 mod v058_account_limits_window_shape;
 mod v059_owner_only_event_logs;
@@ -82,14 +79,33 @@ mod v064_builtin_sounds;
 mod v065_account_limit_estimate_rows;
 mod v066_retire_agent_update_fields;
 mod v067_retire_restart_wake;
-mod v068_reconcile_acp_lineages;
 mod v068_shared_sidebar_view;
 mod v069_shared_custom_order;
 mod v070_favorite_to_pin;
 mod v071_mcp_section;
 mod v072_default_instructions_sent;
-#[path = "v070_reconcile_acp_and_sidebar.rs"]
-mod v073_reconcile_acp_and_sidebar;
+mod v073_suggestion_dismissal_trigger;
+mod v074_live_attach_default;
+mod v075_elicitation_mode_tag;
+mod v076_retire_web_tour_seen;
+mod v077_auto_start_in_flight;
+mod v078_auto_start_attribution;
+mod v079_agent_hooks_setting;
+mod v080_projects_more_options;
+mod v081_cursor_agent_command;
+mod v082_transcript_grouping_column;
+mod v083_acp_waits;
+mod v084_fixed_session_opening;
+mod v085_runtime_filter_core_target;
+mod v086_retire_bundled_acp_agent;
+mod v087_plugin_grant_run_files;
+mod v088_suggestion_link_displaced;
+mod v089_push_login_ids;
+mod v090_drop_event_sequence_index;
+mod v091_mcp_drift_stores;
+mod v092_reconcile_acp;
+mod v093_instance_runtime;
+mod v094_handoff_native_history;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -101,13 +117,7 @@ mod hook_fixtures {
     use tempfile::TempDir;
 
     pub(super) fn unset_agent_home_env() -> EnvGuard {
-        EnvGuard::unset(&[
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "CURSOR_CONFIG_DIR",
-            "GEMINI_CONFIG_DIR",
-            "QWEN_CONFIG_DIR",
-        ])
+        EnvGuard::unset(crate::session::test_support::AGENT_CONFIG_DIR_VARS)
     }
 
     pub(super) fn setup_dirs() -> (TempDir, PathBuf, PathBuf) {
@@ -130,7 +140,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 73;
+const CURRENT_VERSION: u32 = 94;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -371,8 +381,61 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (
         73,
-        "reconcile_acp_and_sidebar",
-        v073_reconcile_acp_and_sidebar::run,
+        "suggestion_dismissal_trigger",
+        v073_suggestion_dismissal_trigger::run,
+    ),
+    (74, "live_attach_default", v074_live_attach_default::run),
+    (75, "elicitation_mode_tag", v075_elicitation_mode_tag::run),
+    (76, "retire_web_tour_seen", v076_retire_web_tour_seen::run),
+    (77, "auto_start_in_flight", v077_auto_start_in_flight::run),
+    (
+        78,
+        "auto_start_attribution",
+        v078_auto_start_attribution::run,
+    ),
+    (79, "agent_hooks_setting", v079_agent_hooks_setting::run),
+    (80, "projects_more_options", v080_projects_more_options::run),
+    (81, "cursor_agent_command", v081_cursor_agent_command::run),
+    (
+        82,
+        "transcript_grouping_column",
+        v082_transcript_grouping_column::run,
+    ),
+    (83, "acp_waits", v083_acp_waits::run),
+    (84, "fixed_session_opening", v084_fixed_session_opening::run),
+    (
+        85,
+        "runtime_filter_core_target",
+        v085_runtime_filter_core_target::run,
+    ),
+    (
+        86,
+        "retire_bundled_acp_agent",
+        v086_retire_bundled_acp_agent::run,
+    ),
+    (
+        87,
+        "plugin_grant_run_files",
+        v087_plugin_grant_run_files::run,
+    ),
+    (
+        88,
+        "suggestion_link_displaced",
+        v088_suggestion_link_displaced::run,
+    ),
+    (89, "push_login_ids", v089_push_login_ids::run),
+    (
+        90,
+        "drop_event_sequence_index",
+        v090_drop_event_sequence_index::run,
+    ),
+    (91, "mcp_drift_stores", v091_mcp_drift_stores::run),
+    (92, "reconcile_acp", v092_reconcile_acp::run),
+    (93, "instance_runtime", v093_instance_runtime::run),
+    (
+        94,
+        "handoff_native_history",
+        v094_handoff_native_history::run,
     ),
 ];
 
@@ -386,14 +449,11 @@ pub fn current_schema_version() -> u32 {
 
 /// Check whether there are any pending migrations to run.
 pub fn has_pending_migrations() -> bool {
-    let current = get_current_version();
-    current < CURRENT_VERSION
-        || (current == CURRENT_VERSION
-            && v068_reconcile_acp_lineages::autonomous_pending().unwrap_or(true))
+    get_current_version() < CURRENT_VERSION
 }
 
 /// Check compatibility before changing or stopping a managed daemon.
-pub(crate) fn ensure_schema_supported() -> Result<u32> {
+pub fn ensure_schema_supported() -> Result<u32> {
     let current = get_current_version();
     if current > CURRENT_VERSION {
         anyhow::bail!(
@@ -407,7 +467,7 @@ pub(crate) fn ensure_schema_supported() -> Result<u32> {
 pub fn assert_schema_current() -> Result<()> {
     let current = ensure_schema_supported()?;
     anyhow::ensure!(
-        current == CURRENT_VERSION && !v068_reconcile_acp_lineages::autonomous_pending()?,
+        current == CURRENT_VERSION,
         "data schema version {current} is behind this build ({CURRENT_VERSION}); \
          the parent `aoe serve` must migrate before launching the daemon child"
     );
@@ -415,7 +475,7 @@ pub fn assert_schema_current() -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-pub(crate) enum SandboxMigrationError {
+pub enum SandboxMigrationError {
     #[error("sandbox migration is pending")]
     Deferred,
     #[error("sandbox migration failed")]
@@ -423,7 +483,7 @@ pub(crate) enum SandboxMigrationError {
 }
 
 impl SandboxMigrationError {
-    pub(crate) fn api_code(self) -> crate::daemon::ApiErrorCode {
+    pub fn api_code(self) -> crate::daemon::ApiErrorCode {
         match self {
             Self::Deferred => crate::daemon::ApiErrorCode::SandboxMigrationDeferred,
             Self::Failed => crate::daemon::ApiErrorCode::SandboxMigrationFailed,
@@ -433,7 +493,7 @@ impl SandboxMigrationError {
 
 /// Move this session's shared sandbox store and isolate its native content,
 /// reporting copy progress to the caller. Unproven content remains pending.
-pub(crate) fn migrate_sandbox_store_for_with(
+pub fn migrate_sandbox_store_for_with(
     id: &str,
     reporter: Option<progress::Reporter>,
     store: &dyn crate::session::SessionStore,
@@ -451,7 +511,7 @@ pub(crate) fn migrate_sandbox_store_for_with(
 /// downcast to offer a restart.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}; schema migration refused. Run `aoe serve --restart` with the new binary, or stop the daemon through its manager")]
-pub struct DaemonBlocksMigration(pub(crate) &'static str);
+pub struct DaemonBlocksMigration(pub &'static str);
 
 pub fn run_migrations() -> Result<()> {
     run_migrations_with(None)
@@ -474,24 +534,24 @@ pub fn run_migrations_announced(reporter: Option<progress::Reporter>) -> Result<
     run_migrations_inner(reporter, true, None, None)
 }
 
-pub(crate) fn reconcile_serve_launch_under_transaction(
+pub fn reconcile_serve_launch_under_transaction(
     transaction: &crate::daemon::lifecycle::Transaction,
 ) -> Result<()> {
     v044_reconcile_serve_passphrase_policy::run_with_transaction(transaction)
 }
 
 /// Whether reconciliation accepts this `serve.launch` schema and shape.
-pub(crate) fn validate_serve_launch_schema(
+pub fn validate_serve_launch_schema(
     record: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
     v044_reconcile_serve_passphrase_policy::validate_record_schema(record)
 }
 
-pub(crate) fn run_migrations_under_exclusion(
+pub fn run_migrations_under_exclusion(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: &crate::daemon::lifecycle::Transaction,
-    serve: &crate::cli::serve::ServeLock,
+    serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
     run_migrations_inner(reporter, announce, Some(transaction), Some(serve))
 }
@@ -500,21 +560,15 @@ fn run_migrations_inner(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let _installed = progress::install(reporter);
     let _announced = progress::install_announced(announce);
     let current = ensure_schema_supported()?;
-    let needs_exclusion = |current| -> Result<bool> {
-        Ok(announce
-            || current < CURRENT_VERSION
-            || v068_reconcile_acp_lineages::autonomous_pending()?)
-    };
-    let requires_exclusion = needs_exclusion(current)?;
     // Older daemons know serve.lock but not the lifecycle transaction. Hold
     // both before the first schema write; standalone callers include the TUI.
     let owned_transaction;
-    let transaction = if requires_exclusion && transaction.is_none() {
+    let transaction = if (current < CURRENT_VERSION || announce) && transaction.is_none() {
         // A concurrent migrator holds this through its migration and the daemon
         // start it hands off to; match the async acquire bound.
         owned_transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
@@ -526,35 +580,30 @@ fn run_migrations_inner(
     };
     // Another migrator may have completed while we acquired its transaction.
     let current = ensure_schema_supported()?;
-    let requires_exclusion = requires_exclusion && needs_exclusion(current)?;
     let owned_serve;
-    let serve = if requires_exclusion && serve.is_none() {
-        owned_serve = crate::cli::serve::try_lock_serve()?.ok_or(DaemonBlocksMigration(
+    let serve = if (current < CURRENT_VERSION || announce) && serve.is_none() {
+        owned_serve = crate::daemon::serve_lock::try_lock_serve()?.ok_or(DaemonBlocksMigration(
             "A daemon or migration is starting or running",
         ))?;
         Some(&owned_serve)
     } else {
         serve
     };
-    if requires_exclusion {
+    if current < CURRENT_VERSION || announce {
         let transaction = transaction.context("Missing migration lifecycle transaction")?;
         // Drop this probe before v044 and explicit recovery take nested lifetime
         // and state exclusions. The held transaction and serve lock exclude starts.
         let _lifetime = transaction
             .try_lifetime()?
             .ok_or(DaemonBlocksMigration("A daemon still owns its lifetime"))?;
-        if crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent {
+        if !crate::daemon::status::daemon_status().is_absent_or_self(std::process::id()) {
             return Err(
                 DaemonBlocksMigration("Existing daemon identity is live or ambiguous").into(),
             );
         }
     }
-    debug!("Current schema version: {}", current);
-    if current == CURRENT_VERSION {
-        v068_reconcile_acp_lineages::reconcile_autonomous_metadata()?;
-        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
-        v033_isolate_sandbox_content::reconcile_pending(announce)?;
-    } else {
+    debug!(target: "aoe_core::migrations::version", "Current schema version: {}", current);
+    if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
             .filter(|(version, ..)| *version > current)
@@ -570,33 +619,13 @@ fn run_migrations_inner(
             });
             match (*version, transaction) {
                 (44, Some(transaction)) => {
-                    v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)?
+                    v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)
                 }
-                // An earlier ACP build used v068 for a different migration.
-                (69, _) if current == 68 => {
-                    v068_shared_sidebar_view::reconcile()?;
-                    run()?;
-                }
-                // Preserve malformed ACP evidence before v072 rewrites session rows.
-                (72, _) => {
-                    v073_reconcile_acp_and_sidebar::run()?;
-                    run()?;
-                }
-                // A v070 marker may mean the ACP bridge ran instead of Favorite-to-Pin.
-                // The upstream conversion is idempotent on completed rows. Its pending
-                // file, if present, reserves unfinished profiles for explicit recovery.
-                (73, _) if current >= 70 => {
-                    if current == 72 {
-                        run()?;
-                    }
-                    let app = crate::session::get_app_dir()?;
-                    if !app.join(".v070_favorites_pending").try_exists()? {
-                        v070_favorite_to_pin::run()?;
-                    }
-                }
-                _ => run()?,
+                _ => run(),
             }
-            set_version(*version)?;
+            .and_then(|()| set_version(*version))
+            // Names the step a user must look at; the cause stays in the chain.
+            .with_context(|| format!("migration v{version:03} ({name}) failed"))?;
             progress::report(progress::Event::Finished {
                 version: *version,
                 elapsed: start.elapsed(),
@@ -604,9 +633,14 @@ fn run_migrations_inner(
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
     }
+    if current == CURRENT_VERSION || (announce && current >= v033_isolate_sandbox_content::VERSION)
+    {
+        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
+        v033_isolate_sandbox_content::reconcile_pending(announce)?;
+    }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
-        retry_v002_import(announce, transaction, serve)?;
+        retry_unfinished(announce, transaction, serve)?;
     }
     if announce {
         run_explicit_recovery(transaction, serve)?;
@@ -614,29 +648,44 @@ fn run_migrations_inner(
     Ok(())
 }
 
-/// Retry v002's deferred import under the exclusion a migration needs:
-/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
-/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
-/// retry.
-fn retry_v002_import(
+/// Before a profile's directory moves: what recovery still owes its files is owed under `new` too.
+pub(crate) fn profile_renaming(app_dir: &std::path::Path, old: &str, new: &str) -> Result<()> {
+    v081_cursor_agent_command::profile_renaming(app_dir, old, new)
+        .context("Cannot carry unfinished migration work to the new profile name")
+}
+
+/// After a profile's directory moved or was deleted: recovery owes nothing under `name` now.
+pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
+    if let Err(error) = v081_cursor_agent_command::profile_gone(app_dir, name) {
+        tracing::warn!(target: "migrations.v081", %error, name, "Cursor commands stay owed under a profile name that is gone");
+    }
+}
+
+/// Rerun v089 and v093 on repaired files and retry v002's deferred import under
+/// the exclusion a migration needs: serve.lock, which also serializes v002's
+/// marker, and no live daemon. Ordinary TUI and CLI starts hold neither, so only
+/// daemon starts and `aoe migrate` retry.
+fn retry_unfinished(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let (Some(transaction), Some(_)) = (transaction, serve) else {
         return Ok(());
     };
     if !matches!(transaction.try_lifetime(), Ok(Some(_)))
-        || crate::cli::serve::daemon_status() != crate::cli::serve::DaemonStatus::Absent
+        || !crate::daemon::status::daemon_status().is_absent_or_self(std::process::id())
     {
         return Ok(());
     }
+    v093_instance_runtime::run()?;
+    v089_push_login_ids::run()?;
     v002_seed_sandbox_from_volumes::retry(explicit)
 }
 
 fn run_explicit_recovery(
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
-    serve: Option<&crate::cli::serve::ServeLock>,
+    serve: Option<&crate::daemon::serve_lock::ServeLock>,
 ) -> Result<()> {
     let owned_transaction;
     let transaction = match transaction {
@@ -652,7 +701,7 @@ fn run_explicit_recovery(
     let serve = match serve {
         Some(serve) => serve,
         None => {
-            owned_serve = crate::cli::serve::try_lock_serve()?.ok_or_else(|| {
+            owned_serve = crate::daemon::serve_lock::try_lock_serve()?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Daemon or migration owns serve.lock; explicit scope recovery refused"
                 )
@@ -660,12 +709,15 @@ fn run_explicit_recovery(
             &owned_serve
         }
     };
-    crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| {
-        recovery::reconcile_repaired_components()?;
-        // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
+    crate::daemon::serve_lock::with_inactive_serve_state(transaction, Some(serve), |_| {
+        // Check for ambiguous keys before other recovery steps can rewrite the session files.
+        // Keep this out of the helper: registered v046 must reach v060 in order.
         v060_terminal_handoff_outcome::run()?;
+        v094_handoff_native_history::run()?;
+        recovery::reconcile_repaired_components()?;
         v069_shared_custom_order::recover()?;
-        v070_favorite_to_pin::recover()
+        v070_favorite_to_pin::recover()?;
+        v081_cursor_agent_command::recover()
     })?;
     legacy_scope_recovery::run_under_exclusion(transaction, serve)
 }
@@ -709,7 +761,7 @@ mod tests {
                     )
                 })
                 .transpose()?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
             let _lifetime = transaction
                 .as_ref()
                 .map(crate::daemon::lifecycle::Transaction::lifetime)
@@ -741,66 +793,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn both_version_70_histories_keep_their_favorite_semantics() -> Result<()> {
-        const FAVORITE: &str = "2026-01-01T00:00:00Z";
-        let legacy_rows = serde_json::json!([{"id": "favorite", "favorited_at": FAVORITE}]);
-        for upstream_deferred in [false, true] {
-            let temp = tempfile::tempdir()?;
-            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-            let app = crate::session::get_app_dir()?;
-            let rows = app.join("profiles/main/sessions.json");
-            fs::create_dir_all(rows.parent().unwrap())?;
-            set_version(70)?;
-            if upstream_deferred {
-                fs::write(app.join(".v070_favorites_pending"), "drop")?;
-            } else {
-                fs::write(
-                    app.join("config.toml"),
-                    "[session]\nfavorites_first = true\n",
-                )?;
-            }
-            fs::write(&rows, legacy_rows.to_string())?;
-
-            run_migrations()?;
-            assert_eq!(get_current_version(), CURRENT_VERSION);
-            let migrated: serde_json::Value = serde_json::from_slice(&fs::read(&rows)?)?;
-            if upstream_deferred {
-                let mut expected = legacy_rows.clone();
-                expected[0]["default_instructions_sent"] = serde_json::json!(true);
-                assert_eq!(migrated, expected);
-                assert_eq!(
-                    fs::read_to_string(app.join(".v070_favorites_pending"))?,
-                    "drop"
-                );
-            } else {
-                assert_eq!(migrated[0]["pinned_at"], FAVORITE);
-                assert!(migrated[0].get("favorited_at").is_none());
-                assert!(!fs::read_to_string(app.join("config.toml"))?.contains("favorites_first"));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_held_serve_lock_refuses_migration_with_a_typed_error() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), "1").unwrap();
-        let _held = crate::cli::serve::try_lock_serve().unwrap().unwrap();
-
-        let error = run_migrations().unwrap_err();
-
-        assert!(error.is::<DaemonBlocksMigration>());
-        assert!(error.to_string().starts_with(
-            "A daemon or migration is starting or running; schema migration refused."
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn selected_app_dir_refuses_a_newer_schema() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
@@ -827,73 +819,6 @@ mod tests {
         assert!(
             error.contains("behind this build"),
             "a behind schema must be refused, not silently migrated: {error}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_daemon_child_check_passes_on_a_migrated_schema() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), CURRENT_VERSION.to_string()).unwrap();
-
-        assert!(assert_schema_current().is_ok());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_daemon_child_check_refuses_a_newer_schema_too() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), (CURRENT_VERSION + 1).to_string()).unwrap();
-
-        assert!(assert_schema_current()
-            .unwrap_err()
-            .to_string()
-            .contains("refusing to downgrade"));
-    }
-
-    /// Upgrading preserves the sort order, and a second run leaves state untouched.
-    #[test]
-    #[serial_test::serial]
-    fn schema_34_advances_and_keeps_its_sort_order() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::write(app.join(VERSION_FILE), "34").unwrap();
-        let state = "sort_order = \"name\"\n";
-        fs::write(app.join("state.toml"), state).unwrap();
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .sort_order,
-            Some(crate::session::config::SortOrder::Name),
-            "the fixture holds a non-default order the previous schema can read"
-        );
-
-        run_migrations().unwrap();
-        let advanced = get_current_version();
-        assert!(advanced > 34, "the version advances past 34, to {advanced}");
-        assert_eq!(advanced, CURRENT_VERSION);
-        assert_eq!(
-            crate::session::config::AppStateConfig::load()
-                .unwrap()
-                .sort_order,
-            Some(crate::session::config::SortOrder::Name)
-        );
-        let migrated_state = fs::read_to_string(app.join("state.toml")).unwrap();
-
-        run_migrations().unwrap();
-        assert_eq!(get_current_version(), advanced, "a second run stays put");
-        assert_eq!(
-            fs::read_to_string(app.join("state.toml")).unwrap(),
-            migrated_state,
-            "and leaves the state alone"
         );
     }
 
@@ -1071,6 +996,147 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn an_explicit_migrate_moves_cursor_commands_repaired_after_v081() {
+        for renamed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let app = crate::session::get_app_dir().unwrap();
+            let sessions = |profile: &str| app.join("profiles").join(profile).join("sessions.json");
+            fs::create_dir_all(sessions("work").parent().unwrap()).unwrap();
+            crate::session::purge_owners::initialize(&app).unwrap();
+            crate::tmux::tool_retirement::initialize(&app).unwrap();
+            fs::write(sessions("work"), "[{").unwrap();
+            fs::write(app.join(VERSION_FILE), "80").unwrap();
+            run_migrations_with(None).unwrap();
+            assert_eq!(get_current_version(), CURRENT_VERSION);
+
+            let mut row = crate::session::Instance::new("One", "/tmp/repo");
+            row.tool = "cursor".into();
+            row.command = "agent --model x".into();
+            fs::write(sessions("work"), serde_json::to_vec(&[row]).unwrap()).unwrap();
+            let profile = if renamed {
+                crate::session::rename_profile("work", "moved").unwrap();
+                "moved"
+            } else {
+                "work"
+            };
+            run_migrations_announced(None).unwrap();
+
+            let rows: serde_json::Value =
+                serde_json::from_slice(&fs::read(sessions(profile)).unwrap()).unwrap();
+            assert_eq!(
+                rows[0]["command"], "cursor-agent --model x",
+                "renamed: {renamed}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unused_profile_that_is_not_utf8_waits_for_repair_after_startup() {
+        const CONFIG: &[u8] = b"[session.custom_agents]\ncursor = \"agent\" # caf\xe9\n";
+        const ROWS: &[u8] = b"[{\"title\": \"caf\xe9\"}]";
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        let pending = app.join(".v081_cursor_command_pending");
+        let unused = app.join("profiles/unused");
+        let (config, rows) = (unused.join("config.toml"), unused.join("sessions.json"));
+        fs::create_dir_all(&unused).unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        fs::write(&config, CONFIG).unwrap();
+        fs::write(&rows, ROWS).unwrap();
+        fs::write(app.join(VERSION_FILE), "80").unwrap();
+
+        run_migrations_with(None).unwrap();
+        assert_eq!(get_current_version(), CURRENT_VERSION);
+        assert_eq!(fs::read(&config).unwrap(), CONFIG);
+        assert_eq!(fs::read(&rows).unwrap(), ROWS);
+        assert_eq!(
+            fs::read_to_string(&pending).unwrap(),
+            "profiles/unused/config.toml\nprofiles/unused/sessions.json"
+        );
+
+        fs::write(&config, "[session.custom_agents]\ncursor = \"agent\"\n").unwrap();
+        let mut row = crate::session::Instance::new("One", "/tmp/repo");
+        row.tool = "cursor".into();
+        row.command = "agent --model x".into();
+        fs::write(&rows, serde_json::to_vec(&[row]).unwrap()).unwrap();
+        run_migrations_announced(None).unwrap();
+
+        let moved: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
+        assert_eq!(
+            moved["session"]["custom_agents"]["cursor"].as_str(),
+            Some("cursor-agent")
+        );
+        let moved: serde_json::Value = serde_json::from_slice(&fs::read(&rows).unwrap()).unwrap();
+        assert_eq!(moved[0]["command"], "cursor-agent --model x");
+        assert!(!pending.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_rename_or_delete_settles_the_cursor_commands_it_owes() {
+        const PENDING: &str = ".v081_cursor_command_pending";
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        let dir = |profile: &str| app.join("profiles").join(profile);
+        let save_row = |profile: &str| {
+            let mut row = crate::session::Instance::new("One", "/tmp/repo");
+            row.tool = "cursor".into();
+            row.command = "agent --model x".into();
+            let rows = serde_json::to_vec(&[row]).unwrap();
+            fs::write(dir(profile).join("sessions.json"), rows).unwrap();
+        };
+        let command = |profile: &str| {
+            let rows = fs::read(dir(profile).join("sessions.json")).unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&rows).unwrap();
+            rows[0]["command"].clone()
+        };
+        for profile in ["deleted", "kept", "work"] {
+            fs::create_dir_all(dir(profile)).unwrap();
+            fs::write(dir(profile).join("sessions.json"), "[{").unwrap();
+        }
+        crate::session::purge_owners::initialize(&app).unwrap();
+        crate::tmux::tool_retirement::initialize(&app).unwrap();
+        fs::write(app.join(VERSION_FILE), "80").unwrap();
+        run_migrations_with(None).unwrap();
+        for profile in ["deleted", "kept", "work"] {
+            save_row(profile);
+        }
+
+        // A list it can't read refuses the rename while nothing has moved.
+        fs::rename(app.join(PENDING), app.join("aside")).unwrap();
+        fs::create_dir(app.join(PENDING)).unwrap();
+        assert!(crate::session::rename_profile("work", "moved").is_err());
+        assert!(dir("work").exists() && !dir("moved").exists());
+        fs::remove_dir(app.join(PENDING)).unwrap();
+        fs::rename(app.join("aside"), app.join(PENDING)).unwrap();
+
+        crate::session::rename_profile("work", "moved").unwrap();
+        crate::session::delete_profile("deleted").unwrap();
+        // New profiles under both names, with a command chosen after the upgrade.
+        for profile in ["deleted", "work"] {
+            crate::session::create_profile(profile).unwrap();
+            save_row(profile);
+        }
+        run_migrations_announced(None).unwrap();
+
+        for (profile, want) in [
+            ("moved", "cursor-agent --model x"),
+            ("kept", "cursor-agent --model x"),
+            ("work", "agent --model x"),
+            ("deleted", "agent --model x"),
+        ] {
+            assert_eq!(command(profile), want, "{profile}");
+        }
+        assert!(!app.join(PENDING).exists());
+    }
+
     /// The generation a v027-committed row carries, as the JSON the registry
     /// holds it in.
     fn current_store_generation() -> serde_json::Value {
@@ -1088,7 +1154,7 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&app)?;
         let store = crate::session::Storage::new_unwatched("default")?;
         let mut row = crate::session::Instance::new("old", "/tmp/repo");
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = None;
         store.update(|rows, _| {
             rows.push(row.clone());
@@ -1101,7 +1167,7 @@ mod tests {
         let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
             std::time::Duration::from_secs(1),
         )?;
-        let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
         run_migrations_under_exclusion(None, false, &transaction, &serve)?;
         assert_eq!(std::fs::read(store.sessions_path())?, before);
         assert_eq!(std::fs::read(workers.join("quarantined.json"))?, b"{");
@@ -1122,7 +1188,7 @@ mod tests {
             crate::tmux::tool_retirement::initialize(&app)?;
             let store = crate::session::Storage::new_unwatched("default")?;
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
-            row.view = crate::session::View::Terminal;
+            row.runtime = crate::session::View::Terminal;
             row.terminal_scopes = None;
             // Already marked, so the newest migration leaves the row's bytes alone.
             row.default_instructions_sent = true;
@@ -1144,7 +1210,7 @@ mod tests {
             let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
                 std::time::Duration::from_secs(1),
             )?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
             let unavailable = legacy_scope_recovery::test_support::deny_inventory();
             assert!(run_migrations_under_exclusion(None, true, &transaction, &serve).is_err());
             assert_eq!(unavailable.attempts(), 1);

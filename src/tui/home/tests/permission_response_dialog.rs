@@ -28,6 +28,8 @@ fn pending(nonce: &str) -> Vec<PendingApproval> {
         target: "echo hi".to_string(),
         destructive: false,
         choice: false,
+        accepted_decision: None,
+        retry: false,
     }]
 }
 
@@ -76,8 +78,22 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
     );
     assert!(crate::agents::get_agent("claude").is_none());
 
-    for (command, opens) in [("claude", true), ("claude-next", false)] {
+    for (command, override_command, opens) in [
+        ("claude", "", true),
+        ("claude --verbose", "", true),
+        ("claude-next", "", false),
+        // An override hides the declaration; the plugin's command still gets no native keys.
+        ("claude-next", "my-claude", false),
+        ("/opt/wrappers/claude --verbose", "", false),
+    ] {
         let mut env = create_test_env_empty();
+        let config = if override_command.is_empty() {
+            String::new()
+        } else {
+            format!("[session.agent_command_override]\nclaude = \"{override_command}\"\n")
+        };
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(app_dir.join("config.toml"), config).unwrap();
         let id = add_session_with_tool(&mut env.view, "session-one", "claude");
         env.view.mutate_instance(&id, |inst| {
             inst.status = Status::Idle;
@@ -97,6 +113,78 @@ fn takeover_gives_native_keys_only_to_the_retained_native_command() {
             ));
         }
     }
+    // An unreadable config hides who owns the keys, so none are offered.
+    let mut env = create_test_env_empty();
+    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+    env.view
+        .mutate_instance(&id, |inst| inst.status = Status::Idle);
+    env.view.selected_session = Some(id);
+    let app_dir = crate::session::get_app_dir().unwrap();
+    std::fs::write(app_dir.join("config.toml"), "[session").unwrap();
+    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+    assert!(env.view.permission_response_dialog.is_none());
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Respond Failed"
+    );
+}
+
+/// Under a takeover, a `claude` row answers with the plugin's keys, flags or override or not.
+#[test]
+#[serial]
+fn takeover_answers_with_the_declared_reply_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+    crate::session::test_support::install_agent_plugin(
+        "aoe.claude",
+        "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\napi_version = 28\n[[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n[agent_integrations.reply_fallback]\nallow = [{ kind = \"literal\", value = \"y\" }]\ndeny = [{ kind = \"literal\", value = \"n\" }]\n",
+    );
+    for (command, override_command) in [
+        ("", ""),
+        ("claude --verbose", ""),
+        ("claude --verbose", "claude --verbose"),
+    ] {
+        let mut env = create_test_env_empty();
+        let config = if override_command.is_empty() {
+            String::new()
+        } else {
+            format!("[session.agent_command_override]\nclaude = \"{override_command}\"\n")
+        };
+        let app_dir = crate::session::get_app_dir().unwrap();
+        std::fs::write(app_dir.join("config.toml"), config).unwrap();
+        let _driver = env.view.session_feed.terminal_driver_for_test();
+        let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+        env.view.mutate_instance(&id, |inst| {
+            inst.status = Status::Idle;
+            inst.command = command.to_string();
+        });
+        env.view.selected_session = Some(id.clone());
+        let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+        let Some(PermissionResponseTarget::Declared { agent, .. }) =
+            env.view.pending_permission_response.take()
+        else {
+            panic!("expected the declaration's response: {command:?} {override_command:?}");
+        };
+        agent
+            .with_definition(|definition| {
+                let response = definition.permission_response.unwrap();
+                assert_eq!(response.allow, [crate::agents::KeyToken::Literal("y")]);
+                assert_eq!(response.deny, [crate::agents::KeyToken::Literal("n")]);
+            })
+            .expect("declared definition");
+        // There is no pane to type into; the declaration itself must not be refused.
+        env.view.execute_declared_permission_response(
+            &id,
+            crate::tui::dialogs::PermissionResponseChoice::Allow,
+            &agent,
+        );
+        assert_ne!(
+            env.view.info_dialog.as_ref().map(|dialog| dialog.title()),
+            Some("Response Not Sent"),
+            "{command:?}"
+        );
+    }
 }
 
 #[test]
@@ -105,7 +193,7 @@ fn structured_session_reuses_the_permission_dialog() {
     let mut env = create_test_env_empty();
     let id = add_session_with_tool(&mut env.view, "session-one", "claude");
     env.view
-        .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
+        .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
     let nonce = test_nonce();
     env.view
         .structured_pending_approvals
@@ -127,11 +215,36 @@ fn structured_session_reuses_the_permission_dialog() {
 
 #[test]
 #[serial]
+fn a_wake_retry_offers_only_the_accepted_choice() {
+    let mut env = create_test_env_empty();
+    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+    env.view
+        .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
+    let nonce = test_nonce();
+    let mut approval = pending(&nonce);
+    approval[0].accepted_decision = Some("Deny".to_string());
+    approval[0].retry = true;
+    env.view
+        .structured_pending_approvals
+        .insert(id.clone(), approval);
+    env.view.selected_session = Some(id.clone());
+
+    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+    assert!(env.view.permission_response_dialog.is_some());
+    // Allow is not an offered choice for a Deny retry.
+    let _ = env.view.handle_key(key(KeyCode::Char('a')), None);
+    assert!(env.view.permission_response_dialog.is_some());
+    let _ = env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.permission_response_dialog.is_none());
+}
+
+#[test]
+#[serial]
 fn choice_list_approval_is_routed_to_the_structured_view() {
     let mut env = create_test_env_empty();
     let id = add_session_with_tool(&mut env.view, "session-one", "claude");
     env.view
-        .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
+        .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
     let nonce = test_nonce();
     env.view
         .structured_pending_approvals
@@ -271,6 +384,27 @@ fn integration_snapshot(
 
 #[test]
 #[serial]
+fn an_archived_session_refusal_for_a_structured_approval_is_shown() {
+    let mut env = create_test_env_empty();
+    let id = add_session_with_tool(&mut env.view, "session-one", "claude");
+    env.view.mutate_instance(&id, |inst| {
+        inst.runtime = crate::session::View::Structured;
+        inst.archived_at = Some(crate::time::Timestamp::now());
+    });
+    let nonce = test_nonce();
+
+    env.view.resolve_structured_approval(
+        id,
+        nonce,
+        crate::tui::dialogs::PermissionResponseChoice::Deny,
+    );
+
+    let info = env.view.info_dialog.as_ref().expect("refusal dialog");
+    assert_eq!(info.title(), "Respond Failed");
+}
+
+#[test]
+#[serial]
 fn removed_integration_session_reports_response_not_sent() {
     use crate::tui::dialogs::{AgentQuestionDialog, PermissionResponseDialog};
 
@@ -334,6 +468,18 @@ fn removed_integration_session_reports_response_not_sent() {
             "The session is no longer available. The response was not sent."
         );
     }
+}
+
+#[test]
+fn a_saved_reply_is_not_reported_as_unsent() {
+    let title = |error: anyhow::Error| {
+        crate::tui::home::input::reply_error_dialog(&error)
+            .title()
+            .to_string()
+    };
+    let not_woken = crate::plugin::agent_integration::ReplyNotWoken("refused".into());
+    assert_eq!(title(not_woken.into()), "Agent Not Woken");
+    assert_eq!(title(anyhow::anyhow!("no pane")), "Response Not Sent");
 }
 
 #[test]

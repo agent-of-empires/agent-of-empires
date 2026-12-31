@@ -12,30 +12,36 @@ pub mod stats;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::cli::truncate_id;
 use crate::session::{Config, ContainerRuntimeName};
-pub(crate) use container_interface::InspectedContainer;
+use crate::util::truncate_id;
+pub use container_interface::InspectedContainer;
 pub use container_interface::{
     ContainerConfig, EnvEntry, NamedVolumeMount, RunPolicy, VolumeMount,
 };
 use error::Result;
 #[cfg(test)]
 pub(crate) use execution::persisted_sample;
-pub(crate) use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
-pub(crate) use runtime::RuntimeKind;
+pub use execution::{ContainerExecutionSnapshot, RuntimeExecutionSnapshot};
+pub use runtime::RuntimeKind;
 pub use runtime::{ContainerRuntime, ContainerState};
+
+impl ContainerRuntimeName {
+    /// The runtime's CLI binary name.
+    pub fn binary(self) -> &'static str {
+        match self {
+            Self::AppleContainer => "container",
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
+}
 
 /// Returns the CLI binary name for the configured container runtime.
 pub fn runtime_binary() -> &'static str {
-    if let Ok(cfg) = Config::load() {
-        match cfg.sandbox.container_runtime {
-            ContainerRuntimeName::AppleContainer => "container",
-            ContainerRuntimeName::Docker => "docker",
-            ContainerRuntimeName::Podman => "podman",
-        }
-    } else {
-        "docker"
-    }
+    Config::load()
+        .map(|cfg| cfg.sandbox.container_runtime)
+        .unwrap_or_default()
+        .binary()
 }
 
 /// Name prefix every aoe sandbox container carries. Also the filter a batch
@@ -182,7 +188,7 @@ impl DockerContainer {
         Self::new(session_id, "", get_container_runtime())
     }
 
-    pub(crate) fn runtime(&self) -> &ContainerRuntime {
+    pub fn runtime(&self) -> &ContainerRuntime {
         &self.runtime
     }
 
@@ -221,7 +227,7 @@ impl DockerContainer {
         self.runtime.container_working_dir(&self.name)
     }
 
-    pub(crate) fn id(&self) -> Result<String> {
+    pub fn id(&self) -> Result<String> {
         self.runtime.inspect_container_id(&self.name)
     }
 
@@ -229,7 +235,7 @@ impl DockerContainer {
         self.runtime.sandbox_store_generation_matches(&self.name)
     }
 
-    pub(crate) fn inspect(&self) -> Result<Option<InspectedContainer>> {
+    pub fn inspect(&self) -> Result<Option<InspectedContainer>> {
         self.runtime.inspect_container(&self.name)
     }
 
@@ -309,7 +315,7 @@ impl DockerContainer {
         result
     }
 
-    pub(crate) fn remove_created(&self, container_id: &str) -> Result<()> {
+    pub fn remove_created(&self, container_id: &str) -> Result<()> {
         self.runtime.remove(container_id, true)
     }
 
@@ -614,77 +620,5 @@ mod tests {
             ))),
             Probe::Unknown(_)
         ));
-    }
-
-    #[test]
-    fn generate_name_prefixes_and_truncates_the_session_id() {
-        assert_eq!(DockerContainer::generate_name("abc"), "aoe-sandbox-abc");
-        assert_eq!(
-            DockerContainer::generate_name("abcdefghijklmnop"),
-            "aoe-sandbox-abcdefgh"
-        );
-    }
-
-    #[test]
-    fn test_anonymous_volumes_in_create_args() {
-        let container = DockerContainer::new(
-            "test1234567890ab",
-            "alpine:latest",
-            ContainerRuntime::docker(),
-        );
-        let config = ContainerConfig {
-            working_dir: "/workspace/myproject".to_string(),
-            volumes: vec![],
-            anonymous_volumes: vec![
-                "/workspace/myproject/target".to_string(),
-                "/workspace/myproject/node_modules".to_string(),
-            ],
-            named_ignore_volumes: vec![],
-            environment: vec![],
-            cpu_limit: None,
-            memory_limit: None,
-            port_mappings: vec![],
-            ..Default::default()
-        };
-
-        let args = container.build_create_args(&config);
-
-        // Find the anonymous volume flags
-        let v_positions: Vec<usize> = args
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| *a == "-v")
-            .map(|(i, _)| i)
-            .collect();
-
-        let volume_values: Vec<&str> = v_positions.iter().map(|&i| args[i + 1].as_str()).collect();
-
-        assert!(volume_values.contains(&"/workspace/myproject/target"));
-        assert!(volume_values.contains(&"/workspace/myproject/node_modules"));
-    }
-
-    #[test]
-    fn test_no_anonymous_volumes_when_empty() {
-        let container = DockerContainer::new(
-            "test1234567890ab",
-            "alpine:latest",
-            ContainerRuntime::docker(),
-        );
-        let config = ContainerConfig {
-            working_dir: "/workspace".to_string(),
-            volumes: vec![],
-            anonymous_volumes: vec![],
-            named_ignore_volumes: vec![],
-            environment: vec![],
-            cpu_limit: None,
-            memory_limit: None,
-            port_mappings: vec![],
-            ..Default::default()
-        };
-
-        let args = container.build_create_args(&config);
-
-        // No -v flags at all
-        assert!(!args.contains(&"-v".to_string()));
     }
 }

@@ -14,12 +14,12 @@ import {
 
 const STATUS: Record<string, [label: string, color: string]> = {
   added: ["Added", "text-status-running"],
-  modified: ["Modified", "text-status-warning"],
+  modified: ["Modified", "text-status-warning-text"],
   deleted: ["Deleted", "text-status-error"],
   renamed: ["Renamed", "text-accent-600"],
   copied: ["Copied", "text-accent-600"],
   untracked: ["Untracked", "text-text-muted"],
-  conflicted: ["Conflicted", "text-status-warning"],
+  conflicted: ["Conflicted", "text-status-warning-text"],
   unchanged: ["Unchanged", "text-text-muted"],
 };
 
@@ -50,8 +50,8 @@ export function DiffViewerHeader({
   return (
     <div className="px-3 py-2 border-b border-surface-700/50 flex items-center gap-2 shrink-0 flex-wrap">
       {onClose && <BackButton label="Terminal" onClick={onClose} />}
-      <span className={`font-mono text-[11px] font-semibold ${color}`}>{label}</span>
-      <span className="font-mono text-[12px] text-text-primary truncate">
+      <span className={`font-mono text-[11px] md:text-meta font-semibold ${color}`}>{label}</span>
+      <span className="font-mono text-[12px] md:text-meta text-text-primary truncate">
         {file.old_path ? `${file.old_path} → ${file.path}` : file.path}
       </span>
       <LineCounts additions={file.additions} deletions={file.deletions} />

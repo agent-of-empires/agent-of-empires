@@ -81,9 +81,9 @@ interface StoredDraft {
   attachments: readonly PromptAttachmentInput[];
 }
 
-export async function loadAttachments(sessionId: string): Promise<unknown> {
-  const record = await run<StoredDraft | undefined>("readonly", (s) => s.get(sessionId));
-  return record?.attachments;
+/** The stored files with the revision they were read at, from one snapshot. */
+export async function loadAttachments(sessionId: string): Promise<{ rev: Revision; attachments: unknown } | undefined> {
+  return run<StoredDraft | undefined>("readonly", (s) => s.get(sessionId));
 }
 
 /** The newest state in the store: its revision, and whether it is a draft or a clear (tombstone). */
@@ -103,39 +103,45 @@ export async function deleteLegacyDatabase(): Promise<void> {
   });
 }
 
-/** Reads the current record inside one readwrite transaction and lets `apply` mutate or skip. */
-async function mutate(sessionId: string, apply: (store: IDBObjectStore, current: StoredDraft | undefined) => void) {
+/** Reads the current record inside one readwrite transaction and lets `apply` mutate or skip; resolves, on commit,
+ *  with what `apply` returned. */
+async function mutate<T>(
+  sessionId: string,
+  apply: (store: IDBObjectStore, current: StoredDraft | undefined) => T,
+): Promise<T> {
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
     const store = tx.objectStore(STORE);
     const read = store.get(sessionId) as IDBRequest<StoredDraft | undefined>;
     let failure: unknown;
+    let outcome!: T;
     read.onsuccess = () => {
       try {
-        apply(store, read.result);
+        outcome = apply(store, read.result);
       } catch (err) {
         failure = err;
         tx.abort();
       }
     };
     // Resolve on commit, so a quota abort still rejects.
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => resolve(outcome);
     tx.onerror = () => reject(tx.error ?? read.error);
     tx.onabort = () => reject(failure ?? tx.error ?? new Error("indexedDB transaction aborted"));
   });
 }
 
-/** Stores the draft unless a newer revision is already there. */
+/** Stores the draft unless a newer revision is already there; resolves whether it did. */
 export async function saveAttachments(
   sessionId: string,
   attachments: readonly PromptAttachmentInput[],
   rev: Revision = nextRevision(),
-): Promise<void> {
+): Promise<boolean> {
   const record: StoredDraft = { rev, attachments };
-  await mutate(sessionId, (store, current) => {
-    if (current && compareRevisions(current.rev, rev) > 0) return;
+  return mutate(sessionId, (store, current) => {
+    if (current && compareRevisions(current.rev, rev) > 0) return false;
     store.put(record, sessionId);
+    return true;
   });
 }
 
@@ -145,23 +151,41 @@ export async function saveAttachments(
 export async function clearAttachments(sessionId: string, rev: Revision): Promise<void> {
   const tombstone: StoredDraft = { rev, attachments: [] };
   await mutate(sessionId, (store, current) => {
-    if (current && compareRevisions(current.rev, rev) > 0) return;
+    if (current && compareRevisions(current.rev, rev) > 0) return false;
     store.put(tombstone, sessionId);
+    return true;
   });
 }
 
-/** Removes the record unless a revision newer than `upTo` is there: the fallback that still frees
- *  the bytes when a tombstone does not fit. */
-export async function deleteAttachmentsUpTo(sessionId: string, upTo: Revision): Promise<void> {
+/** Removes the record unless a revision newer than `upTo` is there, or `keep` (asked inside the transaction) says
+ *  not to: the fallback that still frees the bytes when a tombstone does not fit. */
+export async function deleteAttachmentsUpTo(
+  sessionId: string,
+  upTo: Revision,
+  keep: () => boolean = () => false,
+): Promise<void> {
   await mutate(sessionId, (store, current) => {
-    if (current && compareRevisions(current.rev, upTo) > 0) return;
+    if ((current && compareRevisions(current.rev, upTo) > 0) || keep()) return false;
     store.delete(sessionId);
+    return true;
   });
 }
 
-/** Removes the record outright, tombstone included. Only for sessions that no longer exist. */
-export async function deleteAttachments(sessionId: string): Promise<void> {
-  await run("readwrite", (s) => s.delete(sessionId));
+/** Clears the files stored at one of the `own` revisions and leaves any other state alone, deciding inside one
+ *  transaction. The tombstone takes the revision it replaces, not a newer one, so a save another tab still has
+ *  pending lands after it. `free` deletes the record instead, for when a tombstone does not fit the quota.
+ *  Resolves with the revision it cleared, if any. */
+export async function clearOwnAttachments(
+  sessionId: string,
+  own: readonly Revision[],
+  free = false,
+): Promise<Revision | null> {
+  return mutate(sessionId, (store, current) => {
+    if (!current?.attachments.length || !own.some((r) => compareRevisions(r, current.rev) === 0)) return null;
+    if (free) store.delete(sessionId);
+    else store.put({ rev: current.rev, attachments: [] } satisfies StoredDraft, sessionId);
+    return current.rev;
+  });
 }
 
 export async function listAttachmentSessionIds(): Promise<string[]> {

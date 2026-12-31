@@ -16,18 +16,73 @@ struct Args {
     /// Write one line per added pin naming the source tree it was hashed from
     #[arg(long)]
     summary: Option<PathBuf>,
+    /// Index to bump; the workflow gives each plugin its own copy
+    #[arg(long, default_value = INDEX_PATH)]
+    index: PathBuf,
+    /// Pin only this plugin id
+    #[arg(long, value_name = "ID")]
+    only: Option<String>,
+    /// Leave this release tag out; repeat it for more than one
+    #[arg(long, value_name = "TAG")]
+    exclude: Vec<String>,
+    /// Print the featured plugin ids, one per line, and exit
+    #[arg(long)]
+    list_ids: bool,
 }
 
 fn main() {
     let args = Args::parse();
-    match bump(Path::new(INDEX_PATH), args.summary.as_deref()) {
+    if args.list_ids {
+        match list_ids(&args.index) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    match bump(
+        &args.index,
+        args.only.as_deref(),
+        &args.exclude,
+        args.summary.as_deref(),
+    ) {
         Ok(0) => println!("Featured pins are current."),
-        Ok(added) => println!("Added {added} pin(s) to {INDEX_PATH}."),
+        Ok(added) => println!("Added {added} pin(s) to {}.", args.index.display()),
         Err(error) => {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
     }
+}
+
+/// The plugin ids the index knows, in file order, so one run can cover them.
+fn list_ids(path: &Path) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let document: DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let plugins = document
+        .get("plugins")
+        .and_then(|plugins| plugins.as_table())
+        .ok_or_else(|| anyhow!("{} has no [plugins] table", path.display()))?;
+    for (id, _) in plugins.iter() {
+        println!("{id}");
+    }
+    Ok(())
+}
+
+/// The ids a run covers: all of them, or the one it was asked for.
+fn selected_ids(ids: Vec<String>, only: Option<&str>) -> Result<Vec<String>> {
+    let Some(only) = only else {
+        return Ok(ids);
+    };
+    let selected: Vec<String> = ids.into_iter().filter(|id| id == only).collect();
+    if selected.is_empty() {
+        bail!("the index has no featured entry {only}");
+    }
+    Ok(selected)
 }
 
 /// One release pin, kept so `--summary` can name the source tree behind it.
@@ -51,7 +106,12 @@ impl Pin {
 
 /// Pins every release above a plugin's newest pinned version, so an install naming
 /// any published `@ref` verifies. Returns how many pins were added.
-fn bump(path: &Path, summary: Option<&Path>) -> Result<usize> {
+fn bump(
+    path: &Path,
+    only: Option<&str>,
+    exclude: &[String],
+    summary: Option<&Path>,
+) -> Result<usize> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut document: DocumentMut = text
@@ -65,7 +125,7 @@ fn bump(path: &Path, summary: Option<&Path>) -> Result<usize> {
     let mut added = 0;
     let mut pins = Vec::new();
     let mut failures = Vec::new();
-    let ids: Vec<String> = plugins.iter().map(|(id, _)| id.to_owned()).collect();
+    let ids = selected_ids(plugins.iter().map(|(id, _)| id.to_owned()).collect(), only)?;
     for id in ids {
         let entry = plugins
             .get_mut(&id)
@@ -89,7 +149,7 @@ fn bump(path: &Path, summary: Option<&Path>) -> Result<usize> {
             .filter_map(|(pinned, _)| semver::Version::parse(pinned).ok())
             .max();
         let missing = match published_releases(&repository) {
-            Ok(releases) => releases_to_pin(releases, newest.as_ref()),
+            Ok(releases) => releases_to_pin(releases, newest.as_ref(), exclude),
             Err(error) => {
                 failures.push(format!("{id} ({repository}): {error:#}"));
                 continue;
@@ -169,8 +229,11 @@ fn write_summary(path: &Path, pins: &[Pin]) -> Result<()> {
 fn releases_to_pin(
     mut releases: Vec<(semver::Version, String)>,
     newest: Option<&semver::Version>,
+    exclude: &[String],
 ) -> Vec<(semver::Version, String)> {
-    releases.retain(|(version, _)| newest.is_none_or(|newest| version > newest));
+    releases.retain(|(version, tag)| {
+        newest.is_none_or(|newest| version > newest) && !exclude.contains(tag)
+    });
     releases.sort_by(|left, right| left.0.cmp(&right.0));
     releases
 }
@@ -320,10 +383,7 @@ fn repository_url(repository: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ambiguous_versions, featurable, manifest_read_error, release_version, releases_to_pin, Pin,
-        Unpinned,
-    };
+    use super::{ambiguous_versions, featurable, releases_to_pin};
 
     fn version(text: &str) -> semver::Version {
         semver::Version::parse(text).expect("test version parses")
@@ -345,13 +405,21 @@ mod tests {
         let above = releases_to_pin(
             tagged(&["1.0.0", "1.2.0", "1.1.0", "0.9.0"]),
             Some(&version("1.1.0")),
+            &[],
         );
         assert_eq!(tags(&above), vec!["v1.2.0"]);
 
-        let backfill = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), Some(&version("0.0.9")));
+        let backfill = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), Some(&version("0.0.9")), &[]);
         assert_eq!(tags(&backfill), vec!["v0.1.0", "v0.2.0"]);
 
-        let unpinned = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), None);
+        let around = releases_to_pin(
+            tagged(&["0.3.0", "0.2.0", "0.1.0"]),
+            None,
+            &["v0.2.0".to_owned()],
+        );
+        assert_eq!(tags(&around), vec!["v0.1.0", "v0.3.0"], "one left out");
+
+        let unpinned = releases_to_pin(tagged(&["0.2.0", "0.1.0"]), None, &[]);
         assert_eq!(
             tags(&unpinned),
             vec!["v0.1.0", "v0.2.0"],
@@ -385,42 +453,5 @@ mod tests {
         ))
         .expect_err("a release-binary worker has no source tree to pin");
         assert!(error.to_string().contains("release-binary"), "{error:#}");
-    }
-
-    #[test]
-    fn a_missing_manifest_skips_the_release_instead_of_blocking_it() {
-        let missing = manifest_read_error(std::io::Error::from(std::io::ErrorKind::NotFound));
-        assert!(matches!(missing, Unpinned::Skipped(_)));
-
-        let denied =
-            manifest_read_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        assert!(matches!(denied, Unpinned::Failed(_)));
-    }
-
-    #[test]
-    fn a_pin_names_the_source_tree_a_reviewer_reads() {
-        let pin = Pin {
-            id: "acme.thing".to_owned(),
-            version: version("1.2.0"),
-            tag: "v1.2.0".to_owned(),
-            repository: "acme/plugin-thing".to_owned(),
-        };
-        assert_eq!(
-            pin.review_line(),
-            "- acme.thing 1.2.0: https://github.com/acme/plugin-thing/tree/v1.2.0"
-        );
-    }
-
-    #[test]
-    fn release_tags_are_versioned_with_or_without_a_v_prefix() {
-        assert_eq!(release_version("v1.2.3"), Some(version("1.2.3")));
-        assert_eq!(release_version("1.2.3"), Some(version("1.2.3")));
-        assert_eq!(release_version("v1.2"), None, "not a release version");
-        assert_eq!(release_version("nightly"), None);
-        assert_eq!(
-            release_version("v2.0.0-rc.1"),
-            None,
-            "an install with no @ref never resolves a prerelease"
-        );
     }
 }

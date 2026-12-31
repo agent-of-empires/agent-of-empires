@@ -1,13 +1,28 @@
 // Helpers for tool-call `args_preview`, usually but not always a JSON object.
 
-/** Null unless the input parses to a non-array object. */
-export function parseJsonObject(s: string): Record<string, unknown> | null {
+import { parseExact } from "./toolPayload";
+
+/** Null unless the input parses to a non-array object. `exact` keeps big numbers' digits for re-serialising. */
+export function parseJsonObject(s: string, exact = false): Record<string, unknown> | null {
   try {
-    const v = JSON.parse(s);
+    const v = exact ? parseExact(s) : JSON.parse(s);
     return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
     return null;
   }
+}
+
+const CUT_QUESTION = /^\{"questions":\[\{"question":("(?:[^"\\]|\\.)*")/;
+
+/** The first `questions[].question`, also from a preview cut at the ingest cap, which keeps the argument order. */
+export function leadingQuestion(argsPreview: string): string | null {
+  const args = parseJsonObject(argsPreview);
+  if (args) {
+    const first: unknown = Array.isArray(args.questions) ? args.questions[0] : undefined;
+    return first && typeof first === "object" ? pickStr(first as Record<string, unknown>, "question") : null;
+  }
+  const literal = CUT_QUESTION.exec(argsPreview)?.[1];
+  return literal ? (JSON.parse(literal) as string) : null;
 }
 
 /** First string-valued key, since agents name the primary argument differently across versions. */

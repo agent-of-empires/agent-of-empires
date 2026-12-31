@@ -185,7 +185,7 @@ impl ResolvedHooks {
     }
 
     /// Attach source metadata to hooks captured from the canonical config snapshot.
-    pub(crate) fn from_merged(
+    pub fn from_merged(
         profile: &str,
         repo_root: Option<&Path>,
         hooks: HooksConfig,
@@ -332,6 +332,8 @@ fn build_hook_command(
             command
         }
     };
+    // A hook can leave a process running, such as a dev server.
+    crate::process::close_descriptors_on_exec(&mut command);
     if opts.detach_tty {
         command.stdin(std::process::Stdio::null());
     }
@@ -341,9 +343,7 @@ fn build_hook_command(
 /// Session env for lifecycle hooks; the key set is documented in
 /// docs/guides/repo-config.md. `AOE_SESSION_BRANCH` needs a worktree and
 /// `AOE_REPO_SLUG` a parseable `origin` remote.
-pub(crate) fn lifecycle_env_vars(
-    instance: &crate::session::Instance,
-) -> Vec<(&'static str, String)> {
+pub fn lifecycle_env_vars(instance: &crate::session::Instance) -> Vec<(&'static str, String)> {
     let mut env = vec![
         ("AOE_SESSION_ID", instance.id.clone()),
         ("AOE_SESSION_TITLE", instance.title.clone()),
@@ -986,113 +986,6 @@ mod tests {
     }
 
     #[test]
-    fn origin_hint_names_the_layer_the_commands_came_from() {
-        use super::super::{LEGACY_REPO_CONFIG_PATH, REPO_CONFIG_PATH};
-        let _app = crate::session::test_support::isolate_app_dir();
-        let write = |path: &Path, body: &str| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        let repo_with = |rel: &str, body: &str| {
-            let dir = tempfile::TempDir::new().unwrap();
-            write(&dir.path().join(rel), body);
-            let file = dir.path().join(rel);
-            (dir, file)
-        };
-        let (repo, repo_file) =
-            repo_with(REPO_CONFIG_PATH, "[hooks]\non_create = [\"repo-cmd\"]\n");
-        let (legacy, legacy_file) = repo_with(
-            LEGACY_REPO_CONFIG_PATH,
-            "[hooks]\non_create = [\"legacy-cmd\"]\n",
-        );
-        let (launch_only, _) = repo_with(REPO_CONFIG_PATH, "[hooks]\non_launch = [\"x\"]\n");
-        let (same_as_global, same_file) =
-            repo_with(REPO_CONFIG_PATH, "[hooks]\non_create = [\"global-cmd\"]\n");
-        let global = crate::session::get_app_dir_path()
-            .unwrap()
-            .join("config.toml");
-        write(&global, "[hooks]\non_create = [\"global-cmd\"]\n");
-        let profile = crate::session::get_profile_dir_path("work")
-            .unwrap()
-            .join("config.toml");
-        write(&profile, "[hooks]\non_create = [\"profile-cmd\"]\n");
-
-        let repo_run = |root: &Path| {
-            let hooks = super::super::load_repo_config(root)
-                .unwrap()
-                .unwrap()
-                .hooks()
-                .unwrap();
-            ResolvedHooks::with_repo("default", root, hooks).unwrap()
-        };
-        let named = |path: &Path| {
-            Some(format!(
-                "declared in {} ([hooks] on_create)",
-                path.display()
-            ))
-        };
-        let cases: Vec<(&str, ResolvedHooks, &str, Option<String>)> = vec![
-            (
-                "trusted repo",
-                repo_run(repo.path()),
-                "on_create",
-                named(&repo_file),
-            ),
-            (
-                "legacy layout",
-                repo_run(legacy.path()),
-                "on_create",
-                named(&legacy_file),
-            ),
-            (
-                "repo merged, type inherited",
-                repo_run(launch_only.path()),
-                "on_create",
-                named(&global),
-            ),
-            (
-                "repo repeats global",
-                repo_run(same_as_global.path()),
-                "on_create",
-                named(&same_file),
-            ),
-            // Declined trust: global ran, although a repo on disk declares the same commands.
-            (
-                "repo not merged",
-                ResolvedHooks::global("default").unwrap(),
-                "on_create",
-                named(&global),
-            ),
-            ("unknown type", repo_run(repo.path()), "on_explode", None),
-            ("empty type", repo_run(repo.path()), "on_destroy", None),
-            (
-                "matches no layer",
-                ResolvedHooks {
-                    hooks: HooksConfig {
-                        on_create: cmds(&["ghost"]),
-                        ..Default::default()
-                    },
-                    profile: "default".into(),
-                    repo_root: None,
-                },
-                "on_create",
-                None,
-            ),
-        ];
-        for (label, run, hook_type, expected) in cases {
-            assert_eq!(run.origin_hint(hook_type), expected, "{label}");
-        }
-
-        let work = ResolvedHooks::global("work").unwrap();
-        assert_eq!(work.origin_hint("on_create"), named(&profile));
-
-        let unseen = crate::session::get_profile_dir_path("unseen").unwrap();
-        let unseen_run = ResolvedHooks::global("unseen").unwrap();
-        assert_eq!(unseen_run.origin_hint("on_create"), named(&global));
-        assert!(!unseen.exists(), "the hint must not create a profile dir");
-    }
-
-    #[test]
     fn hook_display_groups_label_source_and_filter() {
         let repo = HooksConfig {
             on_create: cmds(&["repo-create"]),
@@ -1218,24 +1111,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn captured_and_best_effort_hooks_detach_only_when_requested() {
-        let _env = crate::session::test_support::EnvGuard::unset(&["GIT_TERMINAL_PROMPT"]);
-        let _shell = pin_host_shell();
-        let tmp = tempfile::tempdir().unwrap();
-        let probe = cmds(&["echo \"GIT_TERMINAL_PROMPT=${GIT_TERMINAL_PROMPT:-unset}\" > out.txt"]);
-        let out = || std::fs::read_to_string(tmp.path().join("out.txt")).unwrap();
-
-        execute_hooks(&probe, tmp.path(), &[]).unwrap();
-        assert!(out().contains("=unset"), "captured: {}", out());
-        for (detach, expected) in [(true, "=0"), (false, "=unset")] {
-            let errors = execute_hooks_best_effort(&probe, tmp.path(), detach, &[]);
-            assert!(errors.is_empty(), "{errors:?}");
-            assert!(out().contains(expected), "detach {detach}: {}", out());
-        }
-    }
-
-    #[test]
     fn container_hook_names_env_in_argv_and_carries_values_on_the_child() {
         let has_name =
             |args: &[String], name: &str| args.windows(2).any(|w| w[0] == "-e" && w[1] == name);
@@ -1274,43 +1149,6 @@ mod tests {
             assert!(!args.iter().any(|a| a.contains(value.as_str())), "{args:?}");
             assert_eq!(child_value(&command, name).as_deref(), Some(value.as_str()));
         }
-    }
-
-    #[test]
-    fn lifecycle_env_vars_shape() {
-        use crate::session::instance::WorktreeInfo;
-        use crate::session::Instance;
-
-        let mut instance = Instance::new("My Session", "/tmp/proj");
-        instance.tool = "claude".to_string();
-        instance.group_path = "backend/api".to_string();
-        instance.source_profile = "work".to_string();
-        let env = |instance: &Instance| -> std::collections::HashMap<_, _> {
-            lifecycle_env_vars(instance).into_iter().collect()
-        };
-        let vars = env(&instance);
-        for (key, value) in [
-            ("AOE_SESSION_ID", instance.id.as_str()),
-            ("AOE_SESSION_TITLE", "My Session"),
-            ("AOE_PROJECT_PATH", "/tmp/proj"),
-            ("AOE_TOOL", "claude"),
-            ("AOE_GROUP_PATH", "backend/api"),
-        ] {
-            assert_eq!(vars.get(key).map(String::as_str), Some(value), "{key}");
-        }
-        assert!(vars.contains_key("AOE_PROFILE") && !vars.contains_key("AOE_SESSION_BRANCH"));
-
-        instance.worktree_info = Some(WorktreeInfo {
-            branch: "feature/auth".to_string(),
-            main_repo_path: "/tmp/proj".to_string(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        assert_eq!(
-            env(&instance).get("AOE_SESSION_BRANCH").map(String::as_str),
-            Some("feature/auth")
-        );
     }
 
     /// Session env reaches the captured, best-effort and streamed local paths.

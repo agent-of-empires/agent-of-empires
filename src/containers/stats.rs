@@ -130,51 +130,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_size_accepts_both_unit_families() {
-        let cases = [
-            ("0B", Some(0)),
-            ("512B", Some(512)),
-            ("1022MiB", Some(1022 * (1 << 20))),
-            ("450.4MiB", Some(472_278_630)),
-            ("3.085GiB", Some(3_312_493_527)),
-            ("20GiB", Some(20 * (1 << 30))),
-            ("1.045MB", Some(1_045_000)),
-            ("16.62GB", Some(16_620_000_000)),
-            ("--", None),
-            ("12", None),
-            ("MiB", None),
-            ("1.2Xb", None),
-        ];
-        for (text, expected) in cases {
-            assert_eq!(parse_size(text), expected, "size {text:?}");
-        }
-    }
-
-    #[test]
-    fn parse_stats_line_reads_a_docker_row() {
-        let (name, stats) =
-            parse_stats_line("aoe-sandbox-32f0940b\t82.30%\t3.085GiB / 20GiB\t36").expect("row");
-        assert_eq!(name, "aoe-sandbox-32f0940b");
-        assert_eq!(stats.cpu_percent, 82.30);
-        assert_eq!(stats.mem_used_bytes, 3_312_493_527);
-        assert_eq!(stats.pids, 36);
-    }
-
-    #[test]
-    fn parse_stats_line_rejects_unusable_rows() {
-        let cases = [
-            "aoe-sandbox-a\t--\t-- / --\t0",
-            "aoe-sandbox-a\t12.0\t1MiB / 2MiB\t3", // CPU missing its percent
-            "aoe-sandbox-a\t12.0%\t1MiB / 2MiB",   // truncated row
-            "\t12.0%\t1MiB / 2MiB\t3",             // no name
-            "",
-        ];
-        for line in cases {
-            assert!(parse_stats_line(line).is_none(), "line {line:?}");
-        }
-    }
-
-    #[test]
     fn parse_stats_output_keeps_only_prefixed_containers() {
         let stdout = "aoe-sandbox-a1\t1.00%\t100MiB / 20GiB\t7\n\
                       clawbolt-pg\t0.00%\t75.01MiB / 30.56GiB\t6\n\

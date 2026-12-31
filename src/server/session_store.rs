@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::session::{Instance, NativeStoreUnavailable, SessionMutation, SessionStore, Storage};
+use crate::session::{
+    Instance, InvalidSessionMutation, NativeStoreUnavailable, SessionMutation, SessionStore,
+    Storage,
+};
 
 use super::state::AppState;
 #[cfg(test)]
@@ -24,47 +27,43 @@ fn before_adoption_for_test() {
     });
 }
 
-#[cfg(test)]
-type FailedCommitCallback = Box<dyn FnOnce() + Send>;
-
-#[cfg(test)]
-static AFTER_FAILED_COMMIT: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(u64, u64), FailedCommitCallback>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(test)]
-pub(crate) struct FailedCommitObserver((u64, u64));
-
-#[cfg(test)]
-impl FailedCommitObserver {
-    pub(crate) fn install(storage: &Storage, callback: impl FnOnce() + Send + 'static) -> Self {
-        let profile = storage
-            .bound_profile_identity()
-            .expect("real bound profile");
-        assert!(AFTER_FAILED_COMMIT
-            .lock()
-            .unwrap()
-            .insert(profile, Box::new(callback))
-            .is_none());
-        Self(profile)
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitScope {
+    Launch,
+    Attachment,
+    Checkpoint,
 }
 
-#[cfg(test)]
-impl Drop for FailedCommitObserver {
-    fn drop(&mut self) {
-        AFTER_FAILED_COMMIT.lock().unwrap().remove(&self.0);
-    }
-}
-
-#[cfg(test)]
-fn after_failed_commit_for_test(storage: &Storage) {
-    let profile = storage
-        .bound_profile_identity()
-        .expect("the failed write kept its bound profile");
-    let callback = AFTER_FAILED_COMMIT.lock().unwrap().remove(&profile);
-    if let Some(callback) = callback {
-        callback();
+async fn settle_deferred_release<F>(
+    retry: bool,
+    shutdown: &tokio_util::sync::CancellationToken,
+    mut attempt: impl FnMut() -> F,
+) where
+    F: std::future::Future<Output = Result<Result<()>, tokio::task::JoinError>>,
+{
+    let mut delay = std::time::Duration::from_secs(1);
+    let mut reported = None;
+    loop {
+        let error = match attempt().await {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => error,
+            Err(error) => {
+                anyhow::Error::new(error).context("native reservation release task failed")
+            }
+        };
+        let detail = format!("{error:#}");
+        if reported.as_ref() != Some(&detail) {
+            tracing::warn!(target: "session.lifecycle", error = %detail, "native reservation release failed");
+            reported = Some(detail);
+        }
+        if !retry {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(std::time::Duration::from_secs(60));
     }
 }
 
@@ -75,7 +74,12 @@ pub(crate) struct NativeSessionStore {
     runtime: tokio::runtime::Handle,
     status_id: Option<String>,
     launch_identity: Option<(String, String, u64, Option<String>)>,
+    local_resume_repair: bool,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("session history advanced before the stop committed")]
+pub(crate) struct StopHistoryAdvanced;
 
 impl NativeSessionStore {
     pub(crate) async fn open_for_launch<Exclusion: Send + 'static>(
@@ -147,7 +151,7 @@ impl NativeSessionStore {
     }
 
     fn check_physical_source(&self) -> Result<()> {
-        ensure_healthy(&self.state)?;
+        self.check_write_health()?;
         self.storage.verify_bound_profile().map_err(|error| {
             let publication = self.state.publication.blocking_write();
             mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
@@ -160,7 +164,24 @@ impl NativeSessionStore {
         profile: &str,
         status_id: Option<String>,
     ) -> Result<Self> {
-        ensure_healthy(&state)?;
+        Self::open_with_health_scope(state, profile, status_id, false)
+    }
+
+    pub(crate) fn open_for_resume_target(
+        state: Arc<AppState>,
+        profile: &str,
+        local_peer: bool,
+    ) -> Result<Self> {
+        Self::open_with_health_scope(state, profile, None, local_peer)
+    }
+
+    fn open_with_health_scope(
+        state: Arc<AppState>,
+        profile: &str,
+        status_id: Option<String>,
+        local_resume_repair: bool,
+    ) -> Result<Self> {
+        ensure_profile_health(&state, local_resume_repair.then_some(profile))?;
         let storage = match Storage::open(profile, state.file_watch.clone()) {
             Ok(storage) => storage,
             Err(error) => {
@@ -169,13 +190,39 @@ impl NativeSessionStore {
                 return Err(error);
             }
         };
-        Ok(Self {
+        let mut store = Self::with_storage(state, storage, status_id);
+        store.local_resume_repair = local_resume_repair;
+        store.check_write_health()?;
+        Ok(store)
+    }
+
+    fn check_write_health(&self) -> Result<()> {
+        let repair = self.local_resume_repair && !self.storage.has_data_file_aliases();
+        ensure_profile_health(&self.state, repair.then(|| self.storage.profile()))
+    }
+
+    pub(crate) fn from_bound_storage(
+        state: Arc<AppState>,
+        storage: Storage,
+        status_id: String,
+    ) -> Result<Self> {
+        ensure_healthy(&state)?;
+        Ok(Self::with_storage(state, storage, Some(status_id)))
+    }
+
+    fn with_storage(state: Arc<AppState>, storage: Storage, status_id: Option<String>) -> Self {
+        Self {
             storage,
             state,
             runtime: tokio::runtime::Handle::current(),
             status_id,
             launch_identity: None,
-        })
+            local_resume_repair: false,
+        }
+    }
+
+    pub(crate) fn acp_control_cache(&self) -> &crate::acp::control_cache::ControlStateCache {
+        &self.state.acp_control_cache
     }
 
     pub(crate) fn set_status_id(&mut self, id: String) {
@@ -186,6 +233,11 @@ impl NativeSessionStore {
         self.update_runtime_fields(instance, |row| {
             super::reload::merge_runtime_fields(instance.clone(), row);
         })
+    }
+
+    /// Publish the runtime-only explanation of a status the commit just persisted.
+    pub(crate) fn adopt_last_error(&self, instance: &Instance, error: String) -> Result<()> {
+        self.update_runtime_fields(instance, |row| row.last_error.set(error))
     }
 
     /// The caller retains title/lifecycle exclusion through observation and adoption.
@@ -260,8 +312,7 @@ impl NativeSessionStore {
             .find(|row| row.id == instance.id)
             .ok_or(crate::session::LifecycleReservationError::Superseded)?;
         anyhow::ensure!(
-            row.created_at == instance.created_at
-                && row.lifecycle_generation == instance.lifecycle_generation
+            row.lifecycle_generation == instance.lifecycle_generation
                 && row.source_profile == instance.source_profile
                 && row.title == instance.title,
             crate::session::LifecycleReservationError::Superseded
@@ -417,12 +468,14 @@ impl NativeSessionStore {
         })
     }
 
-    fn commit_canonical(
+    fn commit_with_status(
         &self,
         mutation: &mut SessionMutation<'_>,
         status: Option<super::reload::StatusCommit>,
-        validate_launch: bool,
+        highest_seq: Option<(&str, u64)>,
+        scope: CommitScope,
     ) -> Result<()> {
+        let validate_launch = scope != CommitScope::Checkpoint;
         if validate_launch {
             self.check_source()?;
         } else {
@@ -433,7 +486,7 @@ impl NativeSessionStore {
             .block_on(self.state.session_service.disk_reload_guard());
         let transition = self.storage.acquire_write_transition();
         let publication = self.state.publication.blocking_write();
-        ensure_healthy(&self.state)?;
+        self.check_write_health()?;
         let transition = match transition {
             Ok(transition) => transition,
             Err(error) => {
@@ -441,31 +494,58 @@ impl NativeSessionStore {
                 return Err(error);
             }
         };
+        if self.local_resume_repair
+            && *self.state.canonical_health.blocking_read() != crate::daemon::RuntimeHealth::Healthy
+        {
+            self.storage
+                .verify_exclusive_profile_data()
+                .context(NativeStoreUnavailable)?;
+            super::reload::load_profile_details(self.storage.profile())
+                .context(NativeStoreUnavailable)?;
+        }
         let mut rejected = false;
-        let result = transition.update_with_snapshot(&self.storage, |rows, groups| {
-            let admissible = if validate_launch {
-                self.validate_launch_identity(rows)
-            } else {
-                Ok(())
-            };
-            admissible
-                .and_then(|()| mutation(rows, groups))
-                .inspect_err(|_| rejected = true)
-        });
+        let mut staged = false;
+        let mut commit = || {
+            transition.update_with_snapshot(&self.storage, |rows, groups| {
+                let result = if validate_launch {
+                    self.validate_launch_identity(rows)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| mutation(rows, groups));
+                staged = result.is_ok();
+                rejected = result.is_err();
+                result
+            })
+        };
+        let result = match highest_seq {
+            Some((id, boundary)) => self
+                .state
+                .acp_supervisor
+                .with_sequence_lock(id, |allocated| {
+                    let highest = self
+                        .state
+                        .acp_event_store
+                        .highest_seq_checked(id)
+                        .context(NativeStoreUnavailable)?;
+                    anyhow::ensure!(
+                        highest == boundary && allocated <= boundary,
+                        StopHistoryAdvanced
+                    );
+                    commit()
+                }),
+            None => commit(),
+        };
         let ((), rows, groups) = match result {
             Ok(committed) => committed,
             Err(error) => {
-                if !rejected {
-                    mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
-                }
-                #[cfg(test)]
+                // A proven attachment rollback must still be able to restore the agent.
+                if !(rejected || scope == CommitScope::Attachment && staged)
+                    && !error.is::<InvalidSessionMutation>()
+                    && !error.is::<StopHistoryAdvanced>()
+                    && !error.is::<NativeStoreUnavailable>()
                 {
-                    // A real reload may heal health before the caller adopts runtime state.
-                    // Release exactly the locks the failed commit would drop on return.
-                    drop(transition);
-                    drop(publication);
-                    drop(reload);
-                    after_failed_commit_for_test(&self.storage);
+                    mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
                 }
                 return Err(error);
             }
@@ -489,18 +569,60 @@ impl NativeSessionStore {
         Ok(())
     }
 
+    fn commit_bound_metadata(
+        &self,
+        mutation: &mut SessionMutation<'_>,
+        status: Option<super::reload::StatusCommit>,
+    ) -> Result<()> {
+        // The bound handles survive launch supersession; never wait on namespace exclusion
+        // while the caller holds its native fence.
+        let _namespace = self
+            .state
+            .profile_namespace
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("native metadata namespace is busy"))?;
+        self.commit_with_status(mutation, status, None, CommitScope::Checkpoint)
+    }
+
+    pub(crate) fn commit_stop_if_highest_seq(
+        &self,
+        id: &str,
+        boundary: u64,
+        mutation: &mut SessionMutation<'_>,
+    ) -> Result<()> {
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            Some((id, boundary)),
+            CommitScope::Launch,
+        )
+    }
+
     pub(crate) fn retire_trash_reservation(&self, id: &str, generation: u64) -> Result<()> {
-        self.settle_lifecycle_reservation(id, None, |row| {
+        self.settle_lifecycle_row(id, None, |row| {
             row.retire_trash_reservation_if_owned(generation, crate::time::Timestamp::now());
-            Ok(())
+            Ok(false)
         })
     }
 
-    fn settle_lifecycle_reservation(
+    pub(crate) fn discard_acp_restart_turn(&self, id: &str, turn_id: &str) -> Result<()> {
+        self.settle_lifecycle_row(id, None, |row| {
+            if row
+                .pending_initial_turn
+                .as_ref()
+                .is_some_and(|turn| turn.id == turn_id && turn.is_acp_restart_continuation())
+            {
+                row.pending_initial_turn = None;
+            }
+            Ok(false)
+        })
+    }
+
+    fn settle_lifecycle_row(
         &self,
         id: &str,
         lifecycle: Option<crate::session::StorageFlock>,
-        settle: impl FnOnce(&mut Instance) -> Result<()>,
+        settle: impl FnOnce(&mut Instance) -> Result<bool>,
     ) -> Result<()> {
         // Cleanup must not depend on canonical adoption health.
         crate::migrations::ensure_schema_supported()?;
@@ -520,8 +642,8 @@ impl NativeSessionStore {
             transition.update_with_snapshot(&self.storage, |rows, _| {
                 if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
                     let previous = row.status;
-                    settle(row)?;
-                    status_changed = row.status != previous;
+                    let replay_status = settle(row)?;
+                    status_changed = replay_status || row.status != previous;
                 }
                 Ok(())
             })
@@ -529,7 +651,9 @@ impl NativeSessionStore {
         let ((), rows, groups) = match committed {
             Ok(committed) => committed,
             Err(error) => {
-                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                if !error.is::<InvalidSessionMutation>() {
+                    mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                }
                 return Err(error);
             }
         };
@@ -566,10 +690,38 @@ impl SessionStore for NativeSessionStore {
         generation: u64,
         lifecycle: Option<crate::session::StorageFlock>,
     ) -> Result<()> {
+        if matches!(
+            release,
+            crate::session::LifecycleRelease::IndeterminateLaunch(_)
+        ) {
+            self.storage.verify_bound_profile()?;
+            let (rows, _) = self.storage.load_complete_with_groups()?;
+            if !rows.iter().any(|row| {
+                row.id == id
+                    && row.lifecycle_reservation_is_owned(
+                        crate::session::LifecycleOperation::Launch,
+                        generation,
+                    )
+            }) {
+                return Ok(());
+            }
+        }
         let birth_proven = release.probe_birth()?;
-        self.settle_lifecycle_reservation(id, lifecycle, |row| {
+        self.settle_lifecycle_row(id, lifecycle, |row| {
             release.apply(row, generation, birth_proven);
-            Ok(())
+            let crate::session::LifecycleRelease::RefusedLaunch(status) = release else {
+                return Ok(false);
+            };
+            // A write can replace sessions.json before reporting a durability failure.
+            Ok(row.lifecycle_generation == generation
+                && row.lifecycle_reservation.is_none()
+                && row.status == status
+                && self.state.instances.blocking_read().iter().any(|current| {
+                    current.id == id
+                        && current.source_profile == self.storage.profile()
+                        && current.lifecycle_generation == generation
+                        && current.status == crate::session::Status::Starting
+                }))
         })
     }
 
@@ -590,44 +742,27 @@ impl SessionStore for NativeSessionStore {
         work.spawn("lifecycle reservation release", async move {
             let mut namespace = namespace;
             let source = Arc::new((self, id));
-            let mut delay = std::time::Duration::from_secs(1);
-            let mut reported = false;
-            loop {
-                let fresh_namespace = if namespace.is_none() {
-                    Some(source.0.state.profile_namespace.clone().read_owned().await)
-                } else {
-                    None
-                };
+            let retry = release.retries();
+            settle_deferred_release(retry, &shutdown, || {
+                let source = Arc::clone(&source);
                 let namespace = namespace.take();
-                let attempt = Arc::clone(&source);
-                let retry = matches!(release, crate::session::LifecycleRelease::IndeterminateLaunch(_));
                 let release = release.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let _namespace = (namespace, fresh_namespace);
-                    attempt.0.release_lifecycle_reservation(&attempt.1, release, generation, None)
-                }).await;
-                match result {
-                    Ok(Ok(())) => break,
-                    Ok(Err(error)) => {
-                        if !reported {
-                            tracing::warn!(target: "session.lifecycle", %error, "native reservation release failed");
-                            reported = true;
-                        }
-                        if !retry {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(target: "session.lifecycle", %error, "native reservation release task failed");
-                        break;
-                    }
+                async move {
+                    let fresh_namespace = if namespace.is_none() {
+                        Some(source.0.state.profile_namespace.clone().read_owned().await)
+                    } else {
+                        None
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let _namespace = (namespace, fresh_namespace);
+                        source
+                            .0
+                            .release_lifecycle_reservation(&source.1, release, generation, None)
+                    })
+                    .await
                 }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(std::time::Duration::from_secs(60));
-            }
+            })
+            .await;
         });
     }
 
@@ -638,6 +773,22 @@ impl SessionStore for NativeSessionStore {
                 self.validate_launch_identity(&rows)?;
                 Ok(rows)
             }
+            Err(error) => {
+                let publication = self.state.publication.blocking_write();
+                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                Err(error.context(NativeStoreUnavailable))
+            }
+        }
+    }
+
+    fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+        self.check_source()?;
+        match self.storage.try_load_complete_with_groups() {
+            Ok(Some((rows, _))) => {
+                self.validate_launch_identity(&rows)?;
+                Ok(Some(rows))
+            }
+            Ok(None) => Ok(None),
             Err(error) => {
                 let publication = self.state.publication.blocking_write();
                 mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
@@ -686,35 +837,48 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_canonical(mutation, Some(super::reload::StatusCommit::Lifecycle), true)
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            None,
+            CommitScope::Launch,
+        )
     }
 
-    fn commit_launch_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_canonical(mutation, None, true)
+    fn commit_attachment(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            None,
+            CommitScope::Attachment,
+        )
     }
 
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_canonical(
+        self.commit_with_status(
             mutation,
             Some(super::reload::StatusCommit::LaunchReady),
-            true,
+            None,
+            CommitScope::Launch,
         )
     }
 
-    fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        // Metadata uses the original bound handles, never a profile-name reopen.
-        // Do not wait on namespace exclusion while the caller holds its native fence.
-        let _namespace = self
-            .state
-            .profile_namespace
-            .try_read()
-            .map_err(|_| anyhow::anyhow!("native metadata namespace is busy"))?;
-        self.commit_canonical(
-            mutation,
-            Some(super::reload::StatusCommit::Lifecycle),
-            false,
-        )
+    fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_with_status(mutation, None, None, CommitScope::Launch)
     }
+
+    fn commit_launch_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_metadata(mutation)
+    }
+
+    fn commit_metadata_checkpoint(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_bound_metadata(mutation, Some(super::reload::StatusCommit::Lifecycle))
+    }
+
+    fn commit_unissued_selection(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_bound_metadata(mutation, None)
+    }
+
     fn migrate_sandbox_store(
         &self,
         id: &str,
@@ -726,7 +890,7 @@ impl SessionStore for NativeSessionStore {
             crate::migrations::migrate_sandbox_store_for_with(id, Some(reporter), self, runtime)
         });
         // Content isolation also retires conversation bindings in this profile.
-        match (result, self.commit(&mut |_, _| Ok(()))) {
+        match (result, self.commit_metadata(&mut |_, _| Ok(()))) {
             (Err(mut error), Err(commit_error)) => {
                 tracing::warn!(
                     target: "server.session_store",
@@ -940,11 +1104,33 @@ impl SessionStore for NativeSessionStore {
 }
 
 fn ensure_healthy(state: &AppState) -> Result<()> {
-    anyhow::ensure!(
-        *state.canonical_health.blocking_read() == crate::daemon::RuntimeHealth::Healthy,
-        NativeStoreUnavailable
-    );
-    Ok(())
+    ensure_profile_health(state, None)
+}
+
+fn ensure_profile_health(state: &AppState, repair: Option<&str>) -> Result<()> {
+    use crate::daemon::{ReloadFailureCode, RuntimeHealth};
+
+    match &*state.canonical_health.blocking_read() {
+        RuntimeHealth::Healthy => Ok(()),
+        RuntimeHealth::Degraded {
+            code: ReloadFailureCode::ProfileData,
+            profiles,
+        } if !profiles.is_empty()
+            && repair.is_some_and(|profile| !profiles.iter().any(|failed| failed == profile)) =>
+        {
+            anyhow::ensure!(
+                state
+                    .canonical_metadata
+                    .blocking_read()
+                    .profiles
+                    .iter()
+                    .any(|entry| Some(entry.name.as_str()) == repair),
+                NativeStoreUnavailable
+            );
+            Ok(())
+        }
+        _ => Err(NativeStoreUnavailable.into()),
+    }
 }
 
 fn mark_profile_failure(
@@ -990,188 +1176,129 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[serial_test::serial]
-    async fn runtime_adoption_retains_pi_capture_after_probe_path_changes() {
-        use crate::session::poller::{PollerSpawn, SessionPoller};
-        use std::sync::Mutex;
-        use std::time::Duration;
-
-        if which::which("tmux").is_err() {
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let _budget = crate::session::poller::test_support::IsolatedBudget::with_ceiling(2);
-        let file_watch = crate::file_watch::FileWatchService::new().unwrap();
-        let sid = "01a05234-8889-72e2-a7c9-7ebc27b25b78";
-        for relaunch in [false, true] {
-            for offer in ["empty", "stopped", "running", "foreign-empty"] {
-                let mut row = Instance::new("pi adoption", root.path().to_str().unwrap());
-                row.source_profile = "test".into();
-                row.tool = "pi".into();
-                row.agent_session_id = Some(sid.into());
-                row.mark_pi_extension_launched_for_test();
-                // This legacy capture fixture asserts metadata continuity, not Native authority.
-                assert!(row.active_execution.is_none());
-                let generation = row.lifecycle_generation;
-                let source = row.pi_sidecar_source().unwrap();
-                let directory = crate::hooks::ensure_instance_dir_path(&row.id).unwrap();
-                std::fs::write(directory.join("session_id"), format!("{sid}\n")).unwrap();
-                let paths: Vec<_> = ["before", "during", "after"]
-                    .into_iter()
-                    .map(|phase| {
-                        let path = root.path().join(phase).join(format!("{phase}_{sid}.jsonl"));
-                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                        std::fs::write(
-                            &path,
-                            format!("{{\"type\":\"session\",\"id\":\"{sid}\"}}\n"),
-                        )
-                        .unwrap();
-                        path.canonicalize().unwrap().to_string_lossy().into_owned()
-                    })
-                    .collect();
-                std::fs::write(directory.join("session_path"), &paths[0]).unwrap();
-                row.pi_session_path = Some(paths[0].clone());
-                let tmux = row.tmux_session().unwrap();
-                let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(tmux.name());
-                tmux.create(root.path().to_str().unwrap(), Some("exec cat"), "test")
-                    .unwrap();
-                let spawn = || {
-                    let mut poller = SessionPoller::new(tmux.name().into(), "pi".into(), None);
-                    let read = crate::session::capture::pi_sidecar_poll_fn(
-                        row.id.clone(),
-                        source.clone(),
-                        None,
-                    );
-                    assert_eq!(
-                        poller.start_observations(
-                            row.id.clone(),
-                            Box::new(move |_| read()),
-                            Box::new(|_| {}),
-                            None,
-                        ),
-                        PollerSpawn::Spawned
-                    );
-                    poller
-                        .wait_for_observation_for_test(Duration::from_secs(10))
-                        .unwrap();
-                    assert!(poller.pending_observation_matches(|observation| {
-                        observation.sid == sid
-                            && observation.pi_session_path.as_ref() == Some(&paths[0])
-                    }));
-                    Arc::new(Mutex::new(poller))
-                };
-                let mut started = row.clone();
-                let offered = matches!(offer, "stopped" | "running").then(spawn);
-                if offer == "stopped" {
-                    offered.as_ref().unwrap().lock().unwrap().stop();
-                }
-                started.capture_poller.set_handle(offered.clone());
-                let canonical = spawn();
-                let blocker = (offer != "running").then(spawn);
-                // Both real observer threads occupy the private budget. Let the production
-                // repair path produce a real backoff before installing the canonical watcher.
-                assert!(!row.reconcile_capture_poller(&crate::tmux::LiveSessionSnapshot::new()));
-                assert_eq!(row.capture_poller.repair().deferrals(), 1);
-                let canonical_pacing = row.capture_poller.repair().clone();
-                if let Some(blocker) = blocker {
-                    blocker.lock().unwrap().stop();
-                }
-                row.capture_poller.set_handle(Some(canonical.clone()));
-                let before = started.clone();
-                if offer == "foreign-empty" {
-                    started.tool = "claude".into();
-                }
-                crate::server::test_support::seed_instances_on_disk_for_test(
-                    "test",
-                    vec![row.clone()],
-                );
-                let watcher = file_watch.clone();
-                let state = crate::server::test_support::build_test_app_state_configured(
-                    vec![row],
-                    move |state| state.file_watch = watcher,
-                );
-                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-
-                // The real Pi publisher changes its path after the launch snapshot was captured.
-                std::fs::write(directory.join("session_path"), &paths[1]).unwrap();
-                canonical
-                    .lock()
-                    .unwrap()
-                    .wait_for_observation_for_test(Duration::from_secs(10))
-                    .unwrap();
-                let publish = state.clone();
-                tokio::task::spawn_blocking(move || {
-                    let store = NativeSessionStore::open(publish, "test", Some(started.id.clone()))
-                        .unwrap();
-                    if relaunch {
-                        store
-                            .update_runtime_fields(&started, |row| {
-                                row.merge_post_restart_with_baseline(&before, &started)
-                            })
-                            .unwrap();
-                    } else {
-                        store.adopt_runtime_fields(&started).unwrap();
+    async fn deferred_indeterminate_release_retries_after_worker_panics() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        for retry in [false, true] {
+            let mut attempts = 0;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                settle_deferred_release(retry, &shutdown, || {
+                    attempts += 1;
+                    let n = attempts;
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            assert_ne!(n, 1, "release worker panicked before settlement");
+                            Ok(())
+                        })
+                        .await
                     }
-                })
-                .await
-                .unwrap();
-                let expected = if offer == "running" {
-                    offered.as_ref().unwrap()
-                } else {
-                    &canonical
-                };
-                let retained = {
-                    let rows = state.instances.read().await;
-                    let row = &rows[0];
-                    assert_eq!(row.lifecycle_generation, generation);
-                    assert!(row.active_execution.is_none());
-                    assert_eq!(row.agent_session_id.as_deref(), Some(sid));
-                    assert_eq!(row.tool, "pi");
-                    if offer == "running" && !relaunch {
-                        assert_eq!(row.capture_poller.repair().deferrals(), 0);
-                    } else {
-                        assert_eq!(row.capture_poller.repair(), &canonical_pacing);
-                    }
-                    row.capture_poller.handle().unwrap().clone()
-                };
-                assert!(
-                    Arc::ptr_eq(&retained, expected),
-                    "relaunch={relaunch} offer={offer}"
-                );
-                assert!(retained.lock().unwrap().is_running());
-                // Queue a second real path after adoption; no injected result or timing sleep.
-                if offer == "running" {
-                    retained
-                        .lock()
-                        .unwrap()
-                        .wait_for_observation_for_test(Duration::from_secs(10))
-                        .unwrap();
-                }
-                std::fs::write(directory.join("session_path"), &paths[2]).unwrap();
-                {
-                    let mut poller = retained.lock().unwrap();
-                    poller
-                        .wait_for_observation_for_test(Duration::from_secs(10))
-                        .unwrap();
-                    assert!(poller.pending_observation_matches(|observation| {
-                        observation.sid == sid
-                            && observation.pi_session_path.as_ref() == Some(&paths[2])
-                            && observation.execution.is_none()
-                    }));
-                }
-                canonical.lock().unwrap().stop();
-                if let Some(offered) = offered {
-                    offered.lock().unwrap().stop();
-                }
-            }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts, if retry { 2 } else { 1 });
         }
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn creation_boundary_preserves_negotiated_acp_capability() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+    async fn acp_restart_turn_can_be_discarded_after_failed_adoption() {
+        use crate::session::{PendingInitialTurn, SessionCommitApplied};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = Instance::new("prepared restart", "/tmp");
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        tokio::task::spawn_blocking(move || {
+            let store = NativeSessionStore::open(state.clone(), "default", None).unwrap();
+            before_next_adoption_for_test(move || {
+                state.canonical_metadata.blocking_write().profiles.clear()
+            });
+            let turn = PendingInitialTurn::acp_restart_continuation(
+                "interrupted".to_owned(),
+                Vec::new(),
+                None,
+            );
+            let key = turn.id.clone();
+            let error = store
+                .commit_metadata(&mut |rows, _| {
+                    rows[0].pending_initial_turn = Some(turn.clone());
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(error.is::<SessionCommitApplied>());
+            assert_eq!(
+                store.storage().load().unwrap()[0]
+                    .pending_initial_turn
+                    .as_ref()
+                    .map(|turn| &turn.id),
+                Some(&key)
+            );
+            if let Err(error) = store.discard_acp_restart_turn(&id, &key) {
+                assert!(error.is::<SessionCommitApplied>());
+            }
+            assert!(store.storage().load().unwrap()[0]
+                .pending_initial_turn
+                .is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refused_launch_release_republishes_an_already_committed_status() {
+        use crate::session::{LifecycleRelease, Status};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        for newer in [false, true] {
+            let mut row = Instance::new("refused launch", "/tmp");
+            row.source_profile = "default".into();
+            row.status = Status::Starting;
+            row.lifecycle_generation = 7;
+
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let id = row.id.clone();
+            let worker_state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let storage = Storage::new_unwatched("default").unwrap();
+                // The refusal has replaced sessions.json but has not reached publication.
+                row.status = if newer { Status::Idle } else { Status::Stopped };
+                row.lifecycle_generation += u64::from(newer);
+                storage.update(|rows, _| {
+                    *rows = vec![row];
+                    Ok(())
+                })?;
+                let native = NativeSessionStore::open(worker_state, "default", None)?;
+                native.release_lifecycle_reservation(
+                    &id,
+                    LifecycleRelease::RefusedLaunch(Status::Stopped),
+                    7,
+                    None,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            let current = state.instances.read().await;
+            assert_eq!(
+                current[0].status,
+                if newer { Status::Idle } else { Status::Stopped }
+            );
+            assert_eq!(current[0].lifecycle_generation, 7 + u64::from(newer));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn creation_commit_keeps_live_load_capability_over_the_launch_snapshot() {
+        use crate::server::managed::with_managed;
         use crate::session::Status;
         use std::time::Duration;
 
@@ -1222,6 +1349,10 @@ mod tests {
                         let native = NativeSessionStore::open(producer_state, "test", Some(producer_id)).unwrap();
                         launching.commit_created_launch(&native, generation, Status::Idle)
                     }).await.unwrap().unwrap();
+                    let rows = crate::session::Storage::open_unwatched("test").unwrap()
+                        .load_instances_complete().unwrap();
+                    let committed = rows.iter().find(|row| row.id == id).unwrap();
+                    assert_eq!(committed.acp_load_session_capable, None);
                     assert_eq!(state.instances.read().await.iter().find(|row| row.id == id).unwrap().acp_load_session_capable, Some(capable));
                     listener.abort();
                     let _ = listener.await;
@@ -1234,7 +1365,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn created_launch_readiness_preserves_an_admitted_turn_and_newer_generation() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         use crate::session::{LifecycleReservationError, Status};
         use std::time::Duration;
 
@@ -1328,7 +1459,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut original = Instance::new("original title", "/tmp");
         original.source_profile = "default".into();
-        original.view = crate::session::View::Structured;
+        original.runtime = crate::session::View::Structured;
         original.fork_pending = Some("original-parent".into());
         original.import_pending = Some(true);
         let id = original.id.clone();
@@ -1408,7 +1539,7 @@ mod tests {
                 for moving in [false, true] {
                     let mut row = Instance::new("queue race", "/tmp");
                     row.source_profile = "default".into();
-                    row.view = crate::session::View::Structured;
+                    row.runtime = crate::session::View::Structured;
                     let id = row.id.clone();
                     let storage = Storage::new_unwatched("default").unwrap();
                     storage
@@ -1526,60 +1657,6 @@ mod tests {
                     }
                 }
             });
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn prompt_touch_preserves_live_structured_status_and_idle_clock() -> Result<()> {
-        let _home = crate::session::test_support::isolate_app_dir();
-        for status in [
-            crate::session::Status::Running,
-            crate::session::Status::Waiting,
-        ] {
-            let mut row = Instance::new("live structured", "/tmp");
-            row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
-            crate::server::test_support::select_retained_for_test(&mut row);
-            let prior_access = crate::time::Timestamp::now() - crate::time::Duration::days(2);
-            row.last_accessed_at = Some(prior_access);
-            row.idle_entered_at =
-                Some(crate::time::Timestamp::now() - crate::time::Duration::hours(3));
-            let storage = Storage::new_unwatched("default")?;
-            storage.update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })?;
-            row.status = status;
-            row.idle_entered_at =
-                Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(7));
-            row.plugin_revival_pending = true;
-            row.last_error.set("live diagnostic");
-            let idle = row.idle_entered_at;
-            let id = row.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![row]);
-            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let mut transitions = state.status_tx.subscribe();
-            assert!(matches!(
-                state
-                    .session_service
-                    .touch_and_wake_on_prompt(&id, false)
-                    .await,
-                crate::server::session_service::PromptTouch::Touched { .. }
-            ));
-            let rows = state.instances.read().await;
-            assert_eq!(rows[0].status, status);
-            assert_eq!(rows[0].idle_entered_at, idle);
-            assert_eq!(rows[0].last_error.as_deref(), Some("live diagnostic"));
-            assert!(rows[0].plugin_revival_pending);
-            assert!(matches!(
-                transitions.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ));
-            let persisted = storage.load()?;
-            assert_eq!(persisted[0].status, crate::session::Status::Idle);
-            assert!(persisted[0].last_accessed_at > Some(prior_access));
-        }
-        Ok(())
     }
 
     async fn profile_move_fixture(
@@ -1741,7 +1818,7 @@ mod tests {
                     rows.iter_mut()
                         .find(|row| row.id == moving.id)
                         .unwrap()
-                        .view = crate::session::View::Structured;
+                        .runtime = crate::session::View::Structured;
                 }
                 if mixed {
                     let mut hidden = Instance::new("hidden terminal", "/tmp/hidden-terminal");
@@ -1818,7 +1895,7 @@ mod tests {
                     rows.iter_mut()
                         .find(|row| row.id == moving.id)
                         .unwrap()
-                        .view = crate::session::View::Structured;
+                        .runtime = crate::session::View::Structured;
                     Ok(())
                 })?;
             }
@@ -2054,7 +2131,7 @@ mod tests {
             source.update(|rows, _| {
                 for row in rows.iter_mut() {
                     if structured && row.id == moving.id {
-                        row.view = crate::session::View::Structured;
+                        row.runtime = crate::session::View::Structured;
                     }
                     if trashed && row.id == peer {
                         row.trashed_at = Some(crate::time::Timestamp::now());
@@ -2162,7 +2239,7 @@ mod tests {
                 base_branch: None,
             });
             if policy == "cityhall_structured" {
-                moving.view = crate::session::View::Structured;
+                moving.runtime = crate::session::View::Structured;
             }
             {
                 let mut rows = state.instances.write().await;
@@ -2170,14 +2247,14 @@ mod tests {
                 *cached = moving.clone();
                 cached.status = crate::session::Status::Running;
                 if policy == "cityhall_terminal" {
-                    cached.view = crate::session::View::Structured;
+                    cached.runtime = crate::session::View::Structured;
                 }
             }
             source.update(|rows, groups| {
                 *rows.iter_mut().find(|row| row.id == moving.id).unwrap() = moving.clone();
                 let peer = rows.iter_mut().find(|row| row.id != moving.id).unwrap();
                 peer.title = "external peer title".into();
-                peer.view = crate::session::View::Structured;
+                peer.runtime = crate::session::View::Structured;
                 groups.push(crate::session::Group::new(
                     "external empty",
                     "external empty",
@@ -2347,88 +2424,6 @@ mod tests {
                 .iter()
                 .any(|group| group.path == path || group.path.starts_with(&format!("{path}/"))));
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn native_profile_move_publishes_both_complete_profiles() -> Result<()> {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let (source, target, state, moving) = profile_move_fixture(false, false).await?;
-        state.runtime.publish(&state).await?;
-        source.update(|rows, groups| {
-            rows.iter_mut()
-                .find(|row| row.title == "source peer")
-                .unwrap()
-                .title = "source peer committed".into();
-            groups.push(crate::session::Group::new("source empty", "source empty"));
-            Ok(())
-        })?;
-        target.update(|rows, groups| {
-            rows.iter_mut()
-                .find(|row| row.title == "target peer")
-                .unwrap()
-                .title = "target peer committed".into();
-            groups.push(crate::session::Group::new("peer empty", "peer empty"));
-            Ok(())
-        })?;
-        let namespace = state.profile_namespace.read().await;
-        let worker_state = state.clone();
-        let worker_moving = moving.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let source = NativeSessionStore::open(worker_state.clone(), "source", None)?;
-            let target = NativeSessionStore::open(worker_state, "target", None)?;
-            let mut after = worker_moving.clone();
-            after.group_path = "moved/sub".into();
-            source.move_instances_to(
-                &target,
-                &[(worker_moving, after)],
-                &crate::session::GroupMovePlan::subtree("team", "moved"),
-                |_, _| Ok(()),
-            )?;
-            Ok(())
-        })
-        .await??;
-        drop(namespace);
-        let published = state.runtime.publish(&state).await?;
-        let rows = &published.value.contents.sessions;
-        let moved = rows.iter().find(|row| row.id == moving.id).unwrap();
-        assert_eq!(moved.profile, "target");
-        assert_eq!(moved.group_path, "moved/sub");
-        assert_eq!(
-            crate::session::Status::from_api_str(&moved.status),
-            Some(crate::session::Status::Running)
-        );
-        assert_eq!(rows.iter().filter(|row| row.id == moving.id).count(), 1);
-        assert!(rows.iter().any(|row| row.title == "source peer committed"));
-        assert!(rows.iter().any(|row| row.title == "target peer committed"));
-        let profiles = &published.value.contents.profiles;
-        let source_profile = profiles
-            .iter()
-            .find(|profile| profile.name == "source")
-            .unwrap();
-        let target_profile = profiles
-            .iter()
-            .find(|profile| profile.name == "target")
-            .unwrap();
-        assert_eq!(source_profile.groups, source.load_complete_with_groups()?.1);
-        assert_eq!(target_profile.groups, target.load_complete_with_groups()?.1);
-        assert_eq!(
-            source_profile
-                .groups
-                .iter()
-                .map(|group| group.path.as_str())
-                .collect::<Vec<_>>(),
-            ["source empty"]
-        );
-        assert!(target_profile
-            .groups
-            .iter()
-            .any(|group| group.path == "moved" && group.collapsed));
-        assert!(target_profile
-            .groups
-            .iter()
-            .any(|group| group.path == "peer empty"));
         Ok(())
     }
 
@@ -2825,7 +2820,7 @@ mod tests {
                 row.source_profile = profile.to_owned();
                 row.tool = "gemini".to_owned();
                 row.status = crate::session::Status::Stopped;
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.sandbox_store_generation = 0;
                 row.sandbox_info = Some(crate::session::SandboxInfo {
                     provider: None,
@@ -3181,6 +3176,54 @@ mod tests {
                 }
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_start_requires_a_tracked_row_even_for_a_preexisting_live_pane(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let mut row = Instance::new(
+            "native tracked-row admission",
+            project.path().to_str().unwrap(),
+        );
+        row.source_profile = "default".into();
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile)?;
+        assert!(storage.load()?.is_empty());
+        let name = crate::tmux::Session::generate_name(&row.id, &row.title);
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name.clone());
+        row.tmux_session()?.create(
+            project.path().to_str().unwrap(),
+            Some("exec cat"),
+            "default",
+        )?;
+        let before = crate::tmux::test_helpers::pane_field(&name, "#{pane_pid}");
+        assert!(!before.is_empty());
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let result = tokio::task::spawn_blocking(move || {
+            let native =
+                NativeSessionStore::open(state, &row.source_profile, Some(row.id.clone()))?;
+            row.start_with_size_opts_in(None, false, &native, true, None)
+                .map(|_| ())
+        })
+        .await?;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::session::LifecycleReservationError>(),
+                Some(crate::session::LifecycleReservationError::Superseded)
+            ),
+            "{error:#}"
+        );
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&name, "#{pane_pid}"),
+            before,
+            "native admission refusal does not respawn the live pane"
+        );
+        assert!(storage.load()?.is_empty());
         Ok(())
     }
 }

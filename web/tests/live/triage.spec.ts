@@ -241,7 +241,7 @@ test("ignore keeps a managed row live, unignore restores it, and take ownership 
   const [parent] = await listSessions(serve.baseUrl);
   const added = spawnSync(
     resolveAoeBinary(),
-    ["add", join(serve.home, "project"), "-t", childTitle, "-c", "claude", "-P", parent!.id],
+    ["add", join(serve.home, "project"), "-t", childTitle, "-c", "fake-agent", "-P", parent!.id],
     { env: serve.env },
   );
   expect(added.status, added.stderr?.toString()).toBe(0);

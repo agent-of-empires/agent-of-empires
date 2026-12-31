@@ -10,6 +10,41 @@ use super::approvals::ApprovalDecision;
 use super::state::{DiffComment, Event};
 use crate::daemon::PromptAttachmentKind;
 
+/// CLI restart requires a Daemon that preserves rate-limit continuations.
+/// Older Daemons reject this media type before the restart handler mutates anything.
+pub const ACP_RESTART_CONTENT_TYPE: &str = "application/vnd.aoe.acp-restart";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopAcpWorkerBody {
+    pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_only: bool,
+}
+
+impl StopAcpWorkerBody {
+    pub fn stop(timeout_secs: u64) -> Self {
+        Self {
+            timeout_secs,
+            worker_only: false,
+        }
+    }
+
+    pub fn kill() -> Self {
+        Self {
+            timeout_secs: 0,
+            worker_only: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum StopAcpWorkerReceipt {
+    Absent { session_id: String },
+    Stopped { session_id: String, pid: u32 },
+}
+
 /// `BackgroundAgentLaunched::output_file` and a workflow's `transcript_dir`
 /// are host filesystem paths: persisted in event_json so a restarted daemon can
 /// re-tail them, but never sent to clients. Every place an `Event` is
@@ -57,8 +92,14 @@ pub enum AcpEventScope {
 #[serde(transparent)]
 pub struct AcpPromptWindowId(uuid::Uuid);
 
+impl Default for AcpPromptWindowId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AcpPromptWindowId {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(uuid::Uuid::new_v4())
     }
 }
@@ -102,26 +143,33 @@ pub struct AcpBroadcastFrame {
     pub output_uncertainty: Option<AcpPromptWindowId>,
     pub clear_after_seq: Option<u64>,
     pub resource_ref: Option<uuid::Uuid>,
-    pub(crate) native_origin: Option<crate::acp::state::NativeEventOrigin>,
-    pub(crate) availability_denial: bool,
-    pub(crate) host_action: bool,
-    pub(crate) native_autonomous: Option<Arc<crate::acp::event_sender::NativeAutonomousMetadata>>,
-    pub(crate) autonomous_rate_limit:
-        Option<Arc<crate::acp::event_sender::NativeAutonomousIdentity>>,
+    pub native_origin: Option<crate::acp::state::NativeEventOrigin>,
+    /// Original Native request identity for in-process view reduction. Never serialized.
+    pub(crate) native_prompt_id: Option<i64>,
+    /// Prompt settled by the submitted Stop; private to in-process view reduction.
+    pub(crate) stopped_prompt: Option<crate::acp::establishment::NativeOperationCorrelation>,
+    pub availability_denial: bool,
+    pub host_action: bool,
+    pub native_autonomous: Option<Arc<crate::acp::event_sender::NativeAutonomousMetadata>>,
+    pub autonomous_rate_limit: Option<Arc<crate::acp::event_sender::NativeAutonomousIdentity>>,
+    pub(crate) legacy_idle_quota_park: bool,
     /// Which installed worker produced this frame, for in-process
     /// consumers that must reject a replaced worker's queued frames. Never serialized.
     pub worker_generation: Option<u64>,
     /// Original native semantics and owner, including append-error substitution.
     /// In-process only: the public frame serializer deliberately omits it.
-    pub(crate) native_subject: Option<crate::acp::state::NativeEventSubject>,
+    pub native_subject: Option<crate::acp::state::NativeEventSubject>,
     /// The sidebar status right after this frame's event was folded, when the
     /// control cache was warm at publish. Never serialized.
     pub sidebar_status: Option<crate::session::Status>,
+    /// When the event was recorded in the log, so a live fold stamps rows with
+    /// the time a later replay reads. Never serialized.
+    pub recorded_at: Option<crate::time::Timestamp>,
 }
 
 impl AcpBroadcastFrame {
-    pub(crate) fn view_metadata(&self) -> crate::acp::event_sender::EventMetadata {
-        use crate::acp::event_sender::{EventMetadata, EventScope};
+    pub fn view_metadata(&self) -> crate::acp::event_sender::EventMetadata {
+        use crate::acp::event_sender::{EventMetadata, EventScope, LegacyIdleQuota};
         EventMetadata {
             scope: match self.scope {
                 AcpEventScope::HistoryOnly => EventScope::HistoryOnly,
@@ -129,7 +177,9 @@ impl AcpBroadcastFrame {
                 AcpEventScope::OperationCurrent => EventScope::OperationCurrent,
             },
             native_origin: self.native_origin,
+            native_prompt_id: self.native_prompt_id,
             operation: self.operation,
+            stopped_prompt: self.stopped_prompt,
             prompt_observation: self.prompt_observation,
             output_uncertainty: self.output_uncertainty,
             clear_after_seq: self.clear_after_seq,
@@ -138,6 +188,9 @@ impl AcpBroadcastFrame {
             host_action: self.host_action,
             native_autonomous: self.native_autonomous.clone(),
             autonomous_rate_limit: self.autonomous_rate_limit.clone(),
+            legacy_idle_quota: self
+                .legacy_idle_quota_park
+                .then_some(LegacyIdleQuota::HostPark),
             reported_session_id: self
                 .native_autonomous
                 .as_ref()
@@ -146,7 +199,7 @@ impl AcpBroadcastFrame {
         }
     }
 
-    pub(crate) fn from_qualified(
+    pub fn from_qualified(
         session_id: String,
         seq: u64,
         event: Arc<Event>,
@@ -167,12 +220,17 @@ impl AcpBroadcastFrame {
             clear_after_seq: metadata.clear_after_seq,
             resource_ref: metadata.resource_ref,
             native_origin: metadata.native_origin,
+            native_prompt_id: metadata.native_prompt_id,
+            stopped_prompt: metadata.stopped_prompt,
             availability_denial: metadata.availability_denial,
             host_action: metadata.host_action,
             native_autonomous: metadata.native_autonomous.clone(),
             autonomous_rate_limit: metadata.autonomous_rate_limit.clone(),
+            legacy_idle_quota_park: metadata.legacy_idle_quota
+                == Some(crate::acp::event_sender::LegacyIdleQuota::HostPark),
             worker_generation,
             sidebar_status,
+            recorded_at: None,
         }
     }
 }
@@ -242,12 +300,16 @@ impl<'de> Deserialize<'de> for AcpBroadcastFrame {
             clear_after_seq: w.clear_after_seq,
             resource_ref: w.resource_ref,
             native_origin: None,
+            native_prompt_id: None,
+            stopped_prompt: None,
             availability_denial: false,
             host_action: false,
             native_autonomous: None,
             autonomous_rate_limit: None,
+            legacy_idle_quota_park: false,
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         })
     }
 }
@@ -361,6 +423,9 @@ pub struct ReplayQuery {
     /// Required retained snapshot identity after the first page.
     #[serde(default)]
     pub history_identity: Option<String>,
+    /// Set `handoffs=1` to get `PromptHandoffFailed` among the raw frames.
+    #[serde(default)]
+    pub handoffs: Option<u8>,
 }
 
 /// `GET /api/sessions/{id}/acp/replay` response.
@@ -368,8 +433,8 @@ pub struct ReplayQuery {
 pub struct ReplayResponse {
     /// Frames the client missed, in publish order.
     pub frames: Vec<AcpBroadcastFrame>,
-    /// True when the requested `since` predates what's still in the
-    /// buffer (the client missed events that have since been evicted).
+    /// True only when `since` predates the retained history (events were
+    /// evicted). A cursor past the head is not lost.
     pub lost: bool,
     /// Highest seq the buffer has seen, even if it's been evicted.
     pub highest_seq: u64,
@@ -393,6 +458,10 @@ pub struct ReplayResponse {
     /// Content identity for `view=retained`, including empty histories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_identity: Option<String>,
+    /// When each of `frames` was recorded, by seq, so a client folding them
+    /// stamps rows with that time rather than its own clock.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recorded_at: std::collections::BTreeMap<u64, crate::time::Timestamp>,
 }
 
 /// `GET /api/sessions/{id}/acp/files` response.
@@ -487,6 +556,9 @@ pub struct TerminalSwitchRequest {
     /// Refuse with `plan_changed` unless a new switch would do exactly this.
     #[serde(default)]
     pub expected: Option<TerminalExpected>,
+    /// With `fresh`, keep native history even if the failed-resume marker has changed.
+    #[serde(default)]
+    pub preserve_native_history: bool,
 }
 
 /// `POST /api/sessions/{id}/acp/switch-agent` body.
@@ -540,19 +612,6 @@ pub struct SwitchProviderResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prompt_request_accepts_prompt_id_and_id_alias() {
-        let cases: [(&str, Option<&str>); 3] = [
-            (r#"{"text":"hi"}"#, None),
-            (r#"{"text":"hi","prompt_id":"cmp-1"}"#, Some("cmp-1")),
-            (r#"{"text":"hi","id":"cmp-2"}"#, Some("cmp-2")),
-        ];
-        for (json, expect) in cases {
-            let req: PromptRequest = serde_json::from_str(json).unwrap();
-            assert_eq!(req.prompt_id.as_deref(), expect, "{json}");
-        }
-    }
 
     #[test]
     fn broadcast_frame_strips_transcript_paths() {

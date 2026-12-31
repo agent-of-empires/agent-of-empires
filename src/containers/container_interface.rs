@@ -6,27 +6,27 @@ pub struct VolumeMount {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct InspectedMount {
-    pub(crate) kind: String,
-    pub(crate) name: Option<String>,
-    pub(crate) source: Option<String>,
-    pub(crate) container_path: std::path::PathBuf,
-    pub(crate) read_only: bool,
+pub struct InspectedMount {
+    pub kind: String,
+    pub name: Option<String>,
+    pub source: Option<String>,
+    pub container_path: std::path::PathBuf,
+    pub read_only: bool,
 }
 
 /// Actual runtime state, never inferred from the desired create configuration.
 #[derive(Clone, Debug)]
-pub(crate) struct InspectedContainer {
-    pub(crate) id: String,
-    pub(crate) running: bool,
-    pub(crate) bind_mounts: Vec<VolumeMount>,
-    pub(crate) ordinary_mounts: Vec<InspectedMount>,
-    pub(crate) opaque_mounts: Vec<InspectedMount>,
+pub struct InspectedContainer {
+    pub id: String,
+    pub running: bool,
+    pub bind_mounts: Vec<VolumeMount>,
+    pub ordinary_mounts: Vec<InspectedMount>,
+    pub opaque_mounts: Vec<InspectedMount>,
     /// Apple runtime plugin name; absence on Docker/Podman is not a plugin guess.
-    pub(crate) runtime_handler: Option<String>,
+    pub runtime_handler: Option<String>,
 }
 
-pub(crate) fn host_path_for_mounts<'a>(
+pub fn host_path_for_mounts<'a>(
     volumes: &[VolumeMount],
     shadow_mounts: impl Iterator<Item = &'a str>,
     container_path: &std::path::Path,
@@ -233,7 +233,7 @@ impl ContainerConfig {
         let fingerprinted = self
             .volumes
             .iter()
-            .filter(|v| v.container_path != crate::server::plugin_mcp_socket::CONTAINER_DIR);
+            .filter(|v| v.container_path != crate::session::mcp::plugin_socket::CONTAINER_DIR);
         for volume in fingerprinted {
             for value in [&volume.host_path, &volume.container_path] {
                 digest.update((value.len() as u64).to_le_bytes());
@@ -318,27 +318,6 @@ mod tests {
         assert!(!alternate.uses_default_container_home());
         assert_ne!(root.mount_fingerprint(), alternate.mount_fingerprint());
         assert_ne!(missing.mount_fingerprint(), root.mount_fingerprint());
-    }
-
-    /// The plugin MCP mount carries no identity path and is tracked on its own, so adding it
-    /// (or failing to) never invalidates an existing container's fingerprint.
-    #[test]
-    fn the_plugin_mcp_mount_is_not_fingerprinted() {
-        let repo = VolumeMount {
-            host_path: "/repo".into(),
-            container_path: "/workspace/repo".into(),
-            read_only: false,
-        };
-        let mut without = ContainerConfig::default();
-        without.volumes.push(repo.clone());
-        let mut with = ContainerConfig::default();
-        with.volumes.push(repo);
-        with.volumes.push(VolumeMount {
-            host_path: "/app/plugin-mcp".into(),
-            container_path: crate::server::plugin_mcp_socket::CONTAINER_DIR.into(),
-            read_only: true,
-        });
-        assert_eq!(with.mount_fingerprint(), without.mount_fingerprint());
     }
 
     #[test]

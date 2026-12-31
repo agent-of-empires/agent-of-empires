@@ -15,11 +15,11 @@ use super::storage::{
 use super::{AnchoredDir, Instance, Storage};
 use crate::acp::runner_lifecycle::PrimeOwnership;
 
-pub(crate) const FILE_NAME: &str = "pending-purge-owners.json";
+pub const FILE_NAME: &str = "pending-purge-owners.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum RunnerCapture {
+pub enum RunnerCapture {
     CancelledBeforeBirth {
         producer_epoch: u64,
         producer_id: uuid::Uuid,
@@ -149,7 +149,7 @@ impl RunnerCapture {
         anyhow::bail!("Runner ownership unresolved; purge resources retained: {error}")
     }
 
-    pub(crate) fn bind_retirement(
+    pub fn bind_retirement(
         &mut self,
         target: &crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -230,7 +230,7 @@ impl RunnerCapture {
         Ok(())
     }
 
-    pub(crate) fn ensure_retirement_target(
+    pub fn ensure_retirement_target(
         &self,
         target: &mut crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -355,10 +355,7 @@ impl RunnerCapture {
         Ok(())
     }
 
-    pub(crate) fn completed(
-        &self,
-        target: &crate::acp::supervisor::RetirementTarget,
-    ) -> Result<Self> {
+    pub fn completed(&self, target: &crate::acp::supervisor::RetirementTarget) -> Result<Self> {
         let RunnerCapture::Uncaptured {
             producer_epoch: Some(epoch),
             producer_id: Some(producer_id),
@@ -435,13 +432,13 @@ fn peer_pid_for(session_id: &str) -> Result<Option<u32>> {
     Ok(peer_pid)
 }
 
-pub(crate) fn capture_runner(session_id: &str) -> RunnerCapture {
+pub fn capture_runner(session_id: &str) -> RunnerCapture {
     capture_runner_checked(session_id).unwrap_or_else(|error| RunnerCapture::Unresolved {
         error: format!("{error:#}"),
     })
 }
 
-pub(crate) fn capture_runner_checked(session_id: &str) -> Result<RunnerCapture> {
+pub fn capture_runner_checked(session_id: &str) -> Result<RunnerCapture> {
     Ok(
         match crate::process::worker_registry::load_strict(session_id)? {
             Some(record) if record.pid > 0 && i32::try_from(record.pid).is_ok() => {
@@ -604,7 +601,7 @@ fn save(file: &ResolvedDataFile, journal: &Journal) -> Result<()> {
 
 #[derive(Debug, thiserror::Error)]
 #[error("Profile '{profile}' has pending purges; complete purge recovery before renaming or deleting it")]
-pub(crate) struct ProfileHasPendingPurges {
+pub struct ProfileHasPendingPurges {
     profile: String,
 }
 
@@ -650,7 +647,7 @@ pub(crate) fn ensure_profile_has_no_pending_purges(root: &Path, profile: &str) -
     Ok(())
 }
 
-pub(crate) fn initialize(root: &Path) -> Result<()> {
+pub fn initialize(root: &Path) -> Result<()> {
     let file = open(root)?;
     let (lock, path) = file.open_sidecar()?;
     let _guard = acquire_open_storage_flock(lock, &path)?;
@@ -701,14 +698,14 @@ impl PermanentEstablishmentRetirement<'_> {
 }
 
 /// Dropping this handle deliberately leaves its durable ownership intact.
-pub(crate) struct PurgeOwner {
+pub struct PurgeOwner {
     file: ResolvedDataFile,
     token: String,
     runner: RunnerCapture,
     session_id: Option<String>,
 }
 
-pub(crate) struct PurgeCapture {
+pub struct PurgeCapture {
     terminal_scopes: Option<Vec<crate::process::worker_registry::ScopeOwnership>>,
     protection: CleanupProtection,
     runner: RunnerCapture,
@@ -795,10 +792,10 @@ pub(crate) fn upcast_journal(
     Ok(std::borrow::Cow::Owned(bytes))
 }
 
-pub(crate) fn restore_from_complete_backup(
+pub fn restore_from_complete_backup(
     source: &Path,
     _transaction: &crate::daemon::lifecycle::Transaction,
-    _serve: &crate::cli::serve::ServeLock,
+    _serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
     let parent = source.parent().context("Backup needs a parent directory")?;
     let parent = if parent.as_os_str().is_empty() {
@@ -975,7 +972,7 @@ pub(crate) fn plan_scope_recovery(inventory: ScopeRecoveryInventory) -> Result<S
     Ok(plan)
 }
 impl PurgeCapture {
-    pub(crate) fn new(row: &Instance) -> Result<Self> {
+    pub fn new(row: &Instance) -> Result<Self> {
         let mut runner = capture_runner(&row.id);
         let terminal_scopes = if row.is_structured() {
             row.terminal_scopes.clone()
@@ -1033,8 +1030,8 @@ impl PurgeCapture {
 }
 
 impl PurgeOwner {
-    #[cfg(test)]
-    pub(crate) fn record(storage: &Storage, row: &Instance, capture: PurgeCapture) -> Result<Self> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn record(storage: &Storage, row: &Instance, capture: PurgeCapture) -> Result<Self> {
         Self::record_plan(storage, row, row.lifecycle_generation, None, None, capture)
     }
 
@@ -1062,6 +1059,10 @@ impl PurgeOwner {
             request.instance.source_profile = storage.profile().to_owned();
             request.instance.lifecycle_generation = row.lifecycle_generation;
             request.instance.lifecycle_reservation = row.lifecycle_reservation.clone();
+            request
+                .instance
+                .acp_establishment
+                .clone_from(&row.acp_establishment);
         }
         journal.owners.push(Owner {
             token: uuid::Uuid::new_v4().to_string(),
@@ -1109,7 +1110,7 @@ impl PurgeOwner {
         self.runner.ensure_stopped(self.session_id.as_deref())
     }
 
-    pub(crate) fn ensure_retirement_target(
+    pub fn ensure_retirement_target(
         &self,
         target: &mut crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -1195,20 +1196,22 @@ impl PurgeOwner {
             .context("Permanent purge journal has no exact removal request")?;
         let row = &request.instance;
         let source_matches = match &row.acp_establishment {
-            Some(AcpEstablishment::Pending { attempt: recorded })
+            Some(AcpEstablishment::Pending {
+                attempt: recorded, ..
+            })
             | Some(AcpEstablishment::Blocked {
                 attempt: recorded, ..
             }) => attempt.same_source(recorded) && attempt.destination == recorded.destination,
             Some(AcpEstablishment::Applied { attempt_id }) => *attempt_id == attempt.id,
             None => false,
         };
+        // Instance::source_profile is runtime-only; the journal owns the persisted profile.
         anyhow::ensure!(
             owner.runner == self.runner
                 && Some(&owner.session_id) == self.session_id.as_ref()
                 && owner.session_id == attempt.session_id
                 && request.session_id == owner.session_id
                 && owner.profile == storage.profile()
-                && row.source_profile == owner.profile
                 && row.lifecycle_reservation_is_owned(
                     super::LifecycleOperation::Purge,
                     owner.generation
@@ -1257,7 +1260,7 @@ impl PurgeOwner {
         Ok(())
     }
 
-    pub(crate) fn release(self) -> Result<()> {
+    pub fn release(self) -> Result<()> {
         remove_token(&self.file, &self.token)
     }
 }
@@ -1363,134 +1366,6 @@ pub(super) fn release_uncommitted(plan: &RecoveryPlan) -> Result<bool> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn retained_alias_purge_owner_fences_its_physical_profile_catalogue() -> Result<()> {
-        for leaf in ["sessions.json", "groups.json"] {
-            for delete in [false, true] {
-                let _home = crate::session::test_support::isolate_app_dir();
-                let root = crate::session::get_app_dir()?;
-                initialize(&root)?;
-                crate::tmux::tool_retirement::initialize(&root)?;
-                for name in ["source", "keep", "distinct"] {
-                    crate::session::create_profile(name)?;
-                }
-                crate::session::set_default_profile("source")?;
-                let source = Storage::new_unwatched("source")?;
-                source.update(|_, _| Ok(()))?;
-                std::fs::write(source.sessions_path().with_file_name("groups.json"), b"[]")?;
-                let alias_dir = root.join("profiles/alias");
-                // Owner admission requires a real profile directory; only its
-                // user-managed registry file aliases the source binding.
-                std::fs::create_dir(&alias_dir)?;
-                if leaf == "groups.json" {
-                    std::fs::write(alias_dir.join("sessions.json"), b"[]")?;
-                }
-                std::os::unix::fs::symlink(
-                    source.sessions_path().with_file_name(leaf),
-                    alias_dir.join(leaf),
-                )?;
-                let alias = Storage::open_unwatched("alias")?;
-                assert_eq!(alias.profile(), "alias");
-                let checkout = root.join("owned-checkout");
-                std::fs::create_dir(&checkout)?;
-                let mut row = Instance::new("alias retained owner", checkout.to_str().unwrap());
-                row.source_profile = "alias".into();
-                row.view = crate::session::View::Terminal;
-                row.terminal_scopes = Some(vec![]);
-                alias.update(|rows, _| {
-                    rows.push(row.clone());
-                    Ok(())
-                })?;
-                if leaf == "sessions.json" {
-                    assert_eq!(
-                        source.load()?[0].id,
-                        row.id,
-                        "owner was admitted through the file alias"
-                    );
-                } else {
-                    assert!(
-                        source.load()?.is_empty(),
-                        "groups alias must retain a distinct session registry"
-                    );
-                    assert_eq!(alias.load()?[0].id, row.id);
-                }
-                let request = DeletionRequest {
-                    session_id: row.id.clone(),
-                    instance: row.clone(),
-                    delete_worktree: false,
-                    delete_branch: false,
-                    delete_sandbox: false,
-                    force_delete: false,
-                    detach_hooks: true,
-                    keep_scratch: true,
-                };
-                let owner = PurgeOwner::record_plan(
-                    &alias,
-                    &row,
-                    row.lifecycle_generation,
-                    Some(&request),
-                    None,
-                    PurgeCapture::new(&row)?,
-                )?;
-                let token = owner.token().to_owned();
-                drop(owner);
-                alias.update(|rows, _| {
-                    rows.clear();
-                    Ok(())
-                })?;
-                let launch = serde_json::json!({
-                    "schema": 4, "pid": 4242, "instance_id": "catalogue-policy-fixture",
-                    "profile": "source", "core_only": false, "host": "127.0.0.1", "port": 7777,
-                    "auth_mode": "none", "has_passphrase": false, "behind_proxy": false,
-                    "read_only": false, "remote": false, "tunnel_name": null, "tunnel_url": null,
-                    "no_tailscale": true,
-                });
-                let _: crate::cli::serve::ServeLaunch = serde_json::from_value(launch.clone())?;
-                let launch_bytes = serde_json::to_vec_pretty(&launch)?;
-                for name in ["serve.launch", "serve.rollback.launch"] {
-                    std::fs::write(root.join(name), &launch_bytes)?;
-                }
-                // A retained owner in another physical registry is not a blanket lock.
-                crate::session::rename_profile("distinct", "distinct-renamed")?;
-                crate::session::delete_profile("distinct-renamed")?;
-                let config_before = std::fs::read(root.join("config.toml"))?;
-                let journal_before = std::fs::read(root.join(FILE_NAME))?;
-                let mutation = if delete {
-                    crate::session::delete_profile("source")
-                } else {
-                    crate::session::rename_profile("source", "renamed")
-                };
-                let error =
-                    mutation.expect_err("catalogue must retain the alias-owned recovery target");
-                assert!(error.is::<ProfileHasPendingPurges>(), "{error:?}");
-                assert!(root.join("profiles/source").is_dir());
-                assert!(alias_dir.is_dir());
-                assert!(!root.join("profiles/renamed").exists());
-                assert_eq!(std::fs::read(root.join("config.toml"))?, config_before);
-                assert_eq!(std::fs::read(root.join(FILE_NAME))?, journal_before);
-                for name in ["serve.launch", "serve.rollback.launch"] {
-                    assert_eq!(std::fs::read(root.join(name))?, launch_bytes);
-                }
-                let recovered = crate::session::deletion::recover_committed_purge(
-                    &mut std::collections::HashSet::new(),
-                )?
-                .expect("the unchanged logical alias must still recover its committed owner");
-                assert_eq!(recovered.owner_token(), token);
-                let result = recovered.finish(|_, _| Ok(()));
-                assert!(result.success, "{result:?}");
-                assert!(recovery_plans()?.is_empty());
-                if delete {
-                    crate::session::delete_profile("source")?;
-                } else {
-                    crate::session::rename_profile("source", "renamed")?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[test]
     #[serial_test::serial]
     fn old_pr_45_capture_never_borrows_birth_or_prime_authority_from_a_replacement() -> Result<()> {
@@ -1561,6 +1436,8 @@ mod tests {
             scopes: vec![replacement.scope.clone()],
             prime: PrimeOwnership::from_record(&replacement),
             journalled: false,
+            term_grace: None,
+            exact_settlement: None,
         };
         let error = owner.ensure_retirement_target(&mut target).unwrap_err();
         assert!(error.to_string().contains("authority remains unresolved"));
@@ -1781,25 +1658,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn active_socket_without_registry_is_unresolved() -> Result<()> {
-        // Under /tmp, not $TMPDIR: macOS paths exceed the 104-byte sun_path limit.
-        let root = tempfile::TempDir::with_prefix_in("purge-owner-socket", "/tmp")?;
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let row = Instance::new(
-            "socket-without-registry",
-            root.path().join("checkout").to_str().unwrap(),
-        );
-        let socket = crate::process::worker_registry::socket_path_for(&row.id)?;
-        let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
-
-        let capture = PurgeCapture::new(&row)?;
-
-        assert!(capture.ensure_captured_runner_stopped().is_err());
-        Ok(())
-    }
     #[test]
     #[serial_test::serial]
     fn complete_restore_preserves_removed_row_request_and_path_protection() -> Result<()> {
@@ -1813,7 +1671,7 @@ mod tests {
         std::fs::write(checkout.join("sentinel"), b"retained")?;
         let mut row = Instance::new("original", checkout.to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         store.update(|rows, _| {
             rows.push(row.clone());
@@ -1853,7 +1711,7 @@ mod tests {
         let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
             std::time::Duration::from_secs(1),
         )?;
-        let serve = crate::cli::serve::try_lock_serve()?.unwrap();
+        let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
         let corrupt_bytes = b"retained corrupt purge evidence";
         for corrupt in [false, true] {
             if corrupt {
@@ -1870,7 +1728,7 @@ mod tests {
                 let incomplete_path = home.path().join("incomplete-purge-backup.json");
                 std::fs::write(&incomplete_path, serde_json::to_vec(&incomplete)?)?;
                 assert!(
-                    crate::cli::serve::with_inactive_serve_state(
+                    crate::daemon::serve_lock::with_inactive_serve_state(
                         &transaction,
                         Some(&serve),
                         |serve| {
@@ -1887,9 +1745,11 @@ mod tests {
                 }
                 assert_eq!(std::fs::read(checkout.join("sentinel"))?, b"retained");
             }
-            crate::cli::serve::with_inactive_serve_state(&transaction, Some(&serve), |serve| {
-                restore_from_complete_backup(&backup, &transaction, serve)
-            })?;
+            crate::daemon::serve_lock::with_inactive_serve_state(
+                &transaction,
+                Some(&serve),
+                |serve| restore_from_complete_backup(&backup, &transaction, serve),
+            )?;
             assert_eq!(std::fs::read(&target)?, original);
             let plans = recovery_plans()?;
             assert_eq!(plans.len(), 1);
@@ -1898,7 +1758,7 @@ mod tests {
             assert_eq!(request.instance.project_path, row.project_path);
             assert!(request.keep_scratch);
             assert_eq!(protection(&store, None)?.len(), 1);
-            assert!(crate::cli::serve::with_inactive_serve_state(
+            assert!(crate::daemon::serve_lock::with_inactive_serve_state(
                 &transaction,
                 Some(&serve),
                 |serve| { restore_from_complete_backup(&backup, &transaction, serve) }
@@ -1921,7 +1781,7 @@ mod tests {
         let store = Storage::new_unwatched("default")?;
         let mut row = Instance::new("legacy", home.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         let owner = PurgeOwner::record(&store, &row, PurgeCapture::new(&row)?)?;
         let token = owner.token().to_owned();

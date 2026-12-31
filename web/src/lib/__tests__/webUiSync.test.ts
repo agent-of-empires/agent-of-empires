@@ -9,7 +9,7 @@ vi.mock("../api", () => ({
 }));
 
 import { hydrateWebUiStateFromServer, initWebUiSync, isSyncedKey } from "../webUiSync";
-import { configureStorageSync, safeRemoveItem, safeSetItem } from "../safeStorage";
+import { configureStorageSync, safeSetItem } from "../safeStorage";
 
 beforeEach(() => {
   localStorage.clear();
@@ -37,12 +37,10 @@ describe("isSyncedKey", () => {
       "aoe-repo-collapsed-/home/me/repo",
       "aoe-group-collapsed-feature",
       "aoe-nested-group-collapsed-x",
-      "aoe-settings-intro-worktree", // folded Settings tab intro
     ]) {
       expect(isSyncedKey(k), k).toBe(true);
     }
     for (const k of [
-      "aoe-local-settings-intro-worktree", // a read-only dashboard's fold stays on the device
       // The grouping, sort and repository order are the Daemon's now.
       "aoe-sidebar-sort-mode",
       "aoe-sidebar-axis",
@@ -52,30 +50,12 @@ describe("isSyncedKey", () => {
       "aoe-right-vsplit",
       "aoe-pane-layout",
       "aoe-resolved-theme",
-      "aoe-tour-seen",
       "aoe:acp-state:v1:abc",
       "aoe-acp-draft-abc",
       "unrelated",
     ]) {
       expect(isSyncedKey(k), k).toBe(false);
     }
-  });
-});
-
-describe("safeStorage sync chokepoint", () => {
-  it("invokes the handler only for matched keys, with null on removal", () => {
-    const handler = vi.fn();
-    configureStorageSync(isSyncedKey, handler);
-
-    safeSetItem("aoe-sidebar-sunk-expanded", "1");
-    expect(handler).toHaveBeenCalledWith("aoe-sidebar-sunk-expanded", "1");
-
-    handler.mockClear();
-    safeSetItem("aoe-sidebar-width", "300"); // device-local, not synced
-    expect(handler).not.toHaveBeenCalled();
-
-    safeRemoveItem("aoe-acp-last-tool");
-    expect(handler).toHaveBeenCalledWith("aoe-acp-last-tool", null);
   });
 });
 
@@ -99,6 +79,15 @@ describe("hydrateWebUiStateFromServer", () => {
 
     expect(localStorage.getItem("aoe-sidebar-sunk-expanded")).toBe("1");
     expect(patchWebUiState).not.toHaveBeenCalled();
+  });
+
+  it("takes only synced keys from the server, so it cannot switch on this device's input trace", async () => {
+    getWebUiState.mockResolvedValue({ "aoe-live-debug": "true", "aoe-acp-last-tool": "claude" });
+
+    await hydrateWebUiStateFromServer();
+
+    expect(localStorage.getItem("aoe-acp-last-tool")).toBe("claude");
+    expect(localStorage.getItem("aoe-live-debug")).toBeNull();
   });
 
   it("leaves the local cache untouched when the fetch fails", async () => {

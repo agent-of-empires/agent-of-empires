@@ -36,3 +36,6 @@ export function formatSnoozeRemainingShort(snoozedUntilIso: string): string {
   if (hours < 24) return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
 }
+
+/** The id of the subagent summary a Session link is described by. */
+export const subagentSummaryId = (sessionId: string) => `subagent-summary-${sessionId}`;

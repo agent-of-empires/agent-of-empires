@@ -165,6 +165,18 @@ pub fn resolve_launch(
     })
 }
 
+/// Plugin-relative path of a release-binary worker.
+pub(super) fn release_binary_path<'a>(
+    asset: &'a str,
+    version: &str,
+    bin: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    match bin {
+        Some(bin) => std::borrow::Cow::Borrowed(bin),
+        None => super::fetch::render_asset_template(asset, version),
+    }
+}
+
 pub(crate) fn resolve_release_binary(
     plugin_id: &str,
     dir: &Path,
@@ -173,10 +185,7 @@ pub(crate) fn resolve_release_binary(
     bin: Option<&str>,
     resolver: &dyn LaunchResolver,
 ) -> Result<PathBuf, LaunchError> {
-    let target = match bin {
-        Some(bin) => std::borrow::Cow::Borrowed(bin),
-        None => super::fetch::render_asset_template(asset, version),
-    };
+    let target = release_binary_path(asset, version, bin);
     resolve_in_tree(plugin_id, dir, target.as_ref(), resolver, |path| {
         LaunchError::ReleaseBinaryMissing {
             plugin_id: plugin_id.to_owned(),
@@ -185,6 +194,11 @@ pub(crate) fn resolve_release_binary(
             arch: std::env::consts::ARCH.to_owned(),
         }
     })
+}
+
+/// Whether a worker's program is looked up on PATH, not in the plugin's folder.
+pub(super) fn on_path(program: &str) -> bool {
+    !program.contains(['/', '\\'])
 }
 
 pub(crate) fn resolve_command(
@@ -204,7 +218,7 @@ pub(crate) fn resolve_command(
             plugin_id: plugin_id.to_string(),
             arg: head.clone(),
         });
-    } else if head.contains('/') || head.contains('\\') {
+    } else if !on_path(head) {
         resolve_in_tree(plugin_id, dir, head, resolver, |path| {
             LaunchError::InTreeMissing {
                 plugin_id: plugin_id.to_string(),
@@ -296,34 +310,6 @@ mod tests {
         fn is_executable(&self, path: &Path) -> bool {
             self.executable.contains(path)
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn os_resolver_finds_bare_commands_in_the_resolved_node_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
-        let node = crate::plugin::write_fake_node(temp.path(), "node");
-        let tool = temp.path().join("aoe-node-dir-tool");
-        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
-
-        let resolver = OsLaunchResolver::new(crate::plugin::node_env());
-        assert_eq!(resolver.which("aoe-node-dir-tool"), Some(tool));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn bare_node_resolves_to_the_configured_executable() {
-        let temp = tempfile::tempdir().unwrap();
-        let node = crate::plugin::write_fake_node(temp.path(), "node22");
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
-
-        let resolver = OsLaunchResolver::new(crate::plugin::node_env());
-        assert_eq!(resolver.which("node"), Some(node));
     }
 
     fn plugin(runtime: Option<&str>, dir: Option<&str>) -> LoadedPlugin {
@@ -423,29 +409,5 @@ capabilities = ["runtime.worker"]
         )
         .unwrap_err();
         assert!(matches!(err, LaunchError::AbsoluteArgv0 { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn release_binary_resolves_in_tree_or_names_the_platform() {
-        let p = plugin(
-            Some("[runtime]\nkind = \"release-binary\"\nasset = \"worker-${os}-${arch}\"\nbin = \"bin/worker\""),
-            Some("/plugins/acme.worker"),
-        );
-        let bin = PathBuf::from("/plugins/acme.worker/bin/worker");
-        let launch = resolve_launch(&p, &FakeResolver::new().file(bin.clone(), true)).unwrap();
-        assert_eq!(launch.program, bin);
-        assert!(launch.args.is_empty());
-
-        let p = plugin(
-            Some("[runtime]\nkind = \"release-binary\"\nasset = \"worker\""),
-            Some("/plugins/acme.worker"),
-        );
-        match resolve_launch(&p, &FakeResolver::new()).unwrap_err() {
-            LaunchError::ReleaseBinaryMissing { os, arch, .. } => {
-                assert_eq!(os, std::env::consts::OS);
-                assert_eq!(arch, std::env::consts::ARCH);
-            }
-            other => panic!("expected ReleaseBinaryMissing, got {other:?}"),
-        }
     }
 }

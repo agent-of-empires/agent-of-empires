@@ -1,7 +1,7 @@
 //! The handshake: `initialize`, then resume, fork, load, or create the
 //! session and apply configured defaults.
 
-use crate::acp::agent_compat::{self, ExpectedAgent};
+use crate::acp::agent_compat::{self, DeclaredCompat, ExpectedAgent};
 use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
 use crate::acp::state::{Event, StartupErrorDetail};
@@ -35,6 +35,7 @@ use crate::acp::acp_client::control::{
 use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleAgentError};
 use crate::acp::acp_client::handshake::build_initialize_request;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
+use crate::acp::acp_client::rate_limit::clear_captured_rejections;
 use crate::acp::acp_client::session_identity::ordered_native_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
@@ -71,6 +72,7 @@ pub(super) struct EstablishCtx {
     pub(super) mode: ConnectMode,
     pub(super) expected_agent: ExpectedAgent,
     pub(super) proxy: Option<ProxySpec>,
+    pub(super) adapter_compat: Option<DeclaredCompat>,
     pub(super) mcp_servers: Vec<McpServer>,
     pub(super) default_effort: Option<String>,
     pub(super) default_model_config: BTreeMap<String, String>,
@@ -82,10 +84,13 @@ pub(super) struct EstablishCtx {
     pub(super) lifecycle_rx: mpsc::Receiver<LifecycleEnvelope>,
 }
 
-/// Whether the agent is proxied, or why its hello is unacceptable. A launched
-/// proxy must send a hello naming its own plugin and fronting a compatible
-/// adapter; with none launched, a hello is accepted as announced.
-fn proxy_verdict(expected: Option<&ProxySpec>, init: &InitializeResponse) -> Result<bool, String> {
+/// The hello of a proxied agent, or why it is unacceptable. A launched proxy
+/// must send a hello naming its own plugin and fronting a compatible adapter;
+/// with none launched, a hello is accepted as announced.
+fn proxy_verdict(
+    expected: Option<&ProxySpec>,
+    init: &InitializeResponse,
+) -> Result<Option<aoe_meta::ProxyHello>, String> {
     let hello = init
         .meta
         .as_ref()
@@ -94,7 +99,7 @@ fn proxy_verdict(expected: Option<&ProxySpec>, init: &InitializeResponse) -> Res
         .map_err(|e| e.to_string())?
         .flatten();
     let Some(spec) = expected else {
-        return Ok(hello.is_some());
+        return Ok(hello);
     };
     let hello = hello.ok_or("the launched proxy sent no hello")?;
     if hello.plugin_id != spec.plugin_id {
@@ -104,19 +109,20 @@ fn proxy_verdict(expected: Option<&ProxySpec>, init: &InitializeResponse) -> Res
         ));
     }
     spec.compat.check(init.agent_info.as_ref())?;
-    Ok(true)
+    Ok(Some(hello))
 }
 
-/// Whether the agent is proxied, or the typed refusal. The proxy verdict comes
+/// The proxy's hello when the agent is proxied, or the typed refusal. The proxy verdict comes
 /// first so its failure policy sees every hello failure, even when the adapter
 /// would also fail the generic compatibility check.
 fn vet_initialize(
     expected_agent: ExpectedAgent,
     proxy: Option<&ProxySpec>,
+    adapter_compat: Option<&DeclaredCompat>,
     init: &InitializeResponse,
     label: &str,
-) -> Result<bool, IncompatibleAgentError> {
-    let proxied = proxy_verdict(proxy, init).map_err(|reason| {
+) -> Result<Option<aoe_meta::ProxyHello>, IncompatibleAgentError> {
+    let hello = proxy_verdict(proxy, init).map_err(|reason| {
         warn!(
             target: "acp.protocol",
             session = %label,
@@ -127,7 +133,11 @@ fn vet_initialize(
         let message = detail.user_message();
         IncompatibleAgentError { detail, message }
     })?;
-    agent_compat::validate(expected_agent, init).map_err(|err| {
+    match adapter_compat {
+        Some(declared) => agent_compat::validate_declared(declared, init),
+        None => agent_compat::validate(expected_agent, init),
+    }
+    .map_err(|err| {
         let message = err.user_message();
         warn!(
             target: "acp.protocol",
@@ -141,7 +151,7 @@ fn vet_initialize(
             message,
         }
     })?;
-    Ok(proxied)
+    Ok(hello)
 }
 
 /// `Ok(None)` when the agent failed the compatibility check; the typed error
@@ -212,8 +222,14 @@ pub(super) async fn establish(
 
     // The supervisor mirrors the typed error into events; a clean return
     // keeps the outer cleanup from adding a generic startup error.
-    let proxied = match vet_initialize(ctx.expected_agent, ctx.proxy.as_ref(), &init, &label) {
-        Ok(proxied) => proxied,
+    let hello = match vet_initialize(
+        ctx.expected_agent,
+        ctx.proxy.as_ref(),
+        ctx.adapter_compat.as_ref(),
+        &init,
+        &label,
+    ) {
+        Ok(hello) => hello,
         Err(error) => {
             if matches!(ctx.mode, ConnectMode::Fresh) {
                 shared
@@ -229,7 +245,11 @@ pub(super) async fn establish(
             return Ok(None);
         }
     };
-    for event in shared.aoe.begin_connection(proxied) {
+    let proxied = hello.is_some();
+    let handled = hello
+        .map(|hello| hello.handles.into_iter().collect())
+        .unwrap_or_default();
+    for event in shared.aoe.begin_connection(proxied, handled) {
         shared.emit(event).await;
     }
     if let Some(control) = ctx.control.as_ref().filter(|_| proxied) {
@@ -237,7 +257,7 @@ pub(super) async fn establish(
     }
     shared.connection_state.initialized();
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     {
         let gate = shared
             .connection_state
@@ -255,6 +275,7 @@ pub(super) async fn establish(
 
     // Return initialized ownership before any bootstrap replay can fill the
     // public queue. Session establishment still owns its own readiness gate.
+    let accepts = &init.agent_capabilities.mcp_capabilities;
     if let Some(tx) = ctx.ready_tx.lock().await.take() {
         let _admission = shared
             .connection_state
@@ -263,7 +284,17 @@ pub(super) async fn establish(
             .expect("connection admission lock");
         let readiness = match shared.connection_state.loss() {
             Some(observation) => shared.unavailable_ready(observation),
-            None => Ok(()),
+            None => {
+                if ctx.control.is_some() {
+                    // Record this peer's transports before publishing initialized ownership.
+                    crate::acp::mcp_stamp::McpStamp::note_transports(
+                        &label,
+                        accepts.http,
+                        accepts.sse,
+                    );
+                }
+                Ok(())
+            }
         };
         let _ = tx.send(readiness);
     }
@@ -276,7 +307,10 @@ pub(super) async fn establish(
     let load_session_capable = init.agent_capabilities.load_session;
     // Re-derived on every connect (a respawn may land on another adapter
     // build) and emitted even when false so replay cannot keep a stale true.
-    let steering_capable = agent_compat::supports_steering(ctx.expected_agent, &init);
+    let steering_capable = match ctx.adapter_compat.as_ref() {
+        Some(declared) => agent_compat::supports_steering_declared(declared, &init),
+        None => agent_compat::supports_steering(ctx.expected_agent, &init),
+    };
     let prompt_caps = &init.agent_capabilities.prompt_capabilities;
     if steering_capable {
         info!(
@@ -300,7 +334,7 @@ pub(super) async fn establish(
     );
     // The adopted turn's real start is gone, so it gets a fresh identity now.
     if adopted_turn {
-        shared.start_turn().await;
+        shared.start_turn(now_ms()).await;
     }
     info!(
         target: "acp.protocol",
@@ -310,11 +344,7 @@ pub(super) async fn establish(
         "initialize handshake complete"
     );
 
-    let mcp_servers = mcp_config::filter_for_capabilities(
-        ctx.mcp_servers,
-        &init.agent_capabilities.mcp_capabilities,
-        &label,
-    );
+    let mcp_servers = mcp_config::filter_for_capabilities(ctx.mcp_servers, accepts, &label);
     let mut session = Session {
         connection,
         shared: shared.clone(),
@@ -421,7 +451,8 @@ fn spawn_resume_idle_watchdog(shared: Arc<Shared>, connection: &ConnectionTo<Age
                     || {
                         info!(target: "acp.protocol", session = %shared.session_label, idle_ms,
                             "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn");
-                        permit.send(Event::Stopped { reason: "reattach_idle".into() });
+                        clear_captured_rejections(&shared.rate_limit_rejections);
+                        permit.send(Event::Stopped {reason:"reattach_idle".into() ,initiator:None});
                     },
                 ));
                 return Ok(());
@@ -518,13 +549,28 @@ impl Session {
                 self.shared.aoe.set_loading_history(true);
                 let loaded =
                     establish_session::<LoadSessionResponse>(control, "session/load", &req).await;
-                self.shared.aoe.set_loading_history(false);
-                loaded.map(|response| {
-                    (
+                // SessionReady precedes the replay frames and their delivery barrier.
+                let replayed = control.session_replayed().await;
+                {
+                    let _fence = self.shared.ingress.fence.write().await;
+                    self.shared.aoe.set_loading_history(false);
+                    if loaded.is_ok() && replayed {
+                        self.shared.publish_replayed_subagents().await;
+                    } else {
+                        self.shared.discard_replayed_subagents();
+                    }
+                }
+                loaded.and_then(|response| {
+                    if !replayed {
+                        return Err(acp_internal_error(
+                            "native load replay is unconfirmed".into(),
+                        ));
+                    }
+                    Ok((
                         SessionId::from(session_id.clone()),
                         response.modes,
                         response.config_options,
-                    )
+                    ))
                 })
             }
             EstablishmentTarget::New => {
@@ -536,7 +582,7 @@ impl Session {
                     })
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if response.is_ok() && matches!(attempt.target, EstablishmentTarget::New) {
             let gate = self
                 .shared
@@ -702,14 +748,14 @@ impl Session {
                     && postimage.context == expected_context
                     && postimage.choice.acp_session_id.as_deref() == Some(id.0.as_ref()) =>
             {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 let gate = shared
                     .connection_state
                     .test_establishment_usable
                     .lock()
                     .unwrap()
                     .take();
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if let Some((entered, release)) = gate {
                     let _ = entered.send(());
                     let _ = release.await;
@@ -893,71 +939,39 @@ mod tests {
     use crate::acp::acp_client::ProxyFailurePolicy;
 
     #[test]
-    fn a_silent_lease_holds_the_resume_idle_stop_until_it_expires() {
-        use aoe_meta::{LeaseKind, LeaseOp, LeaseVerb};
-        let leases = aoe_meta::lease::LeaseTable::default();
-        let acquire = LeaseOp {
-            id: "bg".into(),
-            kind: LeaseKind::Busy,
-            op: LeaseVerb::Acquire,
-            ttl_ms: Some(60_000),
-        };
-        leases
-            .apply_all(&[(aoe_meta::lease::LeaseNamespace::Explicit, acquire)], 0)
-            .unwrap();
-        for (now, idle, stop) in [
-            (31_000, 31_000, false),
-            (59_999, 59_999, false),
-            (60_000, 60_000, true),
-        ] {
-            assert_eq!(
-                resume_idle_expired(idle, 30_000, &leases, now),
-                stop,
-                "{now}"
-            );
-        }
-        assert!(resume_idle_expired(
-            30_000,
-            30_000,
-            &Default::default(),
-            30_000
-        ));
-    }
-
-    #[test]
-    fn a_response_failing_both_checks_reports_the_proxy_hello() {
-        let init = |meta: &str, protocol: u32| -> InitializeResponse {
-            serde_json::from_str(&format!(
-                r#"{{"protocolVersion":{protocol},"agentCapabilities":{{}}{meta}}}"#
-            ))
-            .unwrap()
-        };
-        let wrong_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":2}}}"#;
-        let spec = ProxySpec {
+    fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
+        let init: InitializeResponse = serde_json::from_str(
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}}"#,
+        )
+        .unwrap();
+        let spec = |min: Option<&str>| ProxySpec {
             plugin_id: "p".into(),
             command: "proxy".into(),
             args: vec![],
-            failure_policy: ProxyFailurePolicy::NeutralBoot,
+            failure_policy: ProxyFailurePolicy::Refuse,
             display_name: "P".into(),
             compat: Default::default(),
+            adapter: Some(crate::acp::agent_compat::DeclaredCompat {
+                min_version: min.map(|v| v.parse().unwrap()),
+                ..Default::default()
+            }),
+            bundled: None,
         };
-        // Protocol 0 fails the adapter check; the wrong plugin fails the hello.
-        let both = vet_initialize(
-            ExpectedAgent::Gemini,
-            Some(&spec),
-            &init(wrong_plugin, 0),
-            "s",
-        )
-        .unwrap_err();
+        // The Claude command policy would refuse this name and version; the declaration rules.
+        let vet = |min| {
+            let spec = spec(min);
+            vet_initialize(
+                ExpectedAgent::ClaudeAgentAcp,
+                Some(&spec),
+                spec.adapter.as_ref(),
+                &init,
+                "s",
+            )
+        };
+        assert!(vet(None).is_ok());
         assert!(matches!(
-            both.detail,
-            StartupErrorDetail::InvalidProxyHello { .. }
-        ));
-        let adapter_only =
-            vet_initialize(ExpectedAgent::Gemini, None, &init("", 0), "s").unwrap_err();
-        assert!(!matches!(
-            adapter_only.detail,
-            StartupErrorDetail::InvalidProxyHello { .. }
+            vet(Some("1.0.0")).unwrap_err().detail,
+            StartupErrorDetail::IncompatibleAgentVersion { .. }
         ));
     }
 }

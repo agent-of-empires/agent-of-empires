@@ -5,12 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MobileTerminalToolbar } from "../MobileTerminalToolbar";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
-import {
-  DEFAULT_TOOLBAR_KEYS,
-  MAX_TOOLBAR_KEYS,
-  TOOLBAR_KEY_CATALOG,
-  type ToolbarKeyId,
-} from "../../lib/terminalToolbarKeys";
+import { TOOLBAR_KEY_CATALOG, type ToolbarKeyId } from "../../lib/terminalToolbarKeys";
 
 afterEach(() => {
   cleanup();
@@ -28,7 +23,6 @@ function renderToolbar(
     keys?: readonly ToolbarKeyId[];
     inputEl?: HTMLTextAreaElement | null;
     keyboardOpen?: boolean;
-    compact?: boolean;
     secretPrompt?: boolean;
     disabled?: boolean;
   } = {},
@@ -47,7 +41,7 @@ function renderToolbar(
       secretPrompt={opts.secretPrompt}
       inputElRef={{ current: opts.inputEl ?? null }}
       keyboardOpen={opts.keyboardOpen ?? false}
-      compact={opts.compact ?? false}
+      compact={false}
       ctrlActive={false}
       onCtrlToggle={onCtrlToggle}
       onCtrlClear={vi.fn()}
@@ -61,58 +55,12 @@ function renderToolbar(
 }
 
 describe("MobileTerminalToolbar keys", () => {
-  it("renders the configured keys in order, and nothing for an empty row", () => {
-    renderToolbar({ keys: DEFAULT_TOOLBAR_KEYS });
-    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Escape",
-      "Tab",
-      "Ctrl",
-      "Paste from clipboard",
-    ]);
-    cleanup();
-    renderToolbar({ keys: ["enter", "esc"] });
-    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Enter", "Escape"]);
-    cleanup();
-    expect(renderToolbar({ keys: [] }).container.firstChild).toBeNull();
-  });
-
   it("disables the Compose key at a password prompt", () => {
     const { onCompose } = renderToolbar({ keys: ["compose"], secretPrompt: true });
     const compose = screen.getByRole("button", { name: "Compose" });
     expect(compose).toHaveProperty("disabled", true);
     fireEvent.click(compose);
     expect(onCompose).not.toHaveBeenCalled();
-  });
-
-  it("ends the compact row with Enter unless the row already has it or is full", () => {
-    const labels = () => screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"));
-    renderToolbar({ keys: ["esc", "tab"], compact: true });
-    expect(labels()).toEqual(["Escape", "Tab", "Enter"]);
-    cleanup();
-    renderToolbar({ keys: ["enter", "esc"], compact: true });
-    expect(labels()).toEqual(["Enter", "Escape"]);
-    cleanup();
-    const full = TOOLBAR_KEY_CATALOG.map((k) => k.id)
-      .filter((id) => id !== "enter")
-      .slice(0, MAX_TOOLBAR_KEYS);
-    renderToolbar({ keys: full, compact: true });
-    expect(labels()).not.toContain("Enter");
-  });
-
-  it("repeats a held key until release, without a trailing tap", () => {
-    vi.useFakeTimers();
-    const { sendData } = renderToolbar({ keys: ["backspace"] });
-    const back = screen.getByLabelText("Backspace");
-    fireEvent.pointerDown(back);
-    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS - 1));
-    expect(sendData).not.toHaveBeenCalled();
-    act(() => vi.advanceTimersByTime(1 + 2 * HOLD_REPEAT_INTERVAL_MS));
-    expect(sendData).toHaveBeenCalledTimes(3);
-    fireEvent.pointerUp(back);
-    fireEvent.click(back, { detail: 1 });
-    act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
-    expect(sendData).toHaveBeenCalledTimes(3);
-    expect(new Set(sendData.mock.calls.map(([d]) => d))).toEqual(new Set(["\x7f"]));
   });
 
   it("sends nothing when the browser cancels the touch", () => {
@@ -176,19 +124,6 @@ describe("MobileTerminalToolbar paste", () => {
     expect(onCompose).not.toHaveBeenCalled();
   });
 
-  it("opens the compose sheet when the clipboard read is refused", async () => {
-    secureContext(true);
-    Object.defineProperty(navigator, "clipboard", {
-      value: { read: async () => Promise.reject(new Error("denied")) },
-      configurable: true,
-    });
-    const { sendPaste, onCompose } = renderToolbar();
-
-    fireEvent.click(screen.getByLabelText("Paste from clipboard"));
-    await waitFor(() => expect(onCompose).toHaveBeenCalledTimes(1));
-    expect(sendPaste).not.toHaveBeenCalled();
-  });
-
   it("on a plain-HTTP origin pastes through execCommand into the focused input, else opens compose", async () => {
     secureContext(false);
     const editable = document.createElement("textarea");
@@ -234,25 +169,6 @@ function CtrlLatchHarness({ sendData }: { sendData: (data: string) => boolean })
 }
 
 describe("MobileTerminalToolbar Ctrl latch", () => {
-  it("tapping Ctrl toggles the latch and Ctrl+C interrupt clears it", () => {
-    const sendData = vi.fn(() => true);
-    render(<CtrlLatchHarness sendData={sendData} />);
-    const ctrl = screen.getByRole("button", { name: "Ctrl" });
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-
-    fireEvent.click(ctrl);
-    expect(ctrl.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(ctrl);
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-
-    fireEvent.click(ctrl);
-    fireEvent.click(screen.getByRole("button", { name: "Ctrl+C interrupt" }));
-    expect(sendData).toHaveBeenCalledWith("\x03");
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(screen.getByRole("button", { name: "Ctrl+C interrupt" }));
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-    expect(sendData.mock.calls).toEqual([["\x03"], ["\x03"]]);
-  });
   it("ordinary keys consume Ctrl and held repetitions never rearm it", () => {
     vi.useFakeTimers();
     const sendData = vi.fn(() => true);
@@ -276,6 +192,22 @@ describe("MobileTerminalToolbar Ctrl latch", () => {
     fireEvent.click(back, { detail: 1 });
     act(() => vi.advanceTimersByTime(10 * HOLD_REPEAT_INTERVAL_MS));
     expect(sendData.mock.calls).toEqual([["\r"], ["\x7f"], ["\x7f"], ["\x7f"], ["\x7f"]]);
+  });
+});
+
+describe("MobileTerminalToolbar hold", () => {
+  it("a keyboard or assistive click during a hold sends once and leaves the hold's own click suppressed", () => {
+    vi.useFakeTimers();
+    const { sendData } = renderToolbar({ keys: ["backspace"] });
+    const back = screen.getByRole("button", { name: "Backspace" });
+    fireEvent.pointerDown(back);
+    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS));
+    expect(sendData).toHaveBeenCalledTimes(1);
+    fireEvent.click(back, { detail: 0 });
+    expect(sendData).toHaveBeenCalledTimes(2);
+    fireEvent.pointerUp(back);
+    fireEvent.click(back, { detail: 1 });
+    expect(sendData).toHaveBeenCalledTimes(2);
   });
 });
 

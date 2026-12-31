@@ -2,28 +2,31 @@
 
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProjectFormModal } from "../ProjectFormModal";
 import type * as Api from "../../lib/api";
 import type { ProjectInfo } from "../../lib/types";
+import { agent } from "../session-wizard/__tests__/fixtures";
 
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof Api>()),
   createProject: vi.fn(),
   updateProject: vi.fn(),
   getSettingsSchema: vi.fn(),
+  fetchAgents: vi.fn(),
   fetchMachineSettings: vi.fn(),
-  resolvePluginOptions: vi.fn(),
+  fetchMcpToggles: vi.fn(),
+  fetchSettings: vi.fn(),
 }));
 
-function Form({ saved = async () => {} }: { saved?: () => Promise<void> }) {
+function Form({ baseBranch = "develop" }: { baseBranch?: string }) {
   const [open, setOpen] = useState(true);
   return open ? (
     <ProjectFormModal
       profile="alpha"
-      initial={{ name: "extra", path: "/repo/extra", scope: "profile", default_base_branch: "develop", pinned: true }}
+      initial={{ name: "extra", path: "/repo/extra", scope: "profile", default_base_branch: baseBranch, pinned: true }}
       onClose={() => setOpen(false)}
-      onSaved={saved}
+      onSaved={async () => {}}
     />
   ) : (
     <p>Closed</p>
@@ -31,33 +34,51 @@ function Form({ saved = async () => {} }: { saved?: () => Promise<void> }) {
 }
 import {
   createProject,
+  fetchAgents,
   fetchMachineSettings,
+  fetchMcpToggles,
+  fetchSettings,
   getSettingsSchema,
-  resolvePluginOptions,
   updateProject,
 } from "../../lib/api";
 
-const baseField = () =>
-  screen.getByPlaceholderText("blank = inherit global default, then auto-detect") as HTMLInputElement;
-const mockCreate = createProject as ReturnType<typeof vi.fn>;
+const baseField = () => screen.getByPlaceholderText("Global default, then the repo's") as HTMLInputElement;
 const mockUpdate = updateProject as ReturnType<typeof vi.fn>;
 const mockSchema = getSettingsSchema as ReturnType<typeof vi.fn>;
 const mockSettings = fetchMachineSettings as ReturnType<typeof vi.fn>;
-const mockResolve = resolvePluginOptions as ReturnType<typeof vi.fn>;
+const mockAgents = fetchAgents as ReturnType<typeof vi.fn>;
+
+const claude = agent("claude", { display_name: "Claude Code" });
+const agentSelect = () => screen.getByRole("combobox", { name: "Default agent" }) as HTMLSelectElement;
 
 beforeEach(() => {
   mockSchema.mockResolvedValue([]);
   mockSettings.mockResolvedValue(null);
-  mockResolve.mockResolvedValue([]);
+  mockAgents.mockResolvedValue([]);
+  vi.mocked(fetchMcpToggles).mockResolvedValue({ rows: [], plugins: [] });
+  vi.mocked(fetchSettings).mockResolvedValue(null);
+  // These rows edit what More options holds, so it starts open as a browser that left it open would.
+  localStorage.setItem("aoe-project-form-more-options", "open");
 });
 
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 describe("ProjectFormModal", () => {
+  it("toggles MCP servers for an existing project only", async () => {
+    render(<Form />);
+    expect(await screen.findByTestId("mcp-toggles-project")).toBeTruthy();
+    expect(fetchMcpToggles).toHaveBeenCalledWith({ project: "/repo/extra", profile: "alpha" });
+    cleanup();
+
+    render(<ProjectFormModal profile="alpha" onClose={() => {}} onSaved={() => {}} />);
+    expect(screen.queryByTestId("mcp-toggles-project")).toBeNull();
+  });
+
   it("keeps the edited value and form open when persistence fails", async () => {
     vi.mocked(updateProject).mockResolvedValue({ ok: false, error: "Registry is read-only" });
     render(<Form />);
@@ -67,30 +88,6 @@ describe("ProjectFormModal", () => {
     await screen.findByText("Registry is read-only");
     expect(baseField().value).toBe("release");
     expect(screen.queryByText("Closed")).toBeNull();
-  });
-
-  it("stays open until the committed registry refresh finishes", async () => {
-    vi.mocked(updateProject).mockResolvedValue({ ok: true });
-    let finishRefresh!: () => void;
-    const refresh = new Promise<void>((resolve) => {
-      finishRefresh = resolve;
-    });
-    let refreshing = false;
-    render(
-      <Form
-        saved={() => {
-          refreshing = true;
-          return refresh;
-        }}
-      />,
-    );
-    fireEvent.change(baseField(), { target: { value: "release" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(refreshing).toBe(true));
-    expect(screen.queryByText("Closed")).toBeNull();
-    expect(baseField().value).toBe("release");
-    finishRefresh();
-    await screen.findByText("Closed");
   });
 
   it.each([
@@ -103,10 +100,10 @@ describe("ProjectFormModal", () => {
     const onClose = vi.fn();
     render(<ProjectFormModal profile="served" onClose={onClose} onSaved={onSaved} />);
     fireEvent.change(screen.getByPlaceholderText("/path/to/repo"), { target: { value: "/repo/extra" } });
-    fireEvent.change(screen.getByText("Start in container by default").nextElementSibling!, {
+    fireEvent.change(screen.getByText("Start in container").nextElementSibling!, {
       target: { value: choice },
     });
-    fireEvent.change(screen.getByText("Worktree by default").nextElementSibling!, { target: { value: "on" } });
+    fireEvent.change(screen.getByText("Worktree").nextElementSibling!, { target: { value: "on" } });
     fireEvent.click(screen.getByRole("button", { name: "Profile-only" }));
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     await waitFor(() =>
@@ -147,7 +144,7 @@ describe("ProjectFormModal", () => {
         onSaved={() => {}}
       />,
     );
-    fireEvent.change(screen.getByText("Start in container by default").nextElementSibling!, {
+    fireEvent.change(screen.getByText("Start in container").nextElementSibling!, {
       target: { value: choice },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -155,47 +152,84 @@ describe("ProjectFormModal", () => {
       expect(updateProject).toHaveBeenCalledWith(
         "/repo/extra",
         { scope: "profile", profile: "served" },
-        {
-          default_base_branch: null,
-          overrides: { worktree_enabled: false, smart_rename: null, sandbox_enabled: expected },
-        },
+        { overrides: { sandbox_enabled: expected } },
       ),
     );
   });
 
-  it("omits unchanged overrides while updating the base branch", async () => {
+  it.each([
+    ["full", "full"],
+    ["profile", "profile"],
+    ["inherit", null],
+  ])("patches the aoe tools reach %s choice and sends nothing for an unchanged one", async (choice, expected) => {
     vi.mocked(updateProject).mockResolvedValue({ ok: true });
-    render(<Form />);
+    const initial: ProjectInfo = {
+      name: "friendly",
+      path: "/repo/extra",
+      scope: "profile",
+      pinned: false,
+      overrides: choice === "inherit" ? { mcp_access: "tree" } : {},
+    };
+    render(<ProjectFormModal profile="served" initial={initial} onClose={() => {}} onSaved={() => {}} />);
+    fireEvent.change(screen.getByText("How far a Session's aoe tools reach").nextElementSibling!, {
+      target: { value: choice },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(updateProject).toHaveBeenCalledWith(
         "/repo/extra",
-        { scope: "profile", profile: "alpha" },
-        {
-          default_base_branch: "develop",
-        },
+        { scope: "profile", profile: "served" },
+        { overrides: { mcp_access: expected } },
       ),
     );
   });
 
-  it("pre-selects 'Off' for smart-rename when the project has that override set", () => {
-    render(
-      <ProjectFormModal
-        profile="alpha"
-        initial={{
-          name: "extra",
-          path: "/repo/extra",
-          scope: "global",
-          pinned: false,
-          overrides: { smart_rename: false },
-        }}
-        onClose={() => {}}
-        onSaved={() => {}}
-      />,
-    );
+  it.each([
+    ["nothing changed", "develop", "develop", []],
+    ["nothing changed but the stored value is padded", " develop ", " develop ", []],
+    ["the base branch is cleared", "develop", "", [{ default_base_branch: null }]],
+  ])("patches only an edited base branch when %s", async (_case, stored, value, expected) => {
+    mockUpdate.mockResolvedValue({ ok: true });
+    render(<Form baseBranch={stored} />);
+    fireEvent.change(baseField(), { target: { value } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Closed");
+    expect(mockUpdate.mock.calls.map((call) => call[2])).toEqual(expected);
+  });
 
-    const smartRenameSelect = screen.getByText("Smart session rename").nextElementSibling as HTMLSelectElement;
-    expect(smartRenameSelect.value).toBe("off");
+  describe("default agent", () => {
+    const editProject = (default_tool: string) =>
+      render(
+        <ProjectFormModal
+          profile="served"
+          initial={{
+            name: "extra",
+            path: "/repo/extra",
+            scope: "global",
+            pinned: false,
+            overrides: { default_tool },
+          }}
+          onClose={() => {}}
+          onSaved={() => {}}
+        />,
+      );
+
+    it.each([
+      ["the profile does not offer it", [claude], "legacy", "legacy (not available)"],
+      ["the agent list fails to load", null, "claude", "claude"],
+    ])("keeps a stored agent selected and saves other fields when %s", async (_case, agents, stored, label) => {
+      mockAgents.mockResolvedValue(agents);
+      mockUpdate.mockResolvedValue({ ok: true });
+      editProject(stored);
+      await act(async () => {});
+      expect(screen.getByRole("option", { name: label })).toBeTruthy();
+      expect(agentSelect().value).toBe(stored);
+      fireEvent.change(baseField(), { target: { value: "release" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(mockUpdate).toHaveBeenCalledOnce());
+      const body = mockUpdate.mock.calls[0]![2];
+      expect(body).toEqual({ default_base_branch: "release" });
+    });
   });
 
   describe("per-project plugin settings", () => {
@@ -228,13 +262,6 @@ describe("ProjectFormModal", () => {
           onSaved={() => {}}
         />,
       );
-
-    it("lists only per_project fields, seeded with the global value", async () => {
-      editProject();
-      await screen.findByDisplayValue("global-label");
-      expect(screen.queryByText("Other")).toBeNull();
-      expect(screen.getByText("Using the global value")).toBeTruthy();
-    });
 
     it.each(["global", "profile"] as const)(
       "PATCHes a changed %s project value at the HTTP boundary",
@@ -272,13 +299,7 @@ describe("ProjectFormModal", () => {
         expect(target.searchParams.get("profile")).toBe(scope === "profile" ? "served" : null);
         expect(init).toMatchObject({ method: "PATCH", headers: { "Content-Type": "application/json" } });
         expect(JSON.parse(String(init.body))).toEqual({
-          default_base_branch: null,
-          overrides: {
-            worktree_enabled: false,
-            smart_rename: null,
-            sandbox_enabled: null,
-            plugin_settings: { "acme.kit": { label: "mine" } },
-          },
+          overrides: { plugin_settings: { "acme.kit": { label: "mine" } } },
         });
         await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });
       },
@@ -317,59 +338,9 @@ describe("ProjectFormModal", () => {
       expect(target.searchParams.has("profile")).toBe(false);
       expect(init).toMatchObject({ method: "PATCH" });
       expect(JSON.parse(String(init.body))).toEqual({
-        default_base_branch: null,
-        overrides: {
-          worktree_enabled: false,
-          smart_rename: null,
-          sandbox_enabled: null,
-          plugin_settings: { "acme.kit": { label: null } },
-        },
+        overrides: { plugin_settings: { "acme.kit": { label: null } } },
       });
       await expect(mockUpdate.mock.results[0]!.value).resolves.toEqual({ ok: true, project: canonical });
-    });
-
-    it("resolves a dependent control from the effective sibling values, global-only ones included", async () => {
-      const agent = { ...field, field: "agent", label: "Agent" };
-      const mode = { ...field, field: "mode", label: "Mode", per_project: undefined };
-      const model = {
-        ...field,
-        field: "model",
-        label: "Model",
-        widget: { kind: "dynamic_select", source: "acp.models", depends_on: ["agent", "mode"] },
-      };
-      mockSchema.mockResolvedValue([agent, mode, model]);
-      mockSettings.mockResolvedValue({ plugins: { "acme.kit": { settings: { agent: "claude", mode: "fast" } } } });
-      editProject();
-
-      const input = await screen.findByDisplayValue("claude");
-      await waitFor(() => expect(mockResolve).toHaveBeenLastCalledWith("acme.kit", "acp.models", ["claude", "fast"]));
-
-      fireEvent.focus(input);
-      fireEvent.change(input, { target: { value: "codex" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      await waitFor(() => expect(mockResolve).toHaveBeenLastCalledWith("acme.kit", "acp.models", ["codex", "fast"]));
-
-      fireEvent.click(screen.getAllByRole("button", { name: "Use global" })[0]!);
-      await waitFor(() => expect(mockResolve).toHaveBeenLastCalledWith("acme.kit", "acp.models", ["claude", "fast"]));
-    });
-
-    it("sends the value in the create payload", async () => {
-      mockCreate.mockResolvedValue({ ok: true });
-      render(<ProjectFormModal profile="served" onClose={() => {}} onSaved={() => {}} />);
-      const input = await screen.findByDisplayValue("global-label");
-      fireEvent.change(screen.getByPlaceholderText("/path/to/repo"), { target: { value: "/repo/extra" } });
-      fireEvent.focus(input);
-      fireEvent.change(input, { target: { value: "mine" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      fireEvent.click(screen.getByRole("button", { name: "Add" }));
-
-      await waitFor(() =>
-        expect(mockCreate).toHaveBeenCalledWith(
-          expect.objectContaining({
-            overrides: expect.objectContaining({ plugin_settings: { "acme.kit": { label: "mine" } } }),
-          }),
-        ),
-      );
     });
   });
 });

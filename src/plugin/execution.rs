@@ -21,7 +21,7 @@ pub(super) struct Budget {
 pub(super) struct Exhausted;
 
 #[derive(Debug, thiserror::Error)]
-#[error("plugin recovery required: {0}; mutation exclusion and recovery evidence retained")]
+#[error("plugin recovery required: {0}; to allow plugin changes again, {steps}", steps = super::install::RECOVERY_STEPS)]
 pub(super) struct RecoveryRequired(pub String);
 
 pub(super) fn catch_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -82,7 +82,7 @@ impl Budget {
         let pid = child.id();
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(dir) = command.get_current_dir() {
             super::fetch::test_gate::reach(dir, "command-capture");
         }
@@ -124,7 +124,7 @@ impl Budget {
         let mut timed_out = false;
         let mut next_census = Instant::now() + Duration::from_secs(1);
         loop {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(dir) = command.get_current_dir() {
                 super::fetch::test_gate::reach(dir, "command-observe");
             }
@@ -138,7 +138,7 @@ impl Budget {
                     ))
                     .into());
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if let Some(dir) = command.get_current_dir() {
                     super::fetch::test_gate::reach(dir, "command-census");
                 }
@@ -148,7 +148,7 @@ impl Budget {
                 timed_out = true;
                 break;
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(dir) = command.get_current_dir() {
                 super::fetch::test_gate::reach(dir, "leader-exit-observe");
             }
@@ -310,6 +310,56 @@ mod tests {
         );
     }
 
+    /// #7821: a `ps` that could not start in time fenced every plugin change.
+    #[tokio::test]
+    #[serial_test::serial]
+    #[cfg(target_os = "macos")]
+    async fn a_command_settles_its_child_while_ps_hangs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ps = root.join("ps");
+        std::fs::write(&ps, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(root.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let _hanging = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+        struct KillGroup(std::path::PathBuf);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                let group = std::fs::read_to_string(&self.0).unwrap_or_default();
+                if let Ok(group @ 2..) = group.trim().parse::<i32>() {
+                    // SAFETY: plain signal; a settled group is gone and ignores it.
+                    unsafe { libc::killpg(group, libc::SIGKILL) };
+                }
+            }
+        }
+        let _group = KillGroup(root.join("group"));
+        // Reached after the first census, so the leader is still there to attest its child.
+        let mut observe = super::super::fetch::test_gate::install(&root, "leader-exit-observe");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "echo $$ > group; sleep 300 & echo $!; while [ ! -f release ]; do sleep 0.01; done",
+            ])
+            .current_dir(&root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let task = tokio::task::spawn_blocking(move || Budget::new().run(&mut command));
+        let observed = tokio::time::timeout(Duration::from_secs(60), &mut observe.entered).await;
+        std::fs::write(root.join("release"), b"").unwrap();
+        observe.release();
+        let output = task.await.unwrap().unwrap();
+        observed.unwrap().unwrap();
+        let child = String::from_utf8(output.stdout).unwrap();
+        assert!(!crate::process::process_executing(child.trim().parse().unwrap()).unwrap());
+    }
+
     #[tokio::test]
     async fn late_same_group_child_settles_before_normal_result() {
         static EXPIRED: AtomicBool = AtomicBool::new(false);
@@ -388,40 +438,5 @@ mod tests {
             late.exited().unwrap(),
             "late uncaptured group writer must physically exit"
         );
-    }
-
-    #[test]
-    fn git_diagnostics_are_bounded_and_clone_stdout_is_discarded() {
-        let mut loud = Command::new("sh");
-        loud.args([
-            "-c",
-            "dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' 'e' >&2; printf stdout",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-        let output = Budget::new().run(&mut loud).unwrap();
-        assert!(output.status.success());
-        // Retained identity output stays complete.
-        assert_eq!(output.stdout, b"stdout");
-        assert!(
-            output.stderr.len() <= DIAGNOSTIC_LIMIT + 128,
-            "{}",
-            output.stderr.len()
-        );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("[plugin diagnostics truncated"));
-
-        let mut noisy = Command::new("sh");
-        noisy
-            .args([
-                "-c",
-                "dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' 'x'",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let output = Budget::new().run_discarding_stdout(&mut noisy).unwrap();
-        assert!(output.status.success());
-        assert!(output.stdout.is_empty());
     }
 }

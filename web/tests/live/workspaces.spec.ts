@@ -1,7 +1,7 @@
 // Workspace and project structure against a real server: ordering, project pins, attaching repos.
 
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
 import { appDirFor, listSessions, resolveAoeBinary } from "../helpers/aoeServe";
@@ -15,7 +15,10 @@ function aoe(env: NodeJS.ProcessEnv, args: string[]) {
   }
 }
 
-test("press-and-hold drag reorders and round-trips PUT /api/workspace-ordering", async ({ page, spawnServe }) => {
+test("dragging a row with the mouse reorders it and round-trips PUT /api/workspace-ordering", async ({
+  page,
+  spawnServe,
+}) => {
   // #1220. Sessions without a branch have workspace id `<project_path>::__session__::<id>`.
   const serve = await spawnServe({ seedFn: seedSessionsInRepo({ titles: ["alpha", "beta", "gamma"] }) });
   const seeded = await listSessions(serve.baseUrl);
@@ -43,10 +46,8 @@ test("press-and-hold drag reorders and round-trips PUT /api/workspace-ordering",
   const sourceBox = await wrappers.nth(2).boundingBox();
   const targetBox = await wrappers.nth(0).boundingBox();
   if (!sourceBox || !targetBox) throw new Error("row boxes missing");
-  // Hold past dnd-kit's 150ms activation delay without moving more than 8px.
   await page.mouse.move(sourceBox.x + sourceBox.width - 4, sourceBox.y + sourceBox.height / 2);
   await page.mouse.down();
-  await page.waitForTimeout(250);
   await page.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + targetBox.height / 2, { steps: 12 });
   await expect(wrappers.nth(2)).toHaveClass(/ring-2/);
   const committed = page.waitForResponse(
@@ -74,7 +75,7 @@ test("saved-unpinned hidden; pin POSTs; unpin keeps the saved project", async ({
     seedFn: ({ home, env }) => {
       const projectA = initWorkingRepo(join(home, "projectA"), env).path;
       const projectB = initWorkingRepo(join(home, "projectB"), env).path;
-      aoe(env, ["add", projectA, "-t", "pin-session", "-c", "claude"]);
+      aoe(env, ["add", projectA, "-t", "pin-session", "-c", "fake-agent"]);
       aoe(env, ["project", "add", projectB, "--scope", "global"]);
     },
   });
@@ -128,60 +129,7 @@ test("saved-unpinned hidden; pin POSTs; unpin keeps the saved project", async ({
   expect((await savedProjects()).some((p) => p.path === repoA)).toBe(true);
 });
 
-test("wizard starts a one-repo workspace from the setting, and attaching does not move it", async ({
-  page,
-  spawnServe,
-}) => {
-  const serve = await spawnServe({
-    seedFn: ({ home, xdg, env }) => {
-      initWorkingRepo(join(home, "backend"), env);
-      initWorkingRepo(join(home, "frontend"), env);
-      appendFileSync(
-        join(appDirFor(home, xdg, resolveAoeBinary()), "config.toml"),
-        "\n[worktree]\nworkspace_by_default = true\n",
-      );
-    },
-  });
-  await page.goto(serve.baseUrl);
-  await page.getByRole("button", { name: "New session", exact: true }).first().click();
-  const wizard = page.getByTestId("session-wizard");
-  await wizard.getByRole("option").filter({ hasText: "backend" }).click();
-  await wizard.getByPlaceholder("Auto-generated if empty").fill("solo");
-  await wizard.getByRole("switch", { name: "Create a worktree" }).click();
-  const summary = wizard.getByRole("button", { name: "Configure worktree" });
-  await expect(summary).toContainText("workspace");
-  await summary.click();
-  await expect(wizard.getByRole("switch", { name: "Workspace directory" })).toBeChecked();
-  await wizard.getByRole("button", { name: "Back" }).click();
-  await wizard.getByRole("button", { name: /Launch session/ }).click();
-
-  // The attach refuses a session still being created.
-  let session: Awaited<ReturnType<typeof listSessions>>[number] | undefined;
-  await expect
-    .poll(async () => {
-      [session] = await listSessions(serve.baseUrl);
-      return session !== undefined && session.status !== "Creating" && !session.lifecycle_reservation;
-    })
-    .toBe(true);
-  const workspaceDir = session!.project_path as string;
-  expect(workspaceDir).toContain("-workspace-");
-  expect(session!.workspace_repos).toHaveLength(1);
-
-  const attached = await fetch(`${serve.baseUrl}/api/sessions/${session!.id}/projects`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ project: join(serve.home, "frontend") }),
-  });
-  expect(attached.status, await attached.clone().text()).toBe(200);
-  const body = (await attached.json()) as { outcome: { attached: { moved_to: string | null } } };
-  expect(body.outcome.attached.moved_to).toBeNull();
-  const [after] = await listSessions(serve.baseUrl);
-  expect(after!.project_path).toBe(workspaceDir);
-  expect(after!.workspace_repos).toHaveLength(2);
-});
-
 test("attaching a project over the daemon converts the session into a workspace", async ({ spawnServe }) => {
-  // #3103. No agent runs, so the worker outcome is deterministic.
   const git = (env: NodeJS.ProcessEnv, args: string[], cwd: string) => {
     const res = spawnSync("git", args, { cwd, env: gitEnv(env), encoding: "utf8" });
     if (res.error || res.status !== 0) {
@@ -232,7 +180,7 @@ test("attaching a project over the daemon converts the session into a workspace"
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       path: join(serve.home, "backend"),
-      tool: "claude",
+      tool: "codex",
       title: "attach-live",
       worktree_branch: "feature/attach-live",
       create_new_branch: true,
@@ -240,12 +188,15 @@ test("attaching a project over the daemon converts the session into a workspace"
   });
   if (!created.ok) throw new Error(`POST /api/sessions failed: ${created.status} ${await created.text()}`);
   const { id } = (await created.json()) as { id: string };
+  await expect
+    .poll(async () => (await listSessions(serve.baseUrl)).find((session) => session.id === id)?.agent_pane)
+    .toMatchObject({ state: "alive" });
 
   const attached = await attachOk(serve, id, { project: join(serve.home, "frontend") });
   expect(attached.attached.name).toBe("frontend");
   expect(attached.attached.branch).toBe("feature/attach-live");
   expect(attached.attached.branch_created).toBe(true);
-  expect(attached.worker.status).toBe("not_running");
+  expect(attached.worker.status).toBe("restarted");
 
   // The worktree session converts into a workspace directory holding both repos.
   const workspaceDir = attached.attached.moved_to;

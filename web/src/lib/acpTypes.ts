@@ -35,8 +35,31 @@ export interface ToolCall {
   /** Parent `Task` call for sub-agent tool calls. */
   parent_tool_call_id?: string;
   memory_recall?: MemoryRecall | null;
+  /** Header the card renders from; absent for a tool no profile or agent described. */
+  tool_presentation?: ToolPresentation | null;
   /** Structured diffs from ACP `ToolCallContent::Diff` (Codex `apply_patch`); preferred over the args shape. */
   diffs?: DiffPreview[] | null;
+}
+
+export interface ToolPresentation {
+  /** A lucide kebab-case name; an unknown one renders the default icon. */
+  icon?: string;
+  label?: string;
+  primary?: string;
+  chips?: string[];
+  role?: "todo_list" | "workflow";
+  /** Input arguments the card leaves out of its input block. */
+  omit_args?: string[];
+  /** Built by AoE rather than sent by the agent; never replaces the agent's own header. */
+  synthesized?: true;
+}
+
+/** Newer wins, except a synthesized header never replaces one the agent sent. */
+export function mergeToolPresentation(
+  incoming: ToolPresentation | null | undefined,
+  prev: ToolPresentation | null | undefined,
+): ToolPresentation | null | undefined {
+  return incoming?.synthesized && prev && !prev.synthesized ? prev : (incoming ?? prev);
 }
 
 export interface MemoryRecall {
@@ -131,6 +154,8 @@ export interface ApprovalOption {
   option_id: string;
   name: string;
   kind: ApprovalOptionKind;
+  /** Markdown shown while the option is focused. */
+  preview?: string | null;
 }
 
 export interface Approval {
@@ -180,16 +205,28 @@ export interface ElicitationQuestion {
   minimum?: number | null;
   maximum?: number | null;
   default?: AnswerValue | null;
+  /** Field key of the question this free-text box is the "Other" answer of. */
+  other_for?: string | null;
+}
+
+/** The non-blank text typed in `question`'s "Other" box. */
+export function otherText(
+  question: ElicitationQuestion,
+  questions: ElicitationQuestion[],
+  answerOf: (fieldKey: string) => AnswerValue | undefined,
+): string | undefined {
+  const other = questions.find((q) => q.other_for === question.field_key);
+  const text = other && answerOf(other.field_key);
+  return typeof text === "string" ? text.trim() || undefined : undefined;
 }
 
 /** Mirror of `Elicitation` in src/acp/elicitations.rs. */
-export interface Elicitation {
+interface ElicitationBase {
   nonce: string;
   message: string;
   title?: string | null;
   description?: string | null;
   tool_call_id?: string | null;
-  questions: ElicitationQuestion[];
   requested_at: string;
   resolved?: {
     outcome: ElicitationOutcome;
@@ -197,10 +234,29 @@ export interface Elicitation {
   } | null;
 }
 
+export interface FormElicitation extends ElicitationBase {
+  mode: "form";
+  questions: ElicitationQuestion[];
+}
+
+export interface UrlElicitation extends ElicitationBase {
+  mode: "url";
+  url: string;
+  elicitation_id: string;
+}
+
+export type Elicitation = FormElicitation | UrlElicitation;
+
+/** Older peers and caches send forms without a `mode`. */
+export function withElicitationMode(e: Elicitation): Elicitation {
+  return (e as Partial<Elicitation>).mode ? e : ({ ...e, mode: "form" } as Elicitation);
+}
+
 export type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
 
 export type ElicitationResolution =
   | { action: "accept"; answers: Record<string, AnswerValue> }
+  | { action: "open" }
   | { action: "decline" }
   | { action: "cancel" };
 
@@ -245,14 +301,16 @@ function renderAnswerValue(question: ElicitationQuestion, value: AnswerValue): s
 
 /** Mirrors `summarize_answers` in src/acp/elicitations.rs so the optimistic row matches the server's. */
 export function summarizeAnswers(elicitation: Elicitation, answers: Record<string, AnswerValue>): ElicitationAnswer[] {
+  if (elicitation.mode === "url") return [];
   const out: ElicitationAnswer[] = [];
   for (const question of elicitation.questions) {
+    if (question.other_for != null) continue;
     const value = answers[question.field_key];
-    if (value === undefined) continue;
-    out.push({
-      question: question.title || question.field_key,
-      answer: renderAnswerValue(question, value),
-    });
+    const picked = value === undefined ? undefined : renderAnswerValue(question, value);
+    const other = otherText(question, elicitation.questions, (key) => answers[key]);
+    const answer = other === undefined ? picked : picked ? `${picked}; Other: ${other}` : other;
+    if (answer === undefined) continue;
+    out.push({ question: question.title || question.field_key, answer });
   }
   return out;
 }
@@ -271,6 +329,7 @@ export type IncompatibleAgentDetail =
   | {
       kind: "missing_agent_info";
       expected_package: string;
+      required?: string;
       install_command: string;
       auto_install: boolean;
     }
@@ -373,13 +432,18 @@ export interface AcpConnectionUnavailability {
   phase: "initializing" | "establishing" | "established";
 }
 
-
 export type AcpEvent =
-  | { PlanUpdated: { plan: Plan } }| {
+  | { AcpConnectionUnavailable: AcpConnectionUnavailability }
+  | { PlanRemoved: { plan_id: string } }
+  | { PlanUpdated: { plan: Plan } }
+  | {
       TodoListUpdated: {
         todos: Array<{ id: string; text: string; completed: boolean }>;
       };
-    }| { SessionTitleSuggested: { title: string } }| { ToolCallStarted: { tool_call: ToolCall } }| {
+    }
+  | { SessionTitleSuggested: { title: string } }
+  | { ToolCallStarted: { tool_call: ToolCall } }
+  | {
       ToolCallCompleted: {
         tool_call_id: string;
         is_error: boolean;
@@ -390,11 +454,14 @@ export type AcpEvent =
         completed_at?: string;
         /** Synchronous launch of an async sub-agent whose real work never reports back on this stream. */
         async_subagent?: boolean;
+        output_redacted?: boolean;
       };
-    }| {
+    }
+  | {
       /** Latest full content snapshot (a replacement, not an append). */
       ToolCallContent: { tool_call_id: string; content: string };
-    }| {
+    }
+  | {
       /** Late inputs/title for a started tool call; claude-agent-acp fills in the command here. */
       ToolCallUpdated: {
         tool_call_id: string;
@@ -406,32 +473,61 @@ export type AcpEvent =
         started_at?: string | null;
         /** A non-empty list replaces the card's diffs; null leaves them untouched. */
         diffs?: DiffPreview[] | null;
+        /** Adopted only while the call has no parent yet. */
+        parent_tool_call_id?: string | null;
+        tool_presentation?: ToolPresentation | null;
       };
-    }| { ApprovalRequested: { approval: Approval } }| { ApprovalResolved: { nonce: string; decision: ApprovalDecision } }| { ElicitationRequested: { elicitation: Elicitation } }| {
+    }
+  | { ApprovalRequested: { approval: Approval } }
+  | { ApprovalResolved: { nonce: string; decision: ApprovalDecision } }
+  | { ElicitationRequested: { elicitation: Elicitation } }
+  | {
       ElicitationResolved: {
         nonce: string;
         outcome: ElicitationOutcome;
         answers?: ElicitationAnswer[];
       };
-    }| "SessionCleared"| "ConversationCompactionStarted"| "ConversationCompacted"| "ConversationCompactionFailed"| { ConversationCompactionSummary: { compaction_id: string; text: string } }| { DiffEmitted: { diff: DiffPreview } }| "ThinkingStarted"| "ThinkingEnded"| { RateLimit: { info: RateLimitInfo } }| { RateLimitAutoResumed: { resets_at: string; manual?: boolean } }| {
+    }
+  | "SessionCleared"
+  | "ConversationCompactionStarted"
+  | "ConversationCompacted"
+  | "ConversationCompactionFailed"
+  | { ConversationCompactionSummary: { compaction_id: string; text: string } }
+  | { DiffEmitted: { diff: DiffPreview } }
+  | "ThinkingStarted"
+  | "ThinkingEnded"
+  | { RateLimit: { info: RateLimitInfo } }
+  | { RateLimitAutoResumed: { resets_at: string; manual?: boolean } }
+  | {
       SessionNotice: {
         severity: string;
         title: string;
         description?: string | null;
         key?: string | null;
       };
-    }| { UsageUpdated: { usage: SessionUsage } }| { ModeChanged: { mode: SessionMode } }| {
+    }
+  | { UsageUpdated: { usage: SessionUsage } }
+  | { ModeChanged: { mode: SessionMode } }
+  | {
       ModesAvailable: {
         current_mode_id: string;
         modes: Array<{ id: string; name: string; description?: string | null }>;
       };
-    }| { CurrentModeChanged: { current_mode_id: string } }| { ModeSwitchFailed: { mode_id: string; reason: string } }| { AvailableCommandsUpdated: { commands: AvailableCommand[] } }| { ConfigOptionsUpdated: { options: ConfigOptionDescriptor[] } }| {
+    }
+  | { CurrentModeChanged: { current_mode_id: string } }
+  | { ModeSwitchFailed: { mode_id: string; reason: string } }
+  | { AvailableCommandsUpdated: { commands: AvailableCommand[] } }
+  | { ConfigOptionsUpdated: { options: ConfigOptionDescriptor[] } }
+  | {
       ConfigOptionSwitchFailed: {
         config_id: string;
         value: string;
         reason: string;
       };
-    }| { AuthStatusUpdated: { status: AuthStatus | null } }| { RawAgentUpdate: { payload: unknown } }| {
+    }
+  | { AuthStatusUpdated: { status: AuthStatus | null } }
+  | { RawAgentUpdate: { payload: unknown } }
+  | {
       BackgroundAgentLaunched: {
         agent_id: string;
         tool_call_id: string;
@@ -441,7 +537,8 @@ export type AcpEvent =
         workflow?: WorkflowRef | null;
         started_at: string;
       };
-    }| {
+    }
+  | {
       BackgroundAgentProgress: {
         agent_id: string;
         status: BackgroundAgentStatus;
@@ -451,7 +548,8 @@ export type AcpEvent =
         last_text?: string | null;
         at: string;
       };
-    }| {
+    }
+  | {
       BackgroundAgentCompleted: {
         agent_id: string;
         status: BackgroundAgentStatus;
@@ -460,7 +558,17 @@ export type AcpEvent =
         warning?: string | null;
         ended_at: string;
       };
-    }| { SubagentUpdated: { subagent: SubagentRecord; at: string } }| { AgentMessageChunk: { text: string; message_id?: string } }| { AgentThoughtChunk: { text: string; message_id?: string } }| { CancelRequested: { escalates_at: string } }| { Stopped: { reason: string } }| { AgentStartupError: { message: string; cause?: StartupCause } }| { PromptRuntimeError: { message: string; evidence?: OperationErrorEvidence | null } }| { IncompatibleAgent: { detail: IncompatibleAgentDetail } }| { IntegrationLost: { reason: IntegrationLostReason } }| {
+    }
+  | { SubagentUpdated: { subagent: SubagentRecord; at: string } }
+  | { AgentMessageChunk: { text: string; message_id?: string } }
+  | { AgentThoughtChunk: { text: string; message_id?: string } }
+  | { CancelRequested: { escalates_at: string } }
+  | { Stopped: { reason: string } }
+  | { AgentStartupError: { message: string; cause?: StartupCause } }
+  | { PromptRuntimeError: { message: string; evidence?: OperationErrorEvidence | null } }
+  | { IncompatibleAgent: { detail: IncompatibleAgentDetail } }
+  | { IntegrationLost: { reason: IntegrationLostReason } }
+  | {
       UserPromptSent: {
         text: string;
         attachments?: PromptAttachmentRefWire[];
@@ -471,7 +579,8 @@ export type AcpEvent =
         /** Where the prompt entered AoE; absent or "unknown" must be treated as untrusted. */
         origin?: PromptOrigin;
       };
-    }| {
+    }
+  | {
       UserDiffCommentsPrompt: {
         intro: string;
         outro: string;
@@ -479,7 +588,8 @@ export type AcpEvent =
         comments: DiffComment[];
         assembledMarkdown: string;
       };
-    }| {
+    }
+  | {
       PromptCapabilities: {
         image: boolean;
         audio: boolean;
@@ -487,7 +597,13 @@ export type AcpEvent =
         /** Absent on older events; treat as false. */
         steering?: boolean;
       };
-    }| { AcpSessionAssigned: Record<string, unknown> }| { SessionContextReset: { reason: string } }| { WakeupScheduled: { at: string; reason: string | null } }| { MonitorArmed: { description: string | null } }| {
+    }
+  | { AcpSessionAssigned: { acp_session_id: string; connection_ready?: boolean | null } }
+  | { SessionContextReset: { reason: string } }
+  | { WakeupScheduled: { at: string; reason: string | null } }
+  | { MonitorArmed: { description: string | null } }
+  | { MonitorTaskStarted: { tool_call_id: string; task_id: string } }
+  | {
       BackgroundTaskStarted: {
         task_id: string;
         tool_call_id?: string;
@@ -495,7 +611,37 @@ export type AcpEvent =
         workflow?: { run_id: string; name: string; summary?: string | null } | null;
         started_at?: string | null;
       };
-    }| { BackgroundTaskFinished: { task_id: string; ended_at?: string | null } }| { WorkflowRunStarted: { run_id: string; started_at?: string | null } }| { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }| { WorkflowRunFinished: { run_id: string } }| { AgentSwitched: { from: string; to: string; reason: string } }| { AcpConnectionUnavailable: AcpConnectionUnavailability }| { AcpSessionAssigned: { acp_session_id: string; connection_ready?: boolean | null } }| { PlanRemoved: { plan_id: string } }| { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }| { ConversationSummary: { text: string; summarized_until_seq: number } }| { TurnStarted: { generation: number; ordinal: number } };
+    }
+  | {
+      BackgroundTaskFinished: {
+        task_id: string;
+        /** Absent in older logs, read as completed. */
+        status?: BackgroundTaskStatus | null;
+        exit_code?: number | null;
+        ended_at?: string | null;
+      };
+    }
+  | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
+  | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
+  | { WorkflowRunFinished: { run_id: string } }
+  | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
+  | { PromptHandoffFailed: FailedHandoff }
+  | { AgentSwitched: { from: string; to: string; reason: string } }
+  | { ConversationSummary: { text: string; summarized_until_seq: number } }
+  | { TurnStarted: { generation: number; ordinal: number } };
+
+export interface FailedHandoff {
+  row_id: string;
+  failure: PromptHandoffFailure;
+}
+
+/** Why a stored prompt has no confirmed handoff to the agent: it never got it, or may have acted on it. */
+export interface PromptHandoffFailure {
+  outcome: "refused" | "unknown";
+  reason: string;
+  /** The seq the prompt was stored at; a retry under the same id has its own. */
+  attempt: number;
+}
 
 export interface PromptAttachmentRefWire {
   id: string;
@@ -584,6 +730,8 @@ export interface ReducedState {
     description?: string | null;
   }>;
   current_mode_id: string | null;
+  /** A cold field, absent while `unchanged` lists it. */
+  config_options?: ConfigOptionDescriptor[];
   auth_status?: AuthStatus | null;
   turn_active: boolean;
   /** Seq of the live turn's `TurnStarted` event, the `if_turn_seq` of a conditional cancel or stop; absent when idle. */
@@ -605,20 +753,31 @@ export interface ReducedState {
   prompt_wake_eligible?: boolean | null;
   host_prompt_intent?: string | null;
   establishment_revision?: EstablishmentRevision | null;
+  /** The current pending selection can be retried without replaying an uncertain request. */
+  prepared_retry?: boolean;
+  /** The current saved load can be retried using establishment_revision. */
+  retry_same?: boolean;
   last_seq?: number;
-  /** Background shells, running and recently finished; omitted when there are none. */
-  background_shells?: {
+  operation_error?: OperationErrorEvidence | null;
+  /** Whether late progress belongs to a failed prompt, even without its terminal frame. */
+  prompt_failed?: boolean;
+  /** Background tasks, running and recently finished; omitted when there are none. */
+  background_tasks?: {
     task_id: string;
     command: string;
+    status: BackgroundTaskStatus;
+    exit_code?: number | null;
     started_at?: string | null;
     ended_at?: string | null;
-    finished?: boolean;
+    workflow?: boolean;
   }[];
   /** Open `_meta.aoe` workflow runs; omitted when there are none. */
   lifecycle_runs?: { run_id: string; progress?: WorkflowProgress | null }[];
-  /** The session's workflow runs; omitted when there are none. */
-  /** The subagent roster; the Web projection keeps it for children older than the replay tail. */
+  /** The subagent roster, kept for children older than the replay tail. */
   subagents?: SubagentRecord[];
+  /** Background agents, finished ones capped by the daemon; a cold field, so `unchanged` may omit it. */
+  background_agents?: BackgroundAgentWire[];
+  /** The session's workflow runs; omitted when there are none. */
   workflow_runs?: {
     task_id: string;
     tool_call_id: string;
@@ -632,21 +791,44 @@ export interface ReducedState {
 export interface InteractionError {
   message: string;
   target?: { kind: "approval" | "elicitation"; nonce: string };
+  /** The prompt it is about: a label on that prompt's server row replaces it. */
+  promptId?: string;
+  /** The operation that raised it, so that operation clears only its own error. */
+  owner?: string;
 }
 
 /**
  * A startup failure the daemon diagnosed; mirrors `StartupCause` in `src/acp/state.rs`. A login-required
- * cause carries the `command` and `profile` the banner hands to the login it starts.
+ * cause carries the `command` and `profile` the banner hands to the login it starts. An adapter cause's
+ * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
   | { kind: "container_missing" }
   | { kind: "sandbox_login_required"; command?: string; profile?: string }
-  | { kind: "sandbox_login_unsupported" };
+  | { kind: "sandbox_login_unsupported" }
+  | { kind: "sandbox_config_unreadable"; path: string; repair?: string }
+  | { kind: "adapter_setup_failed"; adapter: string; repair?: string }
+  | { kind: "agent_cli_missing"; agent: string }
+  | { kind: "adapter_unavailable"; adapter: string; reason: AdapterUnavailableReason; repair?: string }
+  | { kind: "auth_required" };
+
+/** Mirrors `AdapterUnavailable`; a newer Daemon's reason arrives as `unknown`. */
+export type AdapterUnavailableReason =
+  | "auto_install_off"
+  | "not_in_adapters_dir"
+  | "node_too_old"
+  | "node_override_too_old"
+  | "unknown";
 
 const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
   "container_missing",
   "sandbox_login_required",
   "sandbox_login_unsupported",
+  "sandbox_config_unreadable",
+  "adapter_setup_failed",
+  "agent_cli_missing",
+  "adapter_unavailable",
+  "auth_required",
 ];
 
 /** `error` of the 409 a launch held until the sandbox login exists answers with. */
@@ -675,19 +857,21 @@ export interface AcpState {
   optimisticRows: ActivityRow[];
   /** Frames with `seq` at or below this are dropped, so replays are idempotent. */
   lastSeq: number;
-  /** Highest sequence a reduced snapshot already counted toward subagent runs. */
+  /** Reduced-state watermark for the settled turn and its failure fence. */
+  turnProjectionSeq?: number;
+  /** Highest seq a `reduced_state` snapshot covered; replayed frames at or below it are already in its `runs`. */
   subagentsSeq?: number;
   /** A current input receipt was observed for this connection. */
   sessionAssigned: boolean;
   /** This dashboard restarted a start still in progress; its own stop doesn't read as a stopped Worker. Not persisted. */
   restartInFlight: boolean;
-  /** Counts restarts ended by a current receipt, startup error or another stop. */
+  /** Advances at current readiness and other startup boundaries so late acknowledgements cannot affect a new start. */
   restartEpoch: number;
-  /** A restart stopped the sent prompt and it hasn't been sent again. Kept here because the restart's stop
-   *  unmounts the startup line before the restart answers. Not persisted. */
-  restartStoppedSent: boolean;
   /** Why a restart failed after its stop, which unmounts the startup line; the stopped banner shows it. Not persisted. */
   restartFailure: string | null;
+  /** A startup line restart's replacement failed, which ends the prompts it carried as stopped. Cleared by a
+   *  new prompt or restart. Not persisted. */
+  restartFailedStart: boolean;
   /** The startup error a Retry is retrying, kept while it runs and on the error that ends it, so its banner
    *  can say whether the cause changed. Not persisted. */
   retriedError: string | null;
@@ -700,11 +884,13 @@ export interface AcpState {
   integrationLostSnapshotSeq: number | null;
   /** Why `startupError` happened, when the Daemon said; set and cleared with it. */
   startupCause: StartupCause | null;
+  /** Error code from a refused dashboard Retry, not a Daemon startup event. */
+  startupRefusalCode?: string;
   /** Counts the events that cleared the startup error; a late blocked launch from before one is stale. */
   startupRecoveries: number;
   /** `startupRecoveries` as each in-flight prompt was sent, for the refused-launch guard. */
   promptRecoveries: Record<string, number>;
-  /** Adapter compatibility failure; replaces the session view with `StartupErrorScreen`. */
+  /** Adapter compatibility failure; shown as `AdapterCard` at the end of the transcript. */
   incompatibleAgent: IncompatibleAgentDetail | null;
   lastError: string | null;
   lastErrorEvidence: OperationErrorEvidence | null;
@@ -724,7 +910,13 @@ export interface AcpState {
   /** Live actor-local cancellation identity; never restored from history or cache. */
   hostPromptIntent: string | null;
   establishmentRevision: EstablishmentRevision | null;
+  /** Live daemon eligibility, never inferred from history. */
+  preparedRetry: boolean;
+  retrySame: boolean;
   interactionError: InteractionError | null;
+  /** Queued rows shown again while their DELETE is unanswered; they are not editable until it settles. */
+  unresolvedRemovals: string[];
+  promptFailed: boolean;
   /** Derived from `serverTurnActive || inflightPromptIds.length > 0`; never written directly. */
   turnActive: boolean;
   /** The daemon's `turn_active`; only it knows whether a mid-turn prompt was steered into the running turn. */
@@ -792,10 +984,8 @@ export interface AcpState {
   backgroundAgents: BackgroundAgent[];
   /** Subagent roster from the ACP subagents RFD, one record per child session. */
   subagents: SubagentRecord[];
-  /** Ids of running background tasks that are not sub-agents (backgrounded commands, workflow runs). */
-  backgroundTasks: string[];
-  /** Backgrounded shell commands, running and recently finished, oldest first. */
-  backgroundShells: BackgroundShell[];
+  /** Background tasks that are not sub-agents (backgrounded commands, workflow runs), running and recently finished, oldest first. */
+  backgroundTasks: BackgroundTask[];
   /** Workflow runs by the `Workflow` tool call that launched them. */
   workflowRuns: Record<string, WorkflowRun>;
   /** Runs explicitly covered by the latest current daemon snapshot. */
@@ -806,6 +996,10 @@ export interface AcpState {
   sessionNotices: SessionNotice[];
   /** Ids dismissed in this tab. Local, so it never clears another client. */
   dismissedNoticeIds: string[];
+  /** Failed handoffs (`handoffKey`) whose label was dismissed in this browser. */
+  dismissedLabels: string[];
+  /** Failed handoffs received since this state was created. A page read before one was stored can arrive after it. */
+  failedHandoffs: FailedHandoff[];
 }
 
 /** Progress an agent reports for a `_meta.aoe` workflow run. */
@@ -882,21 +1076,37 @@ export interface WorkflowRef {
   phase: string;
 }
 
-/** Mirrors the daemon's cap on finished shells kept per session. */
-export const MAX_FINISHED_BACKGROUND_SHELLS = 20;
+/** Mirrors the daemon's cap on finished background tasks kept per session. */
+export const MAX_FINISHED_BACKGROUND_TASKS = 20;
 
-export interface BackgroundShell {
+export const BACKGROUND_TASK_STATUSES = ["running", "completed", "failed", "stopped", "killed"] as const;
+export type BackgroundTaskStatus = (typeof BACKGROUND_TASK_STATUSES)[number];
+
+export interface BackgroundTask {
   taskId: string;
+  /** The Bash command, or the workflow's name. */
   command: string;
+  status: BackgroundTaskStatus;
+  exitCode: number | null;
   startedAt: string | null;
   endedAt: string | null;
-  finished: boolean;
+  /** A workflow run's task, not a shell command. */
+  workflow?: boolean;
 }
 
-/** Drops the oldest finished shells beyond the cap. */
-function capFinishedShells(shells: BackgroundShell[]): BackgroundShell[] {
-  let drop = shells.filter((s) => s.finished).length - MAX_FINISHED_BACKGROUND_SHELLS;
-  return drop > 0 ? shells.filter((s) => !(s.finished && drop-- > 0)) : shells;
+/** Drops the oldest finished tasks beyond the cap, shells and workflows counted apart. */
+function capFinishedTasks(tasks: BackgroundTask[]): BackgroundTask[] {
+  const trim = (list: BackgroundTask[], workflow: boolean) => {
+    const finished = (t: BackgroundTask) => !!t.workflow === workflow && t.status !== "running";
+    let drop = list.filter(finished).length - MAX_FINISHED_BACKGROUND_TASKS;
+    return drop > 0 ? list.filter((t) => !(finished(t) && drop-- > 0)) : list;
+  };
+  return trim(trim(tasks, false), true);
+}
+
+/** The shell commands among the tasks. */
+export function shellTasks(tasks: BackgroundTask[]): BackgroundTask[] {
+  return tasks.filter((t) => !t.workflow);
 }
 
 export interface WorkflowRun {
@@ -907,6 +1117,25 @@ export interface WorkflowRun {
   /** Set by its task's finish, or by a later start reusing the task id. */
   finished?: boolean;
   endedAt?: string | null;
+}
+
+/** Wire mirror of the Rust `BackgroundAgentRecord`; unset optionals are omitted. */
+export interface BackgroundAgentWire {
+  agent_id: string;
+  tool_call_id: string;
+  description: string;
+  prompt: string;
+  model: string;
+  workflow?: WorkflowRef | null;
+  status: BackgroundAgentStatus;
+  started_at: string;
+  ended_at?: string | null;
+  tool_count?: number;
+  tools?: BackgroundAgentTool[];
+  last_tool?: string | null;
+  last_text?: string | null;
+  result?: string | null;
+  warning?: string | null;
 }
 
 export interface BackgroundAgent {
@@ -943,10 +1172,17 @@ export interface QueuedPrompt {
   id: string;
   text: string;
   queuedAt: string;
+  held?: boolean;
   /** Server-side after enqueue; local rows keep base64 only for the thumbnail and are never persisted with it. */
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */
   pending?: boolean;
+  /** An unconfirmed Clear paused automatic replay of this pending row. */
+  clearPending?: boolean;
+  /** An explicit edit to a pending row whose PATCH has not been confirmed. */
+  pendingEdit?: true;
+  /** Display only: this browser sends the row after an earlier message is answered. Never stored. */
+  waiting?: boolean;
 }
 
 export interface ActivityRow {
@@ -985,17 +1221,51 @@ export interface ActivityRow {
   originPlugin?: string;
   /** Session that sent a `user_prompt` row over MCP; unset when the user typed it. */
   originSession?: string;
+  /** A `user_prompt` row the agent never got: on a server row the Daemon says so, else this browser's send failed. */
+  notSent?: true;
+  /** A server `user_prompt` row the agent may have acted on, says the Daemon. */
+  outcomeUnknown?: true;
+  /** On a server `user_prompt` row: the seq it was stored at. On a browser's Not sent row whose server row landed: the
+   *  last seq its attempt can have. */
+  promptSeq?: number;
+  /** On a server row shown with this browser's Not sent label: that label's `promptSeq`, null when it has none. Shown
+   *  rows only, never stored. */
+  browserLabel?: number | null;
+  /** On a server row whose Not sent label was dismissed. Shown rows only, never stored. */
+  neverSent?: true;
+  /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
+   *  it does. */
+  unconfirmed?: true;
+  /** On a Not confirmed row: the receipt's message, raised once as the strip's error if the server row lands first.
+   *  Memory only, never stored. */
+  unconfirmedMessage?: string;
+  /** On a labelled row: why, from the Daemon's record or the failed send (its status and trimmed detail). */
+  sendFailure?: string;
+  /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if
+   *  no history had loaded. A labelled row shows right after it. */
+  afterId?: string | null;
+  /** On a labelled row read back after a reload: how many attachments it had, whose bytes are not kept. */
+  attachmentsNotKept?: number;
   /** Other queued rows folded into this `user_prompt` row; their optimistic rows are retired with it. */
   mergedPromptIds?: string[];
   output?: ToolOutputBlock[];
   elicitationAnswers?: ElicitationAnswer[];
   asyncSubagent?: boolean;
+  /** The agent withheld this call's output; `text` says so. */
+  outputRedacted?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
+  /** On rows of a Turn no prompt opened: the seq that opened it. */
+  unpromptedTurn?: number;
+  /** From a conversation an import or a fork replayed: `at` is when it was loaded, not sent. */
+  imported?: boolean;
   at: string; // ISO-8601
 }
 
-export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "unknown";
+export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
+
+/** Names the dashboard to the Daemon: the origin of a prompt, and whose theme a new session starts with. */
+export const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
 
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
@@ -1013,6 +1283,8 @@ export interface TranscriptRow {
   origin_plugin?: string;
   origin_session?: string;
   merged_prompt_ids?: string[];
+  prompt_seq?: number;
+  handoff_failure?: PromptHandoffFailure;
   diff_comments?: {
     intro: string;
     outro: string;
@@ -1021,7 +1293,10 @@ export interface TranscriptRow {
   };
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
+  output_redacted?: boolean;
   message_start?: boolean;
+  unprompted_turn?: number;
+  imported?: boolean;
 }
 
 export type TranscriptDelta =
@@ -1051,6 +1326,33 @@ export function storedAttachment(a: PromptAttachmentRefWire, sessionId: string):
   };
 }
 
+const handoffLabel = (failure: PromptHandoffFailure): Partial<ActivityRow> => ({
+  [failure.outcome === "refused" ? "notSent" : "outcomeUnknown"]: true,
+  sendFailure: failure.reason,
+});
+
+/** Names a server prompt row's attempt, so a retry under the same id is another one. */
+export const handoffKey = (row: ActivityRow) => `${row.id}@${row.promptSeq}`;
+/** Kept with the dismissed labels: an attempt put back into the message box, whose row the transcript drops. */
+export const putBackKey = (row: ActivityRow) => `${handoffKey(row)}:put-back`;
+
+export const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
+
+/** A browser's Not sent row once its server row landed. A log from before `PromptHandoffFailed` doesn't say that send
+ *  failed, so the row stays to label it, until the Daemon does or stores a retry. */
+export function landedNotSent(row: ActivityRow, server: ActivityRow, lastSeq: number): ActivityRow | null {
+  if (!row.notSent || isLabelled(server)) return null;
+  // A server row cached before the upgrade has no seq; its attempt is in the log read so far.
+  if (row.promptSeq === undefined) return { ...row, promptSeq: server.promptSeq ?? lastSeq };
+  return (server.promptSeq ?? 0) > row.promptSeq ? null : row;
+}
+
+/** Labels a held prompt whose failed handoff no row update brought: its row lay outside the replayed page. */
+export function labelFailedHandoff(rows: ActivityRow[], { row_id, failure }: FailedHandoff): ActivityRow[] {
+  const at = rows.findIndex((r) => r.id === row_id && r.promptSeq === failure.attempt && !isLabelled(r));
+  return at === -1 ? rows : rows.with(at, { ...rows[at]!, ...handoffLabel(failure) });
+}
+
 export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): ActivityRow {
   const tool: ToolCall | undefined = row.tool
     ? { ...row.tool, raw_name: row.tool.raw_name ?? row.tool.name }
@@ -1073,6 +1375,8 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     ...(row.origin_plugin ? { originPlugin: row.origin_plugin } : {}),
     ...(row.origin_session ? { originSession: row.origin_session } : {}),
     ...(row.merged_prompt_ids && row.merged_prompt_ids.length > 0 ? { mergedPromptIds: row.merged_prompt_ids } : {}),
+    ...(row.prompt_seq != null ? { promptSeq: row.prompt_seq } : {}),
+    ...(row.handoff_failure ? handoffLabel(row.handoff_failure) : {}),
     ...(row.diff_comments
       ? {
           diffComments: {
@@ -1087,44 +1391,121 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       ? { elicitationAnswers: row.elicitation_answers }
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
+    ...(row.output_redacted ? { outputRedacted: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
+    ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
+    ...(row.imported ? { imported: true } : {}),
   };
 }
 
-/** Merge server rows by id; a sparse `tool_start` folded on a later replay page must not clobber a richer one. */
+/** A page and the live updates can cross, so a prompt sent again under its id keeps its later attempt. */
+const laterAttempt = (held: ActivityRow, row: ActivityRow) =>
+  (held.promptSeq ?? 0) > (row.promptSeq ?? 0) ? held : row;
+
+/** Update a row already present; a sparse `tool_start` folded on a later replay page must not clobber a richer one. */
+function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
+  if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
+    const merged = mergeToolStart(prev.tool, row.tool);
+    // Keep the earliest raw_name across a retitling merge for subagent classification.
+    if (prev.tool.raw_name) merged.raw_name = prev.tool.raw_name;
+    return {
+      ...prev,
+      tool: merged,
+      text: merged.name,
+      at: merged.started_at,
+    };
+  }
+  return laterAttempt(prev, row);
+}
+
+/**
+ * Put a placeholder start before each terminal row whose start is not held, as the server does for a completion
+ * without one: a resume after a reset sends only the terminal of a tool whose start sat below the reset's rows.
+ */
+function withMissingStarts(rows: ActivityRow[], held: Map<string, number>): ActivityRow[] {
+  const seen = new Set<string>();
+  const out: ActivityRow[] = [];
+  for (const row of rows) {
+    const id = row.toolCallId;
+    const startId = `start-${id}`;
+    const terminal = row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped";
+    if (id && terminal && !held.has(startId) && !seen.has(startId)) {
+      seen.add(startId);
+      out.push({
+        id: startId,
+        kind: "tool_start",
+        text: "tool call",
+        toolCallId: id,
+        tool: { id, name: "tool call", kind: "other", args_preview: "", started_at: row.at },
+        at: row.at,
+      });
+    }
+    seen.add(row.id);
+    out.push(row);
+  }
+  return out;
+}
+
+/** Merge server rows by id, appending unseen ones. */
 export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]): ActivityRow[] {
   if (incoming.length === 0) return existing;
   const indexById = new Map<string, number>();
   existing.forEach((r, i) => indexById.set(r.id, i));
+  incoming = withMissingStarts(incoming, indexById);
   let out = existing;
   const ensureCopy = () => {
     if (out === existing) out = existing.slice();
   };
   for (const row of incoming) {
     const idx = indexById.get(row.id);
+    ensureCopy();
     if (idx === undefined) {
-      ensureCopy();
       indexById.set(row.id, out.length);
       out.push(row);
-      continue;
-    }
-    ensureCopy();
-    const prev = out[idx]!;
-    if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
-      const merged = mergeToolStart(prev.tool, row.tool);
-      // Keep the earliest raw_name across a retitling merge for subagent classification.
-      if (prev.tool.raw_name) merged.raw_name = prev.tool.raw_name;
-      out[idx] = {
-        ...prev,
-        tool: merged,
-        text: merged.name,
-        at: merged.started_at,
-      };
     } else {
-      out[idx] = row;
+      out[idx] = mergeServerRow(out[idx]!, row);
     }
   }
   return out;
+}
+
+/**
+ * Merge a server-ordered snapshot by id. Unseen rows go right after the preceding snapshot row. Unseen rows
+ * before the first present one are dropped: they are older than the loaded window, and `loadOlder` fetches them.
+ * With no snapshot row present, everything is appended. `keepExisting` leaves matched rows untouched, for a
+ * snapshot taken before the existing copies were read; such a snapshot with no row present adds nothing.
+ */
+export function mergeSnapshotRows(
+  existing: ActivityRow[],
+  snapshot: ActivityRow[],
+  keepExisting = false,
+): ActivityRow[] {
+  if (snapshot.length === 0) return existing;
+  const indexById = new Map<string, number>();
+  existing.forEach((r, i) => indexById.set(r.id, i));
+  snapshot = withMissingStarts(snapshot, indexById);
+  const anyPresent = snapshot.some((r) => indexById.has(r.id));
+  // A snapshot no newer than the held rows that shares none of them holds only older rows: `loadOlder` fetches those.
+  if (keepExisting && !anyPresent && existing.length > 0) return existing;
+  const out = existing.slice();
+  const after = new Map<number, ActivityRow[]>();
+  const tail: ActivityRow[] = [];
+  let anchor: number | null = null;
+  for (const row of snapshot) {
+    const idx = indexById.get(row.id);
+    if (idx === undefined) {
+      if (!anyPresent) tail.push(row);
+      else if (anchor !== null) (after.get(anchor) ?? after.set(anchor, []).get(anchor)!).push(row);
+      continue;
+    }
+    if (!keepExisting) out[idx] = mergeServerRow(out[idx]!, row);
+    anchor = idx;
+  }
+  const result: ActivityRow[] = [];
+  out.forEach((r, i) => {
+    result.push(r, ...(after.get(i) ?? []));
+  });
+  return result.concat(tail);
 }
 
 /** Replace (or append) the row with `row.id`, keeping the earliest `raw_name` on a `tool_start`. */
@@ -1136,7 +1517,7 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
   if (prev.tool?.raw_name && row.tool && row.tool.raw_name !== prev.tool.raw_name) {
     next[idx] = { ...row, tool: { ...row.tool, raw_name: prev.tool.raw_name } };
   } else {
-    next[idx] = row;
+    next[idx] = laterAttempt(prev, row);
   }
   return next;
 }
@@ -1163,8 +1544,8 @@ export function emptyAcpState(): AcpState {
     sessionAssigned: false,
     restartInFlight: false,
     restartEpoch: 0,
-    restartStoppedSent: false,
     restartFailure: null,
+    restartFailedStart: false,
     retriedError: null,
     oldestSeq: 0,
     lagged: false,
@@ -1172,6 +1553,8 @@ export function emptyAcpState(): AcpState {
     lastError: null,
     lastErrorEvidence: null,
     interactionError: null,
+    unresolvedRemovals: [],
+    promptFailed: false,
     turnActive: false,
     serverTurnActive: false,
     promptSeq: 0,
@@ -1206,6 +1589,8 @@ export function emptyAcpState(): AcpState {
     pendingConfigOption: null,
     sessionNotices: [],
     dismissedNoticeIds: [],
+    dismissedLabels: [],
+    failedHandoffs: [],
     connectionUnavailableNotice: null,
     replayTurnActive: false,
     workflowSnapshotKeys: [],
@@ -1222,10 +1607,12 @@ export function emptyAcpState(): AcpState {
     inflightPromptIds: [],
     hostPromptIntent: null,
     establishmentRevision: null,
+    preparedRetry: false,
+    retrySame: false,
+    inflightPromptIds: [],
     integrationLost: null,
     integrationLostSnapshotSeq: null,
     subagents: [],
-    backgroundShells: [],
     startupError: null,
     startupCause: null,
     startupRecoveries: 0,
@@ -1272,8 +1659,11 @@ export function revokeNativeAuthority(state: AcpState): AcpState {
     !state.connectionReady &&
     !state.promptWakeEligible &&
     state.nativeSnapshotSeq == null &&
+    !state.originalDecisionNonces?.length &&
     state.hostPromptIntent == null &&
     state.establishmentRevision == null &&
+    !state.preparedRetry &&
+    !state.retrySame &&
     state.connectionUnavailable === null &&
     state.rateLimitRetriesExhausted === null &&
     state.rateLimitParked === null
@@ -1290,6 +1680,8 @@ export function revokeNativeAuthority(state: AcpState): AcpState {
     promptWakeEligible: false,
     hostPromptIntent: null,
     establishmentRevision: null,
+    preparedRetry: false,
+    retrySame: false,
     connectionUnavailableNotice: state.connectionUnavailable ?? state.connectionUnavailableNotice,
     connectionUnavailable: null,
     rateLimitRetriesExhausted: null,
@@ -1303,10 +1695,12 @@ function isSteeredContinuation(state: AcpState, precedingTurnActive: boolean): b
 }
 
 const PROXY_DEGRADED_NOTICE_ID = "notice-proxy-degraded";
+export const QUEUED_ATTACHMENTS_EXPIRED = "queued_attachments_expired";
 
 function applyNewTurnResets(next: AcpState): void {
   next.startupError = null;
   next.startupCause = null;
+  next.startupRefusalCode = undefined;
   if (!next.restartInFlight) next.retriedError = null;
   next.lastError = null;
   next.lastErrorEvidence = null;
@@ -1318,7 +1712,10 @@ function applyNewTurnResets(next: AcpState): void {
   next.workerStopped = false;
   next.workerRestarting = false;
   next.workerIdleStopped = false;
-  next.rejectedPrompts = [];
+  // A later queued prompt may start before the user sees the expired one.
+  if (next.rejectedPrompts.some((prompt) => prompt.reason !== QUEUED_ATTACHMENTS_EXPIRED)) {
+    next.rejectedPrompts = next.rejectedPrompts.filter((prompt) => prompt.reason === QUEUED_ATTACHMENTS_EXPIRED);
+  }
   next.agentUnresponsive = false;
   next.agentOrphaned = false;
   // A mid-wait user prompt is not the /loop wake; only clear once the wake time has passed.
@@ -1371,7 +1768,14 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     frame.event.AcpConnectionUnavailable.source !== "runner_record"
       ? false
       : next.serverTurnActive;
-  if (!covered) return next;
+  if (!covered) {
+    if (frame.seq <= (state.turnProjectionSeq ?? 0)) {
+      next.promptFailed = state.promptFailed;
+      next.serverTurnActive = state.serverTurnActive;
+      next.turnActive = deriveTurnActive(next);
+    }
+    return next;
+  }
 
   // A header can arrive before its raw catch-up. Replay still owns fields absent
   // from ReducedState: config/results, usage/cost, capabilities, diagnostics,
@@ -1402,6 +1806,11 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   next.connectionUnavailable = state.connectionUnavailable;
   next.connectionUnavailableNotice = state.connectionUnavailable ?? next.connectionUnavailableNotice;
   next.nativeSnapshotSeq = state.nativeSnapshotSeq;
+  next.hostPromptIntent = state.hostPromptIntent;
+  next.establishmentRevision = state.establishmentRevision;
+  next.preparedRetry = state.preparedRetry;
+  next.retrySame = state.retrySame;
+  next.promptFailed = state.promptFailed;
   next.originalDecisionNonces = state.originalDecisionNonces;
   next.promptWakeEligible = state.promptWakeEligible;
   next.serverTurnActive = state.serverTurnActive;
@@ -1414,10 +1823,8 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   const event = frame.event;
   const acknowledgedId = typeof event === "object" && "UserPromptSent" in event ? event.UserPromptSent.prompt_id : null;
   const acknowledgesOwnPrompt = !!acknowledgedId && state.inflightPromptIds.includes(acknowledgedId);
-  next.inflightPromptIds = acknowledgesOwnPrompt
-    ? state.inflightPromptIds.filter((id) => id !== acknowledgedId)
-    : state.inflightPromptIds;
-  next.turnActive = acknowledgesOwnPrompt ? deriveTurnActive(next) : state.turnActive;
+  if (typeof event !== "object" || !("UserPromptSent" in event)) next.inflightPromptIds = state.inflightPromptIds;
+  next.turnActive = deriveTurnActive(next);
   const callbackResolution =
     typeof event === "object" && ("ApprovalResolved" in event || "ElicitationResolved" in event);
   // Raw callback resolutions settle only their unique matching nonce; unlike a
@@ -1455,7 +1862,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   const event = frame.event;
   if (typeof event === "string") {
     // The agent reports lifetime cost, so each context boundary snapshots a baseline.
-    if (event === "ThinkingStarted" && !next.connectionUnavailable) {
+    if (event === "ThinkingStarted" && !next.connectionUnavailable && !next.promptFailed) {
       // Agent-initiated work still opens a turn, mirroring `AcpState::apply_event`.
       next.serverTurnActive = true;
       next.turnActive = true;
@@ -1467,6 +1874,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
       next.sessionUsage = null;
     }
     if (event === "SessionCleared") {
+      next.promptFailed = false;
       next.lastError = null;
       next.lastErrorEvidence = null;
       next.interactionError = null;
@@ -1476,8 +1884,10 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   }
   if ("AgentThoughtChunk" in event) {
     // Same turn signal as `ThinkingStarted`.
-    next.serverTurnActive = true;
-    next.turnActive = true;
+    if (!next.promptFailed && !next.connectionUnavailable) {
+      next.serverTurnActive = true;
+      next.turnActive = true;
+    }
     return next;
   }
   if ("ToolCallStarted" in event) {
@@ -1599,8 +2009,13 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     if (event.Stopped.reason !== "rate_limited" && event.Stopped.reason !== "rate_limit_exhausted_retries") {
       next.rateLimit = null;
     }
-    // A restart stops the old Worker as `user_stopped`; any other stop ends the restart.
-    if (event.Stopped.reason !== "user_stopped") endRestart(next);
+    next.promptFailed ||= event.Stopped.reason === "prompt_failed" || event.Stopped.reason === "prompt_rejected";
+    // A restart stops its old Worker as `user_stopped`. Force-end before current native
+    // readiness drops the turn, not the ongoing start.
+    const stillStarting = !nativeInputAvailable(state);
+    if (event.Stopped.reason !== "user_stopped" && !(event.Stopped.reason === "user_forced" && stillStarting)) {
+      endRestart(next);
+    }
     if (event.Stopped.reason === "user_stopped") {
       next.workerStopped = !state.restartInFlight;
       next.workerRestarting = false;
@@ -1645,15 +2060,23 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     const cause = event.AgentStartupError.cause;
     // A kind from a newer Daemon reads as none, as an old client would see it.
     const diagnosed = cause && STARTUP_CAUSE_KINDS.includes(cause.kind) ? cause : null;
-    if (covered && state.connectionReady && diagnosed) return next;
+    if (covered && state.connectionReady && diagnosed && diagnosed.kind !== "auth_required") return next;
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
+    next.retrySame = false;
     next.startupError = event.AgentStartupError.message;
     next.startupCause = diagnosed;
-    // A diagnosed cause gets its own banner, which doesn't compare with a Retry's error.
-    const retried = state.restartInFlight && !next.startupCause ? state.retriedError : null;
+    next.startupRefusalCode = undefined;
+    // Missing sign-in still compares Retry errors. Unreadable config can precede the Retry's HTTP error.
+    const comparable = !diagnosed || diagnosed.kind === "auth_required";
+    const retried =
+      diagnosed?.kind === "sandbox_config_unreadable" || (state.restartInFlight && comparable)
+        ? state.retriedError
+        : null;
     endRestart(next);
     next.retriedError = retried;
+    next.restartFailedStart = state.restartInFlight && state.retriedError === null;
     next.agentUnresponsive = false;
     closeTurn(next);
     return next;
@@ -1661,22 +2084,33 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   if ("PromptRuntimeError" in event) {
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
+    next.retrySame = false;
     next.lastError = event.PromptRuntimeError.message;
     next.lastErrorEvidence = event.PromptRuntimeError.evidence ?? null;
     closeTurn(next);
     return next;
   }
   if ("AcpConnectionUnavailable" in event) {
+    next.originalDecisionNonces = [];
     next.connectionUnavailableNotice = event.AcpConnectionUnavailable;
     next.connectionReady = false;
     next.promptWakeEligible = false;
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
+    next.retrySame = false;
     return next;
   }
   if ("ApprovalResolved" in event || "ElicitationResolved" in event) {
     const kind = "ApprovalResolved" in event ? "approval" : "elicitation";
     const nonce = "ApprovalResolved" in event ? event.ApprovalResolved.nonce : event.ElicitationResolved.nonce;
+    next.originalDecisionNonces = state.originalDecisionNonces.filter((id) => id !== nonce);
+    if (kind === "approval") {
+      next.pendingApprovals = next.pendingApprovals.filter((card) => card.nonce !== nonce);
+    } else {
+      next.pendingElicitations = next.pendingElicitations.filter((card) => card.nonce !== nonce);
+    }
     if (next.interactionError?.target?.kind === kind && next.interactionError.target.nonce === nonce) {
       next.interactionError = null;
     }
@@ -1693,7 +2127,10 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     return next;
   }
   if ("UserPromptSent" in event) {
-    next.restartStoppedSent = false;
+    next.restartFailedStart = false;
+    next.promptFailed = false;
+    next.lastError = null;
+    next.lastErrorEvidence = null;
     // Opening the turn here keeps `turnActive` from flickering between settling the id and the `reduced_state` frame.
     const pid = event.UserPromptSent.prompt_id;
     const wasInflight = pid != null && pid.length > 0 && next.inflightPromptIds.includes(pid);
@@ -1716,6 +2153,9 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     return next;
   }
   if ("UserDiffCommentsPrompt" in event) {
+    next.promptFailed = false;
+    next.lastError = null;
+    next.lastErrorEvidence = null;
     next.promptSeq += 1;
     next.serverTurnActive = !next.connectionUnavailable;
     next.turnActive = deriveTurnActive(next);
@@ -1733,6 +2173,8 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   if ("SessionContextReset" in event) {
     next.hostPromptIntent = null;
     next.establishmentRevision = null;
+    next.preparedRetry = false;
+    next.retrySame = false;
     next.lifecycleRuns = [];
     next.sessionUsage = null;
     next.usageBaseline = null;
@@ -1764,19 +2206,21 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   }
   if ("AgentSwitched" in event) {
     const { from, to, reason } = event.AgentSwitched;
+    next.promptFailed = false;
     const now = new Date().toISOString();
     // What the new backend re-advertises is dropped server-side; client cost bookkeeping and banners stay here.
     next.sessionUsage = null;
     next.usageBaseline = null;
     next.startupError = null;
     next.startupCause = null;
+    next.startupRefusalCode = undefined;
     next.lastError = null;
     next.lastErrorEvidence = null;
     next.interactionError = null;
     if (state.integrationLostSnapshotSeq == null || frame.seq > state.integrationLostSnapshotSeq) {
       next.integrationLost = null;
     }
-    next.retriedError = null;
+    endRestart(next);
     next.lastAgentSwitch = { from, to, reason, at: now };
     // The switch emits Stopped { user_stopped } first; keep its banner hidden through the handshake.
     next.workerStopped = false;
@@ -1799,7 +2243,7 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     };
     const REJECTED_PROMPTS_CAP = 5;
     next.rejectedPrompts = [...next.rejectedPrompts, entry].slice(-REJECTED_PROMPTS_CAP);
-    closeTurn(next);
+    if (entry.reason !== QUEUED_ATTACHMENTS_EXPIRED) closeTurn(next);
     return next;
   }
   if ("BackgroundAgentLaunched" in event) {
@@ -1893,14 +2337,18 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
   }
   if ("BackgroundTaskStarted" in event) {
     const { task_id: id, tool_call_id: toolCallId, workflow, description, started_at } = event.BackgroundTaskStarted;
-    if (!next.backgroundTasks.includes(id)) next.backgroundTasks = [...next.backgroundTasks, id];
-    next.backgroundShells = next.backgroundShells.filter((s) => s.taskId !== id);
-    if (!workflow) {
-      next.backgroundShells = [
-        ...next.backgroundShells,
-        { taskId: id, command: description ?? "", startedAt: started_at ?? null, endedAt: null, finished: false },
-      ];
-    }
+    next.backgroundTasks = [
+      ...next.backgroundTasks.filter((t) => t.taskId !== id),
+      {
+        taskId: id,
+        command: workflow?.name ?? description ?? "",
+        status: "running",
+        exitCode: null,
+        startedAt: started_at ?? null,
+        endedAt: null,
+        ...(workflow && { workflow: true }),
+      },
+    ];
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, null);
     if (workflow && toolCallId) {
       next.workflowRuns = {
@@ -1915,10 +2363,14 @@ function applyRawEvent(state: AcpState, frame: AcpFrame, rawTurnActive: boolean,
     return next;
   }
   if ("BackgroundTaskFinished" in event) {
-    const { task_id: id, ended_at: endedAt } = event.BackgroundTaskFinished;
-    next.backgroundTasks = next.backgroundTasks.filter((t) => t !== id);
-    next.backgroundShells = capFinishedShells(
-      next.backgroundShells.map((s) => (s.taskId === id ? { ...s, finished: true, endedAt: endedAt ?? null } : s)),
+    const { task_id: id, status, exit_code: exitCode, ended_at: endedAt } = event.BackgroundTaskFinished;
+    const terminal = status && status !== "running" ? status : "completed";
+    next.backgroundTasks = capFinishedTasks(
+      next.backgroundTasks.map((t) =>
+        t.taskId === id && t.status === "running"
+          ? { ...t, status: terminal, exitCode: exitCode ?? null, endedAt: endedAt ?? null }
+          : t,
+      ),
     );
     next.workflowRuns = closeWorkflowRun(next.workflowRuns, id, endedAt ?? null);
     return next;
@@ -2006,6 +2458,62 @@ function mergeSubagents(
   ];
 }
 
+/**
+ * The daemon's list is the authority, so records it capped away drop out. A snapshot older than the frames
+ * folded keeps held records, which may be newer, and only adds the ones we lack. The daemon never sends the
+ * web-only `error`, so it comes from the child's RFD record or the held one.
+ */
+function adoptBackgroundAgents(
+  held: BackgroundAgent[],
+  wire: BackgroundAgentWire[],
+  subagents: SubagentRecord[],
+  snapshotIsNewer: boolean,
+): BackgroundAgent[] {
+  const heldById = new Map(held.map((a) => [a.agentId, a]));
+  const adopted = wire.map((w): BackgroundAgent => {
+    const local = heldById.get(w.agent_id);
+    const child = subagents.find((s) => s.parent_tool_call_id === w.tool_call_id);
+    return {
+      agentId: w.agent_id,
+      toolCallId: w.tool_call_id,
+      workflow: w.workflow ?? null,
+      description: w.description,
+      prompt: w.prompt,
+      model: w.model,
+      status: w.status,
+      startedAt: w.started_at,
+      endedAt: w.ended_at ?? null,
+      toolCount: w.tool_count ?? 0,
+      tools: w.tools ?? [],
+      lastTool: w.last_tool ?? null,
+      lastText: w.last_text ?? null,
+      result: w.result ?? null,
+      warning: w.warning ?? null,
+      error: child ? (child.error ?? null) : (local?.error ?? null),
+    };
+  });
+  if (snapshotIsNewer) return adopted;
+  const heldIds = new Set(held.map((a) => a.agentId));
+  return [...held, ...adopted.filter((a) => !heldIds.has(a.agentId))];
+}
+
+// A roster refresh can change a held card's status without supplying a new event time.
+function refreshHeldAgents(held: BackgroundAgent[], children?: SubagentRecord[]): BackgroundAgent[] {
+  if (!children?.length || !held.length) return held;
+  let next = held;
+  for (const child of children) {
+    if (!child.parent_tool_call_id) continue;
+    const index = held.findIndex((agent) => agent.toolCallId === child.parent_tool_call_id);
+    if (index < 0) continue;
+    const agent = next[index]!;
+    const updated = reconcileChild(agent, child);
+    if (updated === agent) continue;
+    if (next === held) next = held.slice();
+    next[index] = updated;
+  }
+  return next;
+}
+
 /** Adopt the daemon's folded control state. Leaves `lastSeq` to the raw frames that dedupe replays. */
 export function applyReducedState(
   state: AcpState,
@@ -2026,17 +2534,18 @@ export function applyReducedState(
   ]);
   const locallyResolved = state.locallyResolved.filter((nonce) => stillPending.has(nonce));
   const resolved = new Set(locallyResolved);
-  let backgroundAgents = state.backgroundAgents;
-  if (reduced.subagents?.length && backgroundAgents.length) {
-    const children = new Map<string, SubagentRecord>();
-    for (const child of reduced.subagents) {
-      if (child.parent_tool_call_id) children.set(child.parent_tool_call_id, child);
-    }
-    backgroundAgents = backgroundAgents.map((agent) => {
-      const child = children.get(agent.toolCallId);
-      return child ? reconcileChild(agent, child) : agent;
-    });
-  }
+  const seq = snapshotSeq;
+  const snapshotIsNewer = seq === undefined || seq >= state.lastSeq;
+  const adoptTurn = snapshotIsNewer && (seq === undefined || seq >= (state.turnProjectionSeq ?? 0));
+  const serverTurnActive = adoptTurn ? reduced.turn_active : state.serverTurnActive;
+  const target = state.interactionError?.target;
+  const targetPending =
+    target?.kind === "approval"
+      ? reduced.pending_approvals.some(({ nonce }) => nonce === target.nonce)
+      : target?.kind === "elicitation"
+        ? reduced.pending_elicitations.some(({ nonce }) => nonce === target.nonce)
+        : true;
+  const subagents = mergeSubagents(state.subagents, reduced.subagents ?? [], snapshotIsNewer);
   const next: AcpState = {
     ...state,
     replayTurnActive: state.replayTurnActive ?? state.serverTurnActive,
@@ -2046,13 +2555,17 @@ export function applyReducedState(
     plan: reduced.current_plan,
     inFlightTool: reduced.in_flight_tool,
     pendingApprovals: reduced.pending_approvals.filter((a) => !resolved.has(a.nonce)),
-    pendingElicitations: reduced.pending_elicitations.filter((e) => !resolved.has(e.nonce)),
+    pendingElicitations: reduced.pending_elicitations.filter((e) => !resolved.has(e.nonce)).map(withElicitationMode),
     thinking: reduced.thinking != null,
     rateLimit: reduced.rate_limit,
+    lastErrorEvidence: snapshotIsNewer ? (reduced.operation_error ?? null) : state.lastErrorEvidence,
+    promptFailed: adoptTurn ? (reduced.prompt_failed ?? state.promptFailed) : state.promptFailed,
+    turnProjectionSeq:
+      adoptTurn && reduced.prompt_failed !== undefined && seq !== undefined ? seq : state.turnProjectionSeq,
+    interactionError: adoptTurn && !targetPending ? null : state.interactionError,
     rateLimitParked: authoritative && reduced.rate_limit_park != null ? reduced.rate_limit_park !== "none" : null,
     rateLimitRetriesExhausted:
       authoritative && reduced.rate_limit_park != null ? reduced.rate_limit_park === "exhausted" : null,
-    lastErrorEvidence: reduced.operation_error ?? null,
     lastError:
       authoritative && reduced.recovery !== undefined ? (reduced.recovery?.diagnostic ?? null) : state.lastError,
     recoverySnapshotSeq: authoritative && reduced.recovery !== undefined ? snapshotSeq : null,
@@ -2080,14 +2593,17 @@ export function applyReducedState(
         ? state.establishmentRevision
         : (reduced.establishment_revision ?? null)
       : null,
+    preparedRetry: authoritative && reduced.prepared_retry === true,
+    retrySame: authoritative && reduced.retry_same === true,
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
+    configOptions: reduced.config_options ?? state.configOptions,
     authStatus: reduced.auth_status ?? null,
     // A false frame cannot suppress a prompt whose POST is still unacknowledged.
-    serverTurnActive: reduced.turn_active,
+    serverTurnActive,
     turnActive: deriveTurnActive({
-      serverTurnActive: reduced.turn_active,
+      serverTurnActive,
       inflightPromptIds: state.inflightPromptIds,
       connectionUnavailable,
     }),
@@ -2098,18 +2614,19 @@ export function applyReducedState(
     sessionNotices: reduced.session_notices ?? [],
     // Likewise authoritative: a task that started before the replay window
     // has no start event here, yet the session is still busy.
-    backgroundTasks: reduced.background_tasks ?? [],
-    backgroundShells: restoreBackgroundShells(state.backgroundShells, reduced.background_shells ?? []),
+    backgroundTasks: restoreBackgroundTasks(
+      state.backgroundTasks,
+      reduced.background_tasks ?? [],
+      seq !== undefined && seq < state.lastSeq,
+    ),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
     workflowSnapshotKeys: reduced.workflow_runs?.map((run) => run.tool_call_id) ?? [],
     lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
-    backgroundAgents,
-    subagents: mergeSubagents(
-      state.subagents,
-      reduced.subagents ?? [],
-      snapshotSeq === undefined || snapshotSeq >= state.lastSeq,
-    ),
-    subagentsSeq: authoritative ? Math.max(state.subagentsSeq ?? 0, snapshotSeq) : state.subagentsSeq,
+    subagents,
+    backgroundAgents: holds("background_agents")
+      ? refreshHeldAgents(state.backgroundAgents, reduced.subagents)
+      : adoptBackgroundAgents(state.backgroundAgents, reduced.background_agents ?? [], subagents, snapshotIsNewer),
+    subagentsSeq: seq === undefined ? state.subagentsSeq : Math.max(state.subagentsSeq ?? 0, seq),
     locallyResolved,
   };
   // A current projection can restore a loss outside replay or explicitly clear it.
@@ -2130,8 +2647,11 @@ export function applyReducedState(
     if (!state.connectionReady) {
       // Only a current ready projection can confirm that a failed launch recovered.
       next.startupRecoveries += 1;
-      next.startupError = null;
-      next.startupCause = null;
+      if (next.startupCause?.kind !== "auth_required") {
+        next.startupError = null;
+        next.startupCause = null;
+        next.startupRefusalCode = undefined;
+      }
     }
     next.sessionAssigned = true;
     endRestart(next);
@@ -2146,22 +2666,30 @@ export function applyReducedState(
   return next;
 }
 
-/** A snapshot older than a finish already applied must not reopen the shell.
- *  A reused task id has a different start time, so it still replaces the run. */
-function restoreBackgroundShells(
-  local: BackgroundShell[],
-  records: NonNullable<ReducedState["background_shells"]>,
-): BackgroundShell[] {
+/** A snapshot older than a finish already applied must not reopen the task.
+ *  A reused task id has a different start time, so it still replaces the run.
+ *  Two absent start times match only when the snapshot is `stale`. */
+function restoreBackgroundTasks(
+  local: BackgroundTask[],
+  records: NonNullable<ReducedState["background_tasks"]>,
+  stale: boolean,
+): BackgroundTask[] {
   return records.map((r) => {
     const startedAt = r.started_at ?? null;
-    const done = local.find((s) => s.taskId === r.task_id && s.finished && s.startedAt === startedAt);
-    if (done && !r.finished) return done;
+    const status = r.status;
+    const done = local.find(
+      (t) =>
+        t.taskId === r.task_id && t.status !== "running" && t.startedAt === startedAt && (startedAt !== null || stale),
+    );
+    if (done && status === "running") return done;
     return {
       taskId: r.task_id,
       command: r.command,
+      status,
+      exitCode: r.exit_code ?? null,
       startedAt,
       endedAt: r.ended_at ?? null,
-      finished: r.finished ?? false,
+      ...(r.workflow && { workflow: true }),
     };
   });
 }
@@ -2210,23 +2738,28 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     diffs: incoming.diffs && incoming.diffs.length > 0 ? incoming.diffs : prev.diffs,
     parent_tool_call_id: incoming.parent_tool_call_id ?? prev.parent_tool_call_id,
     memory_recall: incoming.memory_recall ?? prev.memory_recall,
+    tool_presentation: mergeToolPresentation(incoming.tool_presentation, prev.tool_presentation),
   };
 }
 
-/** Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder. */
+/**
+ * Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder.
+ * A row the tail already has stays there, with its later attempt: a prompt sent again under its id is in both pages.
+ */
 export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: ActivityRow[]): ActivityRow[] {
   const startIndexById = new Map<string, number>();
   tailRows.forEach((row, i) => {
     if (row.kind === "tool_start" && row.toolCallId) startIndexById.set(row.toolCallId, i);
   });
-  if (startIndexById.size === 0) return olderRows.concat(tailRows);
-
+  const held = new Map(tailRows.map((row, i) => [row.id, i]));
   let tail = tailRows;
   const prepended: ActivityRow[] = [];
   for (const row of olderRows) {
     const idx = row.kind === "tool_start" && row.toolCallId ? startIndexById.get(row.toolCallId) : undefined;
     if (idx === undefined) {
-      prepended.push(row);
+      const at = held.get(row.id);
+      if (at === undefined) prepended.push(row);
+      else if ((row.promptSeq ?? 0) > (tail[at]!.promptSeq ?? 0)) tail = tail.with(at, row);
       continue;
     }
     const existing = tail[idx];
@@ -2282,7 +2815,7 @@ export function hasActiveBackgroundAgent(
   state: Pick<AcpState, "backgroundAgents" | "backgroundTasks" | "lifecycleRuns" | "subagents">,
 ): boolean {
   return (
-    state.backgroundTasks.length > 0 ||
+    state.backgroundTasks.some((t) => t.status === "running") ||
     state.lifecycleRuns.length > 0 ||
     state.backgroundAgents.some((a) => a.endedAt === null) ||
     state.subagents.some((s) => s.state === "running" || s.state === "requires_action")
@@ -2394,6 +2927,8 @@ export function normaliseTurnState(
       : 0;
   const next: AcpState = {
     ...state,
+    // Pages read after a reload have these failures.
+    failedHandoffs: [],
     recovery: null,
     recoveryNotice: state.recovery ?? state.recoveryNotice ?? null,
     recoverySnapshotSeq: null,
@@ -2401,6 +2936,11 @@ export function normaliseTurnState(
     connectionUnavailableNotice: state.connectionUnavailableNotice ?? state.connectionUnavailable ?? null,
     connectionReady: state.connectionReady === true,
     nativeSnapshotSeq: typeof state.nativeSnapshotSeq === "number" ? state.nativeSnapshotSeq : null,
+    originalDecisionNonces: [],
+    hostPromptIntent: null,
+    establishmentRevision: null,
+    preparedRetry: false,
+    retrySame: false,
     promptWakeEligible: state.promptWakeEligible === true,
     turnActive: serverTurnActive,
     originalDecisionNonces: [],

@@ -9,7 +9,7 @@ use crate::acp::agent_registry::AgentSpec;
 use crate::acp::state::Event;
 use crate::session::import::Owned;
 
-use super::managed::{shim_node, shim_path, shim_ready};
+use crate::server::managed::{shim_node, shim_path, shim_ready};
 
 fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
     SpawnConfig {
@@ -25,6 +25,8 @@ fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
             args: vec![shim_path().to_string_lossy().into_owned()],
             description: "import shim".into(),
             env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -42,11 +44,18 @@ fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        execution: None,
+        adapter_compat: None,
+        admitted: None,
+        transcript_cli_agent: None,
+        command_override: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -59,7 +68,7 @@ fn spawn_config(env: Vec<(String, String)>) -> SpawnConfig {
 #[tokio::test]
 #[serial_test::serial]
 async fn listed_session_imports_in_its_listed_cwd_and_replays_history() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");

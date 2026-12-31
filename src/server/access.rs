@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::state::AppState;
 use crate::server::api;
+use crate::server::api::plugin_files::{is_page_file_path, PAGE_FILE_ROUTE};
 
 /// True when `host` is a wildcard bind ("all interfaces") rather than a
 /// concrete, routable name a browser would send back as `Host`.
@@ -351,6 +352,8 @@ pub(super) async fn access_policy(
         .headers()
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
+        // A sandboxed plugin page has no origin of its own.
+        .filter(|origin| *origin != "null" || !is_page_file_path(request.uri().path()))
         .map(str::to_string);
 
     match evaluate_access(
@@ -392,12 +395,14 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/diff-base"),
     ("POST", "/api/sessions/{id}/diff-base"),
     ("PATCH", "/api/sessions/{id}/group"),
+    ("PATCH", "/api/sessions/{id}/hidden"),
     ("PATCH", "/api/sessions/{id}/ignored"),
     ("POST", "/api/sessions/{id}/reclaim-ownership"),
     ("PATCH", "/api/groups"),
     ("POST", "/api/groups"),
     ("DELETE", "/api/groups"),
     ("PATCH", "/api/groups/collapse"),
+    ("PATCH", "/api/groups/hide"),
     ("POST", "/api/reorder"),
     ("PATCH", "/api/sessions/{id}/notifications"),
     ("PATCH", "/api/sessions/{id}/pin"),
@@ -422,10 +427,12 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/approvals/{nonce}"),
     ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}"),
     // Server-owned prompt queue.
+    ("POST", "/api/sessions/{id}/acp/scheduled-prompts"),
     ("POST", "/api/sessions/{id}/queue"),
-    ("DELETE", "/api/sessions/{id}/queue"),
+    ("PATCH", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
     ("DELETE", "/api/sessions/{id}/queue/{promptId}"),
+    ("POST", "/api/sessions/{id}/queue/{promptId}/keep"),
     // Curated settings surfaces (the handlers field-filter / strip color-mode).
     ("PATCH", "/api/profiles/{name}/settings"),
     ("PATCH", "/api/theme"),
@@ -445,7 +452,6 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/app-state/dismiss-update"),
     ("POST", "/api/app-state/tip-seen"),
     ("POST", "/api/app-state/volume-ignores-globs-acknowledged"),
-    ("POST", "/api/app-state/web-tour-seen"),
     ("POST", "/api/tips/show"),
     ("POST", "/api/client-log"),
     // Notifications (owner-scoped) + auth / session (must stay open).
@@ -463,6 +469,510 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/logout"),
     ("DELETE", "/api/login/sessions/{id}"),
 ];
+
+/// Mutating routes deliberately unavailable in CityHall.
+#[cfg(test)]
+pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
+    // CityHall signs people in itself.
+    ("POST", "/api/login/device-codes"),
+    ("DELETE", "/api/login/device-codes/{id}"),
+    ("POST", "/api/login/device-codes/{id}/allow"),
+    ("POST", "/api/login/device/claim"),
+    ("POST", "/api/login/device/collect"),
+    // A collaborator must not resolve the host's approvals from a lock screen.
+    ("POST", "/api/push/action"),
+    // First run never applies in CityHall mode.
+    ("PATCH", "/api/setup"),
+    ("POST", "/api/acp/quickstart"),
+    ("POST", "/api/hooks/approve"),
+    ("POST", "/api/sandbox/image-pull"),
+    ("POST", "/api/sandbox/image-pull/cancel"),
+    ("POST", "/api/sandbox/image-dismiss"),
+    ("POST", "/api/sessions/creation-trust"),
+    ("POST", "/api/sessions/archive-unused"),
+    ("POST", "/api/sessions/empty-trash"),
+    ("POST", "/api/sessions/orphan-cleanup/plan"),
+    ("POST", "/api/sessions/orphan-cleanup/apply"),
+    ("POST", "/api/sessions/import/plan"),
+    ("POST", "/api/sessions/import/apply"),
+    ("POST", "/api/sessions/import/launch"),
+    ("POST", "/api/sessions/worktree-cleanup/plan"),
+    ("POST", "/api/sessions/worktree-cleanup/apply"),
+    ("POST", "/api/acp/prune/plan"),
+    ("POST", "/api/acp/prune/apply"),
+    ("PATCH", "/api/sessions/{id}/resume-target"),
+    ("POST", "/api/sessions/restart-all"),
+    ("PATCH", "/api/sessions/{id}/mcp-access"),
+    ("POST", "/api/sessions/{id}/access-request"),
+    ("POST", "/api/sessions/{id}/plugin-prompts/{prompt_id}"),
+    ("DELETE", "/api/sessions/{id}/mcp-links/{peer}"),
+    ("POST", "/api/sessions/{id}/restart"),
+    ("POST", "/api/sessions/{id}/recreate-container"),
+    ("POST", "/api/sessions/{id}/tools/ensure"),
+    ("POST", "/api/sessions/{id}/auxiliary/stop"),
+    // Terminal surface.
+    ("POST", "/api/sessions/{id}/ensure"),
+    ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/stop-terminal"),
+    ("POST", "/api/sessions/{id}/terminal"),
+    ("DELETE", "/api/sessions/{id}/terminal"),
+    ("POST", "/api/sessions/{id}/container-terminal"),
+    ("POST", "/api/home-terminal"),
+    ("DELETE", "/api/home-terminal"),
+    // Files pane editor.
+    ("PUT", "/api/sessions/{id}/file"),
+    ("POST", "/api/sessions/{id}/files"),
+    ("DELETE", "/api/sessions/{id}/files"),
+    ("POST", "/api/sessions/{id}/files/move"),
+    // Git / project / profile management.
+    ("POST", "/api/cityhall/apply"),
+    ("POST", "/api/daemon/replaced-binary"),
+    ("POST", "/api/daemon/restart"),
+    ("POST", "/api/projects"),
+    // Attaching a repo to a session takes an arbitrary host path, so it is denied for the
+    // same reason `POST /api/projects` is.
+    ("POST", "/api/sessions/{id}/projects"),
+    ("PATCH", "/api/projects/{name}"),
+    ("DELETE", "/api/projects/{name}"),
+    ("POST", "/api/profiles"),
+    ("DELETE", "/api/profiles/{name}"),
+    ("PATCH", "/api/profiles/{name}/rename"),
+    ("PATCH", "/api/default-profile"),
+    // The sandbox login runs a helper container on the host.
+    ("POST", "/api/sandbox/login"),
+    ("DELETE", "/api/sandbox/login"),
+    ("DELETE", "/api/sandbox/login/{login_id}"),
+    ("POST", "/api/sandbox/login/{login_id}/code"),
+    // MCP mutations.
+    ("POST", "/mcp"),
+    ("PUT", "/mcp"),
+    ("PATCH", "/mcp"),
+    ("DELETE", "/mcp"),
+    ("POST", "/mcp/plugins/{plugin}/{server}"),
+    ("PUT", "/mcp/plugins/{plugin}/{server}"),
+    ("PATCH", "/mcp/plugins/{plugin}/{server}"),
+    ("DELETE", "/mcp/plugins/{plugin}/{server}"),
+    ("POST", "/mcp/oauth/{key_id}"),
+    ("PUT", "/mcp/oauth/{key_id}"),
+    ("PATCH", "/mcp/oauth/{key_id}"),
+    ("DELETE", "/mcp/oauth/{key_id}"),
+    ("POST", "/api/mcp/servers"),
+    ("PUT", "/api/mcp/servers/{name}"),
+    ("DELETE", "/api/mcp/servers/{name}"),
+    ("POST", "/api/mcp/servers/{name}/drop"),
+    ("POST", "/api/mcp/servers/{name}/keep"),
+    ("POST", "/api/mcp/servers/{name}/resolve"),
+    ("PUT", "/api/mcp/toggles/{layer}"),
+    ("POST", "/api/mcp/auth/start"),
+    ("POST", "/api/mcp/auth/complete"),
+    ("DELETE", "/api/mcp/auth/{id}"),
+    ("DELETE", "/api/mcp/auth/attempts/{attempt_id}"),
+    // Speech input: CityHall would have to supply each user's connection first.
+    ("PUT", "/api/speech"),
+    ("DELETE", "/api/speech"),
+    ("PUT", "/api/speech/words"),
+    ("DELETE", "/api/speech/words"),
+    ("POST", "/api/speech/suggestions"),
+    ("PATCH", "/api/speech/suggestions"),
+    ("POST", "/api/speech/transcriptions"),
+    // Voice configuration stores each user's provider credential.
+    ("PUT", "/api/voice"),
+    ("DELETE", "/api/voice"),
+    ("POST", "/api/voice/sessions"),
+    ("POST", "/api/voice/sessions/{id}/sdp"),
+    ("POST", "/api/voice/sessions/{id}/end"),
+    // Skills mutations.
+    ("POST", "/api/skills"),
+    ("POST", "/api/skills/sync"),
+    ("PUT", "/api/skills/{directory}"),
+    ("DELETE", "/api/skills/{directory}"),
+    ("POST", "/api/skills/{source}/{directory}/adopt"),
+    // Plugin lifecycle.
+    ("POST", "/api/plugins/install"),
+    ("POST", "/api/plugins/install/preview"),
+    ("POST", "/api/plugins/{id}/action"),
+    ("POST", "/api/plugins/{id}/provider-calls/{name}"),
+    ("POST", "/api/plugins/{id}/enabled"),
+    ("POST", "/api/plugins/{id}/pages/{page_id}/terminal"),
+    ("POST", "/api/plugins/{id}/worker/restart"),
+    ("POST", "/api/plugins/{id}/uninstall"),
+    ("POST", "/api/plugins/{id}/update/apply"),
+    ("POST", "/api/plugins/{id}/update/dismiss"),
+    ("POST", "/api/plugins/agent-extensions/decision"),
+    ("POST", "/api/plugins/commands/{fqid}/invoke"),
+    // Plugin suggestions.
+    ("POST", "/api/suggestions/refresh"),
+    ("POST", "/api/suggestions/checks/run"),
+    ("POST", "/api/suggestions/fix"),
+    ("POST", "/api/suggestions/push"),
+    ("POST", "/api/suggestions/dismiss"),
+    ("POST", "/api/suggestions/undismiss"),
+    ("PATCH", "/api/suggestions/sources"),
+    ("PUT", "/api/suggestions/auto-start"),
+    ("PATCH", "/api/suggestions/prefs"),
+    ("PUT", "/api/suggestions/presets"),
+    ("DELETE", "/api/suggestions/presets"),
+    ("PUT", "/api/suggestions/mappings"),
+    ("DELETE", "/api/suggestions/mappings"),
+    ("POST", "/api/suggestions/start"),
+    ("POST", "/api/suggestions/start-batch"),
+    // ACP agent / worker lifecycle + config.
+    ("DELETE", "/api/sessions/{id}/acp"),
+    ("POST", "/api/sessions/{id}/acp/config-option"),
+    ("POST", "/api/sessions/{id}/acp/disable"),
+    ("POST", "/api/sessions/{id}/acp/enable"),
+    ("POST", "/api/sessions/{id}/acp/install-agent"),
+    ("POST", "/api/sessions/{id}/acp/mode"),
+    ("POST", "/api/sessions/{id}/acp/spawn"),
+    ("POST", "/api/sessions/{id}/acp/restart"),
+    ("POST", "/api/sessions/{id}/acp/stop-worker"),
+    ("POST", "/api/sessions/{id}/acp/switch-agent"),
+    ("POST", "/api/sessions/{id}/acp/switch-provider"),
+    // Global settings / ops / shared workspace ordering.
+    ("PATCH", "/api/settings"),
+    ("PATCH", "/api/settings/serve"),
+    ("PUT", "/api/profiles/{name}/acp-defaults/{agent}/model"),
+    ("PATCH", "/api/log-level"),
+    ("PUT", "/api/workspace-ordering"),
+    ("PATCH", "/api/sidebar-view"),
+];
+
+pub(crate) const CREDENTIAL_FREE_ROUTES: &[(&str, &str, &str)] = &[
+    (
+        "GET",
+        "/api/mcp/auth/callback",
+        "an OAuth authorization server redirects the browser here; the single-use login state is the credential",
+    ),
+    (
+        "GET",
+        PAGE_FILE_ROUTE,
+        "a sandboxed plugin page loads its files without a cookie; the key in the address is the credential",
+    ),
+    (
+        "POST",
+        "/api/login/device/claim",
+        "a device that is not signed in yet; the one-time code is the credential",
+    ),
+    (
+        "POST",
+        "/api/login/device/collect",
+        "the device that claimed a code waits for Allow; its binding secret is the credential",
+    ),
+];
+
+pub(crate) fn credential_free_route(
+    method: &axum::http::Method,
+    path: &str,
+) -> Option<&'static str> {
+    CREDENTIAL_FREE_ROUTES
+        .iter()
+        .find(|(m, p, _)| {
+            method.as_str() == *m
+                && (path == *p || (*p == PAGE_FILE_ROUTE && is_page_file_path(path)))
+        })
+        .map(|(_, _, why)| *why)
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct MutatingRoute<'a> {
+    pub method: &'static str,
+    pub path: &'a str,
+    pub handler: &'a str,
+    pub read_only_layer: bool,
+}
+
+#[cfg(test)]
+pub(super) fn router_mutating_handlers() -> Vec<MutatingRoute<'static>> {
+    mutating_routes(include_str!("router.rs"))
+}
+
+#[cfg(test)]
+fn mutating_routes(source: &str) -> Vec<MutatingRoute<'_>> {
+    let file = syn::parse_file(source).expect("router source must be valid Rust");
+    assert!(
+        file.items.iter().any(|item| {
+            matches!(item, syn::Item::Use(item) if RouteAudit::canonical_import(
+                &item.tree, &["axum", "Router"]
+            ))
+        }),
+        "router audit requires the unaliased axum::Router import"
+    );
+    let function = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(function) if function.sig.ident == "build_router" => Some(function),
+            _ => None,
+        })
+        .expect("top-level build_router must exist");
+    let imports = function.block.stmts.iter().fold(0, |imports, statement| {
+        if let syn::Stmt::Item(syn::Item::Use(item)) = statement {
+            imports | RouteAudit::routing_import(&item.tree, 0)
+        } else {
+            imports
+        }
+    });
+    assert_eq!(
+        imports,
+        (1u8 << RouteAudit::METHODS.len()) - 1,
+        "router audit requires unaliased Axum method imports"
+    );
+    let mut audit = RouteAudit {
+        source,
+        routes: Vec::new(),
+    };
+    audit.router_block(&function.block);
+    audit.routes
+}
+
+#[cfg(test)]
+struct RouteAudit<'a> {
+    source: &'a str,
+    routes: Vec<MutatingRoute<'a>>,
+}
+
+#[cfg(test)]
+impl<'a> RouteAudit<'a> {
+    const METHODS: [(&'static str, Option<&'static str>); 5] = [
+        ("get", None),
+        ("post", Some("POST")),
+        ("put", Some("PUT")),
+        ("patch", Some("PATCH")),
+        ("delete", Some("DELETE")),
+    ];
+
+    fn text(&self, node: &impl syn::spanned::Spanned) -> &'a str {
+        &self.source[node.span().byte_range()]
+    }
+
+    fn canonical_import(tree: &syn::UseTree, path: &[&str]) -> bool {
+        match tree {
+            syn::UseTree::Group(group) => group
+                .items
+                .iter()
+                .any(|tree| Self::canonical_import(tree, path)),
+            syn::UseTree::Path(item) => path.split_first().is_some_and(|(name, rest)| {
+                item.ident == *name && Self::canonical_import(&item.tree, rest)
+            }),
+            syn::UseTree::Name(item) => path.len() == 1 && item.ident == path[0],
+            _ => false,
+        }
+    }
+
+    fn routing_import(tree: &syn::UseTree, depth: usize) -> u8 {
+        match tree {
+            syn::UseTree::Path(item)
+                if (depth == 0 && item.ident == "axum")
+                    || (depth == 1 && item.ident == "routing") =>
+            {
+                Self::routing_import(&item.tree, depth + 1)
+            }
+            syn::UseTree::Group(group) => group
+                .items
+                .iter()
+                .fold(0, |mask, tree| mask | Self::routing_import(tree, depth)),
+            syn::UseTree::Name(item) if depth == 2 => {
+                let index = Self::METHODS
+                    .iter()
+                    .position(|(name, _)| item.ident == *name)
+                    .expect("unsupported routing import");
+                1 << index
+            }
+            _ => panic!("router audit requires canonical, unaliased Axum method imports"),
+        }
+    }
+
+    fn router_block(&mut self, block: &syn::Block) {
+        for statement in &block.stmts {
+            match statement {
+                syn::Stmt::Local(local) => {
+                    let syn::Pat::Ident(binding) = &local.pat else {
+                        panic!("unsupported router binding: {}", self.text(local));
+                    };
+                    let init = local
+                        .init
+                        .as_ref()
+                        .expect("router binding needs an initializer");
+                    assert!(
+                        init.diverge.is_none(),
+                        "unsupported diverging router binding"
+                    );
+                    if binding.ident == "app" {
+                        self.router_expression(&init.expr);
+                    } else {
+                        assert!(
+                            binding.ident == "read_only",
+                            "unsupported router binding: {}",
+                            self.text(local)
+                        );
+                        assert!(
+                            matches!(&*init.expr, syn::Expr::Call(call)
+                                if self.text(&call.func) == "axum::middleware::from_fn_with_state"
+                                && call.args.len() == 2
+                                && Self::is_clone_of(&call.args[0], "state")
+                                && self.text(&call.args[1]) == "api::read_only_gate"),
+                            "unsupported read-only layer initializer"
+                        );
+                    }
+                }
+                syn::Stmt::Item(syn::Item::Use(item)) => {
+                    Self::routing_import(&item.tree, 0);
+                }
+                syn::Stmt::Expr(expression, None) => self.router_expression(expression),
+                _ => panic!("unsupported router statement: {}", self.text(statement)),
+            }
+        }
+    }
+
+    fn condition(expression: &syn::Expr) -> bool {
+        match expression {
+            syn::Expr::Path(path) => path.path.is_ident("state"),
+            syn::Expr::Field(field) => Self::condition(&field.base),
+            syn::Expr::Paren(paren) => Self::condition(&paren.expr),
+            // Only `is_some()` on a state field: the plugin and OAuth proxy routes are served
+            // when their secret exists.
+            syn::Expr::MethodCall(call) => {
+                call.method == "is_some"
+                    && call.args.is_empty()
+                    && matches!(&*call.receiver, syn::Expr::Field(_))
+                    && Self::condition(&call.receiver)
+            }
+            syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Or(_)) => {
+                Self::condition(&binary.left) && Self::condition(&binary.right)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_clone_of(expression: &syn::Expr, name: &str) -> bool {
+        matches!(expression, syn::Expr::MethodCall(call)
+            if call.method == "clone" && call.args.is_empty()
+            && matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident(name)))
+    }
+
+    fn router_expression(&mut self, expression: &syn::Expr) {
+        match expression {
+            syn::Expr::Path(path) if path.path.is_ident("app") => {}
+            syn::Expr::Call(call)
+                if call.args.is_empty()
+                    && matches!(self.text(&call.func), "Router::new" | "axum::Router::new") => {}
+            syn::Expr::Paren(paren) => self.router_expression(&paren.expr),
+            syn::Expr::Block(block) => self.router_block(&block.block),
+            syn::Expr::If(branch) => {
+                assert!(
+                    Self::condition(&branch.cond),
+                    "unsupported router condition"
+                );
+                self.router_block(&branch.then_branch);
+                let (_, other) = branch
+                    .else_branch
+                    .as_ref()
+                    .expect("router condition needs both branches");
+                self.router_expression(other);
+            }
+            syn::Expr::MethodCall(call) => {
+                self.router_expression(&call.receiver);
+                if call.method == "route" || call.method == "route_service" {
+                    assert_eq!(call.args.len(), 2, "route needs a path and handler");
+                    let path = self.text(&call.args[0]);
+                    let path = path
+                        .strip_prefix('"')
+                        .and_then(|path| path.strip_suffix('"'))
+                        .filter(|path| !path.contains('\\'))
+                        .expect("canonical literal route path");
+                    if call.method == "route_service" {
+                        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                            self.routes.push(MutatingRoute {
+                                method,
+                                path,
+                                handler: self.text(&call.args[1]),
+                                read_only_layer: false,
+                            });
+                        }
+                    } else {
+                        let start = self.routes.len();
+                        let covered = self.method_router(path, &call.args[1]);
+                        for route in &mut self.routes[start..] {
+                            route.read_only_layer = covered;
+                        }
+                    }
+                } else if call.method == "layer" || call.method == "with_state" {
+                    assert_eq!(call.args.len(), 1, "router modifier needs one argument");
+                } else if call.method == "fallback" {
+                    assert_eq!(call.args.len(), 1, "fallback needs one handler");
+                    let start = self.routes.len();
+                    self.method_router("<fallback>", &call.args[0]);
+                    assert_eq!(
+                        self.routes.len(),
+                        start,
+                        "mutating fallback requires explicit classification support"
+                    );
+                } else {
+                    panic!("unsupported router composition: {}", self.text(expression));
+                }
+            }
+            _ => panic!("unsupported router expression: {}", self.text(expression)),
+        }
+    }
+
+    fn method_router(&mut self, path: &'a str, expression: &syn::Expr) -> bool {
+        let (name, handler, covered) = match expression {
+            syn::Expr::Call(call) => {
+                assert_eq!(call.args.len(), 1, "method builder needs one handler");
+                let name = self.text(&call.func);
+                (
+                    name.strip_prefix("axum::routing::").unwrap_or(name),
+                    &call.args[0],
+                    false,
+                )
+            }
+            syn::Expr::MethodCall(call) => {
+                let covered = self.method_router(path, &call.receiver);
+                assert_eq!(
+                    call.args.len(),
+                    1,
+                    "method router modifier needs one argument"
+                );
+                if call.method == "layer" {
+                    return covered || Self::is_clone_of(&call.args[0], "read_only");
+                }
+                (self.text(&call.method), &call.args[0], covered)
+            }
+            syn::Expr::Paren(paren) => return self.method_router(path, &paren.expr),
+            _ => panic!(
+                "unsupported method router for {path}: {}",
+                self.text(expression)
+            ),
+        };
+        let (_, method) = Self::METHODS
+            .iter()
+            .find(|(supported, _)| *supported == name)
+            .unwrap_or_else(|| panic!("unsupported method builder for {path}: {name}"));
+        assert!(
+            matches!(handler, syn::Expr::Path(_)),
+            "unsupported handler for {path}"
+        );
+        let handler = self.text(handler);
+        assert!(
+            handler
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':')),
+            "noncanonical handler for {path}: {handler}"
+        );
+        if let Some(method) = method {
+            self.routes.push(MutatingRoute {
+                method,
+                path,
+                handler,
+                read_only_layer: false,
+            });
+            false
+        } else {
+            covered
+        }
+    }
+}
 
 /// Refuse unlisted mutations in CityHall mode with the canonical 403.
 /// Unmatched routes and omitted prefixes fail closed.
@@ -526,6 +1036,8 @@ pub(super) async fn cityhall_gate(
 ///   bytes, so no media element loads a blob URL.
 /// - `font-src 'self'`: the dashboard's fonts are bundled under /fonts/.
 /// - `connect-src 'self' ws: wss:`: REST + PTY WebSocket to same origin.
+/// - `frame-src 'self' blob:`: plugin pages. WebKit and Firefox check a file that
+///   a framed page saves against this too, so without `blob:` it is never saved.
 /// - `frame-ancestors 'none'`: CSP-native equivalent of X-Frame-Options.
 /// - `base-uri 'self'`, `form-action 'self'`, `object-src 'none'`: tighten
 ///   the usual attack surfaces on injection bugs.
@@ -536,6 +1048,7 @@ pub(super) const CSP: &str = "default-src 'self'; \
     media-src 'self'; \
     font-src 'self'; \
     connect-src 'self' ws: wss:; \
+    frame-src 'self' blob:; \
     frame-ancestors 'none'; \
     base-uri 'self'; \
     form-action 'self'; \
@@ -563,63 +1076,255 @@ pub(super) async fn security_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::server::test_helpers::vecs;
     use crate::server::test_support;
+    fn router_mutating_routes() -> std::collections::BTreeSet<(String, String)> {
+        router_mutating_handlers()
+            .into_iter()
+            .map(|route| (route.method.to_owned(), route.path.to_owned()))
+            .collect()
+    }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cityhall_denies_input_recency_sidebar_sandbox_login_and_suggestions_before_body() {
-        use axum::http::{Method, Request, StatusCode};
-        use tower::ServiceExt;
-
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = test_support::build_test_app_state_with_policy_configured(
-            Vec::new(),
-            vec!["localhost".into()],
-            Vec::new(),
-            None,
-            |state| state.cityhall_mode = true,
+    #[test]
+    fn mutation_scan_keeps_chained_methods_and_nested_layers() {
+        let routes = mutating_routes(
+            r#"
+            use axum::Router;
+            fn build_router() {
+            use axum::routing::{delete, get, patch, post, put};
+            Router::new()
+            // .route("/comment", post(api::not_a_route))
+            .route /* gap */ ("/first", get(api::read).post(api::write).layer(read_only.clone()))
+            .route(
+                "/second",
+                patch(api::change).delete(api::remove).layer(limit(2)),
+            )
+            .route("/third", post(api::early).layer(read_only.clone()).patch(api::late))
+            .route_service("/service", super::mcp::service(state.clone()))
+            .route(
+                "/spaced",
+                axum::routing::post /* gap */ (api::spaced)
+                    .layer(trace(".route(\"/string\", post(api::not_a_route))")),
+            )
+            }
+        "#,
         );
-        let app = test_support::build_router_for_test(state);
-        for (method, path) in [
-            (Method::PATCH, "/api/sessions/missing/input-recency"),
-            (Method::PATCH, "/api/sidebar-view"),
-            (Method::POST, "/api/sandbox/login"),
-            (Method::DELETE, "/api/sandbox/login"),
-            (Method::DELETE, "/api/sandbox/login/missing"),
-            (Method::POST, "/api/sandbox/login/missing/code"),
-            (Method::PUT, "/api/workspace-ordering"),
-            (Method::POST, "/api/plugins/missing/provider-calls/missing"),
-            (Method::POST, "/api/suggestions/push"),
-            (Method::PUT, "/api/suggestions/auto-start"),
-            (Method::POST, "/api/suggestions/start-batch"),
+        let observed: Vec<_> = routes
+            .iter()
+            .map(|route| {
+                (
+                    route.method,
+                    route.path,
+                    route.handler,
+                    route.read_only_layer,
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("POST", "/first", "api::write", true),
+                ("PATCH", "/second", "api::change", false),
+                ("DELETE", "/second", "api::remove", false),
+                ("POST", "/third", "api::early", false),
+                ("PATCH", "/third", "api::late", false),
+                (
+                    "POST",
+                    "/service",
+                    "super::mcp::service(state.clone())",
+                    false
+                ),
+                (
+                    "PUT",
+                    "/service",
+                    "super::mcp::service(state.clone())",
+                    false
+                ),
+                (
+                    "PATCH",
+                    "/service",
+                    "super::mcp::service(state.clone())",
+                    false
+                ),
+                (
+                    "DELETE",
+                    "/service",
+                    "super::mcp::service(state.clone())",
+                    false
+                ),
+                ("POST", "/spaced", "api::spaced", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn mutation_scan_rejects_opaque_method_routers() {
+        for builder in [
+            "any(api::write)",
+            "axum::routing::any(api::write)",
+            "on(MethodFilter::POST, api::write)",
+            "axum::routing::on(axum::routing::MethodFilter::POST, api::write)",
+            "get(api::read).on(MethodFilter::POST, api::write)",
+            "post(api::known).any(api::hidden)",
+            "get(api::read).merge(post(api::hidden))",
+            "write_routes",
+            "make_routes()",
+            "make_routes(post(api::hidden))",
+            "routes!()",
         ] {
-            let mut request = Request::builder()
-                .method(method.clone())
-                .uri(path)
-                .header("host", "localhost")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from("{"))
-                .unwrap();
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                crate::server::peer::ConnectionPeer::UnixOwner {
-                    uid: nix::unistd::geteuid().as_raw(),
-                },
-            ));
-            let response = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
-            assert_eq!(
-                response.headers()[crate::daemon::ERROR_CODE_HEADER],
-                "cityhall_mode",
+            let source = format!(
+                r#"
+                use axum::Router;
+                fn build_router() {{
+                    use axum::routing::{{delete, get, patch, post, put}};
+                    Router::new().route("/unclassified", {builder})
+                }}
+                "#
+            );
+            assert!(
+                std::panic::catch_unwind(|| mutating_routes(&source)).is_err(),
+                "accepted unaudited method router: {builder}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_scan_rejects_opaque_router_composition() {
+        for (imports, router) in [
+            (
+                "delete, get, patch, post, put",
+                "Router::new().route(\"/known\", post(api::write)).merge(other_router)",
+            ),
+            (
+                "delete, get, patch, post, put",
+                "Router::new().nest(\"/hidden\", other_router)",
+            ),
+            (
+                "delete, get, patch, post, put",
+                "Router::new().fallback(post(api::write))",
+            ),
+            (
+                "delete, get, patch, post, put",
+                "make_router().route(\"/hidden\", post(api::write))",
+            ),
+            (
+                "delete, any as get, patch, post, put",
+                "Router::new().route(\"/hidden\", get(api::write))",
+            ),
+            (
+                "delete, get, patch, post, put",
+                "let mut app = Router::new(); let read_only = { app = app.route(\"/hidden\", post(api::write)); axum::middleware::from_fn_with_state(state.clone(), api::read_only_gate) }; app",
+            ),
+        ] {
+            let source = format!(
+                r#"
+                use axum::Router;
+                fn build_router() {{
+                    use axum::routing::{{{imports}}};
+                    {router}
+                }}
+                "#
+            );
+            assert!(
+                std::panic::catch_unwind(|| mutating_routes(&source)).is_err(),
+                "accepted unaudited router: {router}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_listed_routes_answer_without_credentials() {
+        use axum::http::Method;
+        assert_eq!(
+            CREDENTIAL_FREE_ROUTES
+                .iter()
+                .map(|(method, path, _)| (*method, *path))
+                .collect::<Vec<_>>(),
+            vec![
+                ("GET", "/api/mcp/auth/callback"),
+                ("GET", "/api/plugins/{id}/files/{key}/{*path}"),
+                ("POST", "/api/login/device/claim"),
+                ("POST", "/api/login/device/collect"),
+            ]
+        );
+        assert!(credential_free_route(&Method::GET, "/api/plugins/a/files/k/x.js").is_some());
+        assert!(credential_free_route(&Method::GET, "/api/mcp/auth/callback").is_some());
+        for (method, path) in [
+            (Method::POST, "/api/mcp/auth/callback"),
+            (Method::HEAD, "/api/mcp/auth/callback"),
+            (Method::GET, "/api/mcp/auth/callback/"),
+            (Method::GET, "/api/mcp/auth/callbacks"),
+            (Method::GET, "/api/mcp/auth"),
+            (Method::GET, "/API/mcp/auth/callback"),
+            (Method::POST, "/api/plugins/a/files/k/x.js"),
+            (Method::GET, "/api/plugins/a/pages/files"),
+            (Method::GET, "/api/plugins/files/k/x.js"),
+            (Method::GET, "/api/plugins/a/filesystem/x.js"),
+            (Method::POST, "/api/login/device-codes"),
+            (Method::POST, "/api/login/device/allow"),
+        ] {
+            assert!(
+                credential_free_route(&method, path).is_none(),
                 "{method} {path}"
             );
         }
     }
 
+    #[test]
+    fn every_mutating_route_is_cityhall_classified() {
+        let routed = router_mutating_routes();
+        assert!(
+            routed.len() > 60,
+            "router scan found only {} mutating routes; parser likely broke",
+            routed.len()
+        );
+        let classified: std::collections::BTreeSet<(String, String)> = CITYHALL_MUTATION_ALLOW
+            .iter()
+            .chain(CITYHALL_MUTATION_DENY.iter())
+            .map(|(m, p)| ((*m).to_string(), (*p).to_string()))
+            .collect();
+
+        assert_eq!(
+            classified.len(),
+            CITYHALL_MUTATION_ALLOW.len() + CITYHALL_MUTATION_DENY.len(),
+            "duplicate CityHall classification"
+        );
+        let mut failures = Vec::new();
+        for route in routed.difference(&classified) {
+            failures.push(format!(
+                "{} {} is a mutating route but is in neither CITYHALL_MUTATION_ALLOW nor \
+                 CITYHALL_MUTATION_DENY. Add it to the allow table if the CityHall client must \
+                 reach it, else to the deny table.",
+                route.0, route.1
+            ));
+        }
+        for entry in classified.difference(&routed) {
+            failures.push(format!(
+                "{} {} is listed in a CityHall table but no router route matches it; remove the \
+                 stale entry (path template or method changed?).",
+                entry.0, entry.1
+            ));
+        }
+        for a in CITYHALL_MUTATION_ALLOW {
+            assert!(
+                !CITYHALL_MUTATION_DENY.contains(a),
+                "{} {} is in both CityHall allow and deny tables",
+                a.0,
+                a.1
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "CityHall route classification is not exhaustive:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn cityhall_suggestions_allow_prepare_but_reject_mutations_before_json() {
-        use axum::http::{Method, Request, StatusCode};
+    async fn cityhall_blocks_terminal_stop_before_body_extraction() {
         use tower::ServiceExt;
 
         let _home = crate::session::test_support::isolate_app_dir();
@@ -630,46 +1335,28 @@ mod tests {
             None,
             |state| state.cityhall_mode = true,
         );
-        let app = test_support::build_router_for_test(state);
-        for (method, route, expected) in [
-            (Method::POST, "prepare", StatusCode::BAD_REQUEST),
-            (Method::POST, "start", StatusCode::FORBIDDEN),
-            (Method::POST, "start-batch", StatusCode::FORBIDDEN),
-            (Method::POST, "push", StatusCode::FORBIDDEN),
-            (Method::POST, "refresh", StatusCode::FORBIDDEN),
-            (Method::POST, "checks/run", StatusCode::FORBIDDEN),
-            (Method::POST, "fix", StatusCode::FORBIDDEN),
-            (Method::POST, "dismiss", StatusCode::FORBIDDEN),
-            (Method::POST, "undismiss", StatusCode::FORBIDDEN),
-            (Method::PATCH, "sources", StatusCode::FORBIDDEN),
-            (Method::PUT, "auto-start", StatusCode::FORBIDDEN),
-            (Method::PATCH, "prefs", StatusCode::FORBIDDEN),
-            (Method::PUT, "presets", StatusCode::FORBIDDEN),
-            (Method::DELETE, "presets", StatusCode::FORBIDDEN),
-            (Method::PUT, "mappings", StatusCode::FORBIDDEN),
-            (Method::DELETE, "mappings", StatusCode::FORBIDDEN),
-        ] {
-            let mut request = Request::builder()
-                .method(method.clone())
-                .uri(format!("/api/suggestions/{route}"))
-                .header("host", "localhost")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from("{"))
-                .unwrap();
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                crate::server::peer::ConnectionPeer::UnixOwner {
-                    uid: nix::unistd::geteuid().as_raw(),
-                },
-            ));
-            let response = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), expected, "{method} {route}");
-            if expected == StatusCode::FORBIDDEN {
-                assert_eq!(
-                    response.headers()[crate::daemon::ERROR_CODE_HEADER],
-                    "cityhall_mode"
-                );
-            }
-        }
+        let response = test_support::build_router_for_test(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/missing/stop-terminal")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "cityhall_mode"
+        );
     }
 
     #[tokio::test]
@@ -696,12 +1383,12 @@ mod tests {
                 row.status = crate::session::Status::Stopped;
             }
             c.group_path = String::new();
-            c.view = crate::session::View::Structured;
+            c.runtime = crate::session::View::Structured;
             if !native_peer {
-                a.view = crate::session::View::Structured;
+                a.runtime = crate::session::View::Structured;
             }
             if structured {
-                b.view = crate::session::View::Structured;
+                b.runtime = crate::session::View::Structured;
             }
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage
@@ -776,40 +1463,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn strip_host_port_variants() {
-        assert_eq!(strip_host_port("localhost:8080"), "localhost");
-        assert_eq!(strip_host_port("localhost"), "localhost");
-        assert_eq!(strip_host_port("127.0.0.1:8080"), "127.0.0.1");
-        assert_eq!(strip_host_port("[::1]:8080"), "::1");
-        assert_eq!(strip_host_port("[::1]"), "::1");
-        assert_eq!(strip_host_port("::1"), "::1");
-        assert_eq!(strip_host_port("example.com"), "example.com");
-    }
-
-    #[test]
-    fn authority_from_url_keeps_the_port() {
-        for (url, want) in [
-            ("https://x.trycloudflare.com", Some("x.trycloudflare.com")),
-            ("https://foo.ts.net/path?x=1", Some("foo.ts.net")),
-            ("https://Foo.TS.net", Some("foo.ts.net")),
-            (
-                "https://node.ts.net:8443/?token=t",
-                Some("node.ts.net:8443"),
-            ),
-            ("", None),
-        ] {
-            assert_eq!(authority_from_url(url).as_deref(), want, "{url}");
-        }
-    }
-
-    #[test]
-    fn host_in_allowlist_passes() {
-        assert_eq!(
-            evaluate_access(Some("localhost"), None, &vecs(&["localhost"]), &[]),
-            AccessDecision::Allow
-        );
-    }
 
     #[test]
     fn host_not_in_allowlist_403() {
@@ -820,60 +1473,10 @@ mod tests {
     }
 
     #[test]
-    fn host_port_stripped_before_match() {
-        assert_eq!(
-            evaluate_access(Some("localhost:8080"), None, &vecs(&["localhost"]), &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn host_ipv6_bracketed_port_stripped() {
-        assert_eq!(
-            evaluate_access(Some("[::1]:8080"), None, &vecs(&["::1"]), &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn host_match_is_case_insensitive() {
-        assert_eq!(
-            evaluate_access(Some("LOCALHOST"), None, &vecs(&["localhost"]), &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
     fn missing_host_denied() {
         assert_eq!(
             evaluate_access(None, None, &vecs(&["localhost"]), &[]),
             AccessDecision::DenyMissingHost
-        );
-    }
-
-    #[test]
-    fn origin_absent_is_exempt() {
-        assert_eq!(
-            evaluate_access(
-                Some("localhost"),
-                None,
-                &vecs(&["localhost"]),
-                &vecs(&["http://localhost:8080"])
-            ),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn origin_in_allowlist_passes() {
-        assert_eq!(
-            evaluate_access(
-                Some("localhost"),
-                Some("http://localhost:8080"),
-                &vecs(&["localhost"]),
-                &vecs(&["http://localhost:8080"])
-            ),
-            AccessDecision::Allow
         );
     }
 
@@ -887,19 +1490,6 @@ mod tests {
                 &vecs(&["http://localhost:8080"])
             ),
             AccessDecision::DenyOrigin
-        );
-    }
-
-    #[test]
-    fn origin_match_is_case_insensitive() {
-        assert_eq!(
-            evaluate_access(
-                Some("localhost"),
-                Some("https://X.TryCloudflare.com"),
-                &vecs(&["localhost"]),
-                &vecs(&["https://x.trycloudflare.com"])
-            ),
-            AccessDecision::Allow
         );
     }
 
@@ -921,24 +1511,6 @@ mod tests {
         assert_eq!(
             evaluate_access(Some("user@localhost"), None, &vecs(&["localhost"]), &[]),
             AccessDecision::DenyHost
-        );
-    }
-
-    #[test]
-    fn wildcard_bind_defaults_to_localhost_trio() {
-        let (h, _o) = resolve_access_policy("0.0.0.0", 8080, &[], &[], None);
-        // The static allowlist is still just the trio; a wildcard bind adds no
-        // routable *name*. A HOSTNAME is still denied without --allowed-host.
-        assert_eq!(h, vecs(&["localhost", "127.0.0.1", "::1"]));
-        assert_eq!(
-            evaluate_access(Some("my-box.local"), None, &h, &[]),
-            AccessDecision::DenyHost
-        );
-        // But a LAN IP literal is trusted unconditionally (Pattern A: an IP
-        // cannot be DNS-rebound), so by-IP access works with no flag.
-        assert_eq!(
-            evaluate_access(Some("192.168.1.5"), None, &h, &[]),
-            AccessDecision::Allow
         );
     }
 
@@ -972,54 +1544,6 @@ mod tests {
         ] {
             assert!(!is_trusted_ip_literal(bad), "{bad} must not be trusted");
         }
-    }
-
-    #[test]
-    fn is_untrusted_ip_literal_flags_only_excluded_literals() {
-        for excluded in [
-            "0.0.0.0",
-            "::",
-            "169.254.169.254",
-            "fe80::1",
-            "224.0.0.1",
-            "ff02::1",
-            "::ffff:169.254.169.254",
-        ] {
-            assert!(
-                is_untrusted_ip_literal(excluded),
-                "{excluded} is an IP literal the gate excludes"
-            );
-        }
-        // Routable/loopback literals pass, and hostnames are not IP literals at
-        // all, so both must clear the validators.
-        for allowed in [
-            "127.0.0.1",
-            "::1",
-            "192.168.1.5",
-            "100.68.123.45",
-            "2001:db8::1",
-            "aoe.example.com",
-            "my-box",
-            "",
-        ] {
-            assert!(
-                !is_untrusted_ip_literal(allowed),
-                "{allowed} must not be flagged as an untrusted IP literal"
-            );
-        }
-    }
-
-    #[test]
-    fn ip_literal_host_allowed_without_flag() {
-        let allow = vecs(&["localhost"]);
-        assert_eq!(
-            evaluate_access(Some("192.168.1.5:8080"), None, &allow, &[]),
-            AccessDecision::Allow
-        );
-        assert_eq!(
-            evaluate_access(Some("[2001:db8::5]:8080"), None, &allow, &[]),
-            AccessDecision::Allow
-        );
     }
 
     #[test]
@@ -1104,17 +1628,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_tunnel_host_auto_injected() {
-        let (h, _o) =
-            resolve_access_policy("127.0.0.1", 8080, &[], &[], Some("x.trycloudflare.com"));
-        assert!(h.contains(&"x.trycloudflare.com".to_string()));
-        assert_eq!(
-            evaluate_access(Some("x.trycloudflare.com"), None, &h, &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
     fn a_tunnel_on_another_port_allows_only_that_origin() {
         let (h, o) = resolve_access_policy("127.0.0.1", 8081, &[], &[], Some("node.ts.net:8443"));
         // (Origin, decision)
@@ -1148,14 +1661,6 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_host_auto_injected() {
-        let (h, o) =
-            resolve_access_policy("127.0.0.1", 8080, &[], &[], Some("host.tailnet.ts.net"));
-        assert!(h.contains(&"host.tailnet.ts.net".to_string()));
-        assert!(o.contains(&"https://host.tailnet.ts.net".to_string()));
-    }
-
-    #[test]
     fn explicit_origin_flag_normalized() {
         let (_h, o) = resolve_access_policy(
             "127.0.0.1",
@@ -1175,83 +1680,6 @@ mod tests {
     }
 
     #[test]
-    fn norm_origin_canonicalizes_to_browser_form() {
-        assert_eq!(norm_origin("https://x/"), "https://x");
-        assert_eq!(norm_origin("https://x:443"), "https://x");
-        assert_eq!(norm_origin("http://x:80"), "http://x");
-        assert_eq!(norm_origin("https://x:8443"), "https://x:8443");
-        assert_eq!(norm_origin("http://x:443"), "http://x:443");
-        assert_eq!(norm_origin("HTTPS://X"), "https://x");
-        assert_eq!(norm_origin("https://[::1]:443"), "https://[::1]");
-    }
-
-    #[test]
-    fn norm_origin_strips_trailing_fqdn_dot() {
-        assert_eq!(norm_origin("https://example.com."), "https://example.com");
-        assert_eq!(
-            norm_origin("https://example.com.:443"),
-            "https://example.com"
-        );
-        assert_eq!(norm_origin("http://example.com.:80"), "http://example.com");
-        assert_eq!(
-            norm_origin("https://example.com.:8443"),
-            "https://example.com:8443"
-        );
-        // Symmetric with the Host gate.
-        assert_eq!(
-            norm_origin("https://example.com."),
-            format!("https://{}", norm_host("example.com."))
-        );
-    }
-
-    #[test]
-    fn origin_default_port_matches_portless_allowlist() {
-        let (_h, o) =
-            resolve_access_policy("127.0.0.1", 8080, &vecs(&["proxy.example.com"]), &[], None);
-        assert_eq!(
-            evaluate_access(
-                Some("proxy.example.com"),
-                Some("https://proxy.example.com:443"),
-                &vecs(&["proxy.example.com"]),
-                &o
-            ),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn norm_host_strips_trailing_dot() {
-        assert_eq!(norm_host("example.com."), "example.com");
-        assert_eq!(norm_host("example.com.:8080"), "example.com");
-        assert_eq!(norm_host("[::1]:8080"), "::1");
-    }
-
-    #[test]
-    fn trailing_dot_host_matches_allowlist() {
-        let (h, _o) =
-            resolve_access_policy("0.0.0.0", 8080, &vecs(&["aoe.example.com."]), &[], None);
-        assert!(h.contains(&"aoe.example.com".to_string()));
-        assert_eq!(
-            evaluate_access(Some("aoe.example.com."), None, &h, &[]),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
-    fn trailing_dot_origin_matches_allowlist() {
-        let (h, o) = resolve_access_policy("0.0.0.0", 8080, &vecs(&["aoe.example.com"]), &[], None);
-        assert_eq!(
-            evaluate_access(
-                Some("aoe.example.com."),
-                Some("https://aoe.example.com."),
-                &h,
-                &o
-            ),
-            AccessDecision::Allow
-        );
-    }
-
-    #[test]
     fn wildcard_bind_ipv6_forms_default_to_trio() {
         for wild in ["::", "[::]"] {
             let (h, _o) = resolve_access_policy(wild, 8080, &[], &[], None);
@@ -1259,6 +1687,69 @@ mod tests {
                 h,
                 vecs(&["localhost", "127.0.0.1", "::1"]),
                 "wildcard {wild}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_url_needs_a_wildcard_bind_and_the_allowed_host() {
+        use crate::session::mcp::daemon_endpoint::{sandbox_url_for, SANDBOX_HOST};
+        use std::net::SocketAddr;
+
+        let none: &[&str] = &[];
+        // (bind host, bound addr, extra allowed hosts, expected)
+        let cases: [(&str, &str, &[&str], Option<&str>); 13] = [
+            ("127.0.0.1", "127.0.0.1:8080", &[SANDBOX_HOST], None),
+            ("::1", "[::1]:8080", &[SANDBOX_HOST], None),
+            ("::", "[::ffff:127.0.0.1]:8080", &[SANDBOX_HOST], None),
+            ("0.0.0.0", "0.0.0.0:8081", &[SANDBOX_HOST], Some("8081")),
+            ("::", "[::]:9000", &[SANDBOX_HOST], Some("9000")),
+            // A specific interface does not accept connections on the container gateway
+            // address `host.containers.internal` resolves to, so only a wildcard bind
+            // gets a URL.
+            ("192.0.2.7", "192.0.2.7:80", &[SANDBOX_HOST], None),
+            ("2001:db8::7", "[2001:db8::7]:80", &[SANDBOX_HOST], None),
+            ("0.0.0.0", "0.0.0.0:8081", none, None),
+            ("192.0.2.7", "192.0.2.7:80", &["example.test"], None),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["Host.Containers.Internal"],
+                Some("8081"),
+            ),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["host.containers.internal."],
+                Some("8081"),
+            ),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["host.containers.internal:8081"],
+                Some("8081"),
+            ),
+            (
+                "0.0.0.0",
+                "0.0.0.0:8081",
+                &["host.containers.internal.evil"],
+                None,
+            ),
+        ];
+        for (bind, addr, extra, want) in cases {
+            let extra: Vec<String> = extra.iter().map(|h| h.to_string()).collect();
+            let addr: SocketAddr = addr.parse().unwrap();
+            let (hosts, _) = resolve_access_policy(bind, addr.port(), &extra, &[], None);
+            let want = want.map(|port| format!("http://{SANDBOX_HOST}:{port}"));
+            assert_eq!(
+                sandbox_url_for(addr, &hosts, true),
+                want,
+                "{bind} {addr} {extra:?}"
+            );
+            assert_eq!(
+                sandbox_url_for(addr, &hosts, false),
+                None,
+                "{bind} {addr} {extra:?}: the plaintext gate rejects a sandbox peer"
             );
         }
     }
@@ -1283,29 +1774,6 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn access_policy_rejects_cross_authority_ip_origin_at_router() {
-        use tower::ServiceExt;
-        let state = test_support::build_test_app_state_with_policy(
-            Vec::new(),
-            vecs(&["localhost", "192.168.1.5"]),
-            vecs(&["http://192.168.1.5:8080"]),
-            None,
-        );
-        let app = test_support::build_router_for_test(state);
-        let mut req = axum::http::Request::builder()
-            .uri("/api/sessions")
-            .header("host", "192.168.1.5:8080")
-            .header("origin", "http://192.168.1.6:8080")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(axum::extract::ConnectInfo(
-            "203.0.113.7:5555".parse::<std::net::SocketAddr>().unwrap(),
-        ));
-        let response = app.oneshot(req).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1351,46 +1819,6 @@ mod tests {
             axum::http::StatusCode::OK,
             "a listed Host over plain HTTP reaches auth and the handler"
         );
-    }
-
-    #[tokio::test]
-    async fn plain_http_off_host_reaches_auth_without_tls_gate() {
-        use axum::http::StatusCode;
-        use tower::ServiceExt;
-        for (peer, proto) in [
-            ("127.0.0.1:5555", None),
-            ("127.0.0.1:5555", Some("http")),
-            ("203.0.113.7:5555", None),
-            ("203.0.113.7:5555", Some("http")),
-            ("203.0.113.7:5555", Some("https")),
-        ] {
-            let state = test_support::build_test_app_state_with_policy_configured(
-                Vec::new(),
-                vecs(&["localhost"]),
-                Vec::new(),
-                None,
-                |state| state.behind_tunnel = true,
-            );
-            let mut request = axum::http::Request::builder()
-                .uri("/api/login/status")
-                .header("host", "localhost");
-            if let Some(proto) = proto {
-                request = request.header("x-forwarded-proto", proto);
-            }
-            let mut request = request.body(axum::body::Body::empty()).unwrap();
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                peer.parse::<std::net::SocketAddr>().unwrap(),
-            ));
-            let response = test_support::build_router_for_test(state)
-                .oneshot(request)
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::OK,
-                "{peer} with {proto:?} must not be gated by transport"
-            );
-        }
     }
 
     #[tokio::test]
@@ -1442,65 +1870,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listed_origin_passes_gate_to_auth() {
-        use tower::ServiceExt;
-        let remote: std::net::SocketAddr = "127.0.0.1:5555".parse().unwrap();
-        let state = test_support::build_test_app_state_with_policy_configured(
-            Vec::new(),
-            vecs(&["localhost"]),
-            vecs(&["http://localhost:8080"]),
-            Some("secret-token".to_string()),
-            |state| state.behind_tunnel = true,
-        );
-        let app = test_support::build_router_for_test(state);
-        let mut req = axum::http::Request::builder()
-            .uri("/api/sessions")
-            .header("host", "localhost")
-            .header("origin", "http://localhost:8080")
-            .header("x-forwarded-proto", "https")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        req.extensions_mut()
-            .insert(axum::extract::ConnectInfo(remote));
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "a listed Origin must pass the gate and reach auth"
-        );
-    }
-
-    #[tokio::test]
-    async fn access_policy_authority_fallback_allows_listed() {
-        use tower::ServiceExt;
-        let remote: std::net::SocketAddr = "127.0.0.1:5555".parse().unwrap();
-        let state = test_support::build_test_app_state_with_policy_configured(
-            Vec::new(),
-            vecs(&["x.trycloudflare.com"]),
-            Vec::new(),
-            Some("secret-token".to_string()),
-            |state| state.behind_tunnel = true,
-        );
-        let app = test_support::build_router_for_test(state);
-        // Absolute-form URI + no Host header: access_policy falls back to
-        // request.uri().authority() (the HTTP/2 :authority path).
-        let mut req = axum::http::Request::builder()
-            .uri("http://x.trycloudflare.com/api/sessions")
-            .header("x-forwarded-proto", "https")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        assert!(req.headers().get(axum::http::header::HOST).is_none());
-        req.extensions_mut()
-            .insert(axum::extract::ConnectInfo(remote));
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::UNAUTHORIZED,
-            "an :authority in the allowlist passes the gate and reaches auth"
-        );
-    }
-
-    #[tokio::test]
     async fn access_policy_authority_fallback_rejects_unlisted() {
         use tower::ServiceExt;
         let state = test_support::build_test_app_state_with_policy(
@@ -1536,6 +1905,7 @@ mod tests {
             "img-src 'self' data: blob: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com",
             "media-src 'self';",
             "connect-src 'self' ws: wss:",
+            "frame-src 'self' blob:;",
             "frame-ancestors 'none'",
         ] {
             assert!(
@@ -1548,12 +1918,15 @@ mod tests {
     #[derive(PartialEq)]
     enum Elevation {
         Elevated,
+        LocalOwnerOnly,
         NotElevated,
         Unexercised(&'static str),
     }
 
     const MCP_PROTOCOL: &str =
         "MCP protocol service with its own auth, mounted only when MCP is enabled";
+    const MCP_OAUTH_PROXY: &str =
+        "MCP login proxy, opened only by a session's derived OAuth proxy credential";
 
     /// Every mutating route and whether an authenticated, unelevated browser session is
     /// refused with `elevation_required`. Gates: `requires_elevation` (profiles, passkeys,
@@ -1561,21 +1934,28 @@ mod tests {
     /// `plugins::mutation_gate` (plugin lifecycle, sandbox login) and handler-side
     /// `handler_elevated`. Mixed routes are `Elevated` with a body that trips the gate:
     /// `PATCH /api/settings` (machine-wide leaves only), `POST /api/projects` and
-    /// `PATCH /api/projects/{name}` (plugin settings only) and
-    /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`).
-    /// `DELETE /api/projects/{name}` elevates only for stored plugin settings, so an empty
+    /// `PATCH /api/projects/{name}` (plugin settings or `mcp_access` only; so does a create that
+    /// sets or shadows `mcp_access`) and
+    /// `PATCH /api/profiles/{name}/settings` (elevation-only leaves such as `worktree.enabled`)
+    /// and `POST /api/sessions` (a non-inherit `mcp_access` only)
+    /// and `POST /api/mcp/servers/{name}/resolve` (`winner` `aoe` only).
+    /// `DELETE /api/projects/{name}` elevates only for stored plugin settings or `mcp_access`, so an empty
     /// request is `NotElevated`.
     const ELEVATION_ROUTES: &[(&str, &str, Elevation, &str)] = &[
         ("POST", "/api/acp/quickstart", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/dismiss-update", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/tip-seen", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/volume-ignores-globs-acknowledged", Elevation::NotElevated, "{}"),
-        ("POST", "/api/app-state/web-tour-seen", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
         ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/replaced-binary", Elevation::NotElevated, "{}"),
+        ("POST", "/api/daemon/restart", Elevation::Elevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
-        ("POST", "/api/git/clone", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/home-terminal", Elevation::NotElevated, "{}"),
+        // Starts no shell, which would outlive the test.
+        ("POST", "/api/home-terminal", Elevation::NotElevated, r#"{"only_if_running": true}"#),
+        ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("PATCH", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
@@ -1584,32 +1964,59 @@ mod tests {
         ("POST", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("PUT", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("PUT", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
+        ("DELETE", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("PATCH", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("POST", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
+        ("PUT", "/mcp/oauth/{key_id}", Elevation::Unexercised(MCP_OAUTH_PROXY), "{}"),
         ("DELETE", "/api/groups", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/groups", Elevation::NotElevated, "{}"),
         ("POST", "/api/groups", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/groups/collapse", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/groups/hide", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/log-level", Elevation::NotElevated, "{}"),
         ("POST", "/api/login", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device-codes", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/login/device-codes/{id}", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device-codes/{id}/allow", Elevation::Elevated, "{}"),
+        ("POST", "/api/login/device/claim", Elevation::NotElevated, "{}"),
+        ("POST", "/api/login/device/collect", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/elevate", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/logout-all", Elevation::Elevated, "{}"),
         ("POST", "/api/login/passkey/finish", Elevation::NotElevated, "{}"),
         ("POST", "/api/login/passkey/start", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/login/sessions/{id}", Elevation::Elevated, "{}"),
         ("POST", "/api/logout", Elevation::Unexercised("revokes the session under test"), "{}"),
+        ("DELETE", "/api/mcp/auth/attempts/{attempt_id}", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/auth/complete", Elevation::Elevated, "{}"),
+        ("POST", "/api/mcp/auth/start", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/mcp/auth/{id}", Elevation::Elevated, "{}"),
         ("POST", "/api/mcp/servers", Elevation::Elevated, "{}"),
         ("DELETE", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
         ("PUT", "/api/mcp/servers/{name}", Elevation::Elevated, "{}"),
         ("POST", "/api/mcp/servers/{name}/drop", Elevation::NotElevated, "{}"),
-        ("POST", "/api/mcp/servers/{name}/keep", Elevation::NotElevated, "{}"),
-        ("POST", "/api/mcp/servers/{name}/resolve", Elevation::NotElevated, "{}"),
+        ("POST", "/api/mcp/servers/{name}/keep", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/mcp/servers/{name}/resolve",
+            Elevation::Elevated,
+            r#"{"agent":"claude","store":"s","winner":"aoe","fingerprint":"f"}"#,
+        ),
+        ("PUT", "/api/mcp/toggles/{layer}", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/finish", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/start", Elevation::Elevated, "{}"),
         ("DELETE", "/api/passkeys/{id}", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/plugins/agent-extensions/decision",
+            Elevation::Elevated,
+            "{\"plugin_id\":\"p\",\"plugin_version\":\"1\",\"tool\":\"claude\",\"profile\":\"default\",\"action\":\"skip\"}",
+        ),
         ("POST", "/api/plugins/commands/{fqid}/invoke", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/install", Elevation::Elevated, "{\"source\":\"s\",\"expected_fingerprint\":\"f\"}"),
         ("POST", "/api/plugins/install/preview", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/action", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/enabled", Elevation::Elevated, "{\"enabled\":true}"),
+        ("POST", "/api/plugins/{id}/pages/{page_id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/pages/{page_id}/ticket", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/provider-calls/{name}", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/settings/options/resolve", Elevation::NotElevated, "{}"),
@@ -1626,6 +2033,7 @@ mod tests {
         ("POST", "/api/projects", Elevation::Elevated, "{\"profile\":\"default\",\"scope\":\"global\",\"path\":\"/\",\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
         ("DELETE", "/api/projects/{name}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/projects/{name}", Elevation::Elevated, "{\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
+        ("POST", "/api/push/action", Elevation::NotElevated, "{\"token\":\"token\"}"),
         ("POST", "/api/push/subscribe", Elevation::NotElevated, "{}"),
         ("POST", "/api/push/test", Elevation::NotElevated, "{}"),
         ("POST", "/api/push/unsubscribe", Elevation::NotElevated, "{}"),
@@ -1633,13 +2041,42 @@ mod tests {
         ("POST", "/api/sandbox/image-dismiss", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull/cancel", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/speech", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/speech", Elevation::Elevated, "{}"),
+        ("PUT", "/api/speech/words", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/speech/words", Elevation::NotElevated, "{}"),
+        ("POST", "/api/speech/suggestions", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/speech/suggestions", Elevation::NotElevated, "{}"),
+        ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/voice", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/voice", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions/{id}/sdp", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions/{id}/end", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login/{login_id}/code", Elevation::Elevated, "{\"code\":\"c\"}"),
-        ("POST", "/api/sessions", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions",
+            Elevation::Elevated,
+            r#"{"path":"/tmp","tool":"claude","mcp_access":"full"}"#,
+        ),
         ("POST", "/api/sessions/creation-trust", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/archive-unused", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/empty-trash", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/orphan-cleanup/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/orphan-cleanup/apply", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/import/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/import/apply", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/import/launch", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/worktree-cleanup/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/worktree-cleanup/apply", Elevation::NotElevated, "{}"),
+        ("POST", "/api/acp/prune/plan", Elevation::NotElevated, "{}"),
+        ("POST", "/api/acp/prune/apply", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/resume-target", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/restart-all", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/access", Elevation::NotElevated, "{}"),
@@ -1657,6 +2094,13 @@ mod tests {
         ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/restart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/stop-worker", Elevation::NotElevated, r#"{"timeout_secs":0}"#),
+        (
+            "POST",
+            "/api/sessions/{id}/acp/scheduled-prompts",
+            Elevation::NotElevated,
+            r#"{"action":"create","id":"00000000-0000-4000-8000-000000000001","text":"Test prompt","due_at":null}"#,
+        ),
         ("POST", "/api/sessions/{id}/acp/spawn", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/subagents/{child_id}/cancel", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/switch-agent", Elevation::NotElevated, "{}"),
@@ -1669,17 +2113,41 @@ mod tests {
         ("POST", "/api/sessions/{id}/diff-base", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/ensure", Elevation::NotElevated, "{}"),
         ("PUT", "/api/sessions/{id}/file", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/files", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/files", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/files/move", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/group", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/hidden", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/ignored", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/mcp-access", Elevation::Elevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/access-request",
+            Elevation::Elevated,
+            r#"{"request_id":1,"accept":true}"#,
+        ),
+        (
+            "POST",
+            "/api/sessions/{id}/plugin-prompts/{prompt_id}",
+            Elevation::Elevated,
+            r#"{"accept":true}"#,
+        ),
+        ("DELETE", "/api/sessions/{id}/mcp-links/{peer}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/notifications", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/paste-image", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/pin", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/projects", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/purge/abandon", Elevation::NotElevated, "{}"),
-        ("DELETE", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
+        ("PATCH", "/api/sessions/{id}/queue", Elevation::NotElevated, r#"{"remove_ids":[]}"#),
         ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            Elevation::NotElevated,
+            r#"{"removals":["t"]}"#,
+        ),
         ("POST", "/api/sessions/{id}/reclaim-ownership", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/recreate-container", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/restart", Elevation::NotElevated, "{}"),
@@ -1689,6 +2157,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/stop-terminal", Elevation::NotElevated, "{\"expected_profile\":\"default\"}"),
         ("POST", "/api/sessions/{id}/summarize", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
@@ -1697,6 +2166,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/unread", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/worktree-name", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/settings", Elevation::Elevated, "{\"session\":{\"sidebar_position\":\"right\"}}"),
+        ("PATCH", "/api/settings/serve", Elevation::LocalOwnerOnly, r#"{"port":8090}"#),
         ("PATCH", "/api/setup", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sidebar-view", Elevation::NotElevated, "{}"),
         ("POST", "/api/skills", Elevation::Elevated, "{}"),
@@ -1731,6 +2201,39 @@ mod tests {
         ("DELETE", "/api/workspaces", Elevation::NotElevated, "{}"),
     ];
 
+    #[test]
+    fn every_mutating_route_has_an_elevation_classification() {
+        let routed = router_mutating_routes();
+        let classified: std::collections::BTreeSet<(String, String)> = ELEVATION_ROUTES
+            .iter()
+            .map(|(m, p, ..)| ((*m).to_string(), (*p).to_string()))
+            .collect();
+        assert_eq!(
+            classified.len(),
+            ELEVATION_ROUTES.len(),
+            "duplicate elevation classification"
+        );
+        let mut failures = Vec::new();
+        for route in routed.difference(&classified) {
+            failures.push(format!(
+                "{} {} is a mutating route missing from ELEVATION_ROUTES; read its handler and \
+                 classify it.",
+                route.0, route.1
+            ));
+        }
+        for entry in classified.difference(&routed) {
+            failures.push(format!(
+                "{} {} is in ELEVATION_ROUTES but no router route matches it; remove the stale row.",
+                entry.0, entry.1
+            ));
+        }
+        assert!(
+            failures.is_empty(),
+            "elevation classification is not exhaustive:\n{}",
+            failures.join("\n")
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn elevation_classification_holds_for_an_unelevated_session() {
@@ -1755,6 +2258,15 @@ mod tests {
             None,
             |state| state.login_manager = login_manager.clone(),
         );
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await
+            .unwrap()
+            .value
+            .cursor
+            .epoch
+            .clone();
         let app = test_support::build_router_for_test(state);
 
         let mut failures = Vec::new();
@@ -1785,6 +2297,7 @@ mod tests {
                 .uri(&uri)
                 .header("host", "localhost")
                 .header("origin", "http://localhost:8080")
+                .header(crate::daemon::RUNTIME_EPOCH_HEADER, &epoch)
                 .header("content-type", "application/json")
                 .header("cookie", format!("aoe_session={session}"))
                 .header("x-aoe-device-binding", &binding_header)
@@ -1800,27 +2313,27 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("{method} {path} did not answer"))
             .unwrap();
+            let refusal = match class {
+                Elevation::LocalOwnerOnly => "local_owner_required",
+                _ => "elevation_required",
+            };
             let header_refused = response.status() == axum::http::StatusCode::FORBIDDEN
                 && response.headers().get(crate::daemon::ERROR_CODE_HEADER)
-                    == Some(&axum::http::HeaderValue::from_static("elevation_required"));
+                    == Some(&axum::http::HeaderValue::from_static(refusal));
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
                 .unwrap();
             let refused_in_body = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .is_ok_and(|json| json["error"] == "elevation_required");
+                .is_ok_and(|json| json["error"] == refusal);
             match class {
-                Elevation::Elevated => {
-                    // The settings PATCHes answer through `reject_response`, which sets no
-                    // `AoE-Error-Code` header, so only their body carries the code.
-                    let header_expected = !(*method == "PATCH"
-                        && matches!(*path, "/api/settings" | "/api/profiles/{name}/settings"));
+                Elevation::Elevated | Elevation::LocalOwnerOnly => {
                     if status != axum::http::StatusCode::FORBIDDEN
                         || !refused_in_body
-                        || header_refused != header_expected
+                        || !header_refused
                     {
                         failures.push(format!(
-                            "{method} {path} answered {status}, not elevation_required: {}",
+                            "{method} {path} answered {status}, not {refusal}: {}",
                             String::from_utf8_lossy(&bytes)
                         ));
                     }

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { forgetCreatingSession, noteCreatingSession } from "../../lib/creatingSessions";
 import type { SessionResponse } from "../../lib/types";
 import { makeSession as baseSession } from "./fixtures";
 
@@ -24,104 +25,48 @@ vi.mock("../TerminalView", () => ({
     </div>
   ),
 }));
-
-import { normalizePersistentTerminalLimit } from "../../lib/persistentTerminals";
 import { TerminalSessionStack } from "../TerminalSessionStack";
 
 afterEach(() => {
   cleanup();
+  forgetCreatingSession("pending");
 });
 
 const makeSession = (id: string) => baseSession({ id, title: id, project_path: `/tmp/${id}`, status: "Running" });
 
-/** Three sessions with a keep-alive limit of 2, activated s1 then s2 so both stay mounted. */
-async function mountThreeKeepingTwo() {
-  const sessions = [makeSession("s1"), makeSession("s2"), makeSession("s3")];
-  const activate = (id: string, limit: number) =>
-    rerender(
-      <TerminalSessionStack
-        readOnly={false}
-        activeSessionId={id}
-        sessions={sessions}
-        persistent={true}
-        maxPersistentTerminals={limit}
-      />,
-    );
-  const { rerender } = render(
-    <TerminalSessionStack
-      readOnly={false}
-      activeSessionId="s1"
-      sessions={sessions}
-      persistent={true}
-      maxPersistentTerminals={2}
-    />,
-  );
-  await waitFor(() => {
-    expect(screen.getByTestId("terminal-s1")).toBeDefined();
-  });
-  activate("s2", 2);
-  await waitFor(() => {
-    expect(screen.getByTestId("terminal-s1")).toBeDefined();
-    expect(screen.getByTestId("terminal-s2")).toBeDefined();
-  });
-  return activate;
-}
-
 describe("TerminalSessionStack", () => {
-  it("renders only the active session when persistence is disabled", () => {
-    const sessions = [makeSession("s1"), makeSession("s2")];
-    const { rerender } = render(
-      <TerminalSessionStack readOnly={false} activeSessionId="s1" sessions={sessions} persistent={false} />,
-    );
-
-    expect(screen.getByTestId("terminal-s1").dataset.active).toBe("true");
-    expect(screen.queryByTestId("terminal-s2")).toBeNull();
-
-    rerender(<TerminalSessionStack readOnly={false} activeSessionId="s2" sessions={sessions} persistent={false} />);
-
-    expect(screen.queryByTestId("terminal-s1")).toBeNull();
-    expect(screen.getByTestId("terminal-s2").dataset.active).toBe("true");
-  });
-
-  it("evicts older inactive sessions beyond the configured limit", async () => {
-    const activate = await mountThreeKeepingTwo();
-
-    activate("s3", 1);
-    await waitFor(() => {
-      expect(screen.queryByTestId("terminal-s1")).toBeNull();
-      expect(screen.queryByTestId("terminal-s2")).toBeNull();
-      expect(screen.getByTestId("terminal-s3").dataset.active).toBe("true");
-    });
-  });
-
-  it("counts the configured limit as the total mounted terminal count", async () => {
-    const activate = await mountThreeKeepingTwo();
-
-    activate("s3", 2);
-    await waitFor(() => {
-      expect(screen.queryByTestId("terminal-s1")).toBeNull();
-      expect(screen.getByTestId("terminal-s2").dataset.active).toBe("false");
-      expect(screen.getByTestId("terminal-s3").dataset.active).toBe("true");
-    });
-  });
-
-  it("never detaches a kept terminal when switching, which would reset its scroll to the top", async () => {
-    const activate = await mountThreeKeepingTwo();
-    const stack = screen.getByTestId("terminal-s1").parentElement!.parentElement!;
-    const detached: Node[] = [];
-    const record = (records: MutationRecord[]) => detached.push(...records.flatMap((r) => [...r.removedNodes]));
-    const observer = new MutationObserver(record);
-    observer.observe(stack, { childList: true });
-    for (const id of ["s1", "s2", "s1"]) {
-      activate(id, 2);
-      await waitFor(() => expect(screen.getByTestId(`terminal-${id}`).dataset.active).toBe("true"));
+  it.each([true, false])(
+    "shows a missing creating row without evicting retained terminals (persistent: %s)",
+    async (persistent) => {
+      noteCreatingSession("pending", { key: "key", waitingForUpdate: false, progress: null });
+      const sessions = [makeSession("s1")];
+      const ui = (id: string, missingCreating = false) => (
+        <TerminalSessionStack
+          readOnly={false}
+          activeSessionId={id}
+          missingCreating={missingCreating}
+          sessions={sessions}
+          persistent={persistent}
+          maxPersistentTerminals={1}
+        />
+      );
+      const { rerender } = render(ui("s1"));
+      const terminal = screen.getByTestId("terminal-s1");
       await act(async () => {});
-    }
-
-    record(observer.takeRecords());
-    observer.disconnect();
-    expect(detached).toEqual([]);
-  });
+      rerender(ui("pending", true));
+      expect(screen.getByTestId("creating-session")).toBeDefined();
+      if (persistent) {
+        expect(screen.getByTestId("terminal-s1")).toBe(terminal);
+        expect(terminal.dataset.active).toBe("false");
+        expect(terminal.parentElement?.getAttribute("aria-hidden")).toBe("true");
+      } else {
+        expect(screen.queryByTestId("terminal-s1")).toBeNull();
+      }
+      await act(async () => {});
+      rerender(ui("s1"));
+      if (persistent) expect(screen.getByTestId("terminal-s1")).toBe(terminal);
+    },
+  );
 
   it("shows a restore notice for a trashed session without mounting its terminal", async () => {
     const onRestoreTrashed = vi.fn(() => Promise.resolve(true));
@@ -172,12 +117,5 @@ describe("TerminalSessionStack", () => {
     );
     expect(screen.getByTestId("acp-trashed-banner-s1")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
-  });
-
-  it("normalizes configured limits to the supported range", () => {
-    expect(normalizePersistentTerminalLimit(0)).toBe(1);
-    expect(normalizePersistentTerminalLimit(5.4)).toBe(5);
-    expect(normalizePersistentTerminalLimit(99)).toBe(50);
-    expect(normalizePersistentTerminalLimit("10")).toBe(5);
   });
 });

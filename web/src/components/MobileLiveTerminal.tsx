@@ -12,7 +12,6 @@ import {
 } from "../lib/liveTermLines";
 import { cursorLineIndex, pointerPaneCell, unwrapPointer } from "../lib/liveMouse";
 import type { LiveFrame, LiveStats } from "../hooks/useLiveTerminal";
-import type { TypedLineEvent } from "../lib/typedLine";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useTerminalGestureBoundary } from "../hooks/useTerminalGestureBoundary";
@@ -32,7 +31,9 @@ import { rowHeight } from "./live-terminal/rowHeight";
 import { DEFAULT_TERMINAL_FONT_NAME, terminalFontStack, terminalLineRatio } from "../lib/terminalFonts";
 import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveEdgeScroll";
 import { useTerminalInput } from "./live-terminal/useTerminalInput";
+import { selectedTerminalText, useShiftSelection } from "./live-terminal/useShiftSelection";
 import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
+import { useLiveDebug } from "../lib/liveDebug";
 import { StrokeIcon } from "./icons";
 
 // Renders a tmux pane from streamed `capture-pane` frames (src/server/live_ws.rs) as DOM text in a natively
@@ -53,18 +54,19 @@ const FLICK_VELOCITY_WINDOW_MS = 100;
 const TAP_SLOP_PX = 8;
 const TAP_MAX_MS = 350;
 
-// `?livedebug=1` shows the geometry and wire stats the view is working from.
-const LIVE_DEBUG = typeof location !== "undefined" && new URLSearchParams(location.search).has("livedebug");
+const isLink = (target: EventTarget) => !!(target as Element).closest?.("a[href]");
 
 export interface MobileLiveTerminalProps {
   readOnly: boolean;
   frame: LiveFrame | null;
-  /** Wire counters for the `?livedebug=1` overlay. */
+  /** Wire counters for the debug overlay. */
   liveStats?: LiveStats;
   transport?: "grid" | "snapshot" | null;
   /** Arms the parent's gesture-bound clipboard write before an agent selection release crosses the socket. */
   armAgentClipboard?: () => void;
   connected: boolean;
+  /** This view sizes the pane; in any other the pane's width is unknown. */
+  isOwner: boolean;
   active: boolean;
   /** Off the live edge: the capture window is widened and the jump-to-latest button shows. */
   reading: boolean;
@@ -82,7 +84,7 @@ export interface MobileLiveTerminalProps {
   captureWriteAdmission: () => () => boolean;
   /** Takes a plain Tab from either input instead of the pane when it returns true. */
   onTabEscape?: () => boolean;
-  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number) => void;
+  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number, count?: number) => void;
   forwardButton: (
     baseButton: number,
     release: boolean,
@@ -105,11 +107,9 @@ export interface MobileLiveTerminalProps {
   /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
    *  so showing or hiding the row never changes what tmux gets. */
   transientRowHeight?: number;
-  /** What the pane received from the keyboard, for the typing bar. */
-  onTyped?: (event: TypedLineEvent) => void;
   /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
   onProxyFocusChange?: (focused: boolean) => void;
-  /** Names where typing goes, since the typing bar shows the typed text instead while the keyboard is open. */
+  /** Names where typing goes, for a screen reader on the focused hidden input. */
   inputDescription?: string;
 }
 
@@ -118,7 +118,7 @@ function viewportDebugLine(): string {
   const html = document.documentElement;
   const root = document.getElementById("root")?.getBoundingClientRect().bottom ?? 0;
   const inset = getComputedStyle(html).getPropertyValue("--safe-area-bottom").trim();
-  const flags = ["data-ios-standalone", "data-editing"].filter((a) => html.hasAttribute(a)).join(",");
+  const flags = html.hasAttribute("data-ios-standalone") ? "data-ios-standalone" : "";
   return `vp inner=${innerHeight} vv=${Math.round(visualViewport?.height ?? 0)} root=${Math.round(root)} screen=${screen.height} sab=${inset} ${flags}`;
 }
 
@@ -143,6 +143,7 @@ export function MobileLiveTerminal({
   transport,
   armAgentClipboard,
   connected,
+  isOwner,
   active,
   reading,
   sendResize,
@@ -164,7 +165,6 @@ export function MobileLiveTerminal({
   chatStyle,
   keyboardOpen,
   transientRowHeight = 0,
-  onTyped,
   onProxyFocusChange,
   inputDescription,
 }: MobileLiveTerminalProps) {
@@ -184,6 +184,18 @@ export function MobileLiveTerminal({
   }
   const scrollerRef = useRef<HTMLDivElement>(null);
 
+  // The pane width last sent when each frame came: a resize shows only in a later frame.
+  const [paneCols, setPaneCols] = useState(0);
+  // Another view may have sized a frame that came before control changed hands, so its width is unknown from then on.
+  const [control, setControl] = useState({
+    isOwner,
+    frameBefore: null as LiveFrame | null,
+    frameCols: new WeakMap<LiveFrame, number>(),
+  });
+  if (control.isOwner !== isOwner) setControl({ isOwner, frameBefore: streamFrame, frameCols: new WeakMap() });
+  const { frameBefore, frameCols } = control;
+  if (isOwner && streamFrame && streamFrame !== frameBefore && paneCols > 0 && !frameCols.has(streamFrame))
+    frameCols.set(streamFrame, paneCols);
   // A selection holds the painted frame.
   const absorbExposedHistory = useCallback(
     (held: LiveFrame | null, next: LiveFrame | null) => {
@@ -194,11 +206,21 @@ export function MobileLiveTerminal({
       // A frame too short for the whole prefix (scrollback cleared mid-selection) would refold forever.
       if (older <= 0 || older > nextLines.length) return null;
       const wrapped = (next.wrapped ?? []).filter((i) => i < older).concat((held.wrapped ?? []).map((i) => i + older));
-      return { ...held, lines: nextLines.slice(0, older).concat(heldLines), wrapped };
+      const merged = { ...held, lines: nextLines.slice(0, older).concat(heldLines), wrapped };
+      const cols = frameCols.get(held);
+      if (cols) frameCols.set(merged, cols);
+      return merged;
     },
-    [reading],
+    [reading, frameCols],
   );
-  const { value: frame, held: selectionHeld } = useSelectionHold(streamFrame, scrollerRef, absorbExposedHistory);
+  const shiftSelect = useShiftSelection(scrollerRef);
+  // Held from a Shift press, so no repaint moves the pressed text before the drag reaches it.
+  const { value: frame, held: selectionHeld } = useSelectionHold(
+    streamFrame,
+    scrollerRef,
+    absorbExposedHistory,
+    shiftSelect.pressing,
+  );
 
   const lineH = rowHeight(fontSize, terminalLineRatio(settings.terminalFontFamily));
   // Glyph advance measured in the scroller after fonts load, so cols sent to tmux match the real font.
@@ -246,14 +268,15 @@ export function MobileLiveTerminal({
     () => new WeakMap<AnsiSegment[], { cols: number; rows: AnsiSegment[][]; key: string }>(),
   );
   const [runCache] = useState((): WrappedRunCache => new WeakMap());
+  const rowCols = frame ? frameCols.get(frame) : undefined;
   const visual = useMemo(() => {
     const cols = renderCols > 0 ? renderCols : Number.POSITIVE_INFINITY;
     const rows: AnsiSegment[][] = [];
     const lineStartRow: number[] = new Array(lines.length);
     const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
-    // Soft-wrapped runs link as one line; a run's rows keep their identity while its lines do.
-    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache);
+    // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, rowCols || cols);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const run = runs.get(i);
@@ -273,7 +296,7 @@ export function MobileLiveTerminal({
     }
     const screenStart = Math.max(0, lines.length - (frame?.rows ?? 0));
     return { keys, rows, lineStartRow, source, screenStart };
-  }, [lines, frame?.rows, frame?.wrapped, renderCols, wrapCache, runCache]);
+  }, [lines, frame?.rows, frame?.wrapped, rowCols, renderCols, wrapCache, runCache]);
   const screenRows = frame?.rows ?? 0;
   const spacerLines = Math.max(0, (frame?.history ?? 0) - Math.max(0, lines.length - screenRows));
   // A full-screen mouse app's scrollback is not capturable: no spacer, no native scroll, wheels go to the app.
@@ -396,17 +419,21 @@ export function MobileLiveTerminal({
   });
 
   // A tap raises the keyboard; focus() must stay synchronous for iOS. A click ending a selection is left alone.
-  const focusInputOnTap = useCallback(() => {
-    if (readOnly) return;
-    if (suppressTouchClickRef.current) {
-      suppressTouchClickRef.current = false;
-      return;
-    }
-    if (document.activeElement === inputRef.current) return;
-    const sel = window.getSelection();
-    if (sel && !sel.isCollapsed) return;
-    inputRef.current?.focus();
-  }, [inputRef, readOnly]);
+  const focusInputOnTap = useCallback(
+    (e: React.MouseEvent) => {
+      if (readOnly) return;
+      if (suppressTouchClickRef.current) {
+        suppressTouchClickRef.current = false;
+        return;
+      }
+      if (coarse && isLink(e.target)) return;
+      if (document.activeElement === inputRef.current) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      inputRef.current?.focus();
+    },
+    [inputRef, readOnly, coarse],
+  );
 
   // A viewport point as a 1-based pane-0 cell, measured from the (possibly bottom-aligned) rendered content.
   const pointerCell = useCallback(
@@ -571,7 +598,7 @@ export function MobileLiveTerminal({
         !suppressTouchClickRef.current &&
         Math.hypot(finalTouch.clientX - start.x, finalTouch.clientY - start.y) <= TAP_SLOP_PX &&
         performance.now() - start.t < TAP_MAX_MS &&
-        !(e.target as Element | null)?.closest?.("a[href]")
+        !isLink(e.target)
           ? finalTouch
           : null;
       if (tap) {
@@ -644,6 +671,7 @@ export function MobileLiveTerminal({
       if (cols < 20 || rows < 5) return;
       rowsRef.current = rows;
       setRenderCols(cols);
+      setPaneCols(cols);
       sendResize(cols, rows);
       if (!readingRef.current) setWindow(rows * LIVE_WINDOW_SCREENS);
     };
@@ -693,10 +721,12 @@ export function MobileLiveTerminal({
     return () => document.removeEventListener("visibilitychange", sync);
   }, [active, reading, setCadence]);
 
+  // The geometry and wire stats the view is working from; see lib/liveDebug.ts.
+  const liveDebug = useLiveDebug();
   const [frameTiming] = useState(() => new FrameTimingProbe());
   useLayoutEffect(() => {
-    if (LIVE_DEBUG && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
-  }, [streamFrame, frameTiming]);
+    if (liveDebug && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
+  }, [liveDebug, streamFrame, frameTiming]);
 
   // Loaded lines wrap to more rows than the spacer rows they replace, and trimming the oldest scrollback removes
   // rows, so either would move a detached reader's text; restore the line they were reading.
@@ -758,7 +788,6 @@ export function MobileLiveTerminal({
     onTabEscape,
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
-    onTyped,
     onProxyFocusChange,
   });
 
@@ -769,16 +798,28 @@ export function MobileLiveTerminal({
   const { blocks, bottomPadLines } = mountedBlocks(visibleRowCount, effectiveSpacerLines, view, lineH);
 
   return (
-    <div className="absolute inset-0" data-live-terminal>
+    <div
+      className="absolute inset-0"
+      data-live-terminal
+      onDragOver={(e) => input.onDragOver(e.nativeEvent)}
+      onDrop={(e) => {
+        // Like click-to-type, a touch device keeps its keyboard closed.
+        if (input.onDrop(e.nativeEvent) && !coarse) inputRef.current?.focus();
+      }}
+    >
       <div
         ref={scrollerRef}
         onScroll={onScrollerScroll}
         onWheel={forward.onWheel}
         onClick={focusInputOnTap}
-        onPointerDown={forward.onPointerDown}
-        onPointerMove={forward.onPointerMove}
-        onPointerUp={forward.endPointerForward}
-        onPointerCancel={forward.endPointerForward}
+        // A tap on a link moves no focus, so the keyboard stays open or closed as it was.
+        onMouseDown={(e) => {
+          if (coarse && isLink(e.target)) e.preventDefault();
+        }}
+        onPointerDown={(e) => shiftSelect.onPointerDown(e) || forward.onPointerDown(e)}
+        onPointerMove={(e) => shiftSelect.onPointerMove(e) || forward.onPointerMove(e)}
+        onPointerUp={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}
+        onPointerCancel={(e) => shiftSelect.onPointerCancel(e) || forward.endPointerForward(e)}
         onContextMenu={(e) => {
           if (forwardModeRef.current) e.preventDefault();
         }}
@@ -848,17 +889,18 @@ export function MobileLiveTerminal({
 
       {showScrollbar && (
         <ForwardScrollbar
-          disabled={selectionHeld}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
           pageNotches={pageNotches}
           scrollNotches={forward.scrollNotches}
           cancelScroll={cancelTouchWheelQueue}
         />
       )}
 
-      {LIVE_DEBUG && (
+      {liveDebug && (
         <div
           aria-hidden="true"
-          className="absolute top-1 left-1 z-20 font-mono text-[10px] leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
+          className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
           data-live-debug
         >
           {[
@@ -878,7 +920,7 @@ export function MobileLiveTerminal({
           ].join("\n")}
         </div>
       )}
-      {LIVE_DEBUG && <InputTraceOverlay inputRef={inputRef} active={active} />}
+      {liveDebug && <InputTraceOverlay inputRef={inputRef} active={active} />}
 
       {(reading || selectionHeld) && (
         <button
@@ -916,8 +958,21 @@ export function MobileLiveTerminal({
         onKeyDownCapture={(e) => input.onKeyDownCapture(e.nativeEvent)}
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
+        // The textarea holds focus but never a selection, so a native copy takes the rendered one.
+        onCopy={(e) => {
+          const ta = e.currentTarget;
+          const selection = document.getSelection();
+          const scroller = scrollerRef.current;
+          // Only a selection wholly inside the terminal; one reaching into the page keeps the browser's copy.
+          const inside = (node: Node | null | undefined) => !!node && !!scroller?.contains(node);
+          if (ta.selectionStart !== ta.selectionEnd || !inside(selection?.anchorNode) || !inside(selection?.focusNode))
+            return;
+          const text = selectedTerminalText(selection);
+          if (!text.trim()) return;
+          e.preventDefault();
+          e.clipboardData.setData("text/plain", text);
+        }}
         onCompositionStart={() => input.onCompositionStart()}
-        onCompositionUpdate={(e) => input.onCompositionUpdate(e.nativeEvent)}
         onCompositionEnd={() => input.onCompositionEnd()}
       />
       {inputDescription && (

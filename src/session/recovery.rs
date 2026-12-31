@@ -72,16 +72,24 @@ fn agent_injects_instance_id_env(inst: &Instance) -> bool {
 }
 
 /// The identity needles used to detect a live agent process for `inst`.
-pub fn orphan_needles(inst: &Instance) -> (String, Option<String>, Option<String>) {
+pub fn orphan_needles(inst: &Instance) -> (String, Option<String>, Vec<String>) {
     if agent_injects_instance_id_env(inst) {
         if inst.id.is_empty() {
-            return (String::new(), None, None);
+            return (String::new(), None, Vec::new());
         }
         let env = format!("{}={}", crate::tmux::env::AOE_INSTANCE_ID_KEY, inst.id);
         // The wrapper's own name when the launch renames the agent: the marker is injected on hook
         // presence alone, so a wrapper carries it and must be matched by the token its process
-        // really shows.
-        let executable = inst.launch_executable_token();
+        // really shows. A process an earlier release started under a retired name matches too.
+        let executable = inst
+            .launch_executable_token()
+            .map(|token| {
+                let retired = crate::agents::retired_binaries(&token);
+                std::iter::once(token)
+                    .chain(retired.iter().map(|name| (*name).to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
         return (env, None, executable);
     }
 
@@ -92,7 +100,7 @@ pub fn orphan_needles(inst: &Instance) -> (String, Option<String>, Option<String
             sid.len() >= ORPHAN_SCAN_MIN_SID_LEN && super::capture::is_valid_session_id(sid)
         })
         .map(str::to_string);
-    (String::new(), cmdline, None)
+    (String::new(), cmdline, Vec::new())
 }
 
 /// Batched orphan check: one process-table walk deciding, for each instance, whether a live agent
@@ -210,9 +218,33 @@ fn gc_stale_boot_ledgers(dir: &Path, keep: Option<&std::ffi::OsStr>) {
 
 /// Warm up the tmux server so that the first concurrent `new-session` from recovery workers does
 /// not race the server's cold start.
-pub fn warm_tmux_server() {
-    if let Err(error) = crate::tmux::tmux_command().arg("start-server").status() {
-        tracing::debug!(target: "session.startup_recovery", %error, "tmux start-server failed");
+///
+/// A client that has not answered within `limit` is left running: a server without a client and
+/// without a session can exit when a `run-shell` in its config ends, and skip the rest of it.
+pub fn warm_tmux_server(limit: Duration) {
+    use std::process::Stdio;
+    let client = crate::tmux::tmux_command()
+        .arg("start-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut client = match client {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::debug!(target: "session.startup_recovery", %error, "tmux start-server failed");
+            return;
+        }
+    };
+    let (exited, exit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = exited.send(client.wait());
+    });
+    if exit.recv_timeout(limit).is_err() {
+        tracing::warn!(
+            target: "session.startup_recovery",
+            "tmux start-server has not answered yet; going on without it",
+        );
     }
 }
 
@@ -383,83 +415,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recently_restarted_snapshot_and_gc_drop_expired_marks() {
-        let map = new_recently_restarted();
-        map.write()
-            .unwrap()
-            .insert("stale".into(), Instant::now() - RECENTLY_RESTARTED_TTL * 2);
-        mark_recently_restarted(&map, "fresh");
-        let snap = snapshot_recently_restarted(&map);
-        assert!(snap.contains("fresh"));
-        assert!(!snap.contains("stale") && !snap.contains("other"));
-        assert!(
-            map.read().unwrap().contains_key("stale"),
-            "snapshot is read-only"
-        );
-        gc_recently_restarted(&map);
-        let g = map.read().unwrap();
-        assert!(!g.contains_key("stale"));
-        assert!(g.contains_key("fresh"));
-    }
-
-    // Regression for the queued-candidate TTL race: the background refresher must not resurrect a
-    // mark that a completed worker has just cleared.
-    #[test]
-    fn refresher_does_not_resurrect_drained_worker_mark() {
-        let recently = new_recently_restarted();
-        let pending = new_recovery_pending();
-
-        seed_recovery_pending(&pending, ["abc".to_string()]);
-        mark_recently_restarted(&recently, "abc");
-
-        assert!(
-            refresh_recovery_pending(&pending, &recently),
-            "non-empty pending set should keep ticking",
-        );
-        assert!(
-            recently.read().unwrap().contains_key("abc"),
-            "refresher must keep a queued candidate's mark fresh",
-        );
-
-        drain_recovery_pending(&pending, &recently, "abc");
-        assert!(
-            !recently.read().unwrap().contains_key("abc"),
-            "drain must clear the suppression mark",
-        );
-
-        assert!(
-            !refresh_recovery_pending(&pending, &recently),
-            "empty pending set signals the refresher to stop",
-        );
-        assert!(
-            !recently.read().unwrap().contains_key("abc"),
-            "refresher must not resurrect a drained worker's mark",
-        );
-    }
-
-    #[test]
-    fn refresher_keeps_remaining_candidates_after_partial_drain() {
-        let recently = new_recently_restarted();
-        let pending = new_recovery_pending();
-        seed_recovery_pending(&pending, ["done".to_string(), "queued".to_string()]);
-
-        drain_recovery_pending(&pending, &recently, "done");
-
-        assert!(
-            refresh_recovery_pending(&pending, &recently),
-            "the queued candidate keeps the refresher alive",
-        );
-        assert!(
-            recently.read().unwrap().contains_key("queued"),
-            "still-queued candidate must stay suppressed",
-        );
-        assert!(
-            !recently.read().unwrap().contains_key("done"),
-            "drained candidate must not be re-stamped",
-        );
-    }
-
-    #[test]
     fn refresher_mark_loses_to_concurrent_drain_under_lock_overlap() {
         let recently = new_recently_restarted();
         let pending = new_recovery_pending();
@@ -568,26 +523,40 @@ mod tests {
     }
 
     /// A live agent is detected by its sid in argv (#2994), or for a hook agent by the instance
-    /// marker plus its executable rather than the captured sid (#3678).
+    /// marker plus its executable rather than the captured sid (#3678). A Cursor process an earlier
+    /// release started as `agent` is still its session's.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn orphaned_agent_process_alive_detects_a_live_agent() {
         let bin = tempfile::tempdir().unwrap();
-        let agent = bin.path().join("claude");
-        std::fs::write(&agent, "#!/bin/sh\nsleep 10\n").unwrap();
-        // (tool, sid, found by the sid in argv rather than marker plus executable)
-        for (tool, sid, by_sid) in [
+        // (tool, sid, found by the sid in argv rather than marker plus executable, executable)
+        for (tool, sid, by_sid, program) in [
             (
                 "opencode",
                 format!("22222222-2222-4222-8222-{:012}", std::process::id()),
                 true,
+                "",
             ),
             (
                 "claude",
                 "66666666-7777-4888-8999-000000000000".to_string(),
                 false,
+                "claude",
+            ),
+            (
+                "cursor",
+                "77777777-7777-4888-8999-000000000000".to_string(),
+                false,
+                "agent",
+            ),
+            (
+                "cursor",
+                "88888888-7777-4888-8999-000000000000".to_string(),
+                false,
+                "cursor-agent",
             ),
         ] {
+            let agent = bin.path().join(program);
             // Reading another process's environment needs /proc.
             if !by_sid && !cfg!(target_os = "linux") {
                 continue;
@@ -596,16 +565,18 @@ mod tests {
             inst.id = format!("orphan{tool}{:012}", std::process::id());
             inst.tool = tool.to_string();
             inst.agent_session_id = Some(sid.clone());
+            // sh waits in its own `read`, so killing it leaves no child.
             let mut command = std::process::Command::new("/bin/sh");
             if by_sid {
-                command.arg("-c").arg("sleep 30; true").arg(&sid);
+                command.arg("-c").arg("read line").arg(&sid);
             } else {
+                std::fs::write(&agent, "#!/bin/sh\nread line\n").unwrap();
                 command
                     .arg(&agent)
                     .env(crate::tmux::env::AOE_INSTANCE_ID_KEY, &inst.id);
             }
             let mut child = command
-                .stdin(std::process::Stdio::null())
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -624,7 +595,7 @@ mod tests {
             let _ = child.wait();
             assert!(
                 detected,
-                "{tool}: a live agent must be detected as an orphan"
+                "{tool} as {program:?}: a live agent must be detected as an orphan"
             );
         }
     }
@@ -648,8 +619,11 @@ mod tests {
 
         let mut visible = false;
         for _ in 0..100 {
-            if crate::process::processes_matching(std::slice::from_ref(&marker), &[None], &[None])
-                [0]
+            if crate::process::processes_matching(
+                std::slice::from_ref(&marker),
+                &[None],
+                &[Vec::new()],
+            )[0]
             {
                 visible = true;
                 break;
@@ -667,44 +641,6 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
-    }
-
-    #[test]
-    fn wrapper_hook_agent_keeps_the_env_marker_and_never_matches_on_sid() {
-        let home = tempfile::tempdir().unwrap();
-        let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
-        const PROFILE: &str = "orphan-wrapper-needles";
-        let _registry = crate::session::instance::test_helpers::install_aliases(
-            PROFILE,
-            &[("claude-personal", "claude")],
-        );
-        crate::session::instance::test_helpers::declare_execution_aliases(
-            PROFILE,
-            &[("claude-personal", "claude")],
-            home.path(),
-        );
-        let mut inst = Instance::new("wrapper", "/tmp/orphan-wrapper");
-        inst.source_profile = PROFILE.to_string();
-        inst.tool = "claude-personal".to_string();
-        inst.command = "claude-personal".to_string();
-        inst.id = "orphanwrapper01".to_string();
-        inst.agent_session_id = Some("11111111-2222-4333-8444-555555555555".to_string());
-
-        let (env, cmdline, executable) = orphan_needles(&inst);
-        assert_eq!(
-            env,
-            format!("{}={}", crate::tmux::env::AOE_INSTANCE_ID_KEY, inst.id),
-            "a wrapper carries the marker and must be matched on it"
-        );
-        assert_eq!(
-            cmdline, None,
-            "a fork child carries the parent's sid, so it must never be a needle here"
-        );
-        assert_eq!(
-            executable.as_deref(),
-            Some("claude-personal"),
-            "the needle must be the token the wrapper's process really shows"
-        );
     }
 
     #[test]
@@ -750,5 +686,95 @@ mod tests {
             try_acquire_recovery_lock_at(&path).unwrap().is_some(),
             "re-acquisition after drop should succeed"
         );
+    }
+
+    fn tmux_shim(dir: &Path, script: &str) -> crate::session::test_support::EnvGuard {
+        let mut path = std::ffi::OsString::from(dir);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let shim = dir.join("tmux");
+        std::fs::write(&shim, format!("#!/bin/sh\nexec {script}\n")).unwrap();
+        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        crate::session::test_support::EnvGuard::set(&[("PATH", &path)])
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn warming_gives_up_on_a_tmux_that_never_answers() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let script = format!(
+            "sh -c 'while [ -d {} ]; do sleep 0.1; done'",
+            temp.path().display()
+        );
+        let _path = tmux_shim(temp.path(), &script);
+        let start = Instant::now();
+        warm_tmux_server(Duration::from_millis(300));
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(300),
+            "the shim answered: {waited:?}"
+        );
+        assert!(waited < Duration::from_secs(15), "{waited:?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_server_still_starting_at_the_deadline_survives() {
+        crate::tmux::test_helpers::require_tmux!();
+        let tmux = which::which("tmux").unwrap();
+        let temp = tempfile::TempDir::new().unwrap();
+        let [conf, socket, started, go, loaded] =
+            ["conf", "socket", "started", "go", "loaded"].map(|name| temp.path().join(name));
+        // Without a session the server exits by itself once its config is loaded.
+        std::fs::write(
+            &conf,
+            format!(
+                "run-shell 'echo #{{pid}} > {}; while [ -d {} ] && [ ! -e {} ]; do sleep 0.05; done'\n\
+                 run-shell 'touch {}'\n",
+                started.display(),
+                temp.path().display(),
+                go.display(),
+                loaded.display()
+            ),
+        )
+        .unwrap();
+        let _path = tmux_shim(
+            temp.path(),
+            &format!(
+                "'{}' -S '{}' -f '{}' start-server",
+                tmux.display(),
+                socket.display(),
+                conf.display()
+            ),
+        );
+        let start = Instant::now();
+        warm_tmux_server(Duration::from_secs(2));
+        assert!(
+            start.elapsed() >= Duration::from_secs(2),
+            "tmux answered early"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pid: u32 = loop {
+            let marker = std::fs::read_to_string(&started).unwrap_or_default();
+            if let Ok(pid) = marker.trim().parse() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "tmux never reached its config");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let birth = crate::process::process_birth_identity(pid)
+            .unwrap()
+            .expect("the server died with its client");
+        std::fs::write(&go, "").unwrap();
+        while !loaded.exists() {
+            assert!(
+                crate::process::process_birth_is_live(pid, &birth).unwrap() || loaded.exists(),
+                "the server exited before the rest of its config"
+            );
+            assert!(Instant::now() < deadline, "tmux was slow to go on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

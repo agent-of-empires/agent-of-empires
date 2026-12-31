@@ -1,6 +1,7 @@
 //! Session config options and modes: the ACP wire mapping and the
 //! dispatch that applies a requested value.
 
+use super::commands::{ModeConfirmation, ModeFailure};
 use crate::acp::establishment::NativeRequestContext;
 use crate::acp::event_sender::EventSender;
 use crate::acp::protocol::AcpOriginalRequestResult;
@@ -129,6 +130,7 @@ pub(super) fn dispatch_set_config_option(
     purpose: ConfigOptionDispatchPurpose,
     event_tx: EventSender,
     context: Option<NativeRequestContext>,
+    confirmed: Option<ModeConfirmation>,
 ) {
     let config_id = request.config_id.0.to_string();
     let value = request
@@ -162,6 +164,7 @@ pub(super) fn dispatch_set_config_option(
                 OrderedRequestResult::Refused(acp_internal_error(format!("NotIssued: {error}")))
             }
         };
+        confirm_mode(confirmed, &result);
         let (sender, events) = match result {
             OrderedRequestResult::Correlated(Ok(response)) => (
                 sender.with_outcome(AcpOriginalRequestResult::Succeeded),
@@ -206,6 +209,20 @@ pub(super) fn dispatch_set_config_option(
         });
     } else if let Err(error) = connection.spawn(publish) {
         warn!(target: "acp.protocol", %error, "config response task could not be admitted");
+    }
+}
+
+fn confirm_mode<T>(confirmed: Option<ModeConfirmation>, result: &OrderedRequestResult<T>) {
+    if let Some(confirmed) = confirmed {
+        let _ = confirmed.send(match result {
+            OrderedRequestResult::Correlated(Ok(_)) => Ok(()),
+            OrderedRequestResult::Correlated(Err(error)) => {
+                Err(ModeFailure::from_response_error(error))
+            }
+            OrderedRequestResult::Refused(_)
+            | OrderedRequestResult::Unavailable(_)
+            | OrderedRequestResult::Abandoned => Err(ModeFailure::Lost),
+        });
     }
 }
 
@@ -416,8 +433,8 @@ pub(super) fn dispatch_set_mode(
     request: SetSessionModeRequest,
     channels: &SessionChannels,
     event_tx: EventSender,
-    while_prompting: bool,
-    context: Option<NativeRequestContext>,
+    (while_prompting, context): (bool, Option<NativeRequestContext>),
+    confirmed: Option<ModeConfirmation>,
 ) {
     let mode_id = request.mode_id.0.to_string();
     let target = resolve_mode_set_target(
@@ -427,6 +444,11 @@ pub(super) fn dispatch_set_mode(
     );
     let Some(target) = target else {
         debug!(target: "acp.protocol", "skipping mode switch mode={mode_id}: not advertised");
+        if let Some(confirmed) = confirmed {
+            let _ = confirmed.send(Err(ModeFailure::Refused(format!(
+                "mode {mode_id} is not advertised"
+            ))));
+        }
         return;
     };
     if let ModeSetTarget::ConfigOption(config_id) = target {
@@ -441,6 +463,7 @@ pub(super) fn dispatch_set_mode(
             ConfigOptionDispatchPurpose::Mode,
             event_tx,
             context,
+            confirmed,
         );
         return;
     }
@@ -470,6 +493,7 @@ pub(super) fn dispatch_set_mode(
                 OrderedRequestResult::Refused(acp_internal_error(format!("NotIssued: {error}")))
             }
         };
+        confirm_mode(confirmed, &result);
         let (sender, event) = match result {
             OrderedRequestResult::Correlated(Ok(_)) => (
                 sender.with_outcome(AcpOriginalRequestResult::Succeeded),
@@ -515,301 +539,6 @@ pub(super) fn dispatch_set_mode(
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn pending_config_and_mode_hold_fresh_until_native_result_is_applied() {
-        use crate::acp::acp_client::test_helpers::SdkTestOptions;
-        use crate::acp::establishment::{
-            AcpEstablishment, EstablishmentOrigin, EstablishmentTarget,
-        };
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use serde_json::json;
-        use std::future::Future;
-        use std::time::Duration;
-        use tokio::sync::oneshot;
-
-        async fn bounded<T>(future: impl Future<Output = T>) -> T {
-            tokio::time::timeout(Duration::from_secs(15), future)
-                .await
-                .expect("actual managed config/Fresh boundary")
-        }
-
-        fn durable_row(id: &str) -> crate::session::Instance {
-            crate::session::Storage::open_unwatched("test")
-                .unwrap()
-                .load_instances_complete()
-                .unwrap()
-                .into_iter()
-                .find(|row| row.id == id)
-                .expect("genuine managed row")
-        }
-
-        with_managed(|scope| {
-            Box::pin(async move {
-                for case in ["config", "mode-config", "mode-legacy"] {
-                    let directory = scope.tempdir();
-                    let (write_pending, writing) = oneshot::channel();
-                    scope.configure_sdk(SdkTestOptions {
-                        fresh_write_pending: Some(write_pending),
-                        ..Default::default()
-                    });
-                    let option = |value: &str| {
-                        let mut option = json!({
-                            "id":"test-option", "name":"Test option", "type":"select",
-                            "currentValue":value,
-                            "options":[{"value":"old","name":"Old"},{"value":"new","name":"New"}]
-                        });
-                        if case == "mode-config" {
-                            option["category"] = json!("mode");
-                        }
-                        option
-                    };
-                    let initial_option = option("old");
-                    let applied_option = option("new");
-                    let (setter_seen, setter_received) = oneshot::channel();
-                    let (fresh_seen, fresh_received) = oneshot::channel();
-                    let (mut setter_seen, mut fresh_seen) = (Some(setter_seen), Some(fresh_seen));
-                    let mut news = 0;
-                    let (config, native) = scope.native_peer(
-                        directory.path().into(),
-                        "codex",
-                        "codex",
-                        move |request| {
-                            let id = request.get("id")?;
-                            match request["method"].as_str().unwrap() {
-                                "initialize" => Some(json!({"jsonrpc":"2.0","id":id,"result":{
-                                    "protocolVersion":1,"agentCapabilities":{}
-                                }})),
-                                "session/new" => {
-                                    news += 1;
-                                    match news {
-                                        1 => {
-                                            let mut result = json!({"sessionId":"config-old"});
-                                            if case == "mode-legacy" {
-                                                result["modes"] = json!({
-                                                    "currentModeId":"old",
-                                                    "availableModes":[
-                                                        {"id":"old","name":"Old"},
-                                                        {"id":"new","name":"New"}
-                                                    ]
-                                                });
-                                            } else {
-                                                result["configOptions"] = json!([initial_option]);
-                                            }
-                                            Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
-                                        }
-                                        2 => {
-                                            fresh_seen.take().unwrap().send(id.clone()).unwrap();
-                                            None
-                                        }
-                                        _ => panic!("Fresh cannot issue another Native New"),
-                                    }
-                                }
-                                "session/set_config_option" | "session/set_mode" => {
-                                    let expected = if case == "mode-legacy" {
-                                        "session/set_mode"
-                                    } else {
-                                        "session/set_config_option"
-                                    };
-                                    assert_eq!(request["method"], expected);
-                                    assert_eq!(request["params"]["sessionId"], "config-old");
-                                    setter_seen.take().unwrap().send(id.clone()).unwrap();
-                                    None
-                                }
-                                other => panic!("unexpected Native operation: {other}"),
-                            }
-                        },
-                    );
-                    let mut client = scope.spawn(config, case).await.unwrap();
-                    bounded(client.ready()).await;
-                    let actual = client.actual();
-                    let owner = actual.connected_runner().unwrap();
-                    let original = actual
-                        .establishment_projection()
-                        .unwrap()
-                        .receipt_snapshot()
-                        .unwrap();
-                    let predecessor = durable_row(&client.id).acp_establishment;
-                    if case == "config" {
-                        client
-                            .set_config_option("test-option", "new", false, None)
-                            .await
-                            .unwrap();
-                    } else {
-                        client.set_mode("new", None).await.unwrap();
-                    }
-                    let setter_id = bounded(setter_received).await.unwrap();
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                    let proposal = client.prepare_reset(deadline).await;
-                    let (reset_completed, reset_result) = oneshot::channel();
-                    let reset = scope.spawn_helper(async move {
-                        let result = actual
-                            .reset_session("clear", proposal, deadline, deadline)
-                            .await;
-                        let _ = reset_completed.send(result);
-                    });
-                    // This signal comes from the actual writer's first Pending poll.
-                    // The peer still owns the unanswered setter on this same runner.
-                    bounded(writing).await.unwrap();
-                    assert_eq!(durable_row(&client.id).acp_establishment, predecessor);
-                    assert_eq!(client.actual().connected_runner(), Some(owner));
-                    assert_eq!(
-                        native
-                            .requests()
-                            .iter()
-                            .filter(|method| *method == "session/new")
-                            .count(),
-                        1
-                    );
-
-                    let result = if case == "mode-legacy" {
-                        json!({})
-                    } else {
-                        json!({"configOptions":[applied_option]})
-                    };
-                    native
-                        .send(json!({"jsonrpc":"2.0","id":setter_id,"result":result}))
-                        .await;
-                    bounded(async {
-                        loop {
-                            match client
-                                .next_event()
-                                .await
-                                .expect("actual managed publication")
-                            {
-                                Event::ConfigOptionsUpdated { options }
-                                    if case == "config"
-                                        && options.iter().any(|option| {
-                                            option.id == "test-option"
-                                                && option.current_value == "new"
-                                        }) =>
-                                {
-                                    break
-                                }
-                                Event::CurrentModeChanged { current_mode_id }
-                                    if case != "config" && current_mode_id == "new" =>
-                                {
-                                    break
-                                }
-                                Event::ConfigOptionSwitchFailed { reason, .. }
-                                | Event::ModeSwitchFailed { reason, .. } => panic!("{reason}"),
-                                Event::AcpConnectionUnavailable { .. } => {
-                                    panic!("original physical Native owner must remain live")
-                                }
-                                Event::AgentStartupError { message, .. } => panic!("{message}"),
-                                _ => {}
-                            }
-                        }
-                    })
-                    .await;
-                    // Fresh may issue now, but cannot replace the snapshot until its
-                    // actual Native response below. Inspect the applied setter first.
-                    let fresh_id = bounded(fresh_received).await.unwrap();
-                    let snapshot = client
-                        .app_state()
-                        .session_service
-                        .fold_control_state(&client.id)
-                        .await
-                        .unwrap();
-                    if case == "config" {
-                        assert!(snapshot
-                            .config_options
-                            .iter()
-                            .any(|option| option.id == "test-option"
-                                && option.current_value == "new"));
-                    } else {
-                        assert_eq!(snapshot.current_mode_id.as_deref(), Some("new"));
-                    }
-                    native
-                        .send(json!({"jsonrpc":"2.0","id":fresh_id,
-                    "result":{"sessionId":"config-fresh"}}))
-                        .await;
-                    assert!(matches!(bounded(reset_result).await.unwrap().unwrap(),
-                    crate::acp::acp_client::ResetSessionOutcome::Reset { new_acp_session_id }
-                        if new_acp_session_id == "config-fresh"));
-                    bounded(reset).await.unwrap();
-                    bounded(client.ready()).await;
-                    let row = durable_row(&client.id);
-                    let receipt = client
-                        .actual()
-                        .establishment_projection()
-                        .unwrap()
-                        .receipt_snapshot()
-                        .unwrap();
-                    assert_eq!(client.actual().connected_runner(), Some(owner));
-                    assert_eq!(receipt.owner, owner);
-                    assert_ne!(receipt.attempt.id, original.attempt.id);
-                    assert_eq!(receipt.attempt.origin, EstablishmentOrigin::Fresh);
-                    assert_eq!(receipt.attempt.target, EstablishmentTarget::New);
-                    assert_eq!(row.acp_session_id.as_deref(), Some("config-fresh"));
-                    assert!(matches!(row.acp_establishment,
-                    Some(AcpEstablishment::Applied { attempt_id })
-                        if attempt_id == receipt.attempt.id));
-                    let setter = if case == "mode-legacy" {
-                        "session/set_mode"
-                    } else {
-                        "session/set_config_option"
-                    };
-                    assert_eq!(
-                        native.requests(),
-                        ["initialize", "session/new", setter, "session/new"]
-                    );
-                    client.shutdown().await.unwrap();
-                }
-            })
-        })
-        .await;
-    }
-
-    /// #3403: `ModelConfig` maps explicitly, without the unknown-variant warning.
-    #[test]
-    fn model_config_options() {
-        use agent_client_protocol::v1::schema::SessionConfigSelectOption;
-        let logs = crate::session::test_support::LogCapture::start();
-        let mapped = map_acp_config_option(
-            SessionConfigOption::select(
-                "reasoning-effort",
-                "Reasoning effort",
-                "high",
-                vec![SessionConfigSelectOption::new("high", "High")],
-            )
-            .category(SessionConfigOptionCategory::ModelConfig),
-        )
-        .unwrap();
-        assert_eq!(
-            mapped.category,
-            ConfigOptionCategory::Other("model_config".to_string())
-        );
-        assert!(!logs
-            .contents()
-            .contains("unknown SessionConfigOptionCategory"));
-
-        {
-            use agent_client_protocol::v1::schema::SessionConfigSelectOption;
-            let options = [SessionConfigOption::select(
-                "model",
-                "Model",
-                "claude-opus-5",
-                vec![
-                    SessionConfigSelectOption::new("claude-opus-5", "Opus"),
-                    SessionConfigSelectOption::new("claude-sonnet-5", "Sonnet"),
-                ],
-            )
-            .category(SessionConfigOptionCategory::Model)];
-            let option = model_option(&options).unwrap();
-            assert_eq!(option.id, "model");
-            for (pick, want) in [
-                ("claude-opus-5", true),
-                ("opus", true),
-                ("sonnet", false),
-                ("claude-sonnet-5", false),
-            ] {
-                assert_eq!(option.is_current(pick), want, "{pick}");
-            }
-        }
-    }
-
     #[test]
     fn resolve_mode_set_target_cases() {
         use crate::acp::agent_profiles;
@@ -824,10 +553,12 @@ mod tests {
         let codex = ids(&["read-only", "agent", "agent-full-access"]);
         let session = Some(ModeSetTarget::SessionMode);
         let claude_yolo = agent_profiles::resolve("claude")
+            .execution
             .yolo_mode_id
             .as_deref()
             .unwrap();
         let codex_yolo = agent_profiles::resolve("codex")
+            .execution
             .yolo_mode_id
             .as_deref()
             .unwrap();

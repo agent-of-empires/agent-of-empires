@@ -1,20 +1,23 @@
 //! Control recovery preserves the original resources and turn ownership.
 
-use super::*;
+#![cfg(unix)]
+use crate::acp::acp_client::{control, AcpClient, CancelGrace, SdkTestOptions, SessionState};
 use crate::acp::control_protocol::{ControlBody, PromptCompletedMarker};
 use crate::acp::establishment::NativeRequestScope;
 use crate::acp::event_sender::EventScope;
+use crate::acp::event_store::{AttachmentBlob, StoredEvent};
 use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId};
 use crate::acp::runner_lifecycle::RunnerIdentity;
 use crate::acp::state::{Event, NativeEventOrigin};
-use crate::acp::supervisor::test_support::managed::{
-    with_managed, ManagedClient, ManagedScope, NativePeer,
-};
+use crate::daemon::PromptAttachmentKind;
 use crate::process::runner::test_support::managed_runner::RunnerInspection;
+use crate::server::managed::{with_managed, ManagedClient, ManagedScope, NativePeer};
 use futures_util::FutureExt as _;
 use serde_json::{json, Value};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, timeout_at, Instant};
 
 const BOUND: Duration = Duration::from_secs(15);
@@ -23,6 +26,47 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(BOUND, future)
         .await
         .expect("actual recovery boundary completes")
+}
+
+/// Drive the daemon's automatic recovery, including its acknowledgement of the old lease.
+pub(super) async fn reconcile_until<T>(
+    state: &Arc<crate::server::AppState>,
+    predecessor: &crate::acp::runner_lifecycle::Lease,
+    witness: impl Future<Output = T>,
+) -> T {
+    use crate::server::acp_reconciler::{reconcile_acp_workers, ReapCadence};
+
+    let mut attempted = std::collections::HashSet::from([predecessor.session_id().to_owned()]);
+    let mut cadence = ReapCadence::default();
+    let mut respawn_history = Default::default();
+    let mut parked = Default::default();
+    let mut deferred = Default::default();
+    let mut stop_notified = Default::default();
+    tokio::pin!(witness);
+    loop {
+        let tick = Box::pin(reconcile_acp_workers(
+            state,
+            &mut attempted,
+            &mut cadence,
+            &mut respawn_history,
+            &mut parked,
+            &mut deferred,
+            &mut stop_notified,
+        ));
+        tokio::pin!(tick);
+        tokio::select! {
+            result = &mut witness => {
+                // In-flight reconciliation keeps its real construction custody.
+                tick.await;
+                return result;
+            }
+            () = &mut tick => {}
+        }
+        tokio::select! {
+            result = &mut witness => return result,
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -120,7 +164,30 @@ impl Runner {
     }
 
     fn state(&self) -> Arc<SessionState> {
-        Arc::clone(&self.actual().reattach.as_ref().unwrap().state)
+        self.actual().test_session_state()
+    }
+
+    async fn advance_tool_pane_generation(&self, scope: &ManagedScope) -> u64 {
+        let mut row = scope
+            .state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == self.client.id)
+            .unwrap()
+            .clone();
+        let generation = {
+            let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
+            let _lifecycle = storage.acquire_instance_lifecycle_lock(&row.id).unwrap();
+            row.advance_auxiliary_generation_in(&storage).unwrap()
+        };
+        let mut rows = scope.state.instances.write().await;
+        *rows
+            .iter_mut()
+            .find(|row| row.id == self.client.id)
+            .unwrap() = row;
+        generation
     }
 
     async fn assert_owner(&self) -> RunnerIdentity {
@@ -220,8 +287,16 @@ impl Runner {
     }
 
     async fn start(&mut self, text: &str) -> OriginalPrompt {
+        self.start_with_attachments(text, &[]).await
+    }
+
+    async fn start_with_attachments(
+        &mut self,
+        text: &str,
+        attachments: &[AttachmentBlob],
+    ) -> OriginalPrompt {
         let prefix = self.store.highest_seq(&self.client.id).unwrap();
-        self.client.send_prompt(text, &[]).await.unwrap();
+        self.client.send_prompt(text, attachments).await.unwrap();
         let request = self.native_request("session/prompt").await;
         let control = self.actual().test_control();
         let (scope, window) = bounded(async {
@@ -305,7 +380,7 @@ impl Runner {
 
     async fn recover(&mut self, previous: &Arc<AcpClient>) {
         let owner = previous.connected_runner().unwrap();
-        let state = Arc::clone(&previous.reattach.as_ref().unwrap().state);
+        let state = previous.test_session_state();
         let lease = self.client.lease.clone();
         self.client.refresh_after_control_loss().await;
         assert!(!Arc::ptr_eq(previous, &self.actual()));
@@ -373,8 +448,13 @@ impl Runner {
     }
 
     async fn cancel(&mut self) -> NativeRequestScope {
-        let owner = self.assert_owner().await;
         self.client.cancel_prompt(None).await.unwrap();
+        let scope = self.observe_cancel().await;
+        assert_eq!(scope.owner(), Some(self.assert_owner().await));
+        scope
+    }
+
+    async fn observe_cancel(&mut self) -> NativeRequestScope {
         let frame = bounded(async {
             loop {
                 let frame = self
@@ -391,10 +471,8 @@ impl Runner {
         let ControlBody::Cancel { scope } = frame else {
             unreachable!()
         };
-        self.native_request("session/cancel").await;
-        assert_eq!(self.assert_owner().await, owner);
-        assert_eq!(scope.owner(), Some(owner));
         assert!(scope.correlation().is_some());
+        self.native_request("session/cancel").await;
         scope
     }
 
@@ -415,7 +493,7 @@ impl Runner {
             .event_since(start, |event| matches!(event, Event::Stopped { .. }))
             .await;
         assert!(
-            matches!(&self.events[index], Event::Stopped { reason } if reason == expected),
+            matches!(&self.events[index], Event::Stopped { reason, .. } if reason == expected),
             "unexpected terminal: {:?}",
             self.events[index]
         );
@@ -518,22 +596,33 @@ impl Runner {
         }
     }
 
-    async fn finish_cancel(&mut self, grace: &CancelGrace, start: usize) {
-        self.no_terminal_before(grace.deadline - Duration::from_millis(1))
-            .await;
+    async fn finish_cancel(
+        &mut self,
+        grace: &CancelGrace,
+        start: usize,
+        prefix: u64,
+    ) -> StoredEvent {
         self.stopped_since(start, "agent_unresponsive").await;
-        let actual = self.actual();
-        bounded(actual.observe_sdk_task()).await.unwrap();
-        let stored = self.store.replay_from(&self.client.id, 0).unwrap();
-        let terminals: Vec<_> = stored.iter().filter(|stored| {
-            matches!(stored.event.as_ref(), Event::Stopped { reason } if reason == "agent_unresponsive")
-        }).collect();
-        assert_eq!(
-            terminals.len(),
-            1,
+        bounded(self.actual().observe_sdk_task()).await.unwrap();
+        self.shutdown().await;
+        self.assert_cancel_terminal(grace, prefix)
+    }
+
+    fn assert_cancel_terminal(&self, grace: &CancelGrace, prefix: u64) -> StoredEvent {
+        let mut terminals = self
+            .store
+            .replay_from(&self.client.id, prefix)
+            .unwrap()
+            .into_iter()
+            .filter(|stored| {
+                matches!(stored.event.as_ref(), Event::Stopped { reason, .. } if reason == "agent_unresponsive")
+            });
+        let terminal = terminals.next().expect("escalation persists its terminal");
+        assert!(
+            terminals.next().is_none(),
             "the retained turn escalates exactly once"
         );
-        let operation = terminals[0]
+        let operation = terminal
             .metadata
             .operation
             .expect("the retained cancel operation owns escalation");
@@ -545,17 +634,16 @@ impl Runner {
             operation.outcome, None,
             "timeout cannot forge a positive Native result"
         );
-        assert_eq!(terminals[0].metadata.native_prompt_id, None);
-        self.client.shutdown().await.unwrap();
-        self.drain_observer();
+        assert_eq!(terminal.metadata.native_prompt_id, None);
         assert_eq!(
             self.events
                 .iter()
                 .filter(|event| matches!(event,
-            Event::Stopped { reason } if reason == "agent_unresponsive"))
+            Event::Stopped { reason, .. } if reason == "agent_unresponsive"))
                 .count(),
             1
         );
+        terminal
     }
 
     async fn shutdown(&mut self) {
@@ -578,6 +666,25 @@ async fn armed(state: &Arc<SessionState>) -> CancelGrace {
         }
     })
     .await
+}
+
+#[cfg(all(debug_assertions, unix))]
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_callbacks_wait_for_original_registry_authority() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            bounded(runner.actual().test_terminal_registry_contention(
+                &runner.client.id,
+                runner.directory.path().to_owned(),
+                Instant::now() + BOUND,
+            ))
+            .await;
+            runner.shutdown().await;
+        })
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -697,7 +804,7 @@ async fn completed_turn_keeps_its_terminal_claim_when_eof_snapshots_it_active() 
 
 #[tokio::test]
 #[serial_test::serial]
-async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
+async fn relayed_original_terminal_keeps_local_or_adopted_authority_through_eof() {
     with_managed(|scope| {
         Box::pin(async move {
             for (local, limited, cancel) in [
@@ -741,7 +848,6 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
                 {
                     result.unwrap();
                 }
-                assert_eq!(sender.capacity(), 0);
                 let (observed, mut relay) = mpsc::unbounded_channel();
                 *actual
                     .test_connection_state()
@@ -768,7 +874,6 @@ async fn terminal_publication_survives_eof_while_the_event_channel_is_full() {
                     runner.reply(&original, "end_turn").await;
                 }
                 bounded(reached).await.unwrap();
-                assert_eq!(sender.capacity(), 0);
                 assert!(
                     !state.terminal_claim.claimed(),
                     "control receipt is not ordered SDK publication"
@@ -904,12 +1009,16 @@ async fn unfinished_lost_turn_is_claimed_once_by_the_fallback() {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
             let original = runner.start("unfinished genuine original").await;
+            let live = runner.actual().turns().current().expect("live native turn");
             let state = runner.state();
             let turn = state.terminal_claim.current_turn();
             let pause = runner.client.pause_drain().await;
             let old = runner.close_control().await;
             let loss = old.control_loss().unwrap();
             assert!(loss.turn_in_flight);
+            assert!(!state.terminal_claim.claimed());
+            assert!(old.cancel_prompt(Some(live)).await.is_err());
+            assert_eq!(old.turns().current(), Some(live));
             assert!(!state.terminal_claim.claimed());
             assert!(old.claim_lost_turn(loss));
             assert!(
@@ -955,7 +1064,7 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
     with_managed(|scope| {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
-            let _original = runner.start("cancel before control recovery").await;
+            let original = runner.start("cancel before control recovery").await;
             let state = runner.state();
             let start = runner.events.len();
             let sent = runner.cancel().await;
@@ -981,10 +1090,538 @@ async fn cancelling_turn_recovers_with_only_the_original_grace_remaining() {
             );
             runner.client.test_flush_commands().await;
             runner.assert_cancel_grace(&grace).await;
-            runner.finish_cancel(&grace, start).await;
+            runner
+                .no_terminal_before(grace.deadline - Duration::from_millis(1))
+                .await;
+            runner.finish_cancel(&grace, start, original.prefix).await;
         })
     })
     .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn live_first_start_admits_prompt_intent_for_its_unissued_attempt() {
+    use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
+    use crate::session::Storage;
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let project = scope.tempdir();
+            let (fence, release, entered) = scope.gate();
+            // The SDK reports successful Initialize to the installer before
+            // taking the ingress fence that precedes Fresh Native dispatch.
+            scope.configure_sdk(SdkTestOptions {
+                bootstrap_fence: Some(fence),
+                ..Default::default()
+            });
+            let (config, peer) =
+                scope.native_peer(project.path().into(), "gemini", "gemini", |request| {
+                    let id = request.get("id")?;
+                    Some(match request["method"].as_str()? {
+                        "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":1,"agentCapabilities":{}
+                        }}),
+                        "session/new" => {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"first-native"}})
+                        }
+                        method => panic!("unexpected Native request: {method}"),
+                    })
+                });
+            let live = scope.spawn(config, "first-start-composer").await.unwrap();
+            bounded(entered).await.unwrap();
+            let current = scope
+                .state
+                .acp_supervisor
+                .current_native_availability(&live.id)
+                .await
+                .expect("initialized worker is installed before Native New");
+            assert_eq!(current.lease, live.lease);
+            assert!(Arc::ptr_eq(&current.client, &live.actual()));
+            assert_eq!(
+                current.owner,
+                Some(live.lease.spawned_runner().expect("attested live runner"))
+            );
+            assert!(live.initial_prompt_intent_available());
+            let row = Storage::open_unwatched("test")
+                .unwrap()
+                .load_instances_complete()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == live.id)
+                .unwrap();
+            assert!(matches!(
+                row.acp_establishment.as_ref(),
+                Some(AcpEstablishment::Pending {
+                    attempt,
+                    dispatch: Some(EstablishmentDispatch::Unissued),
+                }) if attempt.producer == Some(live.lease.producer_id())
+            ));
+
+            let service = &scope.state.session_service;
+            let active = service.native_control_observation(&live.id, None, 0).await;
+            let (active, revision) =
+                bounded(service.settle_native_control_observation(&live.id, active)).await;
+            assert!(revision.is_some());
+            assert!(active.prepared_retry && active.prompt_wake_eligible && !active.ready);
+            assert!(active.unavailable.is_none() && active.host_prompt_intent.is_none());
+            assert!(!active.retry_same);
+
+            let route = (row.source_profile, row.created_at, row.lifecycle_generation);
+            let (unobserved, unobserved_revision) = bounded(async {
+                loop {
+                    match service.acp_control_cache.native_projection(
+                        &live.id,
+                        None,
+                        0,
+                        Some(route.clone()),
+                        None,
+                        crate::acp::control_cache::PromptWakeEvidence {
+                            known: true,
+                            constructing: None,
+                        },
+                    ) {
+                        Ok(result) => break result,
+                        Err(wait) => assert!(wait.settle().await),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(unobserved_revision, revision);
+            assert!(unobserved.prepared_retry);
+            assert!(!unobserved.ready && !unobserved.prompt_wake_eligible);
+            assert_eq!(peer.requests(), ["initialize"]);
+
+            assert!(release.release());
+            live.ready().await;
+            assert_eq!(peer.requests(), ["initialize", "session/new"]);
+            live.stop_and_forget().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generation_change() {
+    use crate::acp::acp_client::commands::ClientCmd;
+    use crate::acp::acp_client::CancelOutcome;
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            let original = runner.start("turn remains live across pane closure").await;
+            let actual = runner.actual();
+            let turn = actual.turns().current().unwrap();
+            let owner = runner.assert_owner().await;
+            let state = runner.state();
+
+            // Freeze an earlier Force stop in the real command lane before
+            // reproducing the tool pane's persisted generation transition.
+            let gate = state.cancel_send_gate.write().await;
+            let (respond_to, rejected) = oneshot::channel();
+            actual
+                .test_command_sender()
+                .send(ClientCmd::ForceStop {
+                    expect: Some(turn),
+                    respond_to,
+                })
+                .await
+                .unwrap();
+            let generation = runner.advance_tool_pane_generation(scope).await;
+            assert!(generation > original.origin.generation);
+            drop(gate);
+            assert!(bounded(rejected).await.unwrap().is_err());
+            assert_eq!(actual.turns().current(), Some(turn));
+            assert!(!state.terminal_claim.claimed());
+            assert!(state.cancel_deadline.lock().unwrap().is_none());
+
+            let start = runner.events.len();
+            let supervisor = &scope.state.acp_supervisor;
+            assert_eq!(
+                bounded(supervisor.cancel_prompt(&runner.client.id, Some(turn)))
+                    .await
+                    .unwrap(),
+                CancelOutcome::Requested
+            );
+            let cancel = runner.observe_cancel().await;
+            assert_eq!(cancel.owner(), Some(owner));
+            let grace = armed(&state).await;
+            let grace_scope = grace.scope.as_ref().unwrap();
+            assert_eq!(grace_scope.scope, cancel);
+            assert_eq!(grace_scope.origin().unwrap().generation, generation);
+            runner
+                .event_since(start, |event| {
+                    matches!(event, Event::CancelRequested { .. })
+                })
+                .await;
+
+            // Do not let the drain retire the runner until the real Native
+            // peer has observed the second notification.
+            let drain = runner.client.pause_drain().await;
+            bounded(supervisor.force_end_turn(&runner.client.id)).await;
+            let forced = runner.observe_cancel().await;
+            assert_eq!(forced.owner(), Some(owner));
+            assert_ne!(forced.correlation(), cancel.correlation());
+            drop(drain);
+            runner.stopped_since(start, "user_forced").await;
+
+            let persisted = runner
+                .store
+                .replay_from(&runner.client.id, original.prefix)
+                .unwrap();
+            let terminals: Vec<_> = persisted
+                .iter()
+                .filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. }))
+                .collect();
+            assert_eq!(terminals.len(), 1);
+            let stop = &terminals[0].metadata;
+            assert_eq!(stop.scope, EventScope::OperationCurrent);
+            let operation = stop.operation.unwrap();
+            assert_eq!(operation.correlation, forced.correlation().unwrap());
+            assert_eq!(operation.outcome, None);
+            assert_eq!(stop.native_prompt_id, None);
+            assert_eq!(
+                runner.native.requests(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/prompt",
+                    "session/cancel",
+                    "session/cancel",
+                ],
+            );
+            runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
+    use crate::acp::acp_client::CancelOutcome;
+    use crate::acp::establishment::{
+        AcpEstablishment, EstablishmentDispatch, EstablishmentRefusal, EstablishmentTarget,
+    };
+    use crate::acp::runner_lifecycle::Lease;
+    use crate::acp::state::AgentName;
+    use crate::acp::supervisor::drain::{
+        AdoptedRestartFlockObservation, ADOPTED_RESTART_FLOCK_OBSERVER,
+    };
+    use crate::process::worker_registry::{self, RegistryBusy};
+    use crate::session::Storage;
+
+    struct ClearAdoptedRestartObservation(Lease);
+    impl Drop for ClearAdoptedRestartObservation {
+        fn drop(&mut self) {
+            let mut observer = ADOPTED_RESTART_FLOCK_OBSERVER.lock().unwrap();
+            if observer.as_ref().is_some_and(|entry| entry.lease == self.0) {
+                observer.take();
+            }
+        }
+    }
+
+    for (adopted, named) in [(false, false), (false, true), (true, false), (true, true)] {
+        with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            let original = runner.start("cancel ignored across pane closure").await;
+            let predecessor = scope.capture_crash_predecessor(&runner.client);
+            if adopted {
+                runner = runner.adopt(scope, &original).await;
+            }
+            let state = runner.state();
+            let actual = runner.actual();
+            let turn = actual.turns().current().unwrap();
+            let start = runner.events.len();
+            let (sent, generation) = if named {
+                let (gate, release, entered) = scope.gate();
+                *state.cancel_after_send.lock().unwrap() = Some(gate);
+                let supervisor = scope.state.acp_supervisor.clone();
+                let id = runner.client.id.clone();
+                let cancel = tokio::spawn(async move {
+                    supervisor.cancel_prompt(&id, Some(turn)).await.unwrap()
+                });
+                bounded(entered).await.unwrap();
+                let sent = runner.observe_cancel().await;
+                assert!(state.cancel_deadline.lock().unwrap().is_none());
+                let generation = runner.advance_tool_pane_generation(scope).await;
+                assert!(release.release());
+                assert_eq!(bounded(cancel).await.unwrap(), CancelOutcome::Requested);
+                (sent, generation)
+            } else {
+                let sent = runner.cancel().await;
+                runner
+                    .event_since(start, |event| {
+                        matches!(event, Event::CancelRequested { .. })
+                    })
+                    .await;
+                (sent, runner.advance_tool_pane_generation(scope).await)
+            };
+            let grace = armed(&state).await;
+            let accepted = grace.scope.as_ref().unwrap();
+            assert_eq!(accepted.scope, sent);
+            assert_eq!(accepted.origin(), Some(original.origin));
+            assert_ne!(accepted.correlation(), original.scope.correlation());
+            assert_eq!(grace.turn, state.terminal_claim.current_turn());
+
+            assert!(generation > original.origin.generation);
+            runner.barrier().await;
+            bounded(async {
+                loop {
+                    match accepted.try_effect_guard() {
+                        Err(error) if error.is::<RegistryBusy>() => {}
+                        Err(error) => {
+                            assert!(matches!(
+                                error.downcast_ref::<EstablishmentRefusal>(),
+                                Some(EstablishmentRefusal::Superseded)
+                            ));
+                            break;
+                        }
+                        Ok(_) => panic!("a stale Cancel cannot authorize another Native effect"),
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            let owner = runner.assert_owner().await;
+            assert_eq!(Some(owner), original.origin.owner);
+            assert_eq!(actual.turns().current(), Some(turn));
+            assert!(!state.terminal_claim.claimed());
+            let mut durable = runner
+                .store
+                .control_cache()
+                .seed(
+                    &runner.store,
+                    &runner.client.id,
+                    AgentName("codex".into()),
+                    None,
+                )
+                .unwrap()
+                .state;
+            assert!(durable.turn_active);
+            if !named {
+                assert!(durable.cancelling);
+            }
+
+            let sid = runner.sid.clone();
+            let (report_load, mut loaded) = oneshot::channel();
+            let mut report_load = Some(report_load);
+            let (config, replacement_peer) = scope.native_peer(
+                runner.directory.path().into(),
+                "codex",
+                "codex",
+                move |request| {
+                    let id = &request["id"];
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":1,"agentCapabilities":{"loadSession":true}
+                        }})),
+                        "session/load" => {
+                            assert_eq!(request["params"]["sessionId"], sid);
+                            report_load.take().unwrap().send(id.clone()).unwrap();
+                            None
+                        }
+                        method => panic!("unexpected replacement Native request: {method}"),
+                    }
+                },
+            );
+            let id = runner.client.id.clone();
+            let mut frames = scope.bind_external_launch(&id, config);
+            let adopted_restart = if adopted && named {
+                let (before_lock, release, entered) = scope.gate();
+                let (contended, observed) = oneshot::channel();
+                let lease = runner.client.lease.clone();
+                let mut observer = ADOPTED_RESTART_FLOCK_OBSERVER.lock().unwrap();
+                assert!(observer.is_none());
+                *observer = Some(AdoptedRestartFlockObservation {
+                    lease: lease.clone(),
+                    before_lock,
+                    contended,
+                });
+                Some((release, entered, observed, ClearAdoptedRestartObservation(lease)))
+            } else {
+                None
+            };
+
+            // The peer never completed the prompt. Expire the original grace
+            // only after the pane closure has committed.
+            tokio::time::pause();
+            let now = Instant::now();
+            assert!(now < grace.deadline);
+            tokio::time::advance(grace.deadline - now).await;
+            tokio::time::resume();
+
+            runner.stopped_since(start, "agent_unresponsive").await;
+            let terminal = runner.assert_cancel_terminal(&grace, original.prefix);
+            assert!(terminal.metadata.stopped_prompt.is_some());
+            tokio::time::timeout(Duration::from_secs(15), actual.observe_sdk_task())
+                .await
+                .expect("the original SDK task closed after the durable Stop")
+                .unwrap();
+
+            if let Some((release, entered, observed, _observer)) = adopted_restart {
+                // Drain has proved this adopted exit; the flock cannot block
+                // the Native Cancel, terminal publication, or runner exit.
+                bounded(entered).await.expect("adopted exit reached restart decision");
+                let registry = worker_registry::registry_lock_until(&id, Instant::now() + BOUND)
+                    .await
+                    .expect("hold the exact session's registry flock");
+                assert!(release.release());
+                bounded(observed).await.expect("restart decision saw the busy flock");
+                let supervisor = &scope.state.acp_supervisor;
+                assert_eq!(supervisor.current_lease(&id).as_ref(), Some(&runner.client.lease));
+                assert!(supervisor.is_running(&id).await);
+                assert!(replacement_peer.requests().is_empty());
+                drop(registry);
+
+                // Do not let the reconciler's reaper retire the old handle or
+                // independently requeue the retained Load.
+                bounded(async {
+                    while supervisor.is_running(&id).await {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+            }
+            let storage = Storage::open_unwatched("test").unwrap();
+            let row = || {
+                storage
+                    .load_instances_complete()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+            };
+            let (lease, attempt) = timeout(
+                BOUND,
+                Box::pin(reconcile_until(&scope.state, &runner.client.lease, async {
+                    let load_id = loop {
+                        tokio::select! {
+                            result = &mut loaded => break result.expect("replacement issued retained Load"),
+                            frame = frames.recv() => {
+                                let frame = frame.unwrap();
+                                if frame.session_id == id {
+                                    if let Event::AgentStartupError { message, .. } = frame.event.as_ref() {
+                                        panic!("retained Load was refused after Stop: {message}");
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let lease = scope.state.acp_supervisor.current_lease(&id).unwrap();
+                    assert_ne!(lease, runner.client.lease);
+                    let replacement_owner = lease.spawned_runner().expect("attested replacement");
+                    assert_ne!(replacement_owner, owner);
+                    let pending = row();
+                    assert_eq!(pending.lifecycle_generation, generation);
+                    assert_eq!(pending.acp_session_id.as_deref(), Some(runner.sid.as_str()));
+                    let Some(AcpEstablishment::Pending {
+                        attempt,
+                        dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(dispatched_by)),
+                    }) = pending.acp_establishment
+                    else {
+                        panic!("replacement must dispatch under its own durable Load attempt");
+                    };
+                    assert_eq!(dispatched_by, replacement_owner);
+                    assert_ne!(attempt.id, original.origin.attempt_id);
+                    assert_eq!(attempt.producer, Some(lease.producer_id()));
+                    assert_eq!(attempt.generation, generation);
+                    assert_eq!(
+                        attempt.target,
+                        EstablishmentTarget::Load {
+                            session_id: runner.sid.clone(),
+                            import: false,
+                        }
+                    );
+                    replacement_peer
+                        .send(json!({"jsonrpc":"2.0","id":load_id,"result":{}}))
+                        .await;
+                    loop {
+                        let frame = frames.recv().await.unwrap();
+                        if frame.session_id != id {
+                            continue;
+                        }
+                        match frame.event.as_ref() {
+                            Event::AgentStartupError { message, .. } => {
+                                panic!("unexpected replacement startup failure: {message}");
+                            }
+                            Event::AcpSessionAssigned {
+                                acp_session_id,
+                                connection_ready: true,
+                                ..
+                            } if frame.worker_generation == Some(lease.epoch()) => {
+                                assert_eq!(acp_session_id, &runner.sid);
+                                break (lease, attempt);
+                            }
+                            _ => {}
+                        }
+                    }
+                })),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                let current = scope.state.acp_supervisor.current_lease(&id);
+                panic!(
+                    "retained successor did not become ready after SDK close (adopted={adopted}, named={named}): lease={}, original Child wait pending={}, replacement requests={:?}",
+                    match current {
+                        Some(lease) if lease == runner.client.lease => "original",
+                        Some(_) => "replacement",
+                        None => "none",
+                    },
+                    predecessor.physical.owned_child_wait_pending(),
+                    replacement_peer.requests(),
+                );
+            });
+            let replacement = scope.observe_external_resume(id.clone(), frames).await;
+            assert_eq!(replacement.lease, lease);
+            replacement.ready().await;
+            let receipt = scope
+                .observe_crash_replacement(&runner.client, &predecessor, &replacement)
+                .await;
+            assert_eq!(receipt.attempt.as_ref(), attempt.as_ref());
+            assert_eq!(
+                row().acp_establishment,
+                Some(AcpEstablishment::Applied {
+                    attempt_id: attempt.id,
+                })
+            );
+
+            replacement.shutdown().await.unwrap();
+            runner.drain_observer();
+            runner.assert_cancel_terminal(&grace, original.prefix);
+            let metadata = &terminal.metadata;
+            assert_eq!(metadata.scope, EventScope::OperationCurrent);
+            let origin = metadata.native_origin.unwrap();
+            assert_eq!(origin.generation, generation);
+            assert_eq!(origin.attempt_id, original.origin.attempt_id);
+            assert_eq!(origin.producer, original.origin.producer);
+            assert_eq!(origin.owner, original.origin.owner);
+            assert_eq!(
+                metadata.prompt_observation,
+                Some(AcpPromptObservation::Written {
+                    window_id: original.window
+                })
+            );
+            durable
+                .apply_scoped_event(terminal.seq, terminal.event.as_ref(), metadata)
+                .unwrap();
+            assert!(!durable.turn_active && !durable.cancelling);
+            assert_eq!(
+                runner.native.requests(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/prompt",
+                    "session/cancel"
+                ],
+            );
+            assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
+            })
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -1083,61 +1720,106 @@ async fn captured_cancel_survives_physical_admission_contention() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn cancel_armed_before_its_send_survives_control_loss_mid_send() {
-    let thread = std::thread::current();
-    if crate::process::runner::test_support::managed_runner::child_if_requested(
-        thread.name().unwrap(),
-    )
-    .await
-    {
-        return;
-    }
-    #[derive(Clone, Copy, Debug)]
-    enum Cancel {
-        Local,
-        Adopted,
-        SilentOrphan,
-    }
-    for case in [Cancel::Local, Cancel::Adopted, Cancel::SilentOrphan] {
-        match case {
-            Cancel::SilentOrphan => {
-                let _environment = crate::session::test_support::EnvGuard::set(&[
-                    ("AOE_SILENT_ORPHAN_GRACE_MS", "50"),
-                    ("AOE_SILENT_ORPHAN_CHECK_INTERVAL_MS", "10"),
-                ]);
-                connection::test_local_silent_orphan_cancel_recovery().await;
+async fn local_cancel_escalates_after_registry_contention_clears() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            runner.start("local turn with an ignored cancel").await;
+            let start = runner.events.len();
+            runner.cancel().await;
+            runner
+                .event_since(start, |event| {
+                    matches!(event, Event::CancelRequested { .. })
+                })
+                .await;
+            let grace = armed(&runner.state()).await;
+            let connection = runner.actual().test_connection_state();
+            let registry =
+                crate::process::worker_registry::acquire_registry_lock(&runner.client.id).unwrap();
+            let (busy, observed) = oneshot::channel();
+            *connection.test_prompt_admission_busy.lock().unwrap() = Some(busy);
+
+            tokio::time::pause();
+            tokio::time::advance(grace.deadline.saturating_duration_since(Instant::now())).await;
+            tokio::time::resume();
+            bounded(observed)
+                .await
+                .expect("escalation encounters registry contention");
+            drop(registry);
+
+            runner.stopped_since(start, "agent_unresponsive").await;
+            assert_eq!(
+                runner
+                    .native
+                    .requests()
+                    .iter()
+                    .filter(|method| method.as_str() == "session/cancel")
+                    .count(),
+                1
+            );
+            runner.shutdown().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn resource_attachments_keep_their_text_or_binary_form_on_the_native_wire() {
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut runner = Runner::new(scope).await;
+            for (mime, data, field, value) in [
+                ("text/markdown", b"# hi".as_slice(), "text", "# hi"),
+                (
+                    "application/json",
+                    br#"{"a":1}"#.as_slice(),
+                    "text",
+                    "{\"a\":1}",
+                ),
+                ("text/plain", b"hello".as_slice(), "text", "hello"),
+                ("text/plain", &[0xff, 0xfe], "blob", "//4="),
+                (
+                    "application/octet-stream",
+                    b"hello".as_slice(),
+                    "blob",
+                    "aGVsbG8=",
+                ),
+            ] {
+                let att = AttachmentBlob {
+                    id: "att-native".into(),
+                    kind: PromptAttachmentKind::Resource,
+                    mime_type: mime.into(),
+                    name: Some("notes".into()),
+                    data: data.to_vec(),
+                };
+                let original = runner.start_with_attachments("", &[att]).await;
+                let mut resource = json!({"uri": "attachment:///att-native", "mimeType": mime});
+                resource[field] = json!(value);
+                assert_eq!(
+                    original.request["params"]["prompt"],
+                    json!([{"type": "resource", "resource": resource}])
+                );
+                let start = runner.events.len();
+                runner.reply(&original, "end_turn").await;
+                runner.stopped_since(start, "prompt_complete").await;
             }
-            Cancel::Local | Cancel::Adopted => {
-                with_managed(|scope| Box::pin(async move {
-                    let mut runner = Runner::new(scope).await;
-                    let original = runner.start("actual turn before held cancel send").await;
-                    if matches!(case, Cancel::Adopted) { runner = runner.adopt(scope, &original).await; }
-                    let state = runner.state();
-                    let gate = state.cancel_send_gate.write().await;
-                    let start = runner.events.len();
-                    runner.client.cancel_prompt(None).await.unwrap();
-                    let grace = armed(&state).await;
-                    runner.assert_cancel_grace(&grace).await;
-                    assert!(!runner.native.requests().iter().any(|method| method == "session/cancel"),
-                        "{case:?}: the held send cannot reach Native");
-                    while let Ok(frame) = runner.controls.try_recv() {
-                        assert!(!matches!(frame, ControlBody::Cancel { .. }), "{case:?}: no actual control cancel before gate release");
-                    }
-                    tokio::time::pause();
-                    tokio::time::advance(Duration::from_secs(6)).await;
-                    tokio::time::resume();
-                    let old = runner.close_control().await;
-                    drop(gate);
-                    runner.recover(&old).await;
-                    runner.assert_cancel_grace(&grace).await;
-                    runner.client.test_flush_commands().await;
-                    assert!(!runner.native.requests().iter().any(|method| method == "session/cancel"),
-                        "{case:?}: a lost send is not silently reissued on the recovered attachment");
-                    runner.finish_cancel(&grace, start).await;
-                })).await;
-            }
-        }
-    }
+            assert_eq!(
+                runner.native.requests(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/prompt",
+                    "session/prompt",
+                    "session/prompt",
+                    "session/prompt",
+                    "session/prompt"
+                ]
+            );
+            runner.shutdown().await;
+        })
+    })
+    .await;
 }
 
 #[tokio::test]

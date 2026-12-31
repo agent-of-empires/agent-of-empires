@@ -83,7 +83,7 @@ export function AddProjectModal({
       ) : (
         <div className="px-4 py-3 flex flex-col gap-3">
           {projectsError && (
-            <div role="alert" className="text-sm text-status-warning">
+            <div role="alert" className="text-sm text-status-warning-text">
               Projects could not be loaded. You can still enter a path.
               <button type="button" onClick={retry} className={`${BUTTON_INLINE} ml-2`}>
                 Retry
@@ -135,14 +135,17 @@ export function AddProjectModal({
             />
             Reuse a branch that already exists there
           </label>
-          <div data-testid="add-project-modal-restart-warning" className="text-[11px] text-status-warning">
+          <div
+            data-testid="add-project-modal-restart-warning"
+            className="text-[11px] md:text-meta text-status-warning-text"
+          >
             Attaching turns this session into a multi-repo workspace. Unless it already is one, its working directory
             moves, so the session and its agent worker are stopped for the move and started again. A conversation bound
             to the old working directory blocks the move; an eligible session is not guaranteed to resume its
             conversation.
           </div>
           {error && (
-            <div data-testid="add-project-modal-error" className="text-[11px] text-status-error">
+            <div data-testid="add-project-modal-error" className="text-[11px] md:text-meta text-status-error">
               {error}
             </div>
           )}
@@ -177,25 +180,27 @@ export function AddProjectModal({
 function AttachResult({ result }: { result: AttachProjectResult }) {
   return (
     <div className="px-4 py-3 flex flex-col gap-2">
-      <div data-testid="add-project-modal-result" className="text-[13px] text-text-primary">
+      <div data-testid="add-project-modal-result" className="text-[13px] md:text-body text-text-primary">
         Attached <span className="font-mono">{result.name}</span>
         {result.branch && (
           <>
             {" on "}
             <span className="font-mono">{result.branch}</span>
-            {result.branchCreated === false && <span className="text-text-dim"> (existing branch, left in place)</span>}
+            {result.branchCreated === false && (
+              <span className="text-text-secondary"> (existing branch, left in place)</span>
+            )}
           </>
         )}
       </div>
       {result.movedTo && (
-        <div data-testid="add-project-modal-moved-to" className="text-[11px] text-text-dim">
+        <div data-testid="add-project-modal-moved-to" className="text-meta text-text-secondary">
           This session is now a multi-repo workspace; its working directory moved to{" "}
           <span className="font-mono break-all">{result.movedTo}</span>
         </div>
       )}
-      <div className="text-[11px] text-text-dim">{workerSummary(result)}</div>
+      <div className="text-meta text-text-secondary">{workerSummary(result)}</div>
       {result.warnings?.map((w) => (
-        <div key={w} className="text-[11px] text-status-warning">
+        <div key={w} className="text-[11px] md:text-meta text-status-warning-text">
           {w}
         </div>
       ))}

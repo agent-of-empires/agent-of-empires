@@ -19,7 +19,7 @@ use super::state::{AcpConnectionUnavailability, Event, NativeEventOrigin, Native
 /// The fourth value is private persisted provenance, never a public grant.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
-pub(crate) enum EventScope {
+pub enum EventScope {
     LegacyUnqualified = 0,
     #[default]
     HistoryOnly = 1,
@@ -28,7 +28,7 @@ pub(crate) enum EventScope {
 }
 
 impl EventScope {
-    pub(crate) fn public(self) -> AcpEventScope {
+    pub fn public(self) -> AcpEventScope {
         match self {
             Self::LegacyUnqualified | Self::HistoryOnly => AcpEventScope::HistoryOnly,
             Self::SessionCurrent => AcpEventScope::SessionCurrent,
@@ -36,7 +36,7 @@ impl EventScope {
         }
     }
 
-    pub(crate) fn from_sql(value: i64) -> anyhow::Result<Self> {
+    pub fn from_sql(value: i64) -> anyhow::Result<Self> {
         match value {
             0 => Ok(Self::LegacyUnqualified),
             1 => Ok(Self::HistoryOnly),
@@ -50,14 +50,14 @@ impl EventScope {
 /// Checked physical routing provenance; it never grants root Current authority.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeChildProvenance {
-    pub(crate) origin: NativeEventOrigin,
+pub struct NativeChildProvenance {
+    pub origin: NativeEventOrigin,
     /// The observed root through the parent to the unchanged child target.
-    pub(crate) ancestry: Arc<[agent_client_protocol::v1::schema::SessionId]>,
+    pub ancestry: Arc<[agent_client_protocol::v1::schema::SessionId]>,
 }
 
 impl NativeChildProvenance {
-    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.origin
                 .owner
@@ -73,84 +73,98 @@ impl NativeChildProvenance {
         Ok(())
     }
 
-    pub(crate) fn root(&self) -> &agent_client_protocol::v1::schema::SessionId {
+    pub fn root(&self) -> &agent_client_protocol::v1::schema::SessionId {
         &self.ancestry[0]
     }
 
-    pub(crate) fn parent(&self) -> &agent_client_protocol::v1::schema::SessionId {
+    pub fn parent(&self) -> &agent_client_protocol::v1::schema::SessionId {
         &self.ancestry[self.ancestry.len() - 2]
     }
 
-    pub(crate) fn child(&self) -> &agent_client_protocol::v1::schema::SessionId {
+    pub fn child(&self) -> &agent_client_protocol::v1::schema::SessionId {
         &self.ancestry[self.ancestry.len() - 1]
     }
 }
 /// Private retained root-lifecycle identity, not an operation or request grant.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeAutonomousIdentity {
-    pub(crate) origin: NativeEventOrigin,
-    pub(crate) root_session_id: agent_client_protocol::v1::schema::SessionId,
-    pub(crate) run_id: uuid::Uuid,
-    pub(crate) ordinal: u64,
-    pub(crate) source: super::control_protocol::NativeAutonomousSource,
+pub struct NativeAutonomousIdentity {
+    pub origin: NativeEventOrigin,
+    pub root_session_id: agent_client_protocol::v1::schema::SessionId,
+    pub run_id: uuid::Uuid,
+    pub ordinal: u64,
+    pub source: super::control_protocol::NativeAutonomousSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeAutonomousMetadata {
-    pub(crate) identity: Arc<NativeAutonomousIdentity>,
-    pub(crate) phase: super::control_protocol::NativeAutonomousPhase,
+pub struct NativeAutonomousMetadata {
+    pub identity: Arc<NativeAutonomousIdentity>,
+    pub phase: super::control_protocol::NativeAutonomousPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stop_reason: Option<String>,
+    pub stop_reason: Option<String>,
     #[serde(default)]
-    pub(crate) qualified: bool,
+    pub qualified: bool,
+}
+
+/// Quota-only provenance for Claude's pre-autonomous-protocol idle output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyIdleQuota {
+    ObservedOutput,
+    HostPark,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct EventMetadata {
+pub struct EventMetadata {
     #[serde(skip)]
-    pub(crate) scope: EventScope,
+    pub scope: EventScope,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) native_origin: Option<NativeEventOrigin>,
+    pub native_origin: Option<NativeEventOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) native_prompt_id: Option<i64>,
+    pub native_prompt_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Exact Native payload SID, not permission or message authorship.
-    pub(crate) reported_session_id: Option<agent_client_protocol::v1::schema::SessionId>,
+    pub reported_session_id: Option<agent_client_protocol::v1::schema::SessionId>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) operation: Option<AcpOperationMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) prompt_observation: Option<AcpPromptObservation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) output_uncertainty: Option<AcpPromptWindowId>,
+    pub operation: Option<AcpOperationMetadata>,
+    /// An admitted prompt ended by the exact submitted Stop, not an adapter outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) clear_after_seq: Option<u64>,
+    pub stopped_prompt: Option<super::establishment::NativeOperationCorrelation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) resource_ref: Option<uuid::Uuid>,
+    pub prompt_observation: Option<AcpPromptObservation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) resource_witness: Option<Arc<crate::acp::establishment::NativeResourceWitness>>,
+    pub output_uncertainty: Option<AcpPromptWindowId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) child_provenance: Option<Arc<NativeChildProvenance>>,
+    pub clear_after_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_ref: Option<uuid::Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_witness: Option<Arc<crate::acp::establishment::NativeResourceWitness>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_provenance: Option<Arc<NativeChildProvenance>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) availability_denial: bool,
+    pub availability_denial: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) host_action: bool,
+    pub host_action: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) native_autonomous: Option<Arc<NativeAutonomousMetadata>>,
+    pub native_autonomous: Option<Arc<NativeAutonomousMetadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) autonomous_rate_limit: Option<Arc<NativeAutonomousIdentity>>,
+    pub autonomous_rate_limit: Option<Arc<NativeAutonomousIdentity>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_idle_quota: Option<LegacyIdleQuota>,
 }
 
 impl EventMetadata {
-    pub(crate) const fn history() -> Self {
+    pub const fn history() -> Self {
         Self {
             scope: EventScope::HistoryOnly,
             native_origin: None,
             native_prompt_id: None,
             reported_session_id: None,
             operation: None,
+            stopped_prompt: None,
             prompt_observation: None,
             output_uncertainty: None,
             clear_after_seq: None,
@@ -161,10 +175,11 @@ impl EventMetadata {
             host_action: false,
             native_autonomous: None,
             autonomous_rate_limit: None,
+            legacy_idle_quota: None,
         }
     }
 
-    pub(crate) fn host(event: &Event) -> Self {
+    pub fn host(event: &Event) -> Self {
         let mut metadata = Self {
             host_action: true,
             ..Self::history()
@@ -175,18 +190,33 @@ impl EventMetadata {
         metadata
     }
 
-    pub(crate) fn historical(mut self) -> Self {
+    pub(super) fn observes_native_idle_boundary(&self) -> bool {
+        self.scope == EventScope::SessionCurrent
+            && self.prompt_observation == Some(AcpPromptObservation::NoWrittenPrompt)
+            && self.operation.is_none()
+            && self.native_prompt_id.is_none()
+            && self.native_origin.is_some_and(|origin| {
+                origin
+                    .owner
+                    .is_some_and(|owner| owner.birth_fingerprint.is_some())
+            })
+            && self.reported_session_id.is_some()
+            && self.native_autonomous.is_none()
+    }
+
+    pub fn historical(mut self) -> Self {
         self.make_historical();
         self
     }
 
-    pub(crate) fn make_historical(&mut self) {
+    pub fn make_historical(&mut self) {
         if self.scope != EventScope::LegacyUnqualified {
             self.scope = EventScope::HistoryOnly;
         }
         if let Some(autonomous) = self.native_autonomous.as_mut() {
             Arc::make_mut(autonomous).qualified = false;
         }
+        self.stopped_prompt = None;
         self.availability_denial = false;
     }
 
@@ -195,6 +225,7 @@ impl EventMetadata {
             && self.native_prompt_id.is_none()
             && self.reported_session_id.is_none()
             && self.operation.is_none()
+            && self.stopped_prompt.is_none()
             && self.prompt_observation.is_none()
             && self.output_uncertainty.is_none()
             && self.clear_after_seq.is_none()
@@ -203,11 +234,12 @@ impl EventMetadata {
             && self.child_provenance.is_none()
             && self.native_autonomous.is_none()
             && self.autonomous_rate_limit.is_none()
+            && self.legacy_idle_quota.is_none()
             && !self.availability_denial
             && !self.host_action
     }
 
-    pub(crate) fn validate_for_event(&self, event: &Event) -> anyhow::Result<()> {
+    pub fn validate_for_event(&self, event: &Event) -> anyhow::Result<()> {
         if let Some(child) = self.child_provenance.as_deref() {
             child.validate()?;
             anyhow::ensure!(
@@ -253,6 +285,11 @@ impl EventMetadata {
                         tool_call_id.as_deref(),
                         workflow.as_ref(),
                     ),
+                    Event::MonitorTaskStarted {
+                        task_id,
+                        tool_call_id,
+                        ..
+                    } => witness.matches_task_launch(task_id, Some(tool_call_id.as_str()), None),
                     _ => false,
                 });
         let unavailable = match event {
@@ -278,7 +315,7 @@ impl EventMetadata {
         )
     }
 
-    pub(crate) fn validate_control(
+    pub fn validate_control(
         &self,
         kind: ControlKind<'_>,
         unavailable: Option<(AcpConnectionUnavailability, Option<NativeEventSubject>)>,
@@ -292,6 +329,30 @@ impl EventMetadata {
         unavailable: Option<(AcpConnectionUnavailability, Option<NativeEventSubject>)>,
         resource_matches: bool,
     ) -> anyhow::Result<()> {
+        if let Some(prompt) = self.stopped_prompt {
+            anyhow::ensure!(
+                kind.is_submitted_stop_terminal()
+                    && self.scope == EventScope::OperationCurrent
+                    && self.operation.is_some_and(|stop| {
+                        stop.correlation != prompt && stop.outcome.is_none()
+                    })
+                    && self.native_origin.is_some_and(|origin| {
+                        origin
+                            .owner
+                            .is_some_and(|owner| owner.birth_fingerprint.is_some())
+                    })
+                    && self.native_prompt_id.is_none()
+                    && self.output_uncertainty.is_none()
+                    && matches!(
+                        self.prompt_observation,
+                        None | Some(AcpPromptObservation::Written { .. })
+                    )
+                    && !self.host_action
+                    && !self.availability_denial
+                    && self.native_autonomous.is_none(),
+                "invalid admitted prompt settlement by a submitted Stop"
+            );
+        }
         anyhow::ensure!(
             self.autonomous_rate_limit.is_none()
                 || (self.host_action
@@ -299,6 +360,35 @@ impl EventMetadata {
                     && matches!(kind, ControlKind::Quota)),
             "autonomous quota repair requires a host quota event"
         );
+        if let Some(legacy) = self.legacy_idle_quota {
+            anyhow::ensure!(
+                self.operation.is_none()
+                    && self.native_prompt_id.is_none()
+                    && self.native_autonomous.is_none()
+                    && self.autonomous_rate_limit.is_none()
+                    && self.child_provenance.is_none()
+                    && match legacy {
+                        LegacyIdleQuota::ObservedOutput => {
+                            !self.host_action
+                                && matches!(kind, ControlKind::AgentWork | ControlKind::Other)
+                                && self.prompt_observation
+                                    == Some(AcpPromptObservation::NoWrittenPrompt)
+                                && self.native_origin.is_some_and(|origin| {
+                                    origin
+                                        .owner
+                                        .is_some_and(|owner| owner.birth_fingerprint.is_some())
+                                })
+                                && self.reported_session_id.is_some()
+                        }
+                        LegacyIdleQuota::HostPark => {
+                            self.host_action
+                                && self.native_origin.is_none()
+                                && matches!(kind, ControlKind::Quota)
+                        }
+                    },
+                "legacy idle quota has conflicting or incomplete provenance"
+            );
+        }
         if let Some(autonomous) = self.native_autonomous.as_deref() {
             use super::control_protocol::NativeAutonomousPhase;
             anyhow::ensure!(
@@ -440,7 +530,7 @@ impl EventMetadata {
         Ok(())
     }
 
-    pub(crate) fn encode_private(&self) -> anyhow::Result<Option<String>> {
+    pub fn encode_private(&self) -> anyhow::Result<Option<String>> {
         anyhow::ensure!(
             !matches!(
                 self.scope,
@@ -467,7 +557,7 @@ impl EventMetadata {
         Ok(Some(serde_json::to_string(self)?))
     }
 
-    pub(crate) fn decode_private(scope: i64, json: Option<&str>) -> anyhow::Result<Self> {
+    pub fn decode_private(scope: i64, json: Option<&str>) -> anyhow::Result<Self> {
         let scope = EventScope::from_sql(scope)?;
         anyhow::ensure!(
             scope != EventScope::LegacyUnqualified || json.is_none(),
@@ -531,16 +621,15 @@ impl EventMetadata {
 #[derive(Debug)]
 pub struct AcpEventData {
     pub event: Arc<Event>,
-    pub(crate) metadata: EventMetadata,
-    pub(crate) current_scope: Option<Arc<NativeRequestContext>>,
-    pub(crate) constructor_scope:
-        Option<Arc<crate::acp::establishment::NativeConstructorObservation>>,
-    pub(crate) journal_publication: Option<oneshot::Sender<bool>>,
-    pub(crate) pending_request: Option<Arc<super::acp_client::pending::PendingRequestPublication>>,
+    pub metadata: EventMetadata,
+    pub current_scope: Option<Arc<NativeRequestContext>>,
+    pub constructor_scope: Option<Arc<crate::acp::establishment::NativeConstructorObservation>>,
+    pub journal_publication: Option<oneshot::Sender<bool>>,
+    pub pending_request: Option<Arc<super::acp_client::pending::PendingRequestPublication>>,
 }
 
 impl AcpEventData {
-    pub(crate) fn from_host(event: Event) -> Self {
+    pub fn from_host(event: Event) -> Self {
         let metadata = EventMetadata::host(&event);
         Self {
             event: Arc::new(event),
@@ -552,7 +641,7 @@ impl AcpEventData {
         }
     }
 
-    pub(crate) fn from_history(event: Event) -> Self {
+    pub fn from_history(event: Event) -> Self {
         Self {
             event: Arc::new(event),
             metadata: EventMetadata::history(),
@@ -566,7 +655,10 @@ impl AcpEventData {
 
 /// Private SDK barriers do not allocate or masquerade as public Event payloads.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // Keep the common SDK event allocation-free.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The common SDK event must remain allocation-free"
+)]
 pub enum SdkEvent {
     Data(AcpEventData),
     EstablishmentClosed {
@@ -576,9 +668,9 @@ pub enum SdkEvent {
 }
 
 pub struct ControlPlaneLoss {
-    pub(crate) connection: Arc<crate::acp::acp_client::ConnectionState>,
-    pub(crate) observation: crate::acp::state::AcpConnectionUnavailability,
-    pub(crate) origin: Option<NativeEventOrigin>,
+    pub connection: Arc<crate::acp::acp_client::ConnectionState>,
+    pub observation: crate::acp::state::AcpConnectionUnavailability,
+    pub origin: Option<NativeEventOrigin>,
 }
 
 impl std::fmt::Debug for ControlPlaneLoss {
@@ -591,7 +683,7 @@ impl std::fmt::Debug for ControlPlaneLoss {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum EstablishmentResolution {
+pub enum EstablishmentResolution {
     Pending,
     Applied(Arc<EstablishmentPostimage>),
     Retiring,
@@ -603,13 +695,14 @@ pub(crate) enum EstablishmentResolution {
 /// Never serialized as a public event. The drain handles this before any
 /// retirement filtering, publication, or sequence allocation.
 pub struct EstablishmentDelivery {
-    pub(crate) attempt: Arc<EstablishmentAttempt>,
-    pub(crate) receipt: Option<Arc<NativeEstablishmentReceipt>>,
-    pub(crate) failure: Option<EstablishmentBlockReason>,
-    pub(crate) first: u64,
-    pub(crate) through: u64,
-    pub(crate) original: bool,
-    pub(crate) complete: bool,
+    pub attempt: Arc<EstablishmentAttempt>,
+    pub receipt: Option<Arc<NativeEstablishmentReceipt>>,
+    pub failure: Option<EstablishmentBlockReason>,
+    pub first: u64,
+    pub through: u64,
+    pub original: bool,
+    pub complete: bool,
+    sealed_unissued: bool,
     resolution: watch::Sender<EstablishmentResolution>,
 }
 
@@ -621,11 +714,32 @@ impl std::fmt::Debug for EstablishmentDelivery {
 }
 
 impl EstablishmentDelivery {
-    pub(crate) fn resolve(&self, result: EstablishmentResolution) {
+    pub(super) fn definitive_failure(&self) -> bool {
+        use super::establishment::NativeEstablishmentOutcome;
+
+        match self.receipt.as_deref() {
+            Some(receipt) => matches!(
+                receipt.outcome,
+                NativeEstablishmentOutcome::Failed {
+                    reason: EstablishmentBlockReason::Rejected
+                        | EstablishmentBlockReason::Unsupported
+                        | EstablishmentBlockReason::NotIssued,
+                }
+            ),
+            None => self.sealed_unissued,
+        }
+    }
+
+    pub(in crate::acp) fn unissued_live_fresh(&self) -> bool {
+        self.sealed_unissued
+            && self.attempt.origin == super::establishment::EstablishmentOrigin::LiveFresh
+    }
+
+    pub fn resolve(&self, result: EstablishmentResolution) {
         self.resolution.send_replace(result);
     }
 
-    pub(crate) async fn settled(&self) -> EstablishmentResolution {
+    pub async fn settled(&self) -> EstablishmentResolution {
         let mut result = self.resolution.subscribe();
         loop {
             let value = result.borrow().clone();
@@ -690,10 +804,14 @@ struct Emissions {
     next: u64,
     verified_proxy: bool,
     window: Option<ProjectionWindow>,
+    fresh_predecessor: Option<(
+        ProjectionWindow,
+        Option<crate::acp::event_store::ReplayCommit>,
+    )>,
 }
 
 #[derive(Default)]
-pub(crate) struct ProjectionState {
+pub struct ProjectionState {
     emissions: Mutex<Emissions>,
     changed: tokio::sync::Notify,
     received: std::sync::atomic::AtomicU64,
@@ -707,7 +825,30 @@ impl std::fmt::Debug for ProjectionState {
 }
 
 impl ProjectionState {
-    pub(crate) fn new(attempt: Option<Arc<EstablishmentAttempt>>) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn for_applied_test(
+        receipt: Arc<NativeEstablishmentReceipt>,
+        postimage: EstablishmentPostimage,
+    ) -> Self {
+        let state = Self::default();
+        let mut window = ProjectionWindow::new(Arc::clone(&receipt.attempt), 0, false);
+        window.receipt = Some(Arc::clone(&receipt));
+        window.delivery = Some(Arc::new(EstablishmentDelivery {
+            attempt: Arc::clone(&receipt.attempt),
+            receipt: Some(receipt),
+            failure: None,
+            first: 0,
+            through: 0,
+            original: false,
+            complete: true,
+            sealed_unissued: false,
+            resolution: watch::channel(EstablishmentResolution::Applied(Arc::new(postimage))).0,
+        }));
+        state.emissions.lock().unwrap().window = Some(window);
+        state
+    }
+
+    pub fn new(attempt: Option<Arc<EstablishmentAttempt>>) -> Self {
         let state = Self::default();
         if let Some(attempt) = attempt {
             state.emissions.lock().expect("SDK projection lock").window =
@@ -716,7 +857,7 @@ impl ProjectionState {
         state
     }
 
-    pub(crate) fn read_only(attempt: Option<Arc<EstablishmentAttempt>>) -> Self {
+    pub fn read_only(attempt: Option<Arc<EstablishmentAttempt>>) -> Self {
         let state = Self::default();
         if let Some(attempt) = attempt {
             state.emissions.lock().expect("SDK projection lock").window =
@@ -725,7 +866,7 @@ impl ProjectionState {
         state
     }
 
-    pub(crate) fn observe_verified_proxy(&self) {
+    pub fn observe_verified_proxy(&self) {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -733,7 +874,7 @@ impl ProjectionState {
     }
 
     /// Freeze a failed, pre-hello constructor without discarding native evidence.
-    pub(crate) fn seal_unissued_proxy_failure(&self) -> bool {
+    pub fn seal_unissued_proxy_failure(&self) -> bool {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         if emissions.verified_proxy {
             return false;
@@ -753,7 +894,32 @@ impl ProjectionState {
         true
     }
 
-    pub(crate) fn observe_original_invocation(&self, attempt: Arc<EstablishmentAttempt>) -> bool {
+    /// Initialize may close the window with NotIssued before sending any establishment RPC.
+    pub fn seal_unissued_establishment(
+        &self,
+        attempt: &EstablishmentAttempt,
+        producer: uuid::Uuid,
+    ) -> bool {
+        let mut emissions = self.emissions.lock().expect("SDK projection lock");
+        let Some(window) = emissions.window.as_mut() else {
+            return false;
+        };
+        if !window.original
+            || window.rpc_possible
+            || !window.attempt.same_attempt(attempt)
+            || window.attempt.producer != Some(producer)
+            || window.receipt.is_some()
+            || window.delivery.as_ref().is_some_and(|delivery| {
+                delivery.failure != Some(EstablishmentBlockReason::NotIssued)
+            })
+        {
+            return false;
+        }
+        window.sealed = true;
+        true
+    }
+
+    pub fn observe_original_invocation(&self, attempt: Arc<EstablishmentAttempt>) -> bool {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let first = emissions.next;
         let Some(window) = emissions.window.as_mut() else {
@@ -778,7 +944,7 @@ impl ProjectionState {
         true
     }
 
-    pub(crate) fn rpc_may_be_issued(&self, id: super::establishment::AttemptId) -> bool {
+    pub fn rpc_may_be_issued(&self, id: super::establishment::AttemptId) -> bool {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let Some(window) = emissions.window.as_mut() else {
             return false;
@@ -792,7 +958,7 @@ impl ProjectionState {
 
     /// Replace only a positively committed predecessor, never an unknown replay.
     /// The caller has already durably armed this exact Fresh attempt.
-    pub(crate) fn begin(
+    pub fn begin(
         &self,
         attempt: Arc<EstablishmentAttempt>,
         predecessor: &Arc<EstablishmentDelivery>,
@@ -831,7 +997,7 @@ impl ProjectionState {
             || postimage.attempt_id != window.attempt.id
             || self.received.load(Ordering::Acquire) != emissions.next
             || attempt.id == window.attempt.id
-            || attempt.origin != EstablishmentOrigin::Fresh
+            || attempt.origin != EstablishmentOrigin::LiveFresh
             || attempt.target != EstablishmentTarget::New
             || attempt.preimage != postimage.choice
             || attempt.source_context != postimage.context
@@ -843,20 +1009,93 @@ impl ProjectionState {
         {
             return false;
         }
-        *self.replay.lock().expect("original replay progress") = None;
         let first = emissions.next;
-        emissions.window = Some(ProjectionWindow::new(attempt, first, true));
+        let previous = emissions
+            .window
+            .replace(ProjectionWindow::new(attempt, first, true));
+        emissions.fresh_predecessor = previous.map(|window| {
+            (
+                window,
+                self.replay.lock().expect("original replay progress").take(),
+            )
+        });
         drop(emissions);
         self.changed.notify_waiters();
         true
     }
 
-    pub(crate) fn emission_cut(&self) -> u64 {
+    /// The caller holds native row exclusion and has proved the exact Applied
+    /// predecessor is again the lease's current scope.
+    pub(super) fn restore_failed_live_fresh(
+        &self,
+        failed: &Arc<EstablishmentDelivery>,
+        predecessor: &Arc<EstablishmentDelivery>,
+    ) -> bool {
+        use super::establishment::{EstablishmentOrigin, NativeEstablishmentOutcome};
+        let mut emissions = self.emissions.lock().expect("SDK projection lock");
+        let matches = emissions.window.as_ref().is_some_and(|window| {
+            window.attempt.origin == EstablishmentOrigin::LiveFresh
+                && !window.lost
+                && window
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|delivery| Arc::ptr_eq(delivery, failed))
+                && failed.complete
+                && matches!(
+                    &*failed.resolution.borrow(),
+                    EstablishmentResolution::Blocked
+                )
+                && if failed.unissued_live_fresh() {
+                    window.sealed && !window.rpc_possible && window.receipt.is_none()
+                } else {
+                    !window.sealed
+                        && failed.receipt.as_ref().is_some_and(|rejected| {
+                            window.receipt.as_deref() == Some(rejected.as_ref())
+                                && matches!(
+                                    rejected.outcome,
+                                    NativeEstablishmentOutcome::Failed {
+                                        reason: EstablishmentBlockReason::Rejected
+                                            | EstablishmentBlockReason::Unsupported
+                                            | EstablishmentBlockReason::NotIssued,
+                                    }
+                                )
+                                && rejected.replay.closed
+                                && !rejected.replay.lost
+                        })
+                }
+        }) && emissions
+            .fresh_predecessor
+            .as_ref()
+            .is_some_and(|(window, _)| {
+                window
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|delivery| Arc::ptr_eq(delivery, predecessor))
+                    && matches!(
+                        &*predecessor.resolution.borrow(),
+                        EstablishmentResolution::Applied(_)
+                    )
+            });
+        if !matches {
+            return false;
+        }
+        let (previous, replay) = emissions
+            .fresh_predecessor
+            .take()
+            .expect("matched predecessor");
+        emissions.window = Some(previous);
+        *self.replay.lock().expect("original replay progress") = replay;
+        drop(emissions);
+        self.changed.notify_waiters();
+        true
+    }
+
+    pub fn emission_cut(&self) -> u64 {
         self.emissions.lock().expect("SDK projection lock").next
     }
 
     /// A processed frontier is not itself a native establishment permission.
-    pub(crate) async fn processed_through(&self, cut: u64, deadline: tokio::time::Instant) -> bool {
+    pub async fn processed_through(&self, cut: u64, deadline: tokio::time::Instant) -> bool {
         use std::sync::atomic::Ordering;
         loop {
             let changed = self.changed.notified();
@@ -874,7 +1113,7 @@ impl ProjectionState {
         }
     }
 
-    pub(crate) fn attempt(&self) -> Option<Arc<EstablishmentAttempt>> {
+    pub fn attempt(&self) -> Option<Arc<EstablishmentAttempt>> {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -883,7 +1122,7 @@ impl ProjectionState {
             .map(|window| Arc::clone(&window.attempt))
     }
 
-    pub(crate) fn receipt_snapshot(&self) -> Option<Arc<NativeEstablishmentReceipt>> {
+    pub fn receipt_snapshot(&self) -> Option<Arc<NativeEstablishmentReceipt>> {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -892,7 +1131,7 @@ impl ProjectionState {
             .and_then(|window| window.receipt.clone())
     }
 
-    pub(crate) fn autonomous_receipt(
+    pub fn autonomous_receipt(
         &self,
         origin: NativeEventOrigin,
         root_session_id: &str,
@@ -911,7 +1150,7 @@ impl ProjectionState {
         .then(|| Arc::clone(receipt))
     }
 
-    pub(crate) fn applied_clear_after_seq(
+    pub fn applied_clear_after_seq(
         &self,
         receipt: &NativeEstablishmentReceipt,
     ) -> anyhow::Result<u64> {
@@ -950,7 +1189,7 @@ impl ProjectionState {
             .ok_or_else(|| EstablishmentRefusal::Unconfirmed.into())
     }
 
-    pub(crate) fn failure_reason(&self) -> Option<EstablishmentBlockReason> {
+    pub fn failure_reason(&self) -> Option<EstablishmentBlockReason> {
         let emissions = self.emissions.lock().expect("SDK projection lock");
         match &emissions.window.as_ref()?.receipt.as_ref()?.outcome {
             super::establishment::NativeEstablishmentOutcome::Failed { reason } => Some(*reason),
@@ -958,7 +1197,7 @@ impl ProjectionState {
         }
     }
 
-    pub(crate) fn original_window(&self) -> Option<(Arc<EstablishmentAttempt>, u64)> {
+    pub fn original_window(&self) -> Option<(Arc<EstablishmentAttempt>, u64)> {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -968,7 +1207,7 @@ impl ProjectionState {
             .map(|window| (Arc::clone(&window.attempt), window.first))
     }
 
-    pub(crate) fn receipt(
+    pub fn receipt(
         &self,
         receipt: Arc<NativeEstablishmentReceipt>,
         original_delivery: bool,
@@ -1014,7 +1253,7 @@ impl ProjectionState {
         true
     }
 
-    pub(crate) fn frame(&self, frame: &super::control_protocol::NativeReplayFrame) -> bool {
+    pub fn frame(&self, frame: &super::control_protocol::NativeReplayFrame) -> bool {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let Some(window) = emissions.window.as_mut() else {
             return false;
@@ -1039,7 +1278,7 @@ impl ProjectionState {
         !window.lost
     }
 
-    pub(crate) fn close_wire(
+    pub fn close_wire(
         &self,
         attempt_id: super::establishment::AttemptId,
         closure: NativeReplayClosure,
@@ -1077,7 +1316,7 @@ impl ProjectionState {
         self.changed.notify_waiters();
     }
 
-    pub(crate) fn lost(&self) {
+    pub fn lost(&self) {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         if let Some(window) = emissions
             .window
@@ -1096,7 +1335,7 @@ impl ProjectionState {
         }
     }
 
-    pub(crate) fn wire_forwarded(&self, marker: &super::control_protocol::SessionReplayed) {
+    pub fn wire_forwarded(&self, marker: &super::control_protocol::SessionReplayed) {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         if let Some(window) = emissions.window.as_mut() {
             let matches = marker.attempt_id == window.attempt.id
@@ -1111,7 +1350,7 @@ impl ProjectionState {
         self.changed.notify_waiters();
     }
 
-    pub(crate) fn control_ended(&self) {
+    pub fn control_ended(&self) {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         if let Some(window) = emissions
             .window
@@ -1123,7 +1362,7 @@ impl ProjectionState {
         self.changed.notify_waiters();
     }
 
-    pub(crate) async fn wait_wire(&self) -> bool {
+    pub async fn wait_wire(&self) -> bool {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -1147,7 +1386,7 @@ impl ProjectionState {
         }
     }
 
-    pub(crate) fn retirement_checkpoint_pending(&self) -> bool {
+    pub fn retirement_checkpoint_pending(&self) -> bool {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -1158,10 +1397,7 @@ impl ProjectionState {
             })
     }
 
-    pub(crate) fn finish_retirement_checkpoint(
-        &self,
-        delivery: &Arc<EstablishmentDelivery>,
-    ) -> bool {
+    pub fn finish_retirement_checkpoint(&self, delivery: &Arc<EstablishmentDelivery>) -> bool {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let Some(window) = emissions.window.as_mut() else {
             return false;
@@ -1221,7 +1457,7 @@ impl ProjectionState {
         Ok(())
     }
 
-    pub(crate) fn seal_retirement(&self) -> Option<Arc<EstablishmentDelivery>> {
+    pub fn seal_retirement(&self) -> Option<Arc<EstablishmentDelivery>> {
         let mut emissions = self.emissions.lock().expect("SDK projection lock");
         let through = emissions.next;
         let window = emissions.window.as_mut()?;
@@ -1240,6 +1476,8 @@ impl ProjectionState {
             }
             None => return None,
         };
+        let sealed_unissued =
+            receipt.is_none() && failure == Some(EstablishmentBlockReason::NotIssued);
         let (resolution, _) = watch::channel(EstablishmentResolution::Pending);
         let delivery = Arc::new(EstablishmentDelivery {
             attempt: Arc::clone(&window.attempt),
@@ -1249,6 +1487,7 @@ impl ProjectionState {
             through,
             original: window.original,
             complete: false,
+            sealed_unissued,
             resolution,
         });
         window.delivery = Some(Arc::clone(&delivery));
@@ -1256,7 +1495,7 @@ impl ProjectionState {
         Some(delivery)
     }
 
-    pub(crate) fn has_unsettled_completion(&self) -> bool {
+    pub fn has_unsettled_completion(&self) -> bool {
         let emissions = self.emissions.lock().expect("SDK projection lock");
         emissions
             .window
@@ -1273,7 +1512,7 @@ impl ProjectionState {
             })
     }
 
-    pub(crate) fn has_completed_original(&self) -> bool {
+    pub fn has_completed_original(&self) -> bool {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -1288,7 +1527,7 @@ impl ProjectionState {
             })
     }
 
-    pub(crate) async fn original_delivered(&self) {
+    pub async fn original_delivered(&self) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -1300,7 +1539,7 @@ impl ProjectionState {
         }
     }
 
-    pub(crate) async fn settled(&self) -> EstablishmentResolution {
+    pub async fn settled(&self) -> EstablishmentResolution {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -1320,7 +1559,7 @@ impl ProjectionState {
         }
     }
 
-    pub(crate) fn checkpoint_under_native_lock(
+    pub fn checkpoint_under_native_lock(
         &self,
         store: &dyn crate::session::SessionStore,
         sink: &dyn crate::acp::supervisor::BroadcastSink,
@@ -1333,7 +1572,7 @@ impl ProjectionState {
         self.checkpoint(store, sink, destination, false)
     }
 
-    pub(crate) fn retirement_checkpoint_under_native_lock(
+    pub fn retirement_checkpoint_under_native_lock(
         &self,
         store: &dyn crate::session::SessionStore,
         sink: &dyn crate::acp::supervisor::BroadcastSink,
@@ -1378,6 +1617,7 @@ impl ProjectionState {
                 NativeEstablishmentOutcome::Succeeded { .. } => None,
             });
         let receipt = delivery.receipt.as_deref();
+        let definitely_failed = delivery.definitive_failure();
         let blocked_reason = reason.unwrap_or(EstablishmentBlockReason::ReplayUnconfirmed);
         let mut resolved = None;
         let mut certified_clear_after_seq = None;
@@ -1402,26 +1642,32 @@ impl ProjectionState {
                     })
             });
             let already_blocked = matches!(&row.acp_establishment,
-                Some(AcpEstablishment::Blocked { attempt, reason })
+                Some(AcpEstablishment::Blocked { attempt, reason, .. })
                     if attempt.same_source(&delivery.attempt)
                         && *reason == blocked_reason
                         && attempt.context == destination.context
                         && attempt.destination.matches(row));
+            let already_restored = definitely_failed
+                && delivery.attempt.generation == row.lifecycle_generation
+                && row.matches_restored_acp_establishment(&delivery.attempt);
             let pending_matches = matches!(&row.acp_establishment,
-                Some(AcpEstablishment::Pending { attempt })
+                Some(AcpEstablishment::Pending { attempt, .. })
                     if attempt.same_source(&delivery.attempt)
                         && attempt.context == destination.context
                         && attempt.generation == row.lifecycle_generation
                         && attempt.destination == delivery.attempt.destination
                         && attempt.destination.matches(row));
             anyhow::ensure!(
-                pending_matches || already_applied || already_blocked,
+                pending_matches || already_applied || already_blocked || already_restored,
                 EstablishmentRefusal::Superseded
             );
             anyhow::ensure!(
                 destination.choice.as_ref().is_some_and(|choice| {
                     choice.matches(row) || (already_blocked && choice.selection_matches(row))
-                }) || already_applied,
+                }) || already_applied
+                    || already_restored
+                    || (delivery.unissued_live_fresh()
+                        && destination.choice.as_deref() == Some(&delivery.attempt.preimage)),
                 EstablishmentRefusal::Superseded
             );
             if retiring && already_applied {
@@ -1476,20 +1722,35 @@ impl ProjectionState {
                     destination.context,
                 )?;
                 EstablishmentResolution::Applied(Arc::new(postimage))
-            } else if already_blocked {
+            } else if already_blocked || already_restored {
                 EstablishmentResolution::Blocked
             } else {
                 let current = match &row.acp_establishment {
-                    Some(AcpEstablishment::Pending { attempt })
+                    Some(AcpEstablishment::Pending { attempt, .. })
                         if attempt.same_source(&delivery.attempt) =>
                     {
                         attempt.as_ref().clone()
                     }
                     _ => anyhow::bail!(EstablishmentRefusal::Superseded),
                 };
-                row.block_acp_establishment(store.storage(), &current, blocked_reason)?;
+                if !definitely_failed
+                    || !row.restore_failed_acp_establishment(
+                        store.storage(),
+                        &current,
+                        blocked_reason,
+                    )?
+                {
+                    row.block_acp_establishment(store.storage(), &current, blocked_reason)?;
+                }
                 EstablishmentResolution::Blocked
             };
+            if retiring
+                && definitely_failed
+                && blocked_reason == EstablishmentBlockReason::NotIssued
+                && delivery.attempt.can_retry_unissued()
+            {
+                row.release_unissued_acp_selection(store.storage(), &delivery.attempt)?;
+            }
             let scope = crate::acp::state::NativeObservationScope::capture(row, store.storage())?;
             resolved = Some((resolution, scope, row.lifecycle_generation));
             Ok(())
@@ -1514,6 +1775,7 @@ impl ProjectionState {
                         EstablishmentRefusal::Superseded
                     );
                     window.clear_after_seq = certified_clear_after_seq;
+                    emissions.fresh_predecessor = None;
                 }
                 Ok(resolved)
             }
@@ -1539,7 +1801,7 @@ impl ProjectionState {
         }
     }
 
-    pub(crate) fn delivery(&self) -> Option<Arc<EstablishmentDelivery>> {
+    pub fn delivery(&self) -> Option<Arc<EstablishmentDelivery>> {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -1548,7 +1810,7 @@ impl ProjectionState {
             .and_then(|window| window.delivery.clone())
     }
 
-    pub(crate) fn original_range_contains(&self, ordinal: u64) -> bool {
+    pub fn original_range_contains(&self, ordinal: u64) -> bool {
         self.emissions
             .lock()
             .expect("SDK projection lock")
@@ -1564,7 +1826,7 @@ impl ProjectionState {
             })
     }
 
-    pub(crate) fn received_event(&self) -> Option<ProcessedEvent<'_>> {
+    pub fn received_event(&self) -> Option<ProcessedEvent<'_>> {
         let ordinal = self.received.load(std::sync::atomic::Ordering::Acquire);
         if ordinal == u64::MAX {
             self.lost();
@@ -1577,15 +1839,15 @@ impl ProjectionState {
         })
     }
 
-    pub(crate) fn take_replay(&self) -> Option<crate::acp::event_store::ReplayCommit> {
+    pub fn take_replay(&self) -> Option<crate::acp::event_store::ReplayCommit> {
         self.replay.lock().expect("original replay progress").take()
     }
 
-    pub(crate) fn retain_replay(&self, replay: Option<crate::acp::event_store::ReplayCommit>) {
+    pub fn retain_replay(&self, replay: Option<crate::acp::event_store::ReplayCommit>) {
         *self.replay.lock().expect("original replay progress") = replay;
     }
 
-    pub(crate) fn applied(&self) -> Option<Arc<EstablishmentPostimage>> {
+    pub fn applied(&self) -> Option<Arc<EstablishmentPostimage>> {
         let delivery = {
             let emissions = self.emissions.lock().expect("SDK projection lock");
             let window = emissions.window.as_ref()?;
@@ -1604,18 +1866,18 @@ impl ProjectionState {
 
 /// One consumer owns the SDK receiver. Dropping an interrupted publication
 /// rejects its projection before advancing the processed frontier.
-pub(crate) struct ProcessedEvent<'a> {
+pub struct ProcessedEvent<'a> {
     state: &'a ProjectionState,
     ordinal: u64,
     complete: bool,
 }
 
 impl ProcessedEvent<'_> {
-    pub(crate) fn ordinal(&self) -> u64 {
+    pub fn ordinal(&self) -> u64 {
         self.ordinal
     }
 
-    pub(crate) fn complete(&mut self) {
+    pub fn complete(&mut self) {
         self.complete = true;
     }
 }
@@ -1665,7 +1927,7 @@ impl From<mpsc::Sender<SdkEvent>> for EventSender {
 }
 
 impl EventSender {
-    pub(crate) fn tracked(
+    pub fn tracked(
         inner: mpsc::Sender<SdkEvent>,
         projection: Arc<ProjectionState>,
         owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
@@ -1686,11 +1948,11 @@ impl EventSender {
         }
     }
 
-    pub(crate) fn projection(&self) -> Option<&Arc<ProjectionState>> {
+    pub fn projection(&self) -> Option<&Arc<ProjectionState>> {
         self.projection.as_ref()
     }
 
-    pub(crate) fn with_context(&self, context: Option<Arc<NativeRequestContext>>) -> Self {
+    pub fn with_context(&self, context: Option<Arc<NativeRequestContext>>) -> Self {
         let Some(context) = context else {
             return self.with_metadata(EventMetadata::history());
         };
@@ -1719,6 +1981,7 @@ impl EventSender {
                     correlation,
                     outcome: None,
                 }),
+            stopped_prompt: None,
             prompt_observation: None,
             output_uncertainty: None,
             clear_after_seq: None,
@@ -1729,19 +1992,20 @@ impl EventSender {
             host_action: false,
             native_autonomous: None,
             autonomous_rate_limit: None,
+            legacy_idle_quota: None,
         };
         sender.current_scope = Some(context);
         sender.constructor_scope = None;
         sender
     }
 
-    pub(crate) fn with_clear_after_seq(&self, seq: u64) -> Self {
+    pub fn with_clear_after_seq(&self, seq: u64) -> Self {
         let mut sender = self.clone();
         sender.metadata.clear_after_seq = Some(seq);
         sender
     }
 
-    pub(crate) fn with_resource_witness(
+    pub fn with_resource_witness(
         &self,
         witness: Arc<crate::acp::establishment::NativeResourceWitness>,
     ) -> Self {
@@ -1750,7 +2014,7 @@ impl EventSender {
         sender
     }
 
-    pub(crate) fn with_resource_reference(
+    pub fn with_resource_reference(
         &self,
         witness: &crate::acp::establishment::NativeResourceWitness,
     ) -> Self {
@@ -1760,7 +2024,7 @@ impl EventSender {
         self.with_metadata(metadata)
     }
 
-    pub(crate) fn with_constructor(
+    pub fn with_constructor(
         &self,
         context: Arc<crate::acp::establishment::NativeConstructorObservation>,
     ) -> Self {
@@ -1771,7 +2035,7 @@ impl EventSender {
         sender
     }
 
-    pub(crate) fn with_autonomous(
+    pub fn with_autonomous(
         &self,
         metadata: EventMetadata,
         constructor: Option<Arc<crate::acp::establishment::NativeConstructorObservation>>,
@@ -1781,7 +2045,7 @@ impl EventSender {
         sender
     }
 
-    pub(crate) fn with_metadata(&self, metadata: EventMetadata) -> Self {
+    pub fn with_metadata(&self, metadata: EventMetadata) -> Self {
         let mut sender = self.clone();
         sender.metadata = metadata;
         sender.current_scope = None;
@@ -1789,7 +2053,7 @@ impl EventSender {
         sender
     }
 
-    pub(crate) fn with_scoped_metadata(
+    pub fn with_scoped_metadata(
         &self,
         metadata: EventMetadata,
         context: Option<Arc<NativeRequestContext>>,
@@ -1801,7 +2065,7 @@ impl EventSender {
         sender
     }
 
-    pub(crate) fn set_native_completion(
+    pub fn set_native_completion(
         &mut self,
         evidence: &super::control_protocol::NativePromptCompletionEvidence,
     ) {
@@ -1812,11 +2076,18 @@ impl EventSender {
         self.metadata.output_uncertainty = evidence.uncertain_output.then_some(evidence.window_id);
     }
 
-    pub(crate) fn historical(&self) -> Self {
+    /// Retain the written window for visual tool settlement without claiming a Native result.
+    pub(super) fn set_native_stop_window(&mut self, window_id: AcpPromptWindowId) {
+        self.metadata
+            .prompt_observation
+            .get_or_insert(AcpPromptObservation::Written { window_id });
+    }
+
+    pub fn historical(&self) -> Self {
         self.with_metadata(self.metadata.clone().historical())
     }
 
-    pub(crate) fn with_outcome(&self, outcome: AcpOriginalRequestResult) -> Self {
+    pub fn with_outcome(&self, outcome: AcpOriginalRequestResult) -> Self {
         let mut sender = self.clone();
         if let Some(operation) = sender.metadata.operation.as_mut() {
             operation.outcome = Some(outcome);
@@ -1902,7 +2173,7 @@ impl EventSender {
 
     /// The permit and short emission mutex linearize the closure behind every
     /// required projected value; neither is held across another await.
-    pub(crate) async fn send_control_plane_loss(
+    pub async fn send_control_plane_loss(
         &self,
         connection: Arc<crate::acp::acp_client::ConnectionState>,
         observation: crate::acp::state::AcpConnectionUnavailability,
@@ -1919,7 +2190,7 @@ impl EventSender {
         Ok(())
     }
 
-    pub(crate) async fn close_establishment(
+    pub async fn close_establishment(
         &self,
         failure: Option<EstablishmentBlockReason>,
     ) -> Option<Arc<EstablishmentDelivery>> {
@@ -1931,6 +2202,13 @@ impl EventSender {
         if let Some(delivery) = &window.delivery {
             return Some(Arc::clone(delivery));
         }
+        let sealed_unissued = failure == Some(EstablishmentBlockReason::NotIssued)
+            && window.original
+            && !window.rpc_possible
+            && window.receipt.is_none();
+        if sealed_unissued {
+            window.sealed = true;
+        }
         window.lost |= permit.is_none();
         let (resolution, _) = watch::channel(EstablishmentResolution::Pending);
         let delivery = Arc::new(EstablishmentDelivery {
@@ -1940,7 +2218,14 @@ impl EventSender {
             first: window.first,
             through,
             original: window.original,
-            complete: window.wire_closed && !window.lost,
+            // A sealed Live Fresh never entered the wire, so there is no wire
+            // replay boundary to wait for. The drain still checks the SDK cut.
+            complete: !window.lost
+                && (window.wire_closed
+                    || (sealed_unissued
+                        && window.attempt.origin
+                            == super::establishment::EstablishmentOrigin::LiveFresh)),
+            sealed_unissued,
             resolution,
         });
         window.delivery = Some(Arc::clone(&delivery));
@@ -1965,7 +2250,14 @@ pub struct EventPermit<'a> {
 }
 
 impl EventPermit<'_> {
-    pub(crate) fn historical(mut self) -> Self {
+    pub fn with_metadata(mut self, metadata: EventMetadata) -> Self {
+        self.metadata = metadata;
+        self.current_scope = None;
+        self.constructor_scope = None;
+        self
+    }
+
+    pub fn historical(mut self) -> Self {
         self.metadata = self.metadata.historical();
         self.current_scope = None;
         self.constructor_scope = None;
@@ -1976,11 +2268,15 @@ impl EventPermit<'_> {
         self.send_data(event, None);
     }
 
-    pub(crate) fn send_logical_admission(self, journal_publication: oneshot::Sender<bool>) {
+    pub fn send_logical_admission(self, journal_publication: oneshot::Sender<bool>) {
         self.send_data(Event::ThinkingStarted, Some(journal_publication));
     }
 
-    fn send_data(self, mut event: Event, journal_publication: Option<oneshot::Sender<bool>>) {
+    pub(super) fn send_data(
+        self,
+        mut event: Event,
+        journal_publication: Option<oneshot::Sender<bool>>,
+    ) {
         if event.native_subject().is_none() {
             if let Some(origin) = self.metadata.native_origin {
                 event.set_native_subject(crate::acp::state::NativeEventSubject::channel(
@@ -2001,7 +2297,7 @@ impl EventPermit<'_> {
         Self::send_frame(self.permit, self.projection, data);
     }
 
-    pub(crate) fn send_pending_request(
+    pub fn send_pending_request(
         self,
         publication: Arc<super::acp_client::pending::PendingRequestPublication>,
     ) {
@@ -2079,59 +2375,7 @@ mod metadata_tests {
     use super::*;
     use crate::acp::state::BackgroundAgentStatus;
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn replay_wait_requires_forwarded_marker_after_sdk_closure() {
-        crate::acp::supervisor::test_support::managed::with_managed(|scope| {
-            Box::pin(async move {
-                let directory = scope.tempdir();
-                let (config, _native) =
-                    scope.native_peer(directory.path().into(), "gemini", "gemini", |request| {
-                        let result = match request["method"].as_str().unwrap() {
-                            "initialize" => {
-                                serde_json::json!({"protocolVersion":1,"agentCapabilities":{}})
-                            }
-                            "session/new" => serde_json::json!({"sessionId":"forwarded-original"}),
-                            other => panic!("unexpected Native request: {other}"),
-                        };
-                        Some(
-                            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
-                        )
-                    });
-                let client = scope
-                    .spawn(config, "replay-forwarding-boundary")
-                    .await
-                    .unwrap();
-                client.ready().await;
-                let projection = client.actual().establishment_projection().unwrap();
-                let marker = {
-                    let mut emissions = projection.emissions.lock().unwrap();
-                    let window = emissions.window.as_mut().unwrap();
-                    assert!(window.wire_closed && !window.lost);
-                    let marker = super::super::control_protocol::SessionReplayed {
-                        attempt_id: window.attempt.id,
-                        closure: window.receipt.as_ref().unwrap().replay,
-                        delivery: window.wire_range.unwrap(),
-                    };
-                    // Model the SDK consuming the write before the sender records forwarding.
-                    window.wire_forwarded = false;
-                    marker
-                };
-                let wait = projection.wait_wire();
-                tokio::pin!(wait);
-                assert!(
-                    futures_util::poll!(wait.as_mut()).is_pending(),
-                    "SDK closure alone must not release the replay completion barrier"
-                );
-                projection.wire_forwarded(&marker);
-                assert!(wait.await);
-            })
-        })
-        .await;
-    }
-
-    #[test]
-    fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {
+    fn projection_attempt(producer: uuid::Uuid) -> Arc<EstablishmentAttempt> {
         use crate::acp::establishment::{EstablishmentOrigin, EstablishmentTarget};
         use crate::acp::state::{NativeBindingState, NativeEventContext};
 
@@ -2139,7 +2383,7 @@ mod metadata_tests {
         let binding = NativeBindingState::capture(&row);
         let context: NativeEventContext =
             serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap();
-        let attempt = Arc::new(EstablishmentAttempt {
+        Arc::new(EstablishmentAttempt {
             id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
             profile: "default".into(),
             session_id: row.id.clone(),
@@ -2151,8 +2395,54 @@ mod metadata_tests {
             destination: binding,
             target: EstablishmentTarget::New,
             origin: EstablishmentOrigin::Fresh,
-            producer: None,
-        });
+            producer: Some(producer),
+            switch_source: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn replay_wait_requires_forwarded_marker_after_sdk_closure() {
+        use crate::acp::establishment::NativeEstablishmentOutcome;
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+
+        let attempt = projection_attempt(uuid::Uuid::new_v4());
+        let projection = ProjectionState::new(Some(Arc::clone(&attempt)));
+        let closure = NativeReplayClosure {
+            notifications: 0,
+            closed: true,
+            lost: false,
+        };
+        let marker = super::super::control_protocol::SessionReplayed {
+            attempt_id: attempt.id,
+            closure,
+            delivery: NativeReplayDelivery::original(closure),
+        };
+        assert!(projection.receipt(
+            Arc::new(NativeEstablishmentReceipt {
+                attempt,
+                owner: RunnerIdentity::unattested(1, 1),
+                outcome: NativeEstablishmentOutcome::Succeeded {
+                    session_id: "original-native".into(),
+                },
+                store: None,
+                transcript_shared_with_cli: None,
+                replay: closure,
+            }),
+            true,
+            marker.delivery,
+        ));
+        projection.close_wire(marker.attempt_id, marker.closure, marker.delivery);
+        let wait = projection.wait_wire();
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        projection.wire_forwarded(&marker);
+        assert!(wait.await);
+    }
+
+    #[tokio::test]
+    async fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {
+        let producer = uuid::Uuid::new_v4();
+        let attempt = projection_attempt(producer);
 
         let unissued = ProjectionState::new(Some(Arc::clone(&attempt)));
         assert!(unissued.seal_unissued_proxy_failure());
@@ -2161,10 +2451,30 @@ mod metadata_tests {
         let possibly_issued = ProjectionState::new(Some(Arc::clone(&attempt)));
         assert!(possibly_issued.rpc_may_be_issued(attempt.id));
         assert!(!possibly_issued.seal_unissued_proxy_failure());
+        assert!(!possibly_issued.seal_unissued_establishment(&attempt, producer));
 
         let verified = ProjectionState::new(Some(Arc::clone(&attempt)));
         verified.observe_verified_proxy();
         assert!(!verified.seal_unissued_proxy_failure());
+        assert!(!verified.seal_unissued_establishment(&attempt, uuid::Uuid::nil()));
+        assert!(verified.seal_unissued_establishment(&attempt, producer));
+
+        for issued in [false, true] {
+            let projection = Arc::new(ProjectionState::new(Some(Arc::clone(&attempt))));
+            if issued {
+                assert!(projection.rpc_may_be_issued(attempt.id));
+            }
+            let (tx, _rx) = mpsc::channel(1);
+            let delivery = EventSender::tracked(tx, Arc::clone(&projection), None)
+                .close_establishment(Some(EstablishmentBlockReason::NotIssued))
+                .await
+                .unwrap();
+            assert!(delivery.receipt.is_none());
+            assert_eq!(delivery.definitive_failure(), !issued);
+            if !issued {
+                assert!(!projection.rpc_may_be_issued(attempt.id));
+            }
+        }
 
         assert!(!ProjectionState::read_only(Some(attempt)).seal_unissued_proxy_failure());
     }
@@ -2175,6 +2485,8 @@ mod metadata_tests {
         for event in [
             Event::BackgroundTaskFinished {
                 task_id: "task".into(),
+                status: None,
+                exit_code: None,
                 ended_at: Some(crate::time::Timestamp::now()),
             },
             Event::BackgroundAgentCompleted {

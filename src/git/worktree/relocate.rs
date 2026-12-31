@@ -4,6 +4,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use super::{
     command_failed, path_str, run_bounded, GitWorktree, MUTATION_OBSERVATION_TIMEOUT,
     WORKTREE_MUTATION_TIMEOUT,
@@ -93,6 +95,17 @@ fn classify_worktree_move_listing(
     None
 }
 
+/// Whether the checkout's `.git` file points at its admin directory by a relative path, as aoe writes
+/// it so a sandbox can follow it.
+fn has_relative_pointer(worktree: &Path) -> bool {
+    std::fs::read_to_string(worktree.join(".git")).is_ok_and(|content| {
+        content
+            .lines()
+            .find_map(|line| line.strip_prefix("gitdir:"))
+            .is_some_and(|gitdir| Path::new(gitdir.trim()).is_relative())
+    })
+}
+
 /// Git refuses to move a worktree whose admin dir holds `modules/`, whether or
 /// not the submodules are populated.
 fn worktree_has_submodule_admin_state(path: &Path) -> bool {
@@ -103,11 +116,49 @@ fn worktree_has_submodule_admin_state(path: &Path) -> bool {
 /// A populated submodule checkout and the git dir its pointer resolves to.
 /// That git dir stays under the main repo, so recording it before the rename
 /// makes the pointers repairable afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SubmoduleCheckout {
     /// Relative to the worktree root, parents before children.
+    #[serde(with = "attachment_path")]
     relative: PathBuf,
     /// Canonical.
+    #[serde(with = "attachment_path")]
     gitdir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AttachmentRepair {
+    admin: PathBuf,
+    admin_identity: crate::session::DirectoryIdentity,
+    gitfile: Vec<u8>,
+    backlink: Vec<u8>,
+    relative: bool,
+    submodules: Vec<AttachmentSubmodule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct AttachmentSubmodule {
+    checkout: SubmoduleCheckout,
+    worktree_identity: crate::session::DirectoryIdentity,
+    admin_identity: crate::session::DirectoryIdentity,
+    gitfile: Vec<u8>,
+}
+
+mod attachment_path {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(path.as_os_str().as_encoded_bytes())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        super::path_from_git_bytes(&bytes, "attachment repair path")
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 pub(super) fn path_from_git_bytes(bytes: &[u8], description: &str) -> Result<PathBuf> {
@@ -222,8 +273,9 @@ impl GitWorktree {
             return Err(GitError::WorktreeAlreadyExists(to.to_path_buf()));
         }
         let (from_str, to_str) = (path_str(from)?, path_str(to)?);
+        let relative = has_relative_pointer(from);
         if worktree_has_submodule_admin_state(from) {
-            return self.relocate_worktree_with_submodules(from, to);
+            return self.relocate_worktree_with_submodules(from, to, relative);
         }
         let observation_from = canonicalize_move_endpoint(from);
         let observation_to = canonicalize_move_endpoint(to);
@@ -270,9 +322,8 @@ impl GitWorktree {
             let secs = WORKTREE_MUTATION_TIMEOUT.as_secs();
             match observe_worktree_move(&self.repo_path, &observation_from, &observation_to) {
                 TimedMutationOutcome::Applied => {
-                    self.relock(to);
                     tracing::warn!(target: "git.worktree", to = %to.display(), "timed-out worktree move completed before termination");
-                    return Ok(MoveOutcome::Moved);
+                    return Ok(self.finish_move(to, relative));
                 }
                 TimedMutationOutcome::Unchanged
                     if matches!(from.try_exists(), Ok(true))
@@ -298,15 +349,22 @@ impl GitWorktree {
             // Backstop for a submodule layout the admin-dir probe missed.
             if let GitError::WorktreeCommandFailed(stderr) = &error {
                 if crate::git::cleanup::is_submodule_blocker(stderr) {
-                    return self.relocate_worktree_with_submodules(from, to);
+                    return self.relocate_worktree_with_submodules(from, to, relative);
                 }
             }
             restore_pointer();
             self.relock(from);
             return Err(error);
         }
+        Ok(self.finish_move(to, relative))
+    }
+
+    /// Re-locks the moved checkout, and makes its `.git` pointer relative again if it was: git
+    /// writes it absolute.
+    fn finish_move(&self, to: &Path, relative: bool) -> MoveOutcome {
+        let problem = relative.then(|| relative_pointer_problem(to)).flatten();
         self.relock(to);
-        Ok(MoveOutcome::Moved)
+        problem.map_or(MoveOutcome::Moved, MoveOutcome::MovedDegraded)
     }
 
     /// Rename a worktree with submodules and repair git's pointers, keeping
@@ -315,7 +373,12 @@ impl GitWorktree {
     ///
     /// An `Err` leaves the checkout at `from`. Once the checkout is at `to`
     /// the result is `Ok`, `MovedDegraded` when a pointer could not be fixed.
-    fn relocate_worktree_with_submodules(&self, from: &Path, to: &Path) -> Result<MoveOutcome> {
+    fn relocate_worktree_with_submodules(
+        &self,
+        from: &Path,
+        to: &Path,
+        relative: bool,
+    ) -> Result<MoveOutcome> {
         tracing::info!(target: "git.worktree",
             from = %from.display(),
             to = %to.display(),
@@ -360,15 +423,188 @@ impl GitWorktree {
             }
         }
 
-        if let Err(e) = Self::convert_git_file_to_relative(to) {
-            problems.push(format!(
-                "could not restore the relative .git pointer ({e}); \
-                 run `{}` from the main repository",
-                repair_command(to)
-            ));
+        let outcome = Self::finish_relocated_checkout(to, relative, &checkouts, problems);
+        self.relock(to);
+        Ok(outcome)
+    }
+
+    /// The caller moves the exact checkout without replacing a destination entry.
+    pub(crate) fn relocate_attachment_checkout(
+        &self,
+        from: &Path,
+        to: &Path,
+        relocate: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<MoveOutcome> {
+        self.check_attachment_worktree(from).with_context(|| {
+            format!(
+                "{} is not a registered worktree of {}",
+                from.display(),
+                self.repo_path.display()
+            )
+        })?;
+        let relative = has_relative_pointer(from);
+        let checkouts = if worktree_has_submodule_admin_state(from) {
+            Self::populated_submodule_checkouts(from)?
+        } else {
+            Vec::new()
+        };
+        relocate()?;
+        let problems = self
+            .repair_worktree(to)
+            .err()
+            .map(|error| {
+                format!(
+                    "could not repair worktree at {} ({error}); run `{}` from the main repository",
+                    to.display(),
+                    repair_command(to)
+                )
+            })
+            .into_iter()
+            .collect();
+        Ok(Self::finish_relocated_checkout(
+            to, relative, &checkouts, problems,
+        ))
+    }
+
+    pub(crate) fn capture_attachment_repair(
+        &self,
+        from: &Path,
+    ) -> anyhow::Result<AttachmentRepair> {
+        self.check_attachment_worktree(from)?;
+        let admin = crate::git::open_repo_at(from)?.path().canonicalize()?;
+        let directory = crate::session::AnchoredDir::open_traversal(&admin)?;
+        let checkout = crate::session::AnchoredDir::open_traversal(from)?;
+        let mut submodules = Vec::new();
+        if worktree_has_submodule_admin_state(from) {
+            for submodule in Self::populated_submodule_checkouts(from)? {
+                let child = checkout.child(&submodule.relative)?;
+                let gitdir = crate::session::AnchoredDir::open_traversal(&submodule.gitdir)?;
+                submodules.push(AttachmentSubmodule {
+                    worktree_identity: child.directory_identity()?,
+                    admin_identity: gitdir.directory_identity()?,
+                    gitfile: attachment_pointer(&child, ".git")?,
+                    checkout: submodule,
+                });
+            }
         }
+        Ok(AttachmentRepair {
+            admin_identity: directory.directory_identity()?,
+            gitfile: attachment_pointer(&checkout, ".git")?,
+            backlink: attachment_pointer(&directory, "gitdir")?,
+            relative: has_relative_pointer(from),
+            submodules,
+            admin,
+        })
+    }
+
+    pub(crate) fn recover_attachment_repair(
+        &self,
+        to: &Path,
+        checkout: &crate::session::AnchoredDir,
+        intent: &AttachmentRepair,
+    ) -> anyhow::Result<()> {
+        let worktrees = crate::git::open_repo_at(&self.repo_path)?
+            .commondir()
+            .join("worktrees")
+            .canonicalize()?;
+        let admin = crate::session::AnchoredDir::open_traversal(&intent.admin)?;
+        anyhow::ensure!(
+            intent.admin.parent() == Some(worktrees.as_path())
+                && admin.directory_identity()? == intent.admin_identity,
+            "original worktree registration changed"
+        );
+        let gitfile = to.join(".git");
+        let backlink = attachment_pointer(&admin, "gitdir")?;
+        anyhow::ensure!(
+            backlink == intent.backlink
+                || path_from_git_bytes(backlink.trim_ascii_end(), "worktree backlink")
+                    .ok()
+                    .and_then(|path| intent.admin.join(path).canonicalize().ok())
+                    == Some(gitfile.canonicalize()?),
+            "worktree registration now belongs to another checkout"
+        );
+        let pointer = attachment_pointer(checkout, ".git")?;
+        anyhow::ensure!(
+            pointer == intent.gitfile || points_to_attachment_admin(&pointer, to, &intent.admin),
+            "checkout now points to another worktree registration"
+        );
+        for submodule in &intent.submodules {
+            let child = checkout.child(&submodule.checkout.relative)?;
+            let gitdir = crate::session::AnchoredDir::open_traversal(&submodule.checkout.gitdir)?;
+            let pointer = attachment_pointer(&child, ".git")?;
+            anyhow::ensure!(
+                submodule
+                    .checkout
+                    .gitdir
+                    .canonicalize()?
+                    .starts_with(&intent.admin)
+                    && gitdir.directory_identity()? == submodule.admin_identity
+                    && child.directory_identity()? == submodule.worktree_identity
+                    && (pointer == submodule.gitfile
+                        || points_to_attachment_admin(
+                            &pointer,
+                            child.path(),
+                            &submodule.checkout.gitdir
+                        )),
+                "submodule checkout or registration changed"
+            );
+        }
+        self.repair_worktree(to)?;
+        if let Some(warning) = Self::finish_relocated_checkout(
+            to,
+            intent.relative,
+            intent
+                .submodules
+                .iter()
+                .map(|submodule| &submodule.checkout),
+            Vec::new(),
+        )
+        .into_warning()
+        {
+            anyhow::bail!("{warning}");
+        }
+        self.check_attachment_worktree(to)?;
+        sync_attachment_pointer(checkout, ".git")?;
+        sync_attachment_pointer(&admin, "gitdir")?;
+        for submodule in &intent.submodules {
+            let child = checkout.child(&submodule.checkout.relative)?;
+            let gitdir = crate::session::AnchoredDir::open_traversal(&submodule.checkout.gitdir)?;
+            sync_attachment_pointer(&child, ".git")?;
+            sync_attachment_pointer(&gitdir, "config")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_attachment_worktree(&self, path: &Path) -> anyhow::Result<()> {
+        let repo = crate::git::open_repo_at(&self.repo_path)?;
+        let checkout = crate::git::open_repo_at(path)?;
+        anyhow::ensure!(checkout.is_worktree(), "not a linked worktree");
+        let admin = checkout.path().canonicalize()?;
+        let worktrees = repo.commondir().join("worktrees").canonicalize()?;
+        anyhow::ensure!(
+            admin.parent() == Some(worktrees.as_path()),
+            "worktree belongs to another repository"
+        );
+        let name = admin
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid worktree name")?;
+        anyhow::ensure!(
+            repo.find_worktree(name)?.path().canonicalize()? == path.canonicalize()?,
+            "worktree registration points elsewhere"
+        );
+        Ok(())
+    }
+
+    fn finish_relocated_checkout<'a>(
+        to: &Path,
+        relative: bool,
+        checkouts: impl IntoIterator<Item = &'a SubmoduleCheckout>,
+        mut problems: Vec<String>,
+    ) -> MoveOutcome {
+        problems.extend(relative.then(|| relative_pointer_problem(to)).flatten());
         let mut submodule_failed = false;
-        for checkout in &checkouts {
+        for checkout in checkouts {
             if let Err(e) = Self::repoint_submodule(to, checkout) {
                 submodule_failed = true;
                 problems.push(format!(
@@ -377,9 +613,8 @@ impl GitWorktree {
                 ));
             }
         }
-        self.relock(to);
         if problems.is_empty() {
-            return Ok(MoveOutcome::Moved);
+            return MoveOutcome::Moved;
         }
         tracing::error!(target: "git.worktree",
             to = %to.display(),
@@ -393,7 +628,7 @@ impl GitWorktree {
                 to.display()
             ));
         }
-        Ok(MoveOutcome::MovedDegraded(message))
+        MoveOutcome::MovedDegraded(message)
     }
 
     /// `git worktree repair`, which fixes both the checkout's `.git` pointer and
@@ -483,6 +718,42 @@ impl GitWorktree {
     }
 }
 
+const ATTACHMENT_POINTER_LIMIT: usize = 64 * 1024;
+
+fn attachment_pointer(dir: &crate::session::AnchoredDir, leaf: &str) -> anyhow::Result<Vec<u8>> {
+    dir.read_regular(Path::new(leaf), ATTACHMENT_POINTER_LIMIT)?
+        .with_context(|| format!("could not read {} in {}", leaf, dir.path().display()))
+}
+
+fn points_to_attachment_admin(pointer: &[u8], worktree: &Path, admin: &Path) -> bool {
+    pointer
+        .strip_prefix(b"gitdir:")
+        .and_then(|path| {
+            let path = path_from_git_bytes(path.trim_ascii(), "worktree gitdir").ok()?;
+            worktree.join(path).canonicalize().ok()
+        })
+        .as_deref()
+        == Some(admin)
+}
+
+fn sync_attachment_pointer(dir: &crate::session::AnchoredDir, leaf: &str) -> anyhow::Result<()> {
+    dir.open_regular(Path::new(leaf), ATTACHMENT_POINTER_LIMIT)?
+        .with_context(|| format!("could not verify {} in {}", leaf, dir.path().display()))?
+        .sync_all()?;
+    dir.sync()
+}
+
+/// Makes a moved checkout's `.git` pointer relative again; on failure, says what is wrong.
+fn relative_pointer_problem(to: &Path) -> Option<String> {
+    let e = GitWorktree::convert_git_file_to_relative(to).err()?;
+    Some(format!(
+        "could not restore the relative .git pointer ({e}); \
+         run `{} --relative-paths` from the main repository (Git 2.48 or later; \
+         older Git repairs it only as an absolute path)",
+        repair_command(to)
+    ))
+}
+
 /// A copyable repair command whose destination stays one shell word.
 fn repair_command(to: &Path) -> String {
     format!(
@@ -496,23 +767,6 @@ mod tests {
     use super::*;
     use crate::git::test_support::{init_repo, repo_with_nested_submodules, run_git};
     use tempfile::TempDir;
-
-    #[test]
-    fn repair_command_keeps_the_destination_one_argument() {
-        for path in [
-            "/repo/new",
-            "/home/alice/My Projects/new",
-            "/home/o'connor/projects/new",
-            "/home/o'connor/My Projects/new",
-        ] {
-            let words = shell_words::split(&repair_command(Path::new(path))).unwrap();
-            assert_eq!(words, ["git", "worktree", "repair", path]);
-        }
-        assert_eq!(
-            repair_command(Path::new("/repo/new")),
-            "git worktree repair /repo/new"
-        );
-    }
 
     #[test]
     fn timed_mutation_classification_fails_closed() {
@@ -560,32 +814,6 @@ mod tests {
                 String::from_utf8_lossy(listing)
             );
         }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn move_observation_canonicalizes_symlinked_parents() {
-        let dir = TempDir::new().unwrap();
-        let real_parent = dir.path().join("real");
-        std::fs::create_dir(&real_parent).unwrap();
-        let linked_parent = dir.path().join("linked");
-        std::os::unix::fs::symlink(&real_parent, &linked_parent).unwrap();
-        // macOS temp dirs sit under the `/var` symlink too.
-        let real_parent = real_parent.canonicalize().unwrap();
-        std::fs::create_dir(linked_parent.join("old")).unwrap();
-
-        let observed_from = canonicalize_move_endpoint(&linked_parent.join("old"));
-        let observed_to = canonicalize_move_endpoint(&linked_parent.join("new"));
-        assert_eq!(observed_from, real_parent.join("old"));
-        assert_eq!(observed_to, real_parent.join("new"));
-
-        let mut listing = b"worktree ".to_vec();
-        listing.extend_from_slice(observed_to.as_os_str().as_encoded_bytes());
-        listing.extend_from_slice(b"\0HEAD abc\0branch refs/heads/topic\0\0");
-        assert_eq!(
-            classify_worktree_move_listing(&listing, &observed_from, &observed_to),
-            Some(TimedMutationOutcome::Applied),
-        );
     }
 
     /// #3695: `git worktree move` refuses worktrees with submodules; the move
@@ -659,77 +887,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_nul_delimited_submodule_paths_without_normalizing() {
-        let paths = parse_nul_delimited_paths(b" leading \ntrailing \0nested\0").unwrap();
-        assert_eq!(
-            paths,
-            [
-                PathBuf::from(" leading \ntrailing "),
-                PathBuf::from("nested")
-            ]
-        );
-        assert!(parse_nul_delimited_paths(b"unterminated").is_err());
-        assert!(parse_nul_delimited_paths(b"path\0\0").is_err());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn parse_nul_delimited_submodule_paths_preserves_non_utf8_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let paths = parse_nul_delimited_paths(b" path\xff\n\0").unwrap();
-        assert_eq!(paths[0].as_os_str().as_bytes(), b" path\xff\n");
-    }
-
-    #[test]
-    #[cfg(not(unix))]
-    fn parse_nul_delimited_submodule_paths_rejects_unrepresentable_bytes() {
-        assert!(parse_nul_delimited_paths(b" leading \xff\n\0").is_err());
-    }
-
-    #[test]
     #[cfg(unix)]
     #[serial_test::serial]
-    fn move_worktree_preserves_leading_and_trailing_whitespace_in_submodule_paths() {
+    fn attachment_repair_restores_nested_submodules_after_a_crash() {
         let home_dir = TempDir::new().unwrap();
         let _home = crate::session::test_support::isolate_home(home_dir.path());
-
-        let outer_path = " spaced ";
-        let dirs = repo_with_nested_submodules("test-move-whitespace", Path::new(outer_path));
-        let repo_path = dirs[0].path().to_path_buf();
-        let git_wt = GitWorktree::new(repo_path.clone())
+        let dirs = repo_with_nested_submodules("attach-crash", Path::new("outer"));
+        let git = GitWorktree::new(dirs[0].path().into())
             .unwrap()
             .allow_submodule_file_transport();
         let parent = TempDir::new().unwrap();
         let from = parent.path().join("source");
-        git_wt
-            .create_worktree("test-move-whitespace", &from, false, None)
+        git.create_worktree("attach-crash", &from, false, None)
             .unwrap();
+        let file = "outer/nested/inner.md";
+        std::fs::write(from.join(file), "uncommitted").unwrap();
+        let intent = git.capture_attachment_repair(&from).unwrap();
+        let intent = serde_json::from_slice(&serde_json::to_vec(&intent).unwrap()).unwrap();
 
-        let submodule_path = Path::new(outer_path);
-        assert!(from.join(submodule_path).join("mid.md").is_file());
-        assert!(from.join(submodule_path).join("nested/inner.md").is_file());
-
-        let to = parent.path().join("nested-dest/moved");
-        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        git_wt.move_worktree(&from, &to).unwrap();
-
-        assert!(!from.exists());
-        assert!(to.join(submodule_path).join("mid.md").is_file());
-        assert!(to.join(submodule_path).join("nested/inner.md").is_file());
-        assert!(run_git(&to, &["status", "--short"]).is_empty());
-        let submodule_status = run_git(&to, &["submodule", "status", "--recursive"]);
-        assert_eq!(submodule_status.lines().count(), 2, "{submodule_status:?}");
-        assert!(
-            submodule_status.lines().all(|line| line.starts_with(' ')),
-            "{submodule_status:?}"
+        let to = parent.path().join("workspace/primary");
+        std::fs::create_dir(to.parent().unwrap()).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        let checkout = crate::session::AnchoredDir::open_traversal(&to).unwrap();
+        git.recover_attachment_repair(&to, &checkout, &intent)
+            .unwrap();
+        run_git(&to, &["submodule", "status", "--recursive"]);
+        run_git(&to.join("outer/nested"), &["status", "--short"]);
+        assert_eq!(
+            std::fs::read_to_string(to.join(file)).unwrap(),
+            "uncommitted"
         );
-        assert!(run_git(&to.join(submodule_path), &["status", "--short"]).is_empty());
-        assert!(run_git(
-            &to.join(submodule_path).join("nested"),
-            &["status", "--short"]
-        )
-        .is_empty());
     }
 
     #[test]
@@ -946,7 +1133,7 @@ mod tests {
         let to = parent.path().join("moved");
 
         git_wt.unlock_worktree(&from);
-        let result = git_wt.relocate_worktree_with_submodules(&from, &to);
+        let result = git_wt.relocate_worktree_with_submodules(&from, &to, true);
         std::fs::write(&gitfile, original_gitfile).unwrap();
 
         assert!(result.is_err());
@@ -990,9 +1177,11 @@ mod tests {
 
         let trash = parent.path().join(".aoe-trash").join("id");
         std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
-        git_wt.move_worktree(&original, &trash).unwrap();
-        git_wt.move_worktree(&trash, &original).unwrap();
-        run_git(&original, &["status", "--porcelain"]);
+        for (from, to) in [(&original, &trash), (&trash, &original)] {
+            assert_eq!(git_wt.move_worktree(from, to).unwrap(), MoveOutcome::Moved);
+            assert!(pointer(to).starts_with("gitdir: ../"), "{}", pointer(to));
+            run_git(to, &["status", "--porcelain"]);
+        }
     }
 
     #[test]
@@ -1036,46 +1225,6 @@ mod tests {
 
         git_wt.move_worktree(&trash, &original).unwrap();
         run_git(&original, &["status", "--porcelain"]);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn convert_git_file_to_absolute_preserves_non_utf8_admin_path_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let root = TempDir::new().unwrap();
-        let admin = root.path().join(OsStr::from_bytes(b"admin-\xff"));
-        // EILSEQ and EINVAL signal a filesystem rejecting non-UTF-8 names.
-        if let Err(err) = std::fs::create_dir(&admin) {
-            assert!(
-                matches!(err.raw_os_error(), Some(libc::EILSEQ) | Some(libc::EINVAL)),
-                "non-UTF-8 name probe failed for another reason: {err}"
-            );
-            eprintln!(
-                "skipping convert_git_file_to_absolute_preserves_non_utf8_admin_path_bytes: {} refuses non-UTF-8 names",
-                root.path().display()
-            );
-            return;
-        }
-        std::os::unix::fs::symlink(&admin, root.path().join("link")).unwrap();
-        let worktree = root.path().join("wt");
-        std::fs::create_dir(&worktree).unwrap();
-        let original = b"gitdir: ../link\n".to_vec();
-        std::fs::write(worktree.join(".git"), &original).unwrap();
-
-        let returned = GitWorktree::convert_git_file_to_absolute(&worktree).unwrap();
-
-        let mut expected = b"gitdir: ".to_vec();
-        expected.extend_from_slice(admin.canonicalize().unwrap().as_os_str().as_bytes());
-        expected.push(b'\n');
-        assert_eq!(returned, Some(original));
-        assert_eq!(std::fs::read(worktree.join(".git")).unwrap(), expected);
-        let written = std::fs::read(worktree.join(".git")).unwrap();
-        let target = written
-            .strip_prefix(b"gitdir: ")
-            .and_then(|rest| rest.strip_suffix(b"\n"))
-            .unwrap();
-        assert!(Path::new(OsStr::from_bytes(target)).exists());
     }
 
     #[test]

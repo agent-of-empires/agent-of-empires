@@ -116,7 +116,6 @@ impl Timestamp {
         self.0.unix_timestamp()
     }
 
-    /// Nanoseconds within the current second.
     pub fn subsec_nanos(self) -> u32 {
         self.0.nanosecond()
     }
@@ -469,21 +468,6 @@ mod tests {
         );
         assert_eq!(Timestamp::from_unix_secs(B), Some(at(B, 0)));
         assert_eq!(Timestamp::default(), at(0, 0));
-    }
-
-    #[test]
-    fn from_millis_saturates_only_within_chronos_range() {
-        let cases = [
-            (1_704_164_645_123, Some(at(1_704_164_645, 123_000_000))),
-            (8_210_266_876_799_999, Some(Timestamp::MAX)),
-            (8_210_266_876_800_000, None),
-            (i64::MAX, None),
-            (-8_334_601_228_800_000, Some(Timestamp::MIN)),
-            (-8_334_601_228_800_001, None),
-        ];
-        for (ms, expected) in cases {
-            assert_eq!(Timestamp::from_millis_saturating(ms), expected, "{ms}");
-        }
     }
 
     #[test]

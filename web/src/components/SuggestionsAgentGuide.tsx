@@ -21,7 +21,7 @@ export function SuggestionsAgentGuide() {
       </p>
       {open && (
         <div className="mt-2">
-          <pre className="whitespace-pre-wrap rounded-md bg-surface-800 p-2 font-mono text-[11px] text-text-secondary">
+          <pre className="whitespace-pre-wrap rounded-md bg-surface-800 p-2 font-mono text-[11px] md:text-meta text-text-secondary">
             {AGENT_SUGGEST_PROMPT}
           </pre>
           <button

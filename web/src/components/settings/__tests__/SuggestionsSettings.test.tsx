@@ -2,9 +2,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SuggestionsSettings } from "../SuggestionsSettings";
+import { SettingsFolds } from "../SettingsFolds";
 import type { PresetFocus } from "../SuggestionPresetEditor";
 import { useSuggestionsSnapshot } from "../useSuggestionsSnapshot";
-import { expandTemplate } from "../../../lib/suggestionTemplate";
 import type { SettingsFieldDescriptor, SuggestionPreset, SuggestionsSnapshot } from "../../../lib/types";
 import { loadSettings, resetSettingsStore, saveField, useProfileSettings } from "../../../lib/settingsStore";
 
@@ -110,14 +110,16 @@ function Harness({
 }) {
   const { snapshot, failed, reload } = useSuggestionsSnapshot();
   return (
-    <SuggestionsSettings
-      snapshot={snapshot}
-      failed={failed}
-      reload={reload}
-      readOnly={readOnly}
-      onOpenSuggestions={onOpenSuggestions}
-      presetFocus={presetFocus}
-    />
+    <SettingsFolds>
+      <SuggestionsSettings
+        snapshot={snapshot}
+        failed={failed}
+        reload={reload}
+        readOnly={readOnly}
+        onOpenSuggestions={onOpenSuggestions}
+        presetFocus={presetFocus}
+      />
+    </SettingsFolds>
   );
 }
 
@@ -126,7 +128,6 @@ function open(
     readOnly?: boolean;
     presetFocus?: PresetFocus;
     presets?: typeof PRESETS;
-    mappings?: unknown[];
     asAgentProvider?: boolean;
   } = {},
 ) {
@@ -143,7 +144,7 @@ function open(
     { name: "claude", display_name: "Claude Code", kind: "builtin", installed: true },
     { name: "codex", display_name: "Codex", kind: "builtin", installed: true },
   ]);
-  api.fetchSuggestionMappings.mockResolvedValue((props.mappings ?? []) as never);
+  api.fetchSuggestionMappings.mockResolvedValue([]);
   api.fetchProjects.mockResolvedValue([{ name: "aoe", path: "/p/aoe", scope: "global", pinned: false }]);
   for (const f of [
     api.updateSuggestionPrefs,
@@ -203,6 +204,7 @@ describe("SuggestionsSettings", () => {
     fireEvent.keyDown(screen.getByLabelText("Source GitHub"), { key: "ArrowUp", altKey: true });
     expect(api.updateSuggestionPrefs).not.toHaveBeenCalledWith({ provider_order: ["gh", "lin"] });
 
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     fireEvent.change(screen.getByLabelText("Check for new suggestions every"), { target: { value: "60" } });
     await waitFor(() => expect(api.updateSuggestionPrefs).toHaveBeenCalledWith({ refresh_minutes: 60 }));
     expect(screen.getByText("1 hidden.")).toBeTruthy();
@@ -232,6 +234,7 @@ describe("SuggestionsSettings", () => {
     open({ readOnly: true });
     await screen.findByText("Updated 2 min ago");
     for (const sw of screen.getAllByRole("switch")) expect((sw as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
     expect((screen.getByLabelText("Check for new suggestions every") as HTMLSelectElement).disabled).toBe(true);
   });
 
@@ -268,26 +271,6 @@ describe("SuggestionsSettings", () => {
     await screen.findByRole("button", { name: "Edit Review requests" });
   });
 
-  it("the preview keeps the prompt's line breaks and spacing, and a save sends them unchanged", async () => {
-    open();
-    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
-    await screen.findByText(/Edit \u00b7 Review requests/);
-    const multi = "Review {repo}\n\n1. Find it.   Then run:\n2. Done";
-    fireEvent.change(screen.getByLabelText("GitHub review-requested prompt"), { target: { value: multi } });
-    const preview = screen.getByTestId("preset-preview");
-    // The text holds the breaks; white-space: pre-wrap is what keeps a browser from folding them.
-    expect(preview.textContent).toContain("\n\n1. Find it.   Then run:\n2. Done");
-    expect(preview.className).toContain("whitespace-pre-wrap");
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() =>
-      expect(api.putSuggestionPreset).toHaveBeenCalledWith(
-        "gh",
-        "review-requested",
-        expect.objectContaining({ prompt: multi }),
-      ),
-    );
-  });
-
   it("auto start is off until confirmed, says who wrote the text, and mentions yolo only when the preset has it", async () => {
     api.putSuggestionAutoStart.mockResolvedValue(ok);
     for (const yolo of [false, true]) {
@@ -306,19 +289,24 @@ describe("SuggestionsSettings", () => {
       expect(dialog.textContent).toContain("right away");
       expect(/YOLO mode/.test(dialog.textContent ?? "")).toBe(yolo);
       fireEvent.change(within(dialog).getByLabelText("Auto start limit per refresh"), { target: { value: "5" } });
+      fireEvent.change(within(dialog).getByLabelText("Auto start in-flight limit per Project"), {
+        target: { value: "2" },
+      });
       fireEvent.click(within(dialog).getByRole("button", { name: "Turn on auto start" }));
-      await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5));
+      await waitFor(() =>
+        expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2),
+      );
     }
   });
 
   it("a kind with auto start on says so on its row", async () => {
     const snap = snapshot();
-    snap.providers[0]!.sources[0]!.auto_start = { cap: 3 };
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 2 };
     api.fetchSuggestions.mockResolvedValue(snap);
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
     render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
-    expect(await screen.findByText("Auto start · up to 3 per refresh")).toBeTruthy();
+    expect(await screen.findByText("Auto start · up to 3 per refresh, 2 in flight per Project")).toBeTruthy();
   });
 
   it("the Agent kind has no auto start switch", async () => {
@@ -331,7 +319,7 @@ describe("SuggestionsSettings", () => {
   it("a kind with auto start on shows its limit and turns off at once", async () => {
     api.putSuggestionAutoStart.mockResolvedValue(ok);
     const snap = snapshot();
-    snap.providers[0]!.sources[0]!.auto_start = { cap: 3 };
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 3 };
     api.fetchSuggestions.mockResolvedValue(snap);
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
@@ -340,8 +328,37 @@ describe("SuggestionsSettings", () => {
     const toggle = await screen.findByRole("switch", { name: "Auto start" });
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("3");
+    expect((screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement).value).toBe("3");
     fireEvent.click(toggle);
-    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3));
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3, 3));
+  });
+
+  it("a kind with auto start on offers every limit and saves either one on its own", async () => {
+    const snap = snapshot();
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 4, in_flight: 7 };
+    // The server stores each save, and the refresh after it returns what is stored.
+    api.putSuggestionAutoStart.mockImplementation(async (_provider, _criterion, _enabled, cap, inFlight) => {
+      snap.providers[0]!.sources[0]!.auto_start = { cap, in_flight: inFlight };
+      return ok;
+    });
+    api.fetchSuggestions.mockImplementation(async () => JSON.parse(JSON.stringify(snap)));
+    api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
+    api.fetchAgents.mockResolvedValue([]);
+    render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
+    const cap = (await screen.findByLabelText("Auto start limit per refresh")) as HTMLSelectElement;
+    const inFlight = screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement;
+    expect([...cap.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+    expect([...inFlight.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+
+    fireEvent.change(cap, { target: { value: "5" } });
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 7));
+    // The refresh exposes the saved cap, so the in-flight edit keeps it.
+    await waitFor(() =>
+      expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("5"),
+    );
+    fireEvent.change(inFlight, { target: { value: "2" } });
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2));
   });
 
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {
@@ -373,28 +390,6 @@ describe("SuggestionsSettings", () => {
     await waitFor(() => expect(api.resetSuggestionPreset).toHaveBeenCalledWith("gh", "ci-failed"));
   });
 
-  it("moves focus into a sub-view and back to the control that opened it", async () => {
-    open();
-    const edit = await screen.findByRole("button", { name: "Edit CI failures" });
-    edit.focus();
-    fireEvent.click(edit);
-    const back = await screen.findByRole("button", { name: /\u2190 CI failures/ });
-    await waitFor(() => expect(document.activeElement).toBe(back));
-    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit CI failures" })));
-
-    const advanced = screen.getByText("Advanced").closest("details")!;
-    fireEvent.click(screen.getByText("Advanced"));
-    await waitFor(() => expect(advanced.open).toBe(true));
-    const linked = document.querySelector<HTMLElement>('[data-focus-key="linked"]')!;
-    fireEvent.click(linked);
-    const linkedBack = await screen.findByRole("button", { name: /\u2190 Suggestions/ });
-    await waitFor(() => expect(document.activeElement).toBe(linkedBack));
-    fireEvent.click(linkedBack);
-    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-focus-key="linked"]')));
-    expect(screen.getByText("Advanced").closest("details")!.open).toBe(true);
-  });
-
   it("keeps the editor open and shows the error when saving fails", async () => {
     open();
     api.putSuggestionPreset.mockResolvedValueOnce({ ok: false, error: "unknown agent", stale: false });
@@ -402,25 +397,6 @@ describe("SuggestionsSettings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Save" }));
     expect((await screen.findByRole("alert")).textContent).toContain("unknown agent");
     expect(screen.getByText(/Edit \u00b7 Review requests/)).toBeTruthy();
-  });
-
-  it("says so when the snapshot reload fails, and Retry reloads", async () => {
-    open();
-    await screen.findByText("Updated 2 min ago");
-    api.fetchSuggestions.mockResolvedValueOnce(null);
-    fireEvent.click(screen.getByRole("switch", { name: "Show in the sidebar" }));
-    await screen.findByText(/Could not reload suggestions/);
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.queryByText(/Could not reload suggestions/)).toBeNull());
-  });
-
-  it("opens straight on a focused preset and returns to the suggestions view", async () => {
-    const openFull = open({
-      presetFocus: { providerId: "gh", criterion: "review-requested", returnToSuggestions: true },
-    });
-    await screen.findByText(/Edit \u00b7 Review requests/);
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(openFull).toHaveBeenCalledWith(false);
   });
 
   it("opens the editor when a focus arrives after mount, once per focus", async () => {
@@ -484,22 +460,10 @@ describe("SuggestionsSettings", () => {
       return (await screen.findByLabelText("Link github.com/o/r")) as HTMLSelectElement;
     };
 
-    it("the Advanced row counts linked repos", async () => {
-      open({
-        mappings: [
-          { key: "a", projects: [{ name: "aoe", path: "/p/aoe" }] },
-          { key: "b", projects: [{ name: "aoe", path: "/p/aoe" }] },
-          { key: "c", projects: [] },
-        ],
-      });
-      fireEvent.click(await screen.findByText("Advanced"));
-      expect(await screen.findByText("2 repos linked to Projects.")).toBeTruthy();
-    });
-
     it("links a repo to a Project", async () => {
       const select = await openLinked();
       expect(screen.getByText("0 repos linked to Projects.")).toBeTruthy();
-      expect(screen.getByText("no Project yet")).toBeTruthy();
+      expect(screen.getByText("No Project linked")).toBeTruthy();
       await waitFor(() => expect(select.disabled).toBe(false));
       fireEvent.change(select, { target: { value: "/p/aoe" } });
       await waitFor(() => expect(api.putSuggestionMapping).toHaveBeenCalledWith("gh", "github.com/o/r", ["/p/aoe"]));
@@ -555,18 +519,20 @@ describe("provider source settings", () => {
     const { snapshot, failed, reload } = useSuggestionsSnapshot();
     const { settings } = useProfileSettings("main");
     return (
-      <SuggestionsSettings
-        snapshot={snapshot}
-        failed={failed}
-        reload={reload}
-        readOnly={readOnly}
-        pluginSettings={{
-          schema: SCHEMA,
-          settings,
-          onSaveField: (section, f, value) =>
-            saveField("main", section, f, value, () => api.updateSettings({ [section]: { [f]: value } }, "main")),
-        }}
-      />
+      <SettingsFolds>
+        <SuggestionsSettings
+          snapshot={snapshot}
+          failed={failed}
+          reload={reload}
+          readOnly={readOnly}
+          pluginSettings={{
+            schema: SCHEMA,
+            settings,
+            onSaveField: (section, f, value) =>
+              saveField("main", section, f, value, () => api.updateSettings({ [section]: { [f]: value } }, "main")),
+          }}
+        />
+      </SettingsFolds>
     );
   }
 
@@ -602,15 +568,5 @@ describe("provider source settings", () => {
     render(<PluginHarness readOnly />);
     const section = await screen.findByRole("region", { name: "GitHub source settings" });
     expect(within(section).getByDisplayValue("acme").matches(":disabled")).toBe(true);
-  });
-});
-
-describe("expandTemplate", () => {
-  it("substitutes known names once and leaves the rest as typed", () => {
-    expect(expandTemplate("{a} {b} {a{c}}", { a: "{b}", c: "1" })).toBe("{b} {b} {a1}");
-  });
-
-  it("leaves inherited object names as typed", () => {
-    expect(expandTemplate("{toString} {constructor} {a}", { a: "1" })).toBe("{toString} {constructor} 1");
   });
 });

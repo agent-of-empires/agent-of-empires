@@ -264,7 +264,7 @@ mod tests {
             let resolved = policy
                 .resolve_inside(&inside)
                 .expect("resolves inside root");
-            assert!(resolved.starts_with(&canonical), "{inside:?}");
+            assert_eq!(resolved, canonical.join("file.txt"), "{inside:?}");
         }
         let outside = std::env::temp_dir().join("definitely-not-in-temp-dir-of-test");
         assert!(matches!(

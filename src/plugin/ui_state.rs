@@ -18,15 +18,7 @@ const NOTIFICATION_RING: usize = 200;
 const MAX_TITLE_LEN: usize = 256;
 const MAX_BODY_LEN: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Tone {
-    Neutral,
-    Info,
-    Success,
-    Warn,
-    Danger,
-}
+pub use crate::daemon::Tone;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -37,7 +29,7 @@ pub enum BadgePresentation {
 }
 
 impl BadgePresentation {
-    pub(crate) fn separator_width(self) -> usize {
+    pub fn separator_width(self) -> usize {
         match self {
             Self::Text => 2,
             Self::Glyph => 1,
@@ -137,6 +129,8 @@ struct RowColumnPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tooltip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sort_value: Option<SortValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     filter_values: Vec<String>,
@@ -205,6 +199,9 @@ struct PanePayload {
     icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     footer: Option<PaneFooter>,
+    /// Where a `home-pane`'s title links to; a `pane` has no title of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +285,14 @@ pub struct Notification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiEntry {
     pub plugin_id: String,
+    /// Set by the daemon response; the plugin's manifest name, or its id when
+    /// the plugin is unavailable.
+    #[serde(default, skip_serializing)]
+    pub plugin_name: Option<String>,
+    /// Set by the daemon response: the publisher is active and granted
+    /// `browser_open`, so clients may offer its row links.
+    #[serde(default, skip_serializing)]
+    pub links_openable: bool,
     pub slot: UiSlot,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +306,77 @@ pub struct UiSnapshot {
     pub notifications: Vec<Notification>,
     #[serde(default)]
     pub revisions: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Set by the daemon response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_pages: Vec<TerminalPage>,
+    /// Set by the daemon response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageSummary>,
+}
+
+/// What the TUI reads of a dashboard page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSummary {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    /// The page's plugin answers the command palette's search.
+    #[serde(default)]
+    pub search: bool,
+    /// The worker that answers it now; another start has another name.
+    #[serde(default)]
+    pub search_worker: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// A page with a terminal view, which the TUI lists in a row of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPage {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    pub state: TerminalPageState,
+    /// Set while the view's program runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalPageState {
+    Ready,
+    /// The plugin's worker gave up, or the view's program ended.
+    Stopped,
+    NeedsApproval,
+}
+
+impl TerminalPage {
+    /// The row of the home terminal, which belongs to no plugin.
+    pub fn home_terminal(tmux_session: Option<String>) -> Self {
+        Self {
+            plugin_id: String::new(),
+            id: "terminal".into(),
+            title: "Terminal".into(),
+            state: TerminalPageState::Ready,
+            tmux_session,
+        }
+    }
+
+    pub fn is_home_terminal(&self) -> bool {
+        self.plugin_id.is_empty()
+    }
+}
+
+impl UiSnapshot {
+    /// The count a page's pushed state carries under its reserved `aoe` key, 0 without one.
+    pub fn page_count(&self, page: &TerminalPage) -> u64 {
+        self.entries
+            .iter()
+            .find(|e| e.slot == UiSlot::Page && e.plugin_id == page.plugin_id && e.id == page.id)
+            .and_then(|e| e.payload.get("aoe")?.get("count")?.as_u64())
+            .unwrap_or(0)
+    }
 }
 
 fn push_link(
@@ -513,15 +589,7 @@ impl UiStore {
         session_id: Option<String>,
         target: Option<NotifyTarget>,
     ) -> Result<u64, UiError> {
-        if title.is_empty() {
-            return Err(UiError::BadRequest("notification title is required".into()));
-        }
-        if title.len() > MAX_TITLE_LEN {
-            return Err(UiError::BadRequest("notification title too long".into()));
-        }
-        if body.as_ref().is_some_and(|b| b.len() > MAX_BODY_LEN) {
-            return Err(UiError::BadRequest("notification body too long".into()));
-        }
+        check_notification_text(&title, body.as_deref())?;
         let (href, link) = match target {
             Some(NotifyTarget::Href(href)) => {
                 if !crate::util::is_allowed_href(&href) {
@@ -580,6 +648,8 @@ impl UiStore {
             .iter()
             .map(|(k, payload)| UiEntry {
                 plugin_id: k.plugin_id.clone(),
+                plugin_name: None,
+                links_openable: false,
                 slot: k.slot,
                 id: k.id.clone(),
                 session_id: k.session_id.clone(),
@@ -605,6 +675,8 @@ impl UiStore {
             entries,
             notifications: inner.notifications.iter().cloned().collect(),
             revisions,
+            terminal_pages: Vec::new(),
+            pages: Vec::new(),
         }
     }
 
@@ -730,6 +802,9 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
         UiSlot::Pane | UiSlot::HomePane => {
             let parsed: PanePayload =
                 serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+            if slot == UiSlot::Pane && parsed.href.is_some() {
+                return Err("href is only supported for home panes".into());
+            }
             check_block_depth(parsed.blocks.as_deref())?;
             check_markdown_blocks(parsed.blocks.as_deref().unwrap_or_default())?;
             serde_json::to_value(parsed).map_err(|e| e.to_string())
@@ -757,6 +832,20 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
         UiSlot::Page if raw.is_object() => Ok(raw.clone()),
         UiSlot::Page => Err("page state must be a JSON object".into()),
     }
+}
+
+/// The limits on a notification's text, whichever way it is shown.
+pub(crate) fn check_notification_text(title: &str, body: Option<&str>) -> Result<(), UiError> {
+    if title.is_empty() {
+        return Err(UiError::BadRequest("notification title is required".into()));
+    }
+    if title.len() > MAX_TITLE_LEN {
+        return Err(UiError::BadRequest("notification title too long".into()));
+    }
+    if body.is_some_and(|b| b.len() > MAX_BODY_LEN) {
+        return Err(UiError::BadRequest("notification body too long".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -795,6 +884,8 @@ mod tests {
     fn entry(session_id: &str, payload: Value) -> UiEntry {
         UiEntry {
             plugin_id: "acme.gh".into(),
+            plugin_name: None,
+            links_openable: false,
             slot: UiSlot::DetailBadge,
             id: "pr".into(),
             session_id: Some(session_id.into()),
@@ -820,6 +911,8 @@ mod tests {
             )],
             notifications: vec![],
             revisions: BTreeMap::new(),
+            terminal_pages: Vec::new(),
+            pages: Vec::new(),
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -834,6 +927,8 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "https://example.com/pr/9"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
+            terminal_pages: Vec::new(),
+            pages: Vec::new(),
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -850,6 +945,8 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "file:///etc/passwd"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
+            terminal_pages: Vec::new(),
+            pages: Vec::new(),
         };
         assert!(snap
             .links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1")
@@ -907,6 +1004,27 @@ mod tests {
                 None,
                 json!({"title": "memory", "blocks": [{"kind": "sparkline", "values": [1, 2]}]}),
                 true,
+            ),
+            (
+                "home pane title may link",
+                UiSlot::HomePane,
+                None,
+                json!({"title": "memory", "href": "/plugins/acme.kit/memory"}),
+                true,
+            ),
+            (
+                "home pane href must be a string",
+                UiSlot::HomePane,
+                None,
+                json!({"title": "memory", "href": ["/plugins/acme.kit/memory"]}),
+                false,
+            ),
+            (
+                "session pane title does not link",
+                UiSlot::Pane,
+                Some("s1"),
+                json!({"title": "memory", "href": "/plugins/acme.kit/memory"}),
+                false,
             ),
             (
                 "notification is not a stored slot",
@@ -1020,6 +1138,13 @@ mod tests {
                     {"icon": "git-pull-request-arrow", "tone": "success", "href": "https://x/pr/1", "tooltip": "PR #1"},
                     {"icon": "git-pull-request-draft", "tone": "warn"}
                 ]}),
+                true,
+            ),
+            (
+                "row column accepts an href",
+                UiSlot::RowColumn,
+                Some("s1"),
+                json!({"text": "In Progress", "href": "https://linear.app/issue/1"}),
                 true,
             ),
             (
@@ -1283,71 +1408,6 @@ mod tests {
     }
 
     #[test]
-    fn row_badge_presentations_survive_validation() {
-        let payload = json!({
-            "text": "⇄", "presentation": "glyph",
-            "items": [
-                {"text": "✓", "presentation": "glyph"},
-                {"text": "Open", "presentation": "text"},
-                {"text": "Default"}
-            ]
-        });
-        assert_eq!(
-            validate_payload(UiSlot::RowBadge, &payload).unwrap(),
-            payload
-        );
-        let top = json!({"text": "Open", "presentation": "text"});
-        assert_eq!(validate_payload(UiSlot::RowBadge, &top).unwrap(), top);
-    }
-
-    #[test]
-    fn badges_keep_an_explicitly_empty_items_list() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        set(&s, g, UiSlot::StatusBar, "u", None, json!({"text": "old"})).unwrap();
-        set(&s, g, UiSlot::StatusBar, "u", None, json!({"items": []})).unwrap();
-        set(
-            &s,
-            g,
-            UiSlot::DetailBadge,
-            "d",
-            Some("s1"),
-            json!({"text": "t", "items": []}),
-        )
-        .unwrap();
-        set(
-            &s,
-            g,
-            UiSlot::DetailBadge,
-            "e",
-            Some("s1"),
-            json!({"text": "t"}),
-        )
-        .unwrap();
-        set(
-            &s,
-            g,
-            UiSlot::RowBadge,
-            "r",
-            Some("s1"),
-            json!({"text": "t", "items": []}),
-        )
-        .unwrap();
-        let snap = s.snapshot();
-        let payload = |id: &str| {
-            snap.entries
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.payload.clone())
-                .unwrap()
-        };
-        assert_eq!(payload("u"), json!({"items": []}));
-        assert_eq!(payload("d"), json!({"text": "t", "items": []}));
-        assert_eq!(payload("e"), json!({"text": "t"}));
-        assert_eq!(payload("r"), json!({"text": "t", "items": []}));
-    }
-
-    #[test]
     fn stale_generation_rejected_and_clear_is_generation_guarded() {
         let s = store();
         let g1 = s.begin_generation("acme.kit");
@@ -1363,39 +1423,6 @@ mod tests {
         set(&s, g2, UiSlot::Card, "c3", None, json!({"title": "new"})).unwrap();
         assert!(s.clear_plugin("acme.kit", g2));
         assert_eq!(s.snapshot().entries.len(), 0);
-    }
-
-    #[test]
-    fn notifications_survive_clear_and_carry_monotonic_seq() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        set(&s, g, UiSlot::StatusBar, "x", None, json!({"text": "hi"})).unwrap();
-        let seq1 = s
-            .notify(
-                "acme.kit",
-                Tone::Danger,
-                "Build failed".into(),
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let seq2 = s
-            .notify(
-                "acme.kit",
-                Tone::Info,
-                "Done".into(),
-                Some("see log".into()),
-                Some("s1".into()),
-                None,
-            )
-            .unwrap();
-        assert!(seq2 > seq1);
-        s.clear_plugin("acme.kit", g);
-        let snap = s.snapshot();
-        assert_eq!(snap.entries.len(), 0);
-        assert_eq!(snap.notifications.len(), 2);
-        assert_eq!(snap.notifications[1].session_id.as_deref(), Some("s1"));
     }
 
     #[test]
@@ -1430,84 +1457,5 @@ mod tests {
                 assert!(matches!(result, Err(UiError::BadRequest(_))), "{href}");
             }
         }
-    }
-
-    #[test]
-    fn quotas_bound_each_scope_and_each_plugin() {
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        let badge = |id: &str, session: &str| {
-            set(
-                &s,
-                g,
-                UiSlot::RowBadge,
-                id,
-                Some(session),
-                json!({"text": "x"}),
-            )
-        };
-
-        for i in 0..MAX_ENTRIES_PER_SCOPE {
-            badge(&format!("b{i}"), "s1").unwrap();
-        }
-        assert_eq!(badge("overflow", "s1"), Err(UiError::QuotaExceeded));
-        badge("b0", "s2").expect("another scope has its own budget");
-        badge("b0", "s1").expect("rewriting an existing key is not a new entry");
-
-        s.remove("acme.kit", g, UiSlot::RowBadge, "b0", Some("s1"))
-            .unwrap();
-        badge("replacement", "s1").expect("removing an entry frees its scope slot");
-
-        // The per-plugin backstop bounds fabricated scopes.
-        let s = store();
-        let g = s.begin_generation("acme.kit");
-        let badge = |session: &str| {
-            set(
-                &s,
-                g,
-                UiSlot::RowBadge,
-                "b",
-                Some(session),
-                json!({"text": "x"}),
-            )
-        };
-        for i in 0..MAX_ENTRIES_PER_PLUGIN {
-            badge(&format!("s{i}")).unwrap();
-        }
-        assert_eq!(badge("overflow"), Err(UiError::QuotaExceeded));
-    }
-
-    #[test]
-    fn revision_bumps_per_scope_on_mutation_and_surfaces_in_snapshot() {
-        let s = store();
-        assert_eq!(s.revision("acme.kit", None), 0);
-        let g = s.begin_generation("acme.kit");
-
-        set(&s, g, UiSlot::Card, "c0", None, json!({"title": "x"})).unwrap();
-        assert_eq!(s.revision("acme.kit", None), 1);
-
-        set(&s, g, UiSlot::Card, "c0", None, json!({"title": "x"})).unwrap();
-        assert_eq!(s.revision("acme.kit", None), 2);
-
-        s.remove("acme.kit", g, UiSlot::Card, "c0", None).unwrap();
-        assert_eq!(s.revision("acme.kit", None), 3);
-        s.remove("acme.kit", g, UiSlot::Card, "gone", None).unwrap();
-        assert_eq!(s.revision("acme.kit", None), 3);
-
-        let snap = s.snapshot();
-        assert_eq!(
-            snap.revisions.get("acme.kit").and_then(|m| m.get("")),
-            Some(&3)
-        );
-        assert_eq!(snap.revisions.get("other.kit"), None);
-
-        set(&s, g, UiSlot::Pane, "p", Some("s1"), json!({"title": "a"})).unwrap();
-        assert_eq!(s.revision("acme.kit", Some("s1")), 1);
-        assert_eq!(s.revision("acme.kit", Some("s2")), 0);
-        set(&s, g, UiSlot::Pane, "p", Some("s2"), json!({"title": "b"})).unwrap();
-        assert_eq!(s.revision("acme.kit", Some("s1")), 1);
-        s.clear_plugin("acme.kit", g);
-        assert_eq!(s.revision("acme.kit", Some("s1")), 2);
-        assert_eq!(s.revision("acme.kit", Some("s2")), 2);
     }
 }

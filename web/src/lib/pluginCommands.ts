@@ -61,8 +61,9 @@ export function resolveCommandLinks(
       const item = raw as Record<string, unknown>;
       push(item.href, item.tooltip ?? item.text);
     }
+  } else {
+    push(entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
   }
-  if (links.length === 0) push(entry.payload.href, entry.payload.tooltip ?? entry.payload.text);
   return links;
 }
 

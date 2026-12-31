@@ -1,5 +1,5 @@
 import { HIDDEN_INPUT_SENTINEL, stepHiddenInput } from "./hiddenInputDiff";
-import { traceSent } from "./inputTrace";
+import { traceReset, traceSent } from "./inputTrace";
 
 /** A synced state diff, a line break, or a paste, as the hidden inputs report them to the terminal. */
 export type MobileKeyboardProxyInput =
@@ -17,11 +17,15 @@ let pending: MobileKeyboardProxyInput[] = [];
 
 /** What each hidden input's pane is believed to hold from it, sentinel included. */
 const baselines = new WeakMap<HTMLTextAreaElement, string>();
+const composing = new WeakSet<HTMLTextAreaElement>();
+/** Inputs whose reset waits for their composition to be sent. */
+const resetAfterComposition = new WeakSet<HTMLTextAreaElement>();
 
 /** Drops the textarea's tracked text; the pane keeps it, but later edits no longer rewrite it. */
 export function resetHiddenInput(ta: HTMLTextAreaElement) {
   ta.value = HIDDEN_INPUT_SENTINEL;
   baselines.set(ta, HIDDEN_INPUT_SENTINEL);
+  traceReset(ta);
 }
 
 /** Sends the textarea's change since the last sync. */
@@ -33,7 +37,7 @@ function syncHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, label: stri
   }
   baselines.set(ta, ta.value);
   if (step.deleted === 0 && !step.inserted) return;
-  traceSent(label, step.deleted, step.inserted);
+  traceSent(ta, label, step.deleted, step.inserted);
   if (!deliver({ inputType: "edit", deleted: step.deleted, data: step.inserted })) resetHiddenInput(ta);
 }
 
@@ -44,7 +48,12 @@ function syncHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, label: stri
  */
 export function bindHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, label: string): () => void {
   if (!baselines.has(ta)) resetHiddenInput(ta);
-  let composing = false;
+  // A rebind keeps the element's composition state. One that ended while unbound (a blur ends it) is over, so its
+  // reset runs now.
+  if (composing.has(ta) && document.activeElement !== ta) {
+    composing.delete(ta);
+    if (resetAfterComposition.delete(ta)) resetHiddenInput(ta);
+  }
   const sync = () => syncHiddenInput(ta, deliver, label);
   const onBeforeInput = (ev: InputEvent) => {
     switch (ev.inputType) {
@@ -62,7 +71,7 @@ export function bindHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, labe
     }
   };
   const onInput = (ev: Event) => {
-    if (!composing && !(ev as InputEvent).isComposing) sync();
+    if (!composing.has(ta) && !(ev as InputEvent).isComposing) sync();
   };
   // The pane cursor stays at the end of the tracked text, so a caret moved away (the iOS spacebar trackpad)
   // returns there before the next key edits. Edits landing elsewhere still diff correctly, by retyping the tail.
@@ -70,15 +79,16 @@ export function bindHiddenInput(ta: HTMLTextAreaElement, deliver: Receiver, labe
   const onKeyDown = (ev: KeyboardEvent) => {
     const end = ta.value.length;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (composing || ev.isComposing || ta.selectionStart !== ta.selectionEnd || ta.selectionEnd === end) return;
+    if (composing.has(ta) || ev.isComposing || ta.selectionStart !== ta.selectionEnd || ta.selectionEnd === end) return;
     ta.setSelectionRange(end, end);
   };
   const onCompositionStart = () => {
-    composing = true;
+    composing.add(ta);
   };
   const onCompositionEnd = () => {
-    composing = false;
+    composing.delete(ta);
     sync();
+    if (resetAfterComposition.delete(ta)) resetHiddenInput(ta);
   };
   const listeners: [string, EventListener][] = [
     ["beforeinput", onBeforeInput as EventListener],
@@ -128,4 +138,14 @@ export function invalidateRetainedImeContext(target?: HTMLTextAreaElement | null
   if (target) resetHiddenInput(target);
   const proxy = document.querySelector<HTMLTextAreaElement>(PROXY_SELECTOR);
   if (proxy) resetHiddenInput(proxy);
+}
+
+/** As `invalidateRetainedImeContext`, but an input mid-composition is reset only after its composition is sent. */
+export function invalidateRetainedImeContextWhenIdle(target?: HTMLTextAreaElement | null) {
+  const proxy = document.querySelector<HTMLTextAreaElement>(PROXY_SELECTOR);
+  for (const ta of [target, proxy]) {
+    if (!ta) continue;
+    if (composing.has(ta)) resetAfterComposition.add(ta);
+    else resetHiddenInput(ta);
+  }
 }

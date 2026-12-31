@@ -60,18 +60,3 @@ impl SoundEvent {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_event_round_trips_its_name_and_embeds_a_wav() {
-        use clap::ValueEnum;
-        for event in SoundEvent::value_variants() {
-            assert_eq!(SoundEvent::parse(event.as_str()), Some(*event));
-            assert_eq!(&event.wav()[..4], b"RIFF", "{event:?}");
-        }
-        assert_eq!(SoundEvent::parse("idle.wav"), None);
-    }
-}

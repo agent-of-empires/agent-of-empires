@@ -85,31 +85,9 @@ impl HomeView {
         }
     }
 
-    /// Resolve the effective `SessionConfig` for an existing session row, honoring
-    /// per-profile overrides: it reads the instance's `source_profile`, since the view's
-    /// active profile may have moved on, falling back to `config_profile()` when the row
-    /// records none. Structured agent panes bypass attach/click settings; their auxiliary
-    /// terminal and tool panes honor the same per-profile settings as terminal agents.
-    pub(super) fn resolve_session_config_for(
-        &self,
-        session_id: &str,
-    ) -> Option<crate::session::SessionConfig> {
-        let inst = self.get_instance(session_id)?;
-        if inst.is_structured() && matches!(self.view_mode, ViewMode::Structured) {
-            return None;
-        }
-        let profile = if inst.source_profile.is_empty() {
-            self.config_profile()
-        } else {
-            inst.source_profile.clone()
-        };
-        Some(crate::session::resolve_config_or_warn(&profile).session)
-    }
-
     /// Whether renaming this session should also move its worktree directory leaf, per the
     /// resolved `session.tie_workdir_to_name`. True only for aoe-managed worktree sessions.
-    /// Unlike `resolve_session_config_for` it does not bypass structured sessions: the
-    /// directory tie is orthogonal to the view. See #1927.
+    /// See #1927.
     pub(in crate::tui) fn tie_workdir_applies_for(&self, session_id: &str) -> bool {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
@@ -123,40 +101,5 @@ impl HomeView {
             .session
             .tie_workdir_to_name;
         inst.tie_workdir_applies(tie)
-    }
-
-    /// Resolve `click_action` for a single click on an existing row in Structured view. See
-    /// `resolve_session_config_for` for the rules; the caller treats `None` as falling
-    /// through to the live-send path, which `start_live_send` short-circuits anyway.
-    pub(in crate::tui) fn click_action(
-        &self,
-        session_id: &str,
-    ) -> Option<crate::session::ClickAction> {
-        self.resolve_session_config_for(session_id)
-            .map(|s| s.click_action)
-    }
-
-    /// Resolve `default_attach_mode` for activating an existing row in Structured view. See
-    /// `resolve_session_config_for` for the rules; callers short-circuit to the
-    /// structured-specific activation path before consulting it.
-    pub(in crate::tui) fn default_attach_mode(
-        &self,
-        session_id: &str,
-    ) -> Option<crate::session::AttachMode> {
-        self.resolve_session_config_for(session_id)
-            .map(|s| s.default_attach_mode)
-    }
-    /// Resolve the attach mode for a newly created terminal-mode session. `MatchDefault`
-    /// reuses the setting that activates existing rows.
-    pub(in crate::tui) fn new_session_attach_mode(
-        &self,
-        session_id: &str,
-    ) -> Option<crate::session::AttachMode> {
-        self.resolve_session_config_for(session_id)
-            .map(|s| match s.new_session_mode {
-                crate::session::NewSessionMode::MatchDefault => s.default_attach_mode,
-                crate::session::NewSessionMode::Tmux => crate::session::AttachMode::Tmux,
-                crate::session::NewSessionMode::LiveSend => crate::session::AttachMode::LiveSend,
-            })
     }
 }

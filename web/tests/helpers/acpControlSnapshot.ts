@@ -36,7 +36,16 @@ export function currentControlSnapshot(
       cancelling: !unavailable && state.cancelling,
       compacting: !unavailable && state.compacting,
       session_notices: state.sessionNotices,
-      background_tasks: state.backgroundTasks,
+      prompt_failed: state.promptFailed,
+      background_tasks: state.backgroundTasks.map((task) => ({
+        task_id: task.taskId,
+        command: task.command,
+        status: task.status,
+        exit_code: task.exitCode,
+        started_at: task.startedAt,
+        ended_at: task.endedAt,
+        workflow: task.workflow,
+      })),
       workflow_runs: Object.entries(state.workflowRuns).map(([toolCallId, run]) => ({
         task_id: run.taskId,
         tool_call_id: toolCallId,

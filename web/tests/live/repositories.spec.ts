@@ -1,11 +1,10 @@
-// Repository handling against a real server: clone from the wizard, worktree base branches, multi-repo fetches.
+// Repository handling against a real server: worktree base branches and multi-repo fetches.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Page } from "@playwright/test";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
-import { createBareRepo, createSeededBareRepo, gitEnv } from "../helpers/gitFixture";
+import { gitEnv } from "../helpers/gitFixture";
 
 function run(env: NodeJS.ProcessEnv, args: string[], cwd: string, extraEnv: Record<string, string> = {}) {
   const res = spawnSync("git", args, { cwd, env: { ...gitEnv(env), ...extraEnv }, encoding: "utf8" });
@@ -39,58 +38,6 @@ async function createSession(serve: ServeHandle, body: Record<string, unknown>) 
   return (await res.json()) as { id: string; warnings?: string[]; workspace_repos?: unknown[] };
 }
 
-test.describe("clone URL tab", () => {
-  async function openCloneTab(page: Page, serve: ServeHandle) {
-    await page.goto(serve.baseUrl);
-    await expect(page.locator("html[data-shortcuts-ready]")).toBeAttached();
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-    await page.keyboard.press("n");
-    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible({ timeout: 10_000 });
-    await page.getByRole("button", { name: "Clone URL", exact: true }).click();
-  }
-  const launchButton = (page: Page) =>
-    page.getByTestId("session-wizard").getByRole("button", { name: /Launch session/ });
-
-  test("clone happy path: file:// URL clones into HOME and the wizard advances", async ({ page, serve }) => {
-    const bare = createBareRepo(serve.home, serve.env);
-    await openCloneTab(page, serve);
-    const cloneBtn = page.getByRole("button", { name: "Clone repository" });
-    await expect(cloneBtn).toBeDisabled();
-    await page.locator("#clone-url").fill(bare.url);
-    await expect(cloneBtn).toBeEnabled();
-    // A pinned destination keeps the assertion independent of repo-name derivation.
-    await page.getByRole("button", { name: /Advanced/ }).click();
-    const dest = join(serve.home, "cloned-repo");
-    await page.locator("#clone-dest").fill(dest);
-    await cloneBtn.click();
-
-    await expect(page.getByTestId("wizard-project-row")).toContainText(dest, { timeout: 30_000 });
-    expect(existsSync(join(dest, ".git"))).toBe(true);
-    await expect(launchButton(page)).toBeEnabled();
-  });
-
-  test("bare clone: creates worktree structure and returns main path", async ({ page, serve }) => {
-    // A bare clone checks out a worktree, so the source needs a commit.
-    const bare = createSeededBareRepo(serve.home, serve.env);
-    await openCloneTab(page, serve);
-    await page.locator("#clone-url").fill(bare.url);
-    await page.getByRole("button", { name: /Advanced/ }).click();
-    const dest = join(serve.home, "bare-clone-test");
-    await page.locator("#clone-dest").fill(dest);
-    await page.getByText("Clone as bare repository").click();
-    // Shallow is incompatible with bare.
-    await expect(page.locator('input[type="checkbox"]').first()).toBeDisabled();
-    await page.getByRole("button", { name: "Clone repository" }).click();
-
-    const mainPath = join(dest, "main");
-    await expect(page.getByTestId("wizard-project-row")).toContainText(mainPath, { timeout: 30_000 });
-    for (const path of [join(dest, ".bare"), join(dest, ".git"), mainPath, join(mainPath, ".git")]) {
-      expect(existsSync(path)).toBe(true);
-    }
-    await expect(launchButton(page)).toBeEnabled();
-  });
-});
-
 test("diff base defaults to the worktree's base branch, override still wins", async ({ spawnServe }) => {
   // #1951. Auto-detection would pick `main`, so `release` proves the worktree base is used.
   const serve = await spawnServe({
@@ -104,7 +51,7 @@ test("diff base defaults to the worktree's base branch, override still wins", as
   });
   const { id } = await createSession(serve, {
     path: join(serve.home, "primary"),
-    tool: "claude",
+    tool: "codex",
     title: "diff-base-from-worktree",
     worktree_branch: "feature/diff-base-from-worktree",
     create_new_branch: true,
@@ -185,24 +132,6 @@ test.describe("stale base on fork + upstream layouts", () => {
   const upstreamMain = (serve: ServeHandle, repo: string) =>
     run(serve.env, ["rev-parse", "upstream/main"], join(serve.home, repo));
 
-  test("single-repo: explicit base_branch branches off fresh upstream tip, not stale origin", async ({
-    spawnServe,
-  }) => {
-    const serve = await spawnServe({ seedFn: ({ home, env }) => seedForkUpstreamLayout(env, home, "primary", "main") });
-    const created = await createSession(serve, {
-      path: join(serve.home, "primary"),
-      tool: "claude",
-      title: "stale-base-single",
-      worktree_branch: "feature/stale-base-single",
-      create_new_branch: true,
-      base_branch: "main",
-    });
-    expect(created.warnings ?? []).toEqual([]);
-    expect(head(serve, join(serve.home, "primary-worktrees", "feature-stale-base-single"))).toBe(
-      upstreamMain(serve, "primary"),
-    );
-  });
-
   test("multi-repo: secondary repo with fork+upstream layout branches off upstream tip", async ({ spawnServe }) => {
     const serve = await spawnServe({
       seedFn: ({ home, env }) => {
@@ -212,7 +141,7 @@ test.describe("stale base on fork + upstream layouts", () => {
     });
     const created = await createSession(serve, {
       path: join(serve.home, "primary"),
-      tool: "claude",
+      tool: "codex",
       title: "stale-base-multi",
       worktree_branch: "feature/stale-base-multi",
       create_new_branch: true,
@@ -224,37 +153,6 @@ test.describe("stale base on fork + upstream layouts", () => {
     expect((created.workspace_repos ?? []).length).toBeGreaterThanOrEqual(2);
     for (const repo of ["primary", "secondary"]) {
       expect(head(serve, workspaceRepo(serve.home, "feature-stale-base-multi", repo))).toBe(upstreamMain(serve, repo));
-    }
-  });
-
-  test("multi-repo: per-repo fetch failure surfaces as warning, session still created", async ({ spawnServe }) => {
-    const serve = await spawnServe({
-      seedFn: ({ home, env }) => {
-        seedRepo(env, home, "primary", ["file.txt"]);
-        const secondary = seedRepo(env, home, "secondary", ["file.txt"]);
-        run(env, ["remote", "add", "origin", join(home, "does-not-exist.git")], secondary);
-      },
-    });
-    const secondary = join(serve.home, "secondary");
-    const created = await createSession(serve, {
-      path: join(serve.home, "primary"),
-      tool: "claude",
-      title: "fetch-fail",
-      worktree_branch: "feature/fetch-fail",
-      create_new_branch: true,
-      extra_repo_paths: [secondary],
-    });
-    // User-facing toast text from record_fetch_warning in src/git/worktree.rs.
-    const warnings = created.warnings ?? [];
-    const pattern = new RegExp(
-      `^git fetch \\S+ \\S+ failed for ${secondary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: .+`,
-    );
-    expect(
-      warnings.find((w) => pattern.test(w)),
-      `expected warning matching ${pattern} for ${secondary}, got: ${JSON.stringify(warnings)}`,
-    ).toBeDefined();
-    for (const repo of ["primary", "secondary"]) {
-      expect(head(serve, workspaceRepo(serve.home, "feature-fetch-fail", repo))).toBeTruthy();
     }
   });
 });

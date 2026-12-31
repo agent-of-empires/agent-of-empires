@@ -144,6 +144,7 @@ aoe status -q   # just the waiting count (for scripting)
 {
   "id": "a1b2c3d4-...",
   "title": "my feature",
+  "default_name": false,
   "path": "/home/user/project",
   "group": "backend",
   "tool": "claude",
@@ -153,6 +154,8 @@ aoe status -q   # just the waiting count (for scripting)
   "profile": "default"
 }
 ```
+
+`default_name` says whether the session still carries its auto-generated civilization name.
 
 `parent_session_id` is included only for sub-sessions. `state` is `live`, `archived`, or `trashed`, the same vocabulary `aoe list --json` uses; `trashed_at` and `archived_at` are set independently, and trashing deliberately leaves `archived_at` alone, so a session archived and then trashed carries both keys and reports `trashed`. Neither timestamp is durable, and they do not clear alike: `archived_at` is cleared by `aoe session unarchive` and by `aoe session pin`; `aoe session restart` leaves it alone. `aoe send` is refused on an archived session until `aoe session unarchive`. `trashed_at` is cleared only by `aoe session restore`. Read the current `state` rather than caching a timestamp; `status` is the pane's live status and does not carry it, since an archived session can still be running.
 

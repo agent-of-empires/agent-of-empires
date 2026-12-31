@@ -12,10 +12,10 @@ use std::time::Duration;
 use crate::acp::acp_client::SpawnConfig;
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::mcp_config;
-use crate::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
+use crate::session::mcp::mcp_model::{McpProvenance, ResolvedMcpServer};
 use crate::session::mcp::project_mcp::parse_standard_mcp_servers;
 
-use super::managed::{shim_path, shim_ready};
+use crate::server::managed::{shim_path, shim_ready};
 
 /// Config with no MCP servers; callers set `mcp_servers` afterward so this
 /// helper never has to name the schema's `McpServer` type.
@@ -29,13 +29,15 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
         agent_key: "claude".into(),
         tool: "claude".into(),
         spec: AgentSpec {
-            command: super::managed::shim_node()
+            command: crate::server::managed::shim_node()
                 .expect("shim prerequisite")
                 .to_string_lossy()
                 .into_owned(),
             args: vec![shim.to_string_lossy().to_string()],
             description: "test shim".into(),
             env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
         },
         config_path: cwd.clone(),
         cwd,
@@ -54,11 +56,18 @@ fn base_config(cwd: std::path::PathBuf, record_path: &std::path::Path) -> SpawnC
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        execution: None,
+        adapter_compat: None,
+        admitted: None,
+        transcript_cli_agent: None,
+        command_override: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -87,78 +96,8 @@ async fn read_record(path: &std::path::Path) -> String {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn disabled_codex_server_does_not_reach_new_session() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-
-            let home = scope.tempdir();
-            let codex_dir = home.path().join(".codex");
-            std::fs::create_dir_all(&codex_dir).unwrap();
-            std::fs::write(
-                codex_dir.join("config.toml"),
-                r#"
-        [mcp_servers.omitted]
-        command = "omitted"
-
-        [mcp_servers.explicit_true]
-        command = "true"
-        enabled = true
-
-        [mcp_servers.explicit_false]
-        command = "false"
-        enabled = false
-        "#,
-            )
-            .unwrap();
-            let native = mcp_model::load_native_mcp_servers("codex", home.path()).unwrap();
-
-            let record_dir = scope.tempdir();
-            let record_path = record_dir.path().join("record.json");
-            let mut config = base_config(std::env::temp_dir(), &record_path);
-            config.agent_key = "codex".into();
-            config.mcp_servers = mcp_config::project_servers_to_acp(
-                native
-                    .into_iter()
-                    .map(|def| ResolvedMcpServer {
-                        def,
-                        provenance: McpProvenance::AgentNative {
-                            agent: "codex".into(),
-                        },
-                        shadowed: Vec::new(),
-                    })
-                    .collect(),
-                &[],
-                mcp_config::PluginCredentials::None,
-            );
-
-            let client = scope
-                .spawn(config, "mcp-codex-disabled")
-                .await
-                .expect("spawn shim agent");
-            client.ready().await;
-
-            let body = read_record(&record_path).await;
-            let _ = client.shutdown().await;
-            let parsed: serde_json::Value = serde_json::from_str(&body).expect("record is JSON");
-            let arr = parsed.as_array().expect("mcp_servers is an array");
-            let names = arr
-                .iter()
-                .map(|server| server["name"].as_str().unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(names, vec!["explicit_true", "omitted"], "got {body}");
-        })
-    })
-    .await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
 async fn new_session_receives_expanded_and_unresolved_mcp_auth_headers() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");

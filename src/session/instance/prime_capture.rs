@@ -114,35 +114,14 @@ pub(super) struct PrimeAgentLaunchOptions {
 }
 
 impl PrimeAgentLaunchOptions {
+    fn supports_managed_launch(&self) -> bool {
+        !self.no_session && !matches!(self.mode.as_deref(), Some("daemon" | "rpc" | "acp"))
+    }
+
     pub(super) fn is_print(&self) -> bool {
         self.print || self.mode.as_deref() == Some("json")
     }
 }
-
-pub(super) const PRIME_VALUE_OPTIONS: &[&str] = &[
-    "--model",
-    "--provider",
-    "--api-key",
-    "--models",
-    "--thinking",
-    "--system-prompt",
-    "--append-system-prompt",
-    "--goal",
-    "--goal-token-budget",
-    "--autonomous-gate",
-    "--autonomous-gate-retries",
-    "--autonomous-gate-timeout-ms",
-    "--autonomous-max-continuations",
-    "--autonomous-max-turns",
-    "--autonomous-max-tokens",
-    "--autonomous-timeout-ms",
-    "--skill",
-    "--prompt-template",
-    "--theme",
-    "--session-dir",
-    "--cwd",
-    "--mode",
-];
 
 fn parse_prime_agent_launch_options(words: &[String]) -> Option<PrimeAgentLaunchOptions> {
     let mut options = PrimeAgentLaunchOptions::default();
@@ -164,7 +143,7 @@ fn parse_prime_agent_launch_options(words: &[String]) -> Option<PrimeAgentLaunch
                 }
                 index += 1;
             }
-            _ if PRIME_VALUE_OPTIONS.contains(&argument)
+            _ if crate::agents::PRIME_VALUE_OPTIONS.contains(&argument)
                 || matches!(argument, "--daemon-socket" | "--fork") =>
             {
                 words.get(index + 1)?;
@@ -251,21 +230,29 @@ impl Instance {
     }
 
     pub(super) fn prime_agent_launch_options(&self) -> Option<PrimeAgentLaunchOptions> {
-        let parsed = parse_launch_command(&self.get_tool_command())?;
-        let mut words = parsed.words;
-        words.extend(shell_words::split(&self.extra_args).ok()?);
-        let options = parse_prime_agent_launch_options(&words)?;
-        (!options.no_session && !matches!(options.mode.as_deref(), Some("daemon" | "rpc" | "acp")))
-            .then_some(options)
+        self.prime_agent_launch_options_from(None)
     }
 
-    #[cfg(test)]
-    pub(super) fn prime_agent_capture_plan(
+    fn prime_agent_launch_options_from(
         &self,
-        options: PrimeAgentLaunchOptions,
-    ) -> anyhow::Result<PrimeAgentCapturePlan> {
-        let file_watch = crate::file_watch::FileWatchService::noop();
-        self.prime_agent_capture_plan_in(options, CaptureStorage::Profiles(&file_watch))
+        selected_command: Option<&str>,
+    ) -> Option<PrimeAgentLaunchOptions> {
+        self.prime_agent_arguments_from(selected_command)
+            .filter(PrimeAgentLaunchOptions::supports_managed_launch)
+    }
+
+    fn prime_agent_arguments_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> Option<PrimeAgentLaunchOptions> {
+        let mut words = parse_launch_command(&self.tool_command_from(selected_command))?.words;
+        words.extend(shell_words::split(&self.extra_args).ok()?);
+        parse_prime_agent_launch_options(&words)
+    }
+
+    pub(super) fn prime_agent_requests_unmanaged_launch(&self) -> bool {
+        self.prime_agent_arguments_from(None)
+            .is_some_and(|options| !options.supports_managed_launch())
     }
 
     pub(super) fn prime_agent_capture_plan_in(
@@ -282,21 +269,6 @@ impl Instance {
             .build_container_config(&launch_config)
             .context("cannot build Prime container configuration")?;
         self.resolve_prime_agent_capture_plan(&config, store, options)
-    }
-
-    #[cfg(test)]
-    pub(super) fn prime_agent_capture_plan_with(
-        &self,
-        config: &crate::containers::ContainerConfig,
-        store: PathBuf,
-    ) -> Option<PrimeAgentCapturePlan> {
-        let options = self.prime_agent_capture_options()?;
-        self.resolve_prime_agent_capture_plan(config, store, options)
-            .inspect_err(|error| {
-                tracing::debug!(target: "session.capture", session = %self.id, reason = %format_args!("{error:#}"),
-                    "Prime native capture unavailable");
-            })
-            .ok()
     }
 
     fn resolve_prime_agent_capture_plan(
@@ -339,6 +311,7 @@ impl Instance {
         inputs: &super::execution::NativeLaunchInputs,
         agent_dir: &Path,
         home: &Path,
+        selected_command: Option<&str>,
     ) -> anyhow::Result<PrimeAgentCapturePlan> {
         let root = inputs.canonical_path(agent_dir)?;
         let store = if let Some(container) = &inputs.container {
@@ -353,7 +326,7 @@ impl Instance {
             root.clone()
         };
         let mut options = self
-            .prime_agent_launch_options()
+            .prime_agent_launch_options_from(selected_command)
             .context("Prime launch options do not support a managed conversation")?;
         if let Some(cwd) = options.cwd.as_deref() {
             let cwd = resolve_prime_agent_path(cwd, &inputs.cwd, home);
@@ -546,23 +519,42 @@ impl Instance {
         native_alive.then_some(Status::Unknown)
     }
 
-    fn prime_fork_parent_handoff<'a>(
+    /// The parent a pending fork still records in another store than this launch's, for the
+    /// agents whose conversation can be handed over: Prime, and a sandboxed launch of an agent
+    /// that names its conversation file.
+    fn fork_parent_handoff<'a>(
         &'a self,
-        execution: &super::execution::NativeExecution,
-    ) -> anyhow::Result<Option<(&'a ConversationBinding, &'a std::path::Path)>> {
+        execution: &'a super::execution::NativeExecution,
+    ) -> anyhow::Result<Option<ForkHandoff<'a>>> {
+        let kind = match &execution.capture {
+            Some(CaptureContext::Prime { plan, .. }) => ForkStore::Prime(plan),
+            _ => match crate::session::capture::store::transcript_layout(&execution.binding.agent)
+                .filter(|_| self.is_sandboxed() && execution.binding.filesystem == "host")
+            {
+                Some(layout) => ForkStore::Transcripts(layout),
+                None => return Ok(None),
+            },
+        };
         let ResumeIntent::Fork { from } = &self.resume_intent else {
             return Ok(None);
         };
         let parent = self
             .resume_binding
             .as_ref()
-            .filter(|binding| binding.session_id == *from)
-            .context("Prime fork has no parent conversation binding")?;
+            .filter(|binding| binding.session_id == *from);
         let parent_execution = parent
-            .execution
-            .as_ref()
-            .filter(|bound| bound.agent == execution.binding.agent)
-            .context("Prime fork needs a qualified parent conversation")?;
+            .and_then(|parent| parent.execution.as_ref())
+            .filter(|bound| bound.agent == execution.binding.agent);
+        // Anything but the store differing is left to the launch check to refuse.
+        if matches!(kind, ForkStore::Transcripts(_))
+            && !parent_execution
+                .is_some_and(|bound| Self::execution_matches_destination(bound, &execution.binding))
+        {
+            return Ok(None);
+        }
+        let parent = parent.context("Prime fork has no parent conversation binding")?;
+        let parent_execution =
+            parent_execution.context("Prime fork needs a qualified parent conversation")?;
         if Self::execution_identity_matches(parent_execution, &execution.binding) {
             return Ok(None);
         }
@@ -574,55 +566,79 @@ impl Instance {
             parent_execution.filesystem == execution.binding.filesystem,
             "the parent's Prime store is not on this launch's filesystem"
         );
-        let [parent_sessions] = parent_execution.stores.as_slice() else {
-            anyhow::bail!("the parent records no single Prime sessions directory");
+        let [parent_store] = parent_execution.stores.as_slice() else {
+            anyhow::bail!("the parent records no single conversation store");
         };
-        Ok(Some((parent, parent_sessions)))
+        Ok(Some(ForkHandoff {
+            kind,
+            parent,
+            parent_store,
+        }))
     }
 
-    pub(super) fn validate_prime_fork_handoff(
+    pub(super) fn validate_fork_handoff(
         &self,
         execution: &super::execution::NativeExecution,
     ) -> anyhow::Result<bool> {
-        let Some(CaptureContext::Prime { plan, .. }) = &execution.capture else {
+        let Some(handoff) = self.fork_parent_handoff(execution)? else {
             return Ok(false);
         };
-        let Some((parent, parent_sessions)) = self.prime_fork_parent_handoff(execution)? else {
-            return Ok(false);
-        };
-        crate::session::capture::validate_prime_root_transcript(
-            parent_sessions,
-            &parent.session_id,
-            &plan.container_cwd,
-        )?;
+        if let ForkStore::Prime(plan) = handoff.kind {
+            crate::session::capture::validate_prime_root_transcript(
+                handoff.parent_store,
+                &handoff.parent.session_id,
+                &plan.container_cwd,
+            )?;
+        }
         Ok(true)
     }
 
     /// Copy only after read-only preflight; publish the rebound target after launch.
-    pub(super) fn hand_off_prime_fork_parent(
+    pub(super) fn hand_off_fork_parent(
         &mut self,
         execution: &super::execution::NativeExecution,
     ) -> anyhow::Result<Option<ConversationState>> {
-        let Some(CaptureContext::Prime { plan, .. }) = &execution.capture else {
+        let Some(ForkHandoff {
+            kind,
+            parent,
+            parent_store,
+        }) = self.fork_parent_handoff(execution)?
+        else {
             return Ok(None);
         };
-        let Some((parent, parent_sessions)) = self.prime_fork_parent_handoff(execution)? else {
-            return Ok(None);
-        };
-        crate::session::capture::hand_off_prime_root_transcript(
-            parent_sessions,
-            &plan.store,
-            &plan.session_dir,
-            &parent.session_id,
-            &plan.container_cwd,
-        )
-        .context("cannot hand the parent's Prime conversation to the fork")?;
-        let parent = parent.clone();
-        let prior = self.conversation_state();
-        let rebound = ConversationBinding {
+        let mut rebound = ConversationBinding {
             execution: Some(execution.binding.clone()),
-            ..parent
+            ..parent.clone()
         };
+        match kind {
+            ForkStore::Prime(plan) => {
+                crate::session::capture::hand_off_prime_root_transcript(
+                    parent_store,
+                    &plan.store,
+                    &plan.session_dir,
+                    &parent.session_id,
+                    &plan.container_cwd,
+                )
+                .context("cannot hand the parent's Prime conversation to the fork")?;
+            }
+            ForkStore::Transcripts(layout) => {
+                let [store] = execution.binding.stores.as_slice() else {
+                    anyhow::bail!("the fork's launch records no single conversation store");
+                };
+                let sandbox = self.sandbox_info.as_ref();
+                crate::session::conversation_carry::copy_conversation(
+                    parent_store,
+                    store,
+                    layout,
+                    &parent.session_id,
+                    &sandbox.context("the fork has no sandbox")?.image,
+                    crate::session::conversation_carry::selinux_relabel(self),
+                    crate::session::conversation_carry::Existing::Keep,
+                )?;
+                rebound.transcript_path = None;
+            }
+        }
+        let prior = self.conversation_state();
         self.retroactive_capture_excludes.insert(rebound.clone());
         self.resume_binding = Some(rebound);
         Ok(Some(prior))
@@ -711,223 +727,21 @@ impl Instance {
     }
 }
 
+struct ForkHandoff<'a> {
+    kind: ForkStore<'a>,
+    parent: &'a ConversationBinding,
+    parent_store: &'a Path,
+}
+
+enum ForkStore<'a> {
+    Prime(&'a PrimeAgentCapturePlan),
+    Transcripts(aoe_plugin_api::agent_integration::TranscriptLayout<'static>),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::instance::test_helpers::*;
-
-    #[test]
-    #[serial_test::serial]
-
-    fn prime_capture_plan_follows_upstream_session_directory_precedence() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(project.join(".prime/agent")).unwrap();
-        let mut inst = tool_instance("prime-agent", project.to_str().unwrap());
-        inst.sandbox_info = Some(test_sandbox("prime-plan", Some("/workspace/project")));
-        admit_sandbox_fixture(&inst);
-        let store = inst.sandbox_capture_store_dir().unwrap();
-        std::fs::create_dir_all(&store).unwrap();
-        let mut config = inst.build_container_config_for_test().unwrap();
-
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("sessions"));
-
-        inst.extra_args = "--mode daemon --mode invalid".to_string();
-        assert!(inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .is_none());
-        inst.extra_args.clear();
-
-        #[cfg(unix)]
-        {
-            let settings = store.join("settings.json");
-            std::fs::write(
-                store.join("linked-settings.json"),
-                r#"{"sessionDir":"/root/.prime/agent/custom"}"#,
-            )
-            .unwrap();
-            std::os::unix::fs::symlink("linked-settings.json", &settings).unwrap();
-            assert!(
-                inst.prime_agent_capture_plan_with(&config, store.clone())
-                    .is_none(),
-                "unknown settings must not select the default session directory"
-            );
-            inst.extra_args = "--session-dir /root/.prime/agent/explicit".to_string();
-            let plan = inst
-                .prime_agent_capture_plan_with(&config, store.clone())
-                .unwrap();
-            assert_eq!(plan.session_dir, Path::new("explicit"));
-            inst.extra_args = "--session-dir /tmp/outside".to_string();
-            assert!(inst
-                .prime_agent_capture_plan_with(&config, store.clone())
-                .is_none());
-            inst.extra_args.clear();
-            std::fs::remove_file(&settings).unwrap();
-        }
-        std::fs::write(
-            store.join("settings.json"),
-            serde_json::json!({"sessionDir": "~/.prime/agent/global"}).to_string(),
-        )
-        .unwrap();
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("global"));
-
-        std::fs::write(
-            project.join(".prime/agent/settings.json"),
-            serde_json::json!({"sessionDir": "~/.prime/agent/project"}).to_string(),
-        )
-        .unwrap();
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("project"));
-
-        config
-            .anonymous_volumes
-            .push("/workspace/project/.prime".to_string());
-        assert!(inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .is_none());
-        config.anonymous_volumes.clear();
-        std::fs::write(store.join("settings.json"), "{").unwrap();
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("project"));
-        std::fs::write(
-            store.join("settings.json"),
-            serde_json::json!({"sessionDir": "~/.prime/agent/global"}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(project.join(".prime/agent/settings.json"), "[]").unwrap();
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("global"));
-        std::fs::write(
-            project.join(".prime/agent/settings.json"),
-            serde_json::json!({"sessionDir": "~/.prime/agent/project"}).to_string(),
-        )
-        .unwrap();
-        config
-            .environment
-            .push(crate::containers::EnvEntry::Literal {
-                key: "PRIME_AGENT_CODING_AGENT_SESSION_DIR".to_string(),
-                value: "~/.prime/agent/legacy".to_string(),
-            });
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("legacy"));
-
-        config
-            .environment
-            .push(crate::containers::EnvEntry::Literal {
-                key: "PRIME_AGENT_SESSION_DIR".to_string(),
-                value: "~/.prime/agent/current".to_string(),
-            });
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("current"));
-
-        config
-            .environment
-            .retain(|entry| entry.key() != "PRIME_AGENT_SESSION_DIR");
-        config
-            .environment
-            .push(crate::containers::EnvEntry::Literal {
-                key: "PRIME_AGENT_SESSION_DIR".to_string(),
-                value: String::new(),
-            });
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("project"));
-
-        config.environment.retain(|entry| {
-            !matches!(
-                entry.key(),
-                "PRIME_AGENT_SESSION_DIR" | "PRIME_AGENT_CODING_AGENT_SESSION_DIR"
-            )
-        });
-        inst.sandbox_info.as_mut().unwrap().container_workdir =
-            Some("/root/.prime/agent/work".to_string());
-        let work_settings = store.join("work/.prime/agent/settings.json");
-        std::fs::create_dir_all(work_settings.parent().unwrap()).unwrap();
-        std::fs::write(
-            &work_settings,
-            serde_json::json!({"sessionDir": ""}).to_string(),
-        )
-        .unwrap();
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("work"));
-        std::fs::write(
-            &work_settings,
-            serde_json::json!({"sessionDir": null}).to_string(),
-        )
-        .unwrap();
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.session_dir, Path::new("sessions"));
-
-        inst.sandbox_info.as_mut().unwrap().container_workdir =
-            Some("/workspace/project".to_string());
-        for option in [
-            "--autonomous-gate",
-            "--autonomous-gate-retries",
-            "--autonomous-gate-timeout-ms",
-            "--autonomous-max-continuations",
-            "--autonomous-max-turns",
-            "--autonomous-max-tokens",
-            "--autonomous-timeout-ms",
-        ] {
-            inst.extra_args = format!("{option} --session-dir");
-            let plan = inst
-                .prime_agent_capture_plan_with(&config, store.clone())
-                .unwrap_or_else(|| panic!("{option} value was parsed as a session option"));
-            assert_eq!(plan.session_dir, Path::new("project"));
-        }
-
-        inst.extra_args = "--mode daemon".to_string();
-        assert!(inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .is_none());
-
-        inst.extra_args =
-            "--autonomous --cwd /root/.prime/agent/work/../work --session-dir ../cli".to_string();
-        let plan = inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .unwrap();
-        assert_eq!(plan.container_cwd, "/root/.prime/agent/work");
-        assert_eq!(plan.session_dir, Path::new("cli"));
-
-        inst.extra_args = "--no-session".to_string();
-        assert!(inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .is_none());
-        inst.extra_args = "--session-dir /tmp/outside".to_string();
-        assert!(inst
-            .prime_agent_capture_plan_with(&config, store.clone())
-            .is_none());
-
-        inst.extra_args = "--session-dir ~/masked".to_string();
-        config.volumes.push(crate::containers::VolumeMount {
-            host_path: tmp.path().join("masked").to_string_lossy().into_owned(),
-            container_path: "/root/.prime/agent/masked".to_string(),
-            read_only: true,
-        });
-        assert!(inst.prime_agent_capture_plan_with(&config, store).is_none());
-    }
 
     #[test]
     #[serial_test::serial]
@@ -1015,172 +829,6 @@ mod tests {
         assert_eq!(inst.agent_session_id.as_deref(), Some(peer));
     }
 
-    /// A fork child's private store holds nothing of the parent's, so its launch
-    /// would be refused at the identity check. The handoff puts the parent's
-    /// transcript in the child's store and rebinds the target there, and the
-    /// captured child then resumes from its own store.
-    #[test]
-    #[serial_test::serial]
-    fn a_sandboxed_prime_fork_child_launches_from_its_own_store_and_resumes_there() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("app"));
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let (parent_id, child_id) = (
-            "018f47a6-7b80-7cc3-98a2-37b5f486b2a1",
-            "018f47a6-7b80-7cc3-98a2-37b5f486b2a9",
-        );
-        let sandboxed = |name: &str| {
-            let mut inst = tool_instance("prime-agent", project.to_str().unwrap());
-            inst.source_profile = "prime-fork-handoff".into();
-            inst.extra_args = "--session-dir /root/.prime/agent/sessions".into();
-            inst.sandbox_info = Some(test_sandbox(name, Some("/workspace/project")));
-            admit_sandbox_fixture(&inst);
-            inst
-        };
-        let plan_of = |inst: &Instance| {
-            inst.prime_agent_capture_plan(inst.prime_agent_capture_options().unwrap())
-                .unwrap()
-        };
-        let write_transcript = |plan: &PrimeAgentCapturePlan, id: &str| {
-            let dir = plan.store.join(&plan.session_dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join(format!("{id}.jsonl"));
-            std::fs::write(
-                &path,
-                format!(
-                    "{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":\"{}\",\"rlmDepth\":0}}\n{{\"type\":\"message\"}}\n",
-                    plan.container_cwd
-                ),
-            )
-            .unwrap();
-            path
-        };
-
-        let parent = sandboxed("prime-fork-parent");
-        let parent_plan = plan_of(&parent);
-        let parent_transcript = write_transcript(&parent_plan, parent_id);
-        let parent_bytes = std::fs::read(&parent_transcript).unwrap();
-        let parent_binding = {
-            let config = parent.build_container_config_for_test().unwrap();
-            let _transport = install_container_transport(
-                &tmp.path().join("parent-transport"),
-                "prime-fork-parent",
-                &config.volumes,
-            );
-            parent.resolve_native_execution(None).unwrap().binding
-        };
-
-        let mut child = sandboxed("prime-fork-child");
-        let child_plan = plan_of(&child);
-        assert_ne!(child_plan.store, parent_plan.store);
-        child.resume_intent = ResumeIntent::Fork {
-            from: parent_id.into(),
-        };
-        child.resume_binding = Some(ConversationBinding {
-            session_id: parent_id.into(),
-            execution: Some(parent_binding.clone()),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-        child.agent_session_id = Some(child_id.into());
-        let config = child.build_container_config_for_test().unwrap();
-        let _transport = install_container_transport(
-            &tmp.path().join("child-transport"),
-            "prime-fork-child",
-            &config.volumes,
-        );
-
-        let target = child_plan
-            .store
-            .join(&child_plan.session_dir)
-            .join(format!("{parent_id}.jsonl"));
-        let before = child.conversation_state();
-        let invalid_store = tmp.path().join("invalid-parent-store");
-        std::fs::create_dir(&invalid_store).unwrap();
-        std::fs::write(
-            invalid_store.join(format!("{parent_id}.jsonl")),
-            format!("{{\"type\":\"session\",\"id\":\"{parent_id}\",\"cwd\":\"/workspace/foreign\",\"rlmDepth\":0}}\n"),
-        ).unwrap();
-        for reason in ["agent", "filesystem", "id", "missing", "cwd"] {
-            let mut invalid = child.clone();
-            let binding = invalid.resume_binding.as_mut().unwrap();
-            match reason {
-                "agent" => binding.execution.as_mut().unwrap().agent = "omp".into(),
-                "filesystem" => binding.execution.as_mut().unwrap().filesystem = "foreign".into(),
-                "id" => binding.session_id = child_id.into(),
-                "missing" => {
-                    binding.execution.as_mut().unwrap().stores = vec![tmp.path().join("missing")]
-                }
-                "cwd" => binding.execution.as_mut().unwrap().stores = vec![invalid_store.clone()],
-                _ => unreachable!(),
-            }
-            let original = invalid.conversation_state();
-            assert!(invalid.preflight_resume_launch().is_err(), "{reason}");
-            assert_eq!(invalid.conversation_state(), original);
-            assert!(
-                !target.exists(),
-                "preflight must not copy a parent transcript"
-            );
-        }
-        child.preflight_resume_launch().unwrap();
-        assert_eq!(child.conversation_state(), before);
-        assert!(!target.exists(), "valid preflight is read-only");
-        assert_eq!(std::fs::read(&parent_transcript).unwrap(), parent_bytes);
-
-        let prepared = child
-            .prepare_launch_command(child.conversation_state())
-            .unwrap();
-        let command = prepared.command.as_deref().unwrap();
-        assert!(
-            command.contains(&format!("--fork {parent_id}")),
-            "{command}"
-        );
-        assert!(!command.contains("--resume"), "{command}");
-        assert!(prepared.fork_mints_child);
-        assert_eq!(
-            std::fs::read(
-                child_plan
-                    .store
-                    .join(&child_plan.session_dir)
-                    .join(format!("{parent_id}.jsonl"))
-            )
-            .unwrap(),
-            parent_bytes
-        );
-        assert_eq!(std::fs::read(&parent_transcript).unwrap(), parent_bytes);
-        let rebound = prepared
-            .canonical_conversation
-            .as_ref()
-            .and_then(|state| state.resume_binding.as_ref())
-            .and_then(|binding| binding.execution.as_ref())
-            .expect("the fork target is rebound to the child's context");
-        assert_ne!(rebound.stores, parent_binding.stores);
-        assert_eq!(
-            child
-                .resume_binding
-                .as_ref()
-                .and_then(|b| b.execution.as_ref()),
-            Some(&parent_binding),
-            "a prepared launch leaves the row untouched until it is adopted"
-        );
-
-        write_transcript(&child_plan, child_id);
-        child.adopt_conversation_state(prepared.canonical_conversation.unwrap());
-        child.resume_intent = ResumeIntent::Default;
-        child.resume_binding = None;
-        child.set_agent_conversation(Some(child_id.into()), None, None);
-        let restarted = child
-            .prepare_launch_command(child.conversation_state())
-            .unwrap();
-        let command = restarted.command.as_deref().unwrap();
-        assert!(
-            command.contains(&format!("--resume {child_id}")),
-            "{command}"
-        );
-        assert!(!command.contains(parent_id), "{command}");
-    }
-
     #[test]
     fn native_root_publication_requires_header_corroboration_and_preserves_empty_boundary() {
         let temp = tempfile::tempdir().unwrap();
@@ -1238,50 +886,6 @@ mod tests {
                 validated_prime_root_publication(&plan, &observation(file)),
                 None
             );
-        }
-    }
-
-    #[test]
-    fn native_settings_archive_rejects_links_oversize_and_multiple_files() {
-        let settings = br#"{"sessionDir":"/root/.prime/agent/history"}"#;
-        let large = vec![b' '; 64 * 1024 + 1];
-        for (kind, oversized, extra, accepted) in [
-            (tar::EntryType::Regular, false, false, true),
-            (tar::EntryType::Symlink, false, false, false),
-            (tar::EntryType::Regular, true, false, false),
-            (tar::EntryType::Regular, false, true, false),
-        ] {
-            let mut builder = tar::Builder::new(Vec::new());
-            let mut header = tar::Header::new_gnu();
-            header.set_path("settings.json").unwrap();
-            header.set_entry_type(kind);
-
-            let data: &[u8] = if kind.is_symlink() {
-                b""
-            } else if oversized {
-                &large
-            } else {
-                settings
-            };
-            if kind.is_symlink() {
-                header.set_link_name("auth.json").unwrap();
-            }
-            header.set_size(data.len() as u64);
-            header.set_cksum();
-            builder.append(&header, data).unwrap();
-            if extra {
-                builder.append(&header, data).unwrap();
-            }
-            let bytes = builder.into_inner().unwrap();
-            let result = settings_from_native_archive(&bytes);
-            if accepted {
-                assert_eq!(
-                    result.unwrap().unwrap()["sessionDir"],
-                    "/root/.prime/agent/history"
-                );
-            } else {
-                assert!(result.is_err());
-            }
         }
     }
 

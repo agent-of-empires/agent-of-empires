@@ -1,6 +1,6 @@
 // Renderers for the plugin pane block vocabulary; a block missing required fields renders nothing.
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useContext, useId, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, ChevronRight } from "lucide-react";
 
 import { invokePluginAction, type PluginUiTone } from "../../lib/api";
@@ -9,9 +9,22 @@ import { accentStyle, lucideIcon, toneTextClass, validTone } from "../../lib/plu
 import { isInternalHref } from "../../lib/pluginHref";
 import { lazyView } from "../../lib/lazyView";
 const BlockMarkdown = lazyView(() => import("./BlockMarkdown").then((m) => m.BlockMarkdown), null);
-import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, CAPTION_INLINE } from "../../lib/surfaces";
+import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, CAPTION_INLINE, NOTE_TEXT } from "../../lib/surfaces";
 import { BadgeChip, Spinner } from "./SlotChrome";
-import { isObject, objectList, pluginLinkProps, renderIcon, safeHref, str, type Obj } from "./slotPayload";
+import {
+  actionParams,
+  blockAction,
+  isObject,
+  keyedBlocks,
+  objectList,
+  PanePressesContext,
+  pluginLinkProps,
+  renderIcon,
+  safeHref,
+  str,
+  type Obj,
+  type PanePresses,
+} from "./slotPayload";
 
 interface BlockProps {
   block: Obj;
@@ -19,11 +32,6 @@ interface BlockProps {
   sessionId?: string;
   /** Set by `BlockColumns`: a narrow column breaks long row text instead of ellipsizing it. */
   wrap?: boolean;
-}
-
-// Forwarded verbatim with the action; the host injects the authoritative session_id.
-function actionParams(block: Obj): Obj | undefined {
-  return isObject(block.params) ? block.params : undefined;
 }
 
 function children(block: Obj): Obj[] {
@@ -40,44 +48,32 @@ const ACTION_TIMEOUT_MS = 15000;
 
 /** POST an action, then stay busy until the plugin's UI revision moves off the
  *  baseline the POST returned (or the timeout fires). A failed POST clears at once. */
-function usePaneActionRunner(pluginId: string, sessionId?: string) {
+function usePaneActionRunner(block: Obj, pluginId: string, sessionId?: string) {
   const revision = usePluginUiRevision(pluginId, sessionId);
   const poke = usePluginUiPoke();
-  const [posting, setPosting] = useState(false);
-  const [waitBaseline, setWaitBaseline] = useState<number | null>(null);
-  // Guards a same-tick double click before `posting` commits.
+  const [presses, setPresses] = useContext(PanePressesContext);
+  // Guards a same-tick double click before `presses` commits.
   const postingRef = useRef(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const key = JSON.stringify([pluginId, sessionId, blockAction(block)]);
+  const press = presses[key];
   // `===` rather than `>`: a daemon restart may reset the counter lower.
-  const busy = posting || (waitBaseline !== null && revision === waitBaseline);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+  const busy = press !== undefined && (press.baseline === undefined || press.baseline === revision);
 
   const run = async (method: string, params: Obj = {}) => {
     if (postingRef.current || busy) return;
+    const without = (all: PanePresses) => Object.fromEntries(Object.entries(all).filter(([other]) => other !== key));
     postingRef.current = true;
-    setPosting(true);
-    try {
-      const accepted = await invokePluginAction(pluginId, method, sessionId, params);
-      if (!accepted) return;
-      poke();
-      // Older daemons return no baseline; clear when the POST settles.
-      if (accepted.baselineRevision === null) return;
-      setWaitBaseline(accepted.baselineRevision);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => {
-        setWaitBaseline(null);
-        timerRef.current = null;
-      }, ACTION_TIMEOUT_MS);
-    } finally {
-      postingRef.current = false;
-      setPosting(false);
-    }
+    setPresses((all) => ({ ...all, [key]: {} }));
+    const accepted = await invokePluginAction(pluginId, method, sessionId, params);
+    postingRef.current = false;
+    if (accepted) poke();
+    // Older daemons return no baseline; clear when the POST settles.
+    const baseline = accepted?.baselineRevision ?? undefined;
+    if (baseline === undefined) return setPresses(without);
+    // Compared by identity: a later press can have the same baseline, and has its own timeout.
+    const settled = { baseline };
+    setPresses((all) => ({ ...all, [key]: settled }));
+    setTimeout(() => setPresses((all) => (all[key] === settled ? without(all) : all)), ACTION_TIMEOUT_MS);
   };
 
   return { busy, run };
@@ -92,7 +88,7 @@ function RowSignal({ badge, wrap }: { badge: Obj; wrap?: boolean }) {
   if (!text && !icon) return null;
   return (
     <span
-      className={`inline-flex items-center gap-0.5 font-mono text-[10px] ${wrap ? "min-w-0 wrap-anywhere" : ""} ${accent ? "" : toneTextClass(validTone(badge.tone))}`}
+      className={`inline-flex items-center gap-0.5 font-mono text-[10px] md:text-meta ${wrap ? "min-w-0 wrap-anywhere" : ""} ${accent ? "" : toneTextClass(validTone(badge.tone))}`}
       style={accent}
       title={tooltip || text || undefined}
       aria-label={text ? undefined : tooltip || undefined}
@@ -121,7 +117,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
   const tooltip = str(block, "tooltip") || undefined;
   const mono = block.mono === true ? "font-mono" : "";
   const badges = objectList(block, "badges") ?? [];
-  const { busy, run } = usePaneActionRunner(pluginId, sessionId);
+  const { busy, run } = usePaneActionRunner(block, pluginId, sessionId);
   if (!label && !value && !prefix && !icon && !avatar) return null;
   const ariaLabel = [prefix, label, value, sublabel].filter(Boolean).join(" · ") || undefined;
   const toneText = accent ? "" : toneTextClass(tone);
@@ -135,7 +131,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       <span className={`flex min-w-0 ${align} gap-2`}>
         {avatar ? (
           <span
-            className="flex size-5 shrink-0 items-center justify-center rounded-full bg-surface-700 font-mono text-[9px] text-text-secondary"
+            className="flex size-5 shrink-0 items-center justify-center rounded-full bg-surface-700 font-mono text-[9px] md:text-meta text-text-secondary"
             aria-hidden
           >
             {avatar.slice(0, 3)}
@@ -155,7 +151,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
         )}
         {value && (
           <span
-            className={`ml-auto ${wrap ? "min-w-0 wrap-anywhere" : "shrink-0"} font-mono text-[11px] ${accent && !valueTone ? "" : toneTextClass(valueTone ?? tone)}`}
+            className={`ml-auto ${wrap ? "min-w-0 wrap-anywhere" : "shrink-0"} font-mono text-[11px] md:text-meta ${accent && !valueTone ? "" : toneTextClass(valueTone ?? tone)}`}
             style={valueTone ? undefined : accent}
           >
             {value}
@@ -164,7 +160,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       </span>
       {(sublabel || badges.length > 0) && (
         <span className={`flex min-w-0 ${align} gap-2`}>
-          {sublabel && <span className={`min-w-0 ${textClamp} font-mono text-[10px] text-text-dim`}>{sublabel}</span>}
+          {sublabel && <span className={`min-w-0 ${textClamp} ${NOTE_TEXT}`}>{sublabel}</span>}
           {badges.length > 0 && (
             <span className={`ml-auto flex items-center gap-1.5 ${wrap ? "min-w-0 shrink flex-wrap" : "shrink-0"}`}>
               {badges.map((b, i) => (
@@ -182,9 +178,10 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       ? "rounded border border-brand-500/40 bg-brand-500/10"
       : "rounded border border-surface-700/60";
     return (
-      <div className={`flex items-stretch text-xs ${shell}`} data-testid="plugin-row-selectable">
+      <div className={`flex items-stretch text-meta md:text-body ${shell}`} data-testid="plugin-row-selectable">
         <button
           type="button"
+          data-pane-action={blockAction(block)}
           onClick={() => run(method, actionParams(block))}
           disabled={busy}
           aria-busy={busy || undefined}
@@ -198,6 +195,8 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
         </button>
         {safe && (
           <a
+            // A new address is another link: it must not keep the focus.
+            key={safe}
             className="flex w-7 shrink-0 items-center justify-center border-l border-surface-700/50 text-text-dim hover:bg-surface-700/40 hover:text-brand-500"
             {...pluginLinkProps(safe)}
             title={linkSuffix(safe, "Open")}
@@ -212,15 +211,16 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
 
   return safe ? (
     <a
-      className="block rounded px-1 py-0.5 text-xs hover:bg-surface-700/40"
+      className="block rounded px-1 py-0.5 text-meta md:text-body hover:bg-surface-700/40"
       {...pluginLinkProps(safe)}
+      data-pane-action={blockAction(block)}
       title={tooltip}
       aria-label={ariaLabel}
     >
       {inner}
     </a>
   ) : (
-    <div className="px-1 py-0.5 text-xs" title={tooltip}>
+    <div className="px-1 py-0.5 text-meta md:text-body" title={tooltip}>
       {inner}
     </div>
   );
@@ -234,7 +234,7 @@ function BlockAction({ block, pluginId, sessionId, stretch = false }: BlockProps
   const disabled = block.disabled === true;
   const tooltip = str(block, "tooltip") || undefined;
   const safe = safeHref(str(block, "href"));
-  const { busy, run } = usePaneActionRunner(pluginId, sessionId);
+  const { busy, run } = usePaneActionRunner(block, pluginId, sessionId);
   if (!label || (!method && !safe && !disabled)) return null;
 
   const layout = stretch ? "w-full justify-center" : "self-start";
@@ -244,7 +244,13 @@ function BlockAction({ block, pluginId, sessionId, stretch = false }: BlockProps
   // A disabled action must not stay clickable through its href.
   if (safe && !method && !disabled) {
     return (
-      <a {...pluginLinkProps(safe)} title={tooltip} data-testid="plugin-pane-action" className={className}>
+      <a
+        {...pluginLinkProps(safe)}
+        data-pane-action={blockAction(block)}
+        title={tooltip}
+        data-testid="plugin-pane-action"
+        className={className}
+      >
         {leading}
         {label}
         <ArrowUpRight className="size-3" aria-hidden />
@@ -254,6 +260,7 @@ function BlockAction({ block, pluginId, sessionId, stretch = false }: BlockProps
   return (
     <button
       type="button"
+      data-pane-action={blockAction(block)}
       onClick={method ? () => run(method, actionParams(block)) : undefined}
       disabled={busy || disabled || !method}
       aria-busy={busy || undefined}
@@ -299,15 +306,15 @@ function BlockCallout({ block, pluginId, sessionId }: BlockProps) {
         {renderIcon(lucideIcon(str(block, "icon")), `mt-0.5 size-4 shrink-0 ${toneText}`, accent)}
         <div className="flex min-w-0 flex-col gap-0.5">
           {title && (
-            <div className={`text-xs font-semibold ${toneText}`} style={accent}>
+            <div className={`text-xs md:text-meta font-semibold ${toneText}`} style={accent}>
               {title}
             </div>
           )}
-          {detail && <div className="text-[11px] leading-snug text-text-secondary">{detail}</div>}
+          {detail && <div className={`leading-snug ${NOTE_TEXT}`}>{detail}</div>}
         </div>
       </div>
-      {actions.map((a, i) => (
-        <BlockAction key={i} block={a} pluginId={pluginId} sessionId={sessionId} stretch />
+      {keyedBlocks(actions).map(([key, a]) => (
+        <BlockAction key={key} block={a} pluginId={pluginId} sessionId={sessionId} stretch />
       ))}
     </div>
   );
@@ -357,7 +364,7 @@ function BlockSparkline({ block }: { block: Obj }) {
             ))
         )}
       </svg>
-      {caption && <span className="text-[10px] text-text-dim">{caption}</span>}
+      {caption && <span className={NOTE_TEXT}>{caption}</span>}
     </div>
   );
 }
@@ -387,7 +394,7 @@ function BlockBar({ block }: { block: Obj }) {
           />
         ))}
       </div>
-      {caption && <span className="text-[10px] text-text-dim">{caption}</span>}
+      {caption && <span className={NOTE_TEXT}>{caption}</span>}
     </div>
   );
 }
@@ -412,8 +419,10 @@ function BlockComment({ block }: { block: Obj }) {
       <div className="flex items-center justify-between gap-2 text-text-secondary">
         <span className="min-w-0 truncate font-medium">{author}</span>
         <span className="flex shrink-0 items-center gap-1.5">
-          {where && <span className="font-mono text-[10px] text-text-dim truncate max-w-40">{where}</span>}
-          <span className={`text-[10px] ${resolved ? "text-status-running" : "text-status-waiting"}`}>
+          {where && (
+            <span className="font-mono text-[11px] md:text-meta text-text-secondary truncate max-w-40">{where}</span>
+          )}
+          <span className={`text-[10px] md:text-meta ${resolved ? "text-status-running" : "text-status-waiting-text"}`}>
             {resolved ? "resolved" : "unresolved"}
           </span>
         </span>
@@ -429,7 +438,7 @@ function BlockComment({ block }: { block: Obj }) {
     </>
   );
   return (
-    <div className="rounded-md bg-surface-700/30 p-2 text-xs">
+    <div className="rounded-md bg-surface-700/30 p-2 text-meta">
       {safe ? (
         <a className="block rounded-md hover:bg-surface-700/50" {...pluginLinkProps(safe)}>
           {linkContent}
@@ -444,7 +453,7 @@ function BlockComment({ block }: { block: Obj }) {
           aria-expanded={expanded}
           aria-controls={bodyId}
           onClick={() => setExpanded((v) => !v)}
-          className="mt-0.5 text-[10px] text-text-dim hover:text-text-primary cursor-pointer"
+          className="mt-0.5 text-text-secondary hover:text-text-primary cursor-pointer"
         >
           {expanded ? "less" : "more"}
         </button>
@@ -464,8 +473,8 @@ function BlockColumns({ block, pluginId, sessionId, wrap }: BlockProps) {
       className={`grid gap-1.5 ${kids.length > 1 ? "grid-cols-2" : "grid-cols-1"}`}
       data-testid="plugin-pane-columns"
     >
-      {kids.map((c, i) => (
-        <DetailBlock key={i} block={c} pluginId={pluginId} sessionId={sessionId} wrap={childWrap} />
+      {keyedBlocks(kids).map(([key, c]) => (
+        <DetailBlock key={key} block={c} pluginId={pluginId} sessionId={sessionId} wrap={childWrap} />
       ))}
     </div>
   );
@@ -474,8 +483,8 @@ function BlockColumns({ block, pluginId, sessionId, wrap }: BlockProps) {
 /** A titled group; `boxed` draws a card, `scroll` caps height, `collapsible` folds it. */
 function BlockSection({ block, pluginId, sessionId, wrap }: BlockProps) {
   const title = str(block, "title");
-  const body = children(block).map((c, i) => (
-    <DetailBlock key={i} block={c} pluginId={pluginId} sessionId={sessionId} wrap={wrap} />
+  const body = keyedBlocks(children(block)).map(([key, c]) => (
+    <DetailBlock key={key} block={c} pluginId={pluginId} sessionId={sessionId} wrap={wrap} />
   ));
   const tone = validTone(block.tone);
   const icon = lucideIcon(str(block, "icon"));
@@ -486,7 +495,7 @@ function BlockSection({ block, pluginId, sessionId, wrap }: BlockProps) {
     <span className={`ml-auto flex items-center gap-1.5 ${wrap ? "min-w-0 shrink flex-wrap" : "shrink-0"}`}>
       {value && (
         <span
-          className={`font-mono text-[10px] normal-case ${toneTextClass(validTone(block.value_tone))} ${wrap ? "wrap-anywhere" : ""}`}
+          className={`font-mono text-[10px] md:text-meta normal-case ${toneTextClass(validTone(block.value_tone))} ${wrap ? "wrap-anywhere" : ""}`}
         >
           {value}
         </span>
@@ -533,7 +542,7 @@ const KINDS: Record<string, (p: BlockProps) => ReactNode> = {
   },
   note: ({ block }) => {
     const text = str(block, "text");
-    return text ? <p className={`text-xs ${toneTextClass(validTone(block.tone))}`}>{text}</p> : null;
+    return text ? <p className={`text-meta ${toneTextClass(validTone(block.tone))}`}>{text}</p> : null;
   },
   markdown: ({ block }) => <BlockMarkdown block={block} />,
   divider: () => <hr className="border-surface-700/60" />,

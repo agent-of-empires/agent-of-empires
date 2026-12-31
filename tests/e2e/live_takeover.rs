@@ -25,14 +25,24 @@ last_seen_version = "{version}"
 has_acknowledged_agent_hooks = true
 
 [session]
-default_attach_mode = "live_send"
 default_tool = "fake-agent"
+
+[tmux]
+clipboard = "disabled"
 
 {systemd_off}"#,
         version = env!("CARGO_PKG_VERSION"),
         systemd_off = crate::harness::SYSTEMD_OFF,
     );
     std::fs::write(config_dir.join("config.toml"), config_content).expect("write live-send config");
+}
+
+fn tmux_supports_vt_pipe() -> bool {
+    let output = Command::new("tmux").arg("-V").output().expect("tmux -V");
+    output.status.success()
+        && agent_of_empires::tmux::tmux_pipe_version_supported(&String::from_utf8_lossy(
+            &output.stdout,
+        ))
 }
 
 fn list_sessions_on(socket: &std::path::Path) -> Vec<String> {
@@ -50,110 +60,13 @@ fn list_sessions_on(socket: &std::path::Path) -> Vec<String> {
     }
 }
 
-fn set_session_option(socket: &std::path::Path, session: &str, opt: &str, value: &str) {
-    let out = Command::new("tmux")
-        .arg("-S")
-        .arg(socket)
-        .args(["set-option", "-t", session, opt, value])
+fn pane_field(h: &TuiTestHarness, session: &str, field: &str) -> String {
+    let target = format!("={session}:^");
+    let out = h
+        .tmux()
+        .args(["display-message", "-p", "-t", &target, "-F", field])
         .output()
-        .expect("tmux set-option");
-    assert!(
-        out.status.success(),
-        "tmux set-option {opt} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-#[parallel]
-fn test_web_takeover_exits_tui_live_mode_with_a_footer_line() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("live_takeover");
-    write_live_send_config(&h);
-
-    // The default `fake-agent` stub exits immediately, which kills the agent
-    // pane before live mode can observe anything (the known short-lived-
-    // shell flake). Shadow it with a long-running stand-in so the pane
-    // survives the whole test.
-    let bin = h.install_path_command("fake-agent");
-    std::fs::write(bin.join("fake-agent"), "#!/bin/sh\nsleep 300\n").expect("write sleeping agent");
-
-    let project = h.project_path();
-    let add = h.run_cli(&["add", project.to_str().unwrap(), "-t", "Takeover"]);
-    assert!(
-        add.status.success(),
-        "aoe add failed: {}",
-        String::from_utf8_lossy(&add.stderr)
-    );
-
-    h.spawn_tui();
-    // The native pane preparation refuses an unhealthy runtime, so wait for the
-    // subscription to report readiness before driving panes.
-    h.wait_for_runtime_ready();
-    h.wait_for("Takeover");
-
-    // Activate the session; default_attach_mode routes into live-send.
-    h.send_keys("Enter");
-    h.wait_for_timeout("LIVE", Duration::from_secs(10));
-
-    // Find the agent's tmux session on the harness socket (the harness's
-    // own UI session is `aoe_e2e_*`; agent sessions carry the dev prefix).
-    let socket = h.home_path().join("tmux.sock");
-    let agent_session = list_sessions_on(&socket)
-        .into_iter()
-        .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
-        .expect("agent tmux session exists");
-
-    // Steal the size-owner lock the way the web dashboard's Claim handler
-    // does (`steal_size_owner`): overwrite owner + fresh heartbeat with a
-    // `live-*` id.
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_millis()
-        .to_string();
-    set_session_option(&socket, &agent_session, "@aoe_size_owner", "live-e2e-web");
-    set_session_option(&socket, &agent_session, "@aoe_size_owner_hb", &now_ms);
-
-    // With NO further input, the worker's idle heartbeat notices the loss
-    // (<= 1.5s), the main-loop poll exits live mode, and the footer names
-    // the Web dashboard and the key that takes control back. Enter is the
-    // live key here, since this config routes activation into live-send.
-    h.wait_for_timeout(
-        "Web dashboard took control · ↵ take control",
-        Duration::from_secs(10),
-    );
-    h.wait_for_absent("LIVE", Duration::from_secs(5));
-    h.assert_screen_not_contains("Live mode ended");
-
-    // The thief keeps the lock: the TUI must not have stolen it back.
-    let owner = Command::new("tmux")
-        .arg("-S")
-        .arg(&socket)
-        .args([
-            "show-options",
-            "-v",
-            "-t",
-            &agent_session,
-            "@aoe_size_owner",
-        ])
-        .output()
-        .expect("tmux show-options");
-    assert_eq!(
-        String::from_utf8_lossy(&owner.stdout).trim(),
-        "live-e2e-web",
-        "TUI must not re-steal the size-owner lock after takeover"
-    );
-}
-
-fn show_option(socket: &std::path::Path, session: &str, opt: &str) -> String {
-    let out = Command::new("tmux")
-        .arg("-S")
-        .arg(socket)
-        .args(["show-options", "-qv", "-t", session, opt])
-        .output()
-        .expect("tmux show-options");
+        .expect("tmux display-message");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -167,6 +80,10 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     require_tmux!();
+    if !tmux_supports_vt_pipe() {
+        eprintln!("Skipping test: tmux 3.4+ required for a VT pipe");
+        return;
+    }
 
     let mut h = TuiTestHarness::new("live_takeover_pipe");
     write_live_send_config(&h);
@@ -188,10 +105,15 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         .and_then(|row| row["id"].as_str())
         .expect("session id")
         .to_string();
+    // Started up front so the TUI preview holds a pipe before live mode is entered.
+    h.run_cli_ok(&["session", "start", &id]);
 
     // A deadline only bounds failure, so the startup waits allow a cold start after a
     // build. The claim-to-grid wait below is bound by the daemon's re-arm window instead.
     const STARTUP: Duration = Duration::from_secs(30);
+    let gate = h.home_path().join("vt-arm-gate");
+    std::fs::create_dir(&gate).expect("create VT arm gate");
+    std::fs::write(gate.join("attempt-1-release"), b"").expect("release the first VT arm");
     h.spawn_tui();
     let runtime_state = h.home_path().join("runtime-state");
     crate::harness::wait_until(
@@ -203,32 +125,48 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         },
     );
     h.wait_for_timeout("Takeover", STARTUP);
-    h.send_keys("Enter");
-    h.wait_for_timeout("LIVE", STARTUP);
 
     let socket = h.home_path().join("tmux.sock");
     let agent_session = list_sessions_on(&socket)
         .into_iter()
         .find(|name| name.starts_with("aoe_dev_") && !name.starts_with("aoe_e2e_"))
         .expect("agent tmux session exists");
+    let adopted_path = gate.join("adopted-owner");
+    let adopted_pipe = || {
+        std::fs::read_to_string(&adopted_path)
+            .map_err(|error| format!("TUI has not adopted a channel: {error}"))
+            .and_then(|owner| {
+                if owner.is_empty() {
+                    Err("TUI has not recorded its pipe owner".to_owned())
+                } else {
+                    Ok(owner)
+                }
+            })
+    };
+    // Live mode replaces the preview pipe. Opening Web in between would claim the free pipe.
+    let preview_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), adopted_pipe);
+    h.send_keys("Enter");
+    h.wait_for_timeout("LIVE", STARTUP);
     let tui_pipe = crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-        let owner = show_option(&socket, &agent_session, "@aoe_vt_owner");
-        if owner.is_empty() {
-            Err("the TUI preview never armed its VT pipe".to_string())
-        } else {
-            Ok(owner)
-        }
-    });
-    // The live worker takes the size lock on its own thread, so wait for it too: a Web
-    // resize on a vacant lock would claim it.
-    crate::harness::wait_until(STARTUP, Duration::from_millis(50), || {
-        let owner = show_option(&socket, &agent_session, "@aoe_size_owner");
-        if owner.starts_with("tui-") {
-            Ok(())
-        } else {
-            Err(format!(
-                "the TUI never took the size lock; holder is {owner:?}"
-            ))
+        let adopted = adopted_pipe()?;
+        let state = pane_field(
+            &h,
+            &agent_session,
+            "#{@aoe_size_owner}|#{@aoe_vt_owner}|#{@aoe_vt_pipe_owner}|#{pane_pipe}",
+        );
+        let mut fields = state.split('|');
+        match (fields.next(), fields.next(), fields.next(), fields.next()) {
+            (Some(size), Some(lease), Some(pipe), Some("1"))
+                if size.starts_with("tui-")
+                    && lease == pipe
+                    && lease == adopted
+                    && lease != preview_pipe =>
+            {
+                Ok(lease.to_owned())
+            }
+            _ => Err(format!(
+                "TUI has not adopted a new live VT pipe and size lock: {state:?}"
+            )),
         }
     });
 
@@ -324,7 +262,7 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         let grid = grid.unwrap();
         assert_eq!(grid["grid"], true, "{grid}");
         // Read while the socket is open: closing it releases the daemon's pipe.
-        let owner = show_option(&socket, &agent_session, "@aoe_vt_owner");
+        let owner = pane_field(&h, &agent_session, "#{@aoe_vt_owner}");
         assert!(
             !owner.is_empty() && owner != tui_pipe,
             "the Web socket's grid must hold the pipe, not the TUI ({tui_pipe}); got {owner:?}"
@@ -332,4 +270,90 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
         let _ = ws.close(None).await;
     });
     h.assert_screen_contains("Web dashboard took control");
+}
+
+/// Reading a history too deep for the grid captures only when the pane changes. A redrawn line
+/// leaves the history as long as it was, so only the grid can tell.
+#[test]
+#[parallel]
+fn a_redrawn_line_reaches_a_viewer_reading_a_history_too_deep_for_the_grid() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Ws;
+
+    require_tmux!();
+    if !tmux_supports_vt_pipe() {
+        eprintln!("Skipping test: tmux 3.4+ required for a VT pipe");
+        return;
+    }
+    let mut h = TuiTestHarness::new_in_tmp("live_deep_reading");
+    h.stop_daemon_on_drop();
+    let bin = h.install_path_command("fake-agent");
+    let gate = h.home_path().join("redraw");
+    let agent = format!(
+        r#"#!/bin/sh
+seq 1 2100
+until [ -e "{}" ]; do sleep 0.05; done
+printf '\rREDRAWN'
+sleep 300
+"#,
+        gate.display(),
+    );
+    std::fs::write(bin.join("fake-agent"), agent).expect("write agent");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let project = h.project_path();
+    h.run_cli_ok(&["add", project.to_str().unwrap(), "-t", "Reading"]);
+    let sessions = h.read_sessions();
+    let row = crate::harness::session_by_title(&sessions, "Reading");
+    let id = row["id"].as_str().expect("session id").to_string();
+    h.run_cli_ok(&["session", "start", &id]);
+
+    let api = app_dir_in(h.home_path()).join("daemon/api.sock");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let stream = tokio::net::UnixStream::connect(&api)
+            .await
+            .expect("connect");
+        let url = format!("ws://localhost/sessions/{id}/live-ws");
+        let (mut ws, _) = tokio_tungstenite::client_async(url, stream)
+            .await
+            .expect("upgrade");
+        ws.send(Ws::Text(r#"{"type":"resize","cols":80,"rows":24}"#.into()))
+            .await
+            .unwrap();
+        let mut transport = None;
+        for (send, grid, text) in [
+            (None, true, "2100"),
+            (Some(r#"{"type":"window","lines":2200}"#), false, "2100"),
+            (None, false, "REDRAWN"),
+        ] {
+            if let Some(send) = send {
+                ws.send(Ws::Text(send.into())).await.unwrap();
+            }
+            if text == "REDRAWN" {
+                std::fs::write(&gate, "").unwrap();
+            }
+            let seen = tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(Ok(message)) = ws.next().await {
+                    let Ws::Text(json) = message else { continue };
+                    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    if value["type"] == "transport" {
+                        transport = value["grid"].as_bool();
+                    }
+                    if transport == Some(grid) && json.contains(text) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+            assert_eq!(
+                seen,
+                Ok(true),
+                "no {text} with grid={grid}, transport {transport:?}"
+            );
+        }
+    });
 }

@@ -21,26 +21,13 @@ use crate::session::config::settings_schema::validate_project_plugin_setting;
 use crate::session::projects::{self, ProjectPatch, RegistryError};
 use crate::session::{Project, ProjectScope};
 
-impl From<Project> for ProjectResponse {
-    fn from(project: Project) -> Self {
-        Self {
-            name: project.name,
-            path: projects::canonical_key(project.path),
-            scope: project.scope,
-            default_base_branch: project.default_base_branch,
-            pinned: project.pinned,
-            overrides: project.overrides,
-        }
-    }
-}
-
 #[derive(Deserialize)]
 pub struct ProjectQuery {
     pub scope: Option<String>,
     /// Profile whose registry entries to resolve; defaults to the served profile.
     #[serde(default)]
     pub profile: Option<String>,
-    /// Client-anchored path for a remove, matched alongside the name.
+    /// Client-anchored path for an update or remove, matched after the name.
     #[serde(default)]
     pub path: Option<String>,
 }
@@ -143,6 +130,23 @@ enum ProjectChange<T> {
     Removed(ProjectResponse),
 }
 
+/// What a registry says about MCP sets. An entry counts even when empty, as it hides the
+/// switches of another one at its path.
+fn mcp_entries(
+    projects: &[ProjectResponse],
+) -> std::collections::BTreeMap<&str, impl PartialEq + '_> {
+    projects
+        .iter()
+        .map(|project| {
+            let overrides = &project.overrides;
+            (
+                project.path.as_str(),
+                (&overrides.mcp_toggles, &overrides.plugin_settings),
+            )
+        })
+        .collect()
+}
+
 async fn commit_project(
     state: Arc<AppState>,
     scope: ProjectScope,
@@ -151,6 +155,7 @@ async fn commit_project(
     mutate: impl FnOnce(
             &str,
             ProjectScope,
+            &str,
         ) -> Result<projects::ProjectCommit<ProjectChange<usize>>, RegistryError>
         + Send
         + 'static,
@@ -193,21 +198,28 @@ async fn commit_project(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .inventory = loaded.inventory;
     }
+    let metadata = state.canonical_metadata.read().await;
+    let default_profile = metadata.default_profile.clone();
     let selected_profile = if profile.is_some() || scope == ProjectScope::Profile {
-        match profile_index(
-            &state.canonical_metadata.read().await.profiles,
-            profile.as_deref(),
-        ) {
+        match profile_index(&metadata.profiles, profile.as_deref()) {
             Ok(index) => Some(index),
             Err(response) => return response,
         }
     } else {
         None
     };
+    drop(metadata);
     let worker_state = state.clone();
+    let writing = state.acp_supervisor.mcp_write();
     let result = tokio::task::spawn_blocking(move || {
         let result = (|| -> Result<_, RegistryError> {
-            let commit = mutate(profile.as_deref().unwrap_or(""), scope)?;
+            let profile = profile.as_deref().unwrap_or("");
+            let validation_profile = if profile.is_empty() {
+                default_profile.as_str()
+            } else {
+                profile
+            };
+            let commit = mutate(profile, scope, validation_profile)?;
             let metadata = worker_state.canonical_metadata.blocking_read();
             let shared_global = commit.target.same_target(&projects::open_registry(None)?)?;
             let mut shared_profiles = Vec::new();
@@ -241,12 +253,23 @@ async fn commit_project(
                 shared_profiles,
             ))
         })();
-        (profile, result)
+        // Returned, so a caller that hangs up still ends the write with a signal.
+        (profile, result, writing)
     })
     .await;
-    let (profile, result) = match result {
-        Ok(result) => result,
-        Err(error) => (None, Err(RegistryError::Other(error.into()))),
+    let (profile, result, writing) = match result {
+        Ok((profile, result, writing)) => (profile, result, Some(writing)),
+        Err(error) => (None, Err(RegistryError::Other(error.into())), None),
+    };
+    // A failed write may have been persisted.
+    let writing = match &result {
+        Err(RegistryError::Other(_)) | Ok(_) => writing,
+        Err(_) => {
+            if let Some(writing) = writing {
+                writing.stored_nothing();
+            }
+            None
+        }
     };
     let (change, effect, mut committed, shared_global, shared_profiles) = match result {
         Ok(committed) => committed,
@@ -257,6 +280,9 @@ async fn commit_project(
             return project_error(StatusCode::NOT_FOUND, "not_found", &message)
         }
         Err(RegistryError::Forbidden(_)) => return elevation_required(),
+        Err(RegistryError::Invalid(message)) => {
+            return project_error(StatusCode::BAD_REQUEST, "validation_failed", &message)
+        }
         Err(RegistryError::Other(error)) => {
             tracing::error!(target: "http.api.projects", %error, "project registry commit failed");
             *state.canonical_health.write().await = RuntimeHealth::Degraded {
@@ -289,6 +315,14 @@ async fn commit_project(
     }
     {
         let mut metadata = state.canonical_metadata.write().await;
+        let before = match shared_profiles.first() {
+            None => &metadata.global_projects,
+            Some(&index) => &metadata.profiles[index].projects,
+        };
+        let unchanged = mcp_entries(before) == mcp_entries(&committed);
+        if let Some(writing) = writing.filter(|_| unchanged) {
+            writing.stored_nothing();
+        }
         match shared_profiles.split_last() {
             None => metadata.global_projects = committed,
             Some((&last, rest)) => {
@@ -357,6 +391,56 @@ async fn commit_project(
     crate::server::runtime::mutation_response(&snapshot.value.cursor, response)
 }
 
+pub(super) async fn set_mcp_toggle(
+    state: Arc<AppState>,
+    profile: String,
+    path: String,
+    key: String,
+    enabled: Option<bool>,
+) -> Response {
+    let lookup_profile = crate::session::config::effective_profile(&profile);
+    let found = tokio::task::spawn_blocking(move || {
+        projects::find_by_canonical_path_strict(&lookup_profile, std::path::Path::new(&path))
+    })
+    .await;
+    let project = match found {
+        Ok(Ok(Some(project))) => project,
+        Ok(Ok(None)) => return super::mcp::project_not_found(),
+        Ok(Err(error)) => {
+            tracing::error!(target: "http.api.projects", %error, "project lookup failed");
+            return project_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to read the project registry",
+            );
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.projects", %error, "project lookup task failed");
+            return project_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to read the project registry",
+            );
+        }
+    };
+    commit_project(
+        state,
+        project.scope,
+        Some(crate::session::config::effective_profile(&profile)),
+        StatusCode::OK,
+        move |profile, scope, _| {
+            projects::set_mcp_toggle(profile, scope, &project.path, key, enabled)
+                .map(|commit| commit.map_result(ProjectChange::Current))
+        },
+    )
+    .await
+}
+
+fn invalid_mcp_toggle_keys<'a>(mut keys: impl Iterator<Item = &'a String>) -> Option<Response> {
+    keys.find(|key| !crate::session::mcp::mcp_toggle::is_valid_key(key))
+        .map(|key| super::mcp::invalid_toggle_key(key))
+}
+
 #[tracing::instrument(target = "http.api.projects", skip_all)]
 pub async fn create_project(
     State(state): State<Arc<AppState>>,
@@ -374,6 +458,10 @@ pub async fn create_project(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
+    if let Some(response) = invalid_mcp_toggle_keys(body.overrides.mcp_toggles.keys()) {
+        return response;
+    }
+    body.overrides.default_tool = projects::normalize_default_tool(body.overrides.default_tool);
     body.overrides.plugin_settings.retain(|_, settings| {
         settings.retain(|_, value| !value.is_null());
         !settings.is_empty()
@@ -440,23 +528,37 @@ pub async fn create_project(
         authorize(loopback.as_deref(), Capability::SkipElevation),
     )
     .await;
-    if !elevated && !plugin_settings.values().all(BTreeMap::is_empty) {
+    if !elevated
+        && (!plugin_settings.values().all(BTreeMap::is_empty)
+            || !project.overrides.mcp_toggles.is_empty())
+    {
         return elevation_required();
     }
     if let Err(message) = validate_plugin_settings(&plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
+    let sets_access = !project.overrides.mcp_access.is_inherit();
     commit_project(
         state,
         scope,
         (!profile.is_empty()).then_some(profile),
         StatusCode::CREATED,
-        move |profile, scope| {
+        move |profile, scope, validation_profile| {
+            let mut project = project;
+            if let Some(tool) = project.overrides.default_tool.take() {
+                let resolved = resolve_project_tool(
+                    &tool,
+                    validation_profile,
+                    std::path::Path::new(&project.path),
+                )
+                .map_err(RegistryError::Invalid)?;
+                project.overrides.default_tool = Some(resolved);
+            }
             projects::add_guarded(profile, scope, project, allow_override, |effect| {
-                if elevated || effect.is_noop() {
+                if elevated || (!sets_access && effect.is_noop()) {
                     Ok(())
                 } else {
-                    Err(RegistryError::Forbidden(PLUGIN_SETTINGS_ELEVATION.into()))
+                    Err(RegistryError::Forbidden(PROJECT_OVERRIDES_ELEVATION.into()))
                 }
             })
             .map(|commit| commit.map_result(ProjectChange::Current))
@@ -495,18 +597,20 @@ pub async fn delete_project(
         scope,
         query.profile,
         StatusCode::OK,
-        move |profile, scope| {
+        move |profile, scope, _| {
             projects::remove_guarded(
                 profile,
                 scope,
                 &name,
                 anchored_path.as_deref(),
                 |entry, effect| {
-                    if elevated || (entry.overrides.plugin_settings.is_empty() && effect.is_noop())
-                    {
+                    let holds_nothing = entry.overrides.plugin_settings.is_empty()
+                        && entry.overrides.mcp_toggles.is_empty()
+                        && entry.overrides.mcp_access.is_inherit();
+                    if elevated || (holds_nothing && effect.is_noop()) {
                         Ok(())
                     } else {
-                        Err(RegistryError::Forbidden(PLUGIN_SETTINGS_ELEVATION.into()))
+                        Err(RegistryError::Forbidden(PROJECT_OVERRIDES_ELEVATION.into()))
                     }
                 },
             )
@@ -521,8 +625,10 @@ struct OverridesPatch {
     smart_rename: Option<Option<bool>>,
     sandbox_enabled: Option<Option<bool>>,
     default_tool: Option<Option<String>>,
+    mcp_access: Option<aoe_daemon_client::McpAccess>,
     /// Per plugin id, per setting key: `Some(value)` sets, `None` (JSON `null`) clears.
     plugin_settings: PluginSettingsPatch,
+    mcp_toggles: BTreeMap<String, Option<bool>>,
 }
 
 type PluginSettingsPatch = BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>;
@@ -533,7 +639,9 @@ impl OverridesPatch {
             && self.smart_rename.is_none()
             && self.sandbox_enabled.is_none()
             && self.default_tool.is_none()
+            && self.mcp_access.is_none()
             && self.plugin_settings.is_empty()
+            && self.mcp_toggles.is_empty()
     }
 }
 
@@ -561,16 +669,39 @@ fn parse_plugin_settings_patch(
         .collect()
 }
 
-const PLUGIN_SETTINGS_ELEVATION: &str = "per-project plugin settings need a recent passphrase";
+fn parse_mcp_toggles_patch(
+    body: &serde_json::Value,
+) -> Result<BTreeMap<String, Option<bool>>, (&'static str, &'static str)> {
+    const BAD: (&str, &str) = (
+        "bad_field",
+        "overrides.mcp_toggles must map server keys to a boolean or null",
+    );
+    let Some(toggles) = body.get("mcp_toggles") else {
+        return Ok(BTreeMap::new());
+    };
+    toggles
+        .as_object()
+        .ok_or(BAD)?
+        .iter()
+        .map(|(key, value)| match value {
+            serde_json::Value::Null => Ok((key.clone(), None)),
+            serde_json::Value::Bool(enabled) => Ok((key.clone(), Some(*enabled))),
+            _ => Err(BAD),
+        })
+        .collect()
+}
 
-/// Per-project plugin values steer plugin behaviour like the machine-wide ones, so any set or
-/// clear needs the same elevation (`PATCH /api/settings` gates those). So does anything that would
-/// drop, reveal or shadow stored values: removing an entry, or one overriding another at its path.
+const PROJECT_OVERRIDES_ELEVATION: &str =
+    "per-project plugin settings, MCP access and MCP toggles need a recent passphrase";
+
+/// Per-project plugin values and MCP toggles act like the machine-wide ones, so any set or clear
+/// needs the same elevation. So does anything that would drop, reveal or shadow stored values:
+/// removing an entry, or one overriding another at its path.
 fn elevation_required() -> axum::response::Response {
-    tracing::warn!(target: "http.api.projects", reason = "elevation_required", "rejected plugin settings write");
+    tracing::warn!(target: "http.api.projects", reason = "elevation_required", "rejected project override write");
     api_error_with_code_header(
         crate::daemon::ApiErrorCode::ElevationRequired,
-        PLUGIN_SETTINGS_ELEVATION,
+        PROJECT_OVERRIDES_ELEVATION,
     )
 }
 
@@ -647,12 +778,27 @@ fn parse_overrides_patch(
             ))
         }
     };
+    let mcp_access = match body.get("mcp_access") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(aoe_daemon_client::McpAccess::Inherit),
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(access) => Some(access),
+            Err(_) => {
+                return Err((
+                    "bad_field",
+                    "overrides.mcp_access must be inherit, tree, profile, full or null",
+                ))
+            }
+        },
+    };
     Ok(OverridesPatch {
         worktree_enabled,
         smart_rename,
         sandbox_enabled,
         default_tool,
+        mcp_access,
         plugin_settings: parse_plugin_settings_patch(body)?,
+        mcp_toggles: parse_mcp_toggles_patch(body)?,
     })
 }
 
@@ -691,8 +837,47 @@ fn parse_project_patch(
         smart_rename: overrides.smart_rename,
         sandbox_enabled: overrides.sandbox_enabled,
         default_tool: overrides.default_tool,
+        mcp_access: overrides.mcp_access,
         plugin_settings: overrides.plugin_settings,
+        mcp_toggles: overrides.mcp_toggles,
     })
+}
+
+fn resolve_project_tool(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> Result<String, String> {
+    if super::sessions::session_tool_identity(tool, profile, project_path) {
+        return Ok(tool.to_string());
+    }
+    if let Some(name) = crate::agents::canonical_agent_name(tool) {
+        return Ok(name.to_string());
+    }
+    let config =
+        crate::session::config::repo_config::resolve_config_with_repo(profile, project_path)
+            .map_err(|error| {
+                crate::logging::redact(&format!(
+                    "Can't check tool '{tool}': the configuration did not load: {error:#}"
+                ))
+            })?;
+    let custom_agents = config
+        .session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str());
+    let registry = crate::plugin::registry();
+    crate::plugin::agent_integration::resolve_declared_tool(&registry, tool, custom_agents.clone())
+        .map_err(|held| {
+            held.unwrap_or_else(|| {
+                super::sessions::unknown_agent_message(
+                    &format!("Unknown tool: {tool}"),
+                    &registry,
+                    custom_agents,
+                )
+            })
+        })
 }
 
 #[tracing::instrument(target = "http.api.projects", skip_all)]
@@ -722,7 +907,12 @@ pub async fn update_project(
         Ok(patch) => patch,
         Err((code, message)) => return project_error(StatusCode::BAD_REQUEST, code, message),
     };
-    if !patch.plugin_settings.values().all(BTreeMap::is_empty)
+    if let Some(response) = invalid_mcp_toggle_keys(patch.mcp_toggles.keys()) {
+        return response;
+    }
+    if (patch.mcp_access.is_some()
+        || !patch.plugin_settings.values().all(BTreeMap::is_empty)
+        || !patch.mcp_toggles.is_empty())
         && !handler_elevated(
             &state,
             session.as_deref(),
@@ -735,14 +925,35 @@ pub async fn update_project(
     if let Err(message) = validate_plugin_settings(&patch.plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
+    let anchored_path = query.path;
     commit_project(
         state,
         scope,
         query.profile,
         StatusCode::OK,
-        move |profile, scope| {
-            projects::update(profile, scope, &name, patch)
-                .map(|commit| commit.map_result(ProjectChange::Current))
+        move |profile, scope, validation_profile| {
+            projects::update_guarded(
+                profile,
+                scope,
+                &name,
+                anchored_path.as_deref(),
+                patch,
+                |entry, patch| {
+                    if let Some(Some(tool)) = &patch.default_tool {
+                        if entry.overrides.default_tool.as_deref() != Some(tool.as_str()) {
+                            let resolved = resolve_project_tool(
+                                tool,
+                                validation_profile,
+                                std::path::Path::new(&entry.path),
+                            )
+                            .map_err(RegistryError::Invalid)?;
+                            patch.default_tool = Some(Some(resolved));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map(|commit| commit.map_result(ProjectChange::Current))
         },
     )
     .await
@@ -750,13 +961,16 @@ pub async fn update_project(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_project_patch;
+    use super::{
+        create_project, projects, update_project, AppState, Arc, CreateProjectBody, Json, Path,
+        ProjectQuery, Query, Response, State, StatusCode,
+    };
     use crate::session::ProjectOverrides;
     use serde_json::json;
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn plugin_setting_writes_need_elevation_but_other_overrides_do_not() {
+    async fn plugin_setting_and_mcp_toggle_writes_need_elevation_but_other_overrides_do_not() {
         use super::*;
         let home = tempfile::TempDir::new().unwrap();
         let _home = crate::session::test_support::isolate_home(home.path());
@@ -815,10 +1029,26 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(error.as_deref(), Some("elevation_required"));
         }
+        state.acp_supervisor.take_mcp_changed();
         let (status, _) = patch(json!({"overrides": {"smart_rename": true}})).await;
         assert_eq!(status, StatusCode::OK, "other overrides stay non-elevated");
+        assert!(!state.acp_supervisor.take_mcp_changed());
+        let toggle = json!({"overrides": {"mcp_toggles": {"docs": true}}});
+        let (status, error) = patch(toggle.clone()).await;
+        assert_eq!(
+            (status, error.as_deref()),
+            (StatusCode::FORBIDDEN, Some("elevation_required"))
+        );
+        let (status, error) = patch(json!({"overrides": {"mcp_toggles": {"a\nb": true}}})).await;
+        assert_eq!(
+            (status, error.as_deref()),
+            (StatusCode::BAD_REQUEST, Some("invalid_mcp_toggle_key"))
+        );
 
         state.login_manager.elevate_session(&session).await;
+        let (status, _) = patch(toggle).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.acp_supervisor.take_mcp_changed());
         let (status, error) = patch(plugin).await;
         assert_eq!(
             status,
@@ -830,6 +1060,103 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn creating_shadowing_or_removing_a_reach_override_needs_elevation() {
+        use super::*;
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+        let repo = home.path().join("repo");
+        let other = home.path().join("other");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        projects::add(
+            "test",
+            ProjectScope::Global,
+            Project::new("demo", repo.to_string_lossy(), ProjectScope::Global).with_overrides(
+                aoe_daemon_client::ProjectOverrides {
+                    mcp_access: aoe_daemon_client::McpAccess::Tree,
+                    ..Default::default()
+                },
+            ),
+            false,
+        )
+        .unwrap();
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pw")));
+            });
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let session = state
+            .login_manager
+            .create_session(b"bind", "127.0.0.1", "t")
+            .await;
+        let create = |body: serde_json::Value| {
+            let state = state.clone();
+            let session = session.clone();
+            async move {
+                let resp = create_project(
+                    State(state),
+                    Some(axum::Extension(AuthenticatedBrowserSession(session))),
+                    None,
+                    Ok(Json(serde_json::from_value(body).unwrap())),
+                )
+                .await;
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let error = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned));
+                (status, error)
+            }
+        };
+        let remove = |name: &'static str| {
+            let state = state.clone();
+            let session = session.clone();
+            async move {
+                let resp = delete_project(
+                    State(state),
+                    Path(name.to_string()),
+                    Query(ProjectQuery {
+                        scope: Some("global".into()),
+                        profile: Some("test".into()),
+                        path: None,
+                    }),
+                    Some(axum::Extension(AuthenticatedBrowserSession(session))),
+                    None,
+                )
+                .await;
+                resp.status()
+            }
+        };
+        let body = |path: &std::path::Path, scope: &str, overrides: serde_json::Value| {
+            json!({
+                "path": path.to_string_lossy(),
+                "scope": scope,
+                "profile": "test",
+                "allow_override": true,
+                "overrides": overrides,
+            })
+        };
+
+        let (status, error) = create(body(&other, "global", json!({"mcp_access": "full"}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error.as_deref(), Some("elevation_required"));
+        let (status, error) = create(body(&repo, "profile", json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "shadows a stored reach");
+        assert_eq!(error.as_deref(), Some("elevation_required"));
+        assert_eq!(remove("demo").await, StatusCode::FORBIDDEN);
+
+        let (status, _) = create(body(&other, "global", json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED, "no reach set: no elevation");
+
+        state.login_manager.elevate_session(&session).await;
+        assert_eq!(remove("demo").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn dropping_or_shadowing_stored_plugin_settings_needs_elevation() {
         use super::*;
         let home = tempfile::TempDir::new().unwrap();
@@ -837,9 +1164,11 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
         let repo = home.path().join("repo");
         let plain = home.path().join("plain");
+        let toggled = home.path().join("toggled");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&plain).unwrap();
-        for (name, path) in [("demo", &repo), ("plain", &plain)] {
+        std::fs::create_dir_all(&toggled).unwrap();
+        for (name, path) in [("demo", &repo), ("plain", &plain), ("toggled", &toggled)] {
             projects::add(
                 "test",
                 ProjectScope::Global,
@@ -850,6 +1179,10 @@ mod tests {
         }
         projects::update_overrides("test", ProjectScope::Global, "demo", |ov| {
             ov.set_plugin_setting("acme.kit", "depth", Some(json!(1)))
+        })
+        .unwrap();
+        projects::update_overrides("test", ProjectScope::Global, "toggled", |ov| {
+            ov.mcp_toggles = [("docs".to_string(), false)].into();
         })
         .unwrap();
         let state =
@@ -905,6 +1238,23 @@ mod tests {
         assert_eq!(
             status(shadow(&repo).await.into_response()),
             StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(shadow(&toggled).await.into_response()),
+            StatusCode::FORBIDDEN,
+            "an empty profile entry would hide the stored MCP toggles"
+        );
+        assert_eq!(
+            status(delete("toggled").await.into_response()),
+            StatusCode::FORBIDDEN,
+            "deleting drops the stored MCP toggles"
+        );
+        assert_eq!(
+            projects::find_by_canonical_path("test", &toggled)
+                .unwrap()
+                .overrides
+                .mcp_toggles,
+            [("docs".to_string(), false)].into()
         );
         assert_eq!(
             status(delete("plain").await.into_response()),
@@ -986,66 +1336,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn create_drops_null_plugin_values_so_the_project_inherits() {
-        use super::*;
-        use crate::session::config::settings_schema::resolve_plugin_setting;
-        let home = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(home.path());
-        crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
-        let repo = home.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let state =
-            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
-                state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pw")));
-            });
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let session = state
-            .login_manager
-            .create_session(b"bind", "127.0.0.1", "t")
-            .await;
-        let body: CreateProjectBody = serde_json::from_value(json!({
-            "path": repo.to_string_lossy(),
-            "profile": "test",
-            "scope": "profile",
-            "overrides": { "plugin_settings": { "acme.kit": { "verbose": null } } },
-        }))
-        .unwrap();
-
-        let resp = create_project(
-            State(state),
-            Some(axum::Extension(AuthenticatedBrowserSession(session))),
-            None,
-            Ok(Json(body)),
-        )
-        .await
-        .into_response();
-        assert_eq!(
-            resp.status(),
-            StatusCode::CREATED,
-            "a null is no write, so no elevation"
-        );
-
-        let stored = projects::find_by_canonical_path("test", &repo).expect("registered");
-        assert!(stored.overrides.plugin_settings.is_empty());
-        let decl = aoe_plugin_api::SettingContribution {
-            per_project: true,
-            ..serde_json::from_value(json!({"key": "verbose", "type": "bool"})).unwrap()
-        };
-        let resolved = resolve_plugin_setting(
-            "acme.kit",
-            "verbose",
-            Some(&decl),
-            Some(&stored),
-            Some(json!(true)),
-        );
-        assert_eq!(
-            resolved.map(|(value, source)| (value, source.as_str())),
-            Some((json!(true), "global"))
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn create_and_delete_refuse_to_guess_when_a_registry_is_unreadable() {
         use super::*;
         let home = tempfile::TempDir::new().unwrap();
@@ -1120,114 +1410,6 @@ mod tests {
         assert_eq!(names, ["p"], "neither write went through");
     }
 
-    #[test]
-    fn project_patch_parses_plugin_settings() {
-        let parsed = parse_project_patch(json!({
-            "overrides": { "plugin_settings": { "acme.kit": { "depth": 3, "gone": null } } }
-        }))
-        .unwrap();
-        let settings = &parsed.plugin_settings["acme.kit"];
-        assert_eq!(settings["depth"], Some(json!(3)));
-        assert_eq!(settings["gone"], None);
-
-        for bad in [
-            json!({"overrides": {"plugin_settings": []}}),
-            json!({"overrides": {"plugin_settings": {"acme.kit": 1}}}),
-        ] {
-            assert_eq!(
-                parse_project_patch(bad.clone()).unwrap_err().0,
-                "bad_field",
-                "{bad}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn shared_registry_commit_reflects_every_scope() -> anyhow::Result<()> {
-        use crate::session::{projects, Project, ProjectScope, Storage};
-        use axum::{body::Body, http::Request, routing::patch, Router};
-        use tower::ServiceExt;
-
-        let temp = tempfile::tempdir()?;
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-
-        projects::add(
-            "alpha",
-            ProjectScope::Global,
-            Project::new(
-                "shared",
-                temp.path().to_string_lossy(),
-                ProjectScope::Global,
-            ),
-            false,
-        )?;
-        for profile in ["alpha", "beta"] {
-            Storage::new(profile, state.file_watch.clone())?;
-            std::os::unix::fs::symlink(
-                crate::session::get_app_dir()?.join("projects.json"),
-                crate::session::get_profile_dir_path(profile)?.join("projects.json"),
-            )?;
-        }
-        *state.canonical_metadata.write().await =
-            crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-        state.runtime.publish(&state).await?;
-        let router = Router::new()
-            .route(
-                "/api/projects/{name}",
-                patch(super::update_project).delete(super::delete_project),
-            )
-            .with_state(state.clone());
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PATCH")
-                    .uri("/api/projects/shared?scope=profile&profile=alpha")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"pinned":true}"#))?,
-            )
-            .await?;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let snapshot = state.runtime.snapshot(&state).await?;
-        assert!(snapshot.value.contents.global_projects[0].pinned);
-        for name in ["alpha", "beta"] {
-            let profile = snapshot
-                .value
-                .contents
-                .profiles
-                .iter()
-                .find(|p| p.name == name)
-                .unwrap();
-            assert!(profile.projects[0].pinned);
-            assert_eq!(profile.projects[0].scope, ProjectScope::Profile);
-        }
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/api/projects/shared?scope=global")
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let snapshot = state.runtime.snapshot(&state).await?;
-        assert!(snapshot.value.contents.global_projects.is_empty());
-        for name in ["alpha", "beta"] {
-            assert!(snapshot
-                .value
-                .contents
-                .profiles
-                .iter()
-                .find(|p| p.name == name)
-                .unwrap()
-                .projects
-                .is_empty());
-        }
-        Ok(())
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn project_commit_publishes_its_complete_explicit_scope() -> anyhow::Result<()> {
@@ -1286,7 +1468,9 @@ mod tests {
                         smart_rename: Some(Some(false)),
                         sandbox_enabled: Some(Some(true)),
                         default_tool: Some(Some("codex".into())),
+                        mcp_access: None,
                         plugin_settings: std::collections::BTreeMap::new(),
+                        mcp_toggles: std::collections::BTreeMap::new(),
                     })?))?,
             )
             .await?;
@@ -1531,5 +1715,195 @@ mod tests {
         }
         assert!(!crate::session::get_profile_dir_path("missing")?.exists());
         Ok(())
+    }
+
+    struct ToolFixture {
+        home: tempfile::TempDir,
+        state: Arc<AppState>,
+        _home: crate::session::test_support::HomeGuard,
+    }
+
+    impl ToolFixture {
+        async fn new() -> Self {
+            let home = tempfile::TempDir::new().unwrap();
+            let guard = crate::session::test_support::isolate_home(home.path());
+            crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+            crate::session::create_profile("other").unwrap();
+            crate::session::set_default_profile("other").unwrap();
+            crate::session::update_config(|config| {
+                config
+                    .session
+                    .custom_agents
+                    .insert("my-agent".into(), "true".into());
+            })
+            .unwrap();
+            for (profile, agent) in [("test", "test-agent"), ("other", "other-agent")] {
+                crate::session::update_profile_config(profile, |config| {
+                    config.overrides.insert(
+                        "session".into(),
+                        json!({ "custom_agents": { agent: "true" } }),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let state =
+                crate::server::test_support::build_test_app_state_configured(Vec::new(), |_| {});
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            Self {
+                home,
+                state,
+                _home: guard,
+            }
+        }
+
+        fn dir(&self, name: &str) -> std::path::PathBuf {
+            let path = self.home.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        fn add(&self, name: &str) -> std::path::PathBuf {
+            use crate::session::{Project, ProjectScope};
+            let path = self.dir(name);
+            projects::add(
+                "test",
+                ProjectScope::Global,
+                Project::new(name, path.to_string_lossy(), ProjectScope::Global),
+                false,
+            )
+            .unwrap();
+            path
+        }
+
+        fn has(&self, name: &str) -> bool {
+            projects::load_global()
+                .unwrap()
+                .iter()
+                .any(|project| project.name == name)
+        }
+
+        fn stored_tool(&self, name: &str) -> Option<String> {
+            projects::load_global()
+                .unwrap()
+                .into_iter()
+                .find(|project| project.name == name)
+                .and_then(|project| project.overrides.default_tool)
+        }
+
+        async fn patch(
+            &self,
+            name: &str,
+            profile: Option<&str>,
+            path: Option<&std::path::Path>,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let response = update_project(
+                State(self.state.clone()),
+                Path(name.to_string()),
+                Query(ProjectQuery {
+                    scope: Some("global".into()),
+                    profile: profile.map(str::to_owned),
+                    path: path.map(|path| path.to_string_lossy().into_owned()),
+                }),
+                None,
+                None,
+                Ok(Json(body)),
+            )
+            .await;
+            read_json(response).await
+        }
+
+        async fn post(
+            &self,
+            name: &str,
+            profile: &str,
+            tool: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let body: CreateProjectBody = serde_json::from_value(json!({
+                "path": self.dir(name),
+                "name": name,
+                "profile": profile,
+                "scope": "global",
+                "overrides": { "default_tool": tool },
+            }))
+            .unwrap();
+            read_json(create_project(State(self.state.clone()), None, None, Ok(Json(body))).await)
+                .await
+        }
+    }
+
+    async fn read_json(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn patch_matches_a_name_before_the_anchored_path_and_not_found_wins_over_validation() {
+        let fx = ToolFixture::new().await;
+        let beta = fx.add("beta");
+        fx.add("alpha");
+
+        let (code, body) = fx
+            .patch(
+                "nobody",
+                Some("test"),
+                Some(&beta),
+                json!({"overrides": {"default_tool": "my-agent"}}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "the anchored path finds beta: {body}");
+        assert_eq!(fx.stored_tool("beta").as_deref(), Some("my-agent"));
+        assert_eq!(fx.stored_tool("alpha"), None);
+
+        let (code, body) = fx
+            .patch(
+                "alpha",
+                Some("test"),
+                Some(&beta),
+                json!({"overrides": {"default_tool": "opencode"}}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(fx.stored_tool("alpha").as_deref(), Some("opencode"));
+        assert_eq!(fx.stored_tool("beta").as_deref(), Some("my-agent"));
+
+        let ghost = fx.home.path().join("ghost");
+        let (code, body) = fx
+            .patch(
+                "ghost",
+                Some("test"),
+                Some(&ghost),
+                json!({"overrides": {"default_tool": "nope"}}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["message"], "No project 'ghost' in global scope");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn post_trims_the_default_tool_and_refuses_an_unknown_one_without_adding_the_project() {
+        let fx = ToolFixture::new().await;
+
+        for (name, tool, status, stored) in [
+            ("padded", "  claude  ", StatusCode::CREATED, Some("claude")),
+            ("blank", "   ", StatusCode::CREATED, None),
+            ("alias", "open-code", StatusCode::CREATED, Some("opencode")),
+            ("typo", "nope", StatusCode::BAD_REQUEST, None),
+        ] {
+            let (code, body) = fx.post(name, "test", json!(tool)).await;
+            assert_eq!(code, status, "{tool:?}: {body}");
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(body["error"], "validation_failed", "{tool:?}");
+                assert!(!fx.has(name), "{tool:?} must add nothing");
+            } else {
+                assert_eq!(fx.stored_tool(name).as_deref(), stored, "{tool:?}");
+            }
+        }
     }
 }

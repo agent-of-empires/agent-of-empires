@@ -1,6 +1,6 @@
-// #1189: resolved theme payloads repaint the dashboard's CSS variables.
+// #1189: the cached theme paints before React.
 
-import { test, expect, installDefaultMocks } from "./helpers/mockedTest";
+import { test, expect } from "./helpers/mockedTest";
 
 interface ResolvedThemePayload {
   name: string;
@@ -50,41 +50,13 @@ function dracula(): ResolvedThemePayload {
   };
 }
 
-async function stubTheme(
-  page: import("@playwright/test").Page,
-  byName: Record<string, ResolvedThemePayload>,
-  current: ResolvedThemePayload,
-) {
-  await page.route("**/api/theme/current", (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(current),
-    }),
-  );
-  await page.route("**/api/themes/*", (route) => {
-    const url = new URL(route.request().url());
-    const name = decodeURIComponent(url.pathname.split("/").pop() ?? "");
-    const payload = byName[name];
-    if (!payload) {
-      route.fulfill({ status: 404, body: "not found" });
-      return;
-    }
-    route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(payload),
-    });
-  });
-}
-
 async function readCssVar(page: import("@playwright/test").Page, name: string): Promise<string> {
   return await page.evaluate((n) => {
     return document.documentElement.style.getPropertyValue(n).trim();
   }, name);
 }
 
-test.describe("Theme picker runtime palette swap (#1189)", () => {
+test.describe("Theme bootstrap (#1189)", () => {
   test("pre-React bootstrap paints cached theme before hydration", async ({ page }) => {
     // The cached payload must paint from /theme-bootstrap.js before React; /api/theme/current never resolves, and a CSP
     // violation (an inlined bootstrap) fails the test (#1197).
@@ -124,50 +96,87 @@ test.describe("Theme picker runtime palette swap (#1189)", () => {
       .toBe("#282a36");
     const dataTheme = await page.evaluate(() => document.documentElement.dataset.theme);
     expect(dataTheme).toBe("dracula");
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#282a36");
+    await expect(page.locator("#top-edge")).toHaveCSS("background-color", "rgb(40, 42, 54)");
 
     expect(violations).toEqual([]);
   });
-
-  test("the mount-fetched theme repaints the css vars and the chrome elements", async ({ page }) => {
-    await stubTheme(page, { dracula: dracula() }, dracula());
-    await page.goto("/");
-    await expect.poll(() => readCssVar(page, "--color-surface-900")).toBe("#282a36");
-
-    expect(await readCssVar(page, "--color-text-primary")).toBe("#f8f8f2");
-    expect(await readCssVar(page, "--term-bg")).toBe("#282a36");
-
-    // Dracula's surface-900 is rgb(40, 42, 54).
-    const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    expect(bg).toMatch(/40,\s*42,\s*54/);
-  });
 });
 
-test("a theme picked in one window repaints another open window without navigating", async ({ page, context }) => {
-  // Each window's fetched zinc carries its own surface-850, so a window showing it has applied its own mount fetch (the
-  // pre-React bootstrap and storage events paint the other window's payload instead). Loading them in turn leaves no
-  // fetch in flight to re-persist zinc over the pick.
-  const zinc = (surface850: string) => ({
-    ...dracula(),
-    name: "zinc",
-    web: { cssVars: { "--color-surface-900": "#1c1c1f", "--color-surface-850": surface850 } },
-  });
-  await stubTheme(page, { dracula: dracula() }, zinc("#1c1c1e"));
+// iOS 26 and later colour the strip behind an installed app's clock from #top-edge. Chromium has no such strip, so this
+// checks what iOS reads: a fixed box across the window, over 10px tall, in the colour of the page under it.
+test("on a phone the browser's bar and the clock's strip match each page, through a theme change", async ({ page }) => {
+  const light = { ...dracula(), name: "latte", appearance: "light" as const };
+  light.web = { cssVars: { ...light.web.cssVars, "--color-surface-900": "#eff1f5", "--color-surface-950": "#dce0e8" } };
+  let current: ResolvedThemePayload = dracula();
+  let signedIn = true;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/theme/current", (r) => r.fulfill({ json: current }));
+  await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: true, authenticated: signedIn } }));
+  const edge = page.locator("#top-edge");
+  const expectTop = async (hex: string, rgb: string) => {
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", hex);
+    await expect(edge).toHaveCSS("background-color", rgb);
+  };
+
   await page.goto("/");
-  await expect.poll(() => readCssVar(page, "--color-surface-850")).toBe("#1c1c1e");
-  const other = await context.newPage();
-  await installDefaultMocks(other);
-  await stubTheme(other, { dracula: dracula() }, zinc("#1c1c20"));
-  await other.goto("/");
-  await expect.poll(() => readCssVar(other, "--color-surface-850")).toBe("#1c1c20");
-  // The other window's mount fetch persisted its payload, which reaches this window as an async storage event. Wait for
-  // that repaint too, so it cannot bump the applied sequence past the pick's response.
-  await expect.poll(() => readCssVar(page, "--color-surface-850")).toBe("#1c1c20");
+  await expectTop("#161721", "rgb(22, 23, 33)");
+  expect(await edge.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 12 });
+  const shot = () => page.screenshot({ animations: "disabled", clip: { x: 0, y: 0, width: 390, height: 12 } });
+  const painted = await shot();
+  await edge.evaluate((el) => (el.style.display = "none"));
+  expect((await shot()).equals(painted), "the edge paints nothing").toBe(true);
+  await edge.evaluate((el) => (el.style.display = ""));
+  const hit = await page.evaluate(() => document.elementFromPoint(195, 4)?.id);
+  expect(hit, "a tap goes through the edge").not.toBe("top-edge");
 
-  await page.evaluate(() =>
-    window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name: "dracula" } })),
-  );
-  await expect.poll(() => readCssVar(page, "--color-surface-900")).toBe("#282a36");
+  current = light;
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed")));
+  await expectTop("#dce0e8", "rgb(220, 224, 232)");
 
-  await expect.poll(() => readCssVar(other, "--color-surface-900")).toBe("#282a36");
-  expect(await other.evaluate(() => getComputedStyle(document.body).backgroundColor)).toMatch(/40,\s*42,\s*54/);
+  await page.goto("/settings");
+  await expectTop("#eff1f5", "rgb(239, 241, 245)");
+
+  // A dialog dims the page, and the strip with it.
+  await page.evaluate(() => {
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      '<div class="page-dim invisible"></div><div hidden><i class="page-dim"></i></div>',
+    );
+  });
+  await expect(edge, "closed sheets dim nothing").toHaveCSS("background-color", "rgb(239, 241, 245)");
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(edge).toHaveCSS("background-color", /0\.37/);
+
+  signedIn = false;
+  await page.goto("/");
+  await expect(page.locator('input[type="password"]')).toBeVisible();
+  await expectTop("#eff1f5", "rgb(239, 241, 245)");
+});
+
+test("an iPhone app added with the black bar is told once that re-adding it makes the strip follow the theme", async ({
+  page,
+}) => {
+  const light = { ...dracula(), appearance: "light" as const };
+  await page.setViewportSize({ width: 402, height: 812 });
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, "standalone", { get: () => true });
+    Object.defineProperty(Navigator.prototype, "userAgent", { get: () => "Mozilla/5.0 (iPhone)" });
+    Object.defineProperty(Screen.prototype, "width", { get: () => 402 });
+    Object.defineProperty(Screen.prototype, "height", { get: () => 874 });
+  });
+  await page.route("**/api/theme/current", (r) => r.fulfill({ json: light }));
+  await page.goto("/");
+  await page.evaluate((t) => {
+    localStorage.clear();
+    localStorage.setItem("aoe-resolved-theme", t);
+  }, JSON.stringify(light));
+
+  await page.reload();
+  const notice = page.getByText("black strip behind the clock");
+  await expect(notice).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(notice).toBeHidden();
+  expect(await page.evaluate(() => localStorage.getItem("aoe-ios-install"))).toBe("settled");
 });

@@ -1,23 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { PluginCommand, PluginUiEntry } from "../api";
-import {
-  buildPluginCommandActions,
-  invokeActionlessCommand,
-  matchPluginChord,
-  parsePluginChord,
-  pickKeybindEffect,
-  resolveCommandLinks,
-} from "../pluginCommands";
+import { buildPluginCommandActions, pickKeybindEffect, resolveCommandLinks } from "../pluginCommands";
 
 vi.mock("../api", async (orig) => ({
   ...(await orig<typeof import("../api")>()),
   invokePluginCommand: vi.fn().mockResolvedValue(true),
 }));
 import { invokePluginCommand } from "../api";
-
-vi.mock("../toastBus", () => ({ reportError: vi.fn() }));
-import { reportError } from "../toastBus";
 
 const openPr: PluginCommand = {
   fqid: "plugin.acme.github.open_pr",
@@ -49,22 +39,6 @@ const prB = { href: "https://github.com/o/b/pull/2", tooltip: "b: PR #2" };
 const key = (k: string, over: Partial<KeyboardEvent> = {}) =>
   ({ ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, key: k, ...over }) as KeyboardEvent;
 
-describe("chords", () => {
-  it.each([
-    ["Ctrl+Shift+G", { ctrl: true, shift: true, alt: false, meta: false, base: "g" }],
-    ["g+h", null],
-    ["Ctrl+Shift", null],
-  ])("parsePluginChord(%j)", (chord, expected) => {
-    expect(parsePluginChord(chord)).toEqual(expected);
-  });
-
-  it("matchPluginChord needs every modifier and the base key", () => {
-    const chord = parsePluginChord("Ctrl+Shift+G")!;
-    expect(matchPluginChord(chord, key("G"))).toBe(true);
-    expect(matchPluginChord(chord, key("g", { shiftKey: false }))).toBe(false);
-  });
-});
-
 describe("resolveCommandLinks", () => {
   it.each<[string, Record<string, unknown>, { href: string; label: string }[]]>([
     [
@@ -77,9 +51,10 @@ describe("resolveCommandLinks", () => {
     ],
     ["deduped hrefs", { items: [prA, prA] }, [{ href: prA.href, label: prA.tooltip }]],
     ["malformed items skipped", { items: [null, "nope", 42, prA] }, [{ href: prA.href, label: prA.tooltip }]],
+    ["items: [] clears the top-level href", { items: [], href: "https://github.com/o/a/pull/9" }, []],
     [
       "the top-level href fallback",
-      { items: [], href: "https://github.com/o/a/pull/9" },
+      { href: "https://github.com/o/a/pull/9" },
       [{ href: "https://github.com/o/a/pull/9", label: "https://github.com/o/a/pull/9" }],
     ],
   ])("%s", (_name, payload, expected) => {
@@ -88,27 +63,6 @@ describe("resolveCommandLinks", () => {
 });
 
 describe("buildPluginCommandActions", () => {
-  it("builds one titled entry for a single link, and none without a link", () => {
-    const actions = buildPluginCommandActions([openPr], [entry({ href: prA.href })], "s1");
-    expect(actions).toEqual([
-      expect.objectContaining({
-        id: "plugin:plugin.acme.github.open_pr",
-        title: "Open GitHub PR",
-        group: "Actions",
-        shortcut: "Ctrl+Shift+G",
-      }),
-    ]);
-    expect(buildPluginCommandActions([openPr], [], "s1")).toEqual([]);
-  });
-
-  it("builds one entry per PR in a multi-repo workspace", () => {
-    const actions = buildPluginCommandActions([openPr], [entry({ items: [prA, prB] })], "s1");
-    expect(actions.map((a) => [a.id, a.title, a.shortcut])).toEqual([
-      ["plugin:plugin.acme.github.open_pr:0", "Open GitHub PR: a: PR #1", undefined],
-      ["plugin:plugin.acme.github.open_pr:1", "Open GitHub PR: b: PR #2", undefined],
-    ]);
-  });
-
   it("invokes an action-less command only with an active session", () => {
     expect(buildPluginCommandActions([refresh], [], null)).toEqual([]);
     const [action] = buildPluginCommandActions([refresh], [], "s1");
@@ -120,19 +74,6 @@ describe("buildPluginCommandActions", () => {
     vi.mocked(invokePluginCommand).mockClear();
     action!.perform();
     expect(invokePluginCommand).toHaveBeenCalledWith("plugin.acme.github.refresh", "s1");
-  });
-});
-
-describe("invokeActionlessCommand", () => {
-  it("error-toasts only when the invocation is rejected", async () => {
-    vi.mocked(reportError).mockClear();
-    vi.mocked(invokePluginCommand).mockResolvedValueOnce(true);
-    invokeActionlessCommand(refresh, "s1");
-    await new Promise((r) => setTimeout(r, 0));
-    expect(reportError).not.toHaveBeenCalled();
-    vi.mocked(invokePluginCommand).mockResolvedValueOnce(false);
-    invokeActionlessCommand(refresh, "s1");
-    await vi.waitFor(() => expect(reportError).toHaveBeenCalledWith("Failed to run Refresh PRs"));
   });
 });
 

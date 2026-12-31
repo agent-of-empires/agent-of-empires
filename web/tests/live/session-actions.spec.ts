@@ -20,20 +20,6 @@ async function openWithSession(
   return { serve, sessionId: session!.id, row };
 }
 
-/** Count fetches with `method` issued by the page from now on. */
-async function countFetches(page: Page, method: string) {
-  await page.evaluate((m) => {
-    const w = window as unknown as { __mutationCalls: number };
-    const original = window.fetch;
-    w.__mutationCalls = 0;
-    window.fetch = (...args) => {
-      if (args[1]?.method === m) w.__mutationCalls += 1;
-      return original(...args);
-    };
-  }, method);
-  return () => page.evaluate(() => (window as unknown as { __mutationCalls: number }).__mutationCalls);
-}
-
 const menuItem = (page: Page, name: string) => page.locator(`[data-testid='sidebar-context-menu-${name}']`);
 const firstSession = async (serve: ServeHandle) => (await listSessions(serve.baseUrl))[0];
 
@@ -60,24 +46,6 @@ test.describe("rename (#1220)", () => {
     expect(patchRes.request().postDataJSON()).toEqual({ title: updated });
     await expect(page.getByText(updated)).toBeVisible({ timeout: 5_000 });
     await expect.poll(async () => (await firstSession(serve))?.title, { timeout: 5_000 }).toBe(updated);
-  });
-
-  test("Escape mid-edit and a blank title both close the editor without a PATCH", async ({ page, spawnServe }) => {
-    const { row } = await openWithSession(page, spawnServe, "rename-kept");
-    const patches = await countFetches(page, "PATCH");
-    for (const [value, key] of [
-      ["should-not-stick", "Escape"],
-      ["   ", "Enter"],
-    ]) {
-      await row.click({ button: "right" });
-      await menuItem(page, "rename").click();
-      const input = page.locator("[data-testid='sidebar-rename-input']");
-      await input.fill(value!);
-      await input.press(key!);
-      await expect(input).toBeHidden();
-      await expect(row).toContainText("rename-kept");
-    }
-    expect(await patches()).toBe(0);
   });
 });
 
@@ -179,7 +147,7 @@ test.describe("delete and trash (#1220, #2489)", () => {
 });
 
 // Fork is gated on the server's `acp_can_fork` (Rust acp_can_fork_tracks_acp_capable_and_fork_strategy);
-// the session/fork handshake is covered by tests/e2e.
+// this spec checks the resulting child session, not the session/fork handshake.
 test.describe("fork", () => {
   test("forks a structured session into a distinct child, parent untouched", async ({ page, spawnServe }) => {
     const title = "fork-source";

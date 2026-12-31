@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-pub(crate) use crate::session::path_identity::canonicalize_or_raw;
+pub use crate::session::path_identity::canonicalize_or_raw;
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
@@ -20,13 +20,14 @@ mod omp;
 mod opencode;
 mod pi;
 mod prime;
+mod startup_turns;
+pub mod store;
 
-pub(crate) use claude::encode_claude_project_path;
-pub(crate) use claude::exports_claude_store;
-pub(crate) use claude::{
+pub use store::encode_claude_project_path;
+
+pub use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
-    claude_host_transcript_lookup, claude_transcript_confirmed_absent_in,
-    claude_transcript_lookup_in, is_default_claude_store, is_explicit_claude_store_route,
+    claude_host_transcript_lookup, claude_transcript_lookup_in, claude_transcript_lookup_in_store,
     ClaudeStorePin,
 };
 #[cfg(test)]
@@ -42,7 +43,7 @@ pub(crate) use gemini::{
 };
 pub(crate) use hermes::hermes_poll_fn_sandboxed_store;
 pub(crate) use kimi::{kimi_poll_fn_sandboxed_store, selected_index_record, KIMI_INDEX_MAX_BYTES};
-pub(crate) use omp::*;
+pub use omp::*;
 pub(crate) use opencode::{fork_opencode_session_id, preassign_opencode_session_id};
 pub(crate) use pi::{
     extract_pi_header_fields, find_pi_transcript, pi_sidecar_poll_fn, read_pi_session_observation,
@@ -51,6 +52,13 @@ pub(crate) use prime::{
     hand_off_root_transcript as hand_off_prime_root_transcript, prime_agent_poll_fn_sandboxed,
     root_session_header, validate_root_transcript as validate_prime_root_transcript,
     PrimeRootPublication, PRIME_AGENT_HEADER_SCAN_BYTES, PRIME_AGENT_MAX_SESSION_FILES,
+};
+pub use startup_turns::{
+    delivered_startup_turns, launched_startup_turns, replaces_startup_turn, strip_startup_messages,
+    strip_startup_prompt, LaunchedTurns, PreviousLaunch, StartupTurnOptions,
+};
+pub(crate) use startup_turns::{
+    expansion_cannot_produce_flag, flag_takes_value, inspect_shell_syntax,
 };
 
 pub(crate) fn canonicalize_allowing_missing_leaf(path: &Path) -> Option<PathBuf> {
@@ -81,13 +89,13 @@ pub(crate) fn validated_session_id(id: String) -> Option<String> {
 }
 
 /// A UUID v4 for pinning an agent session id at launch.
-pub(crate) fn generate_session_uuid() -> String {
+pub fn generate_session_uuid() -> String {
     Uuid::new_v4().to_string()
 }
 
 pub(crate) const MAX_SESSION_ID_LEN: usize = 256;
 
-pub(crate) fn is_valid_session_id(id: &str) -> bool {
+pub fn is_valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
         && id.len() <= MAX_SESSION_ID_LEN
@@ -311,7 +319,10 @@ pub(crate) fn run_with_timeout_limit(
         .flatten()
         .unwrap_or_default();
     if stdout_bytes.len() > max_stdout_bytes {
-        anyhow::bail!("{} exceeded its stdout limit", label);
+        anyhow::bail!(
+            "{label}: {}, so AoE did not use its output",
+            crate::process::printed_too_much(cmd.get_program(), max_stdout_bytes)
+        );
     }
     if !status.success() {
         anyhow::bail!("{} command failed", label);
@@ -376,25 +387,6 @@ mod tests {
         assert_eq!(
             canonicalize_or_raw(&spelled),
             std::fs::canonicalize(temp.path()).unwrap()
-        );
-    }
-
-    /// The resolver normalizes the existing prefix of a path and re-appends
-    /// the missing leaf, so a path spelled through a symlink names the same
-    /// directory as the resolved spelling. Callers key on this: a caller that
-    /// spells a path one way must not silently disagree with a probe that
-    /// spells it the other way.
-    #[test]
-    fn canonicalize_or_raw_resolves_a_symlinked_prefix_for_a_missing_leaf() {
-        let temp = tempfile::tempdir().unwrap();
-        let alias = temp.path().join("alias");
-        let real = temp.path().join("real");
-        std::fs::create_dir_all(&real).unwrap();
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-        assert_eq!(
-            canonicalize_or_raw(alias.join("gone")),
-            canonicalize_or_raw(real.join("gone")),
-            "a path spelled through a symlink must name the resolved leaf"
         );
     }
 

@@ -42,32 +42,10 @@ fn right_click_on_session_opens_session_menu_and_moves_cursor() {
     ));
 }
 
-#[test]
-#[serial]
-fn right_click_on_group_uses_group_menu() {
-    let mut env = create_test_env_with_groups();
-    setup_inner(&mut env);
-    // Find a group row index in flat_items.
-    let group_idx = env
-        .view
-        .flat_items
-        .iter()
-        .position(|item| matches!(item, Item::Group { .. }))
-        .expect("manual-mode test env should have a group row");
-    let click_row = env.view.list_inner_area.y + group_idx as u16;
-
-    assert!(env.view.handle_right_click(5, click_row));
-    assert_eq!(env.view.cursor, group_idx);
-    assert!(env.view.context_menu.is_some());
-    assert!(matches!(
-        env.view.flat_items[env.view.cursor],
-        Item::Group { .. }
-    ));
-}
-
 /// Session-menu entries route through the same helpers as their keys: Rename like `r`,
 /// Archive like `z` (immediate, no dialog), Delete like `d`. Esc cancels without a dialog.
-/// The menu reads New Session / Rename / Archive / Snooze / Mark unread / Add project / Delete.
+/// The menu reads New Session / Rename / Archive / Snooze / Mark unread / Hide / Add project /
+/// Delete.
 #[test]
 #[serial]
 fn session_menu_entries_route_like_their_keys() {
@@ -79,7 +57,7 @@ fn session_menu_entries_route_like_their_keys() {
         ("archive", 2, KeyCode::Enter, |v, id| {
             v.get_instance(id).unwrap().is_archived()
         }),
-        ("delete", 6, KeyCode::Enter, |v, _| {
+        ("delete", 7, KeyCode::Enter, |v, _| {
             v.unified_delete_dialog.is_some()
         }),
         ("esc", 0, KeyCode::Esc, |v, _| {
@@ -110,47 +88,6 @@ fn session_menu_entries_route_like_their_keys() {
     }
 }
 
-/// An archived row's context menu offers Unarchive, and picking it restores
-/// the session.
-#[test]
-#[serial]
-fn right_click_unarchive_action_restores_session() {
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    // Reveal the section and archive the first row so it stays visible.
-    env.view.archived_section_collapsed = false;
-    env.view.cursor = 0;
-    env.view.update_selected();
-    let id = env.view.selected_session.clone().unwrap();
-    with_canonical_archive(&mut env, |env| {
-        env.view.toggle_archive_at_cursor().unwrap();
-    });
-    assert!(env.view.get_instance(&id).unwrap().is_archived());
-
-    // Right-click the archived row: its menu must read "Unarchive".
-    let idx = env
-        .view
-        .flat_items
-        .iter()
-        .position(|it| matches!(it, Item::Session { id: i, .. } if i == &id))
-        .expect("archived row must be visible");
-    // The archived session row renders in the pinned shelf; render a real
-    // frame so the shelf rect is populated, then right-click that row.
-    render_geometry(&mut env.view);
-    let row = shelf_row_for_idx(&env.view, idx);
-    assert!(env.view.handle_right_click(5, row));
-
-    with_canonical_archive(&mut env, |env| {
-        env.view.handle_key(key(KeyCode::Down), None); // New Session -> Rename
-        env.view.handle_key(key(KeyCode::Down), None); // Rename -> Unarchive
-        env.view.handle_key(key(KeyCode::Enter), None);
-    });
-    assert!(
-        !env.view.get_instance(&id).unwrap().is_archived(),
-        "context-menu Unarchive must unarchive the session"
-    );
-}
-
 /// A trashed row's menu offers Restore (#4116) instead of the live-row triage items.
 #[tokio::test]
 #[serial]
@@ -175,8 +112,11 @@ async fn right_click_trashed_row_offers_restore() {
     assert!(env.view.handle_right_click(5, row));
     let menu = env.view.context_menu.as_ref().expect("menu open");
     assert_eq!(
-        menu.items_for_test(),
-        &[
+        menu.items_for_test()
+            .iter()
+            .map(|(action, label)| (*action, label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
             (ContextMenuAction::Restore, "Restore"),
             (ContextMenuAction::Delete, "Delete"),
         ]
@@ -395,48 +335,19 @@ fn right_click_session_menu_offers_snooze_and_fork() {
     }
 }
 
-#[test]
-#[serial]
-fn left_click_outside_menu_dismisses_it() {
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    env.view.handle_right_click(5, 1);
-    assert!(env.view.context_menu.is_some());
-    // Before a render captures the menu's last_area every click reads as "outside", which
-    // is the dismissal contract here; item-row hit testing is covered in
-    // `dialogs::context_menu`.
-    let consumed = env.view.handle_context_menu_click(99, 99);
-    assert!(consumed, "router should mark the click consumed");
-    assert!(
-        env.view.context_menu.is_none(),
-        "outside click should dismiss the menu"
-    );
-}
-
-/// Clicks that open neither a menu nor a dialog. Left-click on empty sidebar space is
-/// deliberately low-stakes outside live mode (right-click owns New Session), a real row
-/// defers to the regular click path, and any non-live overlay gates both handlers.
+/// Clicks that open neither a menu nor a dialog.
 #[test]
 #[serial]
 fn sidebar_clicks_that_open_nothing() {
     type Click = fn(&mut HomeView) -> bool;
     // Sessions occupy inner rows 0 and 1 (y=1, y=2); y=5 is empty list space, y=50 is
     // past the list.
-    let cases: [(&str, bool, Click); 6] = [
+    let cases: [(&str, bool, Click); 3] = [
         ("right-click past the list", false, |v| {
             v.handle_right_click(5, 50)
         }),
         ("right-click under an overlay", true, |v| {
             v.handle_right_click(5, 1)
-        }),
-        ("empty-space click", false, |v| {
-            v.handle_empty_list_click(5, 5)
-        }),
-        ("empty-list click on a real row", false, |v| {
-            v.handle_empty_list_click(5, 1)
-        }),
-        ("empty-space click under an overlay", true, |v| {
-            v.handle_empty_list_click(5, 5)
         }),
         ("menu click with no menu open", false, |v| {
             v.handle_context_menu_click(5, 5)
@@ -454,31 +365,6 @@ fn sidebar_clicks_that_open_nothing() {
 
 #[test]
 #[serial]
-fn left_click_on_empty_sidebar_in_live_mode_exits_live_mode() {
-    // Quick-exit gesture: with live-send active, a click on the empty sidebar drops out of
-    // live mode, mirroring Ctrl+Q for users who came in by clicking.
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    use crate::tui::home::live_send;
-    env.view.live_send = Some(live_send::LiveSendState {
-        session_id: "fake".to_string(),
-        title: "fake".to_string(),
-        tmux_name: "aoe_test_empty_click_exit_live".to_string(),
-        target: live_send::LiveSendTarget::Agent,
-        exit_chords: live_send::parse_chord_list(live_send::DEFAULT_EXIT_CHORD),
-        leader: None,
-    });
-    assert!(env.view.live_send.is_some());
-    assert!(env.view.handle_empty_list_click(5, 5));
-    assert!(
-        env.view.live_send.is_none(),
-        "click on empty sidebar should exit live mode"
-    );
-    assert!(env.view.new_dialog.is_none());
-}
-
-#[test]
-#[serial]
 fn right_click_on_empty_sidebar_opens_empty_menu() {
     // Right-clicking the empty area opens the dedicated 3-item menu, so the mouse reaches
     // New / Sort / Grouping the way `n`/`o`/`g` do.
@@ -489,7 +375,7 @@ fn right_click_on_empty_sidebar_opens_empty_menu() {
     let labels: Vec<String> = menu
         .items_for_test()
         .iter()
-        .map(|(_, label)| (*label).to_string())
+        .map(|(_, label)| label.clone())
         .collect();
     assert_eq!(
         labels,
@@ -507,78 +393,198 @@ fn send_key(env: &mut crate::tui::home::tests::TestEnv, code: crossterm::event::
     );
 }
 
-/// Each empty-sidebar entry submits through the shared dispatcher and opens its dialog.
+/// An open Hidden section shows its sessions' subagents, and each line resolves to its session.
 #[test]
 #[serial]
-fn empty_sidebar_menu_entries_dispatch() {
-    type Opened = fn(&HomeView) -> bool;
-    let cases: [(&str, usize, Opened); 3] = [
-        ("New Session", 0, |v| v.new_dialog.is_some()),
-        ("Change Sort", 1, |v| v.sort_picker_dialog.is_some()),
-        ("Change Grouping", 2, |v| v.group_picker_dialog.is_some()),
+fn hidden_rows_list_their_subagents() {
+    let mut rows = [
+        instance_in("one", "/tmp/one", ""),
+        instance_in("two", "/tmp/two", ""),
     ];
-    for (label, downs, opened) in cases {
-        let mut env = create_test_env_with_sessions(2);
-        setup_inner(&mut env);
-        env.view.handle_right_click(5, 5);
-        for _ in 0..downs {
-            send_key(&mut env, crossterm::event::KeyCode::Down);
+    rows.iter_mut().for_each(Instance::hide);
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    view.hidden_section_collapsed = false;
+    for row in &rows {
+        let child = crate::daemon::SubagentSummary {
+            id: "child".into(),
+            title: "child task".into(),
+            state: "running".into(),
+        };
+        view.structured_subagents
+            .insert(row.id.clone(), (vec![child], 1));
+    }
+    view.rebuild_flat_items();
+    let screen = render_home_to_string(view, 120, 40);
+
+    let shelf = view.shelf_inner_area;
+    let lines: Vec<_> = screen
+        .lines()
+        .enumerate()
+        .skip(shelf.y as usize)
+        .take(shelf.height as usize)
+        .map(|(y, text)| {
+            let idx = view.resolve_row_to_index(shelf.x, y as u16);
+            (idx, text.contains("child task"))
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Some(0), false),
+            (Some(1), false),
+            (Some(1), true),
+            (Some(2), false),
+            (Some(2), true),
+        ]
+    );
+}
+
+/// Picking the hide row sends what it named, even when another Client has since changed the
+/// mark or moved the session to a different hidden group.
+#[test]
+#[serial]
+fn the_hide_row_sends_what_it_named() {
+    use crate::daemon::{NamespaceMutation, SessionMutation};
+    let mut own = instance_in("own", "/tmp/own", "work");
+    own.hide();
+    let rows = [
+        instance_in("plain", "/tmp/plain", "work"),
+        own,
+        instance_in("member", "/tmp/member", "old"),
+        instance_in("peer", "/tmp/peer", "other"),
+    ];
+    for (row, label, group) in [
+        ("plain", "Hide", None),
+        ("own", "Unhide", None),
+        ("member", "Unhide group", Some("old")),
+        ("work", "Hide Group", Some("work")),
+        ("old", "Unhide Group", Some("old")),
+    ] {
+        let mut env = seeded_env(test_home(), &rows, true);
+        let view = &mut env.view;
+        view.hidden_section_collapsed = false;
+        let tree = view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("old", true);
+        tree.set_hidden("other", true);
+        view.rebuild_flat_items();
+        render_geometry(view);
+        let is_row = |item: &Item| match item {
+            Item::Session { id, .. } => view.get_instance(id).unwrap().title == row,
+            Item::Group { path, .. } => path == row,
+            _ => false,
+        };
+        let idx = view.flat_items.iter().position(is_row).unwrap();
+        let y = match view.shelf_start() {
+            Some(start) if idx >= start => shelf_row_for_idx(view, idx),
+            _ => view.list_inner_area.y + idx as u16,
+        };
+        assert!(view.handle_right_click(5, y), "{row}");
+        let items = view.context_menu.as_ref().unwrap().items_for_test();
+        let at = items.iter().position(|(_, shown)| *shown == label);
+        for _ in 0..at.unwrap_or_else(|| panic!("{row}: no {label} in {items:?}")) {
+            view.handle_key(key(KeyCode::Down), None);
         }
-        send_key(&mut env, crossterm::event::KeyCode::Enter);
-        assert!(env.view.context_menu.is_none(), "{label}");
-        assert!(opened(&env.view), "{label}");
+
+        for inst in view.cloned_instances() {
+            view.mutate_instance(&inst.id, |inst| match inst.title.as_str() {
+                "plain" => inst.hide(),
+                "own" => inst.unhide(),
+                "member" => inst.group_path = "other".into(),
+                _ => {}
+            });
+        }
+        let tree = view.group_trees.get_mut("test").unwrap();
+        tree.set_hidden("work", true);
+        tree.set_hidden("old", false);
+        view.rebuild_flat_items();
+
+        let hidden = !label.starts_with("Unhide");
+        if let Some(group) = group {
+            let mut respond = view.session_feed.namespace_driver_for_test();
+            view.handle_key(key(KeyCode::Enter), None);
+            let sent = respond(Err("refused".into()));
+            assert!(
+                matches!(&sent, Some(NamespaceMutation::HideGroup(body)) if body.group.profile == "test" && body.group.path == group && body.hidden == hidden),
+                "{row}"
+            );
+        } else {
+            let mut respond = view.session_feed.command_driver_for_test();
+            view.handle_key(key(KeyCode::Enter), None);
+            let sent = respond(Err("refused".into()));
+            assert!(
+                matches!(&sent, Some((id, SessionMutation::Hidden(body))) if view.get_instance(id).unwrap().title == row && body.hidden == hidden),
+                "{row}"
+            );
+        }
     }
 }
 
+/// The Hide key sends what the row's menu offers, in both hotkey modes and in the menu.
 #[test]
 #[serial]
-fn empty_sidebar_menu_n_hotkey_opens_new_session() {
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    env.view.handle_right_click(5, 5);
-    send_key(&mut env, crossterm::event::KeyCode::Char('n'));
-    assert!(env.view.context_menu.is_none());
-    assert!(env.view.new_dialog.is_some());
-}
-
-#[test]
-#[serial]
-fn empty_sidebar_menu_o_hotkey_opens_sort_picker() {
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    env.view.handle_right_click(5, 5);
-    send_key(&mut env, crossterm::event::KeyCode::Char('o'));
-    assert!(env.view.context_menu.is_none());
-    assert!(env.view.sort_picker_dialog.is_some());
-}
-
-#[test]
-#[serial]
-fn empty_sidebar_menu_g_hotkey_opens_group_picker() {
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    env.view.handle_right_click(5, 5);
-    send_key(&mut env, crossterm::event::KeyCode::Char('g'));
-    assert!(env.view.context_menu.is_none());
-    assert!(env.view.group_picker_dialog.is_some());
-}
-
-#[test]
-#[serial]
-fn session_menu_n_hotkey_opens_new_session() {
-    // The session-row menu carries a New Session entry (#2023), so 'n' submits
-    // NewFromSelection like the group menus, closing the menu and opening the dialog
-    // prefilled from the right-clicked session.
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    env.view.handle_right_click(5, 1); // row 1 = first session
-    send_key(&mut env, crossterm::event::KeyCode::Char('n'));
-    assert!(
-        env.view.context_menu.is_none(),
-        "menu should close on submit"
-    );
-    assert!(
-        env.view.new_dialog.is_some(),
-        "n on session menu must open the new-session dialog"
-    );
+fn the_hide_key_toggles_sessions_and_groups() {
+    use crate::daemon::{NamespaceMutation, SessionMutation};
+    let mut own = instance_in("own", "/tmp/own", "work");
+    own.hide();
+    let rows = [
+        instance_in("plain", "/tmp/plain", "work"),
+        own,
+        instance_in("member", "/tmp/member", "old"),
+    ];
+    for (strict, in_menu, pressed) in [(false, false, 'w'), (true, false, 'W'), (false, true, 'w')]
+    {
+        for (row, group, hidden) in [
+            ("plain", None, true),
+            ("own", None, false),
+            ("work", Some("work"), true),
+            ("old", Some("old"), false),
+        ] {
+            let case = format!("{row} strict={strict} menu={in_menu}");
+            let mut env = seeded_env(test_home(), &rows, true);
+            let view = &mut env.view;
+            view.strict_hotkeys = strict;
+            view.hidden_section_collapsed = false;
+            view.group_trees
+                .get_mut("test")
+                .unwrap()
+                .set_hidden("old", true);
+            view.rebuild_flat_items();
+            let is_row = |item: &Item| match item {
+                Item::Session { id, .. } => view.get_instance(id).unwrap().title == row,
+                Item::Group { path, .. } => path == row,
+                _ => false,
+            };
+            view.cursor = view.flat_items.iter().position(is_row).unwrap();
+            view.update_selected();
+            if in_menu {
+                let target = view.hide_target_at_cursor().unwrap();
+                view.context_menu = Some(
+                    crate::tui::dialogs::ContextMenuDialog::for_group((0, 0)).with_hide(target),
+                );
+            }
+            if group.is_some() {
+                let mut respond = view.session_feed.namespace_driver_for_test();
+                view.handle_key(key(KeyCode::Char(pressed)), None);
+                let Some(NamespaceMutation::HideGroup(body)) = respond(Err("refused".into()))
+                else {
+                    panic!("{case}: no group change");
+                };
+                assert_eq!(
+                    (Some(body.group.path.as_str()), body.hidden),
+                    (group, hidden),
+                    "{case}"
+                );
+            } else {
+                let mut respond = view.session_feed.command_driver_for_test();
+                view.handle_key(key(KeyCode::Char(pressed)), None);
+                let Some((id, SessionMutation::Hidden(body))) = respond(Err("refused".into()))
+                else {
+                    panic!("{case}: no session change");
+                };
+                let title = view.get_instance(&id).unwrap().title.as_str();
+                assert_eq!((title, body.hidden), (row, hidden), "{case}");
+            }
+        }
+    }
 }

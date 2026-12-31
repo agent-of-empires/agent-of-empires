@@ -10,9 +10,13 @@ import {
   type SidebarGroup,
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
-import { workspaceIsPinned, workspaceIsSunk } from "../../lib/sidebarSort";
-import { isSyntheticGroup } from "../../hooks/useRepoGroups";
+import { workspaceIsHidden, workspaceIsListed, workspaceIsPinned } from "../../lib/sidebarSort";
+import { useSidebarCompact } from "../../lib/sidebarCompact";
+import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
+import { dropTargetAmongSiblings, type ListRow } from "../../lib/sidebarReorder";
+import { reportInfo } from "../../lib/toastBus";
+import { closeOtherContextMenus } from "../../lib/menuBus";
 import { SessionRow } from "./SessionRow";
 import { SidebarGroupHeader } from "./SidebarGroupHeader";
 import type { SessionTest } from "./filterGroups";
@@ -28,18 +32,20 @@ export interface ListContext {
   offline: boolean;
   displayedActiveId: string | null;
   displayedActiveSessionId: string | null;
-  onNew: (prefill?: { group?: string }) => void;
+  onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
   onCreateSession: (repoPath: string) => void;
   onPinProject?: (repoPath: string) => void;
   onUnpinProject?: (group: SidebarGroup) => void;
   onEditProjectSettings?: (group: SidebarGroup) => void;
   onArchiveGroup: (group: SidebarGroup) => void;
+  /** Hides or unhides the Group at `path` in each of `profiles`. */
+  onHideGroup: (path: string, profiles: string[], hidden: boolean) => void;
   rowProps: (v: SidebarWorkspaceView) => RowProps;
   /** Which Sessions a header counts, the same test as the filter's result line; every Session when unset. */
   countSession?: SessionTest;
 }
 
-const liveViews = (group: SidebarGroup) => group.workspaces.filter((v) => !workspaceIsSunk(v.workspace));
+const liveViews = (group: SidebarGroup) => group.workspaces.filter((v) => workspaceIsListed(v.workspace));
 // A Group slice holds only that Group's sessions, so the workspace id alone would mark every slice.
 const containsActive = (views: SidebarWorkspaceView[], id: string | null, sessionId: string | null) =>
   views.some(
@@ -55,8 +61,13 @@ function GroupRows({ id, children }: { id: string; children: ReactNode }) {
   );
 }
 
-/** Header for any group level. `full` is the unfiltered group so "Archive all" covers hidden members. */
-function GroupHeader({
+/** The profiles an ordinary header hides its Group in: not those where a Group already hides its Sessions. */
+const profilesToHide = (group: SidebarGroup) =>
+  group.workspaces.flatMap((v) => v.workspace.sessions.filter((s) => s.hidden_group == null).map((s) => s.profile));
+
+/** Header for any group level. `full` is the unfiltered group so "Archive all" covers filtered-out members. A
+ *  header with `hiddenIn` heads, in the Hidden section, the Group those profiles hide. */
+export function GroupHeader({
   ctx,
   full,
   visible,
@@ -65,10 +76,12 @@ function GroupHeader({
   createsInRepo = false,
   dragHandle,
   rows,
+  hiddenIn,
 }: {
   ctx: ListContext;
   full: SidebarGroup;
   visible: SidebarWorkspaceView[];
+  hiddenIn?: string[];
   onToggle: () => void;
   pinnable?: boolean;
   createsInRepo?: boolean;
@@ -78,23 +91,42 @@ function GroupHeader({
 }) {
   const expanded = ctx.hasFilter || !full.collapsed;
   const locked = ctx.readOnly || ctx.offline;
+  const hidden = hiddenIn !== undefined;
+  // Rows the Hidden section lists are not an ordinary header's to count or archive.
+  const own = (views: SidebarWorkspaceView[]) =>
+    hidden ? views : views.filter((v) => !workspaceIsHidden(v.workspace));
+  const shown = own(visible);
+  const headed = own(full.workspaces);
+  const group: SidebarGroup = {
+    ...full,
+    workspaces: headed,
+    status: headed.some((v) => v.workspace.status === "active") ? "active" : "idle",
+    collapsed: !expanded,
+  };
+  const path = full.kind === "sessionGroup" ? full.groupPath : undefined;
   return (
     <SidebarGroupHeader
-      group={{ ...full, collapsed: !expanded }}
-      rows={visible}
+      group={group}
+      rows={shown}
       countSession={ctx.countSession}
-      hasActiveChild={!expanded && containsActive(visible, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
+      hasActiveChild={!expanded && containsActive(shown, ctx.displayedActiveId, ctx.displayedActiveSessionId)}
+      hidden={hidden}
+      onToggleHidden={
+        locked || !path ? undefined : () => ctx.onHideGroup(path, hiddenIn ?? profilesToHide(full), !hidden)
+      }
       onClick={() => !ctx.hasFilter && onToggle()}
-      onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(full)}
+      onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(group)}
       onPin={locked || !pinnable ? undefined : ctx.onPinProject}
       onUnpin={locked || !pinnable ? undefined : ctx.onUnpinProject}
       onEditProject={locked || !pinnable ? undefined : ctx.onEditProjectSettings}
       onNewSession={() =>
-        createsInRepo && full.capabilities.create === "repo" && full.repoPath
-          ? ctx.onCreateSession(full.repoPath)
-          : full.kind === "sessionGroup" && full.groupPath
-            ? ctx.onNew({ group: full.groupPath })
-            : ctx.onNew()
+        full.kind === "repo" && full.id === SCRATCH_GROUP_ID
+          ? ctx.onNew({ scratch: true })
+          : createsInRepo && full.capabilities.create === "repo" && full.repoPath
+            ? ctx.onCreateSession(full.repoPath)
+            : full.kind === "sessionGroup" && full.groupPath
+              ? ctx.onNew({ group: full.groupPath })
+              : ctx.onNew()
       }
       offline={ctx.offline}
       dragHandle={dragHandle}
@@ -108,7 +140,8 @@ export interface DragOptions {
   rowsDisabled: boolean;
   repoHeadersDisabled: boolean;
   groupHeadersDisabled: boolean;
-  onMoveWorkspace: (activeId: string, overId: string, after: boolean) => void;
+  /** `shown` lists the unpinned rows on screen in the dragged row's list, whose order the drop was made in. */
+  onMoveWorkspace: (activeId: string, overId: string, after: boolean, shown?: readonly string[]) => void;
   onMoveRepository: (activeId: string, overId: string, after: boolean) => void;
   /** Moves a Group header among its siblings, by path, under `repoId` when nested in a Repository. */
   onMoveGroup: (activePath: string, overPath: string, after: boolean, repoId?: string) => void;
@@ -120,6 +153,8 @@ interface SortableData {
   workspaceId?: string;
   groupPath?: string;
   repoId?: string;
+  parentKey?: string;
+  rows?: readonly ListRow[];
   sortable?: { containerId: string | number; index: number };
 }
 
@@ -143,14 +178,31 @@ function SidebarDnd({ drag, children }: { drag: DragOptions; children: ReactNode
       drag.onMoveGroup(from.groupPath, to.groupPath, after, from.repoId);
     }
     if (from.type === "workspace" && !drag.rowsDisabled && from.workspaceId && to.workspaceId) {
-      drag.onMoveWorkspace(from.workspaceId, to.workspaceId, after);
+      // Nesting puts a child back under its parent wherever the order lists it, so a row moves among its siblings:
+      // dropped inside another row's children it goes before or after that whole family, and a child dropped
+      // outside its parent's children is refused.
+      const rows = from.rows ?? [];
+      const target = rows.length ? dropTargetAmongSiblings(rows, String(over.id), from.parentKey) : undefined;
+      if (rows.length && !target) {
+        reportInfo("A child session moves only among its siblings");
+        return;
+      }
+      // A parent dropped among its own children, or a child among its own, lands where it already is.
+      if (target?.workspaceId === from.workspaceId) return;
+      // Pinned rows show above the rest whatever their saved place, so they take no part in reading the drop.
+      const shown = rows.filter((r) => !r.pinned).map((r) => r.workspaceId);
+      drag.onMoveWorkspace(from.workspaceId, target?.workspaceId ?? to.workspaceId, after, shown);
     }
   };
   return (
     <DndContext
       sensors={sensors}
       collisionDetection={typedClosestCenter}
-      onDragStart={() => dragStarted(drag.dragClickGuard.current)}
+      onDragStart={() => {
+        // An open menu would take the Escape that cancels the drag.
+        closeOtherContextMenus();
+        dragStarted(drag.dragClickGuard.current);
+      }}
       onDragEnd={(event) => {
         dragEnded(drag.dragClickGuard.current);
         handleDragEnd(event);
@@ -165,6 +217,12 @@ function SidebarDnd({ drag, children }: { drag: DragOptions; children: ReactNode
 /** One header's live rows, each its own drag handle. */
 function SortableRows({ ctx, group, drag }: { ctx: ListContext; group: SidebarGroup; drag: DragOptions }) {
   const live = liveViews(group);
+  const rows: ListRow[] = live.map((v) => ({
+    key: v.key,
+    workspaceId: v.workspace.id,
+    parentKey: v.parentKey,
+    pinned: workspaceIsPinned(v.workspace),
+  }));
   return (
     <SortableContext items={live.map((v) => v.key)} strategy={verticalListSortingStrategy}>
       {live.map((v) => (
@@ -174,6 +232,9 @@ function SortableRows({ ctx, group, drag }: { ctx: ListContext; group: SidebarGr
           onCreateSession={ctx.onCreateSession}
           // Pinned rows float to the top of their group, so dragging them is meaningless.
           dragDisabled={drag.rowsDisabled || workspaceIsPinned(v.workspace)}
+          depth={v.depth}
+          parentKey={v.parentKey}
+          rows={rows}
         />
       ))}
     </SortableContext>
@@ -199,14 +260,16 @@ export function FlatGroupList({
   const live = groups.filter(sidebarGroupShouldRender);
   const block = (group: SidebarGroup, dragHandle?: DragHandleProps) => (
     <>
-      <GroupHeader
-        ctx={ctx}
-        full={{ ...(byId.get(group.id) ?? group), collapsed: group.collapsed }}
-        visible={group.workspaces}
-        onToggle={() => onToggleGroup(group.id)}
-        dragHandle={dragHandle}
-        rows={rowsId(group.id)}
-      />
+      {!group.headerless && (
+        <GroupHeader
+          ctx={ctx}
+          full={{ ...(byId.get(group.id) ?? group), collapsed: group.collapsed }}
+          visible={group.workspaces}
+          onToggle={() => onToggleGroup(group.id)}
+          dragHandle={dragHandle}
+          rows={rowsId(group.id)}
+        />
+      )}
       <GroupRows id={rowsId(group.id)}>
         {(ctx.hasFilter || !group.collapsed) && <SortableRows ctx={ctx} group={group} drag={drag} />}
       </GroupRows>
@@ -214,7 +277,7 @@ export function FlatGroupList({
   );
   const named = live.filter((g) => g.id !== UNGROUPED_GROUP_ID);
   const off = drag.groupHeadersDisabled;
-  // Ungrouped leads, as in the order selection ranges and the attention jump walk.
+  // Ungrouped leads, as in the order selection ranges walk.
   return (
     <SidebarDnd drag={drag}>
       {live
@@ -234,8 +297,9 @@ export function FlatGroupList({
 }
 
 function IndentedLevel({ testId, repoId, children }: { testId: string; repoId: string; children: ReactNode }) {
+  const compact = useSidebarCompact();
   return (
-    <div className="pl-3" data-testid={testId} data-repo-id={repoId}>
+    <div className={compact ? "pl-[4px]" : "pl-3"} data-testid={testId} data-repo-id={repoId}>
       {children}
     </div>
   );
@@ -270,7 +334,12 @@ export function NestedGroupList({
       <>
         <GroupHeader
           ctx={ctx}
-          full={{ ...(fullGroups.find((n) => n.repo.id === repo.id)?.repo ?? repo), collapsed: repo.collapsed }}
+          // The Groups' slices, not the repository's whole workspaces, so each row keeps its own Sessions.
+          full={{
+            ...(fullGroups.find((n) => n.repo.id === repo.id)?.repo ?? repo),
+            workspaces: fullSubgroups.flatMap((sg) => sg.workspaces),
+            collapsed: repo.collapsed,
+          }}
           visible={subgroups.flatMap((sg) => sg.workspaces)}
           onToggle={() => onToggleRepo(repo.id)}
           pinnable

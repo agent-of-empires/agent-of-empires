@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStoppedBanner";
+import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 
 const T = "2026-01-01T00:00:00Z";
 const base = { workerStopped: true, startupError: null, trashedAt: null, archivedAt: null, snoozedUntil: null };
@@ -22,19 +22,4 @@ describe("pickWorkerStoppedVariant", () => {
   ])("%s", (_label, overrides, expected) => {
     expect(pickWorkerStoppedVariant({ ...base, ...overrides })).toBe(expected);
   });
-});
-
-describe("showWorkerStoppingBanner", () => {
-  it.each([
-    ["stopping", null, false, true],
-    ["stopping", "missing API key", false, false],
-    ["resuming", null, false, false],
-    // This dashboard's own restart: its startup line covers the stop.
-    ["stopping", null, true, false],
-  ])(
-    "%s with startupError %s, restart in flight %s -> %s",
-    (acpWorkerState, startupError, restartInFlight, expected) => {
-      expect(showWorkerStoppingBanner({ acpWorkerState, startupError, restartInFlight })).toBe(expected);
-    },
-  );
 });

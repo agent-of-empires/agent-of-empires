@@ -2,6 +2,11 @@
 
 import type { QueuedPrompt } from "../../lib/acpTypes";
 
+/** Whether submitting `text` while `recalledId` is recalled saves that queued prompt in place rather than sending. */
+export function savesRecalled(queued: QueuedPrompt[], recalledId: string | null, text: string): boolean {
+  return recalledId !== null && text.trim().length > 0 && queued.some((p) => p.id === recalledId && !p.held);
+}
+
 /** The queued prompt loaded for editing, plus the draft it displaced. */
 export interface RecallCursor {
   id: string;

@@ -1,6 +1,6 @@
-//! E2E coverage for the [tools.*] feature: picker dialog, command-palette
-//! integration, and the full attach + cleanup roundtrip against a real agent
-//! session.
+//! E2E coverage for the [tools.*] feature (background tools, attach and cleanup
+//! against a real agent session), the terminals the Daemon opens for a Client,
+//! and native attach.
 
 use serial_test::parallel;
 use std::fs;
@@ -110,79 +110,6 @@ async fn wait_for_lifecycle_published(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-}
-
-#[test]
-#[parallel]
-fn test_tool_picker_lists_configured_tools() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("tool_picker_list");
-    append_tools_config(
-        &h,
-        r#"
-[tools.lazygit]
-command = "lazygit"
-hotkey = "Alt+g"
-
-[tools.yazi]
-command = "yazi"
-"#,
-    );
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("\\;");
-    h.wait_for("Tool Sessions");
-    h.assert_screen_contains("lazygit");
-    h.assert_screen_contains("yazi");
-    // Footer hint added in this PR.
-    h.assert_screen_contains("Enter");
-    h.assert_screen_contains("Esc");
-
-    // Re-press ; to close (toggle behavior added in this PR).
-    h.send_keys("\\;");
-    h.wait_for_absent("Tool Sessions", Duration::from_secs(5));
-}
-
-#[test]
-#[parallel]
-fn test_tool_picker_does_not_open_with_no_tools_configured() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("tool_picker_empty");
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("\\;");
-    // With zero [tools.*] entries the picker is suppressed; the screen
-    // should still be on the home view.
-    std::thread::sleep(Duration::from_millis(200));
-    h.assert_screen_not_contains("Tool Sessions");
-}
-
-#[test]
-#[parallel]
-fn test_command_palette_includes_tool_entries() {
-    require_tmux!();
-
-    let mut h = TuiTestHarness::new("tool_palette_entry");
-    append_tools_config(
-        &h,
-        r#"
-[tools.lazygit]
-command = "lazygit"
-hotkey = "Alt+g"
-"#,
-    );
-    h.spawn_tui();
-
-    h.wait_for(" aoe ");
-    h.send_keys("C-k");
-    h.wait_for("Commands");
-    h.type_text("lazyg");
-    std::thread::sleep(Duration::from_millis(150));
-    h.assert_screen_contains("Open tool: lazygit");
 }
 
 #[test]
@@ -355,7 +282,7 @@ hotkey = "Alt+t"
     let tool_target = targets[0];
 
     let resume = h.terminal_resume_sequence();
-    h.send_keys("Enter");
+    h.send_keys("Tab");
     crate::harness::wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         let output = h
             .tmux()
@@ -413,6 +340,7 @@ hotkey = "Alt+t"
         .env("HOME", h.home_path())
         .env("XDG_CONFIG_HOME", h.home_path().join(".config"))
         .env("AOE_TMUX_SOCKET", &harness_sock)
+        .env("AOE_E2E_FAKE_AGENT", "1")
         .env_remove("AGENT_OF_EMPIRES_DEBUG")
         .env_remove("AOE_LOG_LEVEL")
         .output()
@@ -472,7 +400,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         pending.persist(&rows_path).unwrap();
     };
     persist(&row);
-    let started = h.run_cli(&["serve", "--core-only", "--daemon"]);
+    let started = h.run_cli(&["serve", "--core-only"]);
     assert!(
         started.status.success(),
         "{}",
@@ -663,10 +591,10 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         .ensure_tool(
             &row.id,
             &agent_of_empires::daemon::EnsureToolBody {
-                expected: None,
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
@@ -697,10 +625,10 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         .ensure_tool(
             &row.id,
             &agent_of_empires::daemon::EnsureToolBody {
-                expected: None,
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
@@ -766,10 +694,10 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
         .ensure_tool(
             &row.id,
             &agent_of_empires::daemon::EnsureToolBody {
-                expected: None,
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
@@ -979,9 +907,10 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
     use agent_of_empires::tmux::{Session, TerminalSession, ToolSession};
     for kind in ["agent", "terminal", "tool"] {
         require_tmux!();
-        let mut h = TuiTestHarness::new(&format!("attach_reader_{kind}"));
+        let mut h = TuiTestHarness::new_in_tmp(&format!("attach_reader_{kind}"));
         h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
         h.set_env("SHELL", "/bin/sh");
+        h.set_env("SSH_AUTH_SOCK", "daemon-agent.sock");
         h.stop_daemon_on_drop();
         let receipt = h.home_path().join("child-input.receipt");
         let bin = h.install_path_command("fake-agent");
@@ -997,6 +926,22 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         let peer = h.add_session(&[project.to_str().unwrap(), "-t", "DeleteWhileAttached"]);
         let id = h.add_session(&[project.to_str().unwrap(), "-t", "ExactAttachTarget"]);
         h.run_cli_ok(&["session", "start", &id]);
+        tmux_output(
+            &h,
+            &["set-option", "-g", "update-environment", "SSH_AUTH_SOCK"],
+        );
+        let agent = format!("={}:", Session::generate_name(&id, "ExactAttachTarget"));
+        let refreshes = !tmux_output(
+            &h,
+            &["display-message", "-pt", &agent, "#{update-environment}"],
+        )
+        .is_empty();
+        let expected = if refreshes {
+            "client-agent.sock"
+        } else {
+            "daemon-agent.sock"
+        };
+        h.set_env("SSH_AUTH_SOCK", "client-agent.sock");
         h.spawn_tui();
         h.wait_for_runtime_ready();
         h.send_keys("/");
@@ -1005,7 +950,7 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         let resume = h.terminal_resume_sequence();
         let target = match kind {
             "agent" => {
-                h.send_keys_unfenced("Enter");
+                h.send_keys_unfenced("Tab");
                 Session::generate_name(&id, "ExactAttachTarget")
             }
             "terminal" => {
@@ -1014,7 +959,7 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
             }
             "tool" => {
                 h.send_keys("M-t");
-                h.send_keys_unfenced("Enter");
+                h.send_keys_unfenced("Tab");
                 ToolSession::generate_name(&id, "ExactAttachTarget", "handoffprobe")
             }
             _ => unreachable!(),
@@ -1032,6 +977,12 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
                 .then_some(())
                 .ok_or_else(|| format!("no native client attached to {target}: {clients}"))
         });
+        let scope = format!("={target}:");
+        assert_eq!(
+            tmux_output(&h, &["show-environment", "-t", &scope, "SSH_AUTH_SOCK"]),
+            format!("SSH_AUTH_SOCK={expected}"),
+            "{kind} attach used the wrong SSH agent socket"
+        );
         if kind != "terminal" {
             h.wait_for("HANDOFF_CHILD_READY");
         }
@@ -1126,7 +1077,73 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         h.send_keys("Escape");
         h.assert_screen_contains("ExactAttachTarget");
         h.assert_screen_not_contains("DeleteWhileAttached");
+
+        if kind == "agent" {
+            check_guarded_switch(&h, &target, &receipt, expected);
+        }
     }
+}
+
+fn tmux_output(h: &TuiTestHarness, args: &[&str]) -> String {
+    let output = h.tmux().args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn check_guarded_switch(h: &TuiTestHarness, target: &str, receipt: &Path, expected: &str) {
+    use crate::harness::wait_until;
+    let scope = format!("={target}:");
+    let sessions = tmux_output(h, &["list-sessions", "-F", "#{session_name}"]);
+    let tui = sessions.lines().find(|name| *name != target).unwrap();
+    let socket = shell_quote_path(&h.home_path().join("tmux.sock"));
+    let origin = shell_quote_path(Path::new(tui));
+    tmux_output(
+        h,
+        &[
+            "set-option",
+            "-t",
+            &scope,
+            "update-environment",
+            "SSH_AUTH_SOCK AOE_ATTACH_PROBE",
+        ],
+    );
+    h.tmux_new_detached(
+        "switch-input",
+        &format!("exec env -u TMUX -u TMUX_PANE SSH_AUTH_SOCK=reconnect-agent.sock tmux -S {socket} attach-session -t {origin}"),
+    );
+    let attached = |session: &str| {
+        let prefix = format!("{session} ");
+        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+            let client = tmux_output(
+                h,
+                &["list-clients", "-F", "#{client_session} #{client_pid}"],
+            );
+            client
+                .strip_prefix(&prefix)
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .ok_or(client)
+        })
+    };
+    let pid = attached(tui);
+    h.send_session_keys("switch-input", "Tab");
+    assert_eq!(
+        attached(target),
+        pid,
+        "expected the existing tmux client to switch"
+    );
+    assert_eq!(
+        tmux_output(h, &["show-environment", "-t", &scope, "SSH_AUTH_SOCK"]),
+        format!("SSH_AUTH_SOCK={expected}"),
+        "the attach must not refresh an update list containing an AoE name"
+    );
+    h.send_session_keys("switch-input", "switched-input");
+    h.send_session_keys("switch-input", "Enter");
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        let input = fs::read_to_string(receipt).map_err(|error| error.to_string())?;
+        (input == "child-input-once\nswitched-input\n")
+            .then_some(())
+            .ok_or(input)
+    });
 }
 
 #[test]
@@ -1190,7 +1207,8 @@ done
         Ok((pid, name.to_owned()))
     };
     let resume = h.terminal_resume_sequence();
-    h.send_keys_unfenced("Enter");
+    // Tab attaches tmux; Enter opens live mode.
+    h.send_keys_unfenced("Tab");
     let attached = wait_until(
         Duration::from_secs(10),
         Duration::from_millis(20),

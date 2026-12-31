@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchPluginUiState, type PluginPage, type PluginUiEntry, type PluginUiNotification } from "../lib/api";
+import {
+  fetchPluginUiState,
+  type PluginPage,
+  type PluginUiEntry,
+  type PluginUiNotification,
+  type PluginUiState,
+} from "../lib/api";
+import { onDaemonChanged } from "../lib/connectionState";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
 
 const POLL_INTERVAL = 3000;
@@ -24,15 +31,23 @@ function toast(n: PluginUiNotification): void {
 
 const REFRESH_INDICATOR_DELAY = 250;
 
+// Most polls repeat the last snapshot; keeping the identity spares every context consumer a re-render.
+function keepIfEqual<T>(prev: T, next: T): T {
+  return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+}
+
 export function usePluginUiState() {
   const [entries, setEntries] = useState<PluginUiEntry[]>([]);
   const [revisions, setRevisions] = useState<Record<string, Record<string, number>>>({});
   const [generation, setGeneration] = useState(0);
+  const [registryRevision, setRegistryRevision] = useState(0);
+  const [configRevision, setConfigRevision] = useState(0);
   // `null` until the first snapshot, so a deep link waits instead of reporting an unknown page.
   const [pages, setPages] = useState<PluginPage[] | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const lastNotifySeqRef = useRef<number | null>(null);
   const pokeRef = useRef<() => void>(() => {});
+  const readRef = useRef<() => Promise<PluginUiState | null>>(async () => null);
 
   useEffect(() => {
     let cancelled = false;
@@ -40,8 +55,10 @@ export function usePluginUiState() {
     let slowTimer: ReturnType<typeof setTimeout> | null = null;
     let inFlight = false;
     let boostUntil = 0;
-    let pollFailed = false;
+    let outage = false;
     let lastRevisions: Record<string, Record<string, number>> = {};
+    let shown = 0;
+    let askAgain = false;
 
     const apply = (notifications: PluginUiNotification[]) => {
       const maxSeq = notifications.reduce((m, n) => Math.max(m, n.seq), 0);
@@ -59,11 +76,40 @@ export function usePluginUiState() {
 
     const scheduleNext = () => {
       if (cancelled) return;
-      const delay = Date.now() < boostUntil ? BOOST_INTERVAL : POLL_INTERVAL;
+      const delay = askAgain ? 0 : Date.now() < boostUntil ? BOOST_INTERVAL : POLL_INTERVAL;
+      askAgain = false;
       timer = setTimeout(() => void tick(), delay);
     };
 
-    // Recursive setTimeout so polls never overlap and a slow response can't roll back state.
+    // Reads that overlap can be answered in either order. So one counts only if no other was shown since it was asked
+    // for (`before`), and the poll asks again at once.
+    const show = (state: PluginUiState, before: number) => {
+      if (cancelled) return;
+      if (shown !== before) {
+        askAgain = true;
+        if (inFlight) return;
+        if (timer) clearTimeout(timer);
+        scheduleNext();
+        return;
+      }
+      shown += 1;
+      const nextRevisions = state.revisions ?? {};
+      // The daemon restarts its revision counters at zero, so after an outage or a step back equal numbers no longer mean unchanged content.
+      const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
+        Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
+      );
+      if (outage || wentBack) setGeneration((g) => g + 1);
+      outage = false;
+      lastRevisions = nextRevisions;
+      setEntries((prev) => keepIfEqual(prev, state.entries));
+      setRevisions((prev) => keepIfEqual(prev, nextRevisions));
+      setRegistryRevision(state.registry_revision ?? 0);
+      setConfigRevision(state.config_revision ?? 0);
+      setPages((prev) => keepIfEqual(prev, state.pages ?? []));
+      apply(state.notifications);
+    };
+
+    // Recursive setTimeout so polls never overlap.
     const tick = async () => {
       if (inFlight) return; // a poke during an in-flight fetch; scheduleNext re-fires
       inFlight = true;
@@ -71,26 +117,10 @@ export function usePluginUiState() {
         if (!cancelled) setIsRefreshing(true);
       }, REFRESH_INDICATOR_DELAY);
       try {
+        const before = shown;
         const state = await fetchPluginUiState({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-        if (cancelled) return;
-        if (state === null) {
-          pollFailed = true;
-          return;
-        }
-        const nextRevisions = state.revisions ?? {};
-        // The daemon restarts its revision counters at zero, so after an outage or a step back equal numbers no longer mean unchanged content.
-        const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
-          Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
-        );
-        if (pollFailed || wentBack) setGeneration((g) => g + 1);
-        pollFailed = false;
-        lastRevisions = nextRevisions;
-        setEntries(state.entries);
-        setRevisions(nextRevisions);
-        // Pages rarely change, so keep the identity and spare the TopBar and palette a re-render.
-        const nextPages = state.pages ?? [];
-        setPages((prev) => (JSON.stringify(prev) === JSON.stringify(nextPages) ? prev : nextPages));
-        apply(state.notifications);
+        if (state) show(state, before);
+        else if (shown === before) outage = true;
       } finally {
         if (slowTimer) clearTimeout(slowTimer);
         inFlight = false;
@@ -101,6 +131,12 @@ export function usePluginUiState() {
       }
     };
 
+    readRef.current = async () => {
+      const before = shown;
+      const state = await fetchPluginUiState();
+      if (state) show(state, before);
+      return state;
+    };
     pokeRef.current = () => {
       boostUntil = Date.now() + BOOST_MS;
       if (inFlight) return; // the in-flight fetch's scheduleNext picks up the boost
@@ -108,9 +144,16 @@ export function usePluginUiState() {
       void tick();
     };
 
+    // A restart can fall between two polls, or a retried poll can hide it. One this poll already showed loads an
+    // open pane a second time, which is harmless; skipping that could leave the pane stale.
+    const offDaemonChanged = onDaemonChanged((restarted) => {
+      if (restarted) outage = true;
+    });
+
     void tick();
     return () => {
       cancelled = true;
+      offDaemonChanged();
       pokeRef.current = () => {};
       if (timer) clearTimeout(timer);
       if (slowTimer) clearTimeout(slowTimer);
@@ -118,6 +161,7 @@ export function usePluginUiState() {
   }, []);
 
   const poke = useCallback(() => pokeRef.current(), []);
+  const read = useCallback(() => readRef.current(), []);
 
-  return { entries, revisions, generation, pages, isRefreshing, poke };
+  return { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke, read };
 }

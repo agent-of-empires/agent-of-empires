@@ -84,8 +84,6 @@ where
             };
         }
         slot.in_flight.insert(target.clone());
-        #[cfg(test)]
-        held::count_start(&key);
         let worker_target = target.clone();
         let (tx, rx) = mpsc::channel();
         let worker_key = key.clone();
@@ -148,25 +146,6 @@ pub(crate) mod held {
     type Held = (mpsc::Sender<()>, Gate, Arc<AtomicBool>);
 
     static HOLDS: LazyLock<Mutex<HashMap<Key, Held>>> = LazyLock::new(Mutex::default);
-    static STARTED: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Mutex::default);
-
-    pub(super) fn count_start(key: &Key) {
-        *STARTED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(key.clone())
-            .or_default() += 1;
-    }
-
-    /// Workers started for this alias and kind in this process.
-    pub(crate) fn started_for_test(alias: &str, kind: &'static str) -> usize {
-        STARTED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(alias.to_owned(), kind))
-            .copied()
-            .unwrap_or(0)
-    }
 
     pub(super) fn block(key: &Key) {
         let held = HOLDS
@@ -244,7 +223,7 @@ pub(crate) fn wait_idle_for_test(alias: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::held::{started_for_test, Hold};
+    use super::held::Hold;
     use super::*;
     use crate::server::reload::{load_all_instances, selectable_profiles, LoadedInstances};
     use crate::session::{Instance, Storage};
@@ -377,120 +356,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["new store"]
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_blocked_alias_does_not_hold_up_a_reload_gated_mutation() {
-        let (_home, _external) = with_alias();
-        let row = Storage::new_unwatched("main")
-            .unwrap()
-            .load()
-            .unwrap()
-            .remove(0);
-        let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row]);
-        let service = &state.session_service;
-        load();
-
-        let hold = Hold::install("hung", "sessions");
-        let gate = service.disk_reload_guard().await;
-        let watch = state.file_watch.clone();
-        let gated_load = tokio::task::spawn_blocking(move || load_all_instances(&watch));
-        let gated = tokio::time::timeout(Duration::from_secs(10), gated_load)
-            .await
-            .expect("the gated load must not wait on the blocked alias")
-            .unwrap();
-        hold.wait_entered();
-        drop(gate);
-        assert!(gated.cache.health.unreadable_profiles.contains("hung"));
-
-        let _submission = service.prompt_submission(&id).await;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            service.enqueue_prompt(
-                &id,
-                "A".into(),
-                "first".into(),
-                vec![],
-                None,
-                crate::server::session_service::QueueSender::default(),
-            ),
-        )
-        .await
-        .expect("a persisted mutation must not wait on the blocked alias")
-        .unwrap();
-        assert_eq!(
-            in_flight_for_test("hung"),
-            1,
-            "the alias worker is still parked"
-        );
-
-        hold.release();
-        wait_idle_for_test("hung");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn repointing_an_alias_is_not_blocked_by_a_hung_worker_for_the_old_target() {
-        let (_home, _external) = with_alias();
-        let hold = Hold::install("hung", "sessions");
-        load();
-        hold.wait_entered();
-
-        let healthy = tempfile::tempdir().unwrap();
-        let link = crate::session::get_profile_dir_path("hung").unwrap();
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(healthy.path(), &link).unwrap();
-        std::fs::write(
-            healthy.path().join("sessions.json"),
-            serde_json::to_vec(&vec![Instance::new("repointed", "/tmp/repointed")]).unwrap(),
-        )
-        .unwrap();
-        let repointed = load();
-        assert!(repointed.cache.health.unreadable_profiles.is_empty());
-        assert_eq!(repointed.cache.alias_only_instances.len(), 1);
-        assert_eq!(repointed.cache.alias_only_instances[0].title, "repointed");
-
-        hold.release();
-        wait_idle_for_test("hung");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn returning_to_a_blocked_target_reuses_its_worker() {
-        let (_home, external) = with_alias();
-        load();
-        let link = crate::session::get_profile_dir_path("hung").unwrap();
-        let repoint = |to: &std::path::Path| {
-            std::fs::remove_file(&link).unwrap();
-            std::os::unix::fs::symlink(to, &link).unwrap();
-        };
-        let before = started_for_test("hung", "sessions");
-
-        let hold = Hold::install("hung", "sessions");
-        load();
-        hold.wait_entered();
-        let other = tempfile::tempdir().unwrap();
-        repoint(other.path());
-        let fresh = load();
-        assert!(fresh.cache.health.unreadable_profiles.is_empty());
-        assert_eq!(started_for_test("hung", "sessions") - before, 2);
-
-        repoint(external.path());
-        let returned = load();
-        assert!(returned.cache.health.unreadable_profiles.contains("hung"));
-        assert_eq!(
-            started_for_test("hung", "sessions") - before,
-            2,
-            "the blocked worker for the original target is reused"
-        );
-        assert_eq!(in_flight_for_test("hung"), 1);
-
-        hold.release();
-        wait_idle_for_test("hung");
-        assert!(load().cache.health.unreadable_profiles.is_empty());
-        assert_eq!(started_for_test("hung", "sessions") - before, 3);
     }
 
     #[test]

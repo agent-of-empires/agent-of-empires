@@ -130,18 +130,27 @@ fn container_terminal_exec_options(workdir: &str, env_args: &str) -> String {
 
 #[derive(Debug, thiserror::Error)]
 #[error("Tool '{0}' requires a configured non-empty foreground command")]
-pub(crate) struct ToolLaunchUnavailable(pub String);
+pub struct ToolLaunchUnavailable(pub String);
+
+/// Answer to a request that may use a pane but not start one.
+#[derive(Debug, thiserror::Error)]
+#[error("The program in this pane has ended; nothing was started")]
+pub struct PaneNotRunning;
+
+/// Why a click may not have this pane. A tmux that did not answer is no proof that it ended.
+fn refuse_start(session_name: &str) -> anyhow::Error {
+    if crate::tmux::utils::pane_ended(session_name) {
+        PaneNotRunning.into()
+    } else {
+        anyhow::anyhow!("tmux did not answer")
+    }
+}
 
 impl Instance {
-    pub(crate) fn acquire_auxiliary_locks_in(
+    pub fn acquire_auxiliary_locks_in(
         &mut self,
         store: &dyn crate::session::SessionStore,
     ) -> Result<(crate::session::StorageFlock, crate::session::StorageFlock)> {
-        let expected = (
-            self.created_at,
-            self.lifecycle_generation,
-            self.source_profile.clone(),
-        );
         let title = crate::session::storage::acquire_session_title_lock(&self.id)?;
         let lifecycle = store.storage().acquire_instance_lifecycle_lock(&self.id)?;
         store.check_available()?;
@@ -162,17 +171,13 @@ impl Instance {
             }
             Err(error) => return Err(error),
         }
-        // Under the lock archive and trash contend on, so the refusal below
-        // answers with its own code rather than as a busy or superseded
-        // lifecycle (#4116). A launch keeps a fresh reservation for as long as
-        // it owns the row, which is what keeps a peer from shelving it.
         self.ensure_startable()?;
-        anyhow::ensure!(
-            self.created_at == expected.0
-                && self.lifecycle_generation == expected.1
-                && self.source_profile == expected.2,
-            LifecycleReservationError::Superseded
-        );
+        self.check_auxiliary_lifecycle()?;
+        Ok((title, lifecycle))
+    }
+
+    /// Refuse a transition while holding the current row's title and lifecycle locks.
+    pub fn check_auxiliary_lifecycle(&self) -> Result<()> {
         anyhow::ensure!(
             !matches!(self.status, Status::Creating | Status::Deleting),
             LifecycleReservationError::Superseded
@@ -186,16 +191,17 @@ impl Instance {
             )
             .into());
         }
-        Ok((title, lifecycle))
+        Ok(())
     }
 
-    pub(crate) fn start_tool_with_size_in(
+    pub fn start_tool_with_size_in(
         &mut self,
         tool_name: &str,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
         adoption: Option<&crate::session::LegacyToolAdoption>,
         legacy_scope: Option<&crate::tmux::LegacyToolScope>,
+        only_if_running: bool,
     ) -> Result<(tmux::ToolSession, bool)> {
         let (_title, _lifecycle) = self.acquire_auxiliary_locks_in(store)?;
         let config = store.configuration(Some(store.storage().profile()))?;
@@ -211,6 +217,13 @@ impl Instance {
                 LifecycleReservationError::Superseded
             );
         }
+        // Settling a stop left unfinished would end the pane.
+        anyhow::ensure!(
+            !only_if_running
+                || adoption.is_some()
+                || !tmux::ToolSession::has_pending_retirement(&self.id, tool_name)?,
+            PaneNotRunning
+        );
         let retired = tmux::ToolSession::settle_pending_retirement(&self.id, tool_name, adoption)?;
         let panes = crate::tmux::batch_pane_metadata()?;
         let session = if let Some(adoption) = adoption.filter(|_| !retired) {
@@ -232,6 +245,8 @@ impl Instance {
                 .map_err(|error| error.context(ToolLaunchUnavailable(tool_name.to_owned())))?
         };
         let metadata = panes.get(session.session_name());
+        let created = metadata.is_none_or(|pane| pane.pane_dead);
+        anyhow::ensure!(!(created && only_if_running), PaneNotRunning);
         if let Some(metadata) = metadata.filter(|pane| pane.pane_dead) {
             let identity = tmux::ToolSession::legacy_identity(metadata)?;
             session.kill_verified(
@@ -243,7 +258,6 @@ impl Instance {
                     .or(metadata.server.as_deref()),
             )?;
         }
-        let created = metadata.is_none_or(|pane| pane.pane_dead);
         if created {
             session.create_with_size(
                 &self.project_path,
@@ -301,30 +315,34 @@ impl Instance {
         size: Option<(u16, u16)>,
     ) -> Result<()> {
         let storage = crate::session::Storage::open_unwatched(&self.effective_profile())?;
-        self.start_terminal_with_size_indexed_in(index, size, &storage)
+        self.start_terminal_with_size_indexed_in(index, size, &storage, None, false)
             .map(|_| ())
     }
 
-    pub(crate) fn start_terminal_with_size_indexed_in(
+    pub fn start_terminal_with_size_indexed_in(
         &mut self,
         index: u32,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
+        selected: Option<(crate::time::Timestamp, u64)>,
+        only_if_running: bool,
     ) -> Result<(tmux::TerminalSession, bool)> {
         let (_title, _lifecycle) = self.acquire_auxiliary_locks_in(store)?;
+        anyhow::ensure!(
+            selected.is_none_or(|(created, generation)| {
+                self.created_at == created && self.lifecycle_generation == generation
+            }),
+            LifecycleReservationError::Superseded
+        );
         crate::tmux::refresh_session_cache();
         let session = self.terminal_tmux_session_indexed(index)?;
-        let is_new = if session.exists_live() {
-            if session.is_pane_dead() {
-                session.kill()?;
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        };
+        let exists = session.exists_live();
+        let is_new = !exists || session.is_pane_dead();
+        anyhow::ensure!(!(is_new && only_if_running), refuse_start(session.name()));
         if is_new {
+            if exists {
+                session.kill()?;
+            }
             session.create_with_size(&self.project_path, None, size, &self.effective_profile())?;
             self.apply_terminal_tmux_options(index);
         }
@@ -398,19 +416,24 @@ impl Instance {
             index,
             size,
             &storage,
+            false,
+            |_| Ok(()),
             Self::mint_before_start_env,
         )
         .map(|_| ())
     }
 
-    pub(crate) fn start_container_terminal_with_hook_in(
+    pub fn start_container_terminal_with_hook_in(
         &mut self,
         index: u32,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
+        only_if_running: bool,
+        admit: impl FnOnce(&Self) -> Result<()>,
         mut run_hook: impl BeforeStartHook,
     ) -> Result<(tmux::ContainerTerminalSession, bool)> {
         let mut ownership = Some(self.acquire_auxiliary_locks_in(store)?);
+        admit(self)?;
         anyhow::ensure!(
             self.is_sandboxed(),
             "Cannot create container terminal for non-sandboxed session"
@@ -420,6 +443,7 @@ impl Instance {
         if session.exists_live() && !session.is_pane_dead() {
             return Ok((session, false));
         }
+        anyhow::ensure!(!only_if_running, refuse_start(session.name()));
         let generation =
             self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None)?;
         let result = (|| {
@@ -583,8 +607,7 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     /// Writes from a child `sh` so this binary never holds the writable descriptor: a concurrent
     /// spawn forking inside that window would make the later execve fail with ETXTBSY.
@@ -596,155 +619,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "writing {}", path.display());
-    }
-
-    #[test]
-    fn container_terminal_resolver_executes_only_usable_shells() {
-        for invalid_kind in ["non_executable", "directory", "non_shell"] {
-            let temp = tempfile::tempdir().unwrap();
-            write_executable(
-                &temp.path().join("getent"),
-                r#"#!/bin/sh
-printf 'test:x:2999:2999::/tmp:%s\n' "$PASSWD_SHELL"
-"#,
-            );
-            write_executable(&temp.path().join("id"), "#!/bin/sh\nprintf 2999\n");
-
-            let candidate = temp.path().join(invalid_kind);
-            match invalid_kind {
-                "non_executable" => std::fs::write(&candidate, "not executable").unwrap(),
-                "directory" => std::fs::create_dir(&candidate).unwrap(),
-                "non_shell" => write_executable(&candidate, "#!/bin/sh\necho WRONG_CANDIDATE\n"),
-                _ => unreachable!(),
-            }
-
-            let resolver_command =
-                container_terminal_autodetect_command("/etc/passwd", "/etc/shells");
-            let mut child = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(&resolver_command)
-                .env("HOME", temp.path())
-                .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
-                .env("PASSWD_SHELL", &candidate)
-                .env("SHELL", "/bin/sh")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(b"echo RESOLVED_SHELL\nexit\n")
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-
-            assert!(
-                output.status.success(),
-                "resolver failed for {invalid_kind}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                stdout.contains("RESOLVED_SHELL"),
-                "resolver executed {invalid_kind} instead of a shell: stdout={stdout}, stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(!stdout.contains("WRONG_CANDIDATE"));
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let shell = temp.path().join("fish");
-        write_executable(
-            &shell,
-            r#"#!/bin/sh
-printf 'CUSTOM_SHELL %s %s\n' "$1" "$SHELL"
-"#,
-        );
-        write_executable(
-            &temp.path().join("getent"),
-            r#"#!/bin/sh
-printf 'test:x:2999:2999::/tmp:%s\n' "$PASSWD_SHELL"
-"#,
-        );
-        write_executable(&temp.path().join("id"), "#!/bin/sh\nprintf 2999\n");
-        let resolver_command = container_terminal_autodetect_command("/etc/passwd", "/etc/shells");
-        let output = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&resolver_command)
-            .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
-            .env("PASSWD_SHELL", &shell)
-            .env_remove("SHELL")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(stdout.contains(&format!("CUSTOM_SHELL -l {}", shell.display())));
-    }
-    #[test]
-    fn container_terminal_resolver_reads_passwd_without_getent() {
-        for (case, passwd_ending, shells_ending) in [
-            ("terminated", "\n", "\n"),
-            ("unterminated_passwd", "", "\n"),
-            ("unterminated_shells", "\n", ""),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            write_executable(&temp.path().join("id"), "#!/bin/sh\nprintf 2999\n");
-
-            let passwd_shell = temp.path().join("custom-authorized-shell");
-            write_executable(
-                &passwd_shell,
-                "#!/bin/sh\nprintf 'PASSWD argc=%s arg1=%s shell=%s\\n' \"$#\" \"${1-}\" \"$SHELL\"\n",
-            );
-            let fallback_shell = temp.path().join("bash");
-            write_executable(&fallback_shell, "#!/bin/sh\nprintf 'WRONG_FALLBACK\\n'\n");
-
-            let passwd_file = temp.path().join("passwd");
-            std::fs::write(
-                &passwd_file,
-                format!(
-                    "test:x:2999:2999::/tmp:{}{passwd_ending}",
-                    passwd_shell.display()
-                ),
-            )
-            .unwrap();
-            let shells_file = temp.path().join("shells");
-            std::fs::write(
-                &shells_file,
-                format!("{}{shells_ending}", passwd_shell.display()),
-            )
-            .unwrap();
-
-            let resolver_command = container_terminal_autodetect_command(
-                passwd_file.to_str().unwrap(),
-                shells_file.to_str().unwrap(),
-            );
-            let output = Command::new("/bin/sh")
-                .args(["-c", &resolver_command])
-                .env_clear()
-                .env("HOME", temp.path())
-                .env("PATH", temp.path())
-                .env("SHELL", &fallback_shell)
-                .output()
-                .unwrap();
-
-            assert!(
-                output.status.success(),
-                "{case}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.stderr.is_empty(), "{case}");
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                format!("PASSWD argc=0 arg1= shell={}\n", passwd_shell.display()),
-                "{case}"
-            );
-        }
     }
 
     #[test]

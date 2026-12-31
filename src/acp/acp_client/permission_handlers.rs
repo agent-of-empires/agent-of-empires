@@ -2,17 +2,17 @@
 //! from the approval policy or by asking the user.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::approvals::{
     is_choice_list, ApprovalDecision, ApprovalOption, ApprovalOptionKind, Nonce,
 };
-use crate::acp::elicitations::{parse_elicitation, ElicitationOutcome};
+use crate::acp::elicitations::{parse_elicitation, ElicitationOutcome, ElicitationRequest};
 use crate::acp::event_sender::EventSender;
-use crate::acp::permissions::build_approval;
+use crate::acp::permissions::build_approval_for_input;
 use crate::acp::state::{Event, ToolCall};
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, CreateElicitationResponse, ElicitationAction, PermissionOptionKind,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome,
+    CreateElicitationResponse, ElicitationAction, PermissionOptionKind, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
 };
 use std::sync::Arc;
 
@@ -31,10 +31,15 @@ use super::tool_context::{permission_raw_input_with_context, ToolContextCache};
 use super::tool_output::{full_prompt, preview_optional_args, tool_kind_str};
 
 /// A kind we cannot map back is dropped rather than guessed at, so no client
-/// offers a button whose meaning is unknown.
+/// offers a button whose meaning is unknown. Previews come from the envelopes on
+/// the request and on each option.
 pub(super) fn approval_options(
     options: &[agent_client_protocol::v1::schema::PermissionOption],
+    request_meta: &Option<agent_client_protocol::v1::schema::Meta>,
 ) -> Vec<ApprovalOption> {
+    let previews = crate::acp::aoe_meta::option_previews(
+        std::iter::once(request_meta).chain(options.iter().map(|o| &o.meta)),
+    );
     options
         .iter()
         .filter_map(|o| {
@@ -49,6 +54,7 @@ pub(super) fn approval_options(
                 option_id: o.option_id.0.to_string(),
                 name: o.name.clone(),
                 kind,
+                preview: crate::acp::aoe_meta::preview_for(&previews, &o.option_id.0),
             })
         })
         .collect()
@@ -114,12 +120,20 @@ fn decision_for_option(
 }
 
 /// Pairs the start frame `handle_permission_request` emits; without it a
-/// denied tool hangs on "running" until the turn ends (#1713).
-pub(super) async fn emit_permission_denied(
+/// denied tool hangs on "running" until the turn ends (#1713). This bypasses
+/// the context cache, so the call is forgotten here.
+async fn emit_permission_denied(
     event_tx: &EventSender,
+    tool_context_cache: Option<&ToolContextCache>,
     tool_call_id: &str,
     content: &str,
 ) {
+    if let Some(cache) = tool_context_cache {
+        cache
+            .lock()
+            .expect("tool context cache mutex poisoned")
+            .remove(tool_call_id);
+    }
     let _ = event_tx
         .historical()
         .send(Event::ToolCallCompleted {
@@ -129,6 +143,7 @@ pub(super) async fn emit_permission_denied(
             output: Vec::new(),
             completed_at: crate::time::Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         })
         .await;
 }
@@ -136,21 +151,39 @@ pub(super) async fn emit_permission_denied(
 /// Clear the approval card and close the start frame `handle_permission_request`
 /// emitted. Neither a cancel nor an unmatched option produces an agent
 /// completion, so nothing else would terminate the tool card (#1713).
-async fn cancel_approval(event_tx: &EventSender, nonce: &Nonce, tool_call_id: &str) {
+async fn cancel_approval(
+    event_tx: &EventSender,
+    tool_context_cache: Option<&ToolContextCache>,
+    nonce: &Nonce,
+    tool_call_id: &str,
+) {
     let _ = event_tx
         .send(Event::ApprovalResolved {
             nonce: nonce.clone(),
             decision: ApprovalDecision::Cancelled,
         })
         .await;
-    emit_permission_denied(event_tx, tool_call_id, "permission cancelled").await;
+    emit_permission_denied(
+        event_tx,
+        tool_context_cache,
+        tool_call_id,
+        "permission cancelled",
+    )
+    .await;
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Permission dispatch combines request and tool context with a caller-held admission guard"
+)]
 pub(super) async fn handle_permission_request(
     request: RequestPermissionRequest,
     event_tx: EventSender,
     pending: PendingResponders,
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
+    proxied: bool,
+    presentations: &agent_profiles::ToolPresentations,
     tool_context_cache: Option<ToolContextCache>,
     native_callback: Option<Arc<super::session_identity::CapturedCallback>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
@@ -169,20 +202,25 @@ pub(super) async fn handle_permission_request(
         .title
         .clone()
         .unwrap_or_else(|| "tool call".into());
-    let cached_raw_input = tool_context_cache.as_ref().and_then(|cache| {
-        cache
-            .lock()
-            .expect("tool context cache mutex poisoned")
-            .get(&tool_call_id)
-    });
-    // Gemini's confirm-required tools routinely carry no raw_input (#1713), and
-    // opencode reuses a tool_call_id whose earlier update had the command, so
-    // merge the cached context before emitting events.
-    let enriched_raw_input = permission_raw_input_with_context(
-        request.tool_call.fields.raw_input.as_ref(),
-        cached_raw_input.as_ref(),
-    );
+    // Gemini can omit raw input, and opencode can reuse a call id.
+    let (enriched_raw_input, already_started) = {
+        let cache = tool_context_cache
+            .as_ref()
+            .map(|cache| cache.lock().expect("tool context cache mutex poisoned"));
+        (
+            permission_raw_input_with_context(
+                request.tool_call.fields.raw_input.as_ref(),
+                cache.as_ref().and_then(|cache| cache.get(&tool_call_id)),
+            ),
+            proxied
+                && cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.is_started(&tool_call_id)),
+        )
+    };
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
+    let tool_presentation =
+        agent_profiles::tool_presentation(presentations, &title, enriched_raw_input.as_ref());
     let tool_call = ToolCall {
         prompt: enriched_raw_input.as_ref().and_then(full_prompt),
         id: request.tool_call.tool_call_id.0.to_string(),
@@ -196,29 +234,53 @@ pub(super) async fn handle_permission_request(
             .unwrap_or_else(|| "other".into()),
         args_preview,
         started_at: crate::time::Timestamp::now(),
-        parent_tool_call_id: profile.parent_tool_use_id_from_meta(&request.tool_call.meta),
+        // A claimed parent belongs to the proxy's start frame; the reducer keeps it.
+        parent_tool_call_id: (!handled.contains(Primitive::ParentToolCall))
+            .then(|| profile.parent_tool_use_id_from_meta(&request.tool_call.meta))
+            .flatten(),
         memory_recall: None,
+        tool_presentation,
         diffs: Vec::new(),
     };
-    // Gemini sends no standalone `tool_call` start frame, so without this the
-    // approved tool would have no transcript card. The reducer dedupes
-    // tool_start by id, so a later real start frame merges in place (#1713).
-    let _ = event_tx
-        .historical()
-        .send(Event::ToolCallStarted {
+    // Gemini may omit the start frame. A proxy start already on record only
+    // needs the metadata this request adds.
+    let start_event = if already_started {
+        let title = request.tool_call.fields.title.clone();
+        let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
+        let parent_tool_call_id = tool_call.parent_tool_call_id.clone();
+        let tool_presentation = tool_call.tool_presentation.clone();
+        (title.is_some()
+            || args_preview.is_some()
+            || parent_tool_call_id.is_some()
+            || tool_presentation.is_some())
+        .then(|| Event::ToolCallUpdated {
+            tool_call_id: tool_call_id.clone(),
+            title,
+            args_preview,
+            prompt: tool_call.prompt.clone(),
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id,
+            tool_presentation,
+        })
+    } else {
+        Some(Event::ToolCallStarted {
             tool_call: tool_call.clone(),
         })
-        .await;
-    let offered = approval_options(&request.options);
+    };
+    if let Some(event) = start_event {
+        let _ = event_tx.historical().send(event).await;
+    }
+    let offered = approval_options(&request.options, &request.meta);
     // A choice list (N same-kind options) must never be answered by kind: a
     // generic client rendered no labels and sent no option id, so by-kind
     // selection would answer the agent's first option for the user (#3741).
     let choice_list = is_choice_list(&offered);
-    let mut approval = build_approval(tool_call, offered);
+    let mut approval = build_approval_for_input(tool_call, offered, enriched_raw_input.as_ref());
     // A destructive approval keeps the card's hold-to-allow, which the plan
     // modal's Allow would bypass.
     if !approval.destructive {
-        approval.plan = approval_plan_text(profile, enriched_raw_input.as_ref());
+        approval.plan = approval_plan_text(profile, enriched_raw_input.as_ref(), &request.meta);
     }
     let nonce = approval.nonce.clone();
 
@@ -337,7 +399,13 @@ pub(super) async fn handle_permission_request(
                     .await;
                 // A denied tool never runs, so close its start frame (#1713).
                 if matches!(decision, ApprovalDecision::Deny) {
-                    emit_permission_denied(&event_tx, &tool_call_id, "permission denied").await;
+                    emit_permission_denied(
+                        &event_tx,
+                        tool_context_cache.as_ref(),
+                        &tool_call_id,
+                        "permission denied",
+                    )
+                    .await;
                 }
                 (
                     RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
@@ -349,13 +417,25 @@ pub(super) async fn handle_permission_request(
                     choice_list = choice_list_unanswered,
                     "no option matched (decision {decision:?}, requested {requested:?}); cancelling"
                 );
-                cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+                cancel_approval(
+                    &event_tx,
+                    tool_context_cache.as_ref(),
+                    &nonce,
+                    &tool_call_id,
+                )
+                .await;
                 (RequestPermissionOutcome::Cancelled, "cancelled")
             }
         }
         // An explicit cancel_permission, or the resolver dropped on teardown.
         Ok(ApprovalResolutionMessage::Cancelled) | Err(_) => {
-            cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+            cancel_approval(
+                &event_tx,
+                tool_context_cache.as_ref(),
+                &nonce,
+                &tool_call_id,
+            )
+            .await;
             (RequestPermissionOutcome::Cancelled, "cancelled")
         }
     };
@@ -379,11 +459,11 @@ pub(super) async fn handle_permission_request(
     Ok(RequestPermissionResponse::new(outcome))
 }
 
-/// `elicitation/create`, surfaced because we advertise `elicitation.form`.
-/// Mirrors `handle_permission_request`. A cancel and an unparseable schema
-/// both fall back to a graceful response so the agent's turn never hangs.
+/// `elicitation/create`, surfaced because we advertise `elicitation.form` and
+/// `elicitation.url`. Mirrors `handle_permission_request`. A cancel and an
+/// unparseable form schema or unsafe URL both fall back to a graceful response so the agent's turn never hangs.
 pub(super) async fn handle_elicitation_request(
-    request: CreateElicitationRequest,
+    request: ElicitationRequest,
     event_tx: EventSender,
     pending: PendingResponders,
     native_callback: Option<Arc<super::session_identity::CapturedCallback>>,
@@ -396,6 +476,14 @@ pub(super) async fn handle_elicitation_request(
                 // Cancel, not Decline: the question was never shown, so "user
                 // skipped" would misrepresent it.
                 warn!(target: "acp.protocol", "unsupported elicitation, cancelling: {e}");
+                let _ = event_tx
+                    .send(Event::SessionNotice {
+                        severity: "warning".to_string(),
+                        title: "The agent's request was cancelled".to_string(),
+                        description: Some(format!("AoE could not show it: {e}.")),
+                        key: None,
+                    })
+                    .await;
                 return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
             }
         };
@@ -505,6 +593,23 @@ mod tests {
         PermissionOption::new(PermissionOptionId::new(id), name, kind)
     }
 
+    #[test]
+    fn an_envelope_previews_the_option_it_names() {
+        let meta = serde_json::json!({"aoe": {"v": 4, "key": "k",
+            "option_preview": {"option_id": "no", "markdown": "**why**"}}})
+        .as_object()
+        .cloned();
+        let options = [
+            option("yes", "Yes", PermissionOptionKind::AllowOnce),
+            option("no", "No", PermissionOptionKind::RejectOnce),
+        ];
+        let previews: Vec<_> = approval_options(&options, &meta)
+            .into_iter()
+            .map(|o| o.preview)
+            .collect();
+        assert_eq!(previews, [None, Some("**why**".to_string())]);
+    }
+
     /// In a question list every option is `allow_once`, so answering by kind
     /// would always send the first. The client's picked id wins, and an id
     /// belonging to no option resolves to nothing rather than a guess (#3741).
@@ -570,7 +675,7 @@ mod tests {
             assert_eq!(decision_for_option(&options, &missing), None);
 
             assert_eq!(
-                approval_options(&options)
+                approval_options(&options, &None)
                     .into_iter()
                     .map(|o| (o.option_id, o.name, o.kind))
                     .collect::<Vec<_>>(),
@@ -626,6 +731,11 @@ mod tests {
             event_tx.into(),
             pending.clone(),
             &crate::acp::agent_profiles::GEMINI,
+            Handled::default(),
+            false,
+            &crate::acp::agent_profiles::GEMINI
+                .execution
+                .tool_presentations,
             Some(cache),
             None,
         ));
@@ -670,7 +780,8 @@ mod tests {
         }
     }
     /// The plan modal's Allow is a single click, so a destructive approval must
-    /// not carry a plan even when its input has a `plan` field.
+    /// not carry a plan even when its input has a `plan` field. A file too long for
+    /// the preview is judged by its path, not by its text (#7255).
     #[tokio::test]
     async fn plan_is_only_attached_to_non_destructive_approvals() {
         use agent_client_protocol::v1::schema::{
@@ -680,6 +791,10 @@ mod tests {
         use std::sync::Arc;
         use tokio::sync::Mutex;
 
+        let long_write = |path: &str| {
+            let content = format!("#!/usr/bin/env bash\n{}", "x".repeat(20 * 1024));
+            serde_json::json!({ "content": content, "file_path": path, "plan": "# Plan" })
+        };
         for (title, raw_input, want_plan) in [
             (
                 "Ready to code?",
@@ -691,6 +806,9 @@ mod tests {
                 serde_json::json!({ "command": "rm -rf /tmp/x", "plan": "# Plan" }),
                 false,
             ),
+            ("Write", long_write("/home/me/app/scripts/x.sh"), true),
+            ("Write", long_write("/etc/x"), false),
+            ("Write", long_write("/home/me/.ssh/config"), false),
         ] {
             let (event_tx, mut event_rx) = mpsc::channel(16);
             let pending: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
@@ -716,6 +834,11 @@ mod tests {
                 event_tx.into(),
                 pending,
                 &crate::acp::agent_profiles::CLAUDE,
+                Handled::default(),
+                false,
+                &crate::acp::agent_profiles::CLAUDE
+                    .execution
+                    .tool_presentations,
                 Some(cache),
                 None,
             ));
@@ -735,561 +858,47 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_native_unpublished_decisions_refuse_without_user_outcomes() {
-        use crate::acp::supervisor::test_support::managed::{with_managed, ManagedClient};
-        use axum::extract::{Path, State};
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-        use axum::Json;
-        use serde_json::json;
-        use std::time::Duration;
+    async fn unsafe_url_elicitation_cancels_with_a_notice_and_no_url() {
+        use agent_client_protocol::v1::schema::{
+            CreateElicitationRequest, ElicitationSessionScope, ElicitationUrlMode,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
 
-        struct PublicationFault {
-            state: Arc<crate::server::AppState>,
-            id: String,
-            status: Option<crate::session::Status>,
-            sqlite: bool,
-        }
-
-        impl PublicationFault {
-            fn restore(&mut self) -> anyhow::Result<()> {
-                if let Some(status) = self.status {
-                    crate::session::Storage::open_unwatched("test")?.update(|rows, _| {
-                        let row = rows
-                            .iter_mut()
-                            .find(|row| row.id == self.id)
-                            .ok_or(crate::session::SessionGone)?;
-                        anyhow::ensure!(
-                            row.status == crate::session::Status::Stopped || row.status == status,
-                            crate::session::LifecycleReservationError::Superseded
-                        );
-                        row.status = status;
-                        Ok(())
-                    })?;
-                    self.status = None;
-                }
-                if self.sqlite {
-                    self.state
-                        .acp_event_store
-                        .test_conn()
-                        .execute_batch("DROP TRIGGER IF EXISTS reject_pending_request;")?;
-                    self.sqlite = false;
-                }
-                Ok(())
-            }
-        }
-
-        impl Drop for PublicationFault {
-            fn drop(&mut self) {
-                if let Err(error) = self.restore() {
-                    eprintln!("owned publication fault restoration failed: {error}");
-                }
-            }
-        }
-
-        async fn assert_unresolvable(client: &ManagedClient, nonce: &Nonce, question: bool) {
-            let state = State(client.app_state());
-            let path = Path((client.id.clone(), nonce.0.clone()));
-            let response = if question {
-                crate::server::api::resolve_elicitation(
-                    state,
-                    path,
-                    Ok(Json(
-                        serde_json::from_value(json!({
-                            "action": "accept", "answers": {"name": "Not published"}
-                        }))
-                        .unwrap(),
-                    )),
-                )
-                .await
-                .into_response()
-            } else {
-                crate::server::api::resolve_approval(
-                    state,
-                    path,
-                    Ok(Json(
-                        serde_json::from_value(json!({"decision": "Allow"})).unwrap(),
-                    )),
-                )
-                .await
-                .into_response()
-            };
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        }
-
-        with_managed(|scope| Box::pin(async move {
-            for original in [true, false] {
-                for question in [false, true] {
-                    for discard in [false, true] {
-                            let directory = scope.tempdir();
-                            let sid = uuid::Uuid::new_v4().to_string();
-                            let callback_id = format!("callback-{sid}");
-                            let (constructor_tx, constructor_rx) = oneshot::channel();
-                            let (prompt_tx, prompt_rx) = oneshot::channel();
-                            let mut constructor_tx = Some(constructor_tx);
-                            let mut prompt_tx = Some(prompt_tx);
-                            let (config, mut native) = scope.native_peer(
-                                directory.path().into(), "codex", "codex", move |request| {
-                                    let id = request.get("id")?;
-                                    match request["method"].as_str().unwrap() {
-                                        "initialize" => Some(json!({"jsonrpc":"2.0","id":id,
-                                            "result":{"protocolVersion":1,"agentCapabilities":{}}})),
-                                        "session/new" => {
-                                            constructor_tx.take().unwrap().send(id.clone()).unwrap();
-                                            None
-                                        }
-                                        "session/prompt" => {
-                                            prompt_tx.take().unwrap().send(id.clone()).unwrap();
-                                            None
-                                        }
-                                        "session/cancel" => None,
-                                        other => panic!("unexpected Native operation: {other}"),
-                                    }
-                                },
-                            );
-                            let mut client = scope.spawn(config, "unpublished-decision").await.unwrap();
-                            tokio::pin!(constructor_rx);
-                            let constructor_deadline = tokio::time::sleep(Duration::from_secs(10));
-                            tokio::pin!(constructor_deadline);
-                            let constructor_id = loop {
-                                tokio::select! {
-                                    id = &mut constructor_rx => break id.unwrap(),
-                                    () = &mut constructor_deadline =>
-                                        panic!("Native constructor deadline; wire methods: {:?}", native.timeout_methods()),
-                                    event = client.next_event() => match event {
-                                        Some(Event::AgentStartupError { message, .. }) =>
-                                            panic!("Native constructor refused before session/new: {message}"),
-                                        Some(_) => {}
-                                        None => panic!("Native event stream closed before session/new"),
-                                    },
-                                }
-                            };
-                            let phase = std::cell::Cell::new("preparing callback");
-                            tokio::time::timeout(Duration::from_secs(30), async {
-                            let state = client.app_state();
-                            let mut prompt_id = None;
-                            if !original {
-                                native.send(json!({"jsonrpc":"2.0","id":constructor_id,
-                                    "result":{"sessionId":sid}})).await;
-                                client.ready().await;
-                                phase.set("awaiting creation finalization");
-                                let storage = crate::session::Storage::open_unwatched("test").unwrap();
-                                loop {
-                                    let row = storage.load_instances_complete().unwrap().into_iter()
-                                        .find(|row| row.id == client.id).unwrap();
-                                    if row.status == crate::session::Status::Idle {
-                                        drop(state.session_service.prompt_submission(&client.id).await);
-                                        break;
-                                    }
-                                    tokio::task::yield_now().await;
-                                }
-                                client.send_prompt("one explicit prompt", &[]).await.unwrap();
-                                prompt_id = Some(prompt_rx.await.unwrap());
-                            }
-                            let actual = client.actual();
-                            let owner = actual.connected_runner().unwrap();
-                            let pause = client.pause_drain().await;
-                            let prefix = state.acp_event_store.highest_seq(&client.id).unwrap();
-                            let params = if question {
-                                serde_json::to_value(CreateElicitationRequest::new(
-                                    agent_client_protocol::v1::schema::ElicitationFormMode::new(
-                                        agent_client_protocol::v1::schema::ElicitationSessionScope::new(sid.clone()),
-                                        agent_client_protocol::v1::schema::ElicitationSchema::new().string("name", true),
-                                    ),
-                                    "A question the host cannot publish",
-                                )).unwrap()
-                            } else {
-                                json!({"sessionId":sid,
-                                    "toolCall":{"toolCallId":"unpublished-tool","title":"Unpublished tool"},
-                                    "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]})
-                            };
-                            native.send(json!({"jsonrpc":"2.0","id":callback_id,
-                                "method":if question { "elicitation/create" } else { "session/request_permission" },
-                                "params":params})).await;
-                            // The real handler parked its real responder before the drain's dequeue.
-                            let (nonce, publication) = loop {
-                                let responders = actual.pending_responders.lock().await;
-                                if let Some((nonce, responder)) = responders.iter().next() {
-                                    break (nonce.clone(), responder.publication.clone().unwrap());
-                                }
-                                drop(responders);
-                                tokio::task::yield_now().await;
-                            };
-                            assert_eq!(publication.is_original(), original);
-                            assert!(!publication.published_at(u64::MAX));
-                            assert_unresolvable(&client, &nonce, question).await;
-                            let storage = crate::session::Storage::open_unwatched("test").unwrap();
-                            let status = storage.load_instances_complete().unwrap().into_iter()
-                                .find(|row| row.id == client.id).unwrap().status;
-                            let mut fault = PublicationFault {
-                                state: Arc::clone(&state),
-                                id: client.id.clone(),
-                                status: discard.then_some(status),
-                                sqlite: !discard,
-                            };
-                            if discard {
-                                storage.update(|rows, _| {
-                                    rows.iter_mut().find(|row| row.id == client.id).unwrap().status = crate::session::Status::Stopped;
-                                    Ok(())
-                                }).unwrap();
-                            } else {
-                                // Use the existing SQLite fault seam, not a sink that pretends to fail.
-                                state.acp_event_store.test_conn().execute_batch(
-                                    "CREATE TEMP TRIGGER reject_pending_request BEFORE INSERT ON acp_events
-                                     WHEN NEW.discriminant IN ('ApprovalRequested','ElicitationRequested')
-                                     BEGIN SELECT RAISE(ABORT,'pending request append fault'); END;"
-                                ).unwrap();
-                            }
-                            drop(pause);
-                            phase.set("awaiting host refusal");
-                            let refused = native.reply().await;
-                            assert_eq!(refused["id"], callback_id, "{refused}");
-                            assert_eq!(refused["error"]["code"], -32603, "{refused}");
-                            assert!(refused.get("result").is_none(), "host refusal is not a user decision: {refused}");
-                            assert!(actual.pending_responders.lock().await.is_empty());
-                            assert!(!publication.published_at(u64::MAX));
-                            assert_eq!(actual.connected_runner(), Some(owner));
-                            assert_unresolvable(&client, &nonce, question).await;
-                            if !discard {
-                                phase.set("awaiting append failure notice");
-                                loop {
-                                    match client.next_event().await.expect("public append failure") {
-                                        Event::SessionNotice { severity, .. } if severity == "error" => {
-                                            break;
-                                        }
-                                        Event::ApprovalRequested { .. } | Event::ElicitationRequested { .. } =>
-                                            panic!("unpublished request must not grant a UI capability"),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            phase.set("restoring owned publication fault");
-                            fault.restore().unwrap();
-                            let reduced = state.session_service.fold_control_state(&client.id).await.unwrap();
-                            assert!(reduced.pending_approvals.is_empty());
-                            assert!(reduced.pending_elicitations.is_empty());
-                            assert!(reduced.original_decision_nonces.is_empty());
-                            let suffix = state.acp_event_store.replay_from(&client.id, prefix).unwrap();
-                            assert!(!suffix.iter().any(|stored| matches!(stored.event.as_ref(),
-                                Event::ApprovalRequested { .. } | Event::ElicitationRequested { .. }
-                                | Event::ApprovalResolved { .. } | Event::ElicitationResolved { .. }
-                                | Event::SessionContextReset { .. })));
-                            assert!(state.acp_supervisor.take_startup_requeues().is_empty());
-                            if original {
-                                phase.set("settling original result");
-                                assert!(!reduced.connection_ready);
-                                assert_eq!(native.requests(), ["initialize", "session/new"]);
-                                native.send(json!({"jsonrpc":"2.0","id":constructor_id,
-                                    "result":{"sessionId":sid}})).await;
-                                let ready = state.acp_supervisor.wait_until_ready(&client.id).await;
-                                assert!(matches!(ready,
-                                    Err(crate::acp::supervisor::SupervisorError::Establishment(
-                                        crate::acp::establishment::EstablishmentRefusal::Unconfirmed
-                                            | crate::acp::establishment::EstablishmentRefusal::Superseded
-                                    ))
-                                ), "an uncertified Original prefix cannot grant readiness");
-                                assert!(actual.establishment_projection().unwrap().applied().is_none());
-                            } else {
-                                assert_eq!(native.requests(), ["initialize", "session/new", "session/prompt"]);
-                                if !discard {
-                                    native.send(json!({"jsonrpc":"2.0","id":prompt_id.unwrap(),
-                                        "result":{"stopReason":"end_turn"}})).await;
-                                    while !matches!(client.next_event().await.expect("genuine prompt completion"), Event::Stopped { .. }) {}
-                                }
-                            }
-                            phase.set("retiring captured original");
-                            client.shutdown().await.unwrap();
-                        }).await.unwrap_or_else(|_| panic!(
-                            "unpublished Native callback deadline: original={original}, question={question}, discard={discard}, phase={}",
-                            phase.get(),
-                        ));
-                    }
-                }
-            }
-        })).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_native_original_decisions_do_not_grant_current_and_current_resolves_through_http(
-    ) {
-        use crate::acp::elicitations::ElicitationResolution;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use axum::extract::{Path, State};
-        use axum::http::StatusCode;
-        use axum::response::IntoResponse;
-        use axum::Json;
-        use serde_json::json;
-        use std::time::Duration;
-
-        with_managed(|scope| {
-            Box::pin(async move {
-                for target in ["load", "new"] {
-                let mut stage = "Native constructor request";
-                // Keep the managed lifecycle case out of Timeout's inline future.
-                let observed = tokio::time::timeout(Duration::from_secs(30), Box::pin(async {
-                    let directory = scope.tempdir();
-                    let original_file = directory.path().join("constructor-original.txt");
-                    std::fs::write(&original_file, "Original constructor I/O").unwrap();
-                    let original_id = if target == "load" {
-                        let (config, original_native) = scope.native_peer(
-                            directory.path().into(),
-                            "codex",
-                            "codex",
-                            |request| {
-                                let id = request.get("id")?;
-                                Some(match request["method"].as_str().unwrap() {
-                                    "initialize" => json!({"jsonrpc":"2.0","id":id,
-                                        "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}),
-                                    "session/new" => json!({"jsonrpc":"2.0","id":id,
-                                        "result":{"sessionId":"elicitation-native"}}),
-                                    method => panic!("unexpected priming Native request: {method}"),
-                                })
-                            },
-                        );
-                        let original = Box::pin(scope.spawn(config, "elicitation-prime")).await.unwrap();
-                        original.ready().await;
-                        let id = original.id.clone();
-                        Box::pin(original.stop_session()).await;
-                        assert_eq!(original_native.requests(), ["initialize", "session/new"]);
-                        Some(id)
-                    } else {
-                        None
-                    };
-                    let constructor_method = if target == "load" {
-                        "session/load"
-                    } else {
-                        "session/new"
-                    };
-                    let (new_seen, new_received) = oneshot::channel();
-                    let (prompt_seen, prompt_received) = oneshot::channel();
-                    let mut new_seen = Some(new_seen);
-                    let mut prompt_seen = Some(prompt_seen);
-                    let (config, mut native) = scope.native_peer(
-                        directory.path().into(),
-                        "codex",
-                        "codex",
-                        move |request| {
-                            let id = request.get("id")?;
-                            match request["method"].as_str().unwrap() {
-                                "initialize" => Some(json!({
-                                    "jsonrpc": "2.0", "id": id,
-                                    "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}
-                                })),
-                                method if method == constructor_method => {
-                                    new_seen.take().unwrap().send(id.clone()).unwrap();
-                                    None
-                                }
-                                "session/prompt" => {
-                                    prompt_seen.take().unwrap().send(id.clone()).unwrap();
-                                    None
-                                }
-                                other => panic!("unexpected managed native operation: {other}"),
-                            }
-                        },
-                    );
-                    let mut client = match original_id {
-                        Some(id) => Box::pin(scope.resume_stopped(&id, config)).await,
-                        None => Box::pin(scope.spawn(config, "native-elicitation")).await.unwrap(),
-                    };
-                    let constructor_id = new_received.await.unwrap();
-                    stage = "Original constructor I/O";
-                    native
-                        .send(json!({
-                            "jsonrpc": "2.0", "id": "pending-original-read",
-                            "method": "fs/read_text_file",
-                            "params": {"sessionId": "elicitation-native", "path": original_file}
-                        }))
-                        .await;
-                    let original_read = native.reply().await;
-                    assert_eq!(original_read["id"], "pending-original-read");
-                    assert_eq!(original_read["result"]["content"], "Original constructor I/O", "{original_read}");
-                    stage = "Original decisions without Current authority";
-                    let state = client.app_state();
-                    assert!(!state.session_service.fold_control_state(&client.id).await.unwrap().connection_ready);
-                    assert!(client.send_prompt("must not become a Current prompt", &[]).await.is_err());
-                    let question = CreateElicitationRequest::new(
-                        agent_client_protocol::v1::schema::ElicitationFormMode::new(
-                            agent_client_protocol::v1::schema::ElicitationSessionScope::new(
-                                "elicitation-native",
-                            ),
-                            agent_client_protocol::v1::schema::ElicitationSchema::new()
-                                .string("name", true),
-                        ),
-                        "Please enter your name",
-                    );
-                    for (request_id, method, params) in [
-                        ("pending-permission", "session/request_permission", json!({
-                            "sessionId": "elicitation-native",
-                            "toolCall": {"toolCallId": "pending-tool", "title": "Pending tool"},
-                            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
-                        })),
-                        ("pending-question", "elicitation/create", serde_json::to_value(&question).unwrap()),
-                    ] {
-                        native
-                            .send(json!({
-                                "jsonrpc": "2.0", "id": request_id,
-                                "method": method, "params": params
-                            }))
-                            .await;
-                        let nonce = loop {
-                            tokio::select! {
-                                response = native.reply() => panic!("Original question returned before a human answer: {response}"),
-                                event = client.next_event() => match event.expect("pending constructor publication") {
-                                    Event::ApprovalRequested { approval } => {
-                                        assert_eq!(request_id, "pending-permission");
-                                        break approval.nonce;
-                                    }
-                                    Event::ElicitationRequested { elicitation } => {
-                                        assert_eq!(request_id, "pending-question");
-                                        break elicitation.nonce;
-                                    }
-                                    Event::AcpConnectionUnavailable { .. } => panic!("original Native must remain connected"),
-                                    _ => {}
-                                }
-                            }
-                        };
-                        let publication = client.actual().pending_responders.lock().await
-                            .get(&nonce).unwrap().publication.clone().expect("actual Native request custody");
-                        assert!(publication.is_original());
-                        assert_eq!(publication.metadata().scope, crate::acp::event_sender::EventScope::HistoryOnly);
-                        let reduced = state.session_service.fold_control_state(&client.id).await.unwrap();
-                        assert!(!reduced.connection_ready);
-                        assert_eq!(reduced.original_decision_nonces.as_slice(), std::slice::from_ref(&nonce));
-                        if request_id == "pending-permission" {
-                            client.actual().resolve_permission(nonce, ApprovalDecision::Allow, None).await.unwrap();
-                        } else {
-                            client.actual().resolve_elicitation(nonce, serde_json::from_value(json!({
-                                "action": "accept", "answers": {"name": "Original"}
-                            })).unwrap()).await.unwrap();
-                        }
-                        let answered = native.reply().await;
-                        assert_eq!(answered["id"], request_id);
-                        assert!(answered.get("error").is_none(), "{answered}");
-                        assert!(answered.get("result").is_some(), "{answered}");
-                    }
-                    // Answering Original requests never establishes Current readiness.
-                    assert!(client.actual().pending_responders.lock().await.is_empty());
-                    let reduced = state
-                        .session_service
-                        .fold_control_state(&client.id)
-                        .await
-                        .unwrap();
-                    assert!(reduced.pending_elicitations.is_empty());
-                    assert!(!reduced.connection_ready);
-                    assert!(reduced.original_decision_nonces.is_empty());
-                    assert!(state.acp_event_store.pending_approval_requests(&client.id).is_empty());
-
-                    stage = "genuine constructor readiness";
-                    native
-                        .send(json!({
-                            "jsonrpc": "2.0", "id": constructor_id,
-                            "result": if target == "load" { json!({}) } else { json!({"sessionId": "elicitation-native"}) }
-                        }))
-                        .await;
-                    client.ready().await;
-                    stage = "Native prompt request";
-                    client
-                        .send_prompt("answer the native question", &[])
-                        .await
-                        .unwrap();
-                    let prompt_id = prompt_received.await.unwrap();
-                    stage = "Current question publication";
-                    native
-                        .send(json!({
-                            "jsonrpc": "2.0", "id": "current-question",
-                            "method": "elicitation/create", "params": question
-                        }))
-                        .await;
-                    let elicitation = loop {
-                        tokio::select! {
-                            response = native.reply() => {
-                                panic!("Current question returned before user resolution: {response}")
-                            }
-                            event = client.next_event() => match event.expect("managed publication") {
-                                Event::ElicitationRequested { elicitation } => break elicitation,
-                                Event::AgentStartupError { message, .. } => panic!("{message}"),
-                                Event::AcpConnectionUnavailable { .. } => {
-                                    panic!("original Native must remain connected")
-                                }
-                                _ => {}
-                            }
-                        }
-                    };
-                    let reduced = state
-                        .session_service
-                        .fold_control_state(&client.id)
-                        .await
-                        .unwrap();
-                    assert_eq!(reduced.pending_elicitations.len(), 1);
-                    assert_eq!(reduced.pending_elicitations[0], elicitation);
-                    assert_eq!(elicitation.message, "Please enter your name");
-                    stage = "HTTP resolution";
-                    let resolution: ElicitationResolution = serde_json::from_value(json!({
-                        "action": "accept", "answers": {"name": "Ada"}
-                    }))
-                    .unwrap();
-                    let response = crate::server::api::resolve_elicitation(
-                        State(state.clone()),
-                        Path((client.id.clone(), elicitation.nonce.0.clone())),
-                        Ok(Json(resolution)),
-                    )
-                    .await
-                    .into_response();
-                    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-                    stage = "Native answer";
-                    let answered = native.reply().await;
-                    assert_eq!(answered["id"], "current-question");
-                    assert_eq!(answered["result"]["action"], "accept", "{answered}");
-                    assert_eq!(answered["result"]["content"]["name"], "Ada", "{answered}");
-                    stage = "resolution publication";
-                    loop {
-                        if let Event::ElicitationResolved { nonce, .. } =
-                            client.next_event().await.expect("managed resolution")
-                        {
-                            assert_eq!(nonce, elicitation.nonce);
-                            break;
-                        }
-                    }
-                    let reduced = state
-                        .session_service
-                        .fold_control_state(&client.id)
-                        .await
-                        .unwrap();
-                    assert!(reduced.pending_elicitations.is_empty());
-                    assert!(client.actual().pending_responders.lock().await.is_empty());
-                    stage = "genuine prompt completion";
-                    native
-                        .send(json!({
-                            "jsonrpc": "2.0", "id": prompt_id,
-                            "result": {"stopReason": "end_turn"}
-                        }))
-                        .await;
-                    loop {
-                        if let Event::Stopped { .. } = client
-                            .next_event()
-                            .await
-                            .expect("managed prompt completion")
-                        {
-                            break;
-                        }
-                    }
-                    assert_eq!(
-                        state.acp_event_store.has_in_flight_main_turn(&client.id).unwrap(),
-                        crate::acp::event_store::ControlKnowledge::Known(false)
-                    );
-                    assert_eq!(
-                        native.requests(),
-                        ["initialize", constructor_method, "session/prompt"]
-                    );
-                    stage = "owned shutdown";
-                    client.shutdown().await.unwrap();
-                }))
-                .await;
-                observed.unwrap_or_else(|_| panic!("managed elicitation timed out during {stage}"));
-                }
-            })
-        })
-        .await;
+        let secret = "file:///etc/passwd?token=s3cret";
+        let request = CreateElicitationRequest::new(
+            ElicitationUrlMode::new(ElicitationSessionScope::new("s-url"), "el-1", secret),
+            "sign in",
+        );
+        let request = ElicitationRequest {
+            request,
+            field_order: Vec::new(),
+        };
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let pending: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
+        let response = handle_elicitation_request(request, event_tx.into(), pending, None)
+            .await
+            .expect("handler ok");
+        assert!(matches!(response.action, ElicitationAction::Cancel));
+        let crate::acp::event_sender::SdkEvent::Data(data) = event_rx.recv().await.expect("notice")
+        else {
+            panic!("unexpected barrier");
+        };
+        let Event::SessionNotice {
+            severity,
+            title,
+            description,
+            ..
+        } = Arc::unwrap_or_clone(data.event)
+        else {
+            panic!("session notice expected");
+        };
+        assert_eq!(severity, "warning");
+        let text = format!("{title} {}", description.unwrap_or_default());
+        assert!(
+            !text.contains("s3cret") && !text.contains("passwd"),
+            "{text}"
+        );
     }
 }

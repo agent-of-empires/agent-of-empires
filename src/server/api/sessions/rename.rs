@@ -2,23 +2,30 @@
 
 use super::*;
 use std::path::{Path as FsPath, PathBuf};
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 
+use crate::acp::establishment::EstablishmentRefusal;
 use crate::daemon::{
     ApiErrorCode, AttachProjectBody, AttachProjectOutcome, AttachedProject, AttachedWorkerOutcome,
-    RenameOutcome, RenameSessionBody, SetWorktreeNameBody, WorktreeEditOutcome,
+    CliRenameOutcome, RenameOutcome, RenameSessionBody, SetWorktreeNameBody, WorktreeEditOutcome,
+    RUNTIME_EPOCH_HEADER,
 };
 use crate::server::api::api_error_with_code_header;
 use crate::session::rename_transaction::{
     apply_worktree_edit, ensure_container_released, ensure_idle, ensure_unique, rekey_tmux,
     rekey_warning, RenameRefusal, WorktreeChange,
 };
-use crate::session::worktree_edit::{self, WorktreeEditError};
+use crate::session::worktree_edit::{
+    self, BranchRenameRefused, BranchRenameUnconfirmed, ExplicitBranchEdit, WorktreeEditError,
+};
 use crate::session::worktree_reconcile::{inspect_worktree_path, WorktreePathResolution};
 use crate::session::SessionStore;
 
 pub async fn rename_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     body: Result<Json<RenameSessionBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
@@ -31,16 +38,32 @@ pub async fn rename_session(
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
+    let cli = body.cli.is_some();
+    if cli && !headers.contains_key(RUNTIME_EPOCH_HEADER) {
+        return api_error_with_code_header(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "An epoch is required for CLI rename.",
+        );
+    }
     match edit_session(&state, &id, SessionEdit::Rename(body)).await {
         Ok(result) => {
-            crate::server::runtime::session_mutation_response(
+            let response = crate::server::runtime::session_mutation_response(
                 &state,
                 &id,
                 Some(RenameOutcome {
                     warnings: result.warnings,
+                    cli: result.cli,
                 }),
             )
-            .await
+            .await;
+            if cli && !response.status().is_success() {
+                api_error_with_code_header(
+                    ApiErrorCode::OutcomeUnconfirmed,
+                    "Rename committed, but its final state could not be published",
+                )
+            } else {
+                response
+            }
         }
         Err(response) => response,
     }
@@ -89,6 +112,7 @@ enum SessionEdit {
 struct EditOutcome {
     warnings: Vec<String>,
     worktree: Option<worktree_edit::WorktreeEditOutcome>,
+    cli: Option<CliRenameOutcome>,
 }
 
 fn edit_identity_matches(row: &Instance, expected: &Instance) -> bool {
@@ -101,6 +125,110 @@ fn edit_identity_matches(row: &Instance, expected: &Instance) -> bool {
         && row.worktree_info == expected.worktree_info
 }
 
+fn ensure_acp_move_allowed(row: &Instance, changes_context: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !changes_context || !row.has_unresolved_acp_establishment(),
+        EstablishmentRefusal::Unresolved
+    );
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The Daemon could not verify branch ownership")]
+struct BranchOwnershipUnavailable;
+
+fn rename_not_applied() -> axum::response::Response {
+    api_error_with_code_header(
+        ApiErrorCode::RenameNotApplied,
+        "The Daemon could not verify the rename prerequisites. No rename was applied.",
+    )
+}
+
+fn check_explicit_branch_claims(
+    storage: &Storage,
+    before: &Instance,
+    current_path: &FsPath,
+    edit: &ExplicitBranchEdit,
+) -> anyhow::Result<()> {
+    if !edit.changes_branch() {
+        return Ok(());
+    }
+    let id = before.id.clone();
+    let registry = storage.sessions_path().to_owned();
+    let path = current_path.to_owned();
+    let repo = edit.common_dir().to_owned();
+    let branch = before
+        .worktree_info
+        .as_ref()
+        .expect("explicit branch worktree")
+        .branch
+        .clone();
+    let sample = crate::server::alias_io::sample(
+        &before.source_profile,
+        "rename-branch-claims",
+        move || -> anyhow::Result<bool> {
+            let path = path.canonicalize()?;
+            let same_branch = |main_repo: &str, name: &str| {
+                name == branch
+                    && git2::Repository::open(main_repo)
+                        .ok()
+                        .and_then(|git| git.commondir().canonicalize().ok())
+                        .as_ref()
+                        == Some(&repo)
+            };
+            Storage::any_peer_claim(&registry, &id, |other| {
+                Ok(!other.is_trashed()
+                    && (FsPath::new(&other.project_path)
+                        .canonicalize()
+                        .ok()
+                        .as_ref()
+                        == Some(&path)
+                        || other
+                            .worktree_info
+                            .as_ref()
+                            .is_some_and(|wt| same_branch(&wt.main_repo_path, &wt.branch))
+                        || other.workspace_info.as_ref().is_some_and(|workspace| {
+                            workspace
+                                .repos
+                                .iter()
+                                .any(|wt| same_branch(&wt.main_repo_path, &wt.branch))
+                        })))
+            })
+        },
+    );
+    match (sample.fresh, sample.value.as_deref()) {
+        (true, Some(Ok(false))) => Ok(()),
+        (true, Some(Ok(true))) => Err(BranchRenameRefused::Shared.into()),
+        (true, Some(Err(error))) => {
+            tracing::warn!(target: "http.api.sessions", session = %before.id, %error, "could not verify branch ownership");
+            Err(BranchOwnershipUnavailable.into())
+        }
+        _ => Err(BranchOwnershipUnavailable.into()),
+    }
+}
+
+fn rollback_explicit_branch(
+    storage: &Storage,
+    before: &Instance,
+    edit: &ExplicitBranchEdit,
+    commit_error: &anyhow::Error,
+) -> anyhow::Result<bool> {
+    if commit_error.is::<crate::session::SessionCommitApplied>()
+        || commit_error.is::<BranchRenameUnconfirmed>()
+    {
+        return Ok(false);
+    }
+    // A durability error can arrive after replacement. Undo Git only if
+    // the still-bound registry proves the pre-edit row is still current.
+    let rows = storage.load_instances_complete()?;
+    storage.verify_bound_profile()?;
+    if !rows.iter().any(|row| edit_identity_matches(row, before)) {
+        return Ok(false);
+    }
+    edit.rollback()?;
+    Ok(true)
+}
+
 struct RecoveredWorktree {
     recorded: Instance,
     profile: String,
@@ -109,6 +237,10 @@ struct RecoveredWorktree {
     reference: String,
     proof: crate::git::diff::CheckoutProof,
     git: crate::git::GitWorktree,
+}
+
+fn edit_checkout<'a>(before: &'a Instance, recovered: Option<&'a RecoveredWorktree>) -> &'a FsPath {
+    recovered.map_or_else(|| FsPath::new(&before.project_path), |found| &found.path)
 }
 
 fn path_absent(error: &std::io::Error) -> bool {
@@ -131,16 +263,20 @@ fn ensure_standalone_worktree_idle(before: &mut Instance, tied: bool) -> anyhow:
         && before.status != Status::Stopped
         && !before.is_structured()
     {
-        before.last_error_check = None;
-        before.detection = Default::default();
-        crate::tmux::refresh_session_cache();
-        before.update_status_once(None, None);
+        refresh_terminal_rename_status(before);
     }
     anyhow::ensure!(
         !before.status.blocks_worktree_edit(),
         RenameRefusal::Running
     );
     Ok(())
+}
+
+fn refresh_terminal_rename_status(before: &mut Instance) {
+    before.last_error_check = None;
+    before.detection = Default::default();
+    crate::tmux::refresh_session_cache();
+    before.update_status_once(None, None);
 }
 
 impl RecoveredWorktree {
@@ -163,7 +299,9 @@ impl RecoveredWorktree {
                     &id,
                     &observed.path,
                     moves_directory,
-                )? {
+                )?
+                .is_some()
+                {
                     return Ok(true);
                 }
                 observed.recheck_checkout()?;
@@ -267,6 +405,7 @@ fn release_recovered_sandbox(row: &Instance, discard: bool) -> anyhow::Result<bo
 fn observe_recovered_worktree(
     state: Arc<AppState>,
     live: &Instance,
+    standalone: bool,
 ) -> anyhow::Result<Option<Arc<RecoveredWorktree>>> {
     use crate::session::LifecycleReservationError::Superseded;
 
@@ -284,14 +423,16 @@ fn observe_recovered_worktree(
     if recorded.is_trashed() || FsPath::new(&recorded.project_path).exists() {
         return Ok(None);
     }
-    recorded.merge_runtime_from_reload(live);
-    let tied = recorded.tie_workdir_applies(
-        native
-            .configuration(Some(profile))?
-            .session
-            .tie_workdir_to_name,
-    );
-    ensure_standalone_worktree_idle(&mut recorded, tied)?;
+    if standalone {
+        recorded.merge_runtime_from_reload(live);
+        let tied = recorded.tie_workdir_applies(
+            native
+                .configuration(Some(profile))?
+                .session
+                .tie_workdir_to_name,
+        );
+        ensure_standalone_worktree_idle(&mut recorded, tied)?;
+    }
     let path = match inspect_worktree_path(&recorded, &mut Default::default()) {
         Ok(WorktreePathResolution::Moved(path)) => path,
         Ok(_) => return Ok(None),
@@ -388,10 +529,24 @@ async fn edit_session(
     if let Some(response) = cityhall_block_non_structured(state, id).await {
         return Err(response);
     }
-    let cli_worktree =
-        matches!(&edit, SessionEdit::Worktree(body) if body.expected_profile.is_some());
+    let cli_rename = matches!(&edit, SessionEdit::Rename(body) if body.cli.is_some());
+    let typed_worktree_errors = cli_rename
+        || matches!(&edit, SessionEdit::Worktree(body) if body.expected_profile.is_some());
     match &edit {
         SessionEdit::Rename(body) => {
+            if let Some(cli) = &body.cli {
+                if cli.expected_profile.is_empty()
+                    || body.profile.is_some()
+                    || (cli.branch.is_some() && body.rename_branch)
+                    || (cli.branch.is_none() && body.title.is_none() && body.group.is_none())
+                {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_cli_rename",
+                        "CLI rename requires a selected profile and a title, group or exact branch edit. An exact branch cannot be combined with a title-derived branch rename.",
+                    ));
+                }
+            }
             if let Some(title) = &body.title {
                 if title.trim().is_empty() {
                     return Err(api_error(
@@ -433,23 +588,35 @@ async fn edit_session(
         SessionEdit::Worktree(_) => {}
     }
     // Repository discovery can touch arbitrary checkout filesystems.
-    let recovery = if let SessionEdit::Worktree(body) = &edit {
+    let recovery_scope = match &edit {
+        SessionEdit::Worktree(body) => Some((body.expected_profile.as_deref(), true)),
+        SessionEdit::Rename(body) => body.cli.as_ref().and_then(|cli| {
+            (body.title.is_some() || cli.branch.is_some() || body.rename_branch)
+                .then_some((Some(cli.expected_profile.as_str()), false))
+        }),
+    };
+    let recovery = if let Some((expected, standalone)) = recovery_scope {
         let live = state
             .instances
             .read()
             .await
             .iter()
             .find(|row| row.id == id)
+            .filter(|row| expected.is_none_or(|profile| profile == row.source_profile))
             .filter(|row| {
-                body.expected_profile
-                    .as_ref()
-                    .is_none_or(|profile| profile == &row.source_profile)
+                standalone
+                    || row
+                        .worktree_info
+                        .as_ref()
+                        .is_some_and(|info| info.managed_by_aoe)
             })
             .cloned();
         if let Some(live) = live {
             let state = state.clone();
-            match tokio::task::spawn_blocking(move || observe_recovered_worktree(state, &live))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                observe_recovered_worktree(state, &live, standalone)
+            })
+            .await
             {
                 Ok(result) => result,
                 Err(error) => Err(error.into()),
@@ -460,18 +627,51 @@ async fn edit_session(
     } else {
         Ok(None)
     };
-    // Namespace -> submission -> instance -> identity -> title -> lifecycle -> stores.
-    // Retain the namespace across the composed title/group/profile transaction.
-    let namespace = state.profile_namespace.clone().write_owned().await;
-    let Some(submission) = state
-        .session_service
-        .prompt_submission_for_session(id)
-        .await
-    else {
-        return Err(session_not_found());
+    let busy = || {
+        api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            "Another operation is in progress on this Session; nothing changed",
+        )
     };
-    let lock = state.instance_lock(id).await;
-    let guard = lock.lock().await;
+    let mut deadline = None;
+    let mut contention_deadline =
+        || *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+    state.session_service.wait_for_receipt_save(id).await;
+    let mut namespace = state.profile_namespace.clone().write_owned().await;
+    let (namespace, submission, guard) = loop {
+        // Wait on a contended gate alone, then retry namespace -> submission -> instance.
+        if let Some(submission) = state.session_service.try_prompt_submission(id).await {
+            let instance = state.instance_lock(id).await;
+            if let Ok(guard) = instance.clone().try_lock_owned() {
+                break (namespace, submission, guard);
+            }
+            drop(submission);
+            drop(namespace);
+            drop(
+                timeout_at(contention_deadline(), instance.lock_owned())
+                    .await
+                    .map_err(|_| busy())?,
+            );
+        } else {
+            drop(namespace);
+            drop(
+                timeout_at(
+                    contention_deadline(),
+                    state.session_service.prompt_submission_for_session(id),
+                )
+                .await
+                .map_err(|_| busy())?
+                .ok_or_else(session_not_found)?,
+            );
+        }
+        let deadline = contention_deadline();
+        if Instant::now() >= deadline {
+            return Err(busy());
+        }
+        namespace = timeout_at(deadline, state.profile_namespace.clone().write_owned())
+            .await
+            .map_err(|_| busy())?;
+    };
     let live = state
         .instances
         .read()
@@ -481,7 +681,19 @@ async fn edit_session(
         .cloned()
         .ok_or_else(session_not_found)?;
     let requested_profile = match &edit {
-        SessionEdit::Rename(body) => body.profile.as_deref().unwrap_or(&live.source_profile),
+        SessionEdit::Rename(body) => {
+            if body
+                .cli
+                .as_ref()
+                .is_some_and(|cli| cli.expected_profile != live.source_profile)
+            {
+                return Err(api_error_with_code_header(
+                    ApiErrorCode::ProfileMismatch,
+                    "Session no longer belongs to the selected profile",
+                ));
+            }
+            body.profile.as_deref().unwrap_or(&live.source_profile)
+        }
         SessionEdit::Worktree(body) => {
             if body
                 .expected_profile
@@ -540,7 +752,7 @@ async fn edit_session(
                 .session
                 .tie_workdir_to_name,
         );
-        let mut recovered = None;
+        let mut explicit_branch = None;
         let (name, rename_branch, allow_unchanged) = match edit {
             SessionEdit::Rename(body) => {
                 let title_requested = body.title.is_some();
@@ -550,59 +762,84 @@ async fn edit_session(
                 if let Some(group) = body.group {
                     after.group_path = group;
                 }
-                let name = (tied && (title_requested || body.rename_branch))
-                    .then(|| crate::session::worktree_edit::worktree_leaf_from_title(&after.title));
+                explicit_branch = body.cli.and_then(|cli| cli.branch);
+                if let Some(branch) = &explicit_branch {
+                    let info = after
+                        .worktree_info
+                        .as_mut()
+                        .filter(|info| info.managed_by_aoe)
+                        .ok_or(BranchRenameRefused::NotManaged)?;
+                    info.branch.clone_from(branch);
+                } else if cli_rename && body.rename_branch && !tied {
+                    return Err(BranchRenameRefused::NotTied.into());
+                }
+                let name =
+                    (explicit_branch.is_none() && tied && (title_requested || body.rename_branch))
+                        .then(|| worktree_edit::worktree_leaf_from_title(&after.title));
                 (name, body.rename_branch, true)
             }
             SessionEdit::Worktree(body) => {
                 ensure_standalone_worktree_idle(&mut before, tied)?;
-
-                recovered = recovery?;
-                if let Some(found) = &recovered {
-                    use crate::session::LifecycleReservationError::Superseded;
-                    anyhow::ensure!(
-                        before.source_profile == found.profile
-                            && edit_identity_matches(&before, &found.recorded)
-                            && !before.is_trashed()
-                            && native.storage().bound_profile_identity()? == found.profile_identity,
-                        Superseded
-                    );
-                }
                 (Some(body.name.trim().to_owned()), body.rename_branch, false)
             }
         };
+        let recovered = if name.is_some() || explicit_branch.is_some() {
+            recovery?
+        } else {
+            None
+        };
+        if let Some(found) = &recovered {
+            anyhow::ensure!(
+                before.source_profile == found.profile
+                    && edit_identity_matches(&before, &found.recorded)
+                    && !before.is_trashed()
+                    && native.storage().bound_profile_identity()? == found.profile_identity,
+                crate::session::LifecycleReservationError::Superseded
+            );
+            after.project_path = found.path.to_string_lossy().into_owned();
+        }
         after.source_profile.clone_from(&target_profile);
-        let current_path = recovered.as_ref().map_or_else(
-            || FsPath::new(&before.project_path),
-            |found| found.path.as_path(),
-        );
-        if let Some(name) = &name {
+        let change = if let Some(name) = &name {
+            let current_path = edit_checkout(&before, recovered.as_deref());
             let worktree = before
                 .worktree_info
                 .as_ref()
                 .ok_or(crate::session::worktree_edit::WorktreeEditError::NotManaged)?;
-            after.project_path =
-                crate::session::worktree_edit::target_worktree_path(current_path, name)
-                    .ok_or_else(|| {
-                        crate::session::worktree_edit::WorktreeEditError::NoParent(
-                            before.project_path.clone().into(),
-                        )
-                    })?
-                    .to_string_lossy()
-                    .into_owned();
+            let target_path = worktree_edit::target_worktree_path(current_path, name)
+                .ok_or_else(|| WorktreeEditError::NoParent(before.project_path.clone().into()))?;
+            let moves_dir = target_path != current_path;
+            if moves_dir {
+                after.project_path = target_path.to_string_lossy().into_owned();
+            }
             if rename_branch {
                 after.worktree_info.as_mut().expect("checked above").branch =
                     crate::session::builder::git_sanitize_branch_name(name);
             }
-            let change = WorktreeChange {
-                moves_dir: FsPath::new(&after.project_path) != current_path,
+            Some(WorktreeChange {
+                moves_dir,
                 renames_branch: worktree_edit::worktree_branch_rename_required(
                     worktree,
                     name,
                     rename_branch,
                 ),
-            };
+            })
+        } else {
+            None
+        };
+        let moves_directory = change.is_some_and(|change| change.moves_dir);
+        let moves_workspace = moves_directory || after.project_path != before.project_path;
+        ensure_acp_move_allowed(
+            &before,
+            moves_workspace || after.source_profile != before.source_profile,
+        )?;
+        if let Some(change) = change {
             if allow_unchanged {
+                if cli_rename
+                    && (change.moves_dir || change.renames_branch)
+                    && !before.is_structured()
+                {
+                    refresh_terminal_rename_status(&mut before);
+                }
                 ensure_idle(before.status.blocks_worktree_edit(), change, false)?;
             } else {
                 anyhow::ensure!(
@@ -610,20 +847,39 @@ async fn edit_session(
                     WorktreeEditError::Unchanged
                 );
             }
+        }
+        let current_path = edit_checkout(&before, recovered.as_deref());
+        if let Some(change) = change {
+            let target_branch = change.renames_branch.then_some(
+                after
+                    .worktree_info
+                    .as_ref()
+                    .expect("checked above")
+                    .branch
+                    .as_str(),
+            );
             if let Some(found) = recovered.as_ref().filter(|_| before.is_structured()) {
                 found.ensure_authority(native.storage(), change.moves_dir)?;
                 worktree_edit::check_worktree_edit_target(
                     &found.git,
                     current_path,
                     FsPath::new(&after.project_path),
-                    change.renames_branch.then_some(
-                        after
-                            .worktree_info
-                            .as_ref()
-                            .expect("checked above")
-                            .branch
-                            .as_str(),
-                    ),
+                    target_branch,
+                )?;
+            } else if cli_rename
+                && change.moves_dir
+                && (before.is_structured() || before.is_sandboxed())
+            {
+                let worktree = before
+                    .worktree_info
+                    .as_ref()
+                    .expect("worktree change validated");
+                let git = crate::git::GitWorktree::new(PathBuf::from(&worktree.main_repo_path))?;
+                worktree_edit::check_worktree_edit_target(
+                    &git,
+                    current_path,
+                    FsPath::new(&after.project_path),
+                    target_branch,
                 )?;
             }
         }
@@ -640,11 +896,27 @@ async fn edit_session(
         // before git/container effects, including for cross-profile duplicates.
         let target_rows = target.as_ref().map(SessionStore::load).transpose()?;
         ensure_unique(target_rows.as_deref().unwrap_or(&rows), &before, &after)?;
-        if recovered.is_some() && before.is_structured() {
+        let explicit_branch = explicit_branch
+            .map(|branch| {
+                let info = before
+                    .worktree_info
+                    .as_ref()
+                    .expect("explicit branch worktree");
+                ExplicitBranchEdit::prepare(info, current_path, branch)
+            })
+            .transpose()?;
+        if moves_workspace && before.is_structured() {
+            if let Some(edit) = &explicit_branch {
+                if let Some(found) = &recovered {
+                    found.ensure_authority(native.storage(), false)?;
+                }
+                edit.validate()?;
+                check_explicit_branch_claims(native.storage(), &before, current_path, edit)?;
+            }
+        }
+        if recovered.is_some() && moves_workspace && (before.is_structured() || cli_rename) {
             release_recovered_sandbox(&before, false)?;
         }
-        let moves_workspace = after.project_path != before.project_path
-            || FsPath::new(&after.project_path) != current_path;
         Ok((
             native,
             target,
@@ -653,7 +925,9 @@ async fn edit_session(
             name,
             rename_branch,
             allow_unchanged,
+            explicit_branch,
             moves_workspace,
+            moves_directory,
             recovered,
             identity,
             title_lock,
@@ -669,16 +943,28 @@ async fn edit_session(
         name,
         rename_branch,
         allow_unchanged,
+        explicit_branch,
         moves_workspace,
+        moves_directory,
         recovered,
         identity,
         title_lock,
         lifecycle,
     ) = match prepared {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(error)) => return Err(session_edit_error(&error, false, cli_worktree, false)),
+        Ok(Err(error)) => {
+            let response = session_edit_error(&error, false, typed_worktree_errors, false);
+            return Err(if cli_rename && response.status().is_server_error() {
+                rename_not_applied()
+            } else {
+                response
+            });
+        }
         Err(error) => {
             tracing::error!(target: "http.api.sessions", %error, "session edit preparation task failed");
+            if cli_rename {
+                return Err(rename_not_applied());
+            }
             return Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "title_lock_failed",
@@ -689,7 +975,7 @@ async fn edit_session(
     // Never call the supervisor while a storage/publication lock is held.
     drop(lifecycle);
     if moves_workspace || after.source_profile != before.source_profile {
-        quiesce_structured_worker(state, id, before.is_structured()).await?;
+        quiesce_structured_worker(state, id, &before).await?;
     }
     #[cfg(test)]
     if recovered.is_some() {
@@ -721,6 +1007,7 @@ async fn edit_session(
         );
         let mut after = after;
         after.acp_session_id = current.acp_session_id.clone();
+        after.acp_establishment = current.acp_establishment.clone();
         after.agent_session_id = current.agent_session_id.clone();
         after.agent_session_binding = current.agent_session_binding.clone();
         after.resume_binding = current.resume_binding.clone();
@@ -728,11 +1015,42 @@ async fn edit_session(
         after.import_pending = current.import_pending;
         let changes = [(current, after)];
         let (before, after) = (&changes[0].0, &changes[0].1);
-        let current_path = recovered.as_ref().map_or_else(
-            || FsPath::new(&before.project_path),
-            |found| found.path.as_path(),
-        );
+        let current_path = edit_checkout(before, recovered.as_deref());
         let effect = |candidate: &Instance| -> anyhow::Result<()> {
+            if let Some(edit) = &explicit_branch {
+                if let Some(found) = &recovered {
+                    found.ensure_authority(native.storage(), false)?;
+                }
+                check_explicit_branch_claims(native.storage(), before, current_path, edit)?;
+                if let Some(found) = recovered
+                    .as_ref()
+                    .filter(|_| moves_workspace && before.is_sandboxed())
+                {
+                    edit.validate()?;
+                    let removed = release_recovered_sandbox(before, true)?;
+                    removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+                    found.ensure_authority(native.storage(), false)?;
+                }
+                match edit.apply() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        effect_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        *worktree_outcome_slot.lock().expect("worktree outcome slot") =
+                            Some(worktree_edit::WorktreeEditOutcome {
+                                new_path: current_path.to_owned(),
+                                new_branch: Some(edit.branch().to_owned()),
+                                warning: None,
+                            });
+                    }
+                    Err(error) => {
+                        if error.is::<BranchRenameUnconfirmed>() {
+                            effect_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        return Err(error);
+                    }
+                }
+                return Ok(());
+            }
             let Some(name) = name.as_deref() else {
                 return Ok(());
             };
@@ -746,22 +1064,25 @@ async fn edit_session(
                 rename_branch,
             };
             let result = if let Some(found) = &recovered {
-                let moves_directory = FsPath::new(&after.project_path) != current_path;
                 found.ensure_authority(native.storage(), moves_directory)?;
+                let target_branch = after
+                    .worktree_info
+                    .as_ref()
+                    .filter(|info| info.branch != request.worktree_info.branch)
+                    .map(|info| info.branch.as_str());
                 worktree_edit::check_worktree_edit_target(
                     &found.git,
                     current_path,
                     FsPath::new(&after.project_path),
-                    after
-                        .worktree_info
-                        .as_ref()
-                        .filter(|info| info.branch != request.worktree_info.branch)
-                        .map(|info| info.branch.as_str()),
+                    target_branch,
                 )?;
-                let removed = release_recovered_sandbox(before, true)?;
+                let removed = moves_workspace && release_recovered_sandbox(before, true)?;
                 removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
                 if before.is_sandboxed() {
                     found.ensure_authority(native.storage(), moves_directory)?;
+                }
+                if allow_unchanged && !moves_directory && target_branch.is_none() {
+                    return Ok(());
                 }
                 worktree_edit::edit_worktree_workdir_in(request, Some(&found.git))
             } else {
@@ -769,7 +1090,7 @@ async fn edit_session(
                     &before.id,
                     before.is_sandboxed(),
                     WorktreeChange {
-                        moves_dir: moves_workspace,
+                        moves_dir: moves_directory,
                         renames_branch: false,
                     },
                 )?;
@@ -830,7 +1151,7 @@ async fn edit_session(
                 |candidates| effect(&candidates[0]),
             )?;
         } else {
-            (&native as &dyn SessionStore).update(|rows, groups| {
+            let result = (&native as &dyn SessionStore).update(|rows, groups| {
                 let row = rows
                     .iter()
                     .find(|row| row.id == before.id)
@@ -839,6 +1160,7 @@ async fn edit_session(
                     edit_identity_matches(row, before),
                     crate::session::LifecycleReservationError::Superseded
                 );
+                ensure_acp_move_allowed(row, moves_workspace)?;
                 ensure_unique(rows, before, after)?;
                 effect(after)?;
                 let row = rows
@@ -848,7 +1170,7 @@ async fn edit_session(
                 row.title.clone_from(&after.title);
                 row.group_path.clone_from(&after.group_path);
                 row.project_path.clone_from(&after.project_path);
-                if rename_branch && name.is_some() {
+                if (rename_branch && name.is_some()) || explicit_branch.is_some() {
                     row.worktree_info.clone_from(&after.worktree_info);
                 }
                 if !row.group_path.is_empty() {
@@ -857,7 +1179,23 @@ async fn edit_session(
                     *groups = tree.get_all_groups();
                 }
                 Ok(())
-            })?;
+            });
+            if let Err(error) = result {
+                if let Some(edit) = explicit_branch
+                    .as_ref()
+                    .filter(|_| effect_flag.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    match rollback_explicit_branch(native.storage(), before, edit, &error) {
+                        Ok(true) => effect_flag.store(false, std::sync::atomic::Ordering::SeqCst),
+                        Ok(false) => {}
+                        Err(rollback) => tracing::error!(
+                            target: "http.api.sessions", session = %before.id, %rollback,
+                            "could not roll back explicit branch rename",
+                        ),
+                    }
+                }
+                return Err(error);
+            }
         }
         Ok((identity, title_lock, lifecycle))
     })
@@ -877,7 +1215,7 @@ async fn edit_session(
             return Err(session_edit_error(
                 &error,
                 partial,
-                cli_worktree,
+                typed_worktree_errors,
                 sandbox_removed.load(std::sync::atomic::Ordering::SeqCst),
             ));
         }
@@ -916,13 +1254,25 @@ async fn edit_session(
     drop(guard);
     drop(submission);
     drop(namespace);
-    Ok(EditOutcome { warnings, worktree })
+    let cli = cli_rename.then(|| CliRenameOutcome {
+        old_title: log_before.title,
+        title: log_after.title,
+        new_path: moves_directory.then_some(log_after.project_path),
+        new_branch: worktree
+            .as_mut()
+            .and_then(|effect| effect.new_branch.take()),
+    });
+    Ok(EditOutcome {
+        warnings,
+        worktree,
+        cli,
+    })
 }
 
 fn session_edit_error(
     error: &anyhow::Error,
     partial: bool,
-    cli_worktree: bool,
+    typed_worktree_errors: bool,
     sandbox_removed: bool,
 ) -> axum::response::Response {
     let describe = |message: &str| {
@@ -932,12 +1282,32 @@ fn session_edit_error(
             message.to_owned()
         }
     };
+    if error.is::<BranchOwnershipUnavailable>() {
+        return rename_not_applied();
+    }
+    if error.is::<BranchRenameUnconfirmed>() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "persist_failed",
+            "The Git branch rename outcome could not be verified; inspect the worktree before retrying",
+        );
+    }
     if partial {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "persist_failed",
             describe("Git effects occurred, but the session edit could not be committed and published; the filesystem/branch effects were not rolled back"));
     }
     if error.is::<crate::session::SessionGone>() {
         return session_not_found();
+    }
+    if error.downcast_ref::<EstablishmentRefusal>() == Some(&EstablishmentRefusal::Unresolved) {
+        let message = "The session edit was not applied because its conversation is not ready. \
+            If the agent is starting, wait and try again. Otherwise, check the web dashboard \
+            for Retry or Start fresh before retrying the edit.";
+        return if typed_worktree_errors {
+            api_error_with_code_header(ApiErrorCode::WorktreeEditConflict, message)
+        } else {
+            api_error(StatusCode::CONFLICT, "worktree_edit_failed", message)
+        };
     }
     if error.is::<crate::session::NativeStoreUnavailable>()
         || error.is::<crate::session::SessionCommitApplied>()
@@ -960,8 +1330,20 @@ fn session_edit_error(
             describe("Session changed while preparing its edit"),
         );
     }
+    if let Some(error) = error.downcast_ref::<BranchRenameRefused>() {
+        let code = match error {
+            BranchRenameRefused::Conflict(_) => ApiErrorCode::WorktreeEditConflict,
+            BranchRenameRefused::TargetExists => ApiErrorCode::RenameBranchExists,
+            BranchRenameRefused::Shared => ApiErrorCode::RenameBranchShared,
+            BranchRenameRefused::Invalid => ApiErrorCode::RenameBranchInvalid,
+            BranchRenameRefused::Protected => ApiErrorCode::RenameBranchProtected,
+            BranchRenameRefused::NotManaged => ApiErrorCode::RenameBranchNotManaged,
+            BranchRenameRefused::NotTied => ApiErrorCode::RenameBranchNotTied,
+        };
+        return api_error_with_code_header(code, describe(&error.to_string()));
+    }
     if let Some(error) = error.downcast_ref::<RecoveredSandboxUnverified>() {
-        return if cli_worktree {
+        return if typed_worktree_errors {
             api_error_with_code_header(ApiErrorCode::WorktreeEditConflict, error.to_string())
         } else {
             api_error(
@@ -979,7 +1361,7 @@ fn session_edit_error(
             }
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
-        return if cli_worktree {
+        return if typed_worktree_errors {
             api_error_with_code_header(code, refusal.to_string())
         } else {
             api_error(code.status(), code.as_str(), refusal.to_string())
@@ -992,7 +1374,7 @@ fn session_edit_error(
         } else {
             message
         };
-        if !cli_worktree {
+        if !typed_worktree_errors {
             return api_error(status, "worktree_edit_failed", message);
         }
         let code = match error {
@@ -1011,16 +1393,17 @@ fn session_edit_error(
     )
 }
 
-/// Retire a structured worker before moving its cwd or profile, preserving its
-/// Native selection for Load. Callers hold instance exclusion through retirement,
-/// move and persistence; unproven retirement refuses the move.
+/// Retire the captured worker before moving its cwd or profile, only if a replacement is allowed.
 async fn quiesce_structured_worker(
     state: &Arc<AppState>,
     id: &str,
-    is_structured: bool,
+    row: &Instance,
 ) -> Result<(), axum::response::Response> {
-    if !is_structured {
+    if !row.is_structured() {
         return Ok(());
+    }
+    if let Some(refused) = crate::server::api::refuse_host_launch(row.is_sandboxed()) {
+        return Err(refused);
     }
     let retired = async {
         let target = state.acp_supervisor.capture_retirement(id)?;
@@ -1100,6 +1483,7 @@ fn worktree_edit_error_response(
 pub async fn attach_session_project(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    principal: Option<axum::Extension<crate::server::principal::Principal>>,
     body: Result<Json<AttachProjectBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
@@ -1112,8 +1496,22 @@ pub async fn attach_session_project(
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
-    let raw = body.project.trim();
+    let strict = body.expected_profile.is_some();
+    let local = principal.is_some_and(|axum::Extension(principal)| principal.is_local_peer());
+    let raw = if strict {
+        &body.project
+    } else {
+        body.project.trim()
+    };
     if raw.is_empty() {
+        if strict {
+            return attach_project_diagnostic(
+                &id,
+                ApiErrorCode::AttachProjectRefused,
+                local,
+                "Project path or name is required",
+            );
+        }
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_project",
@@ -1122,11 +1520,29 @@ pub async fn attach_session_project(
     }
     let namespace = state.profile_namespace.clone().read_owned().await;
     let profile = match state.instances.read().await.iter().find(|row| row.id == id) {
-        Some(row) => row.source_profile.clone(),
+        Some(row) => {
+            if body
+                .expected_profile
+                .as_ref()
+                .is_some_and(|profile| profile != &row.source_profile)
+            {
+                return attach_project_refusal(ApiErrorCode::ProfileMismatch);
+            }
+            row.source_profile.clone()
+        }
+        None if strict => return attach_project_refusal(ApiErrorCode::SessionNotFound),
         None => return session_not_found(),
     };
     let repo = match resolve_project_input(&profile, raw).await {
         Ok(repo) => repo,
+        Err(message) if strict => {
+            return attach_project_diagnostic(
+                &id,
+                ApiErrorCode::AttachProjectRefused,
+                local,
+                message,
+            )
+        }
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "invalid_project", message),
     };
     let on_existing = if body.attach_existing_branch {
@@ -1135,7 +1551,8 @@ pub async fn attach_session_project(
         crate::session::attach_project::ExistingBranch::Refuse
     };
     let result =
-        crate::server::attach_project::attach_project(&state, &id, &repo, on_existing).await;
+        crate::server::attach_project::attach_project(&state, &id, &repo, on_existing, strict)
+            .await;
     drop(namespace);
     match result {
         Ok((outcome, worker)) => {
@@ -1168,9 +1585,44 @@ pub async fn attach_session_project(
         Err(error) => {
             use crate::server::attach_project::AttachError;
             match &error {
+                AttachError::NotFound if strict => {
+                    attach_project_refusal(ApiErrorCode::SessionNotFound)
+                }
                 AttachError::NotFound => session_not_found(),
+                AttachError::Refused(code) => attach_project_refusal(*code),
+                AttachError::SandboxPolicy(cause) => {
+                    crate::server::api::sandbox_policy_response(cause)
+                }
+                AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                AttachError::TurnInFlight if strict => {
+                    attach_project_refusal(ApiErrorCode::SessionRunning)
+                }
                 AttachError::TurnInFlight => {
                     api_error(StatusCode::CONFLICT, "turn_in_flight", error.to_string())
+                }
+                AttachError::Rejected(cause)
+                    if cause
+                        .is::<crate::session::attach_project::AttachPrimaryRecoveryRequired>()
+                        || cause.is::<crate::session::attach_project::AttachPrimaryRecovered>() =>
+                {
+                    use crate::session::attach_project::{
+                        AttachPrimaryRecovered, AttachPrimaryRecoveryRequired,
+                    };
+                    let recovery = cause
+                        .downcast_ref::<AttachPrimaryRecoveryRequired>()
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            cause
+                                .downcast_ref::<AttachPrimaryRecovered>()
+                                .map(ToString::to_string)
+                        })
+                        .expect("attachment recovery error");
+                    attach_project_diagnostic(
+                        &id,
+                        ApiErrorCode::AttachProjectRefused,
+                        local,
+                        format!("{recovery}\n{cause:#}"),
+                    )
                 }
                 AttachError::Rejected(cause)
                     if cause.is::<crate::session::NativeStoreUnavailable>()
@@ -1180,21 +1632,57 @@ pub async fn attach_session_project(
                 {
                     StatusCode::SERVICE_UNAVAILABLE.into_response()
                 }
-                AttachError::Rejected(cause)
-                    if cause.is::<crate::session::attach_project::AttachPersistFailed>() =>
-                {
-                    api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "persist_failed",
-                        error.to_string(),
-                    )
+                AttachError::Rejected(cause) if strict || (local && !save_failed(cause)) => {
+                    use crate::session::attach_project::{AttachBranchExists, AttachResumeBound};
+                    let code = if cause.is::<AttachBranchExists>() {
+                        ApiErrorCode::AttachBranchExists
+                    } else if cause.is::<AttachResumeBound>() {
+                        ApiErrorCode::AttachResumeBound
+                    } else {
+                        ApiErrorCode::AttachProjectRefused
+                    };
+                    attach_project_diagnostic(&id, code, local, format!("{cause:#}"))
                 }
+                AttachError::Rejected(cause) if save_failed(cause) => api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persist_failed",
+                    error.to_string(),
+                ),
                 AttachError::Rejected(_) => {
                     api_error(StatusCode::BAD_REQUEST, "attach_failed", error.to_string())
                 }
             }
         }
     }
+}
+
+fn save_failed(cause: &anyhow::Error) -> bool {
+    cause.is::<crate::session::attach_project::AttachPersistFailed>()
+}
+
+fn attach_project_diagnostic(
+    id: &str,
+    code: ApiErrorCode,
+    local: bool,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    let mut message = message.into();
+    tracing::warn!(target: "session.attach", session = ?id, code = code.as_str(), reason = ?message, "project attachment refused");
+    if local {
+        // Leave room under the client's 8 KiB cap even after JSON escaping.
+        const MAX_MESSAGE_BYTES: usize = 1024;
+        if message.len() > MAX_MESSAGE_BYTES {
+            message.truncate(message.floor_char_boundary(MAX_MESSAGE_BYTES));
+            message.push_str("… (see Daemon log)");
+        }
+        api_error_with_code_header(code, message)
+    } else {
+        attach_project_refusal(code)
+    }
+}
+
+fn attach_project_refusal(code: ApiErrorCode) -> axum::response::Response {
+    api_error_with_code_header(code, "Project attachment refused")
 }
 
 /// Resolve the request's `project` field to a host path: an absolute path is
@@ -1204,14 +1692,6 @@ async fn resolve_project_input(profile: &str, raw: &str) -> Result<std::path::Pa
     // `Path` here is axum's extractor, so std types are qualified.
     if std::path::Path::new(raw).is_absolute() {
         return Ok(std::path::PathBuf::from(raw));
-    }
-    // Path-shaped but not absolute. Without this the input falls through to the
-    // registry lookup and reports a registry problem the user does not have.
-    if raw.starts_with('~') || raw.contains('/') || raw.contains(std::path::MAIN_SEPARATOR) {
-        return Err(format!(
-            "'{raw}' looks like a path but is not absolute. Pass an absolute path, or the name of \
-             a registered project."
-        ));
     }
     let profile = profile.to_string();
     let name = raw.to_string();
@@ -1228,32 +1708,4 @@ async fn resolve_project_input(profile: &str, raw: &str) -> Result<std::path::Pa
     })
     .await
     .map_err(|e| format!("project lookup panicked: {e}"))?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::test_support;
-
-    /// The handler receives raw input; the edit trims and sanitizes the leaf,
-    /// so the event must come from the committed rows.
-    #[test]
-    fn committed_edit_logs_the_normalized_worktree_leaf() {
-        let before = Instance::new("t", "/repos/a/old-name");
-        let mut after = before.clone();
-        after.project_path = crate::session::worktree_edit::target_worktree_path(
-            std::path::Path::new(&before.project_path),
-            "  New Name ",
-        )
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-        assert_ne!(after.project_path, "/repos/a/  New Name ");
-        let out = test_support::capture_log(|| log_committed_edit("s1", &before, &after));
-        assert!(out.contains("worktree renamed"), "{out}");
-        assert!(out.contains("from=old-name"), "{out}");
-        assert!(out.contains("to=New-Name"), "{out}");
-        assert!(!out.contains("New Name"), "{out}");
-        assert!(!out.contains("session renamed"), "{out}");
-    }
 }

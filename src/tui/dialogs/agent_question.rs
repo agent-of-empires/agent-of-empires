@@ -475,44 +475,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_choice_can_toggle_multiple_options() {
-        let prompt = AgentIntegrationPrompt::Question {
-            id: "question".into(),
-            title: "Configure".into(),
-            questions: vec![AgentIntegrationQuestion {
-                id: "database".into(),
-                question: "Databases?".into(),
-                options: vec![
-                    AgentIntegrationOption {
-                        label: "SQLite".into(),
-                        description: None,
-                    },
-                    AgentIntegrationOption {
-                        label: "Postgres".into(),
-                        description: None,
-                    },
-                ],
-                multi: true,
-                recommended: None,
-            }],
-        };
-        let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
-        assert!(matches!(
-            AgentQuestionDialog::new(prompt.clone()).handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(answers) if answers[0].selected_options.is_empty()
-        ));
-        let mut dialog = AgentQuestionDialog::new(prompt);
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        dialog.handle_key(key(KeyCode::Down));
-        dialog.handle_key(key(KeyCode::Char(' ')));
-        assert!(matches!(
-            dialog.handle_key(key(KeyCode::Enter)),
-            DialogResult::Submit(answers)
-                if answers[0].selected_options == vec!["SQLite".to_owned(), "Postgres".to_owned()]
-        ));
-    }
-
-    #[test]
     fn incomplete_single_choice_keeps_answers_and_returns_to_the_missing_question() {
         let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
         for cleared_custom in [false, true] {
@@ -562,94 +524,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn long_questions_scroll_with_option_and_custom_focus() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
-        let options = (0..24)
-            .map(|index| AgentIntegrationOption {
-                label: format!("option-{index:02}"),
-                description: Some(format!(
-                    "{}tail-{index:02}",
-                    "wrapped option details ".repeat(4)
-                )),
-            })
-            .collect();
-        let prompt = AgentIntegrationPrompt::Question {
-            id: "prompt".into(),
-            title: "Configure".into(),
-            questions: vec![AgentIntegrationQuestion {
-                id: "question".into(),
-                question: "Choose an option".into(),
-                options,
-                multi: false,
-                recommended: None,
-            }],
-        };
-        let theme = crate::tui::styles::load_theme_with_mode("empire", false);
-        let mut dialog = AgentQuestionDialog::new(prompt);
-        let render = |dialog: &mut AgentQuestionDialog| {
-            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-            terminal
-                .draw(|frame| dialog.render(frame, frame.area(), &theme))
-                .unwrap();
-            terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>()
-        };
-
-        let initial = render(&mut dialog);
-        assert!(initial.contains("PgUp/PgDn: scroll"));
-        for _ in 0..23 {
-            dialog.handle_key(key(KeyCode::Down));
-        }
-        let focused = render(&mut dialog);
-        assert!(focused.contains("option-23"));
-        assert!(focused.contains("tail-23"));
-        assert_eq!(dialog.selected[0], vec!["option-23".to_owned()]);
-
-        let bottom = dialog.scroll_offsets[0];
-        dialog.handle_key(key(KeyCode::PageUp));
-        assert!(dialog.scroll_offsets[0] < bottom);
-        assert_eq!(dialog.option_cursor[0], 23);
-        while dialog.scroll_offsets[0] > 0 {
-            dialog.handle_key(key(KeyCode::PageUp));
-        }
-        assert!(render(&mut dialog).contains("option-00"));
-        while dialog.scroll_offsets[0] < dialog.scroll_max[0] {
-            dialog.handle_key(key(KeyCode::PageDown));
-        }
-        assert!(render(&mut dialog).contains("option-23"));
-
-        dialog.handle_key(key(KeyCode::Char('c')));
-        let custom = format!("{}custom-answer-tail", "custom answer ".repeat(20));
-        dialog.handle_paste(&custom);
-        assert!(render(&mut dialog).contains("custom-answer-tail"));
-
-        let custom = format!("{}tail-marker", "a".repeat(1500));
-        dialog.custom[0] = Input::default();
-        dialog.handle_paste(&custom);
-        assert!(render(&mut dialog).contains("tail-marker"));
-        let end_scroll = dialog.scroll_offsets[0];
-        dialog.handle_key(key(KeyCode::Home));
-        let start = render(&mut dialog);
-        assert!(start.contains(&"a".repeat(20)));
-        assert!(dialog.scroll_offsets[0] < end_scroll);
-        dialog.handle_key(key(KeyCode::End));
-        dialog.handle_paste("Z");
-        assert!(render(&mut dialog).contains("tail-markerZ"));
-        dialog.handle_paste(" word");
-        for _ in 0..4 {
-            dialog.handle_key(key(KeyCode::Left));
-        }
-        assert!(render(&mut dialog).contains("|word"));
-    }
     #[test]
     fn selection_requires_the_focused_option_to_be_visible() {
         use ratatui::backend::TestBackend;

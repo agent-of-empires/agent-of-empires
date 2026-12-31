@@ -9,7 +9,8 @@ use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_sender::{AcpEventData, EventMetadata, EventScope};
 use crate::acp::event_store::{
-    AttachmentBlob, EventStore, RecordDisposition, ResetProvenance, UnresolvedBackgroundAgentLaunch,
+    AttachmentBlob, CheckpointWrite, EventStore, RecordDisposition, ResetProvenance,
+    UnresolvedBackgroundAgentLaunch,
 };
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
 
@@ -57,10 +58,17 @@ pub trait BroadcastSink: Send + Sync + 'static {
         Persisted(Receipt::Ready(Some((seq, stored))))
     }
 
-    /// Transfer the original owned SDK item and completion to the writer.
-    /// `None` transfers ownership; `Some` returns it for real inline completion.
-    fn publish_from_worker(&self, publication: WorkerPublication) -> Option<WorkerPublication> {
-        Some(publication)
+    /// Queue a single nonwaiting authority check and append. Queue saturation
+    /// backpressures the submitting session without blocking its runtime thread.
+    /// `Some` returns the attempt for inline execution when no writer is available.
+    fn publish_from_worker(
+        &self,
+        publication: WorkerPublication,
+    ) -> impl Future<Output = Option<WorkerPublication>> + Send
+    where
+        Self: Sized,
+    {
+        std::future::ready(Some(publication))
     }
 
     /// Called only inside ordered completion, returning the actual durable seq and outcome.
@@ -85,6 +93,32 @@ pub trait BroadcastSink: Send + Sync + 'static {
 
     fn establishment_store(&self) -> Option<Arc<EventStore>> {
         None
+    }
+    /// A launch of the session begins on `account`, so whatever it records replaces its last
+    /// start error and a limit it hits is that account's.
+    fn launch_started(&self, _session_id: &str, _account: Option<&str>) {}
+    /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
+    /// later publications from that counter life. `checked` reports a failed delete.
+    fn delete_session_events(
+        &self,
+        _session_id: &str,
+        _retired_life: Option<u64>,
+        _checked: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// [`Self::queue_persisted`] from counter `life`, which a purge can retire.
+    fn queue_persisted_in_life(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: Event,
+        _counter: Arc<super::SeqCounter>,
+    ) -> Persisted {
+        Persisted(Receipt::Ready(Some((
+            seq,
+            self.publish_persisted(session_id, seq, &AcpEventData::from_host(event)),
+        ))))
     }
     /// Erase durable session projections without resetting the publication counter.
     fn clear_session_events(
@@ -134,6 +168,9 @@ pub trait BroadcastSink: Send + Sync + 'static {
     fn open_subagents(&self, _session_id: &str) -> Vec<SubagentRecord> {
         Vec::new()
     }
+    fn logged_subagent_ids(&self, _session_id: &str) -> std::collections::HashSet<String> {
+        Default::default()
+    }
     /// The same rows, carrying `output_file` so `Supervisor::attach` can
     /// resume tailing a sub-agent that survived a daemon restart.
     fn unresolved_background_agent_launches(
@@ -167,42 +204,75 @@ impl Persisted {
     }
 }
 
-/// One owned, sequential completion. The future owns the original SDK frame,
-/// including every metadata/context Arc, journal sender and pending responder.
-/// Borrowed processing and replay are created only while this item is executed.
+/// One writer attempt. It may inspect authority and append, but never wait
+/// for authority: any contention goes back to the submitting session.
 pub struct WorkerPublication {
-    runtime: tokio::runtime::Handle,
-    completion: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-    #[cfg(test)]
+    completion: Box<dyn FnOnce() + Send>,
+    #[cfg(any(test, debug_assertions))]
     submission: Option<TestSdkSubmission>,
 }
 
 impl WorkerPublication {
-    pub(super) fn new(completion: impl Future<Output = ()> + Send + 'static) -> Self {
+    pub(super) fn new(completion: impl FnOnce() + Send + 'static) -> Self {
         Self {
-            runtime: tokio::runtime::Handle::current(),
-            completion: Box::pin(completion),
-            #[cfg(test)]
+            completion: Box::new(completion),
+            #[cfg(any(test, debug_assertions))]
             submission: None,
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn with_test_submission(mut self, submission: Option<TestSdkSubmission>) -> Self {
         self.submission = submission;
         self
     }
 
-    pub(super) async fn complete(self) {
-        self.completion.await;
-    }
-
-    fn run(self) {
-        self.runtime.block_on(self.completion);
+    pub(super) fn run(self) {
+        (self.completion)();
     }
 }
 
-#[cfg(test)]
+pub(super) async fn write_worker<S, T>(
+    sink: &S,
+    attempt: impl FnOnce() -> T + Send + 'static,
+    #[cfg(any(test, debug_assertions))] submission: Option<TestSdkSubmission>,
+) -> Result<T, tokio::sync::oneshot::error::RecvError>
+where
+    S: BroadcastSink,
+    T: Send + 'static,
+{
+    let (done, completion) = tokio::sync::oneshot::channel();
+    let publication = WorkerPublication::new(move || {
+        let _ = done.send(attempt());
+    });
+    #[cfg(any(test, debug_assertions))]
+    let publication = publication.with_test_submission(submission);
+    if let Some(publication) = sink.publish_from_worker(publication).await {
+        blocking_io(|| publication.run());
+    }
+    completion.await
+}
+
+/// A multi-event write cannot fall back inline: another publisher could overtake it.
+pub(super) async fn write_ordered_worker<S, T>(
+    sink: &S,
+    attempt: impl FnOnce() -> T + Send + 'static,
+) -> Option<T>
+where
+    S: BroadcastSink,
+    T: Send + 'static,
+{
+    let (done, completion) = tokio::sync::oneshot::channel();
+    let publication = WorkerPublication::new(move || {
+        let _ = done.send(attempt());
+    });
+    if sink.publish_from_worker(publication).await.is_some() {
+        return None;
+    }
+    completion.await.ok()
+}
+
+#[cfg(any(test, debug_assertions))]
 #[derive(PartialEq, Eq)]
 pub(super) struct TestSdkSubmission {
     session_id: String,
@@ -210,17 +280,11 @@ pub(super) struct TestSdkSubmission {
     origin: crate::acp::state::NativeEventOrigin,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl TestSdkSubmission {
-    pub(super) fn from_incoming(
-        session_id: &str,
-        incoming: &crate::acp::event_sender::SdkEvent,
-    ) -> Option<Self> {
-        let crate::acp::event_sender::SdkEvent::Data(data) = incoming else {
-            return None;
-        };
+    pub(super) fn from_data(session_id: &str, data: &AcpEventData) -> Option<Self> {
         if data.metadata.scope != crate::acp::event_sender::EventScope::OperationCurrent
-            || !matches!(data.event.as_ref(), crate::acp::state::Event::Stopped { reason } if reason == "prompt_complete")
+            || !matches!(data.event.as_ref(), crate::acp::state::Event::Stopped { reason, .. } if reason == "prompt_complete")
         {
             return None;
         }
@@ -232,31 +296,41 @@ impl TestSdkSubmission {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 struct TestSubmissionProbe {
     expected: TestSdkSubmission,
     submitted: tokio::sync::oneshot::Sender<()>,
 }
 
-/// Publications queued for the writer thread. A worker's drain blocks only
-/// when this many are waiting, so a slow save does not stall its socket.
+/// Bound the shared writer queue. Each drain separately bounds socket read-ahead
+/// while awaiting its ordered completion.
 const WRITE_QUEUE_CAPACITY: usize = 4096;
 
 /// The production sink: persist to the event store, fold the control cache,
 /// then broadcast, in seq order on one writer thread.
 pub struct ChannelSink {
     persister: Arc<Persister>,
-    jobs: Option<std::sync::mpsc::SyncSender<Job>>,
+    jobs: Option<tokio::sync::mpsc::Sender<Job>>,
     writer: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
+    topic_deletes: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, debug_assertions))]
     flushes: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     submission_probe: std::sync::Mutex<Option<TestSubmissionProbe>>,
 }
 
 struct Persister {
-    tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+    tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
     event_store: Arc<EventStore>,
+    /// The highest counter life each purged session retired. Also the fence: a publication from a
+    /// counter life holds it from its check through its store, and a topic delete from the delete
+    /// through retiring the life, so the two never interleave, on the writer or inline.
+    retired_lives: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// The account each session's latest launch runs on, stamped on the `RateLimit`s it records.
+    launch_accounts: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Runs transcript rung builds off the writer thread; none outside a runtime.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 struct Publication {
@@ -271,7 +345,7 @@ struct Publication {
 struct ClearJournal {
     session_id: String,
     next_seqs: Arc<super::SeqMap>,
-    expected: Arc<std::sync::Mutex<super::SessionSequence>>,
+    expected: Arc<super::SeqCounter>,
     done: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
 }
 
@@ -280,22 +354,41 @@ enum Job {
     Worker(WorkerPublication),
     Clear(ClearJournal),
     Flush(std::sync::mpsc::SyncSender<()>),
-    #[cfg(test)]
+    DeleteTopic {
+        session_id: String,
+        retired_life: Option<u64>,
+        checked: bool,
+        done: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
+    },
+    Startup {
+        session_id: String,
+        seq: u64,
+        event: Box<AcpEventData>,
+        counter: Arc<super::SeqCounter>,
+        done: std::sync::mpsc::SyncSender<Option<(u64, bool)>>,
+    },
+    #[cfg(any(test, debug_assertions))]
     Test(Box<dyn FnOnce() + Send>),
 }
 
 impl ChannelSink {
     pub fn new(
-        tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
+        tx: broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
         event_store: Arc<EventStore>,
     ) -> Self {
-        let persister = Arc::new(Persister { tx, event_store });
-        let (jobs, queue) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
+        let persister = Arc::new(Persister {
+            tx,
+            event_store,
+            retired_lives: Default::default(),
+            launch_accounts: Default::default(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        });
+        let (jobs, mut queue) = tokio::sync::mpsc::channel(WRITE_QUEUE_CAPACITY);
         let worker = Arc::clone(&persister);
         let writer = std::thread::Builder::new()
             .name("acp-event-writer".into())
             .spawn(move || {
-                for job in queue {
+                while let Some(job) = queue.blocking_recv() {
                     // The job moves into the guarded call, so keep what names its gap.
                     let publication = match &job {
                         Job::Publish(p) => Some(p.session_id.clone()),
@@ -316,14 +409,16 @@ impl ChannelSink {
             persister,
             jobs: writer.is_some().then_some(jobs),
             writer,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
+            topic_deletes: Default::default(),
+            #[cfg(any(test, debug_assertions))]
             flushes: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             submission_probe: Default::default(),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fn notify_submission(&self, submission: Option<TestSdkSubmission>) {
         let Some(submission) = submission else {
             return;
@@ -346,7 +441,7 @@ impl ChannelSink {
 
     /// Queue `job` behind earlier publications; run it inline if the writer is gone.
     fn submit(&self, job: Job) {
-        use std::sync::mpsc::TrySendError;
+        use tokio::sync::mpsc::error::TrySendError;
         if self
             .writer
             .as_ref()
@@ -359,12 +454,21 @@ impl ChannelSink {
         };
         let job = match jobs.try_send(job) {
             Ok(()) => return,
-            Err(TrySendError::Disconnected(job)) => job,
+            Err(TrySendError::Closed(job)) => job,
             Err(TrySendError::Full(job)) => {
                 tracing::warn!(target: "acp.event_store", "event write queue full; waiting for the writer");
-                match blocking_io(|| jobs.send(job).err().map(|error| error.0)) {
-                    None => return,
+                let send = || jobs.blocking_send(job).err().map(|error| error.0);
+                let unsent = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor())
+                {
+                    Ok(tokio::runtime::RuntimeFlavor::CurrentThread) => {
+                        // This synchronous host API also runs in current-thread tests.
+                        std::thread::scope(|scope| scope.spawn(send).join().unwrap())
+                    }
+                    _ => blocking_io(send),
+                };
+                match unsent {
                     Some(job) => job,
+                    None => return,
                 }
             }
         };
@@ -373,7 +477,7 @@ impl ChannelSink {
 
     /// Wait until every earlier publication is stored and broadcast.
     pub(super) fn flush(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.flushes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (done, wait) = std::sync::mpsc::sync_channel(1);
@@ -393,28 +497,56 @@ impl ChannelSink {
 }
 
 impl super::Supervisor<ChannelSink> {
-    /// Probe turn state after this sink's queued publications reach the store.
-    pub fn has_in_flight_turn(
+    /// Probe after both the writer barrier and this session's earlier SDK work.
+    pub async fn has_in_flight_turn(
         &self,
         session_id: &str,
     ) -> anyhow::Result<crate::acp::event_store::ControlKnowledge<bool>> {
-        self.sink.flushed_store().has_in_flight_turn(session_id)
+        self.flush_session_events(session_id).await?;
+        let sink = Arc::clone(&self.sink);
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || sink.store().has_in_flight_turn(&id)).await?
     }
 
-    /// Wait until every queued worker event is in the store, before a probe that
-    /// decides whether to stop or replace a worker.
-    pub(crate) fn flush_events(&self) {
+    /// A gated SDK item may be between writer attempts. Wait only for this
+    /// session's captured completion, not for authority waits on other drains.
+    pub async fn flush_session_events(&self, id: &str) -> Result<(), tokio::task::JoinError> {
+        let lease = super::lock_recover(&self.lifecycle).current_lease(id);
+        let pending = async {
+            if let Some(lease) = lease {
+                lease.retirement().wait_for_pending_publication().await;
+            }
+            Ok(())
+        };
+        let sink = Arc::clone(&self.sink);
+        let flush = async { tokio::task::spawn_blocking(move || sink.flush()).await };
+        // Register with this drain before handing the barrier to the writer.
+        tokio::try_join!(biased; pending, flush)?;
+        Ok(())
+    }
+
+    pub fn session_publication_pending(&self, id: &str) -> bool {
+        super::try_lock_recover(&self.lifecycle).is_none_or(|lifecycle| {
+            lifecycle
+                .current_lease(id)
+                .is_some_and(|lease| lease.retirement().publication_pending())
+        })
+    }
+
+    /// Wait until every earlier writer job has completed. This does not wait
+    /// for SDK items that are still acquiring authority to publish.
+    pub fn flush_events(&self) {
         self.sink.flush();
     }
 
     /// Queue a gate or fault for deterministic writer tests.
-    #[cfg(test)]
-    pub(crate) fn test_run_on_writer(&self, run: impl FnOnce() + Send + 'static) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_run_on_writer(&self, run: impl FnOnce() + Send + 'static) {
         self.sink.submit(Job::Test(Box::new(run)));
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_observe_stopped_submission(
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_observe_stopped_submission(
         &self,
         session_id: &str,
         correlation: crate::acp::establishment::NativeOperationCorrelation,
@@ -435,9 +567,16 @@ impl super::Supervisor<ChannelSink> {
     }
 
     /// Flushes requested so far, so a test can tell a reader is waiting on the writer.
-    #[cfg(test)]
-    pub(crate) fn test_flushes(&self) -> usize {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_flushes(&self) -> usize {
         self.sink.flushes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Topic deletes queued so far, so a test can tell a purge is waiting on the writer.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_topic_deletes(&self) -> usize {
+        self.sink
+            .topic_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -453,15 +592,30 @@ impl Drop for ChannelSink {
     }
 }
 
+fn lock_retired(
+    retired: &std::sync::Mutex<std::collections::HashMap<String, u64>>,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+    #[cfg(test)]
+    if matches!(retired.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+        FENCE_CONTENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    retired.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Times a caller found the fence held, so a test can tell an inline delete is waiting on it.
+#[cfg(test)]
+static FENCE_CONTENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl BroadcastSink for ChannelSink {
     fn publish(&self, session_id: &str, seq: u64, data: &AcpEventData) {
         let _ = self.publish_persisted(session_id, seq, data);
     }
 
-    /// Queue original owned completion without a per-frame task or durable wait.
-    fn publish_from_worker(&self, publication: WorkerPublication) -> Option<WorkerPublication> {
-        use std::sync::mpsc::TrySendError;
-        #[cfg(test)]
+    async fn publish_from_worker(
+        &self,
+        publication: WorkerPublication,
+    ) -> Option<WorkerPublication> {
+        #[cfg(any(test, debug_assertions))]
         let (publication, submission) = {
             let mut publication = publication;
             let submission = publication.submission.take();
@@ -477,28 +631,15 @@ impl BroadcastSink for ChannelSink {
         let Some(jobs) = &self.jobs else {
             return Some(publication);
         };
-        let job = match jobs.try_send(Job::Worker(publication)) {
-            Ok(()) => {
-                #[cfg(test)]
+        match jobs.reserve().await {
+            Ok(permit) => {
+                permit.send(Job::Worker(publication));
+                #[cfg(any(test, debug_assertions))]
                 self.notify_submission(submission);
-                return None;
+                None
             }
-            Err(TrySendError::Disconnected(job)) => job,
-            Err(TrySendError::Full(job)) => {
-                match blocking_io(|| jobs.send(job).err().map(|error| error.0)) {
-                    None => {
-                        #[cfg(test)]
-                        self.notify_submission(submission);
-                        return None;
-                    }
-                    Some(job) => job,
-                }
-            }
-        };
-        let Job::Worker(publication) = job else {
-            unreachable!("worker submission changed kind");
-        };
-        Some(publication)
+            Err(_) => Some(publication),
+        }
     }
 
     fn publish_replay_from_worker(
@@ -524,6 +665,56 @@ impl BroadcastSink for ChannelSink {
         Some(Arc::clone(&self.persister.event_store))
     }
 
+    /// Flushes first, so a queued error from the previous launch cannot land after this.
+    fn launch_started(&self, session_id: &str, account: Option<&str>) {
+        self.flush();
+        self.persister
+            .event_store
+            .control_cache()
+            .supersede_start_error(session_id);
+        let mut accounts = super::lock_recover(&self.persister.launch_accounts);
+        match account {
+            Some(account) => accounts.insert(session_id.to_owned(), account.to_owned()),
+            None => accounts.remove(session_id),
+        };
+    }
+
+    fn delete_session_events(
+        &self,
+        session_id: &str,
+        retired_life: Option<u64>,
+        checked: bool,
+    ) -> anyhow::Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        self.topic_deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::DeleteTopic {
+            session_id: session_id.to_string(),
+            retired_life,
+            checked,
+            done,
+        });
+        blocking_io(|| wait.recv()).unwrap_or_else(|_| Err(anyhow::anyhow!("event writer stopped")))
+    }
+
+    fn queue_persisted_in_life(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: Event,
+        counter: Arc<super::SeqCounter>,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Startup {
+            session_id: session_id.to_owned(),
+            seq,
+            event: Box::new(AcpEventData::from_host(event)),
+            counter,
+            done,
+        });
+        Persisted(Receipt::Pending(wait))
+    }
     fn clear_session_events(
         &self,
         session_id: &str,
@@ -626,6 +817,10 @@ impl BroadcastSink for ChannelSink {
 
     fn open_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
         self.flushed_store().open_subagents(session_id)
+    }
+
+    fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
+        self.flushed_store().logged_subagent_ids(session_id)
     }
 
     fn unresolved_background_agent_launches(
@@ -749,10 +944,7 @@ impl Persister {
                         (seq, false)
                     };
                     if outcome.1 && outcome.0 < seq {
-                        let mut current = super::lock_recover(&slot);
-                        if !current.retired && current.seq == seq {
-                            current.seq = seq - 1;
-                        }
+                        slot.rollback(seq);
                     }
                     outcome
                 });
@@ -767,18 +959,21 @@ impl Persister {
                     done,
                 } = clear;
                 let result = (|| -> anyhow::Result<()> {
+                    let _fence = lock_retired(&self.retired_lives);
                     let current = super::lock_recover(&next_seqs).get(&session_id).cloned();
                     anyhow::ensure!(
                         current
                             .as_ref()
                             .is_some_and(|slot| Arc::ptr_eq(slot, &expected))
-                            && !super::lock_recover(&expected).retired,
+                            && !expected.retired.load(std::sync::atomic::Ordering::Acquire),
                         "journal publication namespace changed before clear"
                     );
                     // The writer orders clear with every append. No sequence/global lock
                     // survives the durable delete or a writer barrier.
                     self.event_store.delete_session_checked(&session_id)?;
-                    let mut sequence = super::lock_recover(&expected);
+                    self.event_store.control_cache().forget(&session_id);
+                    super::lock_recover(&self.launch_accounts).remove(&session_id);
+                    let _sequence = super::lock_recover(&expected.next);
                     let mut sequences = super::lock_recover(&next_seqs);
                     anyhow::ensure!(
                         sequences
@@ -786,7 +981,9 @@ impl Persister {
                             .is_some_and(|slot| Arc::ptr_eq(slot, &expected)),
                         "journal publication namespace changed during clear"
                     );
-                    sequence.retired = true;
+                    expected
+                        .retired
+                        .store(true, std::sync::atomic::Ordering::Release);
                     sequences.remove(&session_id);
                     Ok(())
                 })();
@@ -795,9 +992,79 @@ impl Persister {
             Job::Flush(done) => {
                 let _ = done.send(());
             }
-            #[cfg(test)]
+            Job::Startup {
+                session_id,
+                seq,
+                event,
+                counter,
+                done,
+            } => {
+                let retired = lock_retired(&self.retired_lives);
+                // A queued worker can overtake a startup error allocated by the retry owner.
+                let stored = if counter.retired.load(std::sync::atomic::Ordering::Acquire)
+                    || counter.last.load(std::sync::atomic::Ordering::Acquire) != seq
+                    || retired
+                        .get(&session_id)
+                        .is_some_and(|&last| counter.life <= last)
+                {
+                    false
+                } else {
+                    #[cfg(any(test, debug_assertions))]
+                    crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                        "{session_id}#accepted"
+                    ));
+                    self.publish_tagged(&session_id, seq, &event, None, None, None)
+                        .1
+                };
+                drop(retired);
+                let _ = done.send(Some((seq, stored)));
+            }
+            Job::DeleteTopic {
+                session_id,
+                retired_life,
+                checked,
+                done,
+            } => {
+                let mut retired = lock_retired(&self.retired_lives);
+                let deleted = if checked {
+                    self.event_store.delete_session_checked(&session_id)
+                } else {
+                    self.event_store.delete_session(&session_id);
+                    Ok(())
+                };
+                self.event_store.control_cache().forget(&session_id);
+                super::lock_recover(&self.launch_accounts).remove(&session_id);
+                // Retired even when the delete failed: the counter is already forgotten.
+                if let Some(life) = retired_life {
+                    let entry = retired.entry(session_id).or_default();
+                    *entry = (*entry).max(life);
+                }
+                drop(retired);
+                let _ = done.send(deleted);
+            }
+            #[cfg(any(test, debug_assertions))]
             Job::Test(run) => run(),
         }
+    }
+
+    /// Start a transcript rung build every interval, without waiting on it:
+    /// this thread writes every session's events.
+    fn submit_transcript_rung(&self, session_id: &str, seq: u64) {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        if !seq.is_multiple_of(CHECKPOINT_INTERVAL) || !self.event_store.keeps_full_history() {
+            return;
+        }
+        let cache = Arc::clone(self.event_store.control_cache());
+        let store = Arc::clone(&self.event_store);
+        let session_id = session_id.to_string();
+        drop(runtime.spawn_blocking(move || {
+            if let Err(e) = cache.ensure_transcript_rung(&store, &session_id) {
+                tracing::warn!(target: "acp.event_store", session = %session_id, "build a transcript rung: {e:#}");
+            }
+        }));
     }
 
     fn publish_tagged(
@@ -846,31 +1113,43 @@ impl Persister {
         let event = inherited.as_ref().map_or(&data.event, |(event, ..)| event);
         let metadata = &data.metadata;
         let native_subject = native_subject.or_else(|| event.native_subject());
-        let (event, persisted) = match blocking_io(|| match replay {
+        let account = if matches!(event.as_ref(), Event::RateLimit { .. }) {
+            super::lock_recover(&self.launch_accounts)
+                .get(session_id)
+                .cloned()
+        } else {
+            None
+        };
+        let (event, persisted, recorded_at) = match blocking_io(|| match replay {
             Some((ordinal, replay)) => self
                 .event_store
-                .record_replay(session_id, seq, event, metadata, ordinal, replay),
-            None => match inherited.as_ref() {
-                Some((_, observed_at_ms, source_window)) => {
-                    self.event_store.record_inherited_rate_limit(
-                        session_id,
-                        seq,
-                        event,
-                        metadata,
-                        *observed_at_ms,
-                        source_window,
-                    )
-                }
-                None => self.event_store.record(session_id, seq, event, metadata),
-            },
+                .record_replay_stamped(session_id, seq, event, metadata, ordinal, replay),
+            None if inherited.is_some() || account.is_some() => self.event_store.record_rate_limit(
+                session_id,
+                seq,
+                event,
+                metadata,
+                inherited
+                    .as_ref()
+                    .map(|(_, observed, window)| (*observed, window.as_str())),
+                account.as_deref(),
+            ),
+            None => self
+                .event_store
+                .record_stamped(session_id, seq, event, metadata),
         }) {
-            Ok(RecordDisposition::Existing { seq: stored_seq }) => {
+            Ok((RecordDisposition::Existing { seq: stored_seq }, _)) => {
                 self.bind_pending_publication(session_id, stored_seq, data);
                 return (stored_seq, true);
             }
-            Ok(RecordDisposition::Inserted) => {
+            Ok((RecordDisposition::Inserted, at)) => {
                 self.bind_pending_publication(session_id, seq, data);
-                (Arc::clone(event), true)
+                (Arc::clone(event), true, Some(at))
+            }
+            // The publisher retries the handoff marker later.
+            Err(e) if matches!(event.as_ref(), Event::PromptHandoffFailed { .. }) => {
+                tracing::warn!(target: "acp.event_store", session = %session_id, seq, "failed handoff not stored: {e}");
+                return (seq, false);
             }
             Err(e) => {
                 tracing::warn!(
@@ -887,7 +1166,7 @@ impl Persister {
                         "The event could not be saved; the native session was not replaced.".into(),
                     ),
                 };
-                (Arc::new(failure), false)
+                (Arc::new(failure), false, None)
             }
         };
 
@@ -909,30 +1188,307 @@ impl Persister {
             );
             None
         };
+        if metadata.host_action
+            || matches!(
+                metadata.scope,
+                EventScope::SessionCurrent | EventScope::OperationCurrent
+            )
+        {
+            self.event_store
+                .control_cache()
+                .record_start_error(session_id, &data.event);
+        }
         let failure_metadata = EventMetadata::history();
-        let _ = self
-            .tx
-            .send(crate::server::AcpBroadcastFrame::from_qualified(
-                session_id.to_owned(),
-                seq,
-                event,
-                if persisted {
-                    metadata
-                } else {
-                    &failure_metadata
-                },
-                worker_generation,
-                if persisted { native_subject } else { None },
-                sidebar_status,
-            ));
+        let mut frame = crate::acp::protocol::AcpBroadcastFrame::from_qualified(
+            session_id.to_owned(),
+            seq,
+            event,
+            if persisted {
+                metadata
+            } else {
+                &failure_metadata
+            },
+            worker_generation,
+            if persisted { native_subject } else { None },
+            sidebar_status,
+        );
+        frame.recorded_at = recorded_at;
+        let _ = self.tx.send(frame);
+        if persisted {
+            self.checkpoint(session_id, seq);
+        }
         (seq, persisted)
     }
+    fn checkpoint(&self, session_id: &str, seq: u64) {
+        if let Some(due) = self
+            .event_store
+            .control_cache()
+            .take_due_checkpoint(session_id)
+        {
+            let written = due.gate.write(|| {
+                blocking_io(|| {
+                    self.event_store.write_checkpoint(
+                        session_id,
+                        due.last_seq,
+                        due.sidebar_status,
+                        &due.state_json,
+                    )
+                })
+            });
+            // The next event's checkpoint is newer, so the store
+            // takes it. A failing store waits for the next due one.
+            if written == Some(CheckpointWrite::Refused) {
+                self.event_store
+                    .control_cache()
+                    .rearm_checkpoint(session_id, &due);
+            }
+        }
+        self.submit_transcript_rung(session_id, seq);
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    /// A live frame carries the time the log stored, so a live fold and a replay agree.
+    #[test]
+    fn a_live_frame_carries_the_time_the_log_stored() {
+        use crate::acp::state::test_support::prompt;
+        let (sink, store, mut rx, _tmp) = channel_sink();
+        assert!(sink.publish_persisted("s-1", 1, &AcpEventData::from_host(prompt("go"))));
+        let frame = rx.try_recv().unwrap();
+        let page = store.replay_page("s-1", 0, None).unwrap();
+        assert_eq!(frame.recorded_at, page.recorded_at.get(&1).copied());
+        assert!(frame.recorded_at.is_some());
+    }
+
+    #[test]
+    fn a_failed_handoff_the_store_refuses_shows_clients_no_error() {
+        use crate::acp::state::test_support::{handoff_failed, prompt};
+        let (sink, store, mut rx, _tmp) = channel_sink();
+        assert!(sink.publish_persisted("s-1", 1, &AcpEventData::from_host(prompt("go"))));
+        rx.try_recv().unwrap();
+        let marker = AcpEventData::from_host(handoff_failed(1));
+        store.test_set_writes_failing(true);
+        assert!(!sink.publish_persisted("s-1", 2, &marker));
+        assert!(rx.try_recv().is_err());
+        assert!(!sink.publish_persisted("s-1", 3, &AcpEventData::from_host(prompt("next"))));
+        let frame = rx.try_recv().unwrap();
+        assert!(matches!(*frame.event, Event::SessionNotice { .. }));
+
+        store.test_set_writes_failing(false);
+        assert!(sink.publish_persisted("s-1", 4, &marker));
+        let later = store.handoffs_after("s-1", 1, &["user-seq-1"]).unwrap();
+        assert!(matches!(
+            later.as_slice(),
+            [(stored, Some(_))] if stored.seq == 4
+                && matches!(
+                    stored.event.as_ref(),
+                    Event::PromptHandoffFailed { row_id, failure }
+                        if row_id == "user-seq-1" && failure.attempt == 1
+                            && failure.outcome == crate::acp::state::PromptHandoffOutcome::Refused
+                )
+        ));
+    }
+
+    #[tokio::test]
+    async fn drain_stores_worker_events_when_the_writer_could_not_start() {
+        let (mut sink, store, _rx, _tmp) = channel_sink();
+        Arc::get_mut(&mut sink).unwrap().jobs = None;
+        let inline = Arc::clone(&sink);
+        let publication = WorkerPublication::new(move || {
+            let data = AcpEventData::from_history(Event::ThinkingStarted);
+            assert_eq!(
+                inline.publish_replay_from_worker("s-1", 1, &data, 7, None, None),
+                (1, true)
+            );
+        });
+        sink.publish_from_worker(publication)
+            .await
+            .expect("inline completion")
+            .run();
+        assert!(
+            matches!(store.replay_from("s-1",0).unwrap().as_slice(), [stored] if matches!(stored.event.as_ref(),Event::ThinkingStarted))
+        );
+    }
+    /// The writer starts a transcript rung build at each interval and moves on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_writer_builds_a_transcript_rung_each_interval() {
+        use crate::acp::control_cache::{ControlStateCache, CHECKPOINT_INTERVAL};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(
+            EventStore::open(
+                &tmp.path().join("acp.db"),
+                0,
+                Arc::new(ControlStateCache::new()),
+            )
+            .unwrap(),
+        );
+        let (tx, _rx) = broadcast::channel(16);
+        let sink = ChannelSink::new(tx, store.clone());
+        for seq in 1..=CHECKPOINT_INTERVAL {
+            sink.publish(
+                "s-1",
+                seq,
+                &AcpEventData::from_host(crate::acp::state::test_support::chunk("x")),
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while store
+            .load_transcript_checkpoint("s-1", CHECKPOINT_INTERVAL)
+            .unwrap()
+            .is_none()
+        {
+            assert!(std::time::Instant::now() < deadline, "no rung was built");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn a_warm_fold_checkpoints_when_its_turn_ends() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        sink.store()
+            .control_cache()
+            .get_or_hydrate("s-1", || Ok(Default::default()))
+            .unwrap();
+        assert!(sink.publish_persisted("s-1", 1, &AcpEventData::from_host(prompt("go"))));
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 2, &AcpEventData::from_host(stopped("end_turn"))));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+    }
+
+    #[test]
+    fn a_failed_checkpoint_write_waits_for_the_next_due_checkpoint() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        sink.store()
+            .control_cache()
+            .get_or_hydrate("s-1", || Ok(Default::default()))
+            .unwrap();
+        let rename = |from: &str, to: &str| {
+            store
+                .hold_writer()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap()
+        };
+        rename("acp_control_checkpoint", "parked_checkpoint");
+        assert!(sink.publish_persisted("s-1", 1, &AcpEventData::from_host(stopped("end_turn"))));
+        sink.flush();
+        rename("parked_checkpoint", "acp_control_checkpoint");
+        assert!(store.load_checkpoint("s-1").is_none());
+        // A failing store is not retried on every event.
+        assert!(sink.publish_persisted("s-1", 2, &AcpEventData::from_host(prompt("go"))));
+        sink.flush();
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 3, &AcpEventData::from_host(stopped("end_turn"))));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(3));
+    }
+
+    #[test]
+    fn a_bare_startup_error_keeps_the_richer_report_until_the_next_launch_records_one() {
+        use crate::acp::state::StartupErrorDetail;
+        let (sink, _store, _rx, _tmp) = channel_sink();
+        let detail = StartupErrorDetail::IncompatibleAgentVersion {
+            package_name: "adapter".into(),
+            installed: "1.0.0".into(),
+            required: "2.0.0".into(),
+            install_command: "npm i -g adapter".into(),
+            auto_install: false,
+        };
+        let rich = crate::acp::control_cache::StartError {
+            kind: "incompatible_agent_version".into(),
+            message: detail.user_message(),
+            hint: Some("npm i -g adapter".into()),
+        };
+        sink.publish_persisted(
+            "s-1",
+            1,
+            &AcpEventData::from_host(Event::IncompatibleAgent { detail }),
+        );
+        sink.publish_persisted(
+            "s-1",
+            2,
+            &AcpEventData::from_host(Event::startup_error("launch failed")),
+        );
+        let start_error = || sink.store().control_cache().start_error("s-1");
+        assert_eq!(start_error(), Some(rich.clone()));
+
+        // A Retry that rolls back before recording anything still reports the diagnosis.
+        sink.launch_started("s-1", None);
+        assert_eq!(start_error(), Some(rich));
+        sink.publish_persisted(
+            "s-1",
+            3,
+            &AcpEventData::from_host(Event::startup_error("node missing")),
+        );
+        assert_eq!(
+            start_error().map(|e| (e.kind, e.message)),
+            Some(("startup_failed".into(), "node missing".into()))
+        );
+
+        // A launch that starts retires it, so a later failure doesn't report it.
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+            connection_ready: true,
+            native_subject: None,
+        };
+        sink.publish_persisted("s-1", 4, &AcpEventData::from_host(assigned));
+        assert_eq!(start_error(), None);
+    }
+
+    /// With no writer thread, a purge that runs while a publication from the purged life is between
+    /// its check and its store waits for the store, then deletes it.
+    #[test]
+    #[serial_test::serial]
+    fn an_inline_purge_waits_for_an_accepted_publication() {
+        use crate::acp::startup_claim::retry_test_gate::BlockingGate;
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let mut sink = Arc::into_inner(sink).expect("the only handle");
+        drop(sink.jobs.take());
+        let sink = Arc::new(sink);
+        let id = "inline-purge";
+        let counter = Arc::new(super::super::SeqCounter::starting_at(1));
+        let life = counter.life;
+        let (gate, entered) = BlockingGate::arm(&format!("{id}#accepted"));
+        let publisher = {
+            let sink = Arc::clone(&sink);
+            std::thread::spawn(move || {
+                sink.queue_persisted_in_life(id, 1, Event::ThinkingStarted, counter)
+                    .wait()
+            })
+        };
+        entered
+            .blocking_recv()
+            .expect("the publication parks after its check");
+        let contended = FENCE_CONTENDED.load(SeqCst);
+        let purge = {
+            let sink = Arc::clone(&sink);
+            std::thread::spawn(move || sink.delete_session_events(id, Some(life), false))
+        };
+        // Either the purge is waiting on the fence, or it finished ahead of the store.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !purge.is_finished() && FENCE_CONTENDED.load(SeqCst) == contended {
+            assert!(
+                Instant::now() < deadline,
+                "the purge neither waits nor finishes"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        gate.release();
+        publisher.join().expect("publisher");
+        purge.join().expect("purge").expect("deleted");
+        assert_eq!(
+            store.highest_seq(id).unwrap(),
+            0,
+            "the purged topic stays empty"
+        );
+    }
 
     /// A failed writer job must not discard the publications queued behind it.
     #[test]
@@ -948,30 +1504,23 @@ mod tests {
             panic!("injected writer failure");
         })));
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         for seq in 1..=2 {
             let persister = Arc::clone(&sink.persister);
-            let publication = {
-                let _entered = runtime.enter();
-                WorkerPublication::new(async move {
-                    assert!(
-                        persister
-                            .publish_tagged(
-                                "writer-panic",
-                                seq,
-                                &AcpEventData::from_history(Event::ThinkingStarted),
-                                Some(7),
-                                None,
-                                None
-                            )
-                            .1
-                    );
-                })
-            };
-            assert!(sink.publish_from_worker(publication).is_none());
+            let publication = WorkerPublication::new(move || {
+                assert!(
+                    persister
+                        .publish_tagged(
+                            "writer-panic",
+                            seq,
+                            &AcpEventData::from_history(Event::ThinkingStarted),
+                            Some(7),
+                            None,
+                            None
+                        )
+                        .1
+                );
+            });
+            sink.submit(Job::Worker(publication));
         }
         // This barrier is also queued before the panic, so a later inline
         // fallback cannot hide the loss of buffered publications.
@@ -1015,6 +1564,101 @@ mod tests {
         })));
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         release
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn detach_persists_the_dequeued_event_when_the_writer_is_full() {
+        use crate::acp::event_sender::SdkEvent;
+        use std::time::Duration;
+
+        let (_home, _temp) = super::super::test_support::isolate_home();
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let supervisor = super::super::Supervisor::new(Arc::clone(&sink));
+        let id = "detach-full-writer";
+        let lease = supervisor.test_install_stdio(id).await;
+
+        let release = stall_writer(&sink);
+        let jobs = sink.jobs.as_ref().unwrap();
+        for _ in 0..WRITE_QUEUE_CAPACITY {
+            assert!(jobs.try_send(Job::Test(Box::new(|| {}))).is_ok());
+        }
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        let drain = supervisor.start_drain_task(id.into(), lease.clone(), receive, None);
+        supervisor
+            .workers
+            .lock()
+            .await
+            .get_mut(id)
+            .unwrap()
+            .drain_task = drain;
+        for text in ["received", "not received"] {
+            let item = SdkEvent::Data(AcpEventData::from_history(Event::AgentMessageChunk {
+                text: text.into(),
+                message_id: None,
+            }));
+            tokio::time::timeout(Duration::from_secs(5), send.send(item))
+                .await
+                .expect("drain takes the first event")
+                .unwrap();
+        }
+
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        tokio::select! {
+            _ = &mut detach => panic!("detach returned before draining the admitted event"),
+            closed = tokio::time::timeout(Duration::from_secs(5), lease.retirement().detach.cancelled()) => {
+                closed.expect("the closed client cuts off new receives before the writer unblocks");
+            }
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .expect("detach drains the admitted event");
+        assert!(matches!(
+            store.replay_from(id, 0).unwrap().as_slice(),
+            [stored] if stored.seq == 1
+                && matches!(stored.event.as_ref(), Event::AgentMessageChunk { text, .. } if text == "received")
+        ));
+    }
+
+    #[tokio::test]
+    async fn saturated_worker_submission_yields_on_a_current_thread_runtime() {
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let release = stall_writer(&sink);
+        let jobs = sink.jobs.as_ref().unwrap();
+        for _ in 0..WRITE_QUEUE_CAPACITY {
+            assert!(jobs.try_send(Job::Test(Box::new(|| {}))).is_ok());
+        }
+        let persister = Arc::clone(&sink.persister);
+        let pending = write_worker(
+            sink.as_ref(),
+            move || {
+                persister.publish_tagged(
+                    "saturated",
+                    1,
+                    &AcpEventData::from_history(Event::ThinkingStarted),
+                    Some(1),
+                    None,
+                    None,
+                )
+            },
+            None,
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(store.highest_seq("saturated").unwrap(), 0);
+        release
+            .send(())
+            .expect("saturated submission did not block the runtime");
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+                .await
+                .unwrap()
+                .unwrap(),
+            (1, true)
+        );
+        assert_eq!(store.highest_seq("saturated").unwrap(), 1);
     }
 
     /// A synchronous receipt waiter never owns the seq lock while the writer is blocked.
@@ -1072,26 +1716,25 @@ mod tests {
             );
             let persister = Arc::clone(&sink.persister);
             let seqs = Arc::clone(&sup.next_seqs);
-            let publication = {
-                let _entered = runtime.enter();
-                WorkerPublication::new(async move {
-                    let seq = super::super::with_publication_seq(&seqs, "stalled", |seq| seq);
-                    assert!(
-                        persister
-                            .publish_tagged(
-                                "stalled",
-                                seq,
-                                &AcpEventData::from_history(Event::ThinkingEnded),
-                                Some(1),
-                                None,
-                                None
-                            )
-                            .1
-                    );
-                })
-            };
+            let publication = WorkerPublication::new(move || {
+                let seq = super::super::with_publication_seq(&seqs, "stalled", |seq| seq);
+                assert!(
+                    persister
+                        .publish_tagged(
+                            "stalled",
+                            seq,
+                            &AcpEventData::from_history(Event::ThinkingEnded),
+                            Some(1),
+                            None,
+                            None
+                        )
+                        .1
+                );
+            });
             assert!(
-                sink.publish_from_worker(publication).is_none(),
+                runtime
+                    .block_on(sink.publish_from_worker(publication))
+                    .is_none(),
                 "the owned drain publication queues while the writer is stalled"
             );
             assert_eq!(
@@ -1398,6 +2041,7 @@ mod tests {
                 }
             ));
         };
+        sink.launch_started("s-rl", Some("/home/u/.claude-a"));
         publish(1, Event::ThinkingStarted, admission.clone());
         let quota = EventMetadata {
             operation: Some(AcpOperationMetadata {
@@ -1417,9 +2061,20 @@ mod tests {
             3,
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
             quota,
         );
+        let account = || {
+            let crate::acp::event_store::ControlKnowledge::Known(Some(park)) =
+                event_store.rate_limit_park("s-rl").unwrap()
+            else {
+                panic!("qualified quota must park")
+            };
+            park.account
+        };
+        assert_eq!(account().as_deref(), Some("/home/u/.claude-a"));
+        sink.launch_started("s-rl", None);
         let next_correlation = NativeOperationCorrelation::new(None);
         let next_admission = EventMetadata {
             operation: Some(AcpOperationMetadata {
@@ -1440,13 +2095,28 @@ mod tests {
                     correlation: next_correlation,
                     outcome: Some(AcpOriginalRequestResult::Failed),
                 }),
+                ..next_admission.clone()
+            },
+        );
+        publish(
+            6,
+            Event::Stopped {
+                reason: "rate_limited".into(),
+                initiator: None,
+            },
+            EventMetadata {
+                operation: Some(AcpOperationMetadata {
+                    correlation: next_correlation,
+                    outcome: Some(AcpOriginalRequestResult::Failed),
+                }),
                 ..next_admission
             },
         );
+        assert_eq!(account(), None);
         let stored = event_store
             .replay_from("s-rl", 4)
             .expect("durable quota suffix");
-        let last = stored.last().expect("second quota persisted");
+        let last = stored.first().expect("second quota persisted");
         assert_eq!(last.seq, 5);
         let Event::RateLimit { info: stored_info } = last.event.as_ref() else {
             panic!("expected stored RateLimit, got {:?}", last.event);

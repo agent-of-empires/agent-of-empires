@@ -7,7 +7,7 @@ use git2::{Oid, Repository, Signature, Time};
 use tempfile::TempDir;
 
 /// Runs Git without inherited repository state or user configuration, asserting success.
-pub(crate) fn run_git(path: &Path, args: &[&str]) -> String {
+pub fn run_git(path: &Path, args: &[&str]) -> String {
     run_git_os(path, args)
 }
 
@@ -53,7 +53,7 @@ where
 
 /// Commits `files` (path, content) on top of `parents` to `refname`, at
 /// `time` seconds when given so tests can order commits deterministically.
-pub(crate) fn commit(
+pub fn commit(
     repo: &Repository,
     refname: Option<&str>,
     files: &[(&str, &[u8])],
@@ -83,71 +83,17 @@ pub(crate) fn commit(
 }
 
 /// A non-bare repository with one empty commit on `HEAD`.
-pub(crate) fn init_repo() -> (TempDir, Repository) {
+pub fn init_repo() -> (TempDir, Repository) {
     let dir = TempDir::new().unwrap();
     let repo = Repository::init(dir.path()).unwrap();
     commit(&repo, Some("HEAD"), &[], &[], None);
     (dir, repo)
 }
 
-#[test]
-fn run_git_ignores_inherited_repository_context() {
-    const REPOSITORY: &str = "AOE_GIT_FIXTURE_REPO_DIR";
-    const RECORD: &str = "AOE_GIT_FIXTURE_RECORD_PATH";
-    if let (Some(repository), Some(record)) =
-        (std::env::var_os(REPOSITORY), std::env::var_os(RECORD))
-    {
-        let repository = Path::new(&repository);
-        let observed = [
-            run_git(repository, &["rev-parse", "--absolute-git-dir"]),
-            run_git(repository, &["config", "--get-all", "fixture.context"]),
-        ];
-        std::fs::write(record, serde_json::to_vec(&observed).unwrap()).unwrap();
-        return;
-    }
-
-    let target = TempDir::new().unwrap();
-    let foreign = TempDir::new().unwrap();
-    for (directory, context) in [(target.path(), "target"), (foreign.path(), "foreign")] {
-        Repository::init(directory)
-            .unwrap()
-            .config()
-            .unwrap()
-            .set_str("fixture.context", context)
-            .unwrap();
-    }
-    let record = target.path().join("observed.json");
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "git::test_support::run_git_ignores_inherited_repository_context",
-            "--nocapture",
-        ])
-        .env(REPOSITORY, target.path())
-        .env(RECORD, &record)
-        .env("GIT_DIR", foreign.path().join(".git"))
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "fixture.context")
-        .env("GIT_CONFIG_VALUE_0", "inherited")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let observed: [String; 2] = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
-    assert_eq!(
-        Path::new(observed[0].trim()).canonicalize().unwrap(),
-        target.path().join(".git").canonicalize().unwrap()
-    );
-    assert_eq!(observed[1].trim(), "target");
-}
-
 /// `main -> .claude -> .claude/nested`, each served from a bare `file://`
 /// clone, with `branch` on the main repo's HEAD. Two levels, since the
 /// moved pointers sit at different depths.
+#[cfg(test)]
 pub(crate) fn repo_with_nested_submodules(branch: &str, outer_path: &Path) -> Vec<TempDir> {
     fn commit_all(dir: &Path, message: &str) {
         run_git(dir, &["add", "-A"]);

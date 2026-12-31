@@ -134,6 +134,38 @@ describe("usePairedTerminalReveal", () => {
     raf.mockRestore();
   });
 
+  it.each([true, false])("blocks paired shell reveal while disabled (single pane: %s)", (singlePane) => {
+    const openTab = vi.fn();
+    const activateTab = vi.fn();
+    const showMobileShell = vi.fn();
+    const prepare = vi.fn(() => false);
+    const { result, rerender } = renderHook(
+      ({ enabled }) =>
+        usePairedTerminalReveal({
+          enabled,
+          singlePane,
+          activeSessionId: "active",
+          layout: layout([]),
+          openTab,
+          activateTab,
+          showMobileShell,
+        }),
+      { initialProps: { enabled: true } },
+    );
+    const beforeCreate = result.current;
+    rerender({ enabled: false });
+    expect(beforeCreate.revealActive(prepare)).toBeNull();
+    expect(beforeCreate.revealShell({ sessionId: "home", index: 0 }, prepare)).toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(openTab).not.toHaveBeenCalled();
+    expect(activateTab).not.toHaveBeenCalled();
+    expect(showMobileShell).not.toHaveBeenCalled();
+    expect(focus.setPendingTerminalFocus).not.toHaveBeenCalled();
+    rerender({ enabled: true });
+    expect(result.current.revealActive(prepare)).toBe(0);
+    expect(prepare).toHaveBeenCalledWith(0);
+  });
+
   it("one pane: keeping an unsaved main-view edit leaves the view and mode untouched", () => {
     const key = fileDraftKey("s1", "notes.txt");
     const original = { content: "", version: "v1", is_binary: false, truncated: false };
@@ -188,25 +220,6 @@ describe("useOpenPairedTerminal", () => {
     expect(shownMode).toHaveBeenCalledWith("active", 2);
     expect(remounts).toEqual([true, false]);
   });
-
-  it("Open Terminal with a terminal shown in each dock focuses the one it set the mode on", () => {
-    const setMode = vi.fn();
-    const { result } = renderHook(() => {
-      const { revealActive } = usePairedTerminalReveal({
-        singlePane: false,
-        activeSessionId: "active",
-        layout: layout([group(["terminal:active:1"])], [group(["terminal:active:2"])]),
-        openTab: vi.fn(),
-        activateTab: vi.fn(),
-        showMobileShell: vi.fn(),
-      });
-      return useOpenPairedTerminal("active", revealActive, () => "host", setMode);
-    });
-
-    result.current("active", "host");
-    expect(setMode.mock.calls).toEqual([["active", 1, "host"]]);
-    expect(focus.dispatchFocusTerminal.mock.calls).toEqual([["paired", 1, "active"]]);
-  });
 });
 
 describe("revealShell", () => {
@@ -238,22 +251,5 @@ describe("revealShell", () => {
     expect(focus.setPendingTerminalFocus.mock.calls).toEqual([["paired", 2, "other"]]);
     expect(activateTab.mock.calls).toEqual(activated ? [activated] : []);
     expect(openTab.mock.calls).toEqual(opened ? [opened] : []);
-  });
-
-  it("shows another Session's shell in the one-pane view", () => {
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 0);
-    const showMobileShell = vi.fn();
-    const { result } = renderHook(() =>
-      usePairedTerminalReveal({
-        singlePane: true,
-        activeSessionId: "active",
-        layout: layout([]),
-        openTab: vi.fn(),
-        activateTab: vi.fn(),
-        showMobileShell,
-      }),
-    );
-    result.current.revealShell({ sessionId: "other", index: 1 });
-    expect(showMobileShell.mock.calls).toEqual([[{ sessionId: "other", index: 1 }]]);
   });
 });

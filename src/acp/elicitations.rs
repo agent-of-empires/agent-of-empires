@@ -1,6 +1,6 @@
-//! Form-mode ACP elicitation, normalized for the structured view.
+//! Form- and URL-mode ACP elicitation, normalized for the structured view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::time::Timestamp;
 use agent_client_protocol::v1::schema::{
@@ -8,9 +8,52 @@ use agent_client_protocol::v1::schema::{
     ElicitationAction, ElicitationContentValue, ElicitationMode, ElicitationPropertySchema,
     ElicitationSchema, ElicitationScope, EnumOption, MultiSelectItems, StringFormat,
 };
+use agent_client_protocol::{JsonRpcMessage, JsonRpcRequest, UntypedMessage};
 use serde::{Deserialize, Serialize};
 
+use super::aoe_meta;
 use super::approvals::Nonce;
+
+/// An `elicitation/create` request plus the order its form lists the fields in,
+/// which the SDK's sorted property map drops.
+#[derive(Debug, Clone)]
+pub struct ElicitationRequest {
+    pub request: CreateElicitationRequest,
+    pub field_order: Vec<String>,
+}
+
+impl JsonRpcMessage for ElicitationRequest {
+    fn matches_method(method: &str) -> bool {
+        CreateElicitationRequest::matches_method(method)
+    }
+
+    fn method(&self) -> &str {
+        self.request.method()
+    }
+
+    fn to_untyped_message(&self) -> agent_client_protocol::Result<UntypedMessage> {
+        self.request.to_untyped_message()
+    }
+
+    fn parse_message(
+        method: &str,
+        params: &serde_json::Value,
+    ) -> agent_client_protocol::Result<Self> {
+        let field_order = params
+            .pointer("/requestedSchema/properties")
+            .and_then(|properties| properties.as_object())
+            .map(|properties| properties.keys().cloned().collect())
+            .unwrap_or_default();
+        Ok(Self {
+            request: CreateElicitationRequest::parse_message(method, params)?,
+            field_order,
+        })
+    }
+}
+
+impl JsonRpcRequest for ElicitationRequest {
+    type Response = CreateElicitationResponse;
+}
 
 /// A pending or resolved elicitation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,9 +69,53 @@ pub struct Elicitation {
     /// Tool call this elicitation belongs to, when the agent scoped it to
     /// one.
     pub tool_call_id: Option<String>,
-    pub questions: Vec<ElicitationQuestion>,
+    #[serde(
+        flatten,
+        serialize_with = "kind_with_questions",
+        deserialize_with = "kind_or_form"
+    )]
+    pub kind: ElicitationKind,
     pub requested_at: Timestamp,
     pub resolved: Option<ResolvedElicitation>,
+}
+
+/// What the user is asked to do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ElicitationKind {
+    Form {
+        questions: Vec<ElicitationQuestion>,
+    },
+    /// Open `url` out of band; the answer carries no data.
+    Url {
+        url: String,
+        elicitation_id: String,
+    },
+}
+
+/// Readers that predate the `mode` tag require `questions`, so a URL row carries an empty list.
+fn kind_with_questions<S: serde::Serializer>(
+    kind: &ElicitationKind,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error;
+    let mut value = serde_json::to_value(kind).map_err(S::Error::custom)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields
+            .entry("questions")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    }
+    value.serialize(s)
+}
+
+/// Older peers omit `mode`; read those as forms.
+fn kind_or_form<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ElicitationKind, D::Error> {
+    use serde::de::Error;
+    let mut fields = serde_json::Map::deserialize(d)?;
+    fields
+        .entry("mode")
+        .or_insert_with(|| serde_json::Value::String("form".into()));
+    ElicitationKind::deserialize(serde_json::Value::Object(fields)).map_err(D::Error::custom)
 }
 
 /// One field of the elicitation form.
@@ -60,6 +147,9 @@ pub struct ElicitationQuestion {
     pub maximum: Option<f64>,
     /// Pre-fill value, shaped to match the field's answer kind.
     pub default: Option<AnswerValue>,
+    /// Field key of the question this free-text box is the "Other" answer of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_for: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,17 +205,32 @@ const OPTION_DESC_SEP: &str = " \u{2014} ";
 /// `_meta` key under which the adapter carries an option's `preview`.
 const OPTION_META_KEY: &str = "_claude/askUserQuestionOption";
 
+/// The non-blank text typed in `question`'s "Other" box.
+fn other_text<'a>(
+    question: &ElicitationQuestion,
+    questions: &[ElicitationQuestion],
+    answers: &'a BTreeMap<String, AnswerValue>,
+) -> Option<&'a str> {
+    let other = questions
+        .iter()
+        .find(|q| q.other_for.as_ref() == Some(&question.field_key))?;
+    match answers.get(&other.field_key)? {
+        AnswerValue::Text(text) => Some(text.trim()).filter(|text| !text.is_empty()),
+        _ => None,
+    }
+}
+
 /// Render the user's submitted answers into display-ready pairs, in the
-/// form's question order.
+/// form's question order. An "Other" text joins its question's answer.
 pub fn summarize_answers(
     elicitation: &Elicitation,
     answers: &BTreeMap<String, AnswerValue>,
 ) -> Vec<ElicitationAnswer> {
     let mut out = Vec::new();
-    for question in &elicitation.questions {
-        let Some(value) = answers.get(&question.field_key) else {
-            continue;
-        };
+    let ElicitationKind::Form { questions } = &elicitation.kind else {
+        return out;
+    };
+    for question in questions.iter().filter(|q| q.other_for.is_none()) {
         // Map a selected option value to its human label.
         let label_for = |raw: &str| -> String {
             match question.options.iter().find(|o| o.value == raw) {
@@ -135,7 +240,7 @@ pub fn summarize_answers(
                 _ => raw.to_string(),
             }
         };
-        let answer = match value {
+        let picked = answers.get(&question.field_key).map(|value| match value {
             AnswerValue::Bool(b) => {
                 if *b {
                     "Yes".to_string()
@@ -151,6 +256,15 @@ pub fn summarize_answers(
                 .map(|v| label_for(v))
                 .collect::<Vec<_>>()
                 .join(", "),
+        });
+        let other = other_text(question, questions, answers);
+        let answer = match (picked, other) {
+            (Some(picked), Some(other)) if !picked.is_empty() => {
+                format!("{picked}; Other: {other}")
+            }
+            (_, Some(other)) => other.to_string(),
+            (Some(picked), None) => picked,
+            (None, None) => continue,
         };
         let question = question
             .title
@@ -175,9 +289,13 @@ pub enum ElicitationOutcome {
 /// Reason a form schema could not be normalized for the structured view.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ElicitationParseError {
-    /// URL-mode elicitation.
-    #[error("elicitation is not form-mode")]
-    NotFormMode,
+    /// A mode this client does not implement.
+    #[error("elicitation mode is not supported")]
+    UnsupportedMode,
+    /// URL-mode target that is not a well-formed http(s) URL. The URL is
+    /// left out of the message because it may carry secrets.
+    #[error("elicitation url is not a valid http(s) url")]
+    InvalidUrl,
     /// A field used a JSON-Schema kind the structured view cannot render.
     #[error("elicitation field {0:?} uses an unsupported schema kind")]
     UnsupportedField(String),
@@ -208,6 +326,10 @@ pub enum ElicitationValidationError {
     OutOfRange { field: String },
     #[error("field {field:?} must be a whole number")]
     NotAnInteger { field: String },
+    #[error("a url elicitation is resolved with open")]
+    UrlNeedsOpen,
+    #[error("open only resolves a url elicitation")]
+    OpenOnForm,
 }
 
 /// The user's decision, as sent by the web client on resolution.
@@ -219,6 +341,8 @@ pub enum ElicitationResolution {
         #[serde(default)]
         answers: BTreeMap<String, AnswerValue>,
     },
+    /// User opened the link of a URL elicitation (ACP `accept`).
+    Open,
     /// User skipped the form (ACP `decline`).
     Decline,
     /// User aborted the agent's tool call (ACP `cancel`).
@@ -239,36 +363,76 @@ pub enum AnswerValue {
 impl ElicitationResolution {
     pub fn outcome(&self) -> ElicitationOutcome {
         match self {
-            ElicitationResolution::Accept { .. } => ElicitationOutcome::Accepted,
+            ElicitationResolution::Accept { .. } | ElicitationResolution::Open => {
+                ElicitationOutcome::Accepted
+            }
             ElicitationResolution::Decline => ElicitationOutcome::Declined,
             ElicitationResolution::Cancel => ElicitationOutcome::Cancelled,
         }
     }
 }
 
-/// Order a form's properties for display.
-fn ordered_fields(
-    properties: &BTreeMap<String, ElicitationPropertySchema>,
-) -> Vec<(&String, &ElicitationPropertySchema)> {
-    // `(index, is_custom)`: the base question (0) sorts before its paired
-    // `_custom` box (1), and both before the next question's index.
-    fn question_order(key: &str) -> Option<(u64, u8)> {
-        let rest = key.strip_prefix("question_")?;
-        match rest.strip_suffix("_custom") {
-            Some(index) => Some((index.parse().ok()?, 1)),
-            None => Some((rest.parse().ok()?, 0)),
+/// A form's properties in the agent's order. Fields `order` misses come last.
+fn ordered_fields<'a>(
+    properties: &'a BTreeMap<String, ElicitationPropertySchema>,
+    order: &'a [String],
+) -> impl Iterator<Item = (&'a String, &'a ElicitationPropertySchema)> {
+    order
+        .iter()
+        .filter_map(|key| properties.get_key_value(key))
+        .chain(properties.iter().filter(|(key, _)| !order.contains(key)))
+}
+
+/// Suffixes agents add to a question's field key to name its "Other" box. ACP
+/// has no marker for one.
+const OTHER_SUFFIXES: [&str; 2] = ["_custom", "__other"];
+
+/// The field key `question` would be the "Other" box of. A required or
+/// prefilled field is a question of its own.
+fn other_base(question: &ElicitationQuestion) -> Option<&str> {
+    let prefilled =
+        matches!(&question.default, Some(AnswerValue::Text(text)) if !text.trim().is_empty());
+    if question.kind != ElicitationFieldKind::FreeText || question.required || prefilled {
+        return None;
+    }
+    OTHER_SUFFIXES
+        .iter()
+        .find_map(|suffix| question.field_key.strip_suffix(suffix))
+}
+
+/// Mark each "Other" box with its question and move it right after it.
+fn pair_other_boxes(questions: Vec<ElicitationQuestion>) -> Vec<ElicitationQuestion> {
+    use ElicitationFieldKind as Kind;
+    let choices: BTreeSet<String> = questions
+        .iter()
+        .filter(|q| {
+            matches!(
+                q.kind,
+                Kind::SingleSelect | Kind::MultiSelect | Kind::Boolean
+            )
+        })
+        .map(|q| q.field_key.clone())
+        .collect();
+    let mut boxes = BTreeMap::new();
+    let mut rest = Vec::with_capacity(questions.len());
+    for mut question in questions {
+        let base = other_base(&question)
+            .filter(|base| choices.contains(*base) && !boxes.contains_key(*base))
+            .map(str::to_owned);
+        match base {
+            Some(base) => {
+                question.other_for = Some(base.clone());
+                boxes.insert(base, question);
+            }
+            None => rest.push(question),
         }
     }
-    let mut fields: Vec<_> = properties.iter().collect();
-    fields.sort_by(
-        |(a, _), (b, _)| match (question_order(a), question_order(b)) {
-            (Some(ai), Some(bi)) => ai.cmp(&bi),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.cmp(b),
-        },
-    );
-    fields
+    rest.into_iter()
+        .flat_map(|question| {
+            let other = boxes.remove(&question.field_key);
+            std::iter::once(question).chain(other)
+        })
+        .collect()
 }
 
 /// Render a `StringFormat` as the wire token (`email`, `uri`, `date`,
@@ -306,6 +470,7 @@ fn empty_question(
         minimum: None,
         maximum: None,
         default: None,
+        other_for: None,
     }
 }
 
@@ -316,13 +481,15 @@ fn titled_options(options: &[EnumOption]) -> Vec<ElicitationOption> {
             value: o.value.clone(),
             label: o.title.clone(),
             description: o.description.clone(),
-            preview: o
-                .meta
-                .as_ref()
-                .and_then(|m| m.get(OPTION_META_KEY))
-                .and_then(|d| d.get("preview"))
-                .and_then(|p| p.as_str())
-                .map(str::to_owned),
+            preview: aoe_meta::preview_for(&aoe_meta::option_previews([&o.meta]), &o.value)
+                .or_else(|| {
+                    o.meta
+                        .as_ref()
+                        .and_then(|m| m.get(OPTION_META_KEY))
+                        .and_then(|d| d.get("preview"))
+                        .and_then(|p| p.as_str())
+                        .map(str::to_owned)
+                }),
         })
         .collect()
 }
@@ -410,38 +577,86 @@ fn parse_field(
     Ok(question)
 }
 
-/// Normalize a form-mode `elicitation/create` request into the view model
-/// the structured view renders.
+/// Normalize an `elicitation/create` request (form or URL mode) into the view
+/// model the structured view renders.
 pub fn parse_elicitation(
     nonce: Nonce,
-    request: &CreateElicitationRequest,
+    ElicitationRequest {
+        request,
+        field_order,
+    }: &ElicitationRequest,
     requested_at: Timestamp,
 ) -> Result<Elicitation, ElicitationParseError> {
-    let ElicitationMode::Form(form) = &request.mode else {
-        return Err(ElicitationParseError::NotFormMode);
+    let scope = match &request.mode {
+        ElicitationMode::Form(form) => &form.scope,
+        ElicitationMode::Url(url) => &url.scope,
+        _ => return Err(ElicitationParseError::UnsupportedMode),
     };
-    let tool_call_id = match &form.scope {
+    let tool_call_id = match scope {
         ElicitationScope::Session(scope) => scope.tool_call_id.as_ref().map(|id| id.0.to_string()),
         // Request-scoped (pre-session) elicitations, plus any future
         // scope variant: no tool call to anchor the card to.
         _ => None,
     };
-    let schema: &ElicitationSchema = &form.requested_schema;
-    let required = schema.required.clone().unwrap_or_default();
-    let mut questions = Vec::with_capacity(schema.properties.len());
-    for (field_key, prop) in ordered_fields(&schema.properties) {
-        questions.push(parse_field(field_key, prop, required.contains(field_key))?);
-    }
+    let (kind, title, description) = match &request.mode {
+        ElicitationMode::Form(form) => {
+            let schema: &ElicitationSchema = &form.requested_schema;
+            let required = schema.required.clone().unwrap_or_default();
+            let mut questions = Vec::with_capacity(schema.properties.len());
+            for (field_key, prop) in ordered_fields(&schema.properties, field_order) {
+                questions.push(parse_field(field_key, prop, required.contains(field_key))?);
+            }
+            let mut questions = pair_other_boxes(questions);
+            // A request-level preview names a value, so it applies only when one option in
+            // the form has it, and never over that option's own preview.
+            for preview in aoe_meta::option_previews([&request.meta]) {
+                let mut matching = questions
+                    .iter_mut()
+                    .flat_map(|q| q.options.iter_mut())
+                    .filter(|o| o.value == preview.option_id);
+                if let (Some(option), None) = (matching.next(), matching.next()) {
+                    option.preview.get_or_insert(preview.markdown);
+                }
+            }
+            (
+                ElicitationKind::Form { questions },
+                schema.title.clone(),
+                schema.description.clone(),
+            )
+        }
+        ElicitationMode::Url(url) => {
+            let parsed = parse_http_url(&url.url).ok_or(ElicitationParseError::InvalidUrl)?;
+            // Normalized once so every client shows and opens the same string.
+            let kind = ElicitationKind::Url {
+                url: parsed.as_str().to_string(),
+                elicitation_id: url.elicitation_id.0.to_string(),
+            };
+            (kind, None, None)
+        }
+        _ => return Err(ElicitationParseError::UnsupportedMode),
+    };
     Ok(Elicitation {
         nonce,
         message: request.message.clone(),
-        title: schema.title.clone(),
-        description: schema.description.clone(),
+        title,
+        description,
         tool_call_id,
-        questions,
+        kind,
         requested_at,
         resolved: None,
     })
+}
+
+/// Parses `raw`, accepting only http(s).
+fn parse_http_url(raw: &str) -> Option<reqwest::Url> {
+    reqwest::Url::parse(raw)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// Only http(s) may be opened or shown as a link.
+pub fn is_http_url(raw: &str) -> bool {
+    parse_http_url(raw).is_some()
 }
 
 /// The string to store for a free-text or single-select answer; `None`
@@ -629,17 +844,45 @@ pub fn build_response(
         ElicitationResolution::Cancel => {
             return Ok(CreateElicitationResponse::new(ElicitationAction::Cancel));
         }
+        ElicitationResolution::Open => {
+            return match elicitation.kind {
+                ElicitationKind::Url { .. } => Ok(CreateElicitationResponse::new(
+                    ElicitationAction::Accept(ElicitationAcceptAction::new()),
+                )),
+                ElicitationKind::Form { .. } => Err(ElicitationValidationError::OpenOnForm),
+            };
+        }
         ElicitationResolution::Accept { answers } => answers,
+    };
+    let ElicitationKind::Form { questions } = &elicitation.kind else {
+        return Err(ElicitationValidationError::UrlNeedsOpen);
     };
     if let Some(key) = answers
         .keys()
-        .find(|key| !elicitation.questions.iter().any(|q| &q.field_key == *key))
+        .find(|key| !questions.iter().any(|q| &q.field_key == *key))
     {
         return Err(ElicitationValidationError::UnknownField(key.clone()));
     }
     let mut content = BTreeMap::new();
-    for question in &elicitation.questions {
-        if let Some(value) = field_content(question, answers.get(&question.field_key))? {
+    for question in questions {
+        let answer = answers.get(&question.field_key);
+        let blank = match answer {
+            None => true,
+            Some(AnswerValue::Text(text)) => text.is_empty(),
+            Some(AnswerValue::List(values)) => values.is_empty(),
+            Some(_) => false,
+        };
+        // Only `__other` replaces a pick: `_custom` agents still check `required`.
+        if blank
+            && questions.iter().any(|q| {
+                q.other_for.as_ref() == Some(&question.field_key)
+                    && q.field_key.ends_with("__other")
+            })
+            && other_text(question, questions, &answers).is_some()
+        {
+            continue;
+        }
+        if let Some(value) = field_content(question, answer)? {
             content.insert(question.field_key.clone(), value);
         }
     }
@@ -652,18 +895,26 @@ pub fn build_response(
 mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::{
-        BooleanPropertySchema, ElicitationFormMode, ElicitationSessionScope, IntegerPropertySchema,
-        MultiSelectPropertySchema, NumberPropertySchema, StringPropertySchema,
+        BooleanPropertySchema, ElicitationFormMode, ElicitationSessionScope, ElicitationUrlMode,
+        IntegerPropertySchema, MultiSelectPropertySchema, NumberPropertySchema,
+        StringPropertySchema,
     };
     use ElicitationFieldKind as Kind;
     use ElicitationValidationError as E;
+
+    fn unordered(request: CreateElicitationRequest) -> ElicitationRequest {
+        ElicitationRequest {
+            request,
+            field_order: Vec::new(),
+        }
+    }
 
     fn parse(schema: ElicitationSchema) -> Elicitation {
         let request = CreateElicitationRequest::new(
             ElicitationFormMode::new(ElicitationSessionScope::new("sess-1"), schema),
             "Pick one?",
         );
-        parse_elicitation(Nonce::new(), &request, Timestamp::now()).unwrap()
+        parse_elicitation(Nonce::new(), &unordered(request), Timestamp::now()).unwrap()
     }
 
     fn preview_meta(preview: &str) -> agent_client_protocol::v1::schema::Meta {
@@ -691,9 +942,23 @@ mod tests {
             title: None,
             description: None,
             tool_call_id: None,
-            questions,
+            kind: ElicitationKind::Form { questions },
             requested_at: Timestamp::now(),
             resolved: None,
+        }
+    }
+
+    fn questions(e: &Elicitation) -> &[ElicitationQuestion] {
+        match &e.kind {
+            ElicitationKind::Form { questions } => questions,
+            other => panic!("expected form, got {other:?}"),
+        }
+    }
+
+    fn questions_mut(e: &mut Elicitation) -> &mut Vec<ElicitationQuestion> {
+        match &mut e.kind {
+            ElicitationKind::Form { questions } => questions,
+            other => panic!("expected form, got {other:?}"),
         }
     }
 
@@ -773,7 +1038,7 @@ mod tests {
         assert_eq!(e.message, "Pick one?");
         assert_eq!(e.title.as_deref(), Some("Profile"));
         assert_eq!(e.description.as_deref(), Some("Tell us about yourself"));
-        let kinds: Vec<_> = e.questions.iter().map(|q| (q.kind, q.required)).collect();
+        let kinds: Vec<_> = questions(&e).iter().map(|q| (q.kind, q.required)).collect();
         assert_eq!(
             kinds,
             [
@@ -784,14 +1049,14 @@ mod tests {
             ]
         );
         let descriptions = |i: usize| -> Vec<Option<&str>> {
-            e.questions[i]
+            questions(&e)[i]
                 .options
                 .iter()
                 .map(|o| o.description.as_deref())
                 .collect()
         };
         let previews = |i: usize| -> Vec<Option<&str>> {
-            e.questions[i]
+            questions(&e)[i]
                 .options
                 .iter()
                 .map(|o| o.preview.as_deref())
@@ -808,8 +1073,44 @@ mod tests {
             "bare enums carry no description"
         );
         assert_eq!(descriptions(3), [None, None]);
-        assert_eq!(e.questions[1].options[0].label, "Apple");
-        assert_eq!(e.questions[2].options[0].label, "Yes");
+        assert_eq!(questions(&e)[1].options[0].label, "Apple");
+        assert_eq!(questions(&e)[2].options[0].label, "Yes");
+
+        // A request-level preview lands only on a value unique in the form, never over its own.
+        let schema = ElicitationSchema::new()
+            .property(
+                "question_0",
+                StringPropertySchema::new().one_of(vec![
+                    EnumOption::new("yes", "Yes"),
+                    EnumOption::new("ship", "Ship").meta(preview_meta("own")),
+                ]),
+                true,
+            )
+            .property(
+                "question_1",
+                StringPropertySchema::new().enum_values(vec!["yes".into(), "hold".into()]),
+                true,
+            );
+        for (option_id, want) in [
+            ("yes", [[None, Some("own")], [None, None]]),
+            ("hold", [[None, Some("own")], [None, Some("request")]]),
+            ("ship", [[None, Some("own")], [None, None]]),
+        ] {
+            let mut request = CreateElicitationRequest::new(
+                ElicitationFormMode::new(ElicitationSessionScope::new("sess-1"), schema.clone()),
+                "Pick one?",
+            );
+            request.meta = serde_json::json!({"aoe": {"v": 4, "key": "k",
+                "option_preview": {"option_id": option_id, "markdown": "request"}}})
+            .as_object()
+            .cloned();
+            let e = parse_elicitation(Nonce::new(), &unordered(request), Timestamp::now()).unwrap();
+            let got: Vec<Vec<Option<&str>>> = questions(&e)
+                .iter()
+                .map(|q| q.options.iter().map(|o| o.preview.as_deref()).collect())
+                .collect();
+            assert_eq!(got, want, "{option_id}");
+        }
 
         let e = parse(
             ElicitationSchema::new()
@@ -841,7 +1142,7 @@ mod tests {
                     true,
                 ),
         );
-        let [number, integer, boolean, email] = &e.questions[..] else {
+        let [number, integer, boolean, email] = questions(&e) else {
             panic!("four questions");
         };
         assert_eq!(
@@ -866,87 +1167,116 @@ mod tests {
         assert_eq!(email.pattern.as_deref(), Some("^.+@.+$"));
         assert_eq!(email.format.as_deref(), Some("email"));
         assert_eq!(email.default, Some(text("a@b.co")));
-
-        // Questions order numerically with custom boxes beside them.
-        let other = || StringPropertySchema::new().title("Other");
-        let e = parse(
-            ElicitationSchema::new()
-                .property("question_10", MultiSelectPropertySchema::new(vec![]), false)
-                .property("customAnswer", other(), false)
-                .string("question_2", false)
-                .property("question_2_custom", other(), false)
-                .string("question_0", false),
-        );
-        let keys: Vec<&str> = e.questions.iter().map(|q| q.field_key.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "question_0",
-                "question_2",
-                "question_2_custom",
-                "question_10",
-                "customAnswer"
-            ]
-        );
-        assert_eq!(e.questions[1].kind, Kind::FreeText);
     }
 
     #[test]
-    fn summarize_renders_labels_and_scalars_in_question_order() {
-        let e = sample_form();
-        let summary = summarize_answers(
-            &e,
-            &answers(vec![
-                ("tags", AnswerValue::List(vec!["a".into(), "b".into()])),
-                ("question_0", text("Yes")),
-            ]),
-        );
-        let pairs: Vec<(&str, &str)> = summary
+    fn a_form_keeps_its_wire_order_and_pairs_other_boxes() {
+        let choice = serde_json::json!({"type": "string", "enum": ["pg", "sqlite"]});
+        let free = serde_json::json!({"type": "string"});
+        let params = serde_json::json!({
+            "mode": "form", "sessionId": "s", "message": "Pick",
+            "requestedSchema": {"type": "object", "required": ["z_store", "card_custom"], "properties": {
+                "z_store": choice,
+                "card": {"type": "boolean"},
+                "z_store__other": free,
+                "b": choice,
+                "b_custom": free,
+                // Required or prefilled: a question of its own.
+                "card_custom": free,
+                "b__other": {"type": "string", "default": "x"},
+                "note": free,
+                "note_custom": free,
+            }},
+        });
+        let request = ElicitationRequest::parse_message("elicitation/create", &params).unwrap();
+        let e = parse_elicitation(Nonce::new(), &request, Timestamp::now()).unwrap();
+        let fields: Vec<_> = questions(&e)
             .iter()
-            .map(|a| (a.question.as_str(), a.answer.as_str()))
-            .collect();
-        assert_eq!(pairs, [("question_0", "Yes"), ("tags", "A, B")]);
-
-        // A machine token maps to its label; an adapter-flattened "value — description"
-        // label renders as the bare value.
-        let mcp = form(vec![ElicitationQuestion {
-            options: vec![
-                option("tok_blue", "Blue"),
-                option("Green", "Green \u{2014} the color green"),
-            ],
-            ..empty_question("color", Kind::SingleSelect, true)
-        }]);
-        for (raw, want) in [("tok_blue", "Blue"), ("Green", "Green")] {
-            let summary = summarize_answers(&mcp, &answers(vec![("color", text(raw))]));
-            assert_eq!(summary[0].answer, want);
-        }
-
-        let titled = |key, title: &str, kind| ElicitationQuestion {
-            title: Some(title.into()),
-            ..empty_question(key, kind, false)
-        };
-        let scalars = form(vec![
-            titled("name", "Your name", Kind::FreeText),
-            titled("flag", "Enable it", Kind::Boolean),
-            titled("count", "Count", Kind::Integer),
-            empty_question("skipped", Kind::FreeText, false),
-        ]);
-        let summary = summarize_answers(
-            &scalars,
-            &answers(vec![
-                ("name", text("Ada")),
-                ("flag", AnswerValue::Bool(false)),
-                ("count", AnswerValue::Integer(3)),
-            ]),
-        );
-        let pairs: Vec<(&str, &str)> = summary
-            .iter()
-            .map(|a| (a.question.as_str(), a.answer.as_str()))
+            .map(|q| (q.field_key.as_str(), q.other_for.as_deref()))
             .collect();
         assert_eq!(
-            pairs,
-            [("Your name", "Ada"), ("Enable it", "No"), ("Count", "3")]
+            fields,
+            [
+                ("z_store", None),
+                ("z_store__other", Some("z_store")),
+                ("card", None),
+                ("b", None),
+                ("b_custom", Some("b")),
+                ("card_custom", None),
+                ("b__other", None),
+                ("note", None),
+                ("note_custom", None),
+            ]
         );
+    }
+
+    /// A required `region` choice and its "Other" box.
+    fn region_form(kind: Kind, box_key: &str) -> Elicitation {
+        form(vec![
+            ElicitationQuestion {
+                options: vec![option("eu", "Europe"), option("us", "America")],
+                ..empty_question("region", kind, true)
+            },
+            ElicitationQuestion {
+                other_for: Some("region".into()),
+                max_length: Some(5),
+                ..empty_question(box_key, Kind::FreeText, false)
+            },
+        ])
+    }
+
+    #[test]
+    fn only_a_double_underscore_other_box_replaces_a_required_pick() {
+        let missing = || E::MissingRequired("region".into());
+        for kind in [Kind::SingleSelect, Kind::MultiSelect, Kind::Boolean] {
+            for (key, replaces) in [("region_custom", false), ("region__other", true)] {
+                let e = region_form(kind, key);
+                let got = respond(&e, vec![(key, text("Asia"))])
+                    .map(|content| content.into_keys().collect::<Vec<_>>());
+                let want = replaces.then(|| vec![key.to_string()]).ok_or_else(missing);
+                assert_eq!(got, want, "{kind:?} {key}");
+                assert_eq!(respond(&e, vec![(key, text(" "))]), Err(missing()));
+            }
+        }
+        let e = region_form(Kind::SingleSelect, "region__other");
+        let both = |pick, typed| vec![("region", text(pick)), ("region__other", text(typed))];
+        assert_eq!(respond(&e, both("eu", "Asia")).unwrap().len(), 2);
+        assert!(matches!(
+            respond(&e, both("mars", "Asia")),
+            Err(E::InvalidOption { .. })
+        ));
+        assert!(matches!(
+            respond(&e, both("eu", "Oceania")),
+            Err(E::TooLong { .. })
+        ));
+        let mut e = region_form(Kind::MultiSelect, "region__other");
+        questions_mut(&mut e)[0].min_items = Some(2);
+        let one = AnswerValue::List(vec!["eu".into()]);
+        assert!(matches!(
+            respond(&e, vec![("region", one), ("region__other", text("Asia"))]),
+            Err(E::TooFewItems { .. })
+        ));
+    }
+
+    #[test]
+    fn a_summary_labels_the_text_typed_beside_a_pick() {
+        let list = |v: &[&str]| AnswerValue::List(v.iter().map(|s| s.to_string()).collect());
+        for (key, pick, typed, want) in [
+            ("region_custom", text("eu"), " Asia ", "Europe; Other: Asia"),
+            (
+                "region__other",
+                list(&["eu", "us"]),
+                "Asia",
+                "Europe, America; Other: Asia",
+            ),
+            ("region__other", text(""), "Asia", "Asia"),
+            ("region__other", text("eu"), " ", "Europe"),
+        ] {
+            let e = region_form(Kind::SingleSelect, key);
+            let rows = summarize_answers(&e, &answers(vec![("region", pick), (key, text(typed))]));
+            assert_eq!(rows[0].answer, want);
+            assert_eq!(rows.len(), 1);
+        }
     }
 
     #[test]
@@ -1010,7 +1340,7 @@ mod tests {
 
         // An optional multi-select's min_items only bounds a selection actually made.
         let mut e = sample_form();
-        e.questions[1].min_items = Some(2);
+        questions_mut(&mut e)[1].min_items = Some(2);
         let content = respond(&e, vec![("question_0", text("Yes"))]).unwrap();
         assert!(!content.contains_key("tags"));
 
@@ -1104,5 +1434,91 @@ mod tests {
                 .map(|mut content| content.remove("question_0").expect("answered"));
             assert_eq!(got, want, "case {i}");
         }
+    }
+
+    fn url_request(scope: impl Into<ElicitationScope>, url: &str) -> CreateElicitationRequest {
+        CreateElicitationRequest::new(ElicitationUrlMode::new(scope, "el-1", url), "Sign in")
+    }
+
+    fn parse_url(
+        scope: impl Into<ElicitationScope>,
+        url: &str,
+    ) -> Result<Elicitation, ElicitationParseError> {
+        parse_elicitation(
+            Nonce::new(),
+            &unordered(url_request(scope, url)),
+            Timestamp::now(),
+        )
+    }
+
+    #[test]
+    fn url_is_stored_without_embedded_whitespace() {
+        let e = parse_url(
+            ElicitationSessionScope::new("sess-1"),
+            "https://EXA\nMPLE.com/a\tb",
+        )
+        .unwrap();
+        let ElicitationKind::Url { url, .. } = e.kind else {
+            panic!("expected url");
+        };
+        assert_eq!(url, "https://example.com/ab");
+    }
+
+    #[test]
+    fn rejects_non_http_and_malformed_urls() {
+        for url in ["javascript:alert(1)", "file:///etc/passwd", "not a url", ""] {
+            assert_eq!(
+                parse_url(ElicitationSessionScope::new("sess-1"), url),
+                Err(ElicitationParseError::InvalidUrl),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_resolves_only_through_open() {
+        let e = parse_url(ElicitationSessionScope::new("s"), "https://example.com").unwrap();
+        let open = build_response(&e, ElicitationResolution::Open).unwrap();
+        let ElicitationAction::Accept(a) = open.action else {
+            panic!("expected accept");
+        };
+        assert_eq!(a.content, None);
+        for answers in [answers(vec![]), answers(vec![("x", text("y"))])] {
+            assert_eq!(
+                build_response(&e, ElicitationResolution::Accept { answers }).unwrap_err(),
+                E::UrlNeedsOpen
+            );
+        }
+        assert!(matches!(
+            build_response(&e, ElicitationResolution::Decline)
+                .unwrap()
+                .action,
+            ElicitationAction::Decline
+        ));
+        assert!(matches!(
+            build_response(&e, ElicitationResolution::Cancel)
+                .unwrap()
+                .action,
+            ElicitationAction::Cancel
+        ));
+        assert!(summarize_answers(&e, &answers(vec![("x", text("y"))])).is_empty());
+    }
+
+    #[test]
+    fn open_is_rejected_on_a_form() {
+        assert_eq!(
+            build_response(&sample_form(), ElicitationResolution::Open).unwrap_err(),
+            E::OpenOnForm
+        );
+        let wire: ElicitationResolution = serde_json::from_str(r#"{"action":"open"}"#).unwrap();
+        assert_eq!(wire, ElicitationResolution::Open);
+    }
+
+    #[test]
+    fn missing_mode_reads_as_form() {
+        let form = sample_form();
+        let mut v = serde_json::to_value(&form).unwrap();
+        v.as_object_mut().unwrap().remove("mode");
+        assert_eq!(serde_json::from_value::<Elicitation>(v).unwrap(), form);
     }
 }

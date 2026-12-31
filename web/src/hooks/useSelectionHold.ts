@@ -2,11 +2,13 @@ import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } 
 import type { RefObject } from "react";
 import { listen } from "./domEvents";
 
-// Repainting text under a selection collapses it (and dismisses the iOS Copy callout), so hold the value.
+// Repainting text under a selection collapses it (and dismisses the iOS Copy callout), so hold the value. `force`
+// holds it with no selection yet, such as from a press that will start one.
 export function useSelectionHold<T>(
   value: T,
   containerRef: RefObject<HTMLElement | null>,
   absorb?: (held: T, next: T) => T | null,
+  force = false,
 ): { value: T; held: boolean } {
   const subscribe = useCallback((onChange: () => void) => listen(onChange, [document, "selectionchange"]), []);
   const getSnapshot = useCallback(() => {
@@ -15,7 +17,7 @@ export function useSelectionHold<T>(
     if (!container || !selection || selection.isCollapsed || selection.rangeCount === 0) return false;
     return container.contains(selection.anchorNode) || container.contains(selection.focusNode);
   }, [containerRef]);
-  const selecting = useSyncExternalStore(subscribe, getSnapshot, () => false);
+  const selecting = useSyncExternalStore(subscribe, getSnapshot, () => false) || force;
 
   const painted = useRef(value);
   const [held, setHeld] = useState<{ value: T } | null>(null);

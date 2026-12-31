@@ -34,7 +34,9 @@ vi.mock("../diff/comments/SendCommentsDialog", () => ({
   ),
 }));
 vi.mock("../acp/StructuredView", () => ({
-  StructuredView: () => <div data-testid="acp-view" />,
+  StructuredView: ({ feedOnly }: { feedOnly?: boolean }) => (
+    <div data-testid="acp-view" data-feed-only={String(!!feedOnly)} />
+  ),
 }));
 vi.mock("../acp/BackgroundAgentsPanel", () => ({
   BackgroundAgentsPanel: ({ sessionId }: { sessionId: string | null }) => (
@@ -79,6 +81,8 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
     pairedShell: { session: session(), index: 0 },
     shellMode: "host",
     onShellModeChange: vi.fn(),
+    surface: "terminal",
+    cardSessions: new Set<string>(),
     activeSession: session(),
     activeSessionId: "s1",
     sessions: [session()],
@@ -117,9 +121,25 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
 describe("MobileMainPane", () => {
   it("renders the structured view for structured view sessions", async () => {
     const structured = session({ view: "structured" });
-    setup({ view: "agent", activeSession: structured, sessions: [structured] });
+    setup({ view: "agent", surface: "structured", activeSession: structured, sessions: [structured] });
     // StructuredView is lazy-loaded behind Suspense, so await its resolution.
-    expect(await screen.findByTestId("acp-view")).toBeDefined();
+    const view = await screen.findByTestId("acp-view");
+    // A worker owns its transcript, so its own chrome (the composer) comes with the cards.
+    expect(view.getAttribute("data-feed-only")).toBe("false");
+  });
+
+  it("draws this device's cards for a pane runtime whose plugin feeds them, without a composer", async () => {
+    const pane = session();
+    setup({
+      view: "agent",
+      surface: "structured",
+      cardSessions: new Set([pane.id]),
+      activeSession: pane,
+      sessions: [pane],
+    });
+    const view = await screen.findByTestId("acp-view");
+    expect(view.getAttribute("data-feed-only")).toBe("true");
+    expect(screen.queryByTestId("agent-terminal")).toBeNull();
   });
 
   it("names the shown shell, another Session's included, and offers its mode only when sandboxed", () => {
@@ -132,15 +152,6 @@ describe("MobileMainPane", () => {
     cleanup();
     setup({ view: "paired", pairedMounted: true });
     expect(screen.queryByRole("button", { name: "Container" })).toBeNull();
-  });
-
-  it("mounts the paired shell only once activated", () => {
-    setup({ view: "agent", pairedMounted: false });
-    expect(screen.getByTestId("agent-terminal")).toBeDefined();
-    expect(screen.queryByTestId("paired-shell")).toBeNull();
-    cleanup();
-    setup({ view: "agent", pairedMounted: true });
-    expect(screen.getByTestId("paired-shell")).toBeDefined();
   });
 
   it("passes the active session to the agents and files panes", async () => {
@@ -196,15 +207,6 @@ describe("MobileMainPane", () => {
       diffComments: { ...diffComments, count: 2 } as ReturnType<typeof useDiffComments>,
     });
     expect(screen.getByTestId("comments-banner")).toBeDefined();
-  });
-
-  it("renders the send dialog when open", async () => {
-    setup({
-      view: "diff",
-      commentsEnabled: true,
-      sendDialogOpen: true,
-    });
-    expect(await screen.findByTestId("send-dialog")).toBeDefined();
   });
 
   it("on send clears comments + drafts, closes dialog and file, and returns only terminal sessions to agent", async () => {

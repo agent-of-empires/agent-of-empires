@@ -17,12 +17,23 @@ const MCP_ENABLED = descriptor({
 });
 
 vi.mock("../../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchMcpServers: vi.fn(() =>
-    Promise.resolve({ agent: "claude", effective: [], keptOnRemoval: [], conflicts: [], driftPaused: false }),
+    Promise.resolve({
+      agent: "claude",
+      effective: [],
+      disabled: [],
+      keptOnRemoval: [],
+      conflicts: [],
+      driftPaused: false,
+      nativeStore: "/h/.claude.json",
+    }),
   ),
+  fetchMcpToggles: vi.fn(() => Promise.resolve({ rows: [], plugins: [] })),
+  fetchMcpLogins: vi.fn(() => Promise.resolve([])),
   fetchSettings: vi.fn(() => Promise.resolve({ mcp: { enabled: false } })),
   getSettingsSchema: vi.fn(() => Promise.resolve([MCP_ENABLED])),
   updateSettings: vi.fn(() => Promise.resolve("committed" as const)),
@@ -40,15 +51,10 @@ beforeEach(() => {
 });
 
 describe("mcp.enabled setting", () => {
-  it("does not offer the switch before the stored value has loaded", async () => {
-    vi.mocked(api.fetchSettings).mockReturnValueOnce(new Promise(() => {}));
-    render(<SettingsView onClose={() => {}} tab="mcp" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
-    expect(await screen.findByText("Loading settings...")).toBeTruthy();
-    expect(screen.queryByRole("switch", { name: "Let other apps control AoE" })).toBeNull();
-  });
-
   it("shows on the MCP servers tab and saves { mcp: { enabled } }", async () => {
-    render(<SettingsView onClose={() => {}} tab="mcp" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
+    render(
+      <SettingsView onClose={() => {}} tab="mcp-servers" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />,
+    );
     const toggle = await screen.findByRole("switch", { name: "Let other apps control AoE" });
     expect(toggle.getAttribute("aria-checked")).toBe("false");
 

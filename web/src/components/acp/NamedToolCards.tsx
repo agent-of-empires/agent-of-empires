@@ -18,6 +18,8 @@ import {
   Sparkles,
   Square,
   Workflow,
+  Wrench,
+  type LucideIcon,
 } from "lucide-react";
 
 import { useSkillIndex } from "../../hooks/useSkillIndex";
@@ -28,12 +30,14 @@ import { diffPair } from "../../lib/diffPair";
 import { humanizeServer, humanizeVerb } from "../../lib/mcpClassify";
 import { cleanRecalledMemory, parseMemoryFrontmatter, type MemoryHit } from "../../lib/memoryClassify";
 import { badgeLabel, badgeTone, resolveSkillSource } from "../../lib/skillProvenance";
+import { AOE_MCP_SERVER, aoeSessionIds } from "../../lib/aoeTools";
 import { StringDiff } from "../diff/StringDiff";
+import { SessionLink } from "../SessionLink";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   isActiveAgent,
   useBackgroundAgentsFor,
-  useBackgroundTaskIds,
+  useBackgroundTasksContext,
   useOpenBackgroundAgentsPane,
   useWorkflowRun,
   workflowPhases,
@@ -44,19 +48,18 @@ import {
   CardChrome,
   HighlightedBlock,
   RawBlock,
-  formatDurationSeconds,
   isAcpBookkeepingKey,
   statusFor,
-  useInputJson,
   useToolArgs,
   useToolCardExpansion,
   type ToolCardProps,
 } from "./ToolCardChrome";
 import { ToolErrorBody } from "./ToolErrorBody";
+import { ToolInputBlock, ToolOutputBlock } from "./ToolPayload";
 import { BUTTON_INLINE } from "../../lib/surfaces";
 
 const ICON = "h-3.5 w-3.5";
-const TABULAR_META = "hidden md:inline text-[11px] text-text-dim tabular-nums";
+const TABULAR_META = "hidden md:inline text-[11px] md:text-meta text-text-dim tabular-nums";
 
 const hasUserArgs = (args: Record<string, unknown> | null) =>
   Boolean(args && Object.keys(args).filter((k) => !isAcpBookkeepingKey(k)).length > 0);
@@ -69,18 +72,21 @@ function ArgsCard({
   label,
   primary,
   meta,
+  subBody,
   outputMaxLines,
+  proseOutput = false,
 }: ToolCardProps & {
   icon: React.ReactNode;
   label: string;
   primary: React.ReactNode;
   meta?: React.ReactNode;
+  subBody?: React.ReactNode;
   outputMaxLines: number;
+  proseOutput?: boolean;
 }) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
-  const inputJson = useInputJson(tool, args);
   const output = result?.text ?? "";
   const hasBody = Boolean((args && Object.keys(args).length > 0) || output);
   return (
@@ -92,13 +98,14 @@ function ArgsCard({
       label={label}
       primary={primary}
       meta={meta}
+      subBody={subBody}
       expanded={open}
       onToggle={status === "err" || hasBody ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {hasUserArgs(args) && <RawBlock label="input" text={inputJson} />}
+          {hasUserArgs(args) && <ToolInputBlock rawText={tool.args_preview} />}
           {output && status !== "err" && (
-            <HighlightedBlock text={output} language="markdown" maxLines={outputMaxLines} />
+            <ToolOutputBlock text={output} maxLines={outputMaxLines} prose={proseOutput} />
           )}
         </ToolErrorBody>
       }
@@ -116,6 +123,10 @@ export function McpToolCard({ tool, result, server, verb }: ToolCardProps & { se
     }
     return null;
   }, [args]);
+  const sessionIds = useMemo(
+    () => (server === AOE_MCP_SERVER ? aoeSessionIds(args, result?.text) : []),
+    [server, args, result?.text],
+  );
   return (
     <ArgsCard
       tool={tool}
@@ -127,6 +138,19 @@ export function McpToolCard({ tool, result, server, verb }: ToolCardProps & { se
           {humanizeVerb(verb)}
           {argPreview && <span className="ml-2 text-text-dim">· {argPreview}</span>}
         </>
+      }
+      subBody={
+        sessionIds.length > 0 && (
+          <div className="px-3 pb-1.5 text-meta text-text-secondary" data-testid="aoe-tool-session-links">
+            {"→ "}
+            {sessionIds.map((id, i) => (
+              <span key={id}>
+                {i > 0 && ", "}
+                <SessionLink sessionId={id} />
+              </span>
+            ))}
+          </div>
+        )
       }
       outputMaxLines={24}
     />
@@ -158,12 +182,16 @@ export function SkillToolCard({ tool, result, skillName }: ToolCardProps & { ski
       primary={skillName}
       meta={skillSource && <ProvenanceBadge label={badgeLabel(skillSource)} tone={badgeTone(skillSource)} />}
       outputMaxLines={16}
+      proseOutput
     />
   );
 }
 
+/** A `workflow` presentation role marks the tool; otherwise the profile's workflow names match. */
 export function classifyWorkflow(tool: ToolCall, profile: AgentProfile): boolean {
   if (tool.kind !== "other") return false;
+  const role = tool.tool_presentation?.role;
+  if (role) return role === "workflow";
   const args = parseJsonObject(tool.args_preview);
   // A permission start can retitle the call; the wire name survives.
   const title = (
@@ -192,7 +220,7 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
   const openPane = useOpenBackgroundAgentsPane();
   const args = useToolArgs(tool);
   const script = pickStr(args, "script");
-  const live = workflowRunning(run, useBackgroundTaskIds(), agents);
+  const live = workflowRunning(run, useBackgroundTasksContext(), agents);
   const running = agents.filter(isActiveAgent).length;
   const status = callStatus === "ok" && live ? "running" : callStatus;
   const [open, setOpen] = useToolCardExpansion(status);
@@ -216,10 +244,12 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={callStatus} errorText={result?.text}>
           {run?.summary && (
-            <p className="border-t border-surface-800 px-3 py-2 text-xs text-text-secondary">{run.summary}</p>
+            <p className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta text-text-secondary">
+              {run.summary}
+            </p>
           )}
           {agents.length > 0 && (
-            <div className="border-t border-surface-800 px-3 py-2 text-xs">
+            <div className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta">
               {workflowPhases(agents).map(({ phase, agents: phaseAgents }) => {
                 const active = phaseAgents.filter(isActiveAgent).length;
                 return (
@@ -240,6 +270,13 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
             </div>
           )}
           {script && <RawBlock label="input" text={script} />}
+          {/* A role-marked tool may carry no script or run: keep its payload visible. */}
+          {!script && !run && agents.length === 0 && (
+            <>
+              {tool.args_preview.trim() !== "" && <ToolInputBlock rawText={tool.args_preview} />}
+              {result?.text && callStatus !== "err" && <ToolOutputBlock text={result.text} />}
+            </>
+          )}
         </ToolErrorBody>
       }
     />
@@ -287,11 +324,11 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
       }
       meta={
         showDiff && status !== "err" ? (
-          <span className="hidden md:inline text-[11px]">
+          <span className="hidden md:inline text-[11px] md:text-meta">
             <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
           </span>
         ) : (
-          parsed?.type && <span className="hidden md:inline text-[11px] text-text-dim">{parsed.type}</span>
+          parsed?.type && <span className="hidden md:inline md:text-meta text-text-secondary">{parsed.type}</span>
         )
       }
       expanded={open}
@@ -305,7 +342,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
           ) : hasBody && parsed && status !== "err" ? (
             <div className="border-t border-surface-800 bg-surface-950">
               {(parsed.name || parsed.description || parsed.type) && (
-                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 px-3 py-2 text-[11px]">
+                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 px-3 py-2 text-[11px] md:text-meta">
                   {FRONTMATTER_FIELDS.map(
                     (field) => parsed[field] && <FrontmatterRow key={field} field={field} value={parsed[field]} />,
                   )}
@@ -323,7 +360,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
 function FrontmatterRow({ field, value }: { field: string; value: string }) {
   return (
     <>
-      <dt className="text-text-dim">{field}</dt>
+      <dt className="text-text-secondary">{field}</dt>
       <dd className="text-text-secondary">{value}</dd>
     </>
   );
@@ -369,14 +406,17 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
               {isSynthesize ? (
                 <div
                   data-testid="memory-recall-synthesized"
-                  className="acp-markdown break-words text-[11px] text-text-secondary"
+                  className="acp-markdown break-words text-[11px] md:text-meta text-text-secondary"
                 >
                   <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
                     {synthesized}
                   </ReactMarkdown>
                 </div>
               ) : (
-                <ul data-testid="memory-recall-paths" className="space-y-0.5 text-[11px] text-text-secondary">
+                <ul
+                  data-testid="memory-recall-paths"
+                  className="space-y-0.5 text-[11px] md:text-meta text-text-secondary"
+                >
                   {paths.map((p) => (
                     <li key={p} className="break-all font-mono">
                       {p}
@@ -392,142 +432,53 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
   );
 }
 
-type Args = Record<string, unknown> | null;
-interface SpecialHeader {
-  icon: React.ReactNode;
-  label: string;
-  primary: React.ReactNode;
-  meta?: React.ReactNode;
-}
-
-const numberArg = (raw: unknown) => (typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN);
-const mono = (text: string | null, fallback: string) => (text ? <span className="font-mono">{text}</span> : fallback);
-
-function withReason(main: React.ReactNode, reason: string | null) {
-  return (
-    <span>
-      {main}
-      {reason ? <span className="text-text-dim">: {reason}</span> : null}
-    </span>
-  );
-}
-
-/** Claude scheduling and agent-runtime tools, name-matched because the adapter
- *  sends them as `kind: "other"`. Titles map to header builders. */
-const SPECIAL_TOOLS = {
-  ScheduleWakeup: (tool: ToolCall, args: Args): SpecialHeader => {
-    const delaySeconds = numberArg(args ? args["delaySeconds"] : undefined);
-    const started = Date.parse(tool.started_at);
-    const wakeAt =
-      Number.isFinite(started) && Number.isFinite(delaySeconds) ? new Date(started + delaySeconds * 1000) : null;
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return {
-      icon: <Clock className={ICON} />,
-      label: "scheduled wakeup",
-      primary: withReason(
-        Number.isFinite(delaySeconds) ? `in ${formatDurationSeconds(delaySeconds)}` : "scheduled",
-        pickStr(args, "reason"),
-      ),
-      meta: wakeAt && (
-        <span className={TABULAR_META}>
-          wakes at {pad(wakeAt.getHours())}:{pad(wakeAt.getMinutes())}
-        </span>
-      ),
-    };
-  },
-  CronCreate: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <CalendarPlus className={ICON} />,
-    label: "cron schedule created",
-    primary: withReason(
-      mono(pickStr(args, "schedule", "cron", "expression"), "schedule created"),
-      pickStr(args, "reason"),
-    ),
-  }),
-  CronList: (): SpecialHeader => ({
-    icon: <Calendar className={ICON} />,
-    label: "cron schedules",
-    primary: "list active schedules",
-  }),
-  CronDelete: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <CalendarX className={ICON} />,
-    label: "cron schedule deleted",
-    primary: mono(pickStr(args, "id", "name"), "deleted"),
-  }),
-  ToolSearch: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <Search className={ICON} />,
-    label: "tool search",
-    primary: mono(pickStr(args, "query"), "search tools"),
-  }),
-  Monitor: (_tool: ToolCall, args: Args): SpecialHeader => {
-    const description = pickStr(args, "description");
-    const timeoutMs = numberArg(args ? args["timeout_ms"] : undefined);
-    const chip =
-      (args ? args["persistent"] : undefined) === true
-        ? "persistent"
-        : Number.isFinite(timeoutMs)
-          ? formatDurationSeconds(timeoutMs / 1000)
-          : null;
-    return {
-      icon: <Activity className={ICON} />,
-      label: "monitor",
-      primary: description ? <span>{description}</span> : "background watch",
-      meta: chip && <span className={TABULAR_META}>{chip}</span>,
-    };
-  },
-  TaskStop: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <Square className={ICON} />,
-    label: "task stop",
-    primary: mono(pickStr(args, "task_id", "shell_id"), "stop task"),
-  }),
-  SendMessage: (_tool: ToolCall, args: Args): SpecialHeader => ({
-    icon: <Send className={ICON} />,
-    label: "send message",
-    primary: withReason(mono(pickStr(args, "to"), "agent"), pickStr(args, "summary")),
-  }),
+const PRESENTATION_ICONS: Record<string, LucideIcon> = {
+  activity: Activity,
+  brain: Brain,
+  calendar: Calendar,
+  "calendar-plus": CalendarPlus,
+  "calendar-x": CalendarX,
+  clock: Clock,
+  plug: Plug,
+  search: Search,
+  send: Send,
+  sparkles: Sparkles,
+  square: Square,
+  workflow: Workflow,
 };
 
-export type SpecialToolName = keyof typeof SPECIAL_TOOLS;
-
-export const SCHEDULE_TOOLS: readonly SpecialToolName[] = ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"];
-export const HARNESS_TOOLS: readonly SpecialToolName[] = ["ToolSearch", "Monitor", "TaskStop", "SendMessage"];
-
-/** The `family` tool this call is, when its title is also in the profile's `allowed` list. */
-export function classifySpecialTool(
-  tool: ToolCall,
-  allowed: readonly string[],
-  family: readonly SpecialToolName[],
-): SpecialToolName | null {
-  if (tool.kind !== "other") return null;
-  const title = (pickStr(parseJsonObject(tool.args_preview), "_aoe_title") ?? tool.name ?? "").trim();
-  return allowed.includes(title) && family.includes(title as SpecialToolName) ? (title as SpecialToolName) : null;
-}
-
-export function SpecialToolCard({ tool, result, name }: ToolCardProps & { name: SpecialToolName }) {
+/** A generic header the agent or its profile described, for tools no dedicated card covers. */
+export function PresentedToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
   const output = result?.text ?? "";
-  // A wakeup's `prompt` is a loop sentinel or a repeat of the user's input.
-  const omit = name === "ScheduleWakeup" ? "prompt" : undefined;
-  const inputJson = useInputJson(tool, args, omit);
+  const { icon, label, primary, chips, omit_args: omit } = tool.tool_presentation ?? {};
+  const Icon = (icon && Object.hasOwn(PRESENTATION_ICONS, icon) ? PRESENTATION_ICONS[icon] : undefined) ?? Wrench;
   const hasRawInput = args
-    ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && k !== omit)
+    ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !omit?.includes(k))
     : Boolean(tool.args_preview);
-  const header = SPECIAL_TOOLS[name](tool, args);
   const hasBody = hasRawInput || Boolean(output) || status === "err";
 
   return (
     <CardChrome
       status={status}
-      {...header}
+      icon={<Icon className={ICON} />}
+      label={label ?? tool.name}
+      primary={primary}
+      meta={chips?.map((chip, i) => (
+        <span key={`${i}-${chip}`} className={TABULAR_META}>
+          {chip}
+        </span>
+      ))}
       expanded={open}
       onToggle={hasBody ? () => setOpen((v) => !v) : undefined}
       startedAt={tool.started_at}
       endedAt={result?.at}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {hasRawInput && <RawBlock label="input" text={inputJson} />}
-          {output && status !== "err" && <RawBlock label="output" text={output} />}
+          {hasRawInput && <ToolInputBlock rawText={tool.args_preview} omit={omit} />}
+          {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }
     />

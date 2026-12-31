@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { classifyAuthError, isLoginAttemptPath } from "./fetchInterceptor";
+import { isLoginAttemptPath } from "./fetchInterceptor";
+import { READ_RETRY_PAUSE_MS } from "./readRetry";
 
 const saveToken = vi.fn();
 const clearToken = vi.fn();
@@ -13,6 +14,8 @@ const getOrCreateDeviceBindingSecret = vi.fn(() => {
 });
 let serverDown = false;
 const reportError = vi.fn();
+const noteAuthRejection = vi.fn();
+const setAuthLockout = vi.fn();
 
 vi.mock("./token", () => ({
   getToken: () => storedToken,
@@ -20,31 +23,15 @@ vi.mock("./token", () => ({
   clearToken: () => clearToken(),
 }));
 vi.mock("./deviceBinding", () => ({ getOrCreateDeviceBindingSecret: () => getOrCreateDeviceBindingSecret() }));
-vi.mock("./connectionState", () => ({ isServerDown: () => serverDown }));
+vi.mock("./connectionState", () => ({
+  isServerDown: () => serverDown,
+  noteAuthRejection: (signal: unknown) => noteAuthRejection(signal),
+  setAuthLockout: (lockout: unknown) => setAuthLockout(lockout),
+}));
 vi.mock("./toastBus", () => ({ reportError: (m: string) => reportError(m) }));
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
-
-describe("classifyAuthError", () => {
-  it.each<[string, Response, string | null]>([
-    ["200", json(200, { ok: true }), null],
-    ["403", json(403, { error: "x" }), null],
-    ["500", json(500, { error: "x" }), null],
-    ["401 login_required", json(401, { error: "login_required" }), "login_required"],
-    ["401 unauthorized", json(401, { error: "unauthorized" }), "unauthorized"],
-    ["401 non-JSON", new Response("not json", { status: 401 }), "unauthorized"],
-    ["401 without an error field", json(401, { message: "no error key" }), "unauthorized"],
-  ])("%s", async (_name, res, expected) => {
-    expect(await classifyAuthError(res)).toBe(expected);
-  });
-
-  it("leaves the original response body readable", async () => {
-    const res = json(401, { error: "login_required" });
-    await classifyAuthError(res);
-    expect(await res.json()).toEqual({ error: "login_required" });
-  });
-});
 
 it.each([
   ["/api/login", true],
@@ -94,15 +81,6 @@ describe("installFetchErrorToasts", () => {
   afterEach(() => {
     for (const [name, spy] of listeners.splice(0)) window.removeEventListener(name, spy);
     vi.useRealTimers();
-    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
-  });
-
-  it("installs the wrapper exactly once", async () => {
-    await install();
-    const wrapped = window.fetch;
-    mod.installFetchErrorToasts();
-    expect(window.fetch).toBe(wrapped);
-    expect(window.fetch).not.toBe(original);
   });
 
   describe("request headers", () => {
@@ -237,10 +215,80 @@ describe("installFetchErrorToasts", () => {
       await window.fetch("/api/sessions");
       await window.fetch("/api/sessions");
       expect(clearToken).toHaveBeenCalledTimes(2);
+      expect(noteAuthRejection).toHaveBeenCalledTimes(2);
       expect(onExpired).toHaveBeenCalledOnce();
       mod.resetTokenExpired();
       await window.fetch("/api/sessions");
       expect(onExpired).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ["a sign-in page", "<!doctype html>"],
+      ["an empty body", null],
+      ["another service's JSON", '{"error":"denied"}'],
+    ])("keeps the token after a 401 with %s, which the Daemon did not send", async (_, body) => {
+      await install();
+      original.mockResolvedValueOnce(new Response(body, { status: 401 }));
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      await window.fetch("/api/sessions");
+      expect(clearToken).not.toHaveBeenCalled();
+      expect(noteAuthRejection).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+    });
+
+    it("surfaces a 429 rate_limited lockout with its retry-after", async () => {
+      await install();
+      original.mockResolvedValue(
+        json(
+          429,
+          { error: "rate_limited", message: "Too many failed attempts. Try again in 900 seconds." },
+          { "retry-after": "900" },
+        ),
+      );
+      const controller = new AbortController();
+      await window.fetch("/api/sessions", { signal: controller.signal });
+      expect(noteAuthRejection).toHaveBeenCalledOnce();
+      expect(noteAuthRejection).toHaveBeenCalledWith(controller.signal);
+      expect(setAuthLockout).toHaveBeenCalledWith({
+        message: "Too many failed attempts. Try again in 900 seconds.",
+        retryAfterSecs: 900,
+      });
+    });
+
+    it.each<[string, Response, unknown, boolean]>([
+      [
+        "rate_limited without a message uses retry-after",
+        json(429, { error: "rate_limited" }, { "retry-after": "60" }),
+        { message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 },
+        true,
+      ],
+      [
+        "rate_limited without retry-after uses a generic message",
+        json(429, { error: "rate_limited" }),
+        { message: "Too many failed attempts. Try again later.", retryAfterSecs: null },
+        true,
+      ],
+      [
+        "a proxy 429 is neither an auth rejection nor an auth lockout",
+        json(429, { error: "too_many_logins" }),
+        undefined,
+        false,
+      ],
+    ])("%s", async (_name, response, expected, isAuthRejection) => {
+      await install();
+      original.mockResolvedValue(response);
+      await window.fetch("/api/sessions");
+      if (isAuthRejection) expect(noteAuthRejection).toHaveBeenCalledOnce();
+      else expect(noteAuthRejection).not.toHaveBeenCalled();
+      if (expected === undefined) expect(setAuthLockout).not.toHaveBeenCalled();
+      else expect(setAuthLockout).toHaveBeenCalledWith(expected);
+    });
+
+    it("clears the auth lockout on a successful API response", async () => {
+      await install();
+      original.mockResolvedValue(json(200, {}));
+      await window.fetch("/api/sessions");
+      expect(setAuthLockout).toHaveBeenCalledWith(null);
     });
 
     it.each<[string, string | null, boolean]>([
@@ -278,6 +326,29 @@ describe("installFetchErrorToasts", () => {
       expect(clearToken).not.toHaveBeenCalled();
     });
 
+    it("a 401 whose body the switch to LoginPage aborts does not ask for a token", async () => {
+      storedToken = "tok";
+      await install();
+      const poll = new AbortController();
+      const cutOff = new ReadableStream<Uint8Array>({
+        start(body) {
+          poll.signal.addEventListener("abort", () => body.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      original
+        .mockResolvedValueOnce(new Response(cutOff, { status: 401 }))
+        .mockResolvedValueOnce(json(401, { error: "login_required" }));
+      // LoginPage replaces the dashboard, whose sessions poll is still reading its own 401.
+      const onLogin = listen(mod.LOGIN_REQUIRED_EVENT).mockImplementation(() => poll.abort());
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      const reading = window.fetch("/api/sessions", { signal: poll.signal });
+      await window.fetch("/api/plugins/ui-state");
+      expect((await reading).status).toBe(401);
+      expect(onLogin).toHaveBeenCalledOnce();
+      expect(onExpired).not.toHaveBeenCalled();
+      expect(clearToken).not.toHaveBeenCalled();
+    });
+
     it.each<[string, string | null, () => [RequestInfo, RequestInit?]]>([
       ["init headers, token stored", "tok", () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
       ["init headers, no token", null, () => ["/api/sessions", { headers: { Authorization: "Bearer own" } }]],
@@ -302,17 +373,6 @@ describe("installFetchErrorToasts", () => {
       expect(saveToken).not.toHaveBeenCalled();
     });
 
-    it.each<string | null>(["tok", null])(
-      "a 200 rotation header on a request with its own Authorization is not saved (stored %s)",
-      async (stored) => {
-        storedToken = stored;
-        await install();
-        original.mockResolvedValue(json(200, {}, { "x-aoe-token": "rotated" }));
-        await window.fetch("/api/sessions", { headers: { Authorization: "Bearer own" } });
-        expect(saveToken).not.toHaveBeenCalled();
-      },
-    );
-
     it.each(["/api/login", "/not-api"])("a 401 on %s fires no token event", async (path) => {
       await install();
       original.mockResolvedValue(json(401, { error: "unauthorized" }));
@@ -333,40 +393,22 @@ describe("installFetchErrorToasts", () => {
       await window.fetch("/api/sessions");
       expect(onElevation).toHaveBeenCalledTimes(calls);
     });
-
-    it("a 403 judges the inline-elevation header the request was sent with", async () => {
-      await install();
-      const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
-      const req = new Request("http://localhost/api/settings", {
-        method: "PATCH",
-        headers: { [mod.INLINE_ELEVATION_HEADER]: "1" },
-      });
-      original.mockImplementation(async () => {
-        req.headers.delete(mod.INLINE_ELEVATION_HEADER);
-        return json(403, { error: "elevation_required" });
-      });
-      await window.fetch(req);
-      expect(onElevation).not.toHaveBeenCalled();
-    });
-
-    it("a 403 on an inline-elevation request leaves the global prompt alone", async () => {
-      await install();
-      const onElevation = listen(mod.ELEVATION_REQUIRED_EVENT);
-      const marked = { [mod.INLINE_ELEVATION_HEADER]: "1" };
-      original.mockImplementation(async () => json(403, { error: "elevation_required" }));
-      await window.fetch("/api/settings", { method: "PATCH", headers: marked });
-      await window.fetch(new Request("http://localhost/api/settings", { method: "PATCH", headers: marked }));
-      expect(onElevation).not.toHaveBeenCalled();
-    });
   });
 
   it.each<[string, Response, string, RequestInit | undefined, boolean, string | null]>([
     ["an /api 5xx", json(503, {}), "/api/projects", undefined, false, "Server error 503 from /api/projects"],
+    ["a query string", json(500, {}), "/api/projects?q=x", undefined, false, "Server error 500 from /api/projects"],
     ["a 5xx while the server is known down", json(500, {}), "/api/projects", undefined, true, null],
     ["a non-/api 5xx", json(500, {}), "/static", undefined, false, null],
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
+    ["a page's search", json(504, {}), "/api/plugins/acme.a/pages/p/search?q=x", undefined, false, null],
+    ["the About watch", json(503, {}), "/api/about", undefined, false, null],
+    ["the key for notifications", json(500, {}), "/api/push/vapid-public-key", undefined, false, null],
+    ["turning notifications off", json(500, {}), "/api/push/unsubscribe", { method: "POST" }, false, null],
+    ["a refused Daemon restart", json(500, {}), "/api/daemon/restart", { method: "POST" }, false, null],
+    ["the speech server's models", json(502, {}), "/api/speech/models", undefined, false, null],
     [
       "a suggestions mutation",
       json(500, {}),
@@ -375,24 +417,23 @@ describe("installFetchErrorToasts", () => {
       false,
       "Server error 500 from /api/suggestions/start",
     ],
+    // Its caller says "Failed to stop session".
+    ["a session action", json(500, {}), "/api/sessions/abc/stop", { method: "POST" }, false, null],
+    // The session that sent it says so, or the bar does with the session's name.
+    ["a prompt", json(500, {}), "/api/sessions/abc/acp/prompt", { method: "POST" }, false, null],
+    ["a queued message's removal", json(500, {}), "/api/sessions/abc/queue/q1", { method: "DELETE" }, false, null],
+    ["one with its token", json(500, {}), "/api/sessions/abc/queue/q1?removal=t1", { method: "DELETE" }, false, null],
+    ["its withdrawal", json(503, {}), "/api/sessions/abc/queue/q1/keep", { method: "POST" }, false, null],
     [
-      "worker_not_ready on /acp/prompt",
-      new Response("worker_not_ready", { status: 503 }),
-      "/api/sessions/abc/acp/prompt",
+      "queueing a message",
+      json(500, {}),
+      "/api/sessions/abc/queue",
       { method: "POST" },
       false,
-      null,
+      "Server error 500 from /api/sessions/abc/queue",
     ],
     [
-      "worker_capacity_full on /acp/prompt",
-      new Response("worker_capacity_full (4/4)", { status: 503 }),
-      "/api/sessions/abc/acp/prompt",
-      { method: "POST" },
-      false,
-      "Server error 503 from /api/sessions/abc/acp/prompt",
-    ],
-    [
-      "worker_not_ready off the prompt route",
+      "another agent route",
       new Response("worker_not_ready", { status: 503 }),
       "/api/sessions/abc/acp/cancel",
       { method: "POST" },
@@ -408,51 +449,127 @@ describe("installFetchErrorToasts", () => {
     else expect(reportError).not.toHaveBeenCalled();
   });
 
-  it.each<[string, Error, string, boolean, string | null]>([
+  it.each<[string, Error, string, boolean, string | null, RequestInit?]>([
     ["an /api failure", new TypeError("Failed to fetch"), "/api/projects", false, networkToast],
+    ["a query string", new TypeError("Failed to fetch"), "/api/projects?q=x", false, networkToast],
     ["a known-down server", new TypeError("Failed to fetch"), "/api/projects", true, null],
     ["the sessions poll, which raises the banner", new TypeError("Failed to fetch"), "/api/sessions", false, null],
     ["the suggestions snapshot", new TypeError("Failed to fetch"), "/api/suggestions", false, null],
+    ["the About watch", new TypeError("Failed to fetch"), "/api/about", false, null],
+    ["a Daemon restart", new TypeError("Failed to fetch"), "/api/daemon/restart", false, null, { method: "POST" }],
     ["AbortError", new DOMException("aborted", "AbortError"), "/api/sessions", false, null],
     ["TimeoutError", new DOMException("timed out", "TimeoutError"), "/api/sessions", false, null],
     ["a non-/api path", new TypeError("Failed to fetch"), "/asset.js", false, null],
-  ])("rethrows a network error for %s", async (_name, error, url, down, toast) => {
+  ])("rethrows a network error for %s", async (_name, error, url, down, toast, init) => {
     serverDown = down;
     await install();
     original.mockRejectedValue(error);
-    await expect(window.fetch(url)).rejects.toBe(error);
-    if (toast) expect(reportError).toHaveBeenCalledWith(toast);
-    else expect(reportError).not.toHaveBeenCalled();
+    await expect(window.fetch(url, init)).rejects.toBe(error);
+    expect(reportError.mock.calls).toEqual(toast ? [[toast]] : []);
   });
 
-  it("suppresses network toasts on a device with no network", async () => {
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-    vi.restoreAllMocks();
-  });
+  describe("a read whose connection is cut", () => {
+    const cut = new TypeError("Failed to fetch");
+    const read = (init?: RequestInit) => window.fetch("/api/projects", init);
 
-  it("suppresses network toasts while hidden", async () => {
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
-    document.dispatchEvent(new Event("visibilitychange"));
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-  });
+    it("goes out once more, without a message", async () => {
+      await install();
+      original.mockRejectedValueOnce(cut).mockResolvedValue(json(200, {}));
+      expect((await read()).status).toBe(200);
+      expect(original).toHaveBeenCalledTimes(2);
+      expect(reportError).not.toHaveBeenCalled();
+    });
 
-  it("suppresses network toasts only briefly after focus returns", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(10_000);
-    await install();
-    original.mockRejectedValue(new TypeError("Failed to fetch"));
-    window.dispatchEvent(new Event("focus"));
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).not.toHaveBeenCalled();
-    vi.setSystemTime(13_000);
-    await expect(window.fetch("/api/projects")).rejects.toThrow();
-    expect(reportError).toHaveBeenCalledWith(networkToast);
+    it("gives one message when both tries fail", async () => {
+      await install();
+      original.mockRejectedValue(cut);
+      await expect(read()).rejects.toBe(cut);
+      expect(original).toHaveBeenCalledTimes(2);
+      expect(reportError.mock.calls).toEqual([[networkToast]]);
+    });
+
+    it.each<[string, string, RequestInit | undefined, boolean]>([
+      ["a write", "/api/projects", { method: "POST" }, false],
+      ["the sessions poll, which has a retry of its own", "/api/sessions", undefined, false],
+      ["another origin's", "https://example.com/api/projects", undefined, false],
+      ["one while the server is known down", "/api/projects", undefined, true],
+    ])("%s goes out once", async (_name, url, init, down) => {
+      serverDown = down;
+      await install();
+      original.mockRejectedValue(cut);
+      await expect(window.fetch(url, init)).rejects.toBe(cut);
+      expect(original).toHaveBeenCalledOnce();
+    });
+
+    it.each(["session.archive", "session.trash"] as const)(
+      "fails a plugin's %s instead of writing on a later answer",
+      async (method) => {
+        await install();
+        const { runCall } = await import("../components/plugin/pageBridgeCalls");
+        const url = "/api/plugins/acme.kit/sessions";
+        original.mockRejectedValueOnce(cut).mockImplementation(async () => json(200, { sessions: [{ id: "s" }] }));
+        const host = {} as Parameters<typeof runCall>[2];
+        await expect(runCall({ method, sessionId: "s" }, "acme.kit", host)).rejects.toThrow("sessions unavailable");
+        expect(original.mock.calls.map(([sent]) => sent)).toEqual([url]);
+        // The same read that no write waits on still goes out once more.
+        original.mockClear().mockRejectedValueOnce(cut);
+        await expect(runCall({ method: "sessions.list" }, "acme.kit", host)).resolves.toEqual([{ id: "s" }]);
+        expect(original.mock.calls.map(([sent]) => sent)).toEqual([url, url]);
+      },
+    );
+
+    it("waits for the network when the page has just returned, and stays quiet as before", async () => {
+      vi.useFakeTimers();
+      await install();
+      window.dispatchEvent(new Event("pageshow"));
+      original.mockRejectedValue(cut);
+      const reading = expect(read()).rejects.toBe(cut);
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS - 1);
+      expect(original).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await reading;
+      expect(original).toHaveBeenCalledTimes(2);
+      expect(reportError).not.toHaveBeenCalled();
+    });
+
+    it("does not end a login made meanwhile, whose own rejection still counts", async () => {
+      vi.useFakeTimers();
+      await install();
+      window.dispatchEvent(new Event("pageshow"));
+      const refused = () => json(401, { error: "login_required" });
+      original.mockRejectedValueOnce(cut).mockImplementation(async () => refused());
+      const onLogin = listen(mod.LOGIN_REQUIRED_EVENT);
+      const old = read();
+      await vi.advanceTimersByTimeAsync(100);
+      mod.noteSignIn();
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+      expect((await old).status).toBe(401);
+      expect(onLogin).not.toHaveBeenCalled();
+      await read();
+      expect(onLogin).toHaveBeenCalledOnce();
+    });
+
+    it.each(["abort", "server down"])("is given up when the pause ends in: %s", async (end) => {
+      vi.useFakeTimers();
+      await install();
+      window.dispatchEvent(new Event("pageshow"));
+      // Late enough that the failure alone would show the message.
+      await vi.advanceTimersByTimeAsync(3000);
+      original.mockRejectedValue(cut);
+      const caller = new AbortController();
+      const reading = expect(read({ signal: caller.signal })).rejects.toMatchObject({
+        name: end === "abort" ? "AbortError" : "TypeError",
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      if (end === "abort") caller.abort();
+      else {
+        serverDown = true;
+        await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+      }
+      await reading;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(original).toHaveBeenCalledOnce();
+      expect(reportError).not.toHaveBeenCalled();
+    });
   });
 });

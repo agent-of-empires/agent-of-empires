@@ -12,10 +12,12 @@ use crate::acp::protocol::{
     ApprovalDecisionWire, DiffCommentsPromptRequest, PromptRequest, ResolveApprovalRequest,
 };
 use crate::server::session_service::{
-    PromptTouch, QueueSender, SendTurnError, SendTurnRequest, SessionCaller,
+    PromptAdmission, PromptTouch, QueueAdmission, QueueSender, SendTurnError, SendTurnRequest,
+    SessionCaller, SubmissionHold,
 };
 
 use super::*;
+use crate::server::api::queue::validate_new_prompt_id;
 use crate::server::api::sessions::cityhall_block_non_structured;
 
 /// A cancel that waited this long on the submission guard is logged.
@@ -37,21 +39,37 @@ pub struct PromptDispatchResponse {
     pub seq: Option<u64>,
 }
 
-/// Transient resume failures are 503; typed channel refusal is not queue permission.
-fn resume_failed_response(err: &SupervisorError) -> Response {
-    if matches!(
-        err,
-        SupervisorError::Acp(AcpError::ConnectionUnavailable(_))
-    ) {
-        return supervisor_error_response("worker unavailable", err);
-    }
-    let body = match err {
-        SupervisorError::CapacityFull { current, limit } => {
-            format!("worker_capacity_full ({current}/{limit})")
-        }
-        e => format!("worker_not_ready: {e}"),
+fn prompt_connection_unavailable(
+    unavailability: crate::acp::state::AcpConnectionUnavailability,
+    from_queue: bool,
+) -> Response {
+    let message = if from_queue {
+        "The connection to the agent is unavailable. Your message is still queued."
+    } else {
+        "The connection to the agent is unavailable. Your message was not sent. Send it again when the agent is ready."
     };
-    (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
+    connection_unavailable_response(unavailability, message)
+}
+
+/// Transient resume failures are 503; typed admission refusals are not queue permission.
+fn resume_failed_response(err: &SupervisorError, from_queue: bool) -> Response {
+    match err {
+        SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability)) => {
+            prompt_connection_unavailable(*unavailability, from_queue)
+        }
+        SupervisorError::ControlStateUnavailable
+        | SupervisorError::Acp(AcpError::Establishment(_))
+        | SupervisorError::Establishment(_)
+        | SupervisorError::SandboxRequired(_) => {
+            supervisor_error_response("worker unavailable", err)
+        }
+        SupervisorError::CapacityFull { current, limit } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("worker_capacity_full ({current}/{limit})"),
+        )
+            .into_response(),
+        e => worker_not_ready_response(format!("worker_not_ready: {e}")),
+    }
 }
 
 /// A newer stop refused the start this prompt asked for. Unlike `worker_not_ready` it is
@@ -66,11 +84,16 @@ fn stop_fenced_refused() -> Response {
 }
 
 fn worker_not_ready() -> Response {
-    (StatusCode::SERVICE_UNAVAILABLE, "worker_not_ready").into_response()
+    worker_not_ready_response(
+        "worker_not_ready: The agent is not ready yet. Try again in a moment.",
+    )
 }
 
 pub(super) fn control_state_unavailable() -> Response {
-    (StatusCode::SERVICE_UNAVAILABLE, "control_state_unavailable").into_response()
+    crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::AcpControlStateUnavailable,
+        "The session's current state could not be checked. Try again in a moment.",
+    )
 }
 
 /// `no_revive` refused: reviving (snoozed/idle-dormant wake, or a
@@ -161,6 +184,15 @@ pub async fn acp_prompt(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
+    let Some(guard) = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+    else {
+        return session_not_found();
+    };
+    let from_queue = req.queued_prompt_id.is_some();
+    // The router's mutation scope owns the handoff through disconnect and shutdown.
     let submission = PromptSubmission {
         text: &req.text,
         uploads: &req.attachments,
@@ -170,8 +202,16 @@ pub async fn acp_prompt(
         refuse_if_ignored: false,
         origin: super::super::prompt_origin(&headers),
     };
-    match submit_prompt(&state, &SessionCaller::User, &id, submission).await {
-        Ok(PromptSubmitted {
+    match submit_prompt_locked(
+        &state,
+        &SessionCaller::User,
+        &id,
+        submission,
+        Arc::new(guard),
+    )
+    .await
+    {
+        Ok(PromptSubmitted::Accepted {
             dispatch,
             queued_id,
             seq,
@@ -184,6 +224,17 @@ pub async fn acp_prompt(
             }),
         )
             .into_response(),
+        Ok(PromptSubmitted::Replayed(admission)) => {
+            let body = match admission {
+                PromptAdmission::Queued(row) => serde_json::json!({
+                    "disposition": "replayed", "outcome": "queued", "queued_id": row.id,
+                }),
+                PromptAdmission::Recorded(receipt) => serde_json::json!({
+                    "disposition": "replayed", "outcome": receipt,
+                }),
+            };
+            (StatusCode::ACCEPTED, Json(body)).into_response()
+        }
         Err(PromptSubmitError::SessionNotFound) => session_not_found(),
         Err(PromptSubmitError::RevivalRefused) => no_revive_refused(),
         Err(PromptSubmitError::WorkerNotReady) => worker_not_ready(),
@@ -192,11 +243,20 @@ pub async fn acp_prompt(
             crate::server::api::start_blocked_response(blocked)
         }
         Err(PromptSubmitError::Ignored) => ignored_refused(),
+        Err(PromptSubmitError::Sandbox(refused)) => refused.response(),
+        Err(PromptSubmitError::InvalidPromptId(message)) => {
+            (StatusCode::BAD_REQUEST, message).into_response()
+        }
         Err(PromptSubmitError::Attachments(code, msg))
         | Err(PromptSubmitError::Enqueue(code, msg)) => (code, msg).into_response(),
         Err(PromptSubmitError::StopFenced) => stop_fenced_refused(),
         Err(PromptSubmitError::QueuedPromptGone) => queued_prompt_gone(),
         Err(PromptSubmitError::QueuedPromptChanged) => queued_prompt_changed(),
+        Err(PromptSubmitError::QueueDeliveryUnknown) => (
+            StatusCode::CONFLICT,
+            "Delivery of a queued prompt is unconfirmed. Remove that row to resume the queue.",
+        )
+            .into_response(),
         Err(PromptSubmitError::QueuedAttachmentsMissing) => queued_attachments_missing(),
         Err(PromptSubmitError::LoginRequired { blocked, queued_id }) => {
             sandbox_login_required_queued(&blocked, &queued_id)
@@ -209,18 +269,18 @@ pub async fn acp_prompt(
                 unreachable!("submit_prompt keeps these prompts queued")
             }
             SendTurnError::SessionNotFound => session_not_found(),
-            SendTurnError::ResumeFailed(e) => resume_failed_response(&e),
+            SendTurnError::ResumeFailed(e) => resume_failed_response(&e, from_queue),
+            SendTurnError::Sandbox(refused) => refused.response(),
             SendTurnError::WorkerNotReady
             | SendTurnError::AgentChanged
+            | SendTurnError::ContainerMissing
             | SendTurnError::WorkerLostAfterPublish => worker_not_ready(),
             SendTurnError::ControlStateUnavailable => control_state_unavailable(),
             SendTurnError::RevivalRefused => no_revive_refused(),
             SendTurnError::Unavailable(unavailability)
-            | SendTurnError::UnavailableAfterPublish(unavailability) => (
-                StatusCode::CONFLICT,
-                Json(PromptDispatch::Unavailable { unavailability }),
-            )
-                .into_response(),
+            | SendTurnError::UnavailableAfterPublish(unavailability) => {
+                prompt_connection_unavailable(unavailability, from_queue)
+            }
             // Unreachable for a User caller.
             SendTurnError::NotOwner => {
                 (StatusCode::FORBIDDEN, "session not owned by caller").into_response()
@@ -228,6 +288,12 @@ pub async fn acp_prompt(
             SendTurnError::ModeApplication(e) => {
                 supervisor_error_response("mode application failed", &e)
             }
+            SendTurnError::PromptReceipt { .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
+            SendTurnError::Send(SupervisorError::Acp(AcpError::ConnectionUnavailable(
+                unavailability,
+            ))) => prompt_connection_unavailable(unavailability, from_queue),
             SendTurnError::Send(e) => supervisor_error_response("prompt failed", &e),
         },
     }
@@ -249,13 +315,13 @@ pub(crate) struct PromptSubmission<'a> {
 }
 
 /// What [`submit_prompt`] did with a prompt.
-pub(crate) struct PromptSubmitted {
-    pub dispatch: PromptDispatch,
-    /// The queue row holding it, when `dispatch` is `Queued`.
-    pub queued_id: Option<String>,
-    /// The seq of its `UserPromptSent` event. `None` when it was queued, or when it was
-    /// sent but the event was not persisted.
-    pub seq: Option<u64>,
+pub(crate) enum PromptSubmitted {
+    Accepted {
+        dispatch: PromptDispatch,
+        queued_id: Option<String>,
+        seq: Option<u64>,
+    },
+    Replayed(PromptAdmission),
 }
 
 /// Why [`submit_prompt`] did not deliver a prompt.
@@ -272,9 +338,12 @@ pub(crate) enum PromptSubmitError {
     AdmissionRefused(Response),
     Blocked(crate::session::StartBlocked),
     Ignored,
+    Sandbox(crate::server::session_service::SandboxRefusal),
     Attachments(StatusCode, String),
+    InvalidPromptId(String),
     QueuedPromptGone,
     QueuedPromptChanged,
+    QueueDeliveryUnknown,
     QueuedAttachmentsMissing,
     /// A foreground prompt's start was refused, or its launch cancelled after admission,
     /// because a newer stop won (409); the prompt was neither sent nor queued.
@@ -314,9 +383,48 @@ pub(crate) async fn submit_prompt(
     else {
         return Err(PromptSubmitError::SessionNotFound);
     };
-    let submission = Arc::new(submission);
-    // Validated before publishing or resuming, so a rejected prompt leaves no
-    // trace in the transcript and spawns no worker.
+    submit_prompt_locked(state, caller, id, req, Arc::new(submission)).await
+}
+
+async fn submit_prompt_locked(
+    state: &Arc<AppState>,
+    caller: &SessionCaller,
+    id: &str,
+    req: PromptSubmission<'_>,
+    submission: SubmissionHold,
+) -> Result<PromptSubmitted, PromptSubmitError> {
+    if let Some(admission) = state
+        .session_service
+        .check_prompt_retry(id, req.prompt_id.as_deref())
+        .await
+        .map_err(|_| PromptSubmitError::Turn(SendTurnError::PromptReceipt { published: false }))?
+    {
+        let promoting = req.queued_prompt_id == req.prompt_id
+            && matches!(admission, PromptAdmission::Queued(_));
+        if !promoting {
+            return Ok(PromptSubmitted::Replayed(admission));
+        }
+    }
+    let queued_row = match &req.queued_prompt_id {
+        Some(queued_id) => match state.session_service.prompt_admission(id, queued_id).await {
+            Some(PromptAdmission::Queued(row)) => Some(row),
+            Some(recorded) if req.prompt_id.is_some() => {
+                return Ok(PromptSubmitted::Replayed(recorded));
+            }
+            _ => return Err(PromptSubmitError::QueuedPromptGone),
+        },
+        None => None,
+    };
+    if queued_row.is_some() && state.session_service.queue_has_unconfirmed_prompt(id).await {
+        return Err(PromptSubmitError::QueueDeliveryUnknown);
+    }
+    if let Some(prompt_id) = &req.prompt_id {
+        if !queued_row.as_ref().is_some_and(|row| &row.id == prompt_id) {
+            validate_new_prompt_id(prompt_id).map_err(PromptSubmitError::InvalidPromptId)?;
+        }
+    }
+    // Validated before the wake, so a rejected prompt leaves no trace in the transcript,
+    // spawns no worker and moves no account.
     // A named queue row is delivered with its stored bytes, so request uploads are not read.
     let uploads: &[_] = if req.queued_prompt_id.is_some() {
         &[]
@@ -325,23 +433,6 @@ pub(crate) async fn submit_prompt(
     };
     let attachments = validate_attachments(state, id, uploads)
         .map_err(|(code, msg)| PromptSubmitError::Attachments(code, msg))?;
-    // "Send now" delivers a stored row under its stored sender. The row is only consumed
-    // once the turn is accepted, so any refusal leaves it for a retry.
-    let queued_row = match &req.queued_prompt_id {
-        Some(queued_id) => {
-            let row = state
-                .session_service
-                .queued_prompts_snapshot(id)
-                .await
-                .into_iter()
-                .find(|r| &r.id == queued_id);
-            match row {
-                Some(row) => Some(row),
-                None => return Err(PromptSubmitError::QueuedPromptGone),
-            }
-        }
-        None => None,
-    };
     if let Some(row) = &queued_row {
         if row.text != req.text {
             return Err(PromptSubmitError::QueuedPromptChanged);
@@ -397,6 +488,7 @@ pub(crate) async fn submit_prompt(
         PromptTouch::WorkerNotReady => return Err(PromptSubmitError::WorkerNotReady),
         PromptTouch::Blocked(blocked) => return Err(PromptSubmitError::Blocked(blocked)),
         PromptTouch::Ignored => return Err(PromptSubmitError::Ignored),
+        PromptTouch::Sandbox(refused) => return Err(PromptSubmitError::Sandbox(refused)),
     };
     // Decided under the guard so the decision and its dispatch are atomic
     // (#3621). The wake already cleared the dormant marker, hence the flag.
@@ -435,6 +527,17 @@ pub(crate) async fn submit_prompt(
     } else {
         dispatch
     };
+    // Sending would start a worker, and with it a new container the user has not accepted.
+    let missing_container = !state.acp_supervisor.is_running(id).await
+        && (resume_reservation.is_some() || matches!(dispatch, PromptDispatch::Sent))
+        && state.session_service.waits_on_missing_container(id).await != Some(false);
+    let dispatch = if missing_container {
+        PromptDispatch::Queued {
+            reason: QueueReason::WorkerDown,
+        }
+    } else {
+        dispatch
+    };
     // Refused before touching the pending-turn/queue state below, so a
     // rejected prompt leaves both untouched (#4081 review).
     if req.no_revive
@@ -448,10 +551,16 @@ pub(crate) async fn submit_prompt(
         return Err(PromptSubmitError::RevivalRefused);
     }
     if let PromptDispatch::Queued { reason } = dispatch {
+        if let Some(refused) = state.session_service.undeliverable_message(id).await {
+            return Err(PromptSubmitError::Sandbox(refused));
+        }
         // A fresh request supersedes pending intent only after queue admission.
         // The named row is already the parked copy; queueing again would duplicate it.
         let queued_id = if let Some(row) = &queued_row {
-            state.session_service.clear_pending_initial_turn(id).await;
+            state
+                .session_service
+                .clear_pending_turn_for_queued_dispatch(id)
+                .await;
             row.id.clone()
         } else {
             let prompt_id = req
@@ -469,7 +578,7 @@ pub(crate) async fn submit_prompt(
                     origin_plugin: origin_plugin.clone(),
                     origin_session: origin_session.clone(),
                     origin,
-                    supersede_pending_turn: true,
+                    admission: QueueAdmission::Dispatch,
                 },
             )
             .await
@@ -491,7 +600,7 @@ pub(crate) async fn submit_prompt(
                 }
             }
         };
-        if let Some(reservation) = resume_reservation {
+        if let Some(reservation) = resume_reservation.filter(|_| !missing_container) {
             if let Err(error) = crate::server::acp_reconciler::trigger_resume_background(
                 &state.session_service,
                 id,
@@ -506,7 +615,7 @@ pub(crate) async fn submit_prompt(
                     "queued intent retained; prepared wake was refused");
             }
         }
-        return Ok(PromptSubmitted {
+        return Ok(PromptSubmitted::Accepted {
             dispatch,
             queued_id: Some(queued_id),
             seq: None,
@@ -516,16 +625,24 @@ pub(crate) async fn submit_prompt(
     let attachments = match &queued_row {
         Some(row) => {
             let store = Arc::clone(&state.acp_event_store);
-            let (session_id, row_id) = (id.to_string(), row.id.clone());
-            let stored = tokio::task::spawn_blocking(move || {
-                store.load_pending_attachments_for_ref(&session_id, &row_id)
+            let (session_id, row_id, refs) =
+                (id.to_string(), row.id.clone(), row.attachments.clone());
+            match tokio::task::spawn_blocking(move || {
+                store.load_pending_attachments_for_refs(&session_id, &row_id, &refs)
             })
             .await
-            .unwrap_or_default();
-            if stored.len() != row.attachments.len() {
-                return Err(PromptSubmitError::QueuedAttachmentsMissing);
+            {
+                Ok(Ok(stored)) => stored,
+                Ok(Err(rusqlite::Error::QueryReturnedNoRows)) => {
+                    return Err(PromptSubmitError::QueuedAttachmentsMissing);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return Err(PromptSubmitError::Attachments(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Could not read the queued attachments. Retry the prompt.".into(),
+                    ));
+                }
             }
-            stored
         }
         None => attachments,
     };
@@ -603,6 +720,7 @@ pub(crate) async fn submit_prompt(
                     session: origin_session,
                     origin,
                 },
+                false,
             )
             .await?;
             return Err(PromptSubmitError::LoginRequired { blocked, queued_id });
@@ -623,9 +741,34 @@ pub(crate) async fn submit_prompt(
                     session: origin_session,
                     origin,
                 },
+                false,
             )
             .await?;
             return Err(PromptSubmitError::HookFailed { message, queued_id });
+        }
+        // The container went missing after the dispatch was chosen.
+        Err(SendTurnError::ContainerMissing) => {
+            let queued_id = keep_held_prompt(
+                state,
+                id,
+                &req,
+                queued_row,
+                &attachments,
+                QueueSender {
+                    plugin: origin_plugin,
+                    session: origin_session,
+                    origin,
+                },
+                true,
+            )
+            .await?;
+            return Ok(PromptSubmitted::Accepted {
+                dispatch: PromptDispatch::Queued {
+                    reason: QueueReason::WorkerDown,
+                },
+                queued_id: Some(queued_id),
+                seq: None,
+            });
         }
         // Admission refused the start because a newer stop won the race.
         Err(SendTurnError::ResumeFailed(SupervisorError::StopSuperseded(_))) => {
@@ -656,13 +799,7 @@ pub(crate) async fn submit_prompt(
         ?origin,
         "prompt sent"
     );
-    if let Some(row) = &queued_row {
-        state
-            .session_service
-            .take_queued_prompt(id, row.id.clone())
-            .await;
-    }
-    Ok(PromptSubmitted {
+    Ok(PromptSubmitted::Accepted {
         dispatch,
         queued_id: None,
         seq,
@@ -684,9 +821,10 @@ fn stop_moved_past(
     }
 }
 
-/// Keep a prompt the send held back (login missing, hook failed) in the queue and return
+/// Keep a prompt the send held back (login or container missing, hook failed) in the queue and return
 /// the row's id. A named "Send now" row already is the queued copy. An enqueue the queue
-/// refuses is the answer instead; the pending initial turn is kept either way.
+/// refuses is the answer instead. A fresh superseding prompt and removal of the pending
+/// continuation are committed together.
 async fn keep_held_prompt(
     state: &Arc<AppState>,
     id: &str,
@@ -694,8 +832,13 @@ async fn keep_held_prompt(
     queued_row: Option<crate::daemon::QueuedPromptEntry>,
     attachments: &[crate::acp::event_store::AttachmentBlob],
     sender: QueueSender,
+    supersede_pending_turn: bool,
 ) -> Result<String, PromptSubmitError> {
     if let Some(row) = queued_row {
+        // This named row is already queued; there is no new enqueue to commit.
+        if supersede_pending_turn {
+            state.session_service.clear_pending_initial_turn(id).await;
+        }
         return Ok(row.id);
     }
     let prompt_id = req
@@ -713,7 +856,11 @@ async fn keep_held_prompt(
             origin_plugin: sender.plugin,
             origin_session: sender.session,
             origin: sender.origin,
-            supersede_pending_turn: false,
+            admission: if supersede_pending_turn {
+                QueueAdmission::Dispatch
+            } else {
+                QueueAdmission::Deferred
+            },
         },
     )
     .await
@@ -723,7 +870,7 @@ async fn keep_held_prompt(
             tracing::warn!(
                 target: "http.api.acp",
                 session = %id,
-                "prompt held for the sandbox login but enqueue failed: {msg}"
+                "prompt held back but enqueue failed: {msg}"
             );
             Err(PromptSubmitError::Enqueue(status, msg))
         }
@@ -791,11 +938,7 @@ pub async fn acp_prompt_diff_comments(
         }
         PromptTouch::AdmissionRefused(response) => return response,
         PromptTouch::Unavailable(unavailability) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(PromptDispatch::Unavailable { unavailability }),
-            )
-                .into_response();
+            return prompt_connection_unavailable(unavailability, false);
         }
         PromptTouch::RevivalRefused => return no_revive_refused(),
         PromptTouch::WorkerNotReady => return worker_not_ready(),
@@ -804,6 +947,7 @@ pub async fn acp_prompt_diff_comments(
             return crate::server::api::start_blocked_response(blocked)
         }
         PromptTouch::Ignored => return ignored_refused(),
+        PromptTouch::Sandbox(refused) => return refused.response(),
     };
     let dispatch = state
         .session_service
@@ -813,8 +957,8 @@ pub async fn acp_prompt_diff_comments(
         Ok(dispatch) => dispatch,
         Err(_) => return control_state_unavailable(),
     };
-    if matches!(dispatch, PromptDispatch::Unavailable { .. }) {
-        return (StatusCode::CONFLICT, Json(dispatch)).into_response();
+    if let PromptDispatch::Unavailable { unavailability } = dispatch {
+        return prompt_connection_unavailable(unavailability, false);
     }
     // There is no queue row for a typed review, so refuse rather than publish
     // a card the agent would then reject as busy.
@@ -825,6 +969,9 @@ pub async fn acp_prompt_diff_comments(
     let needs_resume = resume_reservation.is_some()
         || woke_idle_dormant
         || !state.acp_supervisor.is_running(&id).await;
+    if needs_resume && state.session_service.waits_on_missing_container(&id).await != Some(false) {
+        return diff_comments_not_now(QueueReason::WorkerDown);
+    }
     if needs_resume {
         use crate::server::acp_reconciler::ResumeTrigger;
         match crate::server::acp_reconciler::trigger_resume_background(
@@ -838,12 +985,22 @@ pub async fn acp_prompt_diff_comments(
         {
             Ok(ResumeTrigger::NotFound) => return session_not_found(),
             Ok(_) => {}
-            Err(e) => return resume_failed_response(&e),
+            Err(e) => {
+                if !matches!(e, SupervisorError::StopSuperseded(_)) {
+                    if let Some(refused) = state.session_service.undeliverable_message(&id).await {
+                        return refused.response();
+                    }
+                }
+                return resume_failed_response(&e, false);
+            }
         }
     }
     // Publish only once a worker exists, or the card strands on "running" (#3172).
     if let Err(e) = state.acp_supervisor.wait_until_ready(&id).await {
-        return resume_failed_response(&e);
+        if let Some(refused) = state.session_service.undeliverable_message(&id).await {
+            return refused.response();
+        }
+        return resume_failed_response(&e, false);
     }
     let journaled = state
         .acp_supervisor
@@ -897,6 +1054,9 @@ pub async fn acp_prompt_diff_comments(
             StatusCode::ACCEPTED.into_response()
         }
         Err(SupervisorError::UnknownSession(_)) if needs_resume => worker_not_ready(),
+        Err(SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability))) => {
+            prompt_connection_unavailable(unavailability, false)
+        }
         Err(e) => supervisor_error_response("prompt failed", &e),
     }
 }
@@ -1123,6 +1283,93 @@ pub async fn resolve_approval(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
+    // A pane runtime answers through its plugin transport, so the nonce's
+    // prefix decides which broker owns the answer. Only the pane route needs
+    // the Session's instance lock: it is held across the answer so a restart
+    // cannot swap the launch mid-delivery. A worker approval must not wait
+    // behind a same-Session adapter install, which holds that lock for up to
+    // 180 s while the native request's deadline is 15 s.
+    if nonce_str.starts_with(crate::plugin::agent_integration::PANE_NONCE_PREFIX) {
+        let lock = state.instance_lock(&id).await;
+        let instance_guard = lock.lock_owned().await;
+        if let Some(instance) = crate::server::api::find_instance(&state, &id).await {
+            if !instance.is_structured() {
+                if let Err(blocked) = instance.ensure_startable() {
+                    return crate::server::api::start_blocked_response(blocked);
+                }
+                let approvals = state.pane_approvals.clone();
+                let nonce_for_pane = nonce_str.clone();
+                let decision = req.decision;
+                let option_id = req.option_id.clone();
+                let answered = tokio::task::spawn_blocking(move || {
+                    let _instance_guard = instance_guard;
+                    super::pane_answer(&instance, &approvals, &nonce_for_pane, decision, option_id)
+                })
+                .await;
+                match answered {
+                    Ok(super::PaneAnswer::NotPane) => {}
+                    Ok(super::PaneAnswer::Answered) => {
+                        // The accepted choice stays published while the report still
+                        // names the prompt, so refresh the row with its retry state.
+                        state.runtime.bump_projection();
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    Ok(super::PaneAnswer::Gone(message)) => {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            crate::daemon::ApiErrorCode::PendingTargetGone.header(),
+                            message.to_string(),
+                        )
+                            .into_response()
+                    }
+                    Ok(super::PaneAnswer::Unverifiable(message)) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            crate::daemon::ApiErrorCode::ApprovalUnverifiable.header(),
+                            axum::Json(serde_json::json!({
+                                "error": "approval_unverifiable",
+                                "message": message,
+                            })),
+                        )
+                            .into_response()
+                    }
+                    Ok(super::PaneAnswer::WakeFailed(message)) => {
+                        // The decision is accepted but the pane still awaits its keys, so
+                        // the row now carries the accepted choice and its retry state.
+                        state.runtime.bump_projection();
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            crate::daemon::ApiErrorCode::ApprovalWakeFailed.header(),
+                            axum::Json(serde_json::json!({
+                                "error": "approval_wake_failed",
+                                "message": format!(
+                                    "the decision is recorded but the pane was not woken: {message}"
+                                ),
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Ok(super::PaneAnswer::Refused(message)) => {
+                        return (
+                            StatusCode::CONFLICT,
+                            crate::daemon::ApiErrorCode::ApprovalRefused.header(),
+                            axum::Json(serde_json::json!({
+                                "error": "approval_refused",
+                                "message": message,
+                            })),
+                        )
+                            .into_response()
+                    }
+                    Err(error) => {
+                        tracing::error!(target: "http.api.acp", session = %id, %error,
+                            "pane approval task failed");
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "pane approval failed")
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
     let nonce = Nonce(nonce_str.clone());
     // A dismissal must not go through option matching, which would send the
     // first reject option as the user's answer (#3741).

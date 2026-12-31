@@ -139,10 +139,13 @@ async function mount(id: string) {
               stopTurn={ctx.stopTurn}
               canSubmit={ctx.status === "open" && canSubmitPromptIntent(ctx.state)}
               turnActive={ctx.state.turnActive}
-              enqueuePrompt={ctx.sendPrompt}
+              enqueuePrompt={ctx.submitComposition}
+              queueClearState={ctx.queueClearState}
+              resumeAfterClear={ctx.resumeAfterClear}
               promptCapabilities={{ image: true, audio: false, embeddedContext: false }}
               pendingAttachments={ctx.pendingAttachments}
               setPendingAttachments={ctx.setPendingAttachments}
+              clearSentAttachments={ctx.clearSentAttachments}
               operationRetryActive={ctx.operationRetryActive}
               compositionControlRef={ctx.compositionControlRef}
               attachmentReadGenerationRef={ctx.attachmentReadGenerationRef}

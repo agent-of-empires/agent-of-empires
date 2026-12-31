@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::acp::establishment::NativeResourceAuthority;
 use crate::acp::state::{BackgroundAgentStatus, Event};
+use crate::process::worker_registry::RegistryBusy;
 
 /// How often to poll the transcript for new bytes (no inotify).
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -144,13 +145,42 @@ impl TranscriptSource {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ActiveAgents {
+pub struct ActiveAgents {
     owners: Mutex<HashMap<String, Arc<AgentOwner>>>,
+    #[cfg(debug_assertions)]
+    pub test_registration: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub test_initial_read: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub test_recurring_read: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub test_final_progress_read: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub test_journal_chunk: Mutex<Option<TestTailerGate>>,
+    #[cfg(debug_assertions)]
+    pub test_journal_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(debug_assertions)]
+    pub test_registry_busy: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[cfg(debug_assertions)]
+pub type TestTailerGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(debug_assertions)]
+pub(crate) async fn wait_for_test_phase(gate: &Mutex<Option<TestTailerGate>>) {
+    let gate = gate.lock().unwrap().take();
+    if let Some((ready, release)) = gate {
+        let _ = ready.send(());
+        let _ = release.await;
+    }
 }
 
 #[derive(Debug)]
-struct AgentOwner {
-    authority: Arc<NativeResourceAuthority>,
+pub struct AgentOwner {
+    pub authority: Arc<NativeResourceAuthority>,
     cancellation: CancellationToken,
     active: std::sync::Weak<ActiveAgents>,
     agent_id: String,
@@ -191,14 +221,18 @@ impl AgentOwner {
 }
 
 impl ActiveAgents {
-    pub(crate) fn is_empty(&self) -> bool {
+    #[doc(hidden)]
+    pub fn owner_for_test(&self, agent_id: &str) -> Option<Arc<AgentOwner>> {
+        self.owners.lock().unwrap().get(agent_id).cloned()
+    }
+    pub fn is_empty(&self) -> bool {
         self.owners
             .lock()
             .expect("bg-agent owners mutex poisoned")
             .is_empty()
     }
 
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         let mut owners = self.owners.lock().expect("bg-agent owners mutex poisoned");
         for owner in owners.values() {
             owner.cancellation.cancel();
@@ -206,7 +240,7 @@ impl ActiveAgents {
         owners.clear();
     }
 
-    fn allocate(
+    pub fn allocate(
         self: &Arc<Self>,
         agent_id: String,
         authority: Arc<NativeResourceAuthority>,
@@ -242,14 +276,72 @@ impl ActiveAgents {
             None => authority.admit_tracking(insert),
         }
     }
+
+    async fn allocate_with_retry(
+        self: &Arc<Self>,
+        agent_id: &str,
+        authority: Arc<NativeResourceAuthority>,
+        parent: Option<crate::acp::task_transcript::TaskReadOwner>,
+        keep_waiting: impl Fn() -> bool,
+    ) -> anyhow::Result<Option<ActiveGuard>> {
+        #[cfg(debug_assertions)]
+        wait_for_test_phase(&self.test_registration).await;
+        // A busy registry says nothing about custody. Re-enter the same
+        // admission path rather than publishing an unqualified launch.
+        loop {
+            match self.allocate(agent_id.to_owned(), Arc::clone(&authority), parent.clone()) {
+                Err(error) if self.registry_busy(&error) && keep_waiting() => {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn registry_busy(&self, error: &anyhow::Error) -> bool {
+        let busy = error.is::<RegistryBusy>();
+        #[cfg(debug_assertions)]
+        if busy {
+            if let Some(observed) = self.test_registry_busy.lock().unwrap().take() {
+                let _ = observed.send(());
+            }
+        }
+        busy
+    }
 }
 
-struct ActiveGuard {
+pub struct ActiveGuard {
     active: Arc<ActiveAgents>,
-    owner: Arc<AgentOwner>,
+    pub owner: Arc<AgentOwner>,
 }
 
 impl ActiveGuard {
+    async fn first_exists(
+        &self,
+        source: &TranscriptSource,
+        path: &Arc<str>,
+        events_open: impl Fn() -> bool,
+    ) -> anyhow::Result<bool> {
+        tokio::select! {
+            biased;
+            _ = self.owner.cancellation.cancelled() => {
+                Err(crate::acp::establishment::EstablishmentRefusal::Superseded.into())
+            }
+            result = async {
+                #[cfg(debug_assertions)]
+                wait_for_test_phase(&self.active.test_initial_read).await;
+                loop {
+                    match source.exists(path, &self.owner).await {
+                        Err(error) if self.active.registry_busy(&error) && events_open() => {
+                            tokio::time::sleep(POLL_INTERVAL).await;
+                        }
+                        result => return result,
+                    }
+                }
+            } => result,
+        }
+    }
+
     async fn send(&self, events: &EventSender, event: Event) -> bool {
         let Ok(permit) = events.reserve().await else {
             return false;
@@ -323,7 +415,7 @@ fn missing_transcript_outcome(start: TailerStart) -> (BackgroundAgentStatus, &'s
     }
 }
 
-pub(crate) async fn spawn_tailer(
+pub async fn spawn_tailer(
     transcript: (String, String),
     source: TranscriptSource,
     event_tx: EventSender,
@@ -333,7 +425,10 @@ pub(crate) async fn spawn_tailer(
     start_event: Option<Event>,
 ) {
     let (agent_id, output_file) = transcript;
-    let tracking = match active.allocate(agent_id.clone(), authority, None) {
+    let tracking = match active
+        .allocate_with_retry(&agent_id, authority, None, || !event_tx.is_closed())
+        .await
+    {
         Ok(Some(tracking)) => tracking,
         Ok(None) | Err(_) => {
             if let Some(event) = start_event {
@@ -346,7 +441,9 @@ pub(crate) async fn spawn_tailer(
         }
     };
     let output_file: Arc<str> = output_file.into();
-    let first_read = source.exists(&output_file, &tracking.owner).await;
+    let first_read = tracking
+        .first_exists(&source, &output_file, || !event_tx.is_closed())
+        .await;
     if let Some(event) = start_event {
         let start_tx = tracking.owner.authority.start_sender(&event_tx);
         if !tracking.send(&start_tx, event).await {
@@ -380,7 +477,12 @@ pub(crate) async fn spawn_progress_tailer(
     Arc<crate::acp::establishment::NativeResourceWitness>,
 )> {
     let (agent_id, output_file) = transcript;
-    let tracking = match active.allocate(agent_id.clone(), authority, Some(parent.clone())) {
+    let tracking = match active
+        .allocate_with_retry(&agent_id, authority, Some(parent.clone()), || {
+            !stop.is_cancelled() && event_tx.upgrade().is_some_and(|tx| !tx.is_closed())
+        })
+        .await
+    {
         Ok(Some(tracking)) => tracking,
         Ok(None) | Err(_) => {
             if let Some(event) = start_event {
@@ -390,8 +492,10 @@ pub(crate) async fn spawn_progress_tailer(
         }
     };
     let output_file: Arc<str> = output_file.into();
-    let first_read = TranscriptSource::Host
-        .exists(&output_file, &tracking.owner)
+    let first_read = tracking
+        .first_exists(&TranscriptSource::Host, &output_file, || {
+            event_tx.upgrade().is_some_and(|tx| !tx.is_closed())
+        })
         .await;
     if let Some(event) = start_event {
         let tx = event_tx.upgrade()?;
@@ -434,21 +538,40 @@ async fn run_progress_tailer(
     let mut stalled_emitted = false;
     loop {
         let stopping = stop.is_cancelled();
-        let grew = match source.exists(&output_file, &tracking.owner).await {
-            Ok(true) => match read_new_lines(
-                &source,
-                &output_file,
-                &mut offset,
-                &mut line_buf,
-                &mut snap,
-                &tracking.owner,
-            )
-            .await
-            {
-                Ok(grew) => grew,
-                Err(_) => return,
-            },
-            Ok(false) => false,
+        #[cfg(debug_assertions)]
+        wait_for_test_phase(if stopping {
+            &tracking.active.test_final_progress_read
+        } else {
+            &tracking.active.test_recurring_read
+        })
+        .await;
+        let read = async {
+            if source.exists(&output_file, &tracking.owner).await? {
+                read_new_lines(
+                    &source,
+                    &output_file,
+                    &mut offset,
+                    &mut line_buf,
+                    &mut snap,
+                    &tracking.owner,
+                )
+                .await
+            } else {
+                Ok(false)
+            }
+        };
+        let grew = match read.await {
+            Ok(grew) => grew,
+            Err(error) if tracking.active.registry_busy(&error) => {
+                if event_tx.upgrade().is_none_or(|tx| tx.is_closed()) {
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                    _ = stop.cancelled(), if !stopping => {}
+                }
+                continue;
+            }
             Err(_) => return,
         };
         if stopping {
@@ -520,8 +643,8 @@ const MAX_TOOLS: usize = 250;
 
 /// Running accumulator for one agent's parsed transcript state.
 #[derive(Default)]
-struct Snapshot {
-    tool_count: u32,
+pub struct Snapshot {
+    pub tool_count: u32,
     /// Individual tool calls in order, with outcomes filled in from
     /// matching tool_result records.
     tools: Vec<ToolEntry>,
@@ -565,11 +688,15 @@ async fn run_tailer(
             return;
         }
         tokio::select! {
-            _ = tokio::time::sleep(POLL_INTERVAL) => waited += POLL_INTERVAL,
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
             _ = event_tx.closed() => return, // session gone
         }
         exists = match source.exists(&output_file, &tracking.owner).await {
-            Ok(exists) => exists,
+            Ok(exists) => {
+                waited += POLL_INTERVAL;
+                exists
+            }
+            Err(error) if tracking.active.registry_busy(&error) => continue,
             Err(_) => return,
         };
     }
@@ -582,6 +709,8 @@ async fn run_tailer(
     let mut stalled_emitted = false;
 
     loop {
+        #[cfg(debug_assertions)]
+        wait_for_test_phase(&tracking.active.test_recurring_read).await;
         let grew = match read_new_lines(
             &source,
             &output_file,
@@ -593,6 +722,13 @@ async fn run_tailer(
         .await
         {
             Ok(grew) => grew,
+            Err(error) if tracking.active.registry_busy(&error) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                    _ = event_tx.closed() => return,
+                }
+                continue;
+            }
             Err(_) => return,
         };
         let now = Timestamp::now();
@@ -662,7 +798,7 @@ async fn run_tailer(
 
 /// Read any bytes appended since `offset`, splitting on newlines and
 /// folding complete JSONL records into `snap`.
-async fn read_new_lines(
+pub async fn read_new_lines(
     source: &TranscriptSource,
     path: &Arc<str>,
     offset: &mut u64,
@@ -1030,213 +1166,5 @@ mod tests {
 
         let long = preview(&"x".repeat(TEXT_PREVIEW_CHARS + 50));
         assert!(long.ends_with('…') && long.chars().count() <= TEXT_PREVIEW_CHARS + 1);
-    }
-
-    #[test]
-    fn tools_carry_ids_and_transcript_timestamps() {
-        let snap = folded(&[
-            r#"{"type":"assistant","timestamp":"2026-11-06T10:00:00Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read"}]}}"#,
-            r#"{"type":"user","timestamp":"2026-11-06T10:00:03.500Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false}]}}"#,
-            r#"{"type":"user","timestamp":"not a time","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":false}]}}"#,
-        ]);
-        let tools = snapshot_tools(&snap);
-        let at = |s: &str| Some(Timestamp::parse_rfc3339(s).unwrap());
-        assert_eq!(tools[0].id.as_deref(), Some("t1"));
-        assert_eq!(tools[0].started_at, at("2026-11-06T10:00:00Z"));
-        assert_eq!(tools[0].ended_at, at("2026-11-06T10:00:03.500Z"));
-        assert_eq!(tools[1].id.as_deref(), Some("t2"));
-        assert_eq!(
-            tools[1].started_at, None,
-            "a missing timestamp is not invented"
-        );
-        assert_eq!(
-            tools[1].ended_at, None,
-            "a malformed timestamp is not invented"
-        );
-    }
-
-    #[test]
-    fn final_report_is_kept_beyond_the_progress_preview() {
-        let report = "line\n".repeat(200);
-        let line = |stop: &str| {
-            format!(
-                r#"{{"type":"assistant","message":{{"stop_reason":{stop},"content":[{{"type":"text","text":{}}}]}}}}"#,
-                serde_json::to_string(&report).unwrap()
-            )
-        };
-        let snap = folded(&[&line("\"end_turn\"")]);
-        assert_eq!(snap.result.as_deref(), Some(report.trim()));
-        assert!(snap.last_text.as_deref().unwrap().ends_with('…'));
-
-        let inferred = folded(&[&line("null")]);
-        assert_eq!(
-            infer_idle_outcome(&inferred).1.as_deref(),
-            Some(report.trim())
-        );
-
-        let huge = "x".repeat(RESULT_MAX_CHARS + 10);
-        assert!(clip(&huge, RESULT_MAX_CHARS).ends_with('…'));
-    }
-}
-#[cfg(test)]
-mod real_resource_tests {
-    use super::*;
-    use crate::acp::event_sender::SdkEvent;
-    use crate::acp::supervisor::test_support::managed::with_managed;
-    use crate::acp::task_transcript::resource_test_support::{
-        self as fixture, AgentFixture, JournalPath, WorkflowFixture, RESULT_A1, STARTED_A1,
-    };
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn spawn_tailer_is_a_noop_when_the_agent_id_is_already_active() {
-        with_managed(|scope| {
-            Box::pin(async move {
-                let f = AgentFixture::new(scope).await;
-                let active = Arc::<ActiveAgents>::default();
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<SdkEvent>(8);
-                let events: EventSender = tx.clone().into();
-                let first = fixture::wait_for_tracking(async || {
-                    spawn_tailer(
-                        ("dup".into(), f.path.to_str().unwrap().into()),
-                        TranscriptSource::Host,
-                        events.clone(),
-                        Arc::clone(&active),
-                        TailerStart::Live,
-                        Arc::clone(&f.authority),
-                        None,
-                    )
-                    .await;
-                    active.owners.lock().unwrap().get("dup").cloned()
-                })
-                .await;
-                spawn_tailer(
-                    ("dup".into(), f.path.to_str().unwrap().into()),
-                    TranscriptSource::Host,
-                    events.clone(),
-                    Arc::clone(&active),
-                    TailerStart::Live,
-                    Arc::clone(&f.authority),
-                    None,
-                )
-                .await;
-                let second = active
-                    .owners
-                    .lock()
-                    .unwrap()
-                    .get("dup")
-                    .expect("owner retained")
-                    .clone();
-                assert!(
-                    Arc::ptr_eq(&first, &second),
-                    "same resource must not replace its active reader"
-                );
-                assert_eq!(
-                    first.authority.witness().unwrap().allocation,
-                    f.authority.witness().unwrap().allocation
-                );
-                active.clear();
-                drop(events);
-                drop(tx);
-                assert!(
-                    fixture::closed(&mut rx).await.is_empty(),
-                    "duplicate must not publish progress or completion"
-                );
-                assert!(active.is_empty());
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn host_read_new_lines_reads_from_offset_and_buffers_partials() {
-        with_managed(|scope| Box::pin(async move {
-            let f = AgentFixture::new(scope).await;
-            let active = Arc::<ActiveAgents>::default();
-            let tracking = fixture::retry_registry_busy(async || {
-                active.allocate("dup".into(), Arc::clone(&f.authority), None)
-            }).await.expect("actual resource tracking allocated");
-            let path: Arc<str> = f.path.to_str().unwrap().into();
-            let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
-            std::fs::write(&f.path, line).unwrap();
-            let mut offset = 0;
-            let mut carry = String::new();
-            let mut snap = Snapshot::default();
-            assert!(fixture::retry_registry_busy(async || {
-                read_new_lines(&TranscriptSource::Host, &path, &mut offset, &mut carry,
-                    &mut snap, &tracking.owner).await
-            }).await);
-            assert_eq!(snap.tool_count, 0, "partial line must not fold");
-            assert_eq!(offset, line.len() as u64);
-            std::fs::write(&f.path, format!("{line}\n{line}\n")).unwrap();
-            assert!(fixture::retry_registry_busy(async || {
-                read_new_lines(&TranscriptSource::Host, &path, &mut offset, &mut carry,
-                    &mut snap, &tracking.owner).await
-            }).await);
-            assert_eq!(snap.tool_count, 2);
-            assert!(carry.is_empty());
-            let before = offset;
-            assert!(!fixture::retry_registry_busy(async || {
-                read_new_lines(&TranscriptSource::Host, &path, &mut offset, &mut carry,
-                    &mut snap, &tracking.owner).await
-            }).await);
-            assert_eq!(offset, before);
-            drop(tracking);
-            assert!(active.is_empty());
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn progress_tailer_reports_progress_but_never_completes() {
-        with_managed(|scope| Box::pin(async move {
-            let mut f = WorkflowFixture::new(scope, "", &[], &[], JournalPath::Inside).await;
-            std::fs::write(f.dir.join("agent-a1.jsonl"), concat!(
-                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}\n",
-                "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"is_error\":false}]}}\n",
-                "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
-            )).unwrap();
-            f.append_journal(STARTED_A1);
-            let task = f.start().await;
-            let launched = fixture::next(&mut f.rx).await;
-            assert!(matches!(launched.event.as_ref(), Event::BackgroundAgentLaunched { agent_id, .. } if agent_id == "a1"));
-            let allocation = launched.metadata.resource_witness.as_ref().expect("real child first-I/O witness").allocation;
-            assert_eq!(launched.metadata.resource_ref, Some(allocation));
-            let first = fixture::next(&mut f.rx).await;
-            assert!(matches!(first.event.as_ref(), Event::BackgroundAgentProgress { tool_count: 1, .. }));
-            assert_eq!(first.metadata.resource_ref, Some(allocation));
-            fixture::append(&f.dir.join("agent-a1.jsonl"),
-                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Read\"}]}}\n");
-            f.append_journal(RESULT_A1);
-            let mut data = vec![launched, first];
-            data.extend(f.finish(task).await);
-            let completed: Vec<_> = data.iter().enumerate().filter(|(_, d)|
-                matches!(d.event.as_ref(), Event::BackgroundAgentCompleted { .. })).collect();
-            assert_eq!(completed.len(), 1, "only journal publishes child completion");
-            let (completed_at, completion) = completed[0];
-            assert!(matches!(completion.event.as_ref(), Event::BackgroundAgentCompleted {
-                agent_id, status: BackgroundAgentStatus::Completed, result: Some(result), ..
-            } if agent_id == "a1" && result == "drafted"));
-            assert_eq!(completion.metadata.resource_ref, Some(allocation));
-            let final_progress = data[..completed_at].iter().rfind(|d|
-                matches!(d.event.as_ref(), Event::BackgroundAgentProgress { .. })).unwrap();
-            assert!(matches!(final_progress.event.as_ref(), Event::BackgroundAgentProgress { tool_count: 2, .. }));
-            assert_eq!(final_progress.metadata.resource_ref, Some(allocation));
-            let mut state = crate::acp::AcpState::default();
-            for (seq, d) in data.iter().enumerate() {
-                state.apply_scoped_event(seq as u64 + 1, d.event.as_ref(), &d.metadata).unwrap();
-            }
-            let agent = &state.background_agents[0];
-            assert_eq!(agent.resource_ref, Some(allocation));
-            assert_eq!(agent.status, BackgroundAgentStatus::Completed);
-            assert_eq!(agent.tool_count, 2);
-            assert_eq!(agent.tools.len(), 2);
-            assert_eq!(agent.tools[0].name, "Bash");
-            assert_eq!(agent.tools[0].ok, Some(true));
-            assert_eq!(agent.tools[1].name, "Read");
-            assert_eq!(agent.result.as_deref(), Some("drafted"));
-        })).await;
     }
 }

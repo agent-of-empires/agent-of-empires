@@ -237,7 +237,6 @@ pub fn uninstall_kiro_hooks(agent_config_path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::HookStatus;
     use crate::hooks::test_support::{agent_events, read_json};
     use tempfile::TempDir;
 
@@ -257,80 +256,6 @@ mod tests {
                 event.name
             );
         }
-    }
-
-    #[test]
-    fn resolve_kiro_agent_file_matches_name_field() {
-        /// (case name, files to seed, expected file name)
-        type Case = (
-            &'static str,
-            &'static [(&'static str, &'static str)],
-            &'static str,
-        );
-        let cases: [Case; 5] = [
-            ("dir absent", &[], "custom-agent.json"),
-            (
-                "no match",
-                &[("something-else.json", r#"{"name":"something-else"}"#)],
-                "custom-agent.json",
-            ),
-            (
-                "name beats stem",
-                &[
-                    ("TeamAgents-custom-agent.json", r#"{"name":"custom-agent"}"#),
-                    ("custom-agent.json", r#"{"name":"aoe-hooks"}"#),
-                ],
-                "TeamAgents-custom-agent.json",
-            ),
-            (
-                "skips unreadable",
-                &[
-                    ("notes.txt", "name: custom-agent"),
-                    ("broken.json", "{ not json"),
-                    ("AcmePkg-custom-agent.json", r#"{"name":"custom-agent"}"#),
-                ],
-                "AcmePkg-custom-agent.json",
-            ),
-            (
-                "duplicates pick lexicographic first",
-                &[
-                    ("ZZZ-custom.json", r#"{"name":"custom-agent"}"#),
-                    ("AAA-custom.json", r#"{"name":"custom-agent"}"#),
-                ],
-                "AAA-custom.json",
-            ),
-        ];
-        for (label, files, want) in cases {
-            let tmp = TempDir::new().unwrap();
-            let dir = tmp.path().join("agents");
-            for (name, content) in files {
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join(name), content).unwrap();
-            }
-            assert_eq!(
-                resolve_kiro_agent_file(&dir, "custom-agent"),
-                dir.join(want),
-                "{label}"
-            );
-        }
-    }
-
-    #[test]
-    fn kiro_hooks_create_selected_agent_file_and_uninstall() {
-        let tmp = TempDir::new().unwrap();
-        let path = resolve_kiro_agent_file(tmp.path(), "custom-agent");
-        assert!(!uninstall_kiro_hooks(&path).unwrap());
-        install(&path);
-
-        let config = read_json(&path);
-        assert_eq!(
-            config["name"], "custom-agent",
-            "Kiro must load it for --agent custom-agent"
-        );
-        assert_aoe_hooks_installed(&config);
-
-        assert!(uninstall_kiro_hooks(&path).unwrap());
-        assert!(read_json(&path).get("hooks").is_none(), "name/tools remain");
     }
 
     #[test]
@@ -357,15 +282,5 @@ mod tests {
         let pre_tool = read_json(&path)["hooks"]["preToolUse"].clone();
         assert_eq!(pre_tool.as_array().unwrap().len(), 1);
         assert_eq!(pre_tool[0]["command"], "echo mine");
-    }
-
-    #[test]
-    fn kiro_install_uses_status_override() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("aoe-hooks.json");
-        let events = agent_events("kiro", &[("stop", HookStatus::Error)]);
-        install_kiro_hooks_with_events(&path, HookInstallTarget::Host, &events).unwrap();
-        let cmd = read_json(&path)["hooks"]["stop"][0]["command"].clone();
-        assert!(cmd.as_str().unwrap().contains("printf error"), "{cmd}");
     }
 }

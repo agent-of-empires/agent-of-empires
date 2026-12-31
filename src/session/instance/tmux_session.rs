@@ -13,7 +13,7 @@ pub(super) fn tmux_env_session_name_for_instance_id(instance_id: &str) -> Option
 
 /// Live-scan result for seeding a session-id poller.
 /// Only an empty or unavailable scan permits a title-derived fallback.
-pub(crate) enum AgentSeed {
+pub enum AgentSeed {
     /// The unique live agent session for the id.
     Agent(String),
     /// Live panes exist, but no unique eligible agent can be selected.
@@ -60,7 +60,7 @@ pub(crate) fn find_duplicate_session<'a>(
     })
 }
 
-pub(crate) fn is_duplicate_session<'a>(
+pub fn is_duplicate_session<'a>(
     instances: impl IntoIterator<Item = &'a Instance>,
     title: &str,
     path: &str,
@@ -69,7 +69,7 @@ pub(crate) fn is_duplicate_session<'a>(
     find_duplicate_session(instances, title, path, exclude_id).is_some()
 }
 
-pub(crate) fn duplicate_session_error(title: &str) -> anyhow::Error {
+pub fn duplicate_session_error(title: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "Session already exists with same title and path: {}\n\
          Tip: use a different title or remove the existing session first",
@@ -100,8 +100,8 @@ impl Instance {
         crate::tmux::live_any_kind_name_for_id_in(snapshot, &self.id)
     }
 
-    /// [`Self::tmux_env_session_name_in`] for a one-shot pass that cannot retry.
-    pub(crate) fn tmux_env_session_name_in_or_probe(
+    /// `Self::tmux_env_session_name_in` for a one-shot pass that cannot retry.
+    pub fn tmux_env_session_name_in_or_probe(
         &self,
         snapshot: &crate::tmux::LiveSessionSnapshot,
     ) -> Option<String> {

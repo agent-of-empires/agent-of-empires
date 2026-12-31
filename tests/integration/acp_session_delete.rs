@@ -7,7 +7,7 @@
 //! - Adapter advertising `sessionCapabilities.delete: {}` succeeds and
 //!   the shim records the call (matches claude-agent-acp 0.37+).
 //! - Adapter NOT advertising the capability returns `-32601`, surfaced
-//!   as `DeleteSessionOutcome::Unsupported` (matches aoe-agent, codex,
+//!   as `DeleteSessionOutcome::Unsupported` (matches codex,
 //!   opencode, older claude-agent-acp).
 //! - Adapter handler that exceeds the bounded timeout surfaces as
 //!   `TimedOut`; the call does not hang the caller.
@@ -19,7 +19,7 @@ use crate::acp::acp_client::SpawnConfig;
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::state::Event;
 
-use super::managed::{shim_path, shim_ready, ManagedClient};
+use crate::server::managed::{shim_path, shim_ready, ManagedClient};
 
 fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> SpawnConfig {
     SpawnConfig {
@@ -30,13 +30,15 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         agent_key: "claude".into(),
         tool: "claude".into(),
         spec: AgentSpec {
-            command: super::managed::shim_node()
+            command: crate::server::managed::shim_node()
                 .expect("shim prerequisite")
                 .to_string_lossy()
                 .into_owned(),
             args: vec![shim.to_string_lossy().to_string()],
             description: "session/delete shim".into(),
             env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -52,11 +54,18 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         stored_acp_session_id: None,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
+        command_override: None,
         degraded: None,
+        execution: None,
+        adapter_compat: None,
+        admitted: None,
+        transcript_cli_agent: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -104,7 +113,7 @@ async fn drive_handshake_and_capture_session_id(
 #[tokio::test]
 #[serial_test::serial]
 async fn session_delete_outcome_follows_the_adapter() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");

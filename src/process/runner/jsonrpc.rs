@@ -100,6 +100,11 @@ pub(super) fn parse_agent_call_outcome(
         .map(std::mem::take)
         .filter(|error| !error.is_null())
     {
+        if value.get("result").is_some_and(|result| !result.is_null()) {
+            return Err(serde::de::Error::custom(
+                "agent reply contains both result and error",
+            ));
+        }
         return Ok(Err(serde_json::from_value(error)?));
     }
     Ok(Ok(value

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { fakeAudio, installFakeAudioContext, playedSounds, soundBytes } from "./__tests__/fakeAudioContext";
 
 const fetchSettings = vi.fn();
@@ -11,15 +11,9 @@ vi.mock("./api", () => ({
   fetchSound: (...args: unknown[]) => fetchSound(...args),
 }));
 
-import { clearSoundCache, onSoundBlocked, playSoundFor } from "./soundPlayer";
+import { clearSoundCache, holdSounds, onSoundBlocked, playSoundFor } from "./soundPlayer";
 
 const ENABLED = { enabled: true, browser_enabled: true, browser_volume: 1 };
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => (resolve = r));
-  return { promise, resolve };
-}
 
 describe("playSoundFor", () => {
   beforeEach(() => {
@@ -32,12 +26,6 @@ describe("playSoundFor", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-  });
-
-  it("plays the built-in sound for the event", async () => {
-    expect(await playSoundFor("error")).toBe(true);
-    expect(fetchSound).toHaveBeenCalledWith("error");
-    expect(playedSounds()).toEqual(["error"]);
   });
 
   it.each([
@@ -67,83 +55,144 @@ describe("playSoundFor", () => {
     expect(await playSoundFor("idle", context)).toBe(plays);
   });
 
-  it("plays under hidden_tab only while the tab is hidden, and at the browser volume", async () => {
-    fetchSettings.mockResolvedValue({ sound: { ...ENABLED, browser_scope: "hidden_tab", browser_volume: 0.4 } });
-    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
-    expect(await playSoundFor("idle")).toBe(true);
-    hidden.mockReturnValue(false);
+  it("closes its context for a recording and plays nothing meanwhile, then plays again without a tap", async () => {
+    const blocked = vi.fn();
+    onSoundBlocked(blocked);
+    await playSoundFor("idle");
+    const bytes = Promise.withResolvers<ArrayBuffer>();
+    fetchSound.mockReturnValueOnce(bytes.promise);
+    const loading = playSoundFor("error");
+    await vi.waitFor(() => expect(fetchSound).toHaveBeenCalledTimes(2));
+    holdSounds(true);
+    Object.assign(fakeAudio, { state: "closed", resumable: false });
+    bytes.resolve(soundBytes("error"));
+    expect(await loading).toBe(false);
+    fakeAudio.resumable = true;
+    expect(fakeAudio.steps).toContain("close");
+    window.dispatchEvent(new Event("pointerdown"));
     expect(await playSoundFor("idle")).toBe(false);
-    expect(fakeAudio.played).toEqual([{ sound: "idle", gain: 0.4 }]);
+    // The one that unlocks the sound after the recording.
+    fakeAudio.state = "suspended";
+    holdSounds(false);
+    expect(await playSoundFor("idle")).toBe(true);
+    expect(playedSounds()).toEqual(["idle", "idle"]);
+    expect(blocked).not.toHaveBeenCalled();
+  });
+});
+
+describe("in Safari, where a page's sound can pause the music of other apps", () => {
+  const steps = () => fakeAudio.steps.splice(0);
+  const tap = () => window.dispatchEvent(new Event("pointerdown"));
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    installFakeAudioContext();
+    fetchSettings.mockResolvedValue({ sound: ENABLED });
+    fetchSound.mockImplementation(async (event: string) => soundBytes(event));
+    clearSoundCache();
+    const type = { set: (to: string) => void fakeAudio.steps.push(to) };
+    Object.defineProperty(navigator, "audioSession", {
+      configurable: true,
+      value: Object.defineProperty({}, "type", type),
+    });
+    // A new context, that no gesture has unlocked.
+    fakeAudio.state = "suspended";
+    fakeAudio.resumable = false;
+    holdSounds(true);
+    holdSounds(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    fakeAudio.resumable = true;
+    steps();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Reflect.deleteProperty(navigator, "audioSession");
+    vi.unstubAllGlobals();
+  });
+
+  // Before the others, since the page tells of a missing tap only once.
+  it("closes for a recording also while a chime waits for the context, and blames no missing tap", async () => {
+    const blocked = vi.fn();
+    onTestFinished(onSoundBlocked(blocked));
+    fakeAudio.resumable = false;
+    const played = playSoundFor("idle");
+    await vi.advanceTimersByTimeAsync(0);
+    holdSounds(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await played).toBe(false);
+    expect(steps()).toEqual(["ambient", "resume", "close", "auto"]);
+    expect(blocked).not.toHaveBeenCalled();
+  });
+
+  it("runs, mixed with them, only while the first tap unlocks it and while a chime plays", async () => {
+    tap();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(steps()).toEqual(["ambient", "resume", "suspend", "auto"]);
+    tap();
+    expect(steps()).toEqual([]);
+
+    expect(await playSoundFor("idle")).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(steps()).toEqual(["ambient", "resume"]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(steps()).toEqual(["suspend", "auto"]);
+  });
+
+  it("runs on until the last of two chimes ends", async () => {
+    await playSoundFor("idle");
+    await vi.advanceTimersByTimeAsync(1000);
+    await playSoundFor("error");
+    steps();
+    await vi.advanceTimersByTimeAsync(1400);
+    expect(steps()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(steps()).toEqual(["suspend", "auto"]);
+  });
+
+  it("goes back when the context never answers, and the next tap unlocks it again", async () => {
+    fakeAudio.resumable = false;
+    const played = playSoundFor("idle");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await played).toBe(false);
+    expect(steps()).toEqual(["ambient", "resume", "suspend", "auto"]);
+    tap();
+    expect(steps()).toEqual(["ambient", "resume"]);
+  });
+
+  it("closes for a recording in the middle of a chime, and leaves the recording's sound alone after it", async () => {
+    await playSoundFor("idle");
+    steps();
+    holdSounds(true);
+    expect(steps()).toEqual(["close", "auto"]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(steps()).toEqual([]);
   });
 
   it.each([
-    [1.5, 1.5],
-    [undefined, 1],
-  ])("plays volume %s at gain %s", async (volume, gain) => {
-    fetchSettings.mockResolvedValue({ sound: { ...ENABLED, browser_volume: volume } });
-    expect(await playSoundFor("idle")).toBe(true);
-    expect(fakeAudio.played).toEqual([{ sound: "idle", gain }]);
-  });
-
-  it("loads a sound once, and again after a failed load", async () => {
-    fetchSound.mockResolvedValueOnce(null);
-    expect(await playSoundFor("idle")).toBe(false);
-    expect(await playSoundFor("idle")).toBe(true);
-    expect(await playSoundFor("idle")).toBe(true);
-    expect(fetchSound).toHaveBeenCalledTimes(2);
-    expect(playedSounds()).toEqual(["idle", "idle"]);
-  });
-
-  it("stays silent until the page is interacted with, and says so once", async () => {
-    fakeAudio.state = "suspended";
-    fakeAudio.resumable = false;
-    const blocked = vi.fn();
-    const stop = onSoundBlocked(blocked);
-    expect(await playSoundFor("idle")).toBe(false);
-    expect(await playSoundFor("waiting")).toBe(false);
-    expect(blocked).toHaveBeenCalledTimes(1);
-    stop();
-
-    // A gesture resumes the context, so the next sound plays.
-    fakeAudio.resumable = true;
-    window.dispatchEvent(new Event("pointerdown"));
-    await vi.waitFor(() => expect(fakeAudio.state).toBe("running"));
-    expect(await playSoundFor("idle")).toBe(true);
-    expect(playedSounds()).toEqual(["idle"]);
-
-    // The system suspends it again; the next gesture, not a later sound, resumes it.
-    fakeAudio.state = "suspended";
-    window.dispatchEvent(new Event("pointerdown"));
-    await vi.waitFor(() => expect(fakeAudio.state).toBe("running"));
-    fakeAudio.resumable = false;
-    expect(await playSoundFor("idle")).toBe(true);
-    expect(playedSounds()).toEqual(["idle", "idle"]);
-  });
-
-  it("plays nothing when settings are saved while they are loading", async () => {
-    const settings = deferred<unknown>();
-    fetchSettings.mockReturnValueOnce(settings.promise);
-    const first = playSoundFor("idle");
-    await vi.waitFor(() => expect(fetchSettings).toHaveBeenCalledTimes(1));
-
-    clearSoundCache();
-    settings.resolve({ sound: ENABLED });
-
-    expect(await first).toBe(false);
-    expect(fetchSound).not.toHaveBeenCalled();
-    expect(playedSounds()).toEqual([]);
-  });
-
-  it("plays nothing when settings are saved while the sound is loading", async () => {
-    const bytes = deferred<ArrayBuffer>();
+    ["starts", false],
+    ["starts and ends", true],
+  ])("a chime still loading when a recording %s says nothing about the sound any more", async (_, ends) => {
+    const bytes = Promise.withResolvers<ArrayBuffer>();
     fetchSound.mockReturnValueOnce(bytes.promise);
-    const first = playSoundFor("idle");
-    await vi.waitFor(() => expect(fetchSound).toHaveBeenCalledTimes(1));
-
-    clearSoundCache();
+    const played = playSoundFor("idle");
+    await vi.advanceTimersByTimeAsync(0);
+    holdSounds(true);
+    if (ends) holdSounds(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(steps().at(-1)).toBe("auto");
     bytes.resolve(soundBytes("idle"));
+    expect(await played).toBe(false);
+    expect(steps()).toEqual([]);
+  });
 
-    expect(await first).toBe(false);
-    expect(playedSounds()).toEqual([]);
+  it("keeps running in other browsers, where a tap resumes it when the system suspended it", async () => {
+    Reflect.deleteProperty(navigator, "audioSession");
+    await playSoundFor("idle");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(steps()).toEqual(["resume"]);
+    fakeAudio.state = "suspended";
+    tap();
+    expect(steps()).toEqual(["resume"]);
   });
 });

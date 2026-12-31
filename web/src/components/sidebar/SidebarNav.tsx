@@ -2,9 +2,9 @@ import { Plus, Search } from "lucide-react";
 
 import { OFFLINE_TITLE } from "../../lib/connectionState";
 import { formatShortcut, IS_MAC, SHORTCUTS_BY_ID } from "../../lib/shortcuts";
+import { NAV_ROW, NAV_ROW_IDLE } from "./styles";
 
-const row =
-  "w-full flex items-center gap-2.5 h-8 px-2 rounded-md text-[13px] text-text-secondary cursor-pointer transition-colors duration-75 hover:bg-surface-800 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent";
+const row = `${NAV_ROW} ${NAV_ROW_IDLE}`;
 
 /** The sidebar's top actions, as Claude Code desktop and Conductor list them: a new session, then search. */
 export function SidebarNav({
@@ -50,7 +50,7 @@ export function SidebarNav({
             <>
               <span className="flex-1 text-left">Search</span>
               {/* A shortcut means nothing on a touch screen. */}
-              <kbd className="font-mono text-[10px] text-text-dim pointer-coarse:hidden">{searchKeys}</kbd>
+              <kbd className="font-mono text-[10px] md:text-meta text-text-dim pointer-coarse:hidden">{searchKeys}</kbd>
             </>
           )}
         </button>

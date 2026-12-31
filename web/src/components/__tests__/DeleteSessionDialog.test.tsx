@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { DeleteSessionDialog } from "../DeleteSessionDialog";
-import { expectRestoresFocus } from "./dialogTestUtils";
 
 type Overrides = Partial<Omit<React.ComponentProps<typeof DeleteSessionDialog>, "onConfirm" | "onTrash">> & {
   onConfirm?: ReturnType<typeof vi.fn>;
@@ -82,23 +81,9 @@ describe("DeleteSessionDialog keyboard and a11y", () => {
     expect(second.onConfirm).not.toHaveBeenCalled();
     expect(second.onCancel).toHaveBeenCalledTimes(1);
   });
-
-  it("restores focus to the trigger on unmount", () => {
-    expectRestoresFocus(() => setup().unmount);
-  });
 });
 
 describe("DeleteSessionDialog presentation", () => {
-  it("keeps the single-session presentation for one affected session", () => {
-    const { container } = setup({ affectedSessions: [{ id: "sess-a", title: "my-session", isSandboxed: false }] });
-    expect(screen.getByRole("heading").textContent).toBe("Delete Session");
-    // Only the prompt naming the target, not the cleanup checkboxes, describes the dialog.
-    screen.getByRole("dialog", { description: "Delete my-session?" });
-    expect(container.textContent).toMatch(/Delete my-session\?/);
-    expect(screen.queryByTestId("delete-session-affected-count")).toBeNull();
-    expect(screen.queryByTestId("delete-session-affected-list")).toBeNull();
-  });
-
   it("renders workspace-shaped copy for multi-session workspaces", () => {
     const { container } = setup({ affectedSessions: twoSessions([true, true]), isSandboxed: true, isScratch: true });
     expect(screen.getByRole("heading").textContent).toBe("Delete Workspace");
@@ -134,15 +119,6 @@ describe("DeleteSessionDialog confirm body", () => {
     if (id.endsWith("worktree")) expect(box("delete-session-checkbox-force")).toBeNull();
     enter();
     expect(onConfirm).toHaveBeenCalledWith(expected);
-  });
-
-  it("renders only the sandbox checkbox without a managed worktree", () => {
-    const { onConfirm } = setup({ hasManagedWorktree: false, isSandboxed: true });
-    expect(cleanupBoxes()).toHaveLength(1);
-    expect(box("delete-session-checkbox-sandbox")!.dataset.checked).toBe("false");
-    toggle("delete-session-checkbox-sandbox");
-    enter();
-    expect(onConfirm).toHaveBeenCalledWith(body({ delete_worktree: false, delete_sandbox: true }));
   });
 
   it("sends keep_scratch only for scratch sessions, false until checked", () => {

@@ -47,7 +47,7 @@ export function PlanStrip({ plan }: { plan: Plan | null }) {
         <ListChecks className="h-3.5 w-3.5 shrink-0 text-text-dim" />
         <span className="truncate text-text-primary">{current?.title ?? (allDone ? "all steps complete" : "…")}</span>
         <span className="ml-auto flex items-center gap-2">
-          <span className="text-[11px] tabular-nums text-text-dim">
+          <span className="text-[11px] md:text-meta tabular-nums text-text-dim">
             {completed}/{totalSteps}
           </span>
           <span className="hidden sm:block h-1 w-16 overflow-hidden rounded-full bg-surface-800">

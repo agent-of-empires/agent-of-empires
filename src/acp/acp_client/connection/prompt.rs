@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::{Instant, Sleep};
-use tracing::{debug, info, trace, warn};
+use tracing::{info, trace, warn};
 
 use super::command_loop::control_write_failed;
 use super::command_loop::{
@@ -18,15 +18,16 @@ use super::command_loop::{
 };
 use super::notifications::now_ms;
 use super::CANCEL_ESCALATION_GRACE;
-use crate::acp::acp_client::commands::{ClientCmd, QueuedClientCmd, QueuedPrompt};
+use crate::acp::acp_client::commands::{
+    ClientCmd, ForceStopOutcome, QueuedClientCmd, QueuedPrompt,
+};
 use crate::acp::acp_client::control::{prompt_outcome_to_response, ControlPromptResult};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::{acp_internal_error, prompt_runtime_error, AcpError};
 use crate::acp::acp_client::lifecycle::{LifecycleSignal, OffProtocolWorkKind};
 use crate::acp::acp_client::opencode::recover_opencode_prompt_error;
 use crate::acp::acp_client::rate_limit::{
-    captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
-    take_rate_limit_from_captured_rejection,
+    classify_rate_limit_error, clear_captured_rejections, turn_error_limit,
 };
 use crate::acp::acp_client::reset::ResetSessionOutcome;
 use crate::acp::acp_client::session_identity::{ordered_native_request, OrderedRequestResult};
@@ -59,12 +60,27 @@ async fn initial_prompt_cancelled(cancellation: Option<&tokio_util::sync::Cancel
 
 struct LocalPromptScope {
     shared: std::sync::Arc<super::notifications::Shared>,
+    epoch: u64,
     terminal_epoch: u64,
     correlation: Option<NativeOperationCorrelation>,
 }
 
 impl Drop for LocalPromptScope {
     fn drop(&mut self) {
+        {
+            let mut window = self
+                .shared
+                .connection_state
+                .native_prompt_window
+                .lock()
+                .unwrap();
+            if window
+                .as_ref()
+                .is_some_and(|window| window.epoch == self.epoch)
+            {
+                window.take();
+            }
+        }
         self.shared
             .terminal_claim
             .with_current_epoch(self.terminal_epoch, || {
@@ -77,8 +93,8 @@ impl Drop for LocalPromptScope {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct SelectProbe {
+#[cfg(any(test, debug_assertions))]
+pub struct SelectProbe {
     pub(super) gate: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
@@ -87,13 +103,13 @@ pub(crate) struct SelectProbe {
     pub(super) winner: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 tokio::task_local! {
     // Scoped to this connection future, not inherited by spawned tasks.
-    pub(crate) static SELECT_PROBE: std::cell::RefCell<SelectProbe>;
+    pub static SELECT_PROBE: std::cell::RefCell<SelectProbe>;
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn observe_select_win(command: bool) {
     let _ = SELECT_PROBE.try_with(|probe| {
         let mut probe = probe.borrow_mut();
@@ -103,6 +119,36 @@ fn observe_select_win(command: bool) {
             }
         }
     });
+}
+
+pub(super) const AUTHORITY_RECHECK: Duration = Duration::from_millis(10);
+
+enum ShutdownAuthority {
+    Current,
+    Busy,
+    Refused,
+}
+
+fn shutdown_authority(
+    scope: Option<&NativeRequestContext>,
+    native: bool,
+    continue_turn: bool,
+) -> ShutdownAuthority {
+    match scope {
+        Some(scope) => match if continue_turn {
+            scope.try_turn_continuation_guard()
+        } else {
+            scope.try_effect_guard()
+        } {
+            Ok(_) => ShutdownAuthority::Current,
+            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
+                ShutdownAuthority::Busy
+            }
+            Err(_) => ShutdownAuthority::Refused,
+        },
+        None if native => ShutdownAuthority::Refused,
+        None => ShutdownAuthority::Current,
+    }
 }
 
 enum Flow {
@@ -135,8 +181,11 @@ struct Turn {
     terminal_epoch: u64,
     scope: Option<NativeRequestContext>,
     correlation: Option<NativeOperationCorrelation>,
+    stop_scope: Option<NativeRequestContext>,
+    exact_stop_submitted: bool,
     sender: EventSender,
     result_current: bool,
+    native_output_uncertain: bool,
     identity: TurnIdentity,
     flags: TurnFlags,
     preceding: Vec<Event>,
@@ -165,6 +214,26 @@ impl Turn {
     fn start_cancel_grace(&mut self, deadline: Instant) {
         self.flags.cancelling = true;
         self.cancel_grace.as_mut().reset(deadline);
+    }
+
+    fn require_stop_operation(
+        &self,
+        scope: &Option<NativeRequestContext>,
+        correlation: Option<NativeOperationCorrelation>,
+        native: bool,
+    ) -> AcpResult<()> {
+        require_operation(scope, correlation, native)?;
+        if native
+            && !scope
+                .as_ref()
+                .zip(self.scope.as_ref())
+                .is_some_and(|(command, original)| command.continues_turn(original))
+        {
+            return Err(acp_internal_error(
+                "NotIssued: stop belongs to a different Native turn owner or choice".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -197,6 +266,7 @@ impl Session {
     ) {
         let event = Event::Stopped {
             reason: "user_stopped".into(),
+            initiator: None,
         };
         if admitted {
             let native = self.control.is_some();
@@ -233,6 +303,7 @@ impl Session {
             },
             Event::Stopped {
                 reason: "prompt_failed".into(),
+                initiator: None,
             },
         ] {
             publish_scoped(&self.shared, native, scope, &sender, event, true).await;
@@ -282,7 +353,7 @@ impl Session {
             (None, None)
         };
 
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         {
             let gate = shared
                 .connection_state
@@ -331,16 +402,7 @@ impl Session {
                 }
                 shared.reset_message_dedup();
                 shared.seed_user_replay.store(false, Ordering::Relaxed);
-                if shared
-                    .suppress_history_replay
-                    .swap(false, Ordering::Relaxed)
-                {
-                    info!(
-                        target: "acp.protocol",
-                        session = %shared.session_label,
-                        "first user prompt after session/load; resuming notification pump"
-                    );
-                }
+                shared.end_history_replay();
                 shared
                     .prompt_sent_since_attach
                     .store(true, Ordering::Relaxed);
@@ -363,11 +425,14 @@ impl Session {
                 );
                 let terminal_epoch = shared.terminal_claim.begin_turn();
                 *shared.cancel_deadline.lock().unwrap() = None;
+                shared.forget_windows();
+                shared.note_window_turn_start(now_ms());
                 shared.prompt_in_flight.store(true, Ordering::Release);
-                if !native {
-                    shared.between_prompt.reset_for_prompt();
+                if !native || !shared.ingress.autonomous_negotiated() {
+                    shared.between_prompt.reset_for_prompt(native);
+                    *shared.native_idle.lock().unwrap() = Default::default();
                 }
-                clear_captured_rejections(&shared.rate_limit_rejections);
+                *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
                 let epoch = shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some((started, confirmation)) = started {
                     started.send_logical_admission(confirmation);
@@ -399,12 +464,16 @@ impl Session {
         // Every later return, including SDK/control failure, releases this slot.
         let _local_scope = LocalPromptScope {
             shared: shared.clone(),
+            epoch,
             terminal_epoch,
             correlation,
         };
         while self.lifecycle_rx.try_recv().is_ok() {}
 
-        let base_grace = silent_orphan_grace(self.source_profile.as_deref());
+        let base_grace = silent_orphan_grace(
+            self.source_profile.as_deref(),
+            shared.profile.silent_orphan_grace_floor,
+        );
         let orphan_check_period = silent_orphan_check_interval();
         let identity = shared.turns.begin();
         if !publish_scoped(
@@ -429,8 +498,11 @@ impl Session {
             terminal_epoch,
             scope: scope.clone(),
             correlation,
+            stop_scope: None,
+            exact_stop_submitted: false,
             sender,
             result_current: true,
+            native_output_uncertain: false,
             flags: TurnFlags::default(),
             preceding: Vec::new(),
             retry_text,
@@ -441,7 +513,7 @@ impl Session {
                 fast_grace: silent_orphan_fast_grace(),
                 off_protocol_grace_floor: OFF_PROTOCOL_WORK_GRACE_FLOOR,
             },
-            orphan_check_enabled: !native && base_grace > Duration::ZERO,
+            orphan_check_enabled: base_grace > Duration::ZERO,
             orphan_check_period,
             orphan_check: Box::pin(tokio::time::sleep(orphan_check_period)),
             cancel_grace: Box::pin(tokio::time::sleep(CANCEL_ESCALATION_GRACE)),
@@ -483,6 +555,17 @@ impl Session {
             self.settle_initial_prompt(&scope, correlation, true).await;
             return Ok(false);
         }
+        if let Some((correlation, origin)) =
+            correlation.zip(scope.as_ref().and_then(NativeRequestContext::origin))
+        {
+            *shared.connection_state.native_prompt_window.lock().unwrap() =
+                Some(super::NativePromptWindow {
+                    epoch,
+                    correlation,
+                    origin,
+                    id: None,
+                });
+        }
         let mut prompt_fut = self.send_prompt(blocks, scope, correlation).await;
         if cancellation
             .as_ref()
@@ -496,7 +579,7 @@ impl Session {
         let simulate_orphan = !native && simulate_orphan(&shared.session_label);
 
         loop {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             self.select_probe_gate().await;
 
             let flow = tokio::select! {
@@ -512,7 +595,7 @@ impl Session {
                     ).await?
                 }
                 command = self.cmd_rx.recv() => {
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     observe_select_win(true);
                     self.on_command(&mut turn, command).await?
                 }
@@ -520,23 +603,39 @@ impl Session {
                     if turn.flags.cancelling
                         && shared.connection_state.loss().is_none() =>
                 {
-                    if current_effect(&turn.scope, native, || ()).is_ok() {
-                        turn.flags.agent_unresponsive = true;
-                        turn.flags.shutdown = true;
-                        Flow::Break
-                    } else {
-                        // Losing business permission does not cancel ownership of
-                        // the already-admitted original completion waiter.
-                        turn.flags.cancelling = false;
-                        Flow::Continue
+                    match shutdown_authority(
+                        turn.stop_scope.as_ref().or(turn.scope.as_ref()),
+                        native,
+                        turn.stop_scope.is_some(),
+                    ) {
+                        ShutdownAuthority::Current => {
+                            turn.flags.agent_unresponsive = true;
+                            turn.flags.shutdown = true;
+                            Flow::Break
+                        }
+                        ShutdownAuthority::Busy => {
+                            #[cfg(any(test, debug_assertions))]
+                            if let Some(entered) = shared.connection_state
+                                .test_prompt_admission_busy.lock().unwrap().take()
+                            {
+                                let _ = entered.send(());
+                            }
+                            turn.cancel_grace.as_mut().reset(Instant::now() + AUTHORITY_RECHECK);
+                            Flow::Continue
+                        }
+                        ShutdownAuthority::Refused => {
+                            // Business refusal does not release the original result waiter.
+                            turn.flags.cancelling = false;
+                            Flow::Continue
+                        }
                     }
                 }
                 envelope = self.lifecycle_rx.recv() => {
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     observe_select_win(false);
                     match envelope {
                         Some(envelope)
-                            if !native && envelope.epoch == turn.epoch
+                            if envelope.epoch == turn.epoch
                                 && shared.connection_state.loss().is_none() =>
                         {
                             turn.apply(envelope.signal);
@@ -553,6 +652,7 @@ impl Session {
                 }
                 _ = turn.orphan_check.as_mut(),
                     if turn.orphan_check_enabled
+                        && !turn.flags.cancelling
                         && !turn.flags.orphan_cancel_sent
                         && shared.connection_state.loss().is_none() =>
                 {
@@ -668,7 +768,7 @@ impl Session {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     async fn select_probe_gate(&mut self) {
         if self.lifecycle_rx.is_empty() {
             return;
@@ -708,20 +808,22 @@ impl Session {
         if native {
             turn.result_current = native_correlated && evidence_matches;
             if turn.result_current {
-                turn.sender
-                    .set_native_completion(evidence.as_ref().expect("matching Native evidence"));
+                let evidence = evidence.as_ref().expect("matching Native evidence");
+                turn.native_output_uncertain = evidence.uncertain_output;
+                turn.sender.set_native_completion(evidence);
             }
             if !turn.result_current {
                 turn.sender = turn.sender.historical();
             }
         }
-        let original_capture = if native && native_correlated && evidence_matches {
-            self.shared.ingress.take_original_rate_limit_reset(
+        let now = crate::time::Timestamp::now();
+        let original_signals = if native && native_correlated && evidence_matches {
+            self.shared.ingress.take_original_turn_signals(
                 evidence.as_deref().expect("matching Native evidence"),
-                crate::time::Timestamp::now(),
+                now,
             )
         } else {
-            None
+            Default::default()
         };
 
         let (result, correlated) = match result {
@@ -757,67 +859,93 @@ impl Session {
             }
         };
 
-        let error = match result {
+        let cancelled = turn.flags.cancelling || turn.flags.orphan_cancel_sent;
+        let claims_turn_error = native
+            && self
+                .shared
+                .aoe
+                .handles(crate::acp::aoe_meta::Primitive::TurnError);
+        let native_sign_in = native
+            && correlated
+            && turn.result_current
+            && result.as_ref().err().is_some_and(|error| {
+                original_signals.error.as_ref().map_or_else(
+                    || {
+                        !claims_turn_error
+                            && error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                            && crate::acp::acp_client::is_authentication_failure(&error.message)
+                    },
+                    |signal| signal.kind == crate::acp::aoe_meta::TurnErrorKind::AuthRequired,
+                )
+            });
+        let rate_limit = if !correlated || cancelled {
+            None
+        } else if !native && turn.result_current {
+            self.shared.completion_rate_limit(&result, false)
+        } else if native && evidence_matches {
+            let reset = original_signals.reset;
+            match &result {
+                Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => None,
+                Ok(_) if original_signals.proxy_reset => {
+                    reset.as_ref().map(|reset| reset.to_limit())
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    if let Some(signal) = &original_signals.error {
+                        turn_error_limit(signal, &error.message, reset.as_ref())
+                    } else if native_sign_in {
+                        None
+                    } else {
+                        let typed = (!claims_turn_error)
+                            .then(|| classify_rate_limit_error(error, reset.as_ref(), now))
+                            .flatten();
+                        typed.or_else(|| {
+                            if original_signals.proxy_reset {
+                                reset.as_ref().map(|reset| reset.to_limit())
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(info) = rate_limit {
+            turn.flags.rate_limit = Some(info);
+            turn.flags.shutdown = !native;
+            return Ok(Flow::Break);
+        }
+        let mut error = match result {
             Ok(response) => {
                 turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
                 turn.flags.agent_stop_reason = Some(response.stop_reason);
-                if !native && !turn.flags.prompt_cancelled && turn.result_current {
-                    let parking = current_effect(&turn.scope, native, || {
-                        self.shared
-                            .terminal_claim
-                            .with_current_epoch(turn.terminal_epoch, || {
-                                take_rate_limit_from_captured_rejection(
-                                    &self.shared.rate_limit_rejections,
-                                    crate::time::Timestamp::now(),
-                                )
-                            })
-                            .flatten()
-                    })
-                    .ok()
-                    .flatten();
-                    if let Some(info) = parking {
-                        turn.flags.rate_limit = Some(info);
-                    }
-                }
+                return Ok(Flow::Break);
+            }
+            Err(_) if correlated && cancelled => {
+                turn.flags.prompt_cancelled = true;
                 return Ok(Flow::Break);
             }
             Err(error) => error,
         };
 
-        let now = crate::time::Timestamp::now();
-        let captured = if native {
-            original_capture
-        } else if turn.result_current {
-            current_effect(&turn.scope, false, || {
-                self.shared
-                    .terminal_claim
-                    .with_current_epoch(turn.terminal_epoch, || {
-                        captured_rate_limit_reset(&self.shared.rate_limit_rejections, now)
-                    })
-                    .flatten()
-            })
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
-
-        if let Some(info) = correlated
-            .then(|| classify_rate_limit_error(&error, captured.as_ref(), now))
-            .flatten()
+        if correlated
+            && turn.result_current
+            && !native
+            && self.shared.mark_sign_in_failure(&mut error)
         {
-            turn.flags.rate_limit = Some(info);
-            return Ok(Flow::Break);
+            return Err(error);
         }
-        if correlated && (turn.flags.cancelling || turn.flags.orphan_cancel_sent) {
-            turn.flags.prompt_cancelled = true;
-            return Ok(Flow::Break);
-        }
-
-        let mut diagnostic = prompt_runtime_error(
-            &error,
-            crate::session::ErrorEvidenceSource::LocalPromptResult,
-        );
+        let mut diagnostic = if native_sign_in {
+            let message = crate::acp::acp_client::errors::public_error_message(&error);
+            Event::auth_required(message)
+        } else {
+            prompt_runtime_error(
+                &error,
+                crate::session::ErrorEvidenceSource::LocalPromptResult,
+            )
+        };
         if !correlated {
             if let Event::PromptRuntimeError {
                 evidence: Some(evidence),
@@ -844,39 +972,56 @@ impl Session {
         Ok(Flow::Break)
     }
 
-    /// Starts the cancel escalation grace once and returns its deadline; a
-    /// repeated cancel keeps the original deadline.
-    pub(super) async fn request_cancel(
+    /// Repeated cancellation keeps the original deadline.
+    pub(super) fn arm_cancel_grace(
         &self,
         scope: &Option<NativeRequestContext>,
-        turn: u64,
-    ) -> AcpResult<(Instant, bool)> {
-        current_effect_wait(
-            scope.as_ref(),
-            self.control.is_some(),
-            &self.shared.connection_state,
-            || {
-                self.shared.terminal_claim.with_current_epoch(turn, || {
-                    let mut current = self.shared.cancel_deadline.lock().unwrap();
-                    match current.as_ref() {
-                        Some(grace) if grace.turn == turn => Some((grace.deadline, false)),
-                        Some(_) => None,
-                        None => {
-                            let deadline = Instant::now() + CANCEL_ESCALATION_GRACE;
-                            *current = Some(crate::acp::acp_client::CancelGrace {
-                                deadline,
-                                turn,
-                                scope: scope.clone(),
-                            });
-                            Some((deadline, true))
-                        }
+        epoch: u64,
+        submitted_turn: Option<TurnIdentity>,
+        adopted_window: Option<crate::acp::protocol::AcpPromptWindowId>,
+    ) -> Option<(Instant, bool)> {
+        self.shared
+            .terminal_claim
+            .with_current_epoch(epoch, || {
+                if submitted_turn.is_some_and(|turn| self.shared.turns.current() != Some(turn)) {
+                    return None;
+                }
+                let mut current = self.shared.cancel_deadline.lock().unwrap();
+                match current.as_ref() {
+                    Some(grace) if grace.turn == epoch => Some((grace.deadline, false)),
+                    Some(_) => None,
+                    None => {
+                        let deadline = Instant::now() + CANCEL_ESCALATION_GRACE;
+                        *current = Some(crate::acp::acp_client::CancelGrace {
+                            deadline,
+                            turn: epoch,
+                            scope: scope.clone(),
+                            adopted_window,
+                        });
+                        Some((deadline, true))
                     }
-                })
-            },
-        )
-        .await?
-        .flatten()
-        .ok_or_else(|| acp_internal_error("NotIssued: cancellation turn was superseded".into()))
+                }
+            })
+            .flatten()
+    }
+
+    async fn request_cancel(
+        &self,
+        scope: &Option<NativeRequestContext>,
+        epoch: u64,
+        submitted_turn: Option<TurnIdentity>,
+    ) -> AcpResult<(Instant, bool)> {
+        let arm = || self.arm_cancel_grace(scope, epoch, submitted_turn, None);
+        let native = self.control.is_some();
+        let state = &self.shared.connection_state;
+        let armed = if submitted_turn.is_some() {
+            super::command_loop::submitted_stop_effect_wait(scope.as_ref(), native, state, arm)
+                .await
+        } else {
+            current_effect_wait(scope.as_ref(), native, state, arm).await
+        };
+        armed?
+            .ok_or_else(|| acp_internal_error("NotIssued: cancellation turn was superseded".into()))
     }
 
     async fn reject_busy(
@@ -934,12 +1079,14 @@ impl Session {
         let native = self.control.is_some();
 
         if let ClientCmd::CancelInitialPrompt { id, expected } = &command {
+            // An initial-intent cancellation still names the original
+            // admission, not a new stop command against the live turn.
             if turn.correlation != Some(*expected)
                 || !self
                     .shared
                     .connection_state
                     .initial_prompt_matches(*id, *expected)
-                || current_effect(&turn.scope, native, || ()).is_err()
+                || self.shared.turns.current() != Some(turn.identity)
             {
                 return Ok(Flow::Continue);
             }
@@ -961,9 +1108,18 @@ impl Session {
                     ClientCmd::Cancel { expect, respond_to } => (expect, Some(respond_to)),
                     _ => (None, None),
                 };
-                if let Err(error) = require_operation(&scope, correlation, native) {
+                if let Err(error) = turn.require_stop_operation(&scope, correlation, native) {
                     if let Some(reply) = respond_to {
                         let _ = reply.send(Err(control_write_failed(&error)));
+                    }
+                    return Ok(Flow::Continue);
+                }
+                // The initial intent was already matched to this prompt before this branch.
+                let local_stop = expect.is_none_or(|expected| expected == turn.identity)
+                    && self.shared.turns.current() == Some(turn.identity);
+                if expect.is_some() && !local_stop {
+                    if let Some(reply) = respond_to {
+                        let _ = reply.send(Ok(CancelOutcome::Stale));
                     }
                     return Ok(Flow::Continue);
                 }
@@ -973,60 +1129,56 @@ impl Session {
                     }
                     return Ok(Flow::Continue);
                 }
-                if current_effect_wait(
-                    turn.scope.as_ref(),
-                    native,
-                    &self.shared.connection_state,
-                    || (),
-                )
-                .await
-                .is_err()
-                {
-                    return Ok(Flow::Continue);
-                }
-                let named_send = if expect.is_some() {
-                    self.send_cancel(scope.clone()).await
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = named_send {
-                    self.shared.turns.release_cancel(expect);
-                    if let Some(reply) = respond_to {
-                        let _ = reply.send(Err(control_write_failed(&error)));
+                if expect.is_some() {
+                    if let Err(error) = self.send_cancel(scope.clone()).await {
+                        self.shared.turns.release_cancel(expect);
+                        if let Some(reply) = respond_to {
+                            let _ = reply.send(Err(control_write_failed(&error)));
+                        }
+                        return Ok(Flow::Continue);
                     }
-                    return Ok(Flow::Continue);
+                    #[cfg(any(test, debug_assertions))]
+                    self.shared.wait_after_cancel_send().await;
                 }
-                let (deadline, newly_armed) =
-                    match self.request_cancel(&scope, turn.terminal_epoch).await {
-                        Ok(armed) => armed,
-                        Err(_) => return Ok(Flow::Continue),
-                    };
-                turn.start_cancel_grace(deadline);
-                let unconditional_send = if expect.is_none() {
-                    self.send_cancel(scope.clone()).await
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = unconditional_send {
-                    // A stale/refused Cancel must not drop the admitted prompt
-                    // future or leave its original SDK slot unsettled.
-                    warn!(target: "acp.protocol", %error, "cancel not issued");
-                    return Ok(Flow::Continue);
-                }
-                if current_effect_wait(scope.as_ref(), native, &self.shared.connection_state, || ())
+                let (deadline, newly_armed) = match self
+                    .request_cancel(&scope, turn.terminal_epoch, expect)
                     .await
-                    .is_err()
-                    || current_effect_wait(
-                        turn.scope.as_ref(),
-                        native,
-                        &self.shared.connection_state,
-                        || (),
-                    )
-                    .await
-                    .is_err()
                 {
-                    return Ok(Flow::Continue);
+                    Ok(armed) => armed,
+                    Err(error) => {
+                        if !turn.flags.cancelling {
+                            self.shared.turns.release_cancel(Some(turn.identity));
+                        }
+                        if let Some(reply) = respond_to {
+                            let outcome = if expect.is_some() {
+                                Ok(CancelOutcome::Requested)
+                            } else {
+                                Err(control_write_failed(&error))
+                            };
+                            let _ = reply.send(outcome);
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                };
+                if expect.is_none() {
+                    if let Err(error) = self.send_cancel(scope.clone()).await {
+                        // Do not escalate a Cancel that never entered the transport.
+                        if newly_armed {
+                            self.shared.terminal_claim.with_current_epoch(
+                                turn.terminal_epoch,
+                                || {
+                                    *self.shared.cancel_deadline.lock().unwrap() = None;
+                                },
+                            );
+                            self.shared.turns.release_cancel(Some(turn.identity));
+                        }
+                        if let Some(reply) = respond_to {
+                            let _ = reply.send(Err(control_write_failed(&error)));
+                        }
+                        return Ok(Flow::Continue);
+                    }
                 }
+                turn.start_cancel_grace(deadline);
                 if newly_armed {
                     let escalates_at = crate::time::Timestamp::now()
                         + crate::time::Duration::try_from(
@@ -1044,36 +1196,33 @@ impl Session {
                     )
                     .await;
                 }
+                if turn.stop_scope.is_none() {
+                    turn.stop_scope = scope;
+                    turn.exact_stop_submitted =
+                        local_stop && self.shared.turns.current() == Some(turn.identity);
+                }
                 if let Some(reply) = respond_to {
                     let _ = reply.send(Ok(CancelOutcome::Requested));
                 }
             }
-            ClientCmd::ForceStop => {
-                if require_operation(&scope, correlation, native).is_err()
-                    || current_effect_wait(
-                        scope.as_ref(),
-                        native,
-                        &self.shared.connection_state,
-                        || (),
-                    )
-                    .await
-                    .is_err()
-                    || current_effect_wait(
-                        turn.scope.as_ref(),
-                        native,
-                        &self.shared.connection_state,
-                        || (),
-                    )
-                    .await
-                    .is_err()
-                {
+            ClientCmd::ForceStop { expect, respond_to } => {
+                if expect != Some(turn.identity) || self.shared.turns.current() != expect {
+                    let _ = respond_to.send(Err(AcpError::NotRunning));
                     return Ok(Flow::Continue);
                 }
-                if let Err(error) = self.send_cancel(scope).await {
-                    debug!(target: "acp.protocol", %error, "cancel notification failed");
+                if let Err(error) = turn.require_stop_operation(&scope, correlation, native) {
+                    let _ = respond_to.send(Err(control_write_failed(&error)));
+                    return Ok(Flow::Continue);
                 }
+                if let Err(error) = self.send_cancel(scope.clone()).await {
+                    let _ = respond_to.send(Err(control_write_failed(&error)));
+                    return Ok(Flow::Continue);
+                }
+                turn.stop_scope = scope;
+                turn.exact_stop_submitted = true;
                 turn.flags.force_stopped = true;
                 turn.flags.shutdown = true;
+                let _ = respond_to.send(Ok(ForceStopOutcome::Active));
                 return Ok(Flow::Break);
             }
             ClientCmd::SetConfigOption {
@@ -1084,7 +1233,9 @@ impl Session {
                 self.dispatch_config_option(config_id, value, remember, scope)
                     .await;
             }
-            ClientCmd::SetMode(mode_id) => self.dispatch_mode(mode_id, true, scope),
+            ClientCmd::SetMode { mode_id, confirmed } => {
+                self.dispatch_mode(mode_id, true, scope, confirmed)
+            }
             ClientCmd::DeleteSession {
                 acp_session_id,
                 respond_to,
@@ -1144,7 +1295,7 @@ impl Session {
                     message: "a turn is in flight; stop it before clearing the conversation".into(),
                 });
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             ClientCmd::FlushForTest(done) => {
                 let _ = done.send(());
             }
@@ -1234,29 +1385,39 @@ impl Session {
             return Flow::Continue;
         }
 
-        let subagents_active = self.shared.subagent_working(now_ms());
+        let required_epoch = self.control.is_some().then_some(turn.epoch);
+        let subagents_active = self.shared.subagent_working_for(now_ms(), required_epoch);
+        let work_running = subagents_active || self.shared.background_jobs.running();
         let fire = turn
             .watchdog
-            .should_fire(Instant::now(), turn.cfg, subagents_active)
+            .should_fire(Instant::now(), turn.cfg, work_running)
             && !self.shared.aoe.leases.working(now_ms());
         let off_protocol = turn.watchdog.off_protocol_work_seen();
         let grace_secs = turn
             .watchdog
-            .effective_grace(turn.cfg, subagents_active)
+            .effective_grace(turn.cfg, work_running)
             .as_secs();
-        if fire && turn.watchdog.cost_seen() && off_protocol.is_none() && !subagents_active {
+        if fire
+            && self.control.is_none()
+            && turn.watchdog.cost_seen()
+            && off_protocol.is_none()
+            && !work_running
+        {
             // The turn finished but the PromptResponse never came: end cleanly
             // as prompt_complete with no flag set (#2237).
             info!(
                 target: "acp.protocol",
                 session = %self.shared.session_label,
                 grace_secs,
-                "silent-orphan watchdog: turn wrapped up (cost-populated usage) without PromptResponse; ending cleanly as prompt_complete"
+                "silent-orphan watchdog: turn wrapped up (cost-populated usage) without PromptResponse"
             );
-            // The runner may still be running the turn; without this the next
-            // local prompt hits the stale waiter and kills the connection.
-            if let Some(control) = self.control.as_ref() {
-                control.release_local_prompt();
+            let ended = Ok(PromptResponse::new(StopReason::EndTurn));
+            if let Some(info) = self
+                .shared
+                .completion_rate_limit(&ended, turn.flags.cancelling)
+            {
+                turn.flags.rate_limit = Some(info);
+                turn.flags.shutdown = true;
             }
             return Flow::Break;
         }
@@ -1265,7 +1426,10 @@ impl Session {
         }
 
         turn.flags.prompt_orphaned = true;
-        let Ok((deadline, _)) = self.request_cancel(&turn.scope, turn.terminal_epoch).await else {
+        let Ok((deadline, _)) = self
+            .request_cancel(&turn.scope, turn.terminal_epoch, None)
+            .await
+        else {
             turn.flags.prompt_orphaned = false;
             return Flow::Continue;
         };
@@ -1273,7 +1437,9 @@ impl Session {
         if let Err(error) = self.send_cancel(turn.scope.clone()).await {
             // Permission may have expired during the await. That is not evidence
             // that the native agent ignored a cancellation.
-            if current_effect(&turn.scope, self.control.is_some(), || ()).is_err() {
+            if let ShutdownAuthority::Refused =
+                shutdown_authority(turn.scope.as_ref(), self.control.is_some(), false)
+            {
                 turn.flags.prompt_orphaned = false;
                 return Flow::Continue;
             }
@@ -1318,7 +1484,7 @@ impl Session {
                 // Preserve the entire original envelope, including its UUID and
                 // nonce. Running this fallback never captures a replacement scope.
                 self.pending_prompts.push_back(prompt);
-                self.pending_prompts.extend(turn.steer_backlog.drain(..));
+                self.pending_prompts.append(&mut turn.steer_backlog);
             }
             Ok(outcome @ (SteerOutcome::StartedNewTurn | SteerOutcome::Unknown)) => {
                 warn!(
@@ -1347,23 +1513,37 @@ impl Session {
         }
 
         while let Ok(envelope) = self.lifecycle_rx.try_recv() {
-            if !native && envelope.epoch == turn.epoch {
+            if envelope.epoch == turn.epoch {
                 turn.apply(envelope.signal);
             }
         }
 
-        let finished = !native
-            && turn.watchdog.cost_seen()
-            && turn.watchdog.off_protocol_work_seen().is_none();
+        let finished =
+            turn.watchdog.cost_seen() && turn.watchdog.off_protocol_work_seen().is_none();
 
-        if !native
-            && !turn.flags.prompt_failed
+        // A correlated Native end-turn is stronger than best-effort usage
+        // accounting. Do not recover from SQLite if its window carried output,
+        // including output that did not reach the local watchdog.
+        let empty_reply_candidate = if native {
+            !turn.native_output_uncertain
+                && matches!(
+                    turn.flags.agent_stop_reason.as_ref(),
+                    Some(StopReason::EndTurn)
+                )
+                && turn.watchdog.off_protocol_work_seen().is_none()
+        } else {
+            finished
+        };
+
+        if !turn.flags.prompt_failed
             && !turn.flags.rejected
             && shared.profile.key == "opencode"
-            && finished
+            && empty_reply_candidate
             && !turn.watchdog.saw_progress()
             && turn.result_current
-            && current_effect(&turn.scope, native, || ()).is_ok()
+            && current_effect_wait(turn.scope.as_ref(), native, &shared.connection_state, || ())
+                .await
+                .is_ok()
         {
             if let Some(message) =
                 recover_opencode_prompt_error(&self.acp_session_id.0, prompt_started_at_ms)
@@ -1406,6 +1586,7 @@ impl Session {
             .claim_epoch(turn.terminal_epoch, failed);
 
         if claimed {
+            clear_captured_rejections(&shared.rate_limit_rejections);
             if let Some(info) = turn.flags.rate_limit.take() {
                 turn.preceding.push(Event::RateLimit { info });
             }
@@ -1427,11 +1608,35 @@ impl Session {
                 });
             }
 
+            // A host stop is not a Native prompt response. Only the terminal
+            // can use the submitted Stop's scope; preceding events keep theirs.
+            let stop_scope = if turn.flags.force_stopped || turn.flags.agent_unresponsive {
+                let qualify = turn.exact_stop_submitted
+                    && crate::acp::operation_effect::ControlKind::Stopped(reason)
+                        .is_submitted_stop_terminal();
+                match (qualify, turn.stop_scope.as_ref()) {
+                    (true, Some(stop)) => {
+                        let Some(terminal) = turn.scope.as_ref().and_then(|original| {
+                            stop.clone().with_submitted_stop_terminal(
+                                original,
+                                shared.terminal_claim.clone(),
+                                turn.terminal_epoch,
+                            )
+                        }) else {
+                            return false;
+                        };
+                        Some(terminal)
+                    }
+                    (_, stop) => stop.cloned(),
+                }
+            } else {
+                None
+            };
             if !shared
                 .publish_terminal(
                     turn.terminal_epoch,
-                    turn.sender,
-                    turn.scope.clone(),
+                    (turn.sender, turn.scope.clone()),
+                    stop_scope,
                     reason.into(),
                     std::mem::take(&mut turn.preceding),
                     turn.flags.result_observed,
@@ -1448,7 +1653,7 @@ impl Session {
             && current_effect(&turn.scope, native, || ()).is_ok()
             && shared.subagent_working(now_ms())
         {
-            shared.arm_for_subagent_activity().await;
+            shared.arm_for_subagent_activity(now_ms()).await;
         }
         info!(
             target: "acp.protocol",
@@ -1459,6 +1664,26 @@ impl Session {
             "turn finished; original local prompt slot settled"
         );
 
-        turn.flags.shutdown && current_effect(&turn.scope, native, || ()).is_ok()
+        if !turn.flags.shutdown {
+            return false;
+        }
+        let stopped = (turn.flags.force_stopped || turn.flags.agent_unresponsive)
+            .then_some(turn.stop_scope.as_ref())
+            .flatten();
+        loop {
+            match shutdown_authority(stopped.or(turn.scope.as_ref()), native, stopped.is_some()) {
+                ShutdownAuthority::Current => return true,
+                ShutdownAuthority::Refused => return false,
+                ShutdownAuthority::Busy => {
+                    // Terminal publication can briefly hold the registry lock.
+                    // Retry authority only, never the Cancel or Force stop write.
+                    tokio::select! {
+                        biased;
+                        _ = shared.connection_state.wait_callback_end() => return false,
+                        _ = tokio::time::sleep(AUTHORITY_RECHECK) => {}
+                    }
+                }
+            }
+        }
     }
 }

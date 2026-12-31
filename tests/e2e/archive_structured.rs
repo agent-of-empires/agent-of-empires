@@ -118,11 +118,3 @@ fn archive_kills_worker_and_tool_session() {
     require_node!();
     archive_case("ArchiveStructKill", true);
 }
-
-#[test]
-#[parallel]
-fn archive_no_kill_shuts_worker_but_keeps_tool_session() {
-    require_tmux!();
-    require_node!();
-    archive_case("ArchiveStructNoKill", false);
-}

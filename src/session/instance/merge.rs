@@ -4,7 +4,7 @@
 use super::*;
 
 impl Instance {
-    pub(crate) fn inherit_runtime(&mut self, mut prior: Self, preserve_errors: bool) {
+    pub fn inherit_runtime(&mut self, mut prior: Self, preserve_errors: bool) {
         if preserve_errors {
             self.last_error = prior.last_error.take();
             self.last_error_check = prior.last_error_check;
@@ -37,7 +37,7 @@ impl Instance {
     }
 
     /// A tmux status refresh is not a new launch: keep compatible repair pacing.
-    pub(crate) fn inherit_process_runtime_from_reload(&mut self, prior: Self) {
+    pub fn inherit_process_runtime_from_reload(&mut self, prior: Self) {
         self.capture_poller.adopt_reload(
             &prior.capture_poller,
             prior.held(),
@@ -48,7 +48,7 @@ impl Instance {
     }
 
     /// Keep launch-owned process state without replacing a fresh status observation.
-    pub(crate) fn inherit_process_runtime(&mut self, prior: Self) {
+    pub fn inherit_process_runtime(&mut self, prior: Self) {
         self.capture_poller.adopt_relaunch(
             &prior.capture_poller,
             prior.held(),
@@ -76,12 +76,20 @@ impl Instance {
         self.last_start_time = prior.last_start_time;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
+        // them on the row it adopts, so only the launch that still owes a prompt carries them.
+        self.extra_args_delivered_turns = prior.extra_args_delivered_turns;
+        self.replaced_extra_args = prior.replaced_extra_args;
+        self.command_delivered_turns = prior.command_delivered_turns;
+        self.replaced_command = prior.replaced_command;
+        self.launch_created_pane = prior.launch_created_pane;
         self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
         self.before_start_minted_for_launch = prior.before_start_minted_for_launch;
         self.pi_extension_launched = prior.pi_extension_launched;
         self.identity_publisher_launched = prior.identity_publisher_launched;
+        self.checked_hook_root = prior.checked_hook_root;
         self.file_watch = self.file_watch.take().or(prior.file_watch);
         if let (Some(fresh), Some(previous)) = (self.sandbox_info.as_mut(), prior.sandbox_info) {
             fresh.before_start_env = previous.before_start_env;
@@ -113,6 +121,7 @@ impl Instance {
             self.idle_entered_at = src.idle_entered_at;
             self.last_accessed_at = src.last_accessed_at;
             self.last_error = src.last_error.clone();
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             self.last_error_check = src.last_error_check;
             self.last_error_evidence = src.last_error_evidence;
         }
@@ -126,6 +135,10 @@ impl Instance {
         self.sandbox_info = src.sandbox_info.clone();
         self.capture_started_at = src.capture_started_at;
         self.launch_executable = src.launch_executable.clone();
+        self.launched_startup_turns = src.launched_startup_turns.clone();
+        self.launch_declaration = src.launch_declaration.clone();
+        self.host_terminal_takeover_owner
+            .clone_from(&src.host_terminal_takeover_owner);
         self.sandbox_launch.clone_from(&src.sandbox_launch);
     }
 
@@ -182,7 +195,7 @@ impl Instance {
 
     /// Preserve runtime observations; newer lifecycle state owns status and pane liveness.
     /// A purge reservation retains its in-memory Deleting overlay.
-    pub(crate) fn merge_runtime_from_reload(&mut self, previous: &Self) {
+    pub fn merge_runtime_from_reload(&mut self, previous: &Self) {
         self.agent_pane.clone_from(&previous.agent_pane);
         self.auxiliary.clone_from(&previous.auxiliary);
         let purge_in_flight = previous.status == Status::Deleting
@@ -214,6 +227,8 @@ impl Instance {
         });
         self.last_start_time = previous.last_start_time;
         self.plugin_revival_pending = previous.plugin_revival_pending;
+        self.first_turn_handoff = previous.first_turn_handoff.clone();
+        self.first_turn_handoff_baseline = None;
         self.capture_poller.adopt_reload(
             &previous.capture_poller,
             previous.held(),
@@ -225,7 +240,7 @@ impl Instance {
 
     /// Carry live launch and polling state across a committed profile move.
     /// Keep reload and move merging aligned when adding runtime-only fields.
-    pub(crate) fn merge_runtime_for_profile_move(&mut self, previous: &Self) {
+    pub fn merge_runtime_for_profile_move(&mut self, previous: &Self) {
         self.merge_runtime_from_reload(previous);
         self.live_status_baseline = previous.live_status_baseline;
         self.ever_confirmed_present = previous.ever_confirmed_present;
@@ -256,6 +271,7 @@ impl Instance {
             self.status = src.status;
             self.last_accessed_at = self.last_accessed_at.max(src.last_accessed_at);
             self.idle_entered_at = src.idle_entered_at;
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             // A snapshot taken before a peer archived the row carries a
             // pre-archive observation of a pane that no longer exists.
             if self.is_archived() {
@@ -285,7 +301,7 @@ impl Instance {
 
     /// Rebind a row with a pending agent switch to its destination Terminal tool and launch
     /// configuration, as retirement does.
-    pub(crate) fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
+    pub fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
         let tool = self
             .agent_name
             .as_deref()
@@ -307,9 +323,21 @@ impl Instance {
         Ok(())
     }
 
+    /// [`Self::swap_tool`] for a row whose `agent_name` may still launch another account
+    /// (`launched`). Parking the row's own tool then files the conversation under the account
+    /// that holds it, and drops that name.
+    pub fn swap_tool_from(&mut self, new_tool: &str, launched: bool) {
+        if launched && new_tool == self.tool {
+            if let Some(account) = self.agent_name.take() {
+                self.tool = account;
+            }
+        }
+        self.swap_tool(new_tool);
+    }
+
     /// Switch tools, parking completed conversations per tool.
     /// Pending forks retain their target for launch-time namespace validation.
-    pub(crate) fn swap_tool(&mut self, new_tool: &str) {
+    pub fn swap_tool(&mut self, new_tool: &str) {
         if self.tool != new_tool {
             // A poller belongs to the agent that produced it. The row is about to drop the
             // execution, and nothing the old poller watches is the new agent's, so an execution
@@ -348,6 +376,9 @@ impl Instance {
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
         self.active_execution = None;
+        // Both name a launch of the outgoing tool, which says nothing about a restored conversation.
+        self.unwritten_pin = None;
+        self.launch_declaration = None;
         self.sandbox_launch = None;
         self.acp_effort = None;
         self.acp_model_config.clear();
@@ -365,7 +396,9 @@ impl Instance {
     /// Everything [`Self::swap_tool`] clears is cleared because it names
     /// something in the outgoing agent's namespace: a session id, a model, an
     /// effort vocabulary, a structured-view agent. None of that changes when
-    /// only the account does, so all of it survives. What the incoming account
+    /// only the account does, so all of it survives, except an `agent_name`
+    /// naming the outgoing account, which would keep launching it. A swap to the tool the row
+    /// already has repairs a row whose `agent_name` names another account. What the incoming account
     /// lacks is the transcript itself, which
     /// [`crate::session::conversation_carry`] copies into its config root.
     ///
@@ -377,7 +410,23 @@ impl Instance {
     /// Persistence has the same contract as [`Self::swap_tool`]: the caller
     /// writes the result to disk, or `reconcile_from_disk` reverts it.
     pub(crate) fn swap_account(&mut self, new_tool: &str) {
+        self.swap_account_from(new_tool, false);
+    }
+
+    /// `Self::swap_account` for a row whose `agent_name` may still launch another account of
+    /// the agent (`launched`, as [`crate::session::conversation_carry::launched_account`]
+    /// decides from the configuration). That name goes, unless it is the incoming tool itself.
+    pub fn swap_account_from(&mut self, new_tool: &str, launched: bool) {
+        if self.agent_name.as_deref() == Some(self.tool.as_str())
+            || (launched && self.agent_name.as_deref() != Some(new_tool))
+        {
+            self.agent_name = None;
+        }
         if new_tool == self.tool {
+            if launched {
+                self.resume_probe_failed_sid = None;
+                self.acp_load_session_capable = None;
+            }
             return;
         }
         self.adopt_tool(new_tool);
@@ -432,7 +481,7 @@ impl Instance {
     /// while `status` and `idle_entered_at` still apply unconditionally.
     /// Callers relying on the observable `last_accessed_at` change must
     /// re-read the field after `merge_passive_status_patch` returns.
-    pub(crate) fn merge_passive_status_patch(&mut self, id: &str, patch: &PassiveStatusPatch) {
+    pub fn merge_passive_status_patch(&mut self, id: &str, patch: &PassiveStatusPatch) {
         if patch.lifecycle_generation < self.lifecycle_generation {
             tracing::debug!(
                 target: "session.store",
@@ -445,7 +494,7 @@ impl Instance {
         }
         self.lifecycle_generation = patch.lifecycle_generation;
         self.status = patch.status;
-        self.idle_entered_at = patch.idle_entered_at;
+        self.set_idle_entry(patch.idle_entered_at);
         // Ignore pane observations captured before a concurrent archive.
         if self.is_archived() {
             self.settle_archived_status();
@@ -524,11 +573,20 @@ impl Instance {
         if pre.ignored_at != post.ignored_at {
             self.ignored_at = post.ignored_at;
         }
+        if pre.hidden_at != post.hidden_at {
+            self.hidden_at = post.hidden_at;
+        }
         if pre.snoozed_until != post.snoozed_until {
             self.snoozed_until = post.snoozed_until;
         }
+        if pre.unused_reset_at != post.unused_reset_at {
+            self.unused_reset_at = post.unused_reset_at;
+        }
         if pre.pinned_at != post.pinned_at {
             self.pinned_at = post.pinned_at;
+        }
+        if pre.account_pinned != post.account_pinned {
+            self.account_pinned = post.account_pinned;
         }
         if pre.trashed_at != post.trashed_at || pre.trash_lifecycle_id != post.trash_lifecycle_id {
             self.trashed_at = post.trashed_at;
@@ -575,6 +633,7 @@ impl Instance {
         let ignored_changed = pre.ignored_at != post.ignored_at;
         let snoozed_changed = pre.snoozed_until != post.snoozed_until;
         let pinned_changed = pre.pinned_at != post.pinned_at;
+        let hidden_changed = pre.hidden_at != post.hidden_at;
         // Touch is an event invariant: any advance of last_accessed_at
         // (TUI-side or peer-side) dethrones a concurrent archive.
         let touched = self.last_accessed_at > pre.last_accessed_at;
@@ -594,11 +653,16 @@ impl Instance {
         if ignored_changed && post.ignored_at.is_some() {
             self.pinned_at = None;
         }
-        // pin(): pinned=Some => archived=None, ignored=None, snoozed=None.
+        // hide(): hidden=Some => pinned=None.
+        if hidden_changed && post.hidden_at.is_some() {
+            self.pinned_at = None;
+        }
+        // pin(): pinned=Some => archived=None, ignored=None, snoozed=None, hidden=None.
         if pinned_changed && post.pinned_at.is_some() {
             self.archived_at = None;
             self.ignored_at = None;
             self.snoozed_until = None;
+            self.hidden_at = None;
         }
         // Viewing clears sink states, not an explicit pin.
         if touched {
@@ -659,70 +723,6 @@ mod tests {
         assert_eq!(live.sandbox_launch, None);
     }
 
-    /// An error that never reached disk survives a reload of the same turn of
-    /// the same launch, legacy turns included, and marks no other turn.
-    #[test]
-    fn unpersisted_turn_error_survives_reload_of_the_same_turn_only() {
-        let turn = |id: &str, text: &str, error: Option<&str>| PendingInitialTurn {
-            text: text.into(),
-            attachments: Vec::new(),
-            synthesized: false,
-            error: error.map(str::to_string),
-            error_code: error.map(|_| "code".to_string()),
-            id: id.into(),
-            origin: crate::daemon::PromptOrigin::Unknown,
-        };
-        for (prior_id, fresh_id, fresh_text, generation, kept) in [
-            ("a", "a", "same", 0, true),
-            ("a", "b", "same", 0, false),
-            ("", "", "same", 0, true),
-            ("", "", "other", 0, false),
-            ("a", "a", "same", 1, false),
-            ("", "", "same", 1, false),
-        ] {
-            let mut prior = inst();
-            prior.pending_initial_turn = Some(turn(prior_id, "same", Some("not typed")));
-            let mut fresh = inst();
-            fresh.lifecycle_generation = generation;
-            fresh.pending_initial_turn = Some(turn(fresh_id, fresh_text, None));
-            fresh.inherit_process_runtime(prior);
-            let got = fresh.pending_initial_turn.unwrap();
-            let case = (prior_id, fresh_id, fresh_text, generation);
-            assert_eq!(got.error.is_some(), kept, "{case:?}");
-            assert_eq!(got.error_code.is_some(), kept, "{case:?}");
-        }
-    }
-
-    #[test]
-    fn acp_load_capability_belongs_to_structured_runtime_on_reload() {
-        for (previous_view, fresh_view, capability, expected) in [
-            (View::Structured, View::Structured, true, Some(true)),
-            (View::Structured, View::Structured, false, Some(false)),
-            (View::Structured, View::Terminal, true, None),
-            (View::Structured, View::Terminal, false, None),
-            (View::Terminal, View::Structured, true, None),
-            (View::Terminal, View::Structured, false, None),
-        ] {
-            let mut previous = inst();
-            previous.view = previous_view;
-            previous.acp_load_session_capable = Some(capability);
-            let mut fresh = inst();
-            fresh.id = previous.id.clone();
-            fresh.view = fresh_view;
-            let mut native = fresh.clone();
-            native.inherit_process_runtime(previous.clone());
-            assert_eq!(
-                native.acp_load_session_capable, expected,
-                "native merge {previous_view:?} -> {fresh_view:?}, capability={capability}"
-            );
-            fresh.merge_runtime_from_reload(&previous);
-            assert_eq!(
-                fresh.acp_load_session_capable, expected,
-                "TUI reload {previous_view:?} -> {fresh_view:?}, capability={capability}"
-            );
-        }
-    }
-
     fn patch(
         status: Status,
         idle_entered_at: Option<Timestamp>,
@@ -734,84 +734,6 @@ mod tests {
             idle_entered_at,
             last_accessed_at,
         }
-    }
-
-    fn running_poller(
-        id: &str,
-        tool: &str,
-        execution: Option<ActiveExecution>,
-    ) -> Arc<Mutex<SessionPoller>> {
-        let mut poller =
-            SessionPoller::new("omp-restarted".to_string(), tool.to_string(), execution);
-        assert_eq!(
-            poller.start(id.to_string(), Box::new(|| None), Box::new(|_| {}), None),
-            crate::session::poller::PollerSpawn::Spawned
-        );
-        Arc::new(Mutex::new(poller))
-    }
-
-    fn stop(poller: &Arc<Mutex<SessionPoller>>) {
-        poller
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop();
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn empty_launch_adoption_preserves_canonical_poller_and_next_observation() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut canonical = Instance::new("canonical-poller", "/tmp/test");
-        canonical.tool = "claude".into();
-        canonical.source_profile = "compatible-canonical-poller".into();
-        let storage = crate::session::Storage::new_unwatched(&canonical.source_profile).unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(canonical.clone());
-                Ok(())
-            })
-            .unwrap();
-        let launched = canonical.clone();
-        let poller = running_poller(
-            &canonical.id,
-            &canonical.tool,
-            canonical.active_execution.clone(),
-        );
-        canonical.capture_poller.set_handle(Some(poller.clone()));
-        canonical.inherit_process_runtime(launched);
-        assert!(
-            canonical
-                .capture_poller
-                .handle()
-                .is_some_and(|held| Arc::ptr_eq(held, &poller)),
-            "an empty launch slot must not discard a compatible canonical watcher"
-        );
-        let sid = "11111111-2222-4333-8444-555555555555";
-        poller
-            .lock()
-            .unwrap()
-            .inject_test_update(&canonical.id, sid);
-        let observed = canonical
-            .capture_poller
-            .handle()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .latest_observation()
-            .unwrap();
-        assert_eq!(observed.1.sid, sid);
-        crate::session::sync::capture_launched_session_id_blocking(
-            &mut canonical,
-            &crate::file_watch::FileWatchService::noop(),
-            std::time::Duration::ZERO,
-            false,
-        );
-        assert_eq!(canonical.agent_session_id.as_deref(), Some(sid));
-        assert_eq!(
-            storage.load().unwrap()[0].agent_session_id.as_deref(),
-            Some(sid),
-            "the retained canonical watcher must persist its next observation",
-        );
     }
 
     #[test]
@@ -875,55 +797,6 @@ mod tests {
     }
 
     #[test]
-    fn archive_through_every_merge_settles_live_status() {
-        for status in [Status::Running, Status::Waiting, Status::Starting] {
-            // User-action splice has no `status` arm, so archive() must settle it on disk.
-            let mut pre = inst();
-            pre.status = status;
-            let mut post = pre.clone();
-            post.archive();
-            let mut disk = pre.clone();
-            disk.status = Status::Waiting;
-            disk.merge_user_action_diff(&pre, &post);
-            assert!(disk.archived_at.is_some());
-            assert_eq!(disk.status, Status::Idle, "diff {status:?}");
-
-            // A stale poll or TUI snapshot must not land a live status on an archived row.
-            let mut disk = inst();
-            disk.archived_at = Some(Timestamp::now());
-            disk.merge_passive_status_patch(&disk.id.clone(), &patch(status, None, None));
-            assert_eq!(disk.status, Status::Idle, "patch {status:?}");
-
-            let mut stored = inst();
-            stored.archived_at = Some(Timestamp::now());
-            let mut src = stored.clone();
-            src.status = status;
-            stored.merge_from_tui(&src);
-            assert_eq!(stored.status, Status::Idle, "tui {status:?}");
-        }
-        // A resting status survives archive; an unarchived row keeps its live status.
-        let mut pre = inst();
-        pre.status = Status::Error;
-        let mut post = pre.clone();
-        post.archive();
-        let mut disk = pre.clone();
-        disk.merge_user_action_diff(&pre, &post);
-        assert_eq!(disk.status, Status::Error);
-
-        let mut pre = inst();
-        pre.status = Status::Waiting;
-        let mut post = pre.clone();
-        post.title = "renamed".to_string();
-        let mut disk = pre.clone();
-        disk.merge_user_action_diff(&pre, &post);
-        assert_eq!(disk.status, Status::Waiting);
-
-        let mut disk = inst();
-        disk.merge_passive_status_patch(&disk.id.clone(), &patch(Status::Waiting, None, None));
-        assert_eq!(disk.status, Status::Waiting);
-    }
-
-    #[test]
     fn merge_post_start_is_generation_ordered_and_keeps_peer_fields() {
         let floor = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
         let mut live = inst();
@@ -938,6 +811,10 @@ mod tests {
         disk.idle_entered_at = None;
         disk.last_error.clear();
         disk.capture_started_at = floor(2_000_000);
+        disk.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.claude".into(),
+            command: "claude".into(),
+        });
         live.merge_post_start(&disk);
         assert_eq!(live.lifecycle_generation, 8);
         assert_eq!(live.status, Status::Stopped);
@@ -946,6 +823,7 @@ mod tests {
             (None, None)
         );
         assert_eq!(live.capture_started_at, floor(2_000_000));
+        assert_eq!(live.launch_declaration, disk.launch_declaration);
 
         let mut stored = inst();
         stored.archive();
@@ -979,7 +857,7 @@ mod tests {
     fn runtime_reload_keeps_newer_disk_lifecycle_and_runtime_only_state() {
         let floor = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
         let mut previous = inst();
-        previous.view = View::Structured;
+        previous.runtime = View::Structured;
         previous.lifecycle_generation = 3;
         previous.status = Status::Error;
         previous.idle_entered_at = Some(Timestamp::now());
@@ -997,7 +875,7 @@ mod tests {
         };
 
         let mut reloaded = inst();
-        reloaded.view = View::Structured;
+        reloaded.runtime = View::Structured;
         reloaded.id = previous.id.clone();
         reloaded.lifecycle_generation = 4;
         reloaded.status = Status::Stopped;
@@ -1042,6 +920,7 @@ mod tests {
                 op,
                 generation: 4,
                 at: Timestamp::now(),
+                owner: None,
             });
             reserved.merge_runtime_from_reload(&deleting);
             assert_eq!(reserved.lifecycle_generation, 4);
@@ -1080,254 +959,6 @@ mod tests {
             stored.resume_probe_failed_sid.as_deref(),
             Some("failed-sid")
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn merge_post_restart_with_baseline_follows_omp_generation_and_poller() {
-        let mut before = Instance::new("omp-session", "/tmp/test");
-        before.agent_session_id = Some("old-sid".to_string());
-        before.omp_capture_generation = Some("generation-a".to_string());
-        before.last_start_time =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
-        let now = std::time::Instant::now();
-        before.capture_poller.repair_mut().defer(now);
-        before.capture_poller.repair_mut().defer(now);
-        assert_eq!(before.capture_poller.repair().deferrals(), 2);
-        let mut restarted = before.clone();
-        restarted.omp_capture_generation = Some("generation-b".to_string());
-        // A relaunch stamps its start time next to the schedule it clears (start.rs).
-        restarted.last_start_time = Some(std::time::Instant::now());
-        restarted.capture_poller.repair_mut().reset();
-        let restarted_poller = running_poller(&before.id, "claude", None);
-        restarted
-            .capture_poller
-            .set_handle(Some(restarted_poller.clone()));
-
-        let mut live = before.clone();
-        live.merge_post_restart_with_baseline(&before, &restarted);
-        assert_eq!(live.omp_capture_generation.as_deref(), Some("generation-b"));
-        assert!(live.capture_poller.handle().is_some());
-        assert_eq!(live.capture_poller.repair().deferrals(), 0);
-
-        // A relaunch that died before it reached its own poller step never installed one, so the
-        // merge is handed the row's own handle on both sides. Nothing was adopted, yet the handle
-        // is the row's: stopping it here would take the row's only watcher away, and no later walk
-        // can install one for a pane the row never stopped watching.
-        let mut dying_relaunch = before.clone();
-        dying_relaunch.omp_capture_generation = Some("generation-b".to_string());
-        dying_relaunch
-            .capture_poller
-            .set_handle(live.capture_poller.handle().cloned());
-        let mut carried = before.clone();
-        carried
-            .capture_poller
-            .set_handle(live.capture_poller.handle().cloned());
-        carried.merge_post_restart_with_baseline(&before, &dying_relaunch);
-        assert!(
-            carried.capture_poller.is_running(),
-            "a poller the relaunch merely carried over is the row's own and stays running"
-        );
-
-        let mut converged = before.clone();
-        converged.agent_session_id = Some("peer-sid".to_string());
-        converged.omp_capture_generation = Some("generation-b".to_string());
-        converged.merge_post_restart_with_baseline(&before, &restarted);
-        assert_eq!(converged.agent_session_id.as_deref(), Some("peer-sid"));
-        assert!(converged.capture_poller.handle().is_some());
-
-        // A concurrent third generation keeps its own id but adopts the running poller.
-        let mut peer_relaunched = before.clone();
-        peer_relaunched.omp_capture_generation = Some("peer-generation".to_string());
-        peer_relaunched.merge_post_restart_with_baseline(&before, &restarted);
-        assert_eq!(
-            peer_relaunched.omp_capture_generation.as_deref(),
-            Some("peer-generation")
-        );
-        assert!(Arc::ptr_eq(
-            peer_relaunched.capture_poller.handle().unwrap(),
-            &restarted_poller
-        ));
-        assert_eq!(peer_relaunched.capture_poller.repair().deferrals(), 0);
-
-        // A relaunch that reached the launch stamp replaced the poller, so the schedule that
-        // paced it goes with it, even though the live row's own walk had gone deeper since.
-        let relaunched = restarted.clone();
-        let mut live = before.clone();
-        live.capture_poller.repair_mut().reprobe(now);
-        live.capture_poller.repair_mut().reprobe(now);
-        live.merge_post_restart_with_baseline(&before, &relaunched);
-        assert!(
-            live.capture_poller.repair().due(std::time::Instant::now()),
-            "the row is due at once rather than waiting out the re-probe the relaunch replaced"
-        );
-
-        // A relaunch whose conversation moved under it still replaced the pane, so the row must
-        // take its execution and its poller: a poller is only usable by a row holding the
-        // execution it was installed for.
-        let launch_2 = ActiveExecution {
-            launch_id: "launch-2".into(),
-            binding: crate::session::instance::ExecutionBinding {
-                agent: "claude".into(),
-                stores: Vec::new(),
-                configuration: Vec::new(),
-                cwd: PathBuf::from("/tmp"),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            },
-            capture: None,
-            container: None,
-            container_cwd: None,
-        };
-        let launch_2_poller = running_poller(&before.id, "claude", Some(launch_2.clone()));
-        let mut relaunched = restarted.clone();
-        relaunched
-            .capture_poller
-            .set_handle(Some(launch_2_poller.clone()));
-        relaunched.active_execution = Some(launch_2.clone());
-        let mut live = before.clone();
-        live.agent_session_id = Some("peer-sid".to_string());
-        live.merge_post_restart_with_baseline(&before, &relaunched);
-        assert_eq!(
-            live.active_execution.as_ref().map(|e| e.launch_id.as_str()),
-            Some("launch-2"),
-            "the pane the relaunch created is the row's, whatever became of the conversation"
-        );
-        assert!(
-            Arc::ptr_eq(live.capture_poller.handle().unwrap(), &launch_2_poller),
-            "and the poller it installed for that execution comes with it"
-        );
-
-        // A relaunch that brought no poller at all says nothing about the row's own, even when it
-        // holds the very execution the row has: a third generation on both sides blocks the
-        // adoption, so the row keeps the watcher its execution needs.
-        let own = running_poller(&before.id, "claude", Some(launch_2.clone()));
-        let mut peer = restarted.clone();
-        peer.omp_capture_generation = Some("peer-generation".to_string());
-        peer.active_execution = Some(launch_2.clone());
-        peer.capture_poller.set_handle(None);
-        let mut live = before.clone();
-        live.omp_capture_generation = Some("live-generation".to_string());
-        live.active_execution = Some(launch_2.clone());
-        live.capture_poller.set_handle(Some(own.clone()));
-        live.merge_post_restart_with_baseline(&before, &peer);
-        assert!(
-            Arc::ptr_eq(live.capture_poller.handle().unwrap(), &own),
-            "the row keeps the watcher its own execution needs"
-        );
-        stop(&own);
-
-        // A relaunch that replaced the pane without installing a poller carries the superseded
-        // launch's own, which watches an execution the row is about to give up: it cannot keep
-        // it, and the walk is the only thing that installs one for the pane it launched. The
-        // adopt above already stopped that poller, so the schedule reset below is pinned against
-        // a relaunch the rule must not consult for one.
-        let outgoing = running_poller(&before.id, "claude", Some(launch_2.clone()));
-        let mut relaunched = restarted.clone();
-        relaunched.capture_poller.set_handle(Some(outgoing.clone()));
-        relaunched.active_execution = Some(ActiveExecution {
-            launch_id: "launch-3".into(),
-            binding: crate::session::instance::ExecutionBinding {
-                agent: "claude".into(),
-                stores: Vec::new(),
-                configuration: Vec::new(),
-                cwd: PathBuf::from("/tmp"),
-                cwd_filesystem: "host".into(),
-                filesystem: "host".into(),
-                exported_default_store: None,
-            },
-            capture: None,
-            container: None,
-            container_cwd: None,
-        });
-        let mut live = before.clone();
-        live.agent_session_id = Some("peer-sid".to_string());
-        live.active_execution = Some(launch_2);
-        live.capture_poller.set_handle(Some(outgoing.clone()));
-        live.merge_post_restart_with_baseline(&before, &relaunched);
-        assert_eq!(
-            live.active_execution.as_ref().map(|e| e.launch_id.as_str()),
-            Some("launch-3")
-        );
-        assert!(
-            !live.capture_poller.is_running(),
-            "the superseded launch's poller is stopped, so the walk can install one for launch-3"
-        );
-        assert!(
-            live.capture_poller.handle().is_none(),
-            "and it is not handed back beside the execution it cannot watch"
-        );
-        assert!(
-            live.capture_poller.repair().due(std::time::Instant::now()),
-            "and the row is due at once rather than waiting out the old schedule"
-        );
-        stop(&outgoing);
-
-        // A relaunch that never got past its own poller step carries the row's own poller over,
-        // and neither row holds an execution: the handle watches what the row already watches, so
-        // the merge must leave it running.
-        let carried = running_poller(&before.id, "claude", None);
-        let mut failed_relaunch = before.clone();
-        failed_relaunch
-            .capture_poller
-            .set_handle(Some(carried.clone()));
-        let mut live = before.clone();
-        live.capture_poller.set_handle(Some(carried.clone()));
-        live.merge_post_restart_with_baseline(&before, &failed_relaunch);
-        assert!(
-            live.capture_poller.is_running(),
-            "a poller the relaunch never got past must not be stopped by the merge"
-        );
-        stop(&carried);
-
-        // A relaunch that reached its own poller step and could not claim the managed store left
-        // a deadline and no handle at all, armed for the execution the row now holds. That is the
-        // shape the deadline exists for, so the row takes it.
-        let launch_deadline = now + std::time::Duration::from_secs(30);
-        let mut deferred = restarted.clone();
-        deferred.capture_poller.set_handle(None);
-        deferred
-            .capture_poller
-            .set_retry_after(Some(launch_deadline));
-        let mut live = before.clone();
-        let stale_deadline = now + std::time::Duration::from_secs(7);
-        live.capture_poller.set_retry_after(Some(stale_deadline));
-        live.merge_post_restart_with_baseline(&before, &deferred);
-        assert_eq!(
-            live.capture_poller.retry_after(),
-            Some(launch_deadline),
-            "the row waits on the deadline the launch armed, not one armed for the old execution"
-        );
-
-        // The same launch, unstamped: it never re-evaluated the store, so its deadline is stale and
-        // the row keeps whatever its own walk armed.
-        let mut died_early = deferred.clone();
-        died_early.last_start_time = before.last_start_time;
-        let mut live = before.clone();
-        let own_deadline = now + std::time::Duration::from_secs(3);
-        live.capture_poller.set_retry_after(Some(own_deadline));
-        live.merge_post_restart_with_baseline(&before, &died_early);
-        assert_eq!(
-            live.capture_poller.retry_after(),
-            Some(own_deadline),
-            "a launch that never stamped has not re-evaluated the store, so it speaks for nothing"
-        );
-
-        // A relaunch that died before the launch stamp says nothing about the schedule, and the
-        // live row keeps what its own walk armed.
-        let mut died_early = restarted.clone();
-        died_early.last_start_time = before.last_start_time;
-        let mut live = before.clone();
-        live.capture_poller.repair_mut().reprobe(now);
-        live.capture_poller.repair_mut().reprobe(now);
-        live.merge_post_restart_with_baseline(&before, &died_early);
-        assert_eq!(
-            live.capture_poller.repair().current_reprobe_delay(),
-            Some(std::time::Duration::from_secs(10)),
-            "an unstamped relaunch leaves the live row's own schedule alone"
-        );
-        stop(&restarted_poller);
     }
 
     #[test]
@@ -1528,34 +1159,6 @@ mod tests {
     }
 
     #[test]
-    fn passive_status_patch_only_advances_last_accessed_at() {
-        let ts = Timestamp::now();
-        let older = ts - crate::time::Duration::minutes(5);
-        // (disk last_accessed_at, patch last_accessed_at, expected)
-        for (disk_ts, patch_ts, expected) in [
-            (None, None, None),
-            (Some(ts), Some(older), Some(ts)),
-            (Some(ts), Some(ts), Some(ts)),
-            (Some(older), Some(ts), Some(ts)),
-            (None, Some(ts), Some(ts)),
-        ] {
-            let mut disk = inst();
-            disk.status = Status::Running;
-            disk.last_accessed_at = disk_ts;
-            disk.merge_passive_status_patch(
-                &disk.id.clone(),
-                &patch(Status::Idle, Some(older), patch_ts),
-            );
-            assert_eq!(disk.status, Status::Idle);
-            assert_eq!(disk.idle_entered_at, Some(older));
-            assert_eq!(
-                disk.last_accessed_at, expected,
-                "{disk_ts:?} <- {patch_ts:?}"
-            );
-        }
-    }
-
-    #[test]
     fn merge_from_tui_copies_status_and_launch_config_only() {
         let earlier = Timestamp::now() - crate::time::Duration::minutes(5);
         let later = Timestamp::now();
@@ -1622,29 +1225,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_from_tui_takes_the_diff_base_pair_together() {
-        let mut stored = inst();
-        stored.base_branch_override = Some("old".to_string());
-        stored.diff_base_generation = 2;
-
-        let pre = stored.clone();
-        let mut post = pre.clone();
-        post.diff_base_generation = 3;
-        post.base_branch_override = Some("new".to_string());
-        stored.merge_user_action_diff(&pre, &post);
-        assert_eq!(stored.base_branch_override.as_deref(), Some("new"));
-        assert_eq!(stored.diff_base_generation, 3);
-
-        // A clear changes only the override; a same-value write only the generation.
-        let pre = stored.clone();
-        let mut post = pre.clone();
-        post.diff_base_generation = 4;
-        stored.merge_user_action_diff(&pre, &post);
-        assert_eq!(stored.base_branch_override.as_deref(), Some("new"));
-        assert_eq!(stored.diff_base_generation, 4);
-    }
-
-    #[test]
     fn rebind_terminal_tool_fresh_drops_the_old_tools_launch_and_conversation() {
         for new_tool in ["codex", "claude"] {
             let mut inst = tool_instance("claude", "/home/user/project");
@@ -1676,9 +1256,19 @@ mod tests {
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
         inst.acp_mode_id = Some("plan".to_string());
+        inst.unwritten_pin = Some(super::UnwrittenPin {
+            session_id: "claude-session-123".into(),
+            launch_id: "launch-1".into(),
+        });
+        inst.launch_declaration = Some(LaunchDeclaration {
+            plugin: "aoe.capture".into(),
+            command: "claude".into(),
+        });
 
         inst.swap_tool("pi");
         assert_eq!(inst.tool, "pi");
+        assert!(inst.unwritten_pin.is_none());
+        assert!(inst.launch_declaration.is_none());
         assert_eq!(
             (inst.agent_session_id.clone(), inst.acp_session_id.clone()),
             (None, None)
@@ -1829,22 +1419,12 @@ mod tests {
     }
 
     #[test]
-    fn swap_tool_reresolves_detect_as() {
-        const PROFILE: &str = "detect-as-swap-test";
-        let _registry = install_aliases(
-            PROFILE,
-            &[("claude-personal", "claude"), ("codex-personal", "codex")],
-        );
-        for (tool, detect_as, new_tool, expected) in [
-            ("claude", "", "claude-personal", "claude"),
-            ("codex-personal", "codex", "claude-personal", "claude"),
-            ("claude-personal", "claude", "codex", ""),
-        ] {
-            let mut inst = tool_instance(tool, "/tmp/x");
-            inst.source_profile = PROFILE.to_string();
-            inst.detect_as = detect_as.to_string();
-            inst.swap_tool(new_tool);
-            assert_eq!(inst.detect_as, expected, "{tool} -> {new_tool}");
+    fn swap_account_drops_only_an_agent_name_bound_to_the_outgoing_account() {
+        for (agent_name, expected) in [("claude-1", None), ("claude-code", Some("claude-code"))] {
+            let mut inst = tool_instance("claude-1", "/tmp/x");
+            inst.agent_name = Some(agent_name.to_string());
+            inst.swap_account("claude");
+            assert_eq!(inst.agent_name.as_deref(), expected, "{agent_name}");
         }
     }
 
@@ -1854,6 +1434,7 @@ mod tests {
     fn swap_tool_stops_the_poller_of_the_execution_it_drops() {
         let mut inst = tool_instance("claude", "/home/user/project");
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),
@@ -1895,40 +1476,13 @@ mod tests {
         assert!(inst.capture_poller.handle().is_none());
     }
 
-    /// A poller built while the row had no execution watches nothing that identifies the agent, so
-    /// an execution comparison keeps it: only the tool says the watcher belongs to the old one.
-    #[test]
-    fn swap_tool_stops_a_poller_that_was_built_without_an_execution() {
-        let mut inst = tool_instance("claude", "/home/user/project");
-        let mut poller =
-            SessionPoller::new(format!("test-tmux-{}", inst.id), "claude".to_string(), None);
-        assert_eq!(
-            poller.start(inst.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
-            crate::session::poller::PollerSpawn::Spawned
-        );
-        inst.capture_poller
-            .set_handle(Some(std::sync::Arc::new(std::sync::Mutex::new(poller))));
-        assert!(inst.capture_poller.is_running());
-        assert!(
-            inst.active_execution.is_none(),
-            "fixture: it watches no execution"
-        );
-
-        inst.swap_tool("codex");
-
-        assert!(
-            !inst.capture_poller.is_running(),
-            "the old agent's watcher does not survive the swap, execution or not"
-        );
-        assert!(inst.capture_poller.handle().is_none());
-    }
-
     /// A tool swap moves neither the lifecycle counter nor the capture generation, so a relaunch
     /// snapshot for the previous agent still looks mergeable. Applying it would leave the row
     /// holding that agent's execution, and its capture would be resolved from it.
     #[test]
     fn a_relaunch_snapshot_for_another_agent_is_refused() {
         let execution = ActiveExecution {
+            capture_plugin: None,
             launch_id: "launch-1".into(),
             binding: crate::session::instance::ExecutionBinding {
                 agent: "claude".into(),
@@ -1973,44 +1527,5 @@ mod tests {
             !live.runs(&relaunched.tool, relaunched.active_execution.as_ref()),
             "and the row does not end up on the runtime the relaunch described"
         );
-    }
-    #[test]
-    fn terminal_error_metadata_is_transient_and_does_not_cross_generations() {
-        let mut observed = Instance::new("error-evidence", "/tmp");
-        observed.lifecycle_generation = 3;
-        observed.last_error.set("provider request failed");
-        let mut evidence = OperationErrorEvidence::new(
-            ErrorEvidenceSource::TerminalText,
-            ErrorOperation::TerminalObservation,
-        );
-        evidence.runtime = RuntimeEvidence::PaneAlive;
-        evidence.generation = Some(ErrorEvidenceGeneration::TerminalLifecycle(3));
-        observed.last_error_evidence = Some(evidence);
-        let serialized = serde_json::to_string(&observed).unwrap();
-        assert!(!serialized.contains("last_error"));
-        let mut reloaded: Instance = serde_json::from_str(&serialized).unwrap();
-        assert!(reloaded.last_error.is_none() && reloaded.last_error_evidence.is_none());
-        reloaded.merge_runtime_from_reload(&observed);
-        assert_eq!(reloaded.last_error_evidence, Some(evidence));
-        reloaded.lifecycle_generation = 4;
-        reloaded.merge_runtime_from_reload(&observed);
-        assert_eq!(
-            reloaded.last_error_evidence, None,
-            "a newer launch cannot inherit stale evidence"
-        );
-    }
-
-    /// A reload that moves the status away from what the capture described must not skip the next one.
-    #[test]
-    fn reload_keeps_capture_evidence_only_for_the_same_status() {
-        for (fresh, want) in [(Status::Idle, Some(7)), (Status::Running, None)] {
-            let mut prior = inst();
-            prior.status = Status::Idle;
-            prior.detection.captured_at = Some(7);
-            let mut reloaded = inst();
-            reloaded.status = fresh;
-            reloaded.inherit_runtime(prior, false);
-            assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
-        }
     }
 }

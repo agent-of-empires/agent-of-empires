@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SandboxImageStatus } from "../../lib/api";
-import { pullLatestChecked, pullLatestOffer } from "./pullLatestImage";
+import { pullLatestOffer } from "./pullLatestImage";
 
 const status = (over: Record<string, unknown>) =>
   ({
@@ -40,7 +40,11 @@ describe("pullLatestOffer", () => {
         pull: { state: "running", phase: "downloading", layers_done: 3, layers_known: 7 },
       }),
       ON,
-      { checkedByDefault: true, command: null, running: { phase: "downloading", done: 3, known: 7 } },
+      {
+        checkedByDefault: true,
+        command: null,
+        running: { phase: "downloading", done: 3, known: 7 },
+      },
     ],
     [
       "a download while a check failed",
@@ -50,7 +54,11 @@ describe("pullLatestOffer", () => {
     ],
     [
       "a first pull's download, with no current image to start on",
-      status({ state: "unknown", reason: "not_pulled", pull: { state: "running", phase: "downloading" } }),
+      status({
+        state: "unknown",
+        reason: "not_pulled",
+        pull: { state: "running", phase: "downloading" },
+      }),
       ON,
       null,
     ],
@@ -74,19 +82,5 @@ describe("pullLatestOffer", () => {
     ["offline", null, ON, null],
   ])("%s", (_name, reply, where, offer) => {
     expect(pullLatestOffer(reply, where)).toEqual(offer);
-  });
-});
-
-describe("pullLatestChecked", () => {
-  const offer = { checkedByDefault: true, command: null, running: null };
-  it.each<[string, Parameters<typeof pullLatestChecked>[0], boolean | null, boolean]>([
-    ["the default", offer, null, true],
-    ["the dismissed default", { ...offer, checkedByDefault: false }, null, false],
-    ["unchecked by the user", offer, false, false],
-    ["checked by the user after a dismiss", { ...offer, checkedByDefault: false }, true, true],
-    ["gated, whatever the user chose", { ...offer, command: "docker pull sb:1" }, true, false],
-    ["not offered, whatever the user chose", null, true, false],
-  ])("%s", (_name, o, choice, checked) => {
-    expect(pullLatestChecked(o, choice)).toBe(checked);
   });
 });

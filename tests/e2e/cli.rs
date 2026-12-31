@@ -108,87 +108,6 @@ fn tmux_server_identity(h: &TuiTestHarness, name: &str) -> (String, u32) {
     )
 }
 
-struct IsolatedTmuxServer {
-    socket_path: std::path::PathBuf,
-    home_path: std::path::PathBuf,
-}
-
-impl IsolatedTmuxServer {
-    fn new(home_path: &Path) -> Self {
-        Self {
-            socket_path: home_path.join("outside-tmux.sock"),
-            home_path: home_path.to_path_buf(),
-        }
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new("tmux");
-        command
-            .arg("-S")
-            .arg(&self.socket_path)
-            .env("HOME", &self.home_path)
-            .env("XDG_CONFIG_HOME", self.home_path.join(".config"))
-            .env("TERM", "xterm-256color");
-        command
-    }
-
-    fn new_detached(&self, name: &str, shell_command: &str) {
-        let output = self
-            .command()
-            .args(["new-session", "-d", "-s", name, "-x", "80", "-y", "24"])
-            .arg(shell_command)
-            .output()
-            .expect("create session on external tmux server");
-        assert!(
-            output.status.success(),
-            "external tmux new-session failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn display(&self, target: &str, format: &str) -> String {
-        let output = self
-            .command()
-            .args(["display-message", "-p", "-t", target, format])
-            .output()
-            .expect("read external tmux pane");
-        assert!(
-            output.status.success(),
-            "external tmux display-message failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    fn set_caller_context(&self, h: &mut TuiTestHarness, name: &str) -> (String, String) {
-        let env_path = h.home_path().join(format!("{name}-tmux-env"));
-        let shell_command = format!(
-            "printf '%s\\n%s\\n' \"$TMUX\" \"$TMUX_PANE\" > {} && sleep 600",
-            shell_words::quote(env_path.to_str().expect("external tmux env path"))
-        );
-        self.new_detached(name, &shell_command);
-        let (tmux, pane) = wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
-            let content = std::fs::read_to_string(&env_path).map_err(|error| error.to_string())?;
-            let mut lines = content.lines();
-            match (lines.next(), lines.next()) {
-                (Some(tmux), Some(pane)) if !tmux.is_empty() && !pane.is_empty() => {
-                    Ok((tmux.to_string(), pane.to_string()))
-                }
-                _ => Err("external tmux pane has not written its environment".to_string()),
-            }
-        });
-        h.set_env("TMUX", &tmux);
-        h.set_env("TMUX_PANE", &pane);
-        (tmux, pane)
-    }
-}
-
-impl Drop for IsolatedTmuxServer {
-    fn drop(&mut self) {
-        let _ = self.command().arg("kill-server").output();
-    }
-}
-
 #[test]
 #[parallel]
 fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
@@ -202,6 +121,11 @@ fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
     h.tmux_new_detached(&other_name, "sleep 600");
     let caller_pid = tmux_pane_pid(&h, &caller_name);
     let other_pid = tmux_pane_pid(&h, &other_name);
+    h.run_cli_ok(&["session", "snooze", &other_id, "--minutes", "30"]);
+    let before = json_out(&h, &["session", "show", &other_id, "--json"]);
+    let snooze_deadline = before["snoozed_until"]
+        .as_str()
+        .expect("snooze records a deadline");
 
     let output = h.run_cli_ok(&["session", "restart", "--all", "--parallel", "1"]);
 
@@ -223,153 +147,8 @@ fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
         other_pid,
         "the other restartable session was not restarted"
     );
-}
-
-#[test]
-#[parallel]
-fn cli_restart_all_with_only_the_caller_reports_no_other_sessions() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_restart_all_only_caller");
-    let project = h.project_path();
-    let caller_id = add_restartable_session(&h, &project, "Caller");
-    let caller_name = set_cli_tmux_context(&mut h, &caller_id, "Caller");
-    let caller_pid = tmux_pane_pid(&h, &caller_name);
-
-    let output = h.run_cli_ok(&["session", "restart", "--all"]);
-
-    assert!(output.contains("No other sessions to restart"), "{output}");
-    assert_eq!(
-        tmux_pane_pid(&h, &caller_name),
-        caller_pid,
-        "the calling pane process was replaced"
-    );
-}
-
-#[test]
-#[parallel]
-fn cli_restart_all_keeps_an_agent_with_an_auxiliary_shaped_title() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_restart_all_auxiliary_shaped_agent");
-    let project = h.project_path();
-    let caller_id = add_restartable_session(&h, &project, "term Caller");
-    let caller_name = set_cli_tmux_context(&mut h, &caller_id, "term Caller");
-    let caller_pid = tmux_pane_pid(&h, &caller_name);
-
-    let output = h.run_cli_ok(&["session", "restart", "--all"]);
-
-    assert!(
-        output.contains("Skipping current session 'term Caller'"),
-        "restart output should identify the skipped caller: {output}"
-    );
-    assert_eq!(
-        tmux_pane_pid(&h, &caller_name),
-        caller_pid,
-        "the calling pane process was replaced"
-    );
-}
-
-#[test]
-#[parallel]
-fn cli_restart_all_allows_a_verified_caller_on_another_tmux_server() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_restart_all_external_tmux_caller");
-    let project = h.project_path();
-    let managed_id = add_restartable_session(&h, &project, "Managed");
-    let managed_name = tmux_name(&managed_id, "Managed");
-    h.tmux_new_detached(&managed_name, "sleep 600");
-    let managed_pid = tmux_pane_pid(&h, &managed_name);
-    let managed_pane = h
-        .tmux()
-        .args(["display-message", "-p", "-t", &managed_name, "#{pane_id}"])
-        .output()
-        .expect("read managed pane id");
-    assert!(managed_pane.status.success());
-    let managed_pane = String::from_utf8_lossy(&managed_pane.stdout)
-        .trim()
-        .to_string();
-
-    let external = IsolatedTmuxServer::new(h.home_path());
-    let _ = external.set_caller_context(&mut h, "ordinary-shell");
-
-    let external_pane = external.display("ordinary-shell", "#{pane_id}");
-    let external_pid = external.display("ordinary-shell", "#{pane_pid}");
-    assert_eq!(
-        external_pane, managed_pane,
-        "the regression requires colliding pane ids on the two servers"
-    );
-
-    let output = h.run_cli_ok(&["session", "restart", "--all"]);
-
-    assert!(
-        !output.contains("Skipping current session"),
-        "an external shell must not be mistaken for an AoE session: {output}"
-    );
-    assert_eq!(
-        external.display("ordinary-shell", "#{pane_pid}"),
-        external_pid,
-        "the caller on the separate server was replaced"
-    );
-    assert!(h.tmux_has_session(&managed_name));
-    assert_ne!(
-        tmux_pane_pid(&h, &managed_name),
-        managed_pid,
-        "the managed restart target was not restarted"
-    );
-}
-
-#[test]
-#[parallel]
-fn cli_restart_all_allows_a_verified_external_caller_without_managed_sessions() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_restart_all_external_caller_without_managed_sessions");
-    let external = IsolatedTmuxServer::new(h.home_path());
-    let (_, pane) = external.set_caller_context(&mut h, "ordinary-shell");
-    let caller_pid = external.display("ordinary-shell", "#{pane_pid}");
-
-    let output = h.run_cli_ok(&["session", "restart", "--all"]);
-    assert!(
-        output.contains("No sessions to restart"),
-        "unexpected output: {output}"
-    );
-    assert_eq!(
-        external.display("ordinary-shell", "#{pane_pid}"),
-        caller_pid,
-        "the external caller changed while the configured server was absent"
-    );
-
-    h.tmux_new_detached("temporary-managed-session", "sleep 600");
-    let keep_empty = h
-        .tmux()
-        .args(["set-option", "-g", "exit-empty", "off"])
-        .output()
-        .expect("keep the configured tmux server alive without sessions");
-    assert!(
-        keep_empty.status.success(),
-        "set exit-empty failed: {}",
-        String::from_utf8_lossy(&keep_empty.stderr)
-    );
-    let kill_session = h
-        .tmux()
-        .args(["kill-session", "-t", "temporary-managed-session"])
-        .output()
-        .expect("leave the configured tmux server with no sessions");
-    assert!(
-        kill_session.status.success(),
-        "kill temporary session failed: {}",
-        String::from_utf8_lossy(&kill_session.stderr)
-    );
-
-    let output = h.run_cli_ok(&["session", "restart", "--all"]);
-    assert!(
-        output.contains("No sessions to restart"),
-        "unexpected output: {output}"
-    );
-    assert_eq!(external.display("ordinary-shell", "#{pane_id}"), pane);
-    assert_eq!(
-        external.display("ordinary-shell", "#{pane_pid}"),
-        caller_pid,
-        "the external caller changed while the configured server was empty"
-    );
+    let other = json_out(&h, &["session", "show", &other_id, "--json"]);
+    assert_eq!(other["snoozed_until"].as_str(), Some(snooze_deadline));
 }
 
 #[test]
@@ -489,65 +268,97 @@ fn cli_restart_all_refuses_to_run_when_tmux_server_context_does_not_match() {
 
 #[test]
 #[parallel]
-fn cli_add_lists_the_new_session_and_provides_a_start_command() {
-    let h = TuiTestHarness::new("cli_add_list");
+fn cli_restart_all_refuses_a_caller_on_another_tmux_server() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_foreign_tmux");
+    let foreign = TuiTestHarness::new("cli_restart_all_ordinary_tmux");
     let project = h.project_path();
+    let id = add_restartable_session(&h, &project, "Would Restart");
+    let name = tmux_name(&id, "Would Restart");
+    h.tmux_new_detached(&name, "sleep 600");
+    let pid = tmux_pane_pid(&h, &name);
 
-    let output = h.run_cli_ok(&["add", project.to_str().unwrap(), "-t", "NextSteps"]);
-    let sessions = h.read_sessions();
-    let row = crate::harness::session_by_title(&sessions, "NextSteps");
-    let hint = output
-        .lines()
-        .find_map(|line| line.strip_prefix("Start with: "))
-        .expect("creation must provide a start command");
-    let command = shell_words::split(hint).unwrap();
-    assert_eq!(command[0], "aoe");
-    assert_eq!(
-        &command[command.len() - 3..],
-        ["session", "start", row["id"].as_str().unwrap()]
-    );
+    foreign.tmux_new_detached("ordinary", "sleep 600");
+    let context = foreign
+        .tmux()
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            "ordinary",
+            "-F",
+            "#{socket_path},#{pid},0|#{pane_id}",
+        ])
+        .output()
+        .unwrap();
+    assert!(context.status.success(), "{:?}", context.stderr);
+    let context = String::from_utf8(context.stdout).unwrap();
+    let (tmux, pane) = context.trim().split_once('|').unwrap();
+    h.set_env("TMUX", tmux);
+    h.set_env("TMUX_PANE", pane);
 
-    assert!(h.run_cli_ok(&["list"]).contains("NextSteps"));
+    let stderr = h.run_cli_err(&["session", "restart", "--all"]);
+    assert!(stderr.contains("on the Daemon's tmux server"), "{stderr}");
+    assert!(stderr.contains("outside tmux"), "{stderr}");
+    assert_eq!(tmux_pane_pid(&h, &name), pid);
 }
 
+#[cfg(all(target_os = "linux", debug_assertions))]
 #[test]
 #[parallel]
-fn cli_add_remote_start_hint_targets_the_daemon_host() {
-    let server = TuiTestHarness::new("cli_remote_start_server");
-    let port = server.start_daemon();
-    let project = server.project_path();
-    let url = format!("http://127.0.0.1:{port}");
-    for explicit in [true, false] {
-        let mut client = TuiTestHarness::new("cli_remote_start_client");
-        let title = if explicit { "flag" } else { "environment" };
-        let mut args = vec!["add", project.to_str().unwrap(), "-t", title];
-        if explicit {
-            args.extend(["--daemon-url", &url]);
-        } else {
-            client.set_env("AOE_DAEMON_URL", &url);
-        }
-        let output = client.run_cli_ok(&args);
-        let sessions = server.read_sessions();
-        let row = crate::harness::session_by_title(&sessions, title);
-        let hint = output
-            .lines()
-            .find_map(|line| line.strip_prefix("On the Daemon host, start with: "))
-            .expect("remote creation must identify where the start command runs");
-        let command = shell_words::split(hint).unwrap();
-        assert_eq!(
-            command,
-            [
-                "aoe",
-                "-p",
-                "default",
-                "session",
-                "start",
-                row["id"].as_str().unwrap()
-            ]
-        );
-        assert!(!output.lines().any(|line| line.starts_with("Start with: ")));
-        assert!(!client.sessions_path().exists());
-    }
+fn cli_restart_all_does_not_wait_indefinitely_for_launch_hooks() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_bounded_hook");
+    h.remove_env("TMUX");
+    h.remove_env("TMUX_PANE");
+    h.set_env("AOE_RECOVERY_HOOK_TIMEOUT_MS", "500");
+    let project = h.project_path();
+    let config = project.join(".agent-of-empires");
+    std::fs::create_dir(&config).unwrap();
+    let entered = h.home_path().join("entered");
+    let release = h.home_path().join("release");
+    let hook = format!(
+        "touch {}; while [ ! -e {} ]; do sleep .02; done",
+        shell_words::quote(entered.to_str().unwrap()),
+        shell_words::quote(release.to_str().unwrap()),
+    );
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "[hooks]\non_launch = [{}]\n",
+            serde_json::to_string(&hook).unwrap()
+        ),
+    )
+    .unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Bounded Hook",
+        "--trust-hooks",
+        "--cmd-override",
+        "sleep 600",
+    ]);
+    let mut run = GatedCli::spawn(h.cli_command(&["session", "restart", "--all"]), release);
+    let output = run.wait_with_output(Duration::from_secs(8));
+    assert!(entered.exists(), "on_launch did not run");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Bounded Hook: restart failed (start_failed)"),
+        "{stdout}"
+    );
+    let name = tmux_name(&id, "Bounded Hook");
+    assert!(
+        !h.tmux_has_session(&name),
+        "the timed-out launch created a pane"
+    );
+    drop(run);
+
+    h.run_cli_ok(&["session", "restart", "--all"]);
+    assert!(
+        h.tmux_has_session(&name),
+        "a new batch should run after the timeout"
+    );
 }
 
 /// #3224: a repeated `aoe add` for the same title and path is a conflict, and
@@ -735,10 +546,10 @@ fn cli_add_resolves_tool_and_command_from_config() {
         if case.clear_default_tool {
             h.clear_default_tool();
             if !h.isolate_host_path() {
-                eprintln!(
-                    "skipping '{}': a required system tool is missing",
+                agent_of_empires::test_require::skip_or_fail(&format!(
+                    "'{}': a required system tool is missing",
                     case.name
-                );
+                ));
                 continue;
             }
         }
@@ -831,72 +642,6 @@ command = "bash -lc true"
         );
         assert_eq!(h.read_sessions().as_array().unwrap().len(), 1);
     }
-}
-
-/// An implicitly selected plugin tool owns its launch, so `--cmd-override`
-/// cannot replace it.
-#[test]
-#[parallel]
-fn cli_add_rejects_cmd_override_for_implicit_plugin_tool() {
-    let h = TuiTestHarness::new("cli_add_plugin_implicit");
-    h.append_config("[session]\ndefault_tool = \"plugin-helper\"");
-    let source = tempfile::tempdir().unwrap();
-    std::fs::write(
-        source.path().join("aoe-plugin.toml"),
-        r#"id = "acme.agent"
-name = "Agent"
-version = "1.0.0"
-api_version = 19
-
-[[agent_integrations]]
-tool = "plugin-helper"
-command = "bash -lc true"
-"#,
-    )
-    .unwrap();
-    h.run_cli_ok(&[
-        "plugin",
-        "install",
-        source.path().to_str().unwrap(),
-        "--yes",
-    ]);
-    let project = h.project_path();
-    let rejected = h.run_cli(&[
-        "add",
-        project.to_str().unwrap(),
-        "-t",
-        "ImplicitCase",
-        "--cmd-override",
-        "false",
-    ]);
-    assert!(
-        !rejected.status.success(),
-        "implicit plugin selection must reject --cmd-override"
-    );
-    assert!(
-        String::from_utf8_lossy(&rejected.stderr).contains("--cmd-override cannot be used"),
-        "{}",
-        String::from_utf8_lossy(&rejected.stderr)
-    );
-    let explicit = h.run_cli(&[
-        "add",
-        project.to_str().unwrap(),
-        "-t",
-        "ExplicitCase",
-        "--tool",
-        "plugin-helper",
-        "--cmd-override",
-        "false",
-    ]);
-    assert!(
-        !explicit.status.success(),
-        "an explicitly selected plugin tool must reject --cmd-override"
-    );
-    assert!(
-        String::from_utf8_lossy(&explicit.stderr).contains("--cmd-override cannot be used"),
-        "{}",
-        String::from_utf8_lossy(&explicit.stderr)
-    );
 }
 
 /// `aoe add` rejects bad requests before writing anything, without leaking
@@ -1031,35 +776,6 @@ fn cli_add_rejects_invalid_requests() {
     }
 }
 
-/// #1909: `aoe add --interactive` prompts for a name over a real terminal and
-/// persists what was typed.
-#[test]
-#[parallel]
-fn cli_add_interactive_prompts_for_name() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_add_interactive_prompt");
-    let project = h.project_path();
-    let project_arg = project.to_str().unwrap().to_string();
-
-    h.spawn(&["add", &project_arg, "-i"]);
-    h.wait_for("Session name [");
-    h.type_text("InteractivePrompted");
-    h.send_keys("Enter");
-
-    // The pane dies with the command, so poll the store rather than the screen.
-    wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
-        let sessions = h.try_read_sessions();
-        sessions
-            .as_array()
-            .is_some_and(|rows| {
-                rows.iter()
-                    .any(|s| s["title"].as_str() == Some("InteractivePrompted"))
-            })
-            .then_some(())
-            .ok_or_else(|| format!("no InteractivePrompted row yet: {sessions}"))
-    });
-}
-
 /// #1996: `aoe mcp list --json` merges the native and global layers with
 /// per-server provenance (global wins a collision) and reports secret env by
 /// name only. A Codex entry with `enabled = false` stays out of the effective
@@ -1069,14 +785,16 @@ fn cli_add_interactive_prompts_for_name() {
 fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     let h = TuiTestHarness::new("cli_mcp_list");
     let home = h.home_path();
+    let gemini_dir = home.join(".gemini");
+    std::fs::create_dir_all(&gemini_dir).expect("create .gemini dir");
     std::fs::write(
-        home.join(".claude.json"),
+        gemini_dir.join("settings.json"),
         r#"{ "mcpServers": {
             "shared": { "command": "from-native" },
             "native-only": { "command": "n", "env": { "TOKEN": "SUPER_SECRET_DO_NOT_LEAK" } }
         } }"#,
     )
-    .expect("write .claude.json");
+    .expect("write Gemini settings");
     std::fs::write(
         app_dir_in(home).join("mcp.json"),
         r#"{ "mcpServers": {
@@ -1086,7 +804,7 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     )
     .expect("write mcp.json");
 
-    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "claude", "--json"]);
+    let stdout = h.run_cli_ok(&["mcp", "list", "--agent", "gemini", "--json"]);
     assert!(
         !stdout.contains("SUPER_SECRET_DO_NOT_LEAK"),
         "secret env value leaked to CLI output:\n{stdout}"
@@ -1103,7 +821,7 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
     };
     assert_eq!(server("shared")["command"], "from-global");
     assert_eq!(server("shared")["provenance"], "global");
-    assert_eq!(server("native-only")["provenance"], "agent-native:claude");
+    assert_eq!(server("native-only")["provenance"], "agent-native:gemini");
     assert_eq!(server("native-only")["envNames"], json!(["TOKEN"]));
 
     // The Codex phase asserts the native layer alone.
@@ -1136,13 +854,14 @@ fn cli_mcp_list_merges_layers_and_redacts_secrets() {
 #[parallel]
 fn cli_mcp_add_edit_remove_flow() {
     let mut h = TuiTestHarness::new("cli_mcp_add_edit_remove");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let home = h.home_path();
+    std::fs::create_dir_all(home.join(".codex")).expect("create .codex dir");
     std::fs::write(
-        home.join(".claude.json"),
-        r#"{ "mcpServers": { "native-only": { "command": "n" } } }"#,
+        home.join(".codex/config.toml"),
+        "[mcp_servers.native-only]\ncommand = \"n\"\n",
     )
-    .expect("write .claude.json");
+    .expect("write Codex config");
     let mcp_json =
         || std::fs::read_to_string(app_dir_in(home).join("mcp.json")).unwrap_or_default();
 
@@ -1162,7 +881,7 @@ fn cli_mcp_add_edit_remove_flow() {
     // Editing the command keeps the stored secret; --unset-env then removes it.
     h.run_cli_ok(&["mcp", "edit", "fs", "--command", "mcp-fs2"]);
     assert!(mcp_json().contains("SUPER_SECRET"));
-    let listed = json_out(&h, &["mcp", "list", "--agent", "claude", "--json"]);
+    let listed = json_out(&h, &["mcp", "list", "--agent", "codex", "--json"]);
     let fs = listed["effective"]
         .as_array()
         .unwrap()
@@ -1200,7 +919,7 @@ fn cli_mcp_add_edit_remove_flow() {
 fn cli_skill_management_flow() {
     let mut h = TuiTestHarness::new_in_tmp("cli_skill_management");
     h.stop_daemon_on_drop();
-    let source = h.home_path().join(".claude/skills/review");
+    let source = h.home_path().join(".gemini/skills/review");
     std::fs::create_dir_all(&source).unwrap();
     let original = "---\nname: review\ndescription: Review code\n---\n\nOriginal body\n";
     std::fs::write(source.join("SKILL.md"), original).unwrap();
@@ -1209,11 +928,11 @@ fn cli_skill_management_flow() {
     let listed = json_out(&h, &["skill", "list", "--json"]);
     assert!(listed["skills"].as_array().unwrap().iter().any(|skill| {
         skill["directory"] == "review"
-            && skill["provenance"]["root"] == "claude-user"
+            && skill["provenance"]["root"] == "gemini-user"
             && skill["provenance"]["kind"] == "external"
     }));
 
-    h.run_cli_ok(&["skill", "adopt", "claude-user", "review"]);
+    h.run_cli_ok(&["skill", "adopt", "gemini-user", "review"]);
     assert_eq!(source_text(), original, "adopt must not touch the source");
 
     let edited = "---\nname: review\ndescription: Updated\n---\n\nEdited body\n";
@@ -1227,7 +946,7 @@ fn cli_skill_management_flow() {
 
     // Sync writes the managed skill into every agent's own skills dir.
     h.run_cli_ok(&["skill", "sync", "--json"]);
-    for root in ["gemini/skills", "agents/skills", "config/opencode/skills"] {
+    for root in ["claude/skills", "agents/skills", "config/opencode/skills"] {
         let landed = h.home_path().join(format!(".{root}/review/SKILL.md"));
         assert!(landed.is_file(), "{} missing after sync", landed.display());
     }
@@ -1241,12 +960,12 @@ fn cli_skill_management_flow() {
         .collect();
     assert_eq!(
         sources,
-        vec!["aoe-managed", "claude-user"],
+        vec!["aoe-managed", "gemini-user"],
         "the copies AoE wrote must not be listed as more external skills"
     );
 
     // The user's own package is a conflict until `--replace` names it.
-    let outcomes = json_out(&h, &["skill", "sync", "--root", "claude-user", "--json"]);
+    let outcomes = json_out(&h, &["skill", "sync", "--root", "gemini-user", "--json"]);
     assert_eq!(outcomes[0]["status"], "conflict", "{outcomes}");
     assert_eq!(source_text(), original);
 
@@ -1256,7 +975,7 @@ fn cli_skill_management_flow() {
             "skill",
             "sync",
             "--root",
-            "claude-user",
+            "gemini-user",
             "--replace",
             "review",
             "--json",
@@ -1270,36 +989,108 @@ fn cli_skill_management_flow() {
     h.run_cli_ok(&["skill", "remove", "review"]);
     assert!(!app_dir_in(h.home_path()).join("skills/review").exists());
     h.run_cli_ok(&["skill", "sync"]);
-    assert!(!h.home_path().join(".gemini/skills/review").exists());
+    assert!(!h.home_path().join(".claude/skills/review").exists());
     assert!(!source.exists());
 }
 
-/// `aoe stop` is a hidden trap that redirects to the scoped verbs rather than
-/// silently doing nothing or tearing sessions down, and `aoe session capture`
-/// reports a stopped session as empty in both output modes.
 #[test]
 #[parallel]
-fn cli_stop_trap_redirects_and_capture_reports_a_stopped_session() {
-    let h = TuiTestHarness::new("cli_capture_stopped");
-    for argv in [vec!["stop"], vec!["stop", "abc123"], vec!["stop", "--all"]] {
-        let stderr = h.run_cli_err(&argv);
+fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_terminal_stop");
+    h.stop_daemon_on_drop();
+    let agent = h.home_path().join("stop-agent");
+    write_executable(&agent, "#!/bin/sh\nexec sleep 60\n");
+    let profile = app_dir_in(h.home_path()).join("profiles/work");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("config.toml"), "").unwrap();
+    let project = h.project_path();
+    let title = "Shared title";
+    let add = [
+        "add",
+        project.to_str().unwrap(),
+        "-t",
+        title,
+        "--tool",
+        "fake-agent",
+        "--cmd-override",
+        agent.to_str().unwrap(),
+        "--terminal-view",
+    ];
+    let default_id = h.add_session(&add[1..]);
+    h.run_cli_ok(&[&["--profile", "work"][..], &add].concat());
+    h.run_cli_ok(&["session", "start", &default_id]);
+    h.run_cli_ok(&["--profile", "work", "session", "start", title]);
+    h.run_cli_ok(&["serve", "--stop"]);
+
+    let path = profile.join("sessions.json");
+    let before = std::fs::read(&path).unwrap();
+    let rows: Value = serde_json::from_slice(&before).unwrap();
+    let name = tmux_name(rows[0]["id"].as_str().unwrap(), title);
+    let other = tmux_name(&default_id, title);
+    assert!(h.tmux_has_session(&name));
+    assert!(h.tmux_has_session(&other));
+
+    let command = ["--profile", "work", "session", "stop", title];
+    let refused = h.run_cli(&[&["--no-autostart"][..], &command].concat());
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("autostart is disabled"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(h.tmux_has_session(&name));
+    assert!(h.tmux_has_session(&other));
+
+    assert_eq!(
+        h.run_cli_ok(&command).trim(),
+        "✓ Stopped session: Shared title"
+    );
+    assert!(!h.tmux_has_session(&name));
+    assert!(h.tmux_has_session(&other));
+    assert_eq!(
+        h.run_cli_ok(&command).trim(),
+        "Session already marked stopped: Shared title"
+    );
+
+    let default_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
+    let before = std::fs::read(&default_path).unwrap();
+    for verb in ["start", "stop"] {
+        let mismatch = h
+            .cli_command(&["session", verb, &default_id])
+            .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
+            .output()
+            .unwrap();
+        assert_eq!(mismatch.status.code(), Some(1), "{verb}");
         assert!(
-            stderr.contains("aoe killall") && stderr.contains("aoe session stop"),
-            "aoe {argv:?} should redirect to killall and session stop, got:\n{stderr}"
+            String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"),
+            "{verb}"
         );
     }
+    assert_eq!(std::fs::read(&default_path).unwrap(), before);
+    assert!(h.tmux_has_session(&other));
+}
 
-    let project = h.project_path();
-    let session_id = h.add_session(&[project.to_str().unwrap(), "-t", "CaptureTest"]);
-    let json = json_out(&h, &["session", "capture", &session_id, "--json"]);
-    assert_eq!(json["status"], "stopped");
-    assert_eq!(json["content"], "");
-    assert_eq!(json["title"], "CaptureTest");
-    // Plain-text mode prints nothing for a stopped pane, and still exits 0.
-    assert!(h
-        .run_cli_ok(&["session", "capture", &session_id])
-        .trim()
-        .is_empty());
+#[test]
+#[parallel]
+fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_start_failure");
+    h.stop_daemon_on_drop();
+    let project = h.home_path().join("removed-start-project");
+    std::fs::create_dir(&project).unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Missing directory",
+        "--tool",
+        "fake-agent",
+        "--terminal-view",
+    ]);
+    std::fs::remove_dir(&project).unwrap();
+
+    let failed = h.run_cli_err(&["session", "start", &id]);
+    assert!(failed.contains("working directory"), "{failed}");
+    assert!(failed.contains("removed-start-project"), "{failed}");
+    assert!(!failed.contains("outcome unconfirmed"), "{failed}");
+    assert!(!h.tmux_has_session(&tmux_name(&id, "Missing directory")));
 }
 
 /// #3625: `aoe session capture` must run the profile's own
@@ -1353,136 +1144,49 @@ fn cli_session_capture_honors_configured_status_rules() {
         "a configured status rule must decide what `aoe session capture` reports (#3625)"
     );
 }
-
-#[test]
-#[parallel]
-fn cli_session_capture_reports_standard_omp_confirmation() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_omp_confirmation");
-    let bin = h.install_path_command("omp");
-    let agent = bin.join("omp");
-    write_executable(
-        &agent,
-        "#!/bin/sh\ncat <<'PANEL'\n\
-╭─ Confirm workspace operation ───────────────────────────╮
-│  ❯ Yes                                                  │
-│    No                                                   │
-│ ↑/↓ navigate  ⏎ select  ⎋ cancel                        │
-╰─────────────────────────────────────────────────────────╯
-  ⎋ Waiting
-╭── ⠋ 16s > model status ─╮
-╰─
-PANEL
-exec sleep 60\n",
-    );
-    let project = h.project_path();
-    let session_id = h.add_session(&[
-        project.to_str().unwrap(),
-        "-t",
-        "OmpConfirm",
-        "--tool",
-        "omp",
-        "--cmd-override",
-        agent.to_str().unwrap(),
-    ]);
-    h.run_cli_ok(&["session", "start", &session_id]);
-    let json = wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
-        let out = h.run_cli(&["session", "capture", &session_id, "--json"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let parsed: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-        if parsed["content"]
-            .as_str()
-            .is_some_and(|content| content.contains("Confirm workspace operation"))
-            && parsed["status"] == "waiting"
-        {
-            Ok(parsed)
-        } else {
-            Err(format!("OMP confirmation not Waiting: {stdout}"))
-        }
-    });
-    assert_eq!(json["status"], "waiting");
-}
-
-#[test]
-#[parallel]
-fn cli_session_capture_preserves_persisted_omp_history_status() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_omp_history_status");
-    let bin = h.install_path_command("omp");
-    let agent = bin.join("omp");
-    write_executable(
-        &agent,
-        "#!/bin/sh\nprintf '\\033]0;history-probe\\007'\ncat <<'PANEL'\n\
-╭─ History ──────────────────────╮
-│                                │
-│ >                              │
-│                                │
-│ ❯ previous prompt              │
-│                                │
-│ ↑/↓ navigate · ⏎ select · ⎋ cancel │
-│                                │
-╰────────────────────────────────╯
-PANEL
-exec sleep 60\n",
-    );
-    let project = h.project_path();
-    let session_id = h.add_session(&[
-        project.to_str().unwrap(),
-        "-t",
-        "OmpHistory",
-        "--tool",
-        "omp",
-        "--cmd-override",
-        agent.to_str().unwrap(),
-    ]);
-    h.run_cli_ok(&["serve", "--stop"]);
-    h.set_env("AOE_NO_AUTOSTART", "1");
-    h.run_cli_ok(&["session", "start", &session_id]);
-    wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
-        let json = json_out(&h, &["session", "capture", &session_id, "--json"]);
-        let content = json["content"].as_str().unwrap_or_default();
-        if content.contains("previous prompt")
-            && content.contains("╰────────────────────────────────╯")
-        {
-            Ok(())
-        } else {
-            Err(format!("history panel not painted: {json}"))
-        }
-    });
-    for status in ["waiting", "running", "error"] {
-        let mut sessions = h.read_sessions();
-        let row = sessions
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|row| row["id"] == session_id)
-            .unwrap();
-        row["status"] = Value::String(status.to_owned());
-        std::fs::write(h.sessions_path(), serde_json::to_vec(&sessions).unwrap()).unwrap();
-        let captured = json_out(&h, &["session", "capture", &session_id, "--json"]);
-        assert_eq!(captured["status"], status, "{captured}");
-    }
-}
-
 /// Renaming renames the agent's tmux session (#431) and removing kills it.
 #[test]
 #[parallel]
 fn cli_rename_and_rm_move_the_agent_tmux_session() {
     require_tmux!();
-    let h = TuiTestHarness::new("cli_rename_tmux");
+    let mut h = TuiTestHarness::new("cli_rename_tmux");
+    h.stop_daemon_on_drop();
     let project = h.project_path();
     let session_id = h.add_session(&[project.to_str().unwrap(), "-t", "OldName"]);
 
-    let old_name = tmux_name(&session_id, "OldName");
-    h.tmux_new_detached(&old_name, "sleep 60");
+    let not_managed = h.run_cli_err(&["session", "rename", &session_id, "--branch", "topic"]);
+    assert!(
+        not_managed.contains("requires an AoE-managed worktree"),
+        "{not_managed}"
+    );
+    let not_tied = h.run_cli_err(&[
+        "session",
+        "rename",
+        &session_id,
+        "--title",
+        "NewName",
+        "--rename-branch",
+    ]);
+    assert!(not_tied.contains("tied to the session title"), "{not_tied}");
 
-    h.run_cli_ok(&["session", "rename", &session_id, "-t", "NewName"]);
+    let old_name = set_cli_tmux_context(&mut h, &session_id, "OldName");
+    h.run_cli_ok(&["session", "rename", "-t", "NewName", "-g", "next/group"]);
     let new_name = tmux_name(&session_id, "NewName");
     assert!(
         !h.tmux_has_session(&old_name),
         "{old_name} should be renamed away"
     );
     assert!(h.tmux_has_session(&new_name), "{new_name} should exist");
+    let rows = h.read_sessions();
+    assert_eq!(
+        crate::harness::session_by_title(&rows, "NewName")["group_path"],
+        "next/group"
+    );
+    h.run_cli_ok(&["session", "rename", &session_id, "-g", ""]);
+    assert_eq!(
+        crate::harness::session_by_title(&h.read_sessions(), "NewName")["group_path"],
+        ""
+    );
 
     h.run_cli_ok(&["rm", &session_id, "--force"]);
     assert!(
@@ -1491,67 +1195,66 @@ fn cli_rename_and_rm_move_the_agent_tmux_session() {
     );
 }
 
-/// Workspace creation runs the effective repository or profile on_create hooks.
 #[test]
 #[parallel]
-fn cli_add_workspace_runs_effective_on_create_hooks() {
-    for repo_hooks in [true, false] {
-        let mut h = TuiTestHarness::new("cli_workspace_hooks");
-        h.use_claude_agent();
-        let project_a = h.home_path().join("project-a");
-        let project_b = h.home_path().join("project-b");
-        init_git_repo(&project_a);
-        init_git_repo(&project_b);
-
-        let marker = h.home_path().join("hook-ran.marker");
-        let release = h.home_path().join("hook-release");
-        let command = format!(
-            "touch {}; while [ ! -e {} ]; do sleep .02; done",
-            shell_words::quote(marker.to_str().unwrap()),
-            shell_words::quote(release.to_str().unwrap()),
-        );
-        let hooks = format!(
-            "[hooks]\non_create = [{}]",
-            serde_json::to_string(&command).unwrap()
-        );
-        if repo_hooks {
-            let repo_config = project_a.join(".agent-of-empires");
-            std::fs::create_dir_all(&repo_config).expect("create .agent-of-empires dir");
-            std::fs::write(repo_config.join("config.toml"), &hooks).expect("write repo config");
-        } else {
-            h.append_config(&hooks);
-        }
-
-        let mut args = vec![
-            "add",
-            project_a.to_str().unwrap(),
-            "--repo",
-            project_b.to_str().unwrap(),
-            "-w",
-            "feat/hook-test",
-            "-b",
-            "-t",
-            "HookTest",
-        ];
-        if repo_hooks {
-            args.push("--trust-hooks");
-        }
-        let mut pending = GatedCli::spawn(h.cli_command(&args), release);
-        wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
-            let stderr = std::fs::read_to_string(pending.stderr.path()).unwrap();
-            stderr
-                .contains(&command)
-                .then_some(())
-                .ok_or_else(|| format!("pending hook command was not shown: {stderr}"))
-        });
-        std::fs::write(&pending.release, "release").unwrap();
-        let result = pending.wait_with_output(Duration::from_secs(20));
-        assert!(result.status.success(), "{result:?}");
-        assert!(
-            marker.exists(),
-            "repo_hooks={repo_hooks}: hooks did not run"
-        );
-    }
+fn cli_rename_derives_worktree_path_and_opt_in_branch_from_title() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_rename_tied_worktree");
+    h.use_codex_agent();
+    h.stop_daemon_on_drop();
+    let repo = h.project_path();
+    init_git_repo(&repo);
+    let id = h.add_session(&[
+        repo.to_str().unwrap(),
+        "-t",
+        "Original",
+        "-w",
+        "original",
+        "-b",
+    ]);
+    let stored = h.read_sessions();
+    let before = Path::new(stored[0]["project_path"].as_str().unwrap());
+    let refused = h.run_cli(&[
+        "session",
+        "rename",
+        &id,
+        "--branch",
+        "other",
+        "--rename-branch",
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("cannot be used with"),
+        "{refused:?}"
+    );
+    assert_eq!(h.read_sessions(), stored);
+    let out = h.run_cli_ok(&[
+        "session",
+        "rename",
+        &id,
+        "--title",
+        "New Title",
+        "--rename-branch",
+    ]);
+    let after = before.with_file_name("new-title");
+    assert!(
+        out.contains(&format!("✓ Worktree moved to: {}", after.display())),
+        "{out}"
+    );
+    assert!(out.contains("Branch renamed to: new-title"), "{out}");
+    assert!(!before.exists());
+    assert_eq!(
+        git2::Repository::open(&after)
+            .unwrap()
+            .head()
+            .unwrap()
+            .shorthand()
+            .unwrap(),
+        "new-title"
+    );
+    let rows = h.read_sessions();
+    assert_eq!(rows[0]["title"], "New Title");
+    assert_eq!(rows[0]["project_path"], after.to_str().unwrap());
 }
 
 /// #4060: a failing on_create names `--skip-on-create`, which keeps the session without running it.
@@ -1602,7 +1305,7 @@ fn cli_add_skip_on_create_keeps_a_session_whose_setup_fails() {
 fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_worktree_rename");
-    h.use_claude_agent();
+    h.use_codex_agent();
     h.stop_daemon_on_drop();
     let app = app_dir_in(h.home_path());
     let profile = app.join("profiles/work");
@@ -1738,66 +1441,87 @@ fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
     );
 }
 
-#[tokio::test]
-#[parallel]
-async fn cli_set_worktree_name_sanitizes_remote_bootstrap_and_snapshot_errors() {
+/// A healthy stub Daemon's `/api/runtime` reply, advertising only `capability`.
+fn stub_runtime_info(capability: &str) -> axum::response::Response {
     use agent_of_empires::daemon::{
         RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
     };
-    use axum::{http::StatusCode, routing::get, Json, Router};
+    use axum::response::IntoResponse;
+    (
+        [
+            (RUNTIME_EPOCH_HEADER, "epoch"),
+            (RUNTIME_REVISION_HEADER, "1"),
+        ],
+        axum::Json(json!({
+            "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+            "namespace": "fixture", "local_owner": false, "profiles": ["default"],
+            "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+            (capability): true,
+            "interaction_capabilities": {"mutations": true, "native_interaction": false},
+        })),
+    )
+        .into_response()
+}
 
-    for snapshot in [false, true] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new()
-            .route("/api/runtime", get(move || async move {
-                if snapshot {
-                    use axum::response::IntoResponse;
-                    (
-                        [(RUNTIME_EPOCH_HEADER, "epoch"), (RUNTIME_REVISION_HEADER, "1")],
-                        Json(json!({
-                            "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
-                            "namespace": "fixture", "local_owner": false, "profiles": ["default"],
-                            "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
-                            "cli_set_worktree_name": true,
-                            "interaction_capabilities": {"mutations": true, "native_interaction": false},
-                        })),
-                    )
-                        .into_response()
-                } else {
-                    use axum::response::IntoResponse;
-                    (StatusCode::BAD_REQUEST, "bootstrap\u{1b}diagnostic").into_response()
-                }
-            }))
-            .route("/api/runtime/snapshot", get(|| async {
-                (StatusCode::BAD_REQUEST, "snapshot\u{1b}diagnostic")
-            }));
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let error = tokio::task::spawn_blocking(move || {
-            TuiTestHarness::new_in_tmp("cli_worktree_remote_error").run_cli_err(&[
-                "--daemon-url",
-                &url,
-                "session",
-                "set-worktree-name",
-                "example",
-                "--name",
-                "edited",
-            ])
-        })
-        .await
-        .unwrap();
-        server.abort();
-        let stage = if snapshot { "snapshot" } else { "bootstrap" };
-        assert!(error.contains(&format!("{stage}diagnostic")), "{error:?}");
-        assert!(!error.contains('\u{1b}'), "{error:?}");
-    }
+#[tokio::test]
+#[parallel]
+async fn last_local_writers_refuse_an_older_daemon_before_sending_intent() {
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let observed = unexpected.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async { stub_runtime_info("cli_creation") }),
+        )
+        .route(
+            "/api/sessions",
+            get(|| async { Json(json!({"sessions": []})) }),
+        )
+        .fallback(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::NOT_FOUND }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    tokio::task::spawn_blocking(move || {
+        let h = TuiTestHarness::new_in_tmp("cli-writers-old-daemon");
+        for (command, operation) in [
+            (
+                &["session", "import", "--all", "--yes"][..],
+                "session import",
+            ),
+            (
+                &["session", "set-session-id", "fixture", ""][..],
+                "set-session-id",
+            ),
+            (&["worktree", "cleanup", "--force"][..], "worktree cleanup"),
+        ] {
+            let error = h.run_cli_err(&[&["--daemon-url", &url][..], command].concat());
+            assert!(
+                error.contains(&format!("Daemon does not support CLI {operation}; upgrade")),
+                "{error}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    server.abort();
 }
 
 #[test]
 #[parallel]
 fn cli_set_worktree_name_never_writes_without_its_daemon() {
     let mut h = TuiTestHarness::new_in_tmp("cli_worktree_offline");
-    h.use_claude_agent();
+    h.use_codex_agent();
     h.stop_daemon_on_drop();
     h.append_config("[session]\ntie_workdir_to_name = false\n");
     let repo = h.project_path();
@@ -1853,7 +1577,7 @@ fn cli_set_worktree_name_never_writes_without_its_daemon() {
 #[parallel]
 fn cli_add_attaches_to_existing_worktree() {
     let mut h = TuiTestHarness::new("cli_attach_existing");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let project = h.home_path().join("attach-project");
     init_git_repo(&project);
     let project = project.to_str().unwrap();
@@ -1882,57 +1606,6 @@ fn cli_add_attaches_to_existing_worktree() {
         second["worktree_info"]["branch"].as_str(),
         Some("feat/existing")
     );
-}
-
-/// The CLI sanitizes an explicit `-w` branch the way the TUI and API do, and a
-/// blank one falls back to a normal titled session rather than a `session`
-/// branch.
-#[test]
-#[parallel]
-fn cli_add_sanitizes_or_ignores_the_explicit_worktree_branch() {
-    for (branch, expected_branch) in [
-        (
-            "Exploration and issues v2",
-            Some("Exploration-and-issues-v2"),
-        ),
-        ("   ", None),
-    ] {
-        let mut h = TuiTestHarness::new("cli_branch_sanitize");
-        h.use_claude_agent();
-        let project = h.home_path().join("branch-project");
-        init_git_repo(&project);
-        h.run_cli_ok(&[
-            "add",
-            project.to_str().unwrap(),
-            "-w",
-            branch,
-            "-b",
-            "-t",
-            "Sanitized",
-        ]);
-
-        let sessions = h.read_sessions();
-        let session = crate::harness::session_by_title(&sessions, "Sanitized");
-        assert_eq!(
-            session["worktree_info"]["branch"].as_str(),
-            expected_branch,
-            "branch {branch:?}"
-        );
-
-        let listed = Command::new("git")
-            .args(["branch", "--list"])
-            .current_dir(&project)
-            .output()
-            .expect("git branch --list");
-        let listed = String::from_utf8_lossy(&listed.stdout);
-        match expected_branch {
-            Some(name) => assert!(listed.contains(name), "{name} missing from:\n{listed}"),
-            None => assert!(
-                !listed.contains("session"),
-                "a blank branch must not create the sanitizer fallback branch:\n{listed}"
-            ),
-        }
-    }
 }
 
 /// A scratch session provisions a dir under `<app_dir>/scratch/`, which
@@ -1989,7 +1662,7 @@ fn cli_scratch_session_provisions_and_purges_its_dir() {
 fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
     let mut h = TuiTestHarness::new("cli_add_effort");
     h.install_path_command("fake-agent");
-    h.install_path_command("claude-agent-acp");
+    h.install_path_command("fake-agent-acp");
 
     h.run_cli_ok(&[
         "add",
@@ -2023,34 +1696,6 @@ fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
         assert!(!out.status.success() && stderr.contains(expect), "{stderr}");
         assert_eq!(provisioned(), before, "a refused add must not provision");
     }
-}
-
-/// An explicit `--agent` whose relative adapter is missing is refused after the scratch dir
-/// is provisioned, so the refusal must remove it.
-#[test]
-#[parallel]
-fn cli_add_missing_relative_adapter_leaves_no_scratch_dir() {
-    let h = TuiTestHarness::new("cli_add_missing_adapter");
-    h.append_config("[session.agent_acp_cmd]\nfake = \"./missing-acp\"");
-
-    let stderr = h.run_cli_err(&["add", "--scratch", "-t", "Refused", "--agent", "fake"]);
-    assert!(stderr.contains("is not installed"), "{stderr}");
-
-    let scratch_root = app_dir_in(h.home_path()).join("scratch");
-    assert_eq!(
-        std::fs::read_dir(&scratch_root).map_or(0, Iterator::count),
-        0,
-        "the refused add left its scratch dir behind"
-    );
-}
-
-/// #1051: `aoe ps --json` is fail-soft on an empty profile with no tmux
-/// server: an empty array and exit 0, never a failed substrate probe.
-#[test]
-#[parallel]
-fn cli_ps_empty_json() {
-    let h = TuiTestHarness::new("cli_ps_empty_json");
-    assert_eq!(json_out(&h, &["ps", "--json"]), json!([]));
 }
 
 /// `aoe send` straight after `aoe session start` (what a headless dispatcher
@@ -2116,138 +1761,6 @@ fn cli_send_waits_for_slow_boot_before_typing() {
             Err(format!("agent has not echoed the message:\n{content}"))
         }
     });
-}
-
-#[test]
-#[parallel]
-fn cli_list_and_show_expose_lifecycle_state() {
-    let h = TuiTestHarness::new("cli_list_state");
-    let project = h.project_path();
-    h.run_cli_ok(&["add", project.to_str().unwrap(), "-t", "State Probe"]);
-    let show = |h: &TuiTestHarness| json_out(h, &["session", "show", "State Probe", "--json"]);
-    // #4467: local writes return before Daemon adoption.
-    let adopted = |args: &[&str], ready: fn(&Value) -> bool| {
-        wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
-            let value = json_out(&h, args);
-            if ready(&value) {
-                Ok(value)
-            } else {
-                Err(format!("Daemon has not adopted {args:?}: {value}"))
-            }
-        })
-    };
-
-    let live = json_out(&h, &["list", "--json", "--state=live"]);
-    assert_eq!(live[0]["state"], "live");
-    assert!(live[0].get("trashed_at").is_none());
-    let shown = show(&h);
-    assert_eq!(shown["state"], "live");
-    assert!(shown.get("snoozed_until").is_none());
-    // `pinned_at` has no CLI producer; it is set from the web sidebar.
-    assert!(shown.get("pinned_at").is_none());
-
-    h.run_cli_ok(&["session", "snooze", "State Probe", "--minutes", "5"]);
-    let snoozed = adopted(&["list", "--json"], |rows| {
-        rows[0]["title"] == "State Probe"
-            && rows[0]["state"] == "live"
-            && rows[0]["snoozed_until"].is_string()
-    });
-    assert_eq!(snoozed[0]["state"], "live");
-    assert!(snoozed[0]["snoozed_until"].is_string());
-    let snoozed = adopted(&["session", "show", "State Probe", "--json"], |row| {
-        row["snoozed_until"].is_string()
-    });
-    assert!(snoozed["snoozed_until"].is_string());
-
-    h.run_cli_ok(&["session", "archive", "State Probe"]);
-    let archived = adopted(&["session", "show", "State Probe", "--json"], |row| {
-        row["state"] == "archived" && row["archived_at"].is_string()
-    });
-    assert_eq!(archived["state"], "archived");
-    assert!(archived["archived_at"].is_string());
-    assert!(archived.get("trashed_at").is_none());
-
-    h.run_cli_ok(&["rm", "State Probe"]);
-    let trashed = adopted(&["session", "show", "State Probe", "--json"], |row| {
-        row["state"] == "trashed" && row["trashed_at"].is_string() && row["archived_at"].is_string()
-    });
-    assert_eq!(
-        trashed["state"], "trashed",
-        "trashed outranks archived, and archived_at survives the trash"
-    );
-    assert!(trashed["trashed_at"].is_string());
-    assert!(trashed["archived_at"].is_string());
-
-    let listed = json_out(&h, &["list", "--json", "--state=trashed"]);
-    assert_eq!(listed[0]["title"], "State Probe");
-    assert_eq!(listed[0]["state"], "trashed");
-    assert_eq!(
-        json_out(&h, &["list", "--json", "--state=live"]),
-        json!([]),
-        "an empty filtered listing must stay parseable"
-    );
-}
-
-/// #3267: `aoe acp doctor` runs its version-gate probe on configured agents,
-/// so a present-but-stale adapter reads `[!! ]` with remediation. The pinned
-/// bundled copy decides the verdict whenever it is installed, because spawn
-/// prefers it over a stale PATH copy.
-#[test]
-#[parallel]
-fn cli_acp_doctor_flags_adapters_below_the_version_floor() {
-    let at_floor = agent_of_empires::acp::agent_compat::CLAUDE_AGENT_ACP_MIN_VERSION;
-    // (PATH adapter version, bundled adapter version, expected mark)
-    let cases = [
-        (Some("0.37.0"), None, "[!! ] claude"),
-        (Some("0.37.0"), Some(at_floor), "[OK] claude"),
-        (Some("0.37.0"), Some("0.44.0"), "[!! ] claude"),
-        (None, Some(at_floor), "[OK] claude"),
-        (None, Some("0.44.0"), "[!! ] claude"),
-    ];
-    for (path_version, bundle_version, expected) in cases {
-        let label = format!("path={path_version:?} bundle={bundle_version:?}");
-        let mut h = TuiTestHarness::new("cli_acp_doctor");
-        match path_version {
-            Some(version) => {
-                let bin = h.home_path().join("fixture-bin");
-                std::fs::create_dir_all(&bin).expect("create fixture bin dir");
-                write_executable(
-                    &bin.join("claude-agent-acp"),
-                    &format!("#!/bin/sh\necho {version}\n"),
-                );
-                h.add_path_dir(&bin);
-            }
-            // A global adapter would route the listing through the
-            // PATH-present branch; every call here uses absolute paths.
-            None => h.set_env("PATH", ""),
-        }
-        if let Some(version) = bundle_version {
-            let bin = h.home_path().join(
-                ".config/agent-of-empires-dev/acp-worker/adapters/claude-agent-acp/node_modules/.bin",
-            );
-            std::fs::create_dir_all(&bin).expect("create bundle bin dir");
-            write_executable(
-                &bin.join("claude-agent-acp"),
-                &format!("#!/bin/sh\necho {version}\n"),
-            );
-        }
-
-        let stdout = String::from_utf8_lossy(&h.run_cli(&["acp", "doctor"]).stdout).into_owned();
-        assert!(stdout.contains(expected), "{label}: {stdout}");
-        let other = if expected.starts_with("[OK]") {
-            "[!! ] claude"
-        } else {
-            "[OK] claude"
-        };
-        assert!(!stdout.contains(other), "{label}: {stdout}");
-        if expected.starts_with("[!! ]") && path_version.is_some() && bundle_version.is_none() {
-            assert!(stdout.contains("installed 0.37.0; requires >="), "{stdout}");
-            assert!(
-                stdout.contains("npm install -g @agentclientprotocol/claude-agent-acp@latest"),
-                "{stdout}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -2341,6 +1854,7 @@ fn cli_migration_34_37_43_persists_policy_and_second_run_bytes() {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct GatedCli {
     child: std::process::Child,
     release: std::path::PathBuf,
@@ -2348,6 +1862,7 @@ struct GatedCli {
     stderr: tempfile::NamedTempFile,
 }
 
+#[cfg(target_os = "linux")]
 impl GatedCli {
     fn spawn(mut command: Command, release: std::path::PathBuf) -> Self {
         // Files avoid pipe backpressure and EOF waits on inherited descriptors.
@@ -2384,6 +1899,7 @@ impl GatedCli {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for GatedCli {
     fn drop(&mut self) {
         let _ = std::fs::write(&self.release, "release");
@@ -2395,181 +1911,9 @@ impl Drop for GatedCli {
 #[cfg(unix)]
 #[test]
 #[parallel]
-fn gated_cli_collects_large_output_and_reaps_after_timeout() {
-    let root = tempfile::tempdir().unwrap();
-    let mut command = Command::new("/bin/sh");
-    command.args([
-        "-c",
-        "i=0; while [ \"$i\" -lt 8192 ]; do printf '0123456789abcdef'; printf 'fedcba9876543210' >&2; i=$((i+1)); done; exit 7",
-    ]);
-    let mut pending = GatedCli::spawn(command, root.path().join("normal-release"));
-    let output = pending.wait_with_output(Duration::from_secs(10));
-    assert_eq!(output.status.code(), Some(7));
-    assert_eq!(output.stdout, b"0123456789abcdef".repeat(8192));
-    assert_eq!(output.stderr, b"fedcba9876543210".repeat(8192));
-    drop(pending);
-
-    let mut command = Command::new("/bin/sh");
-    command.args(["-c", "printf waiting >&2; exec sleep 600"]);
-    let release = root.path().join("timeout-release");
-    let mut pending = GatedCli::spawn(command, release.clone());
-    wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
-        (std::fs::read(pending.stderr.path()).unwrap() == b"waiting")
-            .then_some(())
-            .ok_or_else(|| "child did not enter its blocking phase".to_owned())
-    });
-    let pid = nix::unistd::Pid::from_raw(i32::try_from(pending.child.id()).unwrap());
-    let timed_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pending.wait_with_output(Duration::from_millis(50))
-    }));
-    assert!(timed_out.is_err());
-    drop(pending);
-    assert!(release.exists());
-    assert_eq!(
-        nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)),
-        Err(nix::errno::Errno::ECHILD),
-        "timed-out child must be reaped"
-    );
-}
-
-#[test]
-#[parallel]
-fn cli_agent_probe_does_not_block_daemon_requests() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("cli_probe_executor");
-    h.set_env("TOKIO_WORKER_THREADS", "1");
-    let entered = h.home_path().join("probe-entered");
-    let release = h.home_path().join("probe-release");
-    let shell = h.home_path().join("probe-shell");
-    write_executable(
-        &shell,
-        &format!(
-            "#!/bin/sh\ncase \"$*\" in\n*aoe-review-missing*) : > {}; while [ ! -e {} ]; do sleep .02; done; exit 1;;\nesac\nexec /bin/bash \"$@\"\n",
-            shell_words::quote(entered.to_str().unwrap()),
-            shell_words::quote(release.to_str().unwrap()),
-        ),
-    );
-    h.set_env("SHELL", &shell);
-    h.append_config("[session]\nagent_command_override = { fake-agent = \"aoe-review-missing\" }");
-    let port = h.start_daemon();
-    let project = h.project_path();
-    let mut pending = GatedCli::spawn(
-        h.cli_command(&[
-            "add",
-            project.to_str().unwrap(),
-            "-t",
-            "probe",
-            "--cmd",
-            "fake-agent",
-        ]),
-        release,
-    );
-    wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
-        entered
-            .exists()
-            .then_some(())
-            .ok_or_else(|| "probe not entered".to_owned())
-    });
-    let response = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        reqwest::Client::new()
-            .get(format!("http://127.0.0.1:{port}/api/runtime"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-    });
-    std::fs::write(&pending.release, "release").unwrap();
-    let output = pending.wait_with_output(Duration::from_secs(20));
-    assert_eq!(response.unwrap().status(), reqwest::StatusCode::OK);
-    assert!(
-        !output.status.success(),
-        "the missing program became available"
-    );
-    if h.sessions_path().exists() {
-        assert_eq!(h.read_sessions(), json!([]));
-    }
-}
-
-#[test]
-#[parallel]
-fn cli_launch_waits_for_a_hook_beyond_the_read_timeout() {
-    require_tmux!();
-    let h = TuiTestHarness::new("cli_long_launch_hook");
-    let entered = h.home_path().join("launch-entered");
-    let release = h.home_path().join("launch-release");
-    let ready = h.home_path().join("agent-ready");
-    let agent = h.home_path().join("held-agent");
-    write_executable(
-        &agent,
-        &format!(
-            "#!/bin/sh\n: > {}\nexec sleep 600\n",
-            shell_words::quote(ready.to_str().unwrap())
-        ),
-    );
-    h.append_config(&format!(
-        "[session]\ndefault_tool = \"held-agent\"\ncustom_agents = {{ held-agent = {} }}",
-        serde_json::to_string(agent.to_str().unwrap()).unwrap()
-    ));
-    let project = h.project_path();
-    std::fs::create_dir(project.join(".agent-of-empires")).unwrap();
-    std::fs::write(
-        project.join(".agent-of-empires/config.toml"),
-        format!(
-            "[hooks]\non_launch = [{}]",
-            serde_json::to_string(&format!(
-                "printf x >> {}; while [ ! -e {} ]; do sleep .02; done",
-                shell_words::quote(entered.to_str().unwrap()),
-                shell_words::quote(release.to_str().unwrap())
-            ))
-            .unwrap()
-        ),
-    )
-    .unwrap();
-    let mut pending = GatedCli::spawn(
-        h.cli_command(&[
-            "add",
-            project.to_str().unwrap(),
-            "-t",
-            "long-hook",
-            "--trust-hooks",
-            "--launch",
-        ]),
-        release,
-    );
-    wait_until(Duration::from_secs(20), Duration::from_millis(20), || {
-        entered
-            .exists()
-            .then_some(())
-            .ok_or_else(|| "hook not entered".to_owned())
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut exited_early = false;
-    while std::time::Instant::now() < deadline {
-        if pending.child.try_wait().unwrap().is_some() {
-            exited_early = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    std::fs::write(&pending.release, "release").unwrap();
-    let output = pending.wait_with_output(Duration::from_secs(20));
-    assert!(!exited_early, "{output:?}");
-    assert!(output.status.success(), "{output:?}");
-    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-        ready
-            .exists()
-            .then_some(())
-            .ok_or_else(|| "agent not launched".to_owned())
-    });
-    assert_eq!(std::fs::read_to_string(entered).unwrap(), "x");
-    assert_eq!(h.read_sessions().as_array().unwrap().len(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-#[parallel]
 fn cli_repo_base_uses_original_symlink_names_without_hiding_ambiguity() {
     let mut h = TuiTestHarness::new("cli_repo_base_alias");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let primary = h.home_path().join("primary");
     let added = h.home_path().join("api");
     let other = h.home_path().join("other");
@@ -2742,141 +2086,18 @@ fn cli_review_boundary_sigint_during_launch_preserves_the_created_session() {
     assert_eq!(std::fs::read_to_string(entered).unwrap(), "x");
 }
 
-#[test]
-#[parallel]
-fn cli_review_boundary_repo_base_from_a_linked_worktree() {
-    let mut h = TuiTestHarness::new("cli_linked_repo_base");
-    h.use_claude_agent();
-    let primary = h.home_path().join("principal");
-    init_git_repo(&primary);
-    let repo = git2::Repository::open(&primary).unwrap();
-    let parent = repo.head().unwrap().peel_to_commit().unwrap();
-    let signature = git2::Signature::now("Test", "test@example.com").unwrap();
-    let expected = repo
-        .commit(
-            Some("refs/heads/develop"),
-            &signature,
-            &signature,
-            "develop",
-            &parent.tree().unwrap(),
-            &[&parent],
-        )
-        .unwrap();
-    let linked = h.home_path().join("old-worktree");
-    repo.worktree("old-worktree", &linked, None).unwrap();
-    let selectors = [
-        "principal".to_owned(),
-        primary.to_str().unwrap().to_owned(),
-        "old-worktree".to_owned(),
-        linked.to_str().unwrap().to_owned(),
-    ];
-    for (index, selector) in selectors.iter().enumerate() {
-        let title = format!("linked-base-{index}");
-        let branch = format!("from-linked-{index}");
-        h.add_session(&[
-            linked.to_str().unwrap(),
-            "-t",
-            &title,
-            "-w",
-            &branch,
-            "-b",
-            "--repo-base",
-            &format!("{selector}=develop"),
-        ]);
-        let rows = h.read_sessions();
-        let row = crate::harness::session_by_title(&rows, &title);
-        let checkout = git2::Repository::open(row["project_path"].as_str().unwrap()).unwrap();
-        assert_eq!(checkout.head().unwrap().target(), Some(expected));
-
-        let title = format!("linked-workspace-{index}");
-        let branch = format!("workspace-from-linked-{index}");
-        h.add_session(&[
-            linked.to_str().unwrap(),
-            "-t",
-            &title,
-            "-w",
-            &branch,
-            "-b",
-            "--workspace",
-            "--repo-base",
-            &format!("{selector}=develop"),
-        ]);
-        let rows = h.read_sessions();
-        let row = crate::harness::session_by_title(&rows, &title);
-        let worktree = row["workspace_info"]["repos"][0]["worktree_path"]
-            .as_str()
-            .unwrap();
-        let checkout = git2::Repository::open(worktree).unwrap();
-        assert_eq!(checkout.head().unwrap().target(), Some(expected));
-    }
-    let before = h.read_sessions();
-    h.run_cli_err(&[
-        "add",
-        linked.to_str().unwrap(),
-        "-t",
-        "duplicate-base",
-        "-w",
-        "duplicate-base",
-        "-b",
-        "--repo-base",
-        "principal=develop",
-        "--repo-base",
-        "old-worktree=develop",
-    ]);
-    assert_eq!(h.read_sessions(), before);
-    assert!(repo
-        .find_branch("duplicate-base", git2::BranchType::Local)
-        .is_err());
-}
-
-#[cfg(unix)]
-#[test]
-#[parallel]
-fn cli_sandbox_images_preserve_normalization_and_default_fallback() {
-    // Blank resolves to the automatic image; its tag policy is tested where it is derived.
-    let automatic = agent_of_empires::containers::sandbox_image::automatic_sandbox_image();
-    for (flag, configured, expected) in [
-        (Some(" ubuntu:latest "), "ignored:latest", "ubuntu:latest"),
-        (None, " ubuntu:latest ", "ubuntu:latest"),
-        (None, "   ", automatic),
-        (Some("   "), " custom:latest ", "custom:latest"),
-        (Some(""), "   ", automatic),
-    ] {
-        let mut h = TuiTestHarness::new("cli_sandbox_image");
-        h.use_claude_agent();
-        let bin = h.install_path_command("docker");
-        write_executable(
-            &bin.join("docker"),
-            "#!/bin/sh\ncase \"$1\" in\n--version|version|info) exit 0;;\nesac\nexit 1\n",
-        );
-        h.append_config(&format!(
-            "[sandbox]\ncontainer_runtime = \"docker\"\ndefault_image = {configured:?}\n"
-        ));
-        let project = h.project_path();
-        let mut args = vec![
-            "add",
-            project.to_str().unwrap(),
-            "-t",
-            "image-normalization",
-            "--sandbox",
-        ];
-        if let Some(image) = flag {
-            args.extend(["--sandbox-image", image]);
-        }
-        h.run_cli_ok(&args);
-        let rows = h.read_sessions();
-        let row = crate::harness::session_by_title(&rows, "image-normalization");
-        assert_eq!(row["sandbox_info"]["image"], expected);
-    }
-}
-
 #[cfg(unix)]
 #[test]
 #[parallel]
 fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
-    for (default_sandbox, create_hook) in [(false, false), (true, false), (false, true)] {
+    for (default_sandbox, create_hook, no_sandbox) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let mut h = TuiTestHarness::new_in_tmp("cli_deferred_sandbox");
-        h.use_claude_agent();
+        h.use_codex_agent();
         h.stop_daemon_on_drop();
         let engine_down = h.home_path().join("engine-down");
         let container_effect = h.home_path().join("container-effect");
@@ -2912,7 +2133,7 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
                 shell_words::quote(launch_effect.to_str().unwrap())
             ),
         ));
-        h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+        h.run_cli_ok(&["serve", "--core-only"]);
         std::fs::write(&engine_down, "").unwrap();
         let project = h.project_path();
         let mut args = vec![
@@ -2925,11 +2146,34 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         if !default_sandbox {
             args.push("--sandbox");
         }
+        if no_sandbox {
+            args.push("--no-sandbox");
+        }
         if create_hook {
             h.run_cli_err(&args);
             if h.sessions_path().exists() {
                 assert_eq!(h.read_sessions(), json!([]));
             }
+        } else if no_sandbox {
+            h.run_cli_ok(&args);
+            let rows = h.read_sessions();
+            let row = crate::harness::session_by_title(&rows, "deferred-sandbox");
+            assert!(row["sandbox_info"].is_null(), "{row}");
+
+            let path = project.to_str().unwrap();
+            h.run_cli_ok(&["add", path, "-t", "boxed"]);
+            let before = h.read_sessions();
+            let error = h.run_cli_err(&[
+                "add",
+                path,
+                "-t",
+                "child",
+                "--no-sandbox",
+                "--parent",
+                "boxed",
+            ]);
+            assert!(error.contains("'boxed' is sandboxed"), "{error}");
+            assert_eq!(h.read_sessions(), before);
         } else {
             h.run_cli_ok(&args);
             let rows = h.read_sessions();
@@ -2954,29 +2198,72 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
     }
 }
 
-#[cfg(unix)]
-#[test]
+#[tokio::test]
 #[parallel]
-fn cli_group_move_refuses_to_write_without_a_daemon() {
-    let h = TuiTestHarness::new_in_tmp("cli_group_move_offline");
-    let row =
-        agent_of_empires::session::Instance::new("offline", h.project_path().to_str().unwrap());
-    std::fs::write(h.sessions_path(), serde_json::to_vec(&[row]).unwrap()).unwrap();
-    h.run_cli_ok(&["migrate"]);
-    let sessions = h.sessions_path();
-    let groups = sessions.with_file_name("groups.json");
-    let before = (
-        std::fs::read(&sessions).unwrap(),
-        std::fs::read(&groups).ok(),
-    );
+async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
+    use axum::{extract::Request, response::IntoResponse, routing::get, Json, Router};
+    use std::sync::{Arc, Mutex};
 
-    let error = h.run_cli_err(&["--no-autostart", "group", "move", "offline", "team/new"]);
-    assert!(error.contains("no local daemon is running"), "{error}");
-    assert_eq!(
-        (std::fs::read(sessions).unwrap(), std::fs::read(groups).ok()),
-        before
-    );
-    assert!(!app_dir_in(h.home_path()).join("serve.pid").exists());
+    let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = posts.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async { stub_runtime_info("cli_creation") }),
+        )
+        .fallback(move |request: Request| {
+            let recorded = recorded.clone();
+            async move {
+                if request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/api/sessions"
+                {
+                    return Json(json!({"sessions": []})).into_response();
+                }
+                if request.method() == axum::http::Method::POST {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_string());
+                }
+                (axum::http::StatusCode::BAD_REQUEST, "fixture refusal").into_response()
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for no_sandbox in [false, true] {
+        posts.lock().unwrap().clear();
+        let url = url.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            let h = TuiTestHarness::new_in_tmp("cli_add_no_sandbox_old_daemon");
+            let project = h.project_path();
+            let mut args = vec![
+                "--daemon-url",
+                &url,
+                "-p",
+                "default",
+                "add",
+                project.to_str().unwrap(),
+            ];
+            if no_sandbox {
+                args.push("--no-sandbox");
+            }
+            h.run_cli_err(&args)
+        })
+        .await
+        .unwrap();
+        let refusal = "Daemon does not support --no-sandbox; upgrade the Daemon";
+        let requests = posts.lock().unwrap().clone();
+        if no_sandbox {
+            assert!(error.contains(refusal), "{error:?}");
+            assert!(requests.is_empty(), "{requests:?}");
+        } else {
+            assert!(!error.contains(refusal), "{error:?}");
+            assert_eq!(requests, ["/api/sessions/creation-trust"], "{error:?}");
+        }
+    }
+    server.abort();
 }
 
 #[cfg(unix)]

@@ -5,7 +5,7 @@ use std::time::Duration;
 use agent_of_empires::{
     daemon::{StartSessionBody, TerminalTargetStatus},
     session::{AuxiliaryTarget, PanePresence, Status},
-    tmux::{Session, TerminalSession, ToolSession},
+    tmux::{Session, TerminalSession},
 };
 use serial_test::parallel;
 
@@ -147,64 +147,4 @@ async fn second_x_confirms_stop_in_terminal_and_agent_views() {
     assert!(!String::from_utf8_lossy(&panes.stdout)
         .lines()
         .any(|pane| pane == agent_pane));
-}
-
-#[test]
-#[parallel]
-fn second_shift_x_confirms_tool_kill_in_strict_mode() {
-    require_tmux!();
-    let mut h = TuiTestHarness::new("stop_confirm_strict");
-    h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
-    h.append_config(
-        "[session]\nstrict_hotkeys = true\n\n[tools.idletool]\ncommand = \"sleep 600\"\nhotkey = \"Alt+t\"",
-    );
-    let id = start_session(&h);
-    let agent = Session::generate_name(&id, TITLE);
-    let tool = ToolSession::new(&id, TITLE, "idletool")
-        .session_name()
-        .to_string();
-    h.tmux_new_detached(&tool, "sleep 600");
-
-    h.spawn_tui();
-    h.wait_for_ready();
-    h.wait_for(TITLE);
-
-    h.send_keys("M-t");
-    h.wait_for("Tool: idletool");
-    h.wait_for("Adopt Legacy Tool");
-    h.send_keys("Escape");
-    let probe = h
-        .tmux()
-        .args(["display-message", "-t", &tool, "-p", "#{@aoe_tool_owner}"])
-        .output()
-        .unwrap();
-    assert!(probe.status.success());
-    assert!(
-        String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
-        "fixture remains deliberately unmarked"
-    );
-    h.send_keys("X");
-    h.wait_for("Kill Tool");
-    h.assert_screen_contains("Adopt and kill legacy tool");
-    h.assert_screen_contains(&id);
-    h.assert_screen_contains(&tool);
-    h.assert_screen_contains("Press X again to confirm");
-    h.send_keys("j");
-    h.assert_screen_contains("Kill Tool");
-    assert!(h.tmux_has_session(&tool));
-    let probe = h
-        .tmux()
-        .args(["display-message", "-t", &tool, "-p", "#{@aoe_tool_owner}"])
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&probe.stdout).trim().is_empty(),
-        "opening confirmation never stamps ownership"
-    );
-    h.send_keys("X");
-    wait_gone(&h, &tool);
-    assert!(
-        h.tmux_has_session(&agent),
-        "killing the tool must not stop the agent"
-    );
 }

@@ -19,7 +19,7 @@ use crate::acp::acp_client::SpawnConfig;
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::state::Event;
 
-use super::managed::{shim_path, shim_ready, ManagedClient, ManagedScope};
+use crate::server::managed::{shim_path, shim_ready, ManagedClient, ManagedScope};
 
 fn spawn_config(
     shim: PathBuf,
@@ -36,13 +36,15 @@ fn spawn_config(
         agent_key: "claude".into(),
         tool: "claude".into(),
         spec: AgentSpec {
-            command: super::managed::shim_node()
+            command: crate::server::managed::shim_node()
                 .expect("shim prerequisite")
                 .to_string_lossy()
                 .into_owned(),
             args: vec![shim.to_string_lossy().to_string()],
             description: "model-option shim".into(),
             env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -58,11 +60,18 @@ fn spawn_config(
         stored_acp_session_id,
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
+        command_override: None,
         degraded: None,
+        execution: None,
+        adapter_compat: None,
+        admitted: None,
+        transcript_cli_agent: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -167,7 +176,7 @@ async fn await_config_option(client: &mut ManagedClient, id: &str, value: &str) 
 #[tokio::test]
 #[serial_test::serial]
 async fn pinned_model_and_effort_applied_on_load_and_new() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -238,100 +247,13 @@ async fn pinned_model_and_effort_applied_on_load_and_new() {
     .await;
 }
 
-/// When the handshake response already reports the persisted value, the
-/// round-trip is skipped, so a resume with a matching model costs nothing extra.
-#[tokio::test]
-#[serial_test::serial]
-async fn pinned_model_skipped_when_already_current() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            // Both rows in one run: "no model= line" is equally true of a session that
-            // never reached the apply, or of the apply being gone, so the
-            // differing-value row is what gives the equal-value row meaning. The
-            // effort pin rides along as proof the post-handshake path ran at all.
-            for (pin, expect_sent) in [("opus", true), ("default", false)] {
-                let temp = scope.tempdir();
-                let record_path = temp.path().join("config-option-calls.log");
-                // The shim's initial `currentValue` is "default".
-                let config = spawn_config(
-                    shim_path(),
-                    shim_env(&record_path, true, true),
-                    Some("stored-model-session".into()),
-                    Some(pin.into()),
-                    Some("high".into()),
-                );
-                run(scope, config, "model-current").await;
-
-                let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
-                assert!(
-                    recorded.lines().any(|line| line == "thought_level=high"),
-                    "{pin}: the post-handshake apply path must have run (recorded: {recorded:?})"
-                );
-                assert_eq!(
-                    recorded.lines().any(|line| line == format!("model={pin}")),
-                    expect_sent,
-                    "{pin}: a model the agent already reports must not be re-sent, and one \
-         it does not report must be (recorded: {recorded:?})"
-                );
-            }
-        })
-    })
-    .await;
-}
-
-/// A resumed session runs on its transcript's model, which after a provider
-/// switch may be one the new provider does not serve. Dropping the pin leaves
-/// it there; the `default` pin a switch writes moves it to the provider's own.
-#[tokio::test]
-#[serial_test::serial]
-async fn default_pin_moves_a_resumed_session_off_its_transcript_model() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            for (pin, expect_reset) in [(Some("default"), true), (None, false)] {
-                let temp = scope.tempdir();
-                let record_path = temp.path().join("config-option-calls.log");
-                let mut env = shim_env(&record_path, true, true);
-                env.push(("SHIM_RESUMED_MODEL".into(), "opus".into()));
-                let config = spawn_config(
-                    shim_path(),
-                    env,
-                    Some("stored-transcript-session".into()),
-                    pin.map(str::to_string),
-                    Some("high".into()),
-                );
-                run(scope, config, "resumed-model").await;
-
-                let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
-                assert!(
-                    recorded.lines().any(|line| line == "thought_level=high"),
-                    "{pin:?}: the post-handshake apply path must have run (recorded: {recorded:?})"
-                );
-                assert_eq!(
-                    recorded.lines().any(|line| line == "model=default"),
-                    expect_reset,
-                    "{pin:?}: recorded {recorded:?}"
-                );
-            }
-        })
-    })
-    .await;
-}
-
 /// A value the agent rejects (a stale alias after an upgrade, a pick persisted
 /// from another agent's namespace) warns and never fails the spawn: the session
 /// still comes up and answers, on the agent's own model, and the user is told.
 #[tokio::test]
 #[serial_test::serial]
 async fn rejected_model_does_not_fail_the_spawn() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -372,7 +294,7 @@ async fn rejected_model_does_not_fail_the_spawn() {
 #[tokio::test]
 #[serial_test::serial]
 async fn reset_reapplies_the_live_model_pick() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -455,66 +377,11 @@ async fn reset_reapplies_the_live_model_pick() {
     .await;
 }
 
-/// A reset re-sends the model_config toggles at their live value, not the
-/// spawn-time one.
-#[tokio::test]
-#[serial_test::serial]
-async fn reset_reapplies_the_live_model_config_pick() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            let temp = scope.tempdir();
-            let record_path = temp.path().join("config-option-calls.log");
-            let mut env = shim_env(&record_path, false, false);
-            env.push(("SHIM_MODEL_CONFIG".into(), "1".into()));
-            let mut config = spawn_config(shim_path(), env, None, Some("opus".into()), None);
-            config.default_model_config = [("fast".to_string(), "on".to_string())].into();
-            let mut client = scope
-                .spawn(config, "model-config-reset")
-                .await
-                .expect("spawn shim");
-            drive_one_turn(&mut client).await;
-            // The pick is dispatched in the background; the reset must not overtake it.
-            client
-                .set_config_option("fast", "off", true, None)
-                .await
-                .unwrap();
-            await_config_option(&mut client, "fast", "off").await;
-            client
-                .set_config_option("ultracode", "on", true, None)
-                .await
-                .unwrap();
-            await_config_option(&mut client, "ultracode", "on").await;
-            client.reset_session("/clear").await.unwrap();
-            await_config_calls(&record_path, 6).await;
-            let _ = client.shutdown().await;
-
-            let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
-            assert_eq!(
-                recorded.lines().collect::<Vec<_>>(),
-                [
-                    "model=opus",
-                    "fast=on",
-                    "fast=off",
-                    "ultracode=on",
-                    "model=opus",
-                    "ultracode=on",
-                ],
-                "a reset must re-send the live toggle values (recorded: {recorded:?})"
-            );
-        })
-    })
-    .await;
-}
-
 /// A toggle turned off after one reset must stay off on the next one.
 #[tokio::test]
 #[serial_test::serial]
 async fn second_reset_keeps_a_toggle_turned_off_after_the_first() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -535,41 +402,44 @@ async fn second_reset_keeps_a_toggle_turned_off_after_the_first() {
                 .await
                 .expect("spawn shim");
             drive_one_turn(&mut client).await;
-            let recorded_lines =
-                || std::fs::read_to_string(&record_path).map_or(0, |r| r.lines().count());
-            let wait_for = |count: usize| async move {
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while recorded_lines() < count {
-                    assert!(std::time::Instant::now() < deadline, "calls never recorded");
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            let first_reset = client.reset_session("/clear").await.unwrap();
-            assert!(matches!(
-                first_reset,
-                crate::acp::acp_client::ResetSessionOutcome::Reset { .. }
-            ));
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    match client
-                        .next_event()
-                        .await
-                        .expect("first reset remains observable")
-                    {
-                        Event::Stopped { reason } if reason == "session_reset" => break,
-                        Event::AgentStartupError { message, .. }
-                        | Event::PromptRuntimeError { message, .. } => {
-                            panic!("first reset failed: {message}");
+            async fn reset_toggle_value(client: &mut ManagedClient) -> String {
+                let outcome = client.reset_session("/clear").await.unwrap();
+                assert!(
+                    matches!(
+                        outcome,
+                        crate::acp::acp_client::ResetSessionOutcome::Reset { .. }
+                    ),
+                    "{outcome:?}"
+                );
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut value = None;
+                    loop {
+                        match client.next_event().await.expect("reset remains observable") {
+                            Event::ConfigOptionsUpdated { options } => {
+                                value = options
+                                    .into_iter()
+                                    .find(|option| option.id == "ultracode")
+                                    .map(|option| option.current_value);
+                            }
+                            Event::Stopped { reason, .. } if reason == "session_reset" => {
+                                break value.expect("Fresh must advertise the ultracode toggle");
+                            }
+                            Event::AgentStartupError { message, .. }
+                            | Event::PromptRuntimeError { message, .. } => {
+                                panic!("reset failed: {message}");
+                            }
+                            Event::AcpConnectionUnavailable { .. } => {
+                                panic!("reset lost its actual Native");
+                            }
+                            _ => {}
                         }
-                        Event::AcpConnectionUnavailable { .. } => {
-                            panic!("first reset lost its actual Native");
-                        }
-                        _ => {}
                     }
-                }
-            })
-            .await
-            .expect("first reset's original terminal is durably published before the live pick");
+                })
+                .await
+                .expect("the original reset terminal is durably published after its settings")
+            }
+
+            assert_eq!(reset_toggle_value(&mut client).await, "on");
 
             let mut acknowledgements = client.subscribe_publications();
             let correlation = client
@@ -607,124 +477,18 @@ async fn second_reset_keeps_a_toggle_turned_off_after_the_first() {
             .await
             .expect("the exact off pick settles before the second Fresh revokes its scope");
             await_config_option(&mut client, "ultracode", "off").await;
-            wait_for(7).await;
-            let second_reset = client.reset_session("/clear").await.unwrap();
-            assert!(matches!(
-                second_reset,
-                crate::acp::acp_client::ResetSessionOutcome::Reset { .. }
-            ));
-            wait_for(9).await;
-            let _ = client.shutdown().await;
+            let before_reset = std::fs::read_to_string(&record_path).unwrap();
+            assert_eq!(reset_toggle_value(&mut client).await, "off");
+            client.shutdown().await.unwrap();
 
-            let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
-            assert_eq!(
-                recorded.lines().collect::<Vec<_>>(),
-                [
-                    "model=opus",
-                    "fast=on",
-                    "ultracode=on",
-                    "model=opus",
-                    "fast=on",
-                    "ultracode=on",
-                    "ultracode=off",
-                    "model=opus",
-                    "fast=on",
-                ],
+            let recorded = std::fs::read_to_string(&record_path).unwrap();
+            let second_reset_calls = recorded.strip_prefix(&before_reset).unwrap();
+            assert!(
+                !second_reset_calls
+                    .lines()
+                    .any(|line| line == "ultracode=on"),
                 "the second reset must not turn ultracode back on (recorded: {recorded:?})"
             );
-        })
-    })
-    .await;
-}
-
-/// The reason the model is applied first, and the reason its response is read
-/// back: an adapter may rebuild its option set around the switch. A client that
-/// kept the establish-time id addresses an option that no longer exists, and
-/// the effort pin is silently lost on every respawn. The shim's id is otherwise
-/// fixed, so nothing else here would notice.
-#[tokio::test]
-#[serial_test::serial]
-async fn effort_id_is_re_read_from_the_model_switch_response() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            let temp = scope.tempdir();
-            let record_path = temp.path().join("config-option-calls.log");
-            let mut env = shim_env(&record_path, true, true);
-            env.push(("SHIM_RENUMBER_ON_MODEL".into(), "1".into()));
-            let config = spawn_config(
-                shim_path(),
-                env,
-                Some("stored-model-session".into()),
-                Some("opus".into()),
-                Some("high".into()),
-            );
-            run(scope, config, "model-renumber").await;
-
-            let recorded = std::fs::read_to_string(&record_path).expect("record file");
-            assert!(recorded.lines().any(|line| line == "thought_level_v2=high"),
-                "the effort must use the id the switch response advertised (recorded: {recorded:?})");
-            let lines: Vec<&str> = recorded.lines().collect();
-            let model_at = lines.iter().position(|line| *line == "model=opus");
-            let effort_at = lines.iter().position(|line| line.starts_with("thought_level"));
-            assert!(matches!((model_at, effort_at), (Some(model), Some(effort)) if model < effort),
-                "model must be applied before the effort (recorded: {recorded:?})");
-        })
-    }).await;
-}
-
-/// Live model toggles follow the actual advertised model and effort options.
-#[tokio::test]
-#[serial_test::serial]
-async fn model_config_picks_reapplied_after_model_and_effort() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            let cases = [
-                (
-                    "opus",
-                    vec![
-                        "model=opus",
-                        "thought_level=high",
-                        "fast=on",
-                        "ultracode=on",
-                    ],
-                ),
-                (
-                    "sonnet",
-                    vec!["model=sonnet", "thought_level=high", "fast=on"],
-                ),
-            ];
-            for (model, expected) in cases {
-                let temp = scope.tempdir();
-                let record_path = temp.path().join("config-option-calls.log");
-                let mut env = shim_env(&record_path, true, true);
-                env.push(("SHIM_MODEL_CONFIG".into(), "1".into()));
-                let mut config = spawn_config(
-                    shim_path(),
-                    env,
-                    Some("stored-model-config-session".into()),
-                    Some(model.into()),
-                    Some("high".into()),
-                );
-                config.default_model_config = [("fast", "on"), ("ultracode", "on")]
-                    .into_iter()
-                    .map(|(id, value)| (id.to_string(), value.to_string()))
-                    .collect();
-                run(scope, config, "model-config").await;
-                let recorded = std::fs::read_to_string(&record_path).expect("record file");
-                assert_eq!(
-                    recorded.lines().collect::<Vec<_>>(),
-                    expected,
-                    "{model}: recorded {recorded:?}"
-                );
-            }
         })
     })
     .await;

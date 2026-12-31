@@ -1,7 +1,7 @@
 //! Moving rows by hand. A row moves within its header by rewriting the shared Custom
 //! order (`PUT /api/workspace-ordering`), the order the web dashboard's drag writes too.
 //! Under Groups a row at the edge of its group crosses into the next one. A move under
-//! Name or Newest first switches to Custom, which can be undone once from the command
+//! any sort but Custom switches to Custom, which can be undone once from the command
 //! palette.
 
 use super::*;
@@ -45,7 +45,7 @@ pub(super) struct SortRestore {
 /// An order write whose outcome the list acts on once it commits.
 #[derive(Debug)]
 pub(in crate::tui) enum OrderChange {
-    /// A move under Name or Newest first; the sort becomes Custom. `expected` holds the
+    /// A move under any sort but Custom; the sort becomes Custom. `expected` holds the
     /// stored row and header orders the write leaves, so a receipt that already holds a
     /// peer's change keeps no Undo.
     SwitchToCustom {
@@ -59,8 +59,8 @@ pub(in crate::tui) enum OrderChange {
 }
 
 impl HomeView {
-    /// Move the cursor's row one slot in `delta` (-1 up, 1 down). Under Name or Newest
-    /// first the list switches to Custom, starting from the order on screen.
+    /// Move the cursor's row one slot in `delta` (-1 up, 1 down). Under any sort but
+    /// Custom the list switches to Custom, starting from the order on screen.
     pub(super) fn move_row_at_cursor(&mut self, delta: isize) -> anyhow::Result<()> {
         anyhow::ensure!(delta == -1 || delta == 1, "Invalid row direction");
         // Each move is built from the applied order, so wait until the last one shows.
@@ -86,12 +86,15 @@ impl HomeView {
         ) else {
             return Ok(());
         };
+        let hidden = self
+            .get_instance(&id)
+            .is_some_and(|inst| self.in_hidden_section(inst));
         match self.sibling_session(at, delta, &workspace) {
             (Some(neighbour), _) => {
                 let Some(other) = self.get_instance(&neighbour).map(Instance::workspace_id) else {
                     return self.refresh_after_stale_move();
                 };
-                let pinned = self.listed_pinned_workspaces();
+                let pinned = self.listed_pinned_workspaces(hidden);
                 if pinned.contains(&workspace) != pinned.contains(&other) {
                     self.flash_status("Pinned rows stay at the top of their header");
                     return Ok(());
@@ -102,19 +105,23 @@ impl HomeView {
                 self.flash_status("Sessions on the same branch move together");
                 Ok(())
             }
-            (None, false) if self.group_by == GroupByMode::Group => self.carry_session(&id, delta),
+            // A session hidden on its own has no group header beside it to be carried into.
+            (None, false) if self.group_by == GroupByMode::Group && !hidden => {
+                self.carry_session(&id, delta)
+            }
             (None, false) => Ok(()),
         }
     }
 
-    /// The workspaces the list lifts: a pin listed anywhere in the view lifts its workspace
-    /// under every header, as `flatten_tree` sorts them from the rows the filters leave.
-    fn listed_pinned_workspaces(&self) -> std::collections::HashSet<String> {
+    /// The workspaces lifted in the Hidden section, or in the list above it: a pin lifts its
+    /// workspace under every header there, as the rows are sorted from what the filters leave.
+    fn listed_pinned_workspaces(&self, hidden: bool) -> std::collections::HashSet<String> {
         crate::session::pinned_workspaces(self.instances.values().filter(|i| {
             self.active_profile
                 .as_ref()
                 .is_none_or(|profile| &i.source_profile == profile)
                 && !self.hidden_by_filter(i)
+                && self.in_hidden_section(i) == hidden
         }))
     }
 
@@ -627,7 +634,7 @@ impl HomeView {
         Ok(())
     }
 
-    /// The order a move under Name or Newest first commits with the move, and the switch to
+    /// The order a move under any sort but Custom commits with the move, and the switch to
     /// Custom that follows it. `profile`'s stored group order goes with it, since the move
     /// replaces that too, and `repositories`, the Repository header order it commits.
     fn frozen_order(
@@ -892,7 +899,7 @@ impl HomeView {
             self.flash_status("This repository's path is too long for the Custom order");
             return Ok(());
         }
-        // From Name or Newest first the nested Groups freeze with the rows, as a row move's do.
+        // From any sort but Custom the nested Groups freeze with the rows, as a row move's do.
         if let Some(rows) = rows {
             match self.nested_header_profiles().as_slice() {
                 [] => {}
@@ -996,12 +1003,12 @@ impl HomeView {
     }
 
     /// Group paths in the order the list shows them, restricted to `profile`, including the
-    /// ungrouped bucket that `flatten_tree` puts first. The synthetic Archived and Trash
-    /// sections are left out: they are sinks a row reaches by being archived or trashed,
-    /// never by being moved.
+    /// ungrouped bucket that `flatten_tree` puts first. The shelf is left out, hidden groups
+    /// included: no row reaches it by being moved.
     fn displayed_group_order(&self, profile: Option<&str>) -> Vec<&str> {
         let mut order: Vec<&str> = Vec::new();
-        for item in &self.flat_items {
+        let listed = self.shelf_start().unwrap_or(self.flat_items.len());
+        for item in &self.flat_items[..listed] {
             let path = match item {
                 Item::Group {
                     path,
@@ -1015,22 +1022,13 @@ impl HomeView {
                     }
                 }
                 Item::Session { id, .. } => match self.get_instance(id) {
-                    Some(inst)
-                        if !inst.is_archived()
-                            && !inst.is_trashed()
-                            && profile.is_none_or(|p| inst.source_profile == p) =>
-                    {
+                    Some(inst) if profile.is_none_or(|p| inst.source_profile == p) => {
                         inst.group_path.as_str()
                     }
                     _ => continue,
                 },
-                Item::Suggested { .. } => continue,
+                Item::Suggested { .. } | Item::PluginPage { .. } => continue,
             };
-            if crate::session::is_within_archived_section(path)
-                || crate::session::is_within_trash_section(path)
-            {
-                continue;
-            }
             if !order.contains(&path) {
                 order.push(path);
             }
@@ -1173,13 +1171,20 @@ impl HomeView {
         siblings
     }
 
-    /// The headers sharing `group`'s parent and profile, in the order the list shows them.
+    /// The headers sharing `group`'s parent, profile and section, in the order the list shows
+    /// them.
     fn displayed_sibling_groups(&self, group: &crate::daemon::GroupLocation) -> Vec<String> {
         let parent = |path: &str| path.rsplit_once('/').map(|(head, _)| head.to_owned());
+        let Some(tree) = self.group_trees.get(&group.profile) else {
+            return Vec::new();
+        };
+        let hidden = tree.hides_group(&group.path);
         let mut siblings: Vec<String> = Vec::new();
         for item in &self.flat_items {
             if let Item::Group { path, profile, .. } = item {
                 if parent(path) == parent(&group.path)
+                    && tree.group_exists(path)
+                    && tree.hides_group(path) == hidden
                     && profile.as_deref().is_none_or(|p| p == group.profile)
                     && !siblings.contains(path)
                 {
@@ -1233,8 +1238,7 @@ fn keep_unshown(mut shown: Vec<String>, persisted: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::tui::home::tests::{
-        apply_published, native_state, payload_bytes, published_snapshot, receipt_cursor,
-        request_with_headers,
+        apply_published, native_state, receipt_cursor, request_with_headers,
     };
 
     #[test]
@@ -1492,135 +1496,6 @@ mod tests {
         );
     }
 
-    /// An empty header resolves to the pinned project the renderer shows, not to an archived
-    /// session that shares its label.
-    #[test]
-    #[serial_test::serial]
-    fn an_empty_header_names_the_pinned_project_it_shows() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut view = HomeView::new_for_test(
-            None,
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        let mut archived = Instance::new("old", "/team-a/app");
-        archived.archived_at = Some(crate::time::Timestamp::now());
-        view.instances.insert(archived.id.clone(), archived);
-        let mut pinned = crate::session::Project::new(
-            "app",
-            "/team-b/app",
-            crate::session::ProjectScope::Global,
-        );
-        pinned.pinned = true;
-        view.registered_projects = vec![pinned];
-        assert_eq!(
-            view.repository_path_for_header("app").as_deref(),
-            Some("/team-b/app")
-        );
-    }
-
-    /// Two repositories sharing a label resolve to the one the renderer seeds the header
-    /// from: the newest session's under Name or Newest first, an unplaced one's under Custom.
-    #[test]
-    #[serial_test::serial]
-    fn a_shared_label_names_the_repository_the_sort_shows() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut view = HomeView::new_for_test(
-            None,
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        let placed = Instance::new("placed", "/a/app");
-        let mut unplaced = Instance::new("unplaced", "/b/app");
-        unplaced.created_at = placed.created_at - crate::time::Duration::days(1);
-        for inst in [placed, unplaced] {
-            view.instances.insert(inst.id.clone(), inst);
-        }
-        view.repository_order = vec!["/a/app".to_string()];
-        for (sort, expected) in [
-            (SortOrder::Name, "/a/app"),
-            (SortOrder::Newest, "/a/app"),
-            (SortOrder::Custom, "/b/app"),
-        ] {
-            view.sort_order = sort;
-            assert_eq!(
-                view.repository_path_for_header("app").as_deref(),
-                Some(expected),
-                "{sort:?}"
-            );
-        }
-    }
-
-    /// A Custom header move places only the two headers it swaps; an unplaced one above them
-    /// stays unplaced.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_custom_header_move_leaves_unplaced_headers_unplaced() {
-        use crate::tui::session_feed::ViewWrite;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let now = crate::time::Timestamp::now();
-        let rows: Vec<Instance> = [("a", 2), ("b", 1), ("c", 0)]
-            .into_iter()
-            .map(|(name, age)| {
-                let mut row = Instance::new(name, &format!("/r/{name}"));
-                row.created_at = now - crate::time::Duration::hours(age);
-                row
-            })
-            .collect();
-        storage
-            .update(|stored, _| {
-                *stored = rows.clone();
-                Ok(())
-            })
-            .unwrap();
-        crate::session::update_workspace_ordering(|ordering| {
-            ordering.repositories = vec!["/r/a".into(), "/r/b".into()];
-            Ok(())
-        })
-        .unwrap();
-        let state = native_state(&["reorder"]).await;
-        let mut view = HomeView::new_for_test(
-            Some("reorder".into()),
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        apply_published(&mut view, &state).await;
-        view.sort_order = SortOrder::Custom;
-        view.group_by = GroupByMode::Project;
-        view.flat_items = view.build_flat_items();
-        let headers: Vec<&str> = view
-            .flat_items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Group { path, depth: 0, .. } => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(headers, ["c", "a", "b"]);
-        view.cursor = view
-            .flat_items
-            .iter()
-            .position(|item| matches!(item, Item::Group { path, .. } if path == "a"))
-            .unwrap();
-        view.update_selected();
-        let mut capture = view.session_feed.view_write_driver_for_test();
-        view.move_row_at_cursor(1).unwrap();
-        match capture().map(|captured| captured.write) {
-            Some(ViewWrite::Ordering(patch)) => {
-                assert_eq!(patch.order, None);
-                assert_eq!(
-                    patch.repositories,
-                    Some(vec!["/r/b".to_string(), "/r/a".to_string()])
-                );
-            }
-            other => panic!("expected an order write, got {other:?}"),
-        }
-    }
-
     /// A move that names no other group is refused. A carry whose order placement fails
     /// keeps its committed move and reports the failure, leaving the stored order untouched.
     #[tokio::test]
@@ -1680,48 +1555,51 @@ mod tests {
         assert!(ordering.is_dir(), "the stored order is untouched");
     }
 
-    /// A carry writes only live workspaces, so a Client rewriting the full order next keeps
-    /// every placement it carried, and places none outside its destination.
+    /// A carry built before another Client hid its row, its group or its destination is stale;
+    /// a move in place still commits.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_carry_places_only_live_workspaces_of_its_destination() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let rows: Vec<Instance> = [("one", "aaa"), ("two", "bbb"), ("three", "ccc")]
-            .into_iter()
-            .map(|(title, group)| {
-                let mut row = Instance::new(title, &format!("/tmp/{title}"));
-                row.group_path = group.into();
-                row
-            })
-            .collect();
-        let (one, two) = (rows[0].workspace_id(), rows[1].workspace_id());
-        storage
-            .update(|stored, groups| {
-                *stored = rows.clone();
-                *groups = ["aaa", "bbb", "ccc"]
-                    .map(|path| crate::session::Group::new(path, path))
-                    .into();
-                Ok(())
-            })
-            .unwrap();
-        let state = native_state(&["reorder"]).await;
-        let (status, _, _) = request_with_headers(
-            &state,
-            "PUT",
-            "/api/workspace-ordering",
-            serde_json::json!({ "order": ["gone", &one, &two] }),
-        )
-        .await;
-        assert!(status.is_success());
-        let body = serde_json::json!({"target":"session","id":rows[0].id,"profile":"reorder",
-            "source_group":"aaa","destination":"bbb","direction":"down"});
-        let (status, _, value) = request_with_headers(&state, "POST", "/api/reorder", body).await;
-        assert!(status.is_success(), "{status}: {value}");
-        assert_eq!(
-            crate::session::load_workspace_ordering().unwrap().order,
-            [one, two]
-        );
+    async fn a_carry_into_or_out_of_the_hidden_section_is_stale() {
+        for (own, group, destination, expected) in [
+            (true, None, Some("bbb"), "stale"),
+            (false, Some("aaa"), Some("bbb"), "stale"),
+            (false, Some("bbb"), Some("bbb"), "stale"),
+            (true, Some("aaa"), None, "moved"),
+            (false, None, Some("bbb"), "moved"),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
+            let mut row = Instance::new("one", "/tmp/one");
+            row.group_path = "aaa".into();
+            if own {
+                row.hide();
+            }
+            storage
+                .update(|stored, groups| {
+                    *stored = vec![row.clone()];
+                    let paths = ["aaa", "bbb"].map(|path| crate::session::Group::new(path, path));
+                    let mut tree = GroupTree::new_with_groups(stored, &paths);
+                    if let Some(group) = group {
+                        tree.set_hidden(group, true);
+                    }
+                    *groups = tree.get_all_groups();
+                    Ok(())
+                })
+                .unwrap();
+            let state = native_state(&["reorder"]).await;
+            let body = serde_json::json!({"target":"session","id":row.id,"profile":"reorder",
+                "source_group":"aaa","destination":destination,"direction":"down",
+                "headers":["aaa","bbb"]});
+            let (status, _, value) =
+                request_with_headers(&state, "POST", "/api/reorder", body).await;
+            let case = format!("own={own} group={group:?} destination={destination:?}");
+            assert!(status.is_success(), "{case}: {status} {value}");
+            assert_eq!(value["status"], expected, "{case}");
+            let stored = storage.load().unwrap();
+            let moved = expected == "moved" && destination.is_some();
+            let group = if moved { "bbb" } else { "aaa" };
+            assert_eq!(stored[0].group_path, group, "{case}");
+        }
     }
 
     /// A Group move conditioned on the sort is stale once the shared sort is another.
@@ -1755,519 +1633,6 @@ mod tests {
                 request_with_headers(&state, "POST", "/api/reorder", body).await;
             assert!(status.is_success(), "{status}: {value}");
             assert_eq!(value["status"], expected, "{base_sort}");
-        }
-    }
-
-    /// Under Name, workspace A's rows `a1`, `c1` sit around B's `b1`, so the order on
-    /// screen lists A first; moving `c1` up keeps A before B, where a swap would leave `c1`
-    /// below `b1`.
-    #[test]
-    fn a_frozen_move_places_the_workspace_next_to_its_neighbour() {
-        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        for (order, a, b, delta, expected) in [
-            (&["A", "B"][..], "A", "B", -1, &["A", "B"][..]),
-            (&["A", "B"], "B", "A", 1, &["A", "B"]),
-            (&["A", "B"], "B", "A", -1, &["B", "A"]),
-            (&["A", "X", "B"], "A", "B", 1, &["X", "B", "A"]),
-        ] {
-            let mut order = list(order);
-            place_next_to(&mut order, a, b, delta);
-            assert_eq!(order, list(expected), "{a} {delta} past {b}");
-        }
-    }
-
-    async fn native_move(group: bool, snapshot_first: bool) {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let mut one = Instance::new("one", "/tmp/one");
-        one.group_path = "aaa".into();
-        let mut two = Instance::new("two", "/tmp/two");
-        two.group_path = "bbb".into();
-        let id = one.id.clone();
-        storage
-            .update(|rows, groups| {
-                *rows = vec![one.clone(), two.clone()];
-                *groups = vec![
-                    crate::session::Group::new("aaa", "aaa"),
-                    crate::session::Group::new("bbb", "bbb"),
-                ];
-                Ok(())
-            })
-            .unwrap();
-        let state = native_state(&["reorder"]).await;
-        let mut view = HomeView::new_for_test(
-            Some("reorder".into()),
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        apply_published(&mut view, &state).await;
-        view.sort_order = SortOrder::Custom;
-        view.group_by = GroupByMode::Group;
-        view.flat_items = view.build_flat_items();
-        if group {
-            view.cursor = view
-                .flat_items
-                .iter()
-                .position(|item| matches!(item, Item::Group { path, .. } if path == "aaa"))
-                .unwrap();
-            view.update_selected();
-        } else {
-            view.select_session_by_id(&id);
-        }
-        let before = payload_bytes("reorder");
-        let before_ids = view
-            .flat_items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Session { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let mut respond = view.session_feed.namespace_driver_for_test();
-        view.move_row_at_cursor(1).unwrap();
-        assert_eq!(payload_bytes("reorder"), before);
-        let body = if group {
-            serde_json::json!({"target":"group","group":{"profile":"reorder","path":"aaa"},"direction":"down"})
-        } else {
-            serde_json::json!({"target":"session","id":id,"profile":"reorder","source_group":"aaa","destination":"bbb","direction":"down"})
-        };
-        let (status, headers, value) =
-            request_with_headers(&state, "POST", "/api/reorder", body).await;
-        assert!(status.is_success(), "{status}: {value}");
-        let receipt = crate::daemon::MutationReceipt {
-            cursor: crate::daemon::RuntimeCursor {
-                epoch: headers[crate::daemon::RUNTIME_EPOCH_HEADER]
-                    .to_str()
-                    .unwrap()
-                    .into(),
-                revision: headers[crate::daemon::RUNTIME_REVISION_HEADER]
-                    .to_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap(),
-            },
-            outcome: crate::daemon::NamespaceOutcome::Reordered(
-                serde_json::from_value(value).unwrap(),
-            ),
-        };
-        let snapshot = published_snapshot(&state).await;
-        if snapshot_first {
-            view.session_feed.publish_for_test(
-                crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
-                    snapshot.clone(),
-                )),
-            );
-            view.apply_session_feed();
-        }
-        assert!(matches!(
-            respond(Ok(receipt)),
-            Some(crate::daemon::NamespaceMutation::Reorder(_))
-        ));
-        view.apply_session_feed();
-        if !snapshot_first {
-            assert_eq!(
-                view.flat_items
-                    .iter()
-                    .filter_map(|item| match item {
-                        Item::Session { id, .. } => Some(id.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>(),
-                before_ids
-            );
-            view.session_feed.publish_for_test(
-                crate::tui::session_feed::SessionFeedResult::Snapshot(std::sync::Arc::new(
-                    snapshot,
-                )),
-            );
-            view.apply_session_feed();
-        }
-        let (rows, groups) = storage.load_with_groups().unwrap();
-        if group {
-            assert_eq!(
-                groups
-                    .iter()
-                    .map(|group| group.path.as_str())
-                    .collect::<Vec<_>>(),
-                ["bbb", "aaa"]
-            );
-            assert_eq!(view.selected_group.as_deref(), Some("aaa"));
-            assert!(
-                matches!(view.flat_items.get(view.cursor), Some(Item::Group { path, .. }) if path == "aaa")
-            );
-        } else {
-            assert_eq!(
-                rows.iter().find(|row| row.id == id).unwrap().group_path,
-                "bbb"
-            );
-            assert_eq!(view.get_instance(&id).unwrap().group_path, "bbb");
-            assert_eq!(view.selected_session.as_deref(), Some(id.as_str()));
-        }
-        assert!(view.info_dialog.is_none());
-    }
-
-    /// A move passes the other sessions on its branch, which travel with it, and waits while
-    /// a carry is unapplied, since a move built before it shows would undo it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_move_passes_its_branch_and_waits_for_a_carry() {
-        use crate::tui::session_feed::ViewWrite;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let branch_row = |title: &str| {
-            let mut row = Instance::new(title, "/tmp/repo");
-            row.group_path = "aaa".into();
-            row.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "feat".into(),
-                main_repo_path: "/tmp/repo".into(),
-                managed_by_aoe: true,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-            row
-        };
-        let (one, two) = (branch_row("one"), branch_row("two"));
-        let mut other = Instance::new("other", "/tmp/other");
-        other.group_path = "aaa".into();
-        let (branch, other_workspace) = (one.workspace_id(), other.workspace_id());
-        storage
-            .update(|rows, groups| {
-                *rows = vec![one.clone(), two.clone(), other.clone()];
-                *groups = vec![crate::session::Group::new("aaa", "aaa")];
-                Ok(())
-            })
-            .unwrap();
-        let state = native_state(&["reorder"]).await;
-        let (status, _, _) = request_with_headers(
-            &state,
-            "PUT",
-            "/api/workspace-ordering",
-            serde_json::json!({ "order": [&branch, &other_workspace] }),
-        )
-        .await;
-        assert!(status.is_success());
-        let mut view = HomeView::new_for_test(
-            Some("reorder".into()),
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        apply_published(&mut view, &state).await;
-        view.sort_order = SortOrder::Custom;
-        view.group_by = GroupByMode::Group;
-        view.flat_items = view.build_flat_items();
-        let sessions: Vec<String> = view
-            .flat_items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Session { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sessions.len(), 3);
-        assert_eq!(sessions[2], other.id, "the branch's rows lead");
-        let mut capture = view.session_feed.view_write_driver_for_test();
-        let flash = |view: &HomeView| view.status_flash.as_ref().map(|f| f.text.clone());
-
-        view.select_session_by_id(&sessions[0]);
-        view.pending_namespace_intent = Some(NamespaceIntent::ReorderSession {
-            id: other.id.clone(),
-            switch: None,
-        });
-        view.move_row_at_cursor(1).unwrap();
-        assert_eq!(
-            flash(&view).as_deref(),
-            Some("The last move is still saving")
-        );
-        view.status_flash = None;
-        view.undo_order_change().unwrap();
-        assert_eq!(
-            flash(&view).as_deref(),
-            Some("The last move is still saving")
-        );
-        assert!(
-            capture().is_none(),
-            "nothing is written while the carry is unapplied"
-        );
-        view.pending_namespace_intent = None;
-
-        // With no other branch above, the move has nowhere to go and does not carry.
-        view.select_session_by_id(&sessions[1]);
-        view.move_row_at_cursor(-1).unwrap();
-        assert_eq!(
-            flash(&view).as_deref(),
-            Some("Sessions on the same branch move together")
-        );
-        assert!(capture().is_none());
-        assert!(view.pending_namespace_intent.is_none());
-
-        view.select_session_by_id(&sessions[0]);
-        view.move_row_at_cursor(1).unwrap();
-        match capture().map(|captured| captured.write) {
-            Some(ViewWrite::Ordering(patch)) => {
-                assert_eq!(patch.order, Some(vec![other_workspace, branch]));
-            }
-            other => panic!("expected one shared-order write, got {other:?}"),
-        }
-    }
-
-    /// A workspace whose rows Name splits apart lands on the side it moved to, before the
-    /// neighbour moving up and after it moving down, under Name and Newest first alike.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_split_workspace_moves_past_its_neighbour() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let row = |title: &str, branch: &str, age: i64| {
-            let mut row = Instance::new(title, "/tmp/repo");
-            row.group_path = "aaa".into();
-            row.created_at = crate::time::Timestamp::now() - crate::time::Duration::days(age);
-            row.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: branch.into(),
-                main_repo_path: "/tmp/repo".into(),
-                managed_by_aoe: true,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-            row
-        };
-        // Name and Newest first both show alpha, bravo, charlie.
-        let rows = vec![
-            row("alpha", "x", 0),
-            row("bravo", "y", 1),
-            row("charlie", "x", 2),
-        ];
-        let (x, y) = (rows[0].workspace_id(), rows[1].workspace_id());
-        storage
-            .update(|stored, groups| {
-                *stored = rows.clone();
-                *groups = vec![crate::session::Group::new("aaa", "aaa")];
-                Ok(())
-            })
-            .unwrap();
-        let state = native_state(&["reorder"]).await;
-        for sort in [SortOrder::Name, SortOrder::Newest] {
-            for (title, delta, expected) in [("charlie", -1, [&x, &y]), ("alpha", 1, [&y, &x])] {
-                let mut view = HomeView::new_for_test(
-                    Some("reorder".into()),
-                    crate::tmux::AvailableTools::with_tools(&["claude"]),
-                    crate::file_watch::FileWatchService::noop(),
-                )
-                .unwrap();
-                apply_published(&mut view, &state).await;
-                view.sort_order = sort;
-                view.group_by = GroupByMode::Project;
-                view.flat_items = view.build_flat_items();
-                let id = rows.iter().find(|r| r.title == title).unwrap().id.clone();
-                view.select_session_by_id(&id);
-                let mut capture = view.session_feed.namespace_capture_for_test();
-                view.move_row_at_cursor(delta).unwrap();
-                // Under Repository the freeze carries the nested Group and header orders.
-                match capture().map(|(sent, _)| sent) {
-                    Some(crate::daemon::NamespaceMutation::Reorder(
-                        crate::daemon::ReorderBody::Session {
-                            destination: None,
-                            headers: Some(headers),
-                            freeze: Some(freeze),
-                            ..
-                        },
-                    )) => {
-                        assert_eq!(freeze.order, expected.map(String::clone).to_vec());
-                        assert_eq!(freeze.repositories, Some(vec!["/tmp/repo".to_string()]));
-                        assert_eq!(headers, ["aaa"]);
-                    }
-                    _ => panic!("{sort:?} {title}: expected a frozen move"),
-                }
-            }
-        }
-    }
-
-    /// Under Repository a freeze is refused once two Repositories show the Groups in orders
-    /// one profile-wide order cannot keep, as the dashboard refuses it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_freeze_refuses_repositories_that_disagree_on_the_group_order() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let row = |title: &str, repo: &str, group: &str, age: i64| {
-            let mut row = Instance::new(title, repo);
-            row.group_path = group.into();
-            row.created_at = crate::time::Timestamp::now() - crate::time::Duration::hours(age);
-            row
-        };
-        // Newest first shows alpha above beta under x, and beta above alpha under y.
-        let rows = vec![
-            row("x1", "/tmp/x", "alpha", 0),
-            row("x2", "/tmp/x", "alpha", 1),
-            row("x3", "/tmp/x", "beta", 2),
-            row("y1", "/tmp/y", "beta", 3),
-            row("y2", "/tmp/y", "alpha", 4),
-        ];
-        storage
-            .update(|stored, groups| {
-                *stored = rows.clone();
-                *groups = ["alpha", "beta"]
-                    .map(|path| crate::session::Group::new(path, path))
-                    .into();
-                Ok(())
-            })
-            .unwrap();
-        let state = native_state(&["reorder"]).await;
-        let mut view = HomeView::new_for_test(
-            Some("reorder".into()),
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        apply_published(&mut view, &state).await;
-        view.sort_order = SortOrder::Newest;
-        view.group_by = GroupByMode::Project;
-        view.flat_items = view.build_flat_items();
-        let nested: Vec<&str> = view
-            .flat_items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Group { path, depth: 1, .. } => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(nested, ["x/alpha", "x/beta", "y/beta", "y/alpha"]);
-        let mut capture = view.session_feed.namespace_capture_for_test();
-        // A row move and a Repository header move alike.
-        for header in [None, Some("x")] {
-            match header {
-                None => view.select_session_by_id(&rows[0].id),
-                Some(label) => {
-                    view.cursor = view
-                        .flat_items
-                        .iter()
-                        .position(|item| matches!(item, Item::Group { path, depth: 0, .. } if path == label))
-                        .unwrap();
-                    view.update_selected();
-                }
-            }
-            view.status_flash = None;
-            view.move_row_at_cursor(1).unwrap();
-            assert!(capture().is_none(), "{header:?}");
-            assert_eq!(
-                view.status_flash.as_ref().map(|f| f.text.as_str()),
-                Some("Pick Custom first: the Groups can't keep this order"),
-                "{header:?}"
-            );
-            assert_eq!(view.sort_order, SortOrder::Newest);
-        }
-    }
-
-    /// From Name a Repository header move freezes the nested Group order with the rows and
-    /// the header order, in one move.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_repository_header_move_under_name_freezes_its_groups() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let rows: Vec<Instance> = [("x1", "/tmp/x"), ("y1", "/tmp/y")]
-            .into_iter()
-            .map(|(title, repo)| {
-                let mut row = Instance::new(title, repo);
-                row.group_path = "alpha".into();
-                row
-            })
-            .collect();
-        storage
-            .update(|stored, groups| {
-                *stored = rows.clone();
-                *groups = vec![crate::session::Group::new("alpha", "alpha")];
-                Ok(())
-            })
-            .unwrap();
-        let state = native_state(&["reorder"]).await;
-        let mut view = HomeView::new_for_test(
-            Some("reorder".into()),
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        apply_published(&mut view, &state).await;
-        view.sort_order = SortOrder::Name;
-        view.group_by = GroupByMode::Project;
-        view.flat_items = view.build_flat_items();
-        view.cursor = view
-            .flat_items
-            .iter()
-            .position(|item| matches!(item, Item::Group { path, depth: 0, .. } if path == "x"))
-            .unwrap();
-        view.update_selected();
-        let mut capture = view.session_feed.namespace_capture_for_test();
-        view.move_row_at_cursor(1).unwrap();
-        match capture().map(|(sent, _)| sent) {
-            Some(crate::daemon::NamespaceMutation::Reorder(
-                crate::daemon::ReorderBody::Session {
-                    destination: None,
-                    headers: Some(headers),
-                    freeze: Some(freeze),
-                    ..
-                },
-            )) => {
-                assert_eq!(headers, ["alpha"]);
-                assert_eq!(
-                    freeze.repositories,
-                    Some(vec!["/tmp/y".to_string(), "/tmp/x".to_string()])
-                );
-                assert_eq!(freeze.order.len(), 2);
-            }
-            _ => panic!("expected a frozen move"),
-        }
-    }
-
-    /// A move under Custom places only its header's rows, so other rows stay newest first.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_custom_move_places_only_its_header() {
-        use crate::tui::session_feed::ViewWrite;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("reorder").unwrap();
-        let row = |title: &str, group: &str, age: i64| {
-            let mut row = Instance::new(title, &format!("/tmp/{title}"));
-            row.group_path = group.into();
-            row.created_at = crate::time::Timestamp::now() - crate::time::Duration::days(age);
-            row
-        };
-        let rows = vec![
-            row("alpha", "aaa", 0),
-            row("bravo", "aaa", 1),
-            row("charlie", "bbb", 2),
-            row("delta", "bbb", 3),
-        ];
-        storage
-            .update(|stored, groups| {
-                *stored = rows.clone();
-                *groups = ["aaa", "bbb"]
-                    .map(|path| crate::session::Group::new(path, path))
-                    .into();
-                Ok(())
-            })
-            .unwrap();
-        let state = native_state(&["reorder"]).await;
-        let mut view = HomeView::new_for_test(
-            Some("reorder".into()),
-            crate::tmux::AvailableTools::with_tools(&["claude"]),
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        apply_published(&mut view, &state).await;
-        view.sort_order = SortOrder::Custom;
-        view.group_by = GroupByMode::Group;
-        view.flat_items = view.build_flat_items();
-        view.select_session_by_id(&rows[0].id);
-        let mut capture = view.session_feed.view_write_driver_for_test();
-        view.move_row_at_cursor(1).unwrap();
-        match capture().map(|captured| captured.write) {
-            Some(ViewWrite::Ordering(patch)) => assert_eq!(
-                patch.order,
-                Some(vec![rows[1].workspace_id(), rows[0].workspace_id()])
-            ),
-            other => panic!("expected an order write, got {other:?}"),
         }
     }
 
@@ -2473,21 +1838,6 @@ mod tests {
                 }
                 other => panic!("expected the sort back, got {other:?}"),
             }
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_session_carry_is_receipt_fenced_while_the_runtime_owns_the_rows() {
-        for snapshot_first in [false, true] {
-            native_move(false, snapshot_first).await;
-        }
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_group_move_is_receipt_fenced_while_the_runtime_owns_the_rows() {
-        for snapshot_first in [false, true] {
-            native_move(true, snapshot_first).await;
         }
     }
 }

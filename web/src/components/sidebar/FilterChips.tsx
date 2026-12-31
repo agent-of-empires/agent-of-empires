@@ -31,7 +31,7 @@ export function FilterChips({
       aria-label={chip.removeLabel}
       data-testid="sidebar-filter-chip"
       onClick={() => remove(i)}
-      className="shrink-0 inline-flex items-center gap-1 h-[26px] max-md:h-11 max-w-full px-2 rounded-full border border-surface-600 bg-surface-700/60 text-[12px] text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+      className="shrink-0 inline-flex items-center gap-1 h-[26px] max-md:h-11 max-w-full px-2 rounded-full border border-surface-600 bg-surface-700/60 text-[12px] md:text-meta text-text-primary cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
     >
       {chip.status && <StatusMark status={chip.status} />}
       <span className="truncate">{chip.label}</span>

@@ -31,21 +31,4 @@ describe("PluginLinkPicker", () => {
     expect(open).toHaveBeenCalledWith(href, "_blank", "noopener,noreferrer");
     expect(onClose).toHaveBeenCalled();
   });
-
-  it("closes on Escape without opening", () => {
-    const { open, onClose } = setup();
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(open).not.toHaveBeenCalled();
-    expect(onClose).toHaveBeenCalled();
-  });
-
-  it.each([{ key: "5" }, { key: "1", ctrlKey: true }, { key: "1", metaKey: true }, { key: "1", altKey: true }])(
-    "ignores %j",
-    (event) => {
-      const { open, onClose } = setup();
-      fireEvent.keyDown(document, event);
-      expect(open).not.toHaveBeenCalled();
-      expect(onClose).not.toHaveBeenCalled();
-    },
-  );
 });

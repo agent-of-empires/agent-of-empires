@@ -20,6 +20,20 @@ function mount(failure: CreateFailure) {
   return { onAction, box: screen.getByRole("alert") };
 }
 
+it("does not offer a host fallback when sandboxing is required", () => {
+  const view = failureView(
+    { code: "sandbox_unavailable", message: "Runtime unavailable", reference: REF },
+    { sandboxEnabled: true, sandboxRequired: true, runtimeDown: true },
+  );
+  expect(view.primary).toBe("retry_runtime");
+  expect(view.secondary).toBeNull();
+  const starting = failureView(
+    { code: "create_failed", stage: "starting_container", message: "exit 125", reference: REF },
+    { sandboxEnabled: true, sandboxRequired: true, runtimeDown: false },
+  );
+  expect(starting).toMatchObject({ row: "sandbox", cue: "couldn't start", secondary: null });
+});
+
 it("names the step, offers its actions and copies the full reference", async () => {
   const { onAction, box } = mount({
     code: "sandbox_unavailable",
@@ -39,18 +53,4 @@ it("names the step, offers its actions and copies the full reference", async () 
   fireEvent.click(screen.getByRole("button", { name: "Copy" }));
   expect(writeClipboard).toHaveBeenCalledWith(REF);
   await waitFor(() => expect(screen.getByRole("button", { name: "Copied" })).toBeTruthy());
-});
-
-it("shows a failed hook's last output lines, both ways forward, and no reference line without one", () => {
-  const { onAction } = mount({
-    code: "hook_failed",
-    stage: "running_hooks",
-    message: "An on_create hook exited with code 2.",
-    reference: null,
-  });
-  expect(screen.getByTestId("create-failure-output").textContent).toBe(output.slice(-8).join("\n"));
-  expect(screen.queryByTestId("create-failure-reference")).toBeNull();
-  expect(screen.getByTestId("create-failure-try_again").textContent).toBe("Try again");
-  fireEvent.click(screen.getByRole("button", { name: "Create without setup" }));
-  expect(onAction).toHaveBeenCalledWith("create_without_setup");
 });

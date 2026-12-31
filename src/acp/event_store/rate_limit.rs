@@ -3,12 +3,20 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{decode_logged, ControlKnowledge, EventStore};
-use crate::acp::state::{Event, RateLimitInfo};
+use super::{decode_logged, logged, ControlKnowledge, EventStore};
+use crate::acp::event_sender::{EventMetadata, EventScope};
+use crate::acp::state::{Event, NativeEventContext, RateLimitInfo, StartupCause};
 use crate::events;
 
+pub(crate) type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
+
+pub const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
+pub(crate) const LEGACY_QUOTA_RESTART_STOP: &str = "restart_legacy_quota";
+
+/// A session parked on a provider rate limit.
 #[derive(Debug, Clone)]
 pub struct RateLimitPark {
+    pub account: Option<String>,
     pub seq: u64,
     pub info: Option<RateLimitInfo>,
     pub recorded_at_ms: i64,
@@ -17,8 +25,12 @@ pub struct RateLimitPark {
     pub observed_at_ms: i64,
     /// The window an inherited reset was reported for; `None` when the park's reset is its own.
     pub inherited_window: Option<String>,
+    /// The park survived migration, but its interrupted work was never attested.
+    pub legacy_unqualified: bool,
     pub cap_reached: bool,
     pub last_resume_attempt_ms: Option<i64>,
+    pub scheduled_wake_failures: i64,
+    pub last_scheduled_wake_failure_ms: Option<i64>,
 }
 
 fn control_event(conn: &Connection, session_id: &str, seq: u64) -> Result<Option<Event>> {
@@ -36,18 +48,19 @@ fn control_event(conn: &Connection, session_id: &str, seq: u64) -> Result<Option
     .transpose()
 }
 
-fn quota_at(
-    conn: &Connection,
-    session_id: &str,
-    seq: u64,
-) -> Result<Option<(RateLimitInfo, ResetProvenance)>> {
+struct QuotaRecord {
+    info: RateLimitInfo,
+    provenance: ResetProvenance,
+    account: Option<String>,
+}
+fn quota_at(conn: &Connection, session_id: &str, seq: u64) -> Result<Option<QuotaRecord>> {
     let record = conn
         .query_row(
             &format!(
                 "SELECT event_json,
                         COALESCE(json_extract(event_json, '$.RateLimit.{INHERITED_OBSERVATION_KEY}'),
                                  created_at),
-                        json_extract(event_json, '$.RateLimit.{INHERITED_WINDOW_KEY}')
+                        json_extract(event_json, '$.RateLimit.{INHERITED_WINDOW_KEY}'),json_extract(event_json,'$.RateLimit.{ACCOUNT_KEY}')
                  FROM acp_events WHERE session_id=?1 AND seq=?2"
             ),
             params![session_id, i64::try_from(seq)?],
@@ -57,17 +70,21 @@ fn quota_at(
                     ResetProvenance {
                         observed_at_ms: row.get(1)?,
                         source_window: row.get(2)?,
-                    },
+                    },row.get(3)?,
                 ))
             },
         )
         .optional()?;
     record
-        .map(|(json, provenance)| {
+        .map(|(json, provenance, account)| {
             match serde_json::from_str(&json)
                 .with_context(|| format!("invalid ACP quota event at {session_id}@{seq}"))?
             {
-                Event::RateLimit { info } => Ok((info, provenance)),
+                Event::RateLimit { info } => Ok(QuotaRecord {
+                    info,
+                    provenance,
+                    account,
+                }),
                 _ => anyhow::bail!("quota anchor does not identify a RateLimit event"),
             }
         })
@@ -80,6 +97,10 @@ pub(super) const INHERITED_OBSERVATION_KEY: &str = "inherited_observed_at_ms";
 
 /// Key beside it naming the window the inherited reset was reported for. Decoding ignores it.
 pub(super) const INHERITED_WINDOW_KEY: &str = "inherited_window";
+
+/// Key the sink adds to a `RateLimit` naming the account (its config-root key) of the launch
+/// that hit it. Decoding ignores it.
+pub(super) const ACCOUNT_KEY: &str = "account";
 
 /// Where the latest `RateLimit`'s reset came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,18 +121,20 @@ impl EventStore {
             let Some(quota) = cursor.projection.last_quota else {
                 return Ok(None);
             };
-            Ok(quota_at(conn, session_id, quota.seq)?.map(|(info, _)| (info, quota.created_at_ms)))
+            Ok(quota_at(conn, session_id, quota.seq)?
+                .map(|record| (record.info, quota.created_at_ms)))
         })
     }
 
     /// Look up the latest qualified reset and its source in one control snapshot.
-    pub(crate) fn latest_rate_limit_with_provenance(
+    pub fn latest_rate_limit_with_provenance(
         &self,
         session_id: &str,
     ) -> Result<Option<(RateLimitInfo, ResetProvenance)>> {
         self.with_control_snapshot(session_id, |conn, cursor| {
             match cursor.projection.last_quota {
-                Some(quota) => quota_at(conn, session_id, quota.seq),
+                Some(quota) => Ok(quota_at(conn, session_id, quota.seq)?
+                    .map(|record| (record.info, record.provenance))),
                 None => Ok(None),
             }
         })
@@ -144,8 +167,22 @@ impl EventStore {
                         Some(quota) => quota_at(conn, session_id, quota.seq)?,
                         None => None,
                     };
-                    let (info, provenance) = quota.unzip();
+                    let (info, provenance, account) = match quota {
+                        Some(q) => (Some(q.info), Some(q.provenance), q.account),
+                        None => (None, None, None),
+                    };
+                    let (last_scheduled_wake_failure_ms, scheduled_wake_failures) =
+                        conn.query_row(
+                            "SELECT MAX(created_at), COUNT(*) FROM acp_events
+                             WHERE session_id = ?1 AND seq > ?2
+                               AND discriminant = 'AgentStartupError'
+                               AND json_extract(event_json, '$.AgentStartupError.scheduled_wake') = 1
+                               AND json_extract(qualification_json, '$.host_action') = 1",
+                            params![session_id, i64::try_from(park.seq)?],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
                     ControlKnowledge::Known(Some(RateLimitPark {
+                        account,
                         seq: park.seq,
                         info,
                         recorded_at_ms: park.recorded_at_ms,
@@ -153,8 +190,11 @@ impl EventStore {
                             .as_ref()
                             .map_or(park.recorded_at_ms, |source| source.observed_at_ms),
                         inherited_window: provenance.and_then(|source| source.source_window),
+                        legacy_unqualified: park.legacy_unqualified,
                         cap_reached: park.cap_reached,
                         last_resume_attempt_ms: park.last_resume_attempt_ms,
+                        scheduled_wake_failures,
+                        last_scheduled_wake_failure_ms,
                     }))
                 }
                 ControlKnowledge::Known(None) => ControlKnowledge::Known(None),
@@ -194,6 +234,115 @@ impl EventStore {
         })
     }
 
+    pub fn restart_rate_limit_interruption(
+        &self,
+        session_id: &str,
+        park_seq: u64,
+        context: NativeEventContext,
+        generation: u64,
+    ) -> Result<ControlKnowledge<(Option<InterruptedPrompt>, bool)>> {
+        use ControlKnowledge::{Indeterminate, Known};
+        self.with_control_snapshot(session_id, |conn, cursor| {
+            let Known(Some(park)) = cursor.projection.park else {
+                return Ok(Indeterminate);
+            };
+            if park.seq != park_seq {
+                return Ok(Indeterminate);
+            }
+            if park.legacy_unqualified {
+                return Ok(Known((None, false)));
+            }
+            let Known(prompt_seq) = cursor.projection.interrupted_prompt else {
+                return Ok(Indeterminate);
+            };
+            let Known(agent_turn) = cursor.projection.interrupted_agent else {
+                return Ok(Indeterminate);
+            };
+            let Some(quota) = park.quota else {
+                return Ok(Indeterminate);
+            };
+            // A repaired idle park is host-owned, not tied to the retired worker.
+            if park.repaired_idle {
+                return Ok(Known((None, agent_turn)));
+            }
+            let anchor = quota.seq;
+            if prompt_seq.is_some()
+                && !matches!(cursor.projection.stopped_through, Known(seq) if seq >= anchor)
+            {
+                return Ok(Indeterminate);
+            }
+            let quota_metadata = conn
+                .query_row(
+                    "SELECT scope, qualification_json FROM acp_events
+                     WHERE session_id = ?1 AND seq = ?2 AND discriminant = 'RateLimit'",
+                    params![session_id, i64::try_from(anchor)?],
+                    |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            let Some((scope, qualification)) = quota_metadata else {
+                return Ok(Indeterminate);
+            };
+            let metadata = EventMetadata::decode_private(scope, qualification.as_deref())?;
+            if !metadata.native_origin.is_some_and(|origin| {
+                origin.context == context && origin.generation == generation
+            }) {
+                return Ok(Indeterminate);
+            }
+            // An assignment after the interrupted turn's terminal fences its input.
+            let replaced: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM acp_events
+                 WHERE session_id = ?1 AND discriminant = 'AcpSessionAssigned'
+                   AND scope IN (?4, ?5) AND seq > MIN(?2, COALESCE((
+                     SELECT MIN(seq) FROM acp_events
+                     WHERE session_id = ?1 AND seq > ?3 AND discriminant = 'Stopped'
+                       AND (scope IN (?4, ?5) OR json_extract(qualification_json, '$.host_action') = 1)
+                   ), ?2)))",
+                params![
+                    session_id,
+                    i64::try_from(anchor)?,
+                    i64::try_from(prompt_seq.unwrap_or(anchor))?,
+                    EventScope::SessionCurrent as i64,
+                    EventScope::OperationCurrent as i64,
+                ],
+                |row| row.get(0),
+            )?;
+            if replaced {
+                return Ok(Known((None, false)));
+            }
+            let prompt = match prompt_seq {
+                Some(seq) => match control_event(conn, session_id, seq)? {
+                    Some(Event::UserPromptSent {
+                        text, attachments, ..
+                    }) => Some((text, attachments)),
+                    Some(Event::UserDiffCommentsPrompt {
+                        assembled_markdown, ..
+                    }) => Some((assembled_markdown, Vec::new())),
+                    None => return Ok(Indeterminate),
+                    _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
+                },
+                None => None,
+            };
+            Ok(Known((prompt, agent_turn)))
+        })
+    }
+
+    pub fn rate_limit_cap_frontier(
+        &self,
+        session_id: &str,
+        park_seq: u64,
+        max_redeliveries: i64,
+    ) -> Result<Option<u64>> {
+        self.with_control_snapshot(session_id, |_, cursor| {
+            use ControlKnowledge::Known;
+            Ok(matches!(
+                (cursor.projection.park, cursor.projection.budget),
+                (Known(Some(park)), Known(budget))
+                    if park.seq == park_seq && !park.cap_reached && budget.spent >= max_redeliveries
+            )
+            .then_some(cursor.seq))
+        })
+    }
+
     pub fn rate_limit_redelivery_streak(&self, session_id: &str) -> Result<ControlKnowledge<i64>> {
         self.with_control_snapshot(session_id, |_, cursor| {
             Ok(match cursor.projection.budget {
@@ -203,30 +352,53 @@ impl EventStore {
         })
     }
 
-    /// The newest startup error and its recorded time (epoch ms), unless a session
+    /// The newest startup error, its recorded time (epoch ms) and its cause, unless a session
     /// assignment followed it: an assigned worker got past login.
-    pub fn unassigned_startup_error(&self, session_id: &str) -> Option<(String, i64)> {
-        let (json, created_at, assigned): (String, i64, bool) = self
-            .conn()
-            .query_row(
-                "SELECT event_json, created_at, EXISTS(
-                     SELECT 1 FROM acp_events a
-                     WHERE a.session_id = ?1 AND a.seq > e.seq
-                       AND a.discriminant = 'AcpSessionAssigned')
-                 FROM acp_events e
-                 WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
-                 ORDER BY e.seq DESC LIMIT 1",
-                params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        if assigned {
-            return None;
-        }
+    pub fn unassigned_startup_error(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, i64, Option<StartupCause>)> {
+        self.read_unassigned_startup_error(session_id).flatten()
+    }
+
+    /// The session's container is gone and nothing has started it since: automatic restarts
+    /// wait for an explicit start. `None` when the log can't be read.
+    pub fn logged_missing_container(&self, session_id: &str) -> Option<bool> {
+        Some(matches!(
+            self.read_unassigned_startup_error(session_id)?,
+            Some((_, _, Some(StartupCause::ContainerMissing)))
+        ))
+    }
+
+    /// `None` when the read fails; `Some(None)` when there is no unassigned startup error.
+    fn read_unassigned_startup_error(
+        &self,
+        session_id: &str,
+    ) -> Option<Option<(String, i64, Option<StartupCause>)>> {
+        let row: Option<(String, i64, bool)> = logged(
+            self.conn()
+                .query_row(
+                    "SELECT event_json, created_at, EXISTS(
+                         SELECT 1 FROM acp_events a
+                         WHERE a.session_id = ?1 AND a.seq > e.seq
+                           AND a.discriminant = 'AcpSessionAssigned')
+                     FROM acp_events e
+                     WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
+                     ORDER BY e.seq DESC LIMIT 1",
+                    params![session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional(),
+            "unassigned_startup_error",
+            session_id,
+        )?;
+        let Some((json, created_at, false)) = row else {
+            return Some(None);
+        };
         match decode_logged(&json, session_id, "unassigned_startup_error")? {
-            Event::AgentStartupError { message, .. } => Some((message, created_at)),
+            Event::AgentStartupError { message, cause, .. } => {
+                Some(Some((message, created_at, cause)))
+            }
             _ => None,
         }
     }
@@ -276,6 +448,157 @@ mod tests {
             resets_at: Timestamp::now(),
             manual,
         }
+    }
+
+    #[test]
+    fn only_a_host_notice_releases_a_migrated_park() {
+        let (_tmp, store) = open_store(0);
+        let id = "migrated";
+        record_from(&store, id, 1, [rate_limit_event(0)]);
+        store
+            .test_conn()
+            .execute(
+                "UPDATE acp_events SET scope=?2, qualification_json=NULL WHERE session_id=?1",
+                params![id, EventScope::LegacyUnqualified as i64],
+            )
+            .unwrap();
+        store.control_cache.forget(id);
+
+        let restart_stop = stopped(LEGACY_QUOTA_RESTART_STOP);
+        store
+            .record(id, 2, &restart_stop, &EventMetadata::host(&restart_stop))
+            .unwrap();
+        let notice = Event::SessionNotice {
+            key: Some(LEGACY_REPLAY_SKIPPED_NOTICE.into()),
+            severity: "warning".into(),
+            title: "Interrupted message was not sent again".into(),
+            description: None,
+        };
+        store
+            .record(id, 3, &notice, &EventMetadata::history())
+            .unwrap();
+        store.control_cache.forget(id);
+        assert_eq!(
+            store.rate_limit_park_snapshot(id).unwrap(),
+            (3, Known(Some(false)))
+        );
+
+        store
+            .record(id, 4, &notice, &EventMetadata::host(&notice))
+            .unwrap();
+        store.control_cache.forget(id);
+        assert_eq!(
+            store.rate_limit_park_snapshot(id).unwrap(),
+            (4, Known(None))
+        );
+        assert_eq!(store.rate_limit_redelivery_streak(id).unwrap(), Known(0));
+
+        store
+            .record(id, 5, &restart_stop, &EventMetadata::host(&restart_stop))
+            .unwrap();
+        assert_eq!(
+            store.rate_limit_park_snapshot(id).unwrap(),
+            (5, Known(None))
+        );
+    }
+
+    #[test]
+    fn checked_rate_limit_queries_distinguish_bad_history_from_no_park() {
+        let (_tmp, store) = open_store(0);
+        let id = "checked";
+        assert!(matches!(store.rate_limit_park(id).unwrap(), Known(None)));
+        assert_eq!(store.rate_limited_turn_prompt(id).unwrap(), Known(None));
+        assert_eq!(
+            store.rate_limit_interrupted_agent_turn(id).unwrap(),
+            Known(false)
+        );
+
+        record_projection(
+            &store,
+            id,
+            1,
+            [
+                user_prompt("interrupted"),
+                Event::ThinkingStarted,
+                rate_limit_event(0),
+                stopped("rate_limited"),
+            ],
+        );
+        store
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = 'invalid' WHERE session_id = ?1 AND seq = 4",
+                [id],
+            )
+            .unwrap();
+        store.control_cache.forget(id);
+        assert!(store.rate_limit_park(id).is_err());
+        assert!(store.rate_limited_turn_prompt(id).is_err());
+        assert!(store.rate_limit_interrupted_agent_turn(id).is_err());
+    }
+
+    #[test]
+    fn restart_replay_fences_a_terminal_followed_by_assignment() {
+        let (_tmp, store) = open_store(0);
+        let id = "restart-current-park";
+        record_projection(
+            &store,
+            id,
+            1,
+            [
+                user_prompt("old"),
+                Event::ThinkingStarted,
+                rate_limit_event(0),
+                stopped("rate_limited"),
+            ],
+        );
+        let (scope, json): (i64, String) = store
+            .conn()
+            .query_row(
+                "SELECT scope, qualification_json FROM acp_events WHERE session_id = ?1 AND seq = 3",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let origin = EventMetadata::decode_private(scope, Some(&json))
+            .unwrap()
+            .native_origin
+            .unwrap();
+        let read = |park, generation| {
+            store
+                .restart_rate_limit_interruption(id, park, origin.context, generation)
+                .unwrap()
+        };
+        assert_eq!(
+            read(3, origin.generation),
+            Known((Some(("old".into(), vec![])), false))
+        );
+        assert_eq!(read(4, origin.generation), Indeterminate);
+        assert_eq!(read(3, origin.generation + 1), Indeterminate);
+
+        let assignment = Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+            connection_ready: true,
+            native_subject: None,
+        };
+        record_from(&store, id, 5, [assignment.clone()]);
+        assert!(matches!(
+            read(3, origin.generation),
+            Known((Some(_), false))
+        ));
+        store
+            .record(
+                id,
+                6,
+                &assignment,
+                &EventMetadata {
+                    scope: EventScope::SessionCurrent,
+                    native_origin: Some(origin),
+                    ..EventMetadata::history()
+                },
+            )
+            .unwrap();
+        assert_eq!(read(3, origin.generation), Known((None, false)));
     }
 
     #[test]
@@ -538,10 +861,8 @@ mod tests {
             AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId,
         };
         let (_tmp, store) = open_store(0);
-        let mut metadata = crate::server::test_support::sql_projection_metadata();
-        store
-            .record("s", 1, &Event::ThinkingStarted, &metadata)
-            .unwrap();
+        record_projection(&store, "s", 1, [Event::ThinkingStarted]);
+        let mut metadata = store.replay_from("s", 0).unwrap().pop().unwrap().metadata;
         metadata.operation.as_mut().unwrap().outcome = Some(AcpOriginalRequestResult::Failed);
         metadata.prompt_observation = Some(AcpPromptObservation::Written {
             window_id: AcpPromptWindowId::new(),

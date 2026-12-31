@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { type RespawnState, useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState, AuthStatus } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { useAgentProfile } from "../../lib/agentProfileContext";
 import { fetchAccountTargets, fetchAgents, switchSessionAccount } from "../../lib/api";
 import {
   clearPendingSwitchAccount,
@@ -15,7 +16,8 @@ import {
 import { reportError } from "../../lib/toastBus";
 import { formatDurationSecondsShort } from "../sidebar/format";
 import { BUTTON_INLINE, BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
-import { SwitchAccountModal } from "./SwitchAccountModal";
+import type { PoolExhausted } from "../../lib/types";
+import { NoFreeAccount, SwitchAccountModal } from "./SwitchAccountModal";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 
 /** The agent's rate-limit wording without transport prefixes or the trailing
@@ -23,13 +25,13 @@ import { SwitchAgentModal } from "./SwitchAgentModal";
 function rateLimitWording(status: string): string {
   return status
     .replace(/[\s:]*\{[\s\S]*\}\s*$/, "")
-    .replace(/^(?:ACP connection failed:\s*)?(?:Internal error:?\s*)?/, "")
+    .replace(/^(?:\w+ connection failed:\s*)?(?:Internal error:?\s*)?/, "")
     .trim();
 }
 
 const SECONDARY = `${BUTTON_SECONDARY_SM} shrink-0`;
-// The theme-projected readable pair on brand; hover rings rather than changing the fill.
-const PRIMARY = `${BUTTON_PRIMARY_SM.replace("text-surface-950", "text-text-on-brand").replace("hover:bg-brand-500", "hover:ring-2 hover:ring-brand-600/50")} shrink-0`;
+// Hover rings rather than changing the fill.
+const PRIMARY = `${BUTTON_PRIMARY_SM.replace("hover:bg-brand-hover", "hover:ring-2 hover:ring-brand-600/50")} shrink-0`;
 
 /** Shown above the composer while the Agent's usage limit pauses the Session. */
 export function UsageLimitBanner({
@@ -43,6 +45,7 @@ export function UsageLimitBanner({
   onSwitchAgent,
   onSwitchAccount,
   failoverTo,
+  poolExhausted,
   switchListFailed = false,
   accountListFailed = false,
   settingsHref,
@@ -61,6 +64,8 @@ export function UsageLimitBanner({
   onSwitchAccount?: () => void;
   /** The account the daemon is already moving this Session to; replaces every manual action, which would race it. */
   failoverTo?: string;
+  /** Set while no other failover account is free, which is why nothing switches. */
+  poolExhausted?: PoolExhausted;
   /** Why the Agents to switch to couldn't be listed. */
   switchListFailed?: boolean;
   /** Why the accounts to switch to couldn't be listed. */
@@ -82,8 +87,8 @@ export function UsageLimitBanner({
   const time = reset?.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const resumeNow = lifted && autoResume === false;
   const busy = resumeState === "retrying" || resumeState === "ok";
-  // Without a parseable reset, a non-Claude Agent's own words beat a guess.
-  const own = agent === "claude" ? "" : rateLimitWording(rateLimit.status);
+  // Without a parseable reset, the Agent's own words beat a guess.
+  const own = useAgentProfile().use_agent_wording === false ? "" : rateLimitWording(rateLimit.status);
 
   return (
     <div
@@ -95,7 +100,7 @@ export function UsageLimitBanner({
           <p role="status" className="text-sm font-semibold">
             {name ?? "Agent"} usage limit {lifted ? "lifted" : "reached"}
           </p>
-          <p className="mt-0.5 text-xs text-text-secondary" data-testid="usage-limit-reset">
+          <p className="mt-0.5 text-xs md:text-meta text-text-secondary" data-testid="usage-limit-reset">
             {reset
               ? lifted
                 ? `The limit reset at ${time}.`
@@ -107,14 +112,16 @@ export function UsageLimitBanner({
                 : "No reset time was reported."}
           </p>
           {retriesExhausted ? (
-            <p className="mt-1 text-xs text-text-secondary">
+            <p className="mt-1 text-xs md:text-meta text-text-secondary">
               Auto-resume stopped: the same prompt was re-sent too many times without getting through. Try again or send
               a new prompt.
             </p>
           ) : autoResume === true ? (
-            <p className="mt-1 text-xs text-text-secondary">Picks up automatically when the limit resets.</p>
+            <p className="mt-1 text-xs md:text-meta text-text-secondary">
+              Picks up automatically when the limit resets.
+            </p>
           ) : autoResume === false ? (
-            <p className="mt-1 text-xs text-text-secondary">
+            <p className="mt-1 text-xs md:text-meta text-text-secondary">
               Auto-resume is off.
               {settingsHref && (
                 <>
@@ -127,12 +134,21 @@ export function UsageLimitBanner({
             </p>
           ) : null}
           {failoverTo && (
-            <p role="status" className="mt-1 text-xs text-text-secondary" data-testid="usage-limit-failover">
+            <p
+              role="status"
+              className="mt-1 text-xs md:text-meta text-text-secondary"
+              data-testid="usage-limit-failover"
+            >
               Switching to {failoverTo}…
             </p>
           )}
+          {poolExhausted && !failoverTo && !lifted && (
+            <p className="mt-1 text-xs md:text-meta text-text-secondary" data-testid="usage-limit-none-free">
+              <NoFreeAccount exhausted={poolExhausted} />
+            </p>
+          )}
           {!resumeNow && !busy && !failoverTo && (
-            <p className="mt-1 text-xs text-text-dim">
+            <p className="mt-1 text-meta text-text-secondary">
               Added more usage? Try again now.{reset && !lifted ? ` Otherwise the limit lifts at ${time}.` : ""}
             </p>
           )}
@@ -173,18 +189,20 @@ export function UsageLimitBanner({
         </div>
       </div>
       {switchListFailed && (
-        <p className="mt-2 text-xs text-status-error-text">
+        <p className="mt-2 text-xs md:text-meta text-status-error-text">
           Couldn't list the other Agents, so Switch Agent isn't offered. Reload to try again.
         </p>
       )}
       {accountListFailed && (
-        <p className="mt-2 text-xs text-status-error-text">
+        <p className="mt-2 text-xs md:text-meta text-status-error-text">
           Couldn't list the other accounts, so Switch account isn't offered. Reload to try again.
         </p>
       )}
-      {resumeState === "ok" && <p className="mt-2 text-xs text-text-dim">New events should start streaming shortly.</p>}
+      {resumeState === "ok" && (
+        <p className="mt-2 text-meta text-text-secondary">New events should start streaming shortly.</p>
+      )}
       {resumeState === "failed" && resumeError && (
-        <p className="mt-2 text-xs text-status-error-text">Resume failed: {resumeError}</p>
+        <p className="mt-2 text-xs md:text-meta text-status-error-text">Resume failed: {resumeError}</p>
       )}
     </div>
   );
@@ -234,14 +252,15 @@ function useAccountTargets(sessionId: string, limited: boolean): { targets: stri
 }
 
 /** The usage-limit banner wired to resume and to the Agent handoff. Mounted whether or not
- *  the Session is limited: a handoff clears the limit before its recap arrives, and its
- *  modal must stay until it settles. */
+ *  the Session is limited: a handoff clears the limit before its POST settles. */
 export function UsageLimitSection({
   sessionId,
+  sessionTitle,
   agent,
   rateLimit,
   autoResume,
   failoverTo,
+  poolExhausted,
   retriesExhausted,
   settingsHref,
   onPrefill,
@@ -249,12 +268,14 @@ export function UsageLimitSection({
   authStatus,
 }: {
   sessionId: string;
+  sessionTitle?: string;
   currentTool: string;
   authStatus: AuthStatus | null;
   agent: string | null;
   rateLimit: AcpState["rateLimit"];
   autoResume: boolean | undefined;
   failoverTo?: string;
+  poolExhausted?: PoolExhausted;
   retriesExhausted: boolean;
   settingsHref: string | null;
   onPrefill: (text: string) => void;
@@ -295,6 +316,7 @@ export function UsageLimitSection({
           rateLimit={rateLimit}
           autoResume={autoResume}
           failoverTo={switching}
+          poolExhausted={poolExhausted}
           retriesExhausted={retriesExhausted}
           resumeState={resume.state}
           resumeError={resume.error}
@@ -310,7 +332,7 @@ export function UsageLimitSection({
         <p
           role="status"
           data-testid="switch-account-status"
-          className="border-t border-surface-700/60 px-4 py-2 text-xs text-text-muted"
+          className="border-t border-surface-700/60 px-4 py-2 text-xs md:text-meta text-text-muted"
         >
           Switching to {switching}…
         </p>
@@ -322,6 +344,7 @@ export function UsageLimitSection({
         authStatus={authStatus}
         targets={accountOpen ? accountTargets : undefined}
         failoverTo={switching}
+        poolExhausted={poolExhausted}
         onSwitch={switchAccount}
         onClose={closeAccount}
       />
@@ -329,6 +352,7 @@ export function UsageLimitSection({
       <SwitchAgentModal
         open={handoff !== null}
         sessionId={sessionId}
+        sessionTitle={sessionTitle}
         currentAgent={handoff?.from ?? agent}
         eligible={handoff?.eligible ?? targets}
         onClose={() => setHandoff(null)}

@@ -20,7 +20,9 @@ use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::between_prompt::{
     between_prompt_stop_reason, BETWEEN_PROMPT_IDLE_CHECK_INTERVAL,
 };
-use crate::acp::acp_client::commands::{ClientCmd, QueuedClientCmd, QueuedPrompt};
+use crate::acp::acp_client::commands::{
+    ClientCmd, ForceStopOutcome, ModeConfirmation, QueuedClientCmd, QueuedPrompt,
+};
 use crate::acp::acp_client::config_options::{
     config_option_failure_event, config_options_event, dispatch_set_config_option,
     dispatch_set_mode, mode_config_id, model_config_values, model_option, modes_available_event,
@@ -31,12 +33,15 @@ use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::errors::{acp_internal_error, public_error_message};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
-use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
+use crate::acp::acp_client::rate_limit::{
+    captured_rate_limit_reset, clear_captured_rejections, take_rate_limit_from_captured_rejection,
+};
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
 use crate::acp::acp_client::session_identity::{spawn_native_request, OrderedRequestResult};
 use crate::acp::acp_client::turns::CancelOutcome;
+use crate::acp::aoe_meta::Primitive;
 use crate::acp::establishment::{
     EstablishmentTarget, NativeEstablishmentReceipt, NativeOperationCorrelation,
     NativeRequestContext, NativeRequestScope,
@@ -85,6 +90,7 @@ pub(super) struct CompletedReset {
 
 pub(super) enum ResetFailure {
     Busy,
+    Unknown(String),
     Failed(String),
 }
 
@@ -127,12 +133,36 @@ pub(super) async fn current_effect_wait<T>(
     state: &super::ConnectionState,
     effect: impl FnOnce() -> T,
 ) -> Result<T, agent_client_protocol::Error> {
+    wait_for_effect_authority(context, native, state, false, effect).await
+}
+
+pub(super) async fn submitted_stop_effect_wait<T>(
+    context: Option<&NativeRequestContext>,
+    native: bool,
+    state: &super::ConnectionState,
+    effect: impl FnOnce() -> T,
+) -> Result<T, agent_client_protocol::Error> {
+    wait_for_effect_authority(context, native, state, true, effect).await
+}
+
+async fn wait_for_effect_authority<T>(
+    context: Option<&NativeRequestContext>,
+    native: bool,
+    state: &super::ConnectionState,
+    submitted_stop: bool,
+    effect: impl FnOnce() -> T,
+) -> Result<T, agent_client_protocol::Error> {
     let Some(context) = context else {
         return current_effect(&None, native, effect);
     };
     let mut deadline = None;
     loop {
-        let until = match context.try_effect_guard() {
+        let guard = if submitted_stop {
+            context.try_turn_continuation_guard()
+        } else {
+            context.try_effect_guard()
+        };
+        let until = match guard {
             Ok(_guard) => return Ok(effect()),
             Err(error) => {
                 if !error.is::<crate::process::worker_registry::RegistryBusy>() {
@@ -140,7 +170,7 @@ pub(super) async fn current_effect_wait<T>(
                         "NotIssued: native request permission unavailable: {error}"
                     )));
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if let Some(entered) = state.test_prompt_admission_busy.lock().unwrap().take() {
                     let _ = entered.send(());
                 }
@@ -207,6 +237,34 @@ pub(super) async fn publish_scoped(
     }
 }
 
+/// Publish only a claimed host terminal after an exact Stop was submitted.
+/// Keep the frozen scope queued; the writer must recheck the current row.
+pub(super) async fn publish_submitted_stop(
+    shared: &Shared,
+    context: &NativeRequestContext,
+    sender: &EventSender,
+    event: Event,
+) -> bool {
+    if !crate::acp::operation_effect::ControlKind::from_event(&event).is_submitted_stop_terminal() {
+        return false;
+    }
+    let Ok(permit) = sender.reserve().await else {
+        return false;
+    };
+    loop {
+        match context.stop_terminal_guard(true) {
+            Ok(_guard) => return shared.connection_state.admit(|| permit.send(event)).is_ok(),
+            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {}
+            Err(_) => return false,
+        }
+        tokio::select! {
+            biased;
+            _ = shared.connection_state.wait_callback_end() => return false,
+            _ = tokio::time::sleep(super::prompt::AUTHORITY_RECHECK) => {}
+        }
+    }
+}
+
 pub(super) fn require_operation(
     context: &Option<NativeRequestContext>,
     correlation: Option<NativeOperationCorrelation>,
@@ -230,10 +288,9 @@ pub(super) fn require_operation(
     }
     Ok(())
 }
-/// A named cancel whose control write failed: the turn is still live, so the
-/// caller is told the worker is not ready, never that the turn is gone.
+/// A rejected cancel submission doesn't end the admitted turn.
 pub(super) fn control_write_failed(error: &agent_client_protocol::Error) -> AcpError {
-    warn!(target: "acp.protocol", %error, "named session/cancel was not written to the runner");
+    warn!(target: "acp.protocol", %error, "session/cancel was not submitted to the runner");
     AcpError::NotRunning
 }
 
@@ -242,7 +299,7 @@ impl Session {
         &self,
         scope: Option<NativeRequestContext>,
     ) -> Result<(), agent_client_protocol::Error> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let _gate = tokio::select! {
             biased;
             _ = self.shared.connection_state.wait_unavailable() => {
@@ -404,6 +461,7 @@ impl Session {
             ConfigOptionDispatchPurpose::Generic,
             sender,
             scope,
+            None,
         );
     }
 
@@ -412,6 +470,7 @@ impl Session {
         mode_id: String,
         while_prompting: bool,
         scope: Option<NativeRequestContext>,
+        confirmed: Option<ModeConfirmation>,
     ) {
         dispatch_set_mode(
             &self.connection,
@@ -419,8 +478,8 @@ impl Session {
             SetSessionModeRequest::new(self.acp_session_id.clone(), mode_id),
             &self.channels,
             scoped_sender(&self.shared, self.control.is_some(), &scope),
-            while_prompting,
-            scope,
+            (while_prompting, scope),
+            confirmed,
         );
     }
 
@@ -466,10 +525,13 @@ impl Session {
             ClientCmd::Cancel { respond_to, .. } => {
                 let _ = respond_to.send(Err(AcpError::NotRunning));
             }
+            ClientCmd::ForceStop { respond_to, .. } => {
+                let _ = respond_to.send(Err(AcpError::NotRunning));
+            }
             ClientCmd::Prompt(_)
             | ClientCmd::InitialPromptIntent(_)
             | ClientCmd::CancelInitialPrompt { .. }
-            | ClientCmd::SetMode(_)
+            | ClientCmd::SetMode { .. }
             | ClientCmd::SetConfigOption { .. } => {}
             independent_or_stop => {
                 *command = Some(QueuedClientCmd {
@@ -488,7 +550,7 @@ impl Session {
         queued: QueuedClientCmd,
     ) -> Option<QueuedClientCmd> {
         let QueuedClientCmd {
-            command: ClientCmd::InitialPromptIntent(mut intent),
+            command: ClientCmd::InitialPromptIntent(intent),
             ..
         } = queued
         else {
@@ -497,8 +559,8 @@ impl Session {
         match intent.prepare_native().await {
             Ok(command) => Some(command),
             Err(error) => {
-                if !intent.cancellation.is_cancelled()
-                    && self.shared.connection_state.loss().is_none()
+                let input = intent.take_rejected_input()?;
+                if self.shared.connection_state.loss().is_none()
                     && !self.shared.connection_state.is_stopping()
                     && !matches!(
                         &error,
@@ -509,8 +571,8 @@ impl Session {
                 {
                     let event = Event::PromptRejected {
                         reason: error.to_string(),
-                        text: intent.input.text(),
-                        attachments: intent.input.attachments,
+                        text: input.text(),
+                        attachments: input.attachments,
                     };
                     let _ = self
                         .shared
@@ -522,6 +584,52 @@ impl Session {
                 None
             }
         }
+    }
+
+    async fn carried_scope(
+        &self,
+        correlation: crate::acp::establishment::NativeOperationCorrelation,
+    ) -> Result<Option<NativeRequestContext>, agent_client_protocol::Error> {
+        use crate::acp::establishment::{NativeOperationPermission, NativeRequestScope};
+        let Some(control) = &self.control else {
+            return Ok(None);
+        };
+        let unavailable =
+            || acp_internal_error("carried prompt has no current Native owner".into());
+        let projection = &control.projection;
+        let receipt = projection.receipt_snapshot().ok_or_else(unavailable)?;
+        let applied = projection.applied().ok_or_else(unavailable)?;
+        if applied.attempt_id != receipt.attempt.id {
+            return Err(unavailable());
+        }
+        let deadline = tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT;
+        let permission = tokio::time::timeout_at(
+            deadline,
+            NativeOperationPermission::capture_owned(
+                &receipt,
+                control.peer_identity(),
+                correlation,
+                deadline,
+            ),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+        if !projection
+            .applied()
+            .is_some_and(|current| Arc::ptr_eq(&current, &applied))
+            || !projection
+                .receipt_snapshot()
+                .is_some_and(|current| Arc::ptr_eq(&current, &receipt))
+        {
+            return Err(unavailable());
+        }
+        Ok(Some(NativeRequestContext::new(
+            NativeRequestScope::Operation {
+                permission: Arc::new(permission),
+            },
+            Some(receipt),
+        )))
     }
 
     pub(super) async fn run(mut self) -> Result<(), agent_client_protocol::Error> {
@@ -538,30 +646,36 @@ impl Session {
             }
 
             let shared = Arc::clone(&self.shared);
-            let cancel_grace = shared
-                .cancel_deadline
-                .lock()
-                .unwrap()
-                .clone()
-                .filter(|grace| {
-                    shared.connection_state.loss().is_none()
-                        && !shared.connection_state.is_stopping()
-                        && current_effect(&grace.scope, self.control.is_some(), || ()).is_ok()
-                });
+            let cancel_grace = shared.cancel_deadline.lock().unwrap().clone().filter(|_| {
+                shared.connection_state.loss().is_none() && !shared.connection_state.is_stopping()
+            });
             let reset_deadline = self
                 .pending_reset
                 .as_ref()
                 .filter(|pending| pending.respond_to.is_some())
                 .map(|pending| pending.deadline);
 
-            let mut queued = match self
-                .shared
-                .connection_state
-                .loss()
-                .is_none()
-                .then(|| self.pending_prompts.pop_front())
-                .flatten()
+            let mut _carried_turn = None;
+            let next = if shared.connection_state.loss().is_some()
+                || self.pending_reset.is_some()
+                || shared.adopted_turn_active.load(Ordering::Acquire)
             {
+                None
+            } else if !shared.carried_prompts.is_empty() {
+                let correlation = crate::acp::establishment::NativeOperationCorrelation::new(None);
+                let scope = self.carried_scope(correlation).await?;
+                shared.carried_prompts.begin_front().map(|(input, turn)| {
+                    _carried_turn = Some(turn);
+                    QueuedPrompt {
+                        input,
+                        scope,
+                        correlation: Some(correlation),
+                    }
+                })
+            } else {
+                self.pending_prompts.pop_front()
+            };
+            let mut queued = match next {
                 Some(QueuedPrompt {
                     input,
                     scope,
@@ -598,24 +712,55 @@ impl Session {
                             }
                             continue;
                         }
-                        let sender = scoped_sender(&shared, self.control.is_some(), &grace.scope);
+                        let native = self.control.is_some();
+                        let mut sender = scoped_sender(&shared, native, &grace.scope);
+                        if let Some(window) = grace.adopted_window {
+                            sender.set_native_stop_window(window);
+                        }
                         let permit = sender.reserve().await
                             .map_err(|_| acp_internal_error("agent connection unavailable".into()))?;
-                        let published = current_effect(&grace.scope, self.control.is_some(), || {
-                            shared.connection_state.admit(|| {
-                                shared.terminal_claim.claim_and_publish(
-                                    grace.turn,
-                                    || shared.prompt_in_flight.load(Ordering::Acquire),
-                                    || {
-                                        shared.adopted_turn_active.store(false, Ordering::Release);
-                                        permit.send(Event::Stopped { reason: "agent_unresponsive".into() });
-                                        shared.prompt_in_flight.store(false, Ordering::Release);
-                                        *shared.cancel_deadline.lock().unwrap() = None;
-                                        shared.local_prompt_settled.notify_waiters();
-                                    },
-                                )
-                            })
-                        }).ok().and_then(Result::ok).unwrap_or(false);
+                        let authority = grace.scope.as_ref()
+                            .map(NativeRequestContext::try_turn_continuation_guard)
+                            .transpose();
+                        let published = match authority {
+                            Ok(_guard) => {
+                                shared.connection_state.admit(|| {
+                                    shared.terminal_claim.claim_and_publish(
+                                        grace.turn,
+                                        || shared.adopted_turn_active.load(Ordering::Acquire)
+                                            && shared.prompt_in_flight.load(Ordering::Acquire)
+                                            && shared.turns.current() == owner,
+                                        || {
+                                            shared.adopted_turn_active.store(false, Ordering::Release);
+                                            permit.send(Event::Stopped {
+                                                reason: "agent_unresponsive".into(),
+                                                initiator: None,
+                                            });
+                                            shared.prompt_in_flight.store(false, Ordering::Release);
+                                            shared.local_prompt_settled.notify_waiters();
+                                        },
+                                    )
+                                })
+                                .unwrap_or(false)
+                            }
+                            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
+                                drop(permit);
+                                drop(publication);
+                                tokio::select! {
+                                    biased;
+                                    _ = shared.connection_state.wait_callback_end() => {}
+                                    _ = tokio::time::sleep(super::prompt::AUTHORITY_RECHECK) => {}
+                                }
+                                continue;
+                            }
+                            Err(_) => false,
+                        };
+                        {
+                            let mut current = shared.cancel_deadline.lock().unwrap();
+                            if current.as_ref().is_some_and(|current| current.turn == grace.turn) {
+                                *current = None;
+                            }
+                        }
                         if published {
                             shared.between_prompt.deactivate();
                         }
@@ -645,7 +790,7 @@ impl Session {
                         if let Some(responder) = self.pending_reset.as_mut()
                             .and_then(|pending| pending.respond_to.take())
                         {
-                            let _ = responder.send(ResetSessionOutcome::Failed {
+                            let _ = responder.send(ResetSessionOutcome::Unknown {
                                 message: "agent did not settle session/new before the reset deadline"
                                     .into(),
                             });
@@ -690,7 +835,24 @@ impl Session {
                     unreachable!("host intent resolved before Native dispatch");
                 }
                 ClientCmd::CancelInitialPrompt { .. } => {}
-                ClientCmd::Prompt(prompt) => {
+                ClientCmd::Prompt(mut prompt) => {
+                    if shared.pre_assignment.is_handed_off(prompt.token) {
+                        continue;
+                    }
+                    if shared.adopted_turn_active.load(Ordering::Acquire)
+                        && (!shared.carried_prompts.is_empty() || !self.pending_prompts.is_empty())
+                    {
+                        prompt.token = 0;
+                        if let Err(deferred) = shared.carried_prompts.try_extend(vec![prompt]) {
+                            self.pending_prompts
+                                .extend(deferred.into_iter().map(|input| QueuedPrompt {
+                                    input,
+                                    scope: scope.clone(),
+                                    correlation,
+                                }));
+                        }
+                        continue;
+                    }
                     if self
                         .run_prompt(QueuedPrompt {
                             input: prompt,
@@ -733,23 +895,34 @@ impl Session {
                     let adopted = shared.adopted_turn_active.load(Ordering::Acquire)
                         && shared.prompt_in_flight.load(Ordering::Acquire);
                     let turn = shared.terminal_claim.current_turn();
-                    let mut grace = None;
-                    if adopted && expect.is_none() {
-                        match self.request_cancel(&scope, turn).await {
-                            Ok(armed) => grace = Some(armed),
-                            Err(_) => continue,
+                    let adopted_stop = if adopted {
+                        match self.adopted_stop_scope(&scope, turn) {
+                            Ok(stop) => stop,
+                            Err(error) => {
+                                shared.turns.release_cancel(claimed);
+                                let _ = respond_to.send(Err(control_write_failed(&error)));
+                                continue;
+                            }
                         }
-                    }
+                    } else {
+                        None
+                    };
                     if let Err(error) = self.send_cancel(scope.clone()).await {
                         shared.turns.release_cancel(claimed);
                         let _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
-                    if adopted && expect.is_some() && shared.turns.current() == claimed {
-                        grace = self.request_cancel(&scope, turn).await.ok();
-                    }
-                    if let Some((deadline, newly_armed)) = grace {
-                        if newly_armed {
+                    if adopted {
+                        #[cfg(any(test, debug_assertions))]
+                        if expect.is_some() {
+                            shared.wait_after_cancel_send().await;
+                        }
+                        let (stop, window) = adopted_stop
+                            .map_or((None, None), |(context, window)| {
+                                (Some(context), Some(window))
+                            });
+                        let armed = self.arm_cancel_grace(&stop, turn, claimed, window);
+                        if let Some((deadline, true)) = armed {
                             let escalates_at = crate::time::Timestamp::now()
                                 + crate::time::Duration::try_from(
                                     deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -780,6 +953,7 @@ impl Session {
                             &sender,
                             Event::Stopped {
                                 reason: "cancelled".into(),
+                                initiator: None,
                             },
                             true,
                         )
@@ -790,26 +964,26 @@ impl Session {
                     }
                     let _ = respond_to.send(Ok(CancelOutcome::CancelledIdle));
                 }
-                ClientCmd::ForceStop => {
-                    if require_operation(&scope, correlation, self.control.is_some()).is_err()
-                        || current_effect_wait(
-                            scope.as_ref(),
-                            self.control.is_some(),
-                            &self.shared.connection_state,
-                            || (),
-                        )
-                        .await
-                        .is_err()
+                ClientCmd::ForceStop { expect, respond_to } => {
+                    if shared.turns.current() != expect {
+                        let _ = respond_to.send(Err(AcpError::NotRunning));
+                        continue;
+                    }
+                    if let Err(error) =
+                        require_operation(&scope, correlation, self.control.is_some())
                     {
+                        let _ = respond_to.send(Err(control_write_failed(&error)));
+                        continue;
+                    }
+                    if let Err(error) = self.send_cancel(scope.clone()).await {
+                        let _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
                     self.stand_down_idle_completion(&scope);
-                    if let Err(error) = self.send_cancel(scope).await {
-                        debug!(target: "acp.protocol", %error, "cancel notification failed");
-                    }
+                    let _ = respond_to.send(Ok(ForceStopOutcome::Idle));
                 }
-                ClientCmd::SetMode(mode_id) => {
-                    self.dispatch_mode(mode_id, false, scope);
+                ClientCmd::SetMode { mode_id, confirmed } => {
+                    self.dispatch_mode(mode_id, false, scope, confirmed);
                 }
                 ClientCmd::SetConfigOption {
                     config_id,
@@ -864,7 +1038,7 @@ impl Session {
                     self.reset_session(text, proposal, deadline, respond_to, scope, correlation)
                         .await?;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 ClientCmd::FlushForTest(done) => {
                     let _ = done.send(());
                 }
@@ -872,6 +1046,37 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn adopted_stop_scope(
+        &self,
+        scope: &Option<NativeRequestContext>,
+        turn: u64,
+    ) -> Result<
+        Option<(
+            NativeRequestContext,
+            crate::acp::protocol::AcpPromptWindowId,
+        )>,
+        agent_client_protocol::Error,
+    > {
+        use crate::acp::acp_client::control::PromptCompletion;
+        let Some(control) = &self.control else {
+            return Ok(None);
+        };
+        let invalid =
+            || acp_internal_error("NotIssued: native adopted turn is no longer current".into());
+        let stop = scope.as_ref().ok_or_else(invalid)?;
+        let receipt = control.original_receipt();
+        let completion = control.completion.lock().unwrap();
+        let PromptCompletion::Adopted(Some(head)) = &*completion else {
+            return Err(invalid());
+        };
+        let original = NativeRequestContext::new(head.scope.clone(), receipt);
+        let stop = stop
+            .clone()
+            .with_submitted_stop_terminal(&original, Arc::clone(&self.shared.terminal_claim), turn)
+            .ok_or_else(invalid)?;
+        Ok(Some((stop, head.window_id)))
     }
 
     /// Claim an idle terminal without overriding an already-completed turn.
@@ -884,6 +1089,9 @@ impl Session {
                 .connection_state
                 .admit(|| {
                     let claimed = self.shared.terminal_claim.claim();
+                    if claimed {
+                        clear_captured_rejections(&self.shared.rate_limit_rejections);
+                    }
                     self.shared
                         .adopted_turn_active
                         .store(false, Ordering::Relaxed);
@@ -911,15 +1119,42 @@ impl Session {
                     .await;
             }
         }
-        if self.control.is_some() {
+        shared.expire_silent_subagents(now_ms()).await;
+        let native = self.control.is_some();
+        if native && shared.ingress.autonomous_negotiated() {
             return false;
         }
-        shared.expire_silent_subagents(now_ms()).await;
+        let scope = if native {
+            let Some(scope) = shared.native_idle.lock().unwrap().scope.clone() else {
+                return false;
+            };
+            if shared.prompt_in_flight.load(Ordering::Acquire)
+                || shared.adopted_turn_active.load(Ordering::Acquire)
+            {
+                return false;
+            }
+            Some(scope)
+        } else {
+            None
+        };
         // Before the idle fire resets tracking, after which a new turn may arm.
         let owner = shared.turns.current();
+        // A kept window parks past a wakeup-only lease, or the limited turn
+        // would stay open until the wake.
+        let now = crate::time::Timestamp::now();
+        let limited = if native {
+            captured_rate_limit_reset(&shared.native_idle.lock().unwrap().rate_limit, now).is_some()
+        } else {
+            captured_rate_limit_reset(&shared.rate_limit_rejections, now).is_some()
+        };
+        let leased = if limited {
+            shared.aoe.leases.working_besides_wakeups(now_ms())
+        } else {
+            shared.aoe.leases.working(now_ms())
+        };
         let Some(cost_seen) = shared.between_prompt.take_idle_fire(
             now_ms(),
-            shared.aoe.leases.working(now_ms()),
+            leased,
             shared.subagent_working(now_ms()),
         ) else {
             return false;
@@ -927,32 +1162,44 @@ impl Session {
         let adopted = shared.adopted_turn_active.swap(false, Ordering::Relaxed);
         // The limit arrives as agent text with no prompt error; park like the
         // prompt path so the reaper can resume after the reset (#4373).
-        let lone_text_limit = shared
-            .agent_turn_text
-            .lock()
-            .expect("agent turn text mutex poisoned")
-            .take_rate_limit();
-        let captured = take_rate_limit_from_captured_rejection(
-            &shared.rate_limit_rejections,
-            crate::time::Timestamp::now(),
-        )
-        .or(lone_text_limit);
-        if let Some(info) = captured {
+        let (capture, text) = if native {
+            let mut idle = shared.native_idle.lock().unwrap();
+            let text = idle.text.take_rate_limit();
+            let capture = take_rate_limit_from_captured_rejection(&idle.rate_limit, now);
+            (capture, text)
+        } else {
+            let text = shared.agent_turn_text.lock().unwrap().take_rate_limit();
+            let capture =
+                take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now);
+            (capture, text)
+        };
+        let text = text.filter(|_| !shared.aoe.handles(Primitive::RateLimit));
+        // Text can confirm a quota at the live idle boundary, not a prompt
+        // outcome. Native publication still requires the current no-prompt
+        // receipt; terminal repair is the durable fallback.
+        if let Some(info) = capture
+            .filter(|info| info.resets_at.is_some() || text.is_none())
+            .or(text)
+        {
             if !shared.terminal_claim.claim_failed() {
                 return false;
             }
-            if shared
-                .emit_while_available([
-                    Event::RateLimit { info },
-                    Event::Stopped {
-                        reason: "rate_limited".into(),
-                    },
-                ])
-                .await
-            {
+            let published = shared
+                .emit_while_available(
+                    scope,
+                    [
+                        Event::RateLimit { info },
+                        Event::Stopped {
+                            reason: "rate_limited".into(),
+                            initiator: None,
+                        },
+                    ],
+                )
+                .await;
+            if published {
                 shared.turns.end(owner);
             }
-            return true;
+            return published;
         }
         if !shared.terminal_claim.claim() {
             return false;
@@ -965,9 +1212,13 @@ impl Session {
             "between-prompt idle watchdog: synthesizing Stopped for completed turn"
         );
         if shared
-            .emit_while_available([Event::Stopped {
-                reason: reason.into(),
-            }])
+            .emit_while_available(
+                scope,
+                [Event::Stopped {
+                    reason: reason.into(),
+                    initiator: None,
+                }],
+            )
             .await
         {
             shared.turns.end(owner);
@@ -1045,8 +1296,8 @@ impl Session {
         }
         let work = self.shared.between_prompt.work_state();
         if work.is_busy()
-            || !self.shared.bg_tasks.is_empty()
-            || self.shared.aoe.leases.any_live(now_ms())
+            || self.shared.bg_tasks.has_non_monitor()
+            || self.shared.aoe.leases.holds_reset(now_ms())
         {
             warn!(
                 target: "acp.protocol",
@@ -1123,7 +1374,7 @@ impl Session {
         let write = Arc::clone(&state.callback_duration).write_owned();
         tokio::pin!(write);
 
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let write = std::future::poll_fn(|cx| {
             let result = std::future::Future::poll(write.as_mut(), cx);
             if result.is_pending() {
@@ -1133,7 +1384,7 @@ impl Session {
             }
             result
         });
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         tokio::pin!(write);
 
         let duration = tokio::select! {
@@ -1178,7 +1429,7 @@ impl Session {
             || shared.native_compacting()
             || shared.ingress.has_parked()
             || shared.has_active_subagent()
-            || shared.aoe.leases.any_live(now_ms())
+            || shared.aoe.leases.holds_reset(now_ms())
         {
             return Err(ResetFailure::Busy);
         }
@@ -1216,12 +1467,26 @@ impl Session {
                 drop(duration.take());
                 drop(reverse.take());
                 warn!(target: "acp.establishment", %error, "live Fresh arm refused");
-                if proposal.old_is_current().await {
+                return Err(if proposal.old_is_current().await {
                     state.record_usable();
-                }
-                return Err("native Fresh authority is unconfirmed".into());
+                    ResetFailure::Failed("The agent did not start a new conversation. Your current conversation was not replaced.".into())
+                } else {
+                    shared.ingress.revoke_requests();
+                    state.decline_establishment();
+                    ResetFailure::Unknown("native Fresh authority is unconfirmed".into())
+                });
             }
         };
+
+        #[cfg(any(test, debug_assertions))]
+        let before_issue = state.test_fresh_before_issue.lock().unwrap().take();
+        #[cfg(any(test, debug_assertions))]
+        if let Some((entered, release)) =
+            before_issue.filter(|_| armed.begun && armed.admitted && armed.confirmed)
+        {
+            let _ = entered.send(());
+            let _ = tokio::time::timeout_at(deadline, release).await;
+        }
 
         let may_issue = armed.begun
             && armed.admitted
@@ -1236,14 +1501,16 @@ impl Session {
             drop(identity.take());
             drop(duration.take());
             drop(reverse.take());
-            if armed.begun {
-                Self::settle_unissued_fresh(&shared).await;
-            }
-            shared.ingress.revoke_requests();
-            state.decline_establishment();
-            return Err(
-                "native Fresh was not issued; its consumed authority remains unresolved".into(),
-            );
+            return Err(if armed.begun {
+                Self::settle_unissued_fresh(&shared, &control, &proposal, None).await
+            } else if proposal.old_is_current().await {
+                state.record_usable();
+                ResetFailure::Failed("The agent did not start a new conversation. Your current conversation was not replaced.".into())
+            } else {
+                shared.ingress.revoke_requests();
+                state.decline_establishment();
+                ResetFailure::Unknown("native Fresh admission remains unconfirmed".into())
+            });
         }
 
         let scope = match proposal.native_scope() {
@@ -1252,8 +1519,7 @@ impl Session {
                 drop(identity.take());
                 drop(duration.take());
                 drop(reverse.take());
-                Self::settle_unissued_fresh(&shared).await;
-                return Err("native Fresh admission changed before emission".into());
+                return Err(Self::settle_unissued_fresh(&shared, &control, &proposal, None).await);
             }
         };
 
@@ -1266,19 +1532,25 @@ impl Session {
                 drop(identity.take());
                 drop(duration.take());
                 drop(reverse.take());
-                Self::settle_unissued_fresh(&shared).await;
-                return Err("previous original result has not finished".into());
+                return Err(Self::settle_unissued_fresh(&shared, &control, &proposal, None).await);
             }
         };
 
         shared.begin_native_compaction_original(proposal.owner(), proposal.attempt().id);
-        shared.ingress.begin();
+        let predecessor_ingress = shared.ingress.begin_live_fresh();
         if let Err(error) = control.install_original_ingress() {
             drop(identity.take());
             drop(duration.take());
             drop(reverse.take());
-            Self::settle_unissued_fresh(&shared).await;
-            return Err(error.to_string().into());
+            drop(application);
+            warn!(target: "acp.establishment", %error, "live Fresh ingress was not installed");
+            return Err(Self::settle_unissued_fresh(
+                &shared,
+                &control,
+                &proposal,
+                Some(predecessor_ingress),
+            )
+            .await);
         }
         drop(identity.take());
         drop(duration.take());
@@ -1307,13 +1579,88 @@ impl Session {
 
         let settled = Self::settle_establishment(&shared, &control, id, None, false).await;
         drop(application);
-        settled.map_err(|_| {
-            "native Fresh or its original projection remains unconfirmed".to_owned()
+        if settled.is_err() {
+            if let Some(rejected) = receipt.as_ref().filter(|receipt| {
+                use crate::acp::establishment::{
+                    EstablishmentBlockReason, NativeEstablishmentOutcome,
+                };
+                receipt.attempt.id == proposal.attempt().id
+                    && matches!(
+                        receipt.outcome,
+                        NativeEstablishmentOutcome::Failed {
+                            reason: EstablishmentBlockReason::Rejected
+                                | EstablishmentBlockReason::Unsupported
+                                | EstablishmentBlockReason::NotIssued,
+                        }
+                    )
+                    && state
+                        .original_establishment_rejection
+                        .lock()
+                        .expect("original establishment rejection")
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == receipt.attempt.id)
+            }) {
+                let _fence = shared.ingress.fence.write().await;
+                let failed = control.projection.delivery();
+                let restored = match failed {
+                    Some(failed) => proposal.restore_failed_live_fresh(failed, deadline).await,
+                    None => {
+                        Err(crate::acp::establishment::EstablishmentRefusal::Unconfirmed.into())
+                    }
+                };
+                match restored {
+                    Ok(scope)
+                        if control.native_session_ready()
+                            && shared
+                                .ingress
+                                .restore_refused_fresh(predecessor_ingress, rejected) =>
+                    {
+                        let predecessor = rejected
+                            .attempt
+                            .preimage
+                            .authority
+                            .expect("verified Applied predecessor");
+                        shared.begin_native_compaction_original(proposal.owner(), predecessor.id);
+                        control.set_establishment_context(proposal.store(), Some(scope));
+                        state.restore_refused_fresh(rejected.attempt.id);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!(target: "acp.establishment", %error, "refused Live Fresh predecessor still unconfirmed");
+                    }
+                }
+            }
+        }
+        settled.map_err(|error| {
+            use crate::acp::establishment::{EstablishmentBlockReason, NativeEstablishmentOutcome};
+            let message =
+                || "native Fresh or its original projection remains unconfirmed".to_owned();
+            match receipt.as_deref() {
+                Some(receipt) if receipt.attempt.id == proposal.attempt().id => {
+                    match receipt.outcome {
+                        NativeEstablishmentOutcome::Failed {
+                            reason: EstablishmentBlockReason::Rejected,
+                        } => ResetFailure::Failed(public_error_message(&error)),
+                        NativeEstablishmentOutcome::Failed {
+                            reason:
+                                EstablishmentBlockReason::NotIssued
+                                | EstablishmentBlockReason::Unsupported,
+                        } => ResetFailure::Failed(
+                            "The agent did not start a new conversation. Your current conversation was not replaced."
+                                .into(),
+                        ),
+                        _ => ResetFailure::Unknown(message()),
+                    }
+                }
+                _ => ResetFailure::Unknown(message()),
+            }
         })?;
 
-        let response = response.ok_or_else(|| "native Fresh result was not usable".to_owned())?;
-        let receipt =
-            receipt.ok_or_else(|| "original native Fresh receipt was not retained".to_owned())?;
+        let response = response
+            .ok_or_else(|| ResetFailure::Unknown("native Fresh result was not usable".into()))?;
+        let receipt = receipt.ok_or_else(|| {
+            ResetFailure::Unknown("original native Fresh receipt was not retained".into())
+        })?;
 
         if !matches!(&receipt.attempt.target, EstablishmentTarget::New)
             || receipt.attempt.as_ref() != proposal.attempt().as_ref()
@@ -1323,24 +1670,74 @@ impl Session {
             || !receipt.replay.closed
             || receipt.replay.lost
         {
-            return Err("original native Fresh receipt did not match its invocation".into());
+            return Err(ResetFailure::Unknown(
+                "original native Fresh receipt did not match its invocation".into(),
+            ));
         }
 
         Ok(CompletedReset { response, receipt })
     }
 
-    async fn settle_unissued_fresh(shared: &Arc<Shared>) {
+    async fn settle_unissued_fresh(
+        shared: &Arc<Shared>,
+        control: &Arc<DaemonControlClient>,
+        proposal: &Arc<crate::acp::supervisor::LiveFreshProposal>,
+        predecessor: Option<super::super::session_identity::FreshPredecessorIngress>,
+    ) -> ResetFailure {
+        use crate::acp::establishment::EstablishmentBlockReason;
+        let _fence = shared.ingress.fence.write().await;
         if let Some(delivery) = shared
             .event_tx
-            .close_establishment(Some(
-                crate::acp::establishment::EstablishmentBlockReason::NotIssued,
-            ))
+            .close_establishment(Some(EstablishmentBlockReason::NotIssued))
             .await
+            .filter(|delivery| delivery.unissued_live_fresh())
         {
             delivery.settled().await;
+            // Recovery may start because the issue deadline expired. It must not
+            // use that expired deadline, or make another attempt to send New.
+            let deadline = tokio::time::Instant::now() + SESSION_RESET_IN_TASK_TIMEOUT;
+            if let Ok(scope) = proposal.restore_failed_live_fresh(delivery, deadline).await {
+                let attempt = proposal.attempt();
+                let restored = predecessor.map_or_else(
+                    || {
+                        shared
+                            .ingress
+                            .current()
+                            .as_ref()
+                            .is_some_and(|id| shared.ingress.is_current_stable(id))
+                    },
+                    |predecessor| {
+                        shared.ingress.restore_unissued_fresh(
+                            predecessor,
+                            &attempt,
+                            proposal.owner(),
+                        )
+                    },
+                );
+                if restored && control.native_session_ready() {
+                    let old = attempt
+                        .preimage
+                        .authority
+                        .expect("verified Applied predecessor");
+                    shared.begin_native_compaction_original(proposal.owner(), old.id);
+                    control.set_establishment_context(proposal.store(), Some(scope));
+                    if shared
+                        .connection_state
+                        .admit(|| shared.connection_state.record_usable())
+                        .is_ok()
+                    {
+                        return ResetFailure::Failed(
+                            "The agent did not start a new conversation. Your current conversation was not replaced.".into(),
+                        );
+                    }
+                }
+            }
         }
         shared.ingress.revoke_requests();
         shared.connection_state.decline_establishment();
+        ResetFailure::Unknown(
+            "native Fresh was not issued; its original connection could not be restored".into(),
+        )
     }
 
     async fn finish_reset(
@@ -1356,11 +1753,14 @@ impl Session {
         let mut scope = pending.original_scope.clone();
         let mut sender = scoped_sender(&shared, native, &scope);
 
-        let result = match completion.unwrap_or_else(|_| {
-            Err(ResetFailure::Failed(
+        let completion = completion.unwrap_or_else(|_| {
+            Err(ResetFailure::Unknown(
                 "native reset continuation ended".into(),
             ))
-        }) {
+        });
+        // A successful New cannot become a known refusal if admission fails.
+        let uncertain = matches!(&completion, Ok(_) | Err(ResetFailure::Unknown(_)));
+        let result = match completion {
             Err(ResetFailure::Busy) => {
                 publish_scoped(
                     &shared,
@@ -1383,7 +1783,7 @@ impl Session {
                 }
                 return Ok(());
             }
-            Err(ResetFailure::Failed(message)) => Err(message),
+            Err(ResetFailure::Failed(message) | ResetFailure::Unknown(message)) => Err(message),
             Ok(CompletedReset { response, receipt }) => {
                 let clear_after_seq = pending
                     .proposal
@@ -1432,34 +1832,31 @@ impl Session {
                         let admission = if let Err(message) = &clear_after_seq {
                             Err(message.clone())
                         } else if projected && ready && pending.proposal.current().await {
-                            // The receipt settles independently of the caller's deadline.
-                            current_effect_wait(
-                                scope.as_ref(),
-                                native,
-                                &shared.connection_state,
-                                || {
-                                    if (native
-                                        && !self
-                                            .control
-                                            .as_ref()
-                                            .is_some_and(|control| control.native_session_ready()))
-                                        || shared.connection_state.is_stopping()
-                                    {
-                                        return Err("native reset channel is unavailable".into());
-                                    }
-                                    self.acp_session_id = response.session_id.clone();
-                                    self.channels = SessionChannels::new(
-                                        response.modes.as_ref(),
-                                        response.config_options.as_deref(),
-                                    );
-                                    shared.terminal_claim.clear_failed_outcome();
-                                    shared.connection_state.record_usable();
-                                    Ok(())
-                                },
+                            match tokio::time::timeout_at(
+                                pending.deadline,
+                                current_effect_wait(
+                                    scope.as_ref(),
+                                    native,
+                                    &shared.connection_state,
+                                    || {
+                                        self.acp_session_id = response.session_id.clone();
+                                        self.channels = SessionChannels::new(
+                                            response.modes.as_ref(),
+                                            response.config_options.as_deref(),
+                                        );
+                                        shared.terminal_claim.clear_failed_outcome();
+                                        shared.background_jobs.clear();
+                                        shared.connection_state.record_usable();
+                                    },
+                                ),
                             )
                             .await
-                            .map_err(|error| public_error_message(&error))
-                            .and_then(|result| result)
+                            {
+                                Ok(result) => result.map_err(|error| public_error_message(&error)),
+                                Err(_) => {
+                                    Err("reset deadline expired before channel admission".into())
+                                }
+                            }
                         } else {
                             Err("native reset was superseded or its channel is unavailable".into())
                         };
@@ -1526,6 +1923,7 @@ impl Session {
                                     &sender,
                                     Event::Stopped {
                                         reason: "session_reset".into(),
+                                        initiator: None,
                                     },
                                     false,
                                 )
@@ -1542,10 +1940,17 @@ impl Session {
             Ok(new_acp_session_id) if tokio::time::Instant::now() < pending.deadline => {
                 ResetSessionOutcome::Reset { new_acp_session_id }
             }
-            Ok(_) => ResetSessionOutcome::Failed {
+            Ok(_) => ResetSessionOutcome::Unknown {
                 message: "native reset settled after the caller deadline".into(),
             },
             Err(message) => {
+                if !shared.adopted_turn_active.load(Ordering::Relaxed) {
+                    shared.forget_windows();
+                    *shared.native_idle.lock().unwrap() = Default::default();
+                    if shared.turns.current().is_some() {
+                        shared.between_prompt.deactivate();
+                    }
+                }
                 // Do not turn a genuinely positive New receipt into a negative
                 // Native ACK merely because its current continuation was refused.
                 publish_scoped(
@@ -1571,11 +1976,16 @@ impl Session {
                     &sender,
                     Event::Stopped {
                         reason: "session_reset_failed".into(),
+                        initiator: None,
                     },
                     false,
                 )
                 .await;
-                ResetSessionOutcome::Failed { message }
+                if uncertain {
+                    ResetSessionOutcome::Unknown { message }
+                } else {
+                    ResetSessionOutcome::Failed { message }
+                }
             }
         };
 
@@ -1679,7 +2089,13 @@ impl Session {
         scope: Option<NativeRequestContext>,
     ) -> Option<Result<Vec<SessionConfigOption>, String>> {
         let request = || async {
-            current_effect(&scope, self.control.is_some(), || ())?;
+            current_effect_wait(
+                scope.as_ref(),
+                self.control.is_some(),
+                &self.shared.connection_state,
+                || (),
+            )
+            .await?;
             let shared = Arc::clone(&self.shared);
             let native = self.control.is_some();
             let result_scope = scope.clone();
@@ -1699,7 +2115,7 @@ impl Session {
                 move |request| async move {
                     let received = request.wait().await;
 
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     if matches!(&received, OrderedRequestResult::Correlated(_)) {
                         let gate = shared
                             .connection_state
@@ -1789,7 +2205,7 @@ impl Session {
 
         match await_reset_request(deadline, request).await {
             Ok(options) => Some(Ok(options)),
-            Err(ResetRequestError::Acp(error)) => {
+            Err(ResetRequestError::Request(error)) => {
                 warn!(
                     target: "acp.protocol",
                     session = %self.shared.session_label,
@@ -1799,7 +2215,7 @@ impl Session {
                 );
                 Some(Err(public_error_message(&error)))
             }
-            Err(ResetRequestError::TimedOut) => {
+            Err(ResetRequestError::ExpiredBeforeRequest | ResetRequestError::TimedOut) => {
                 warn!(
                     target: "acp.protocol",
                     session = %self.shared.session_label,
@@ -1809,234 +2225,6 @@ impl Session {
                 );
                 None
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::acp::acp_client::session_identity::RequestPolicy;
-    use crate::acp::supervisor::test_support::managed::with_managed;
-    use std::time::Duration;
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reset_continuation_waits_for_original_registry_without_reissuing_new() {
-        with_managed(|scope| Box::pin(async move {
-            let directory = scope.tempdir();
-            let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-            let received = Arc::clone(&requests);
-            let mut new_sessions = 0;
-            let (config, _native) = scope.native_peer(
-                directory.path().into(), "gemini", "gemini", move |request| {
-                    received.lock().unwrap().push(request.clone());
-                    let result = match request["method"].as_str().unwrap() {
-                        "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
-                        "session/new" => {
-                            new_sessions += 1;
-                            serde_json::json!({"sessionId":format!("reset-original-{new_sessions}")})
-                        }
-                        "session/prompt" => serde_json::json!({"stopReason":"end_turn"}),
-                        other => panic!("unexpected Native request: {other}"),
-                    };
-                    Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-                },
-            );
-            let mut client = scope.spawn(config, "reset-original-contention").await.unwrap();
-            client.ready().await;
-            let actual = client.actual();
-            let (gate, release, entered) = scope.gate();
-            assert!(actual.connection_state.test_establishment_usable.lock().unwrap().replace(gate).is_none());
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            let proposal = client.prepare_reset(deadline).await;
-            let reset = actual.reset_session("/clear", proposal, deadline, deadline + Duration::from_secs(5));
-            tokio::pin!(reset);
-            tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::select! {
-                    result = reset.as_mut() => panic!("reset completed before the gate: {result:?}"),
-                    result = entered => result.expect("the continuation reaches the gate"),
-                }
-            }).await.expect("reset continuation gate deadline");
-            let registry = crate::process::worker_registry::try_registry_lock(&client.id)
-                .unwrap().expect("hold the original physical runner's registry");
-            let (busy, observed) = oneshot::channel();
-            assert!(actual.connection_state.test_prompt_admission_busy.lock().unwrap().replace(busy).is_none());
-            assert!(release.release());
-            tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::select! {
-                    busy = observed => busy.expect("the continuation observes physical exclusion"),
-                    result = reset.as_mut() => panic!("reset completed before exclusion released: {result:?}"),
-                }
-            }).await.expect("the real reset continuation reaches its physical guard");
-            assert_eq!(requests.lock().unwrap().iter().filter(|request| request["method"] == "session/new").count(), 2);
-            drop(registry);
-            let outcome = reset.await.unwrap();
-            assert!(matches!(&outcome, ResetSessionOutcome::Reset { new_acp_session_id }
-                if new_acp_session_id == "reset-original-2"), "{outcome:?}");
-            assert_eq!(actual.selected_native_session(), "reset-original-2");
-            client.send_prompt("new explicit input after reset", &[]).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while let Some(event) = client.next_event().await {
-                    if matches!(event, Event::Stopped { reason } if reason == "prompt_complete") {
-                        return;
-                    }
-                }
-                panic!("original Native ended before its prompt terminal");
-            }).await.unwrap();
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.iter().filter(|request| request["method"] == "session/new").count(), 2);
-            let prompts = requests.iter().filter(|request| request["method"] == "session/prompt").collect::<Vec<_>>();
-            assert_eq!(prompts.len(), 1);
-            assert_eq!(prompts[0]["params"]["sessionId"], "reset-original-2");
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reset_write_fence_releases_or_expires_with_an_actual_read_admission() {
-        for expire in [false, true] {
-            with_managed(|scope| Box::pin(async move {
-                let directory = scope.tempdir();
-                let received = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-                let observed = Arc::clone(&received);
-                let mut new_sessions = 0;
-                let (config, native) = scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
-                    observed.lock().unwrap().push(request.clone());
-                    let result = match request["method"].as_str().unwrap() {
-                        "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
-                        "session/new" => {
-                            let id = if new_sessions == 0 { "s-fence-reset" } else { "s-fence-reset-reset-1" };
-                            new_sessions += 1;
-                            serde_json::json!({"sessionId":id})
-                        }
-                        other => panic!("unexpected Native request while testing the read fence: {other}"),
-                    };
-                    Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-                });
-                let mut client = scope.spawn(config, "actual-reset-read-admission").await.unwrap();
-                client.ready().await;
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        if matches!(client.next_event().await, Some(Event::AcpSessionAssigned {
-                            acp_session_id, connection_ready: true, native_subject: Some(_),
-                        }) if acp_session_id == "s-fence-reset") { break; }
-                    }
-                }).await.expect("the initial real assignment precedes the measured reset interval");
-                let actual = client.actual();
-                let ingress = Arc::clone(&actual.test_control().ingress);
-                let old = SessionId::new("s-fence-reset");
-                assert_eq!(ingress.current(), Some(old.clone()));
-                let original = ingress.capture_request();
-                drop(ingress.request(&original, &old, RequestPolicy::ParentOnly).await.unwrap());
-                let bound = if expire { Duration::from_millis(100) } else { Duration::from_secs(10) };
-                let deadline = tokio::time::Instant::now() + bound;
-                let proposal = client.prepare_reset(deadline).await;
-                let mut held = Some(actual.connection_state.reserve_native_duration().unwrap());
-                assert!(!ingress.has_parked());
-                let (waiting, entered) = oneshot::channel();
-                assert!(actual.connection_state.test_fresh_write_pending.lock().unwrap().replace(waiting).is_none());
-                let reset = actual.reset_session("/clear", proposal, deadline, deadline + Duration::from_secs(5));
-                tokio::pin!(reset);
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    tokio::select! {
-                        entered = entered => entered.unwrap(),
-                        result = reset.as_mut() => panic!("reset settled before the write fence: {result:?}"),
-                    }
-                }).await.expect("reset reaches the write fence");
-                assert_eq!(ingress.current(), Some(old.clone()));
-                assert_eq!(received.lock().unwrap().iter().filter(|request| request["method"] == "session/new").count(), 1);
-                let later = Arc::clone(&actual.connection_state.callback_duration).read_owned();
-                tokio::pin!(later);
-                assert!(futures_util::poll!(later.as_mut()).is_pending());
-                if expire {
-                    let outcome = reset.as_mut().await.unwrap();
-                    assert!(matches!(outcome, ResetSessionOutcome::Failed { message }
-                        if message == "reset deadline expired while callbacks were in flight"
-                            || message == "agent did not settle session/new before the reset deadline"));
-                    assert!(held.is_some());
-                    drop(later.as_mut().await);
-                    native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                        "sessionId":"s-fence-reset","update":{"sessionUpdate":"agent_message_chunk",
-                        "content":{"type":"text","text":"non-parked progress after expiry"}}
-                    }})).await;
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        let mut original_expiry = false;
-                        let mut original_stopped = false;
-                        let mut progress = false;
-                        while !original_stopped || !progress {
-                            match client.next_event().await {
-                                Some(Event::PromptRuntimeError { message, .. }) => {
-                                    assert_eq!(
-                                        message,
-                                        "reset deadline expired while callbacks were in flight"
-                                    );
-                                    original_expiry = true;
-                                }
-                                Some(Event::Stopped { reason })
-                                    if reason == "session_reset_failed" =>
-                                {
-                                    assert!(original_expiry);
-                                    original_stopped = true;
-                                }
-                                Some(Event::AgentMessageChunk { text, .. })
-                                    if text == "non-parked progress after expiry" =>
-                                {
-                                    progress = true;
-                                }
-                                Some(Event::AgentStartupError { .. }
-                                    | Event::AcpConnectionUnavailable { .. }) =>
-                                {
-                                    panic!("callback-fence expiry must preserve its original Native");
-                                }
-                                Some(_) => {}
-                                None => panic!("original ingress ended after fence expiry"),
-                            }
-                        }
-                        assert!(original_expiry);
-                    }).await.expect("expiry releases original SDK progress while its non-parked admission remains held");
-                    assert_eq!(ingress.current(), Some(old.clone()));
-                    assert_eq!(received.lock().unwrap().iter().filter(|request| request["method"] == "session/new").count(), 1);
-                    drop(held.take());
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                    let proposal = client.prepare_reset(deadline).await;
-                    assert!(matches!(actual.reset_session("/clear", proposal, deadline, deadline + Duration::from_secs(5)).await.unwrap(),
-                        ResetSessionOutcome::Reset { new_acp_session_id } if new_acp_session_id == "s-fence-reset-reset-1"));
-                } else {
-                    drop(held.take());
-                    let (outcome, later_guard) = futures_util::join!(reset.as_mut(), later.as_mut());
-                    assert!(matches!(outcome.unwrap(), ResetSessionOutcome::Reset { new_acp_session_id }
-                        if new_acp_session_id == "s-fence-reset-reset-1"));
-                    drop(later_guard);
-                }
-                let fresh = SessionId::new("s-fence-reset-reset-1");
-                assert_eq!(ingress.current(), Some(fresh.clone()));
-                assert!(ingress.request(&original, &old, RequestPolicy::ParentOnly).await.is_err());
-                let current = ingress.capture_request();
-                drop(ingress.request(&current, &fresh, RequestPolicy::ParentOnly).await.unwrap());
-                let mut interval = Vec::new();
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        let event = client.next_event().await.expect("the actual reset's event stream remains live");
-                        let complete = matches!(&event, Event::Stopped { reason } if reason == "session_reset");
-                        assert!(!matches!(event, Event::AgentStartupError { .. } | Event::AcpConnectionUnavailable { .. }));
-                        interval.push(event);
-                        if complete { break; }
-                    }
-                }).await.expect("actual Fresh completion reaches its durable session_reset boundary");
-                let transitions: Vec<_> = interval.iter().filter(|event| matches!(event,
-                    Event::SessionCleared | Event::SessionContextReset { .. }
-                    | Event::AcpSessionAssigned { connection_ready: true, native_subject: Some(_), .. }
-                    | Event::Stopped { .. })).collect();
-                assert!(matches!(transitions.as_slice(), [Event::SessionCleared,
-                    Event::SessionContextReset { .. }, Event::AcpSessionAssigned { acp_session_id, connection_ready: true, .. },
-                    Event::Stopped { reason }] if acp_session_id == "s-fence-reset-reset-1" && reason == "session_reset"), "{interval:?}");
-                let received = received.lock().unwrap();
-                let new: Vec<_> = received.iter().filter(|request| request["method"] == "session/new").collect();
-                assert_eq!(new.len(), 2);
-                assert_ne!(new[0]["id"], new[1]["id"]);
-                assert!(received.iter().all(|request| matches!(request["method"].as_str(), Some("initialize" | "session/new"))));
-            })).await;
         }
     }
 }

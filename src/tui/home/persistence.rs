@@ -62,8 +62,7 @@ impl HomeView {
     ) -> anyhow::Result<crate::daemon::GroupLocation> {
         anyhow::ensure!(
             self.group_by == crate::session::config::GroupByMode::Group
-                && !crate::session::is_within_archived_section(path)
-                && !crate::session::is_within_trash_section(path),
+                && !crate::session::is_synthetic_project_header(path),
             "This is not a manual namespace group"
         );
         let profile = self
@@ -128,7 +127,8 @@ impl HomeView {
                     let (owner, _) = owners.next()?;
                     return owners.next().is_none().then(|| owner.clone());
                 }
-                crate::session::Item::Suggested { .. } => {}
+                crate::session::Item::Suggested { .. }
+                | crate::session::Item::PluginPage { .. } => {}
             }
         }
         None

@@ -3,6 +3,7 @@
 // `navigate`.
 
 import { focusSessionOfUrl } from "./focusMode";
+import { isIOS, isNativeApp } from "./platform";
 
 export const OPEN_SESSION_EVENT = "aoe-open-session";
 
@@ -18,10 +19,11 @@ export function focusSessionPath(sessionId: string): string {
   return `/session/${encodeURIComponent(sessionId)}?focus=1`;
 }
 
-/** Opens `sessionId` in focus mode in a new window, leaving this one as it is. */
+/** Opens `sessionId` in focus mode in a new window, leaving this one as it is. Without `noopener` the new window
+ *  would copy this one's sessionStorage and clear its plugin sort marker. */
 export function openFocusWindow(sessionId: string): void {
   if (typeof window === "undefined") return;
-  window.open(focusSessionPath(sessionId), "_blank");
+  window.open(focusSessionPath(sessionId), "_blank", "noopener");
 }
 
 /** Opens `sessionId`'s normal session page in a new tab, leaving this one as it is. */
@@ -35,17 +37,26 @@ export function enterFocusWindow(sessionId: string): void {
   replaceDocument(focusSessionPath(sessionId));
 }
 
+/** Neither the phone app's web view nor a browser on iOS (WebKit bug 219102) asks when a `beforeunload` listener objects,
+ *  so ask here. */
+function mayUnload(): boolean {
+  if (!isNativeApp() && !isIOS()) return true;
+  const leaving = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(leaving);
+  return !leaving.defaultPrevented || window.confirm("Discard unsaved changes?");
+}
+
 /** Loads `path` as a new document in place of the current history entry. Unlike a router navigation, this updates
  *  the URL the service worker sees for this window (`Client.url`). */
 export function replaceDocument(path: string): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || !mayUnload()) return;
   window.location.replace(path);
 }
 
-/** Loads the current URL as a new document, for a router navigation the service worker must see (`Client.url`).
- *  `replaceDocument` to that same URL would only scroll to its fragment when it has one. */
+/** Loads the current URL as a new document. `replaceDocument` to that same URL would only scroll to its fragment when
+ *  it has one. */
 export function reloadDocument(): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || !mayUnload()) return;
   window.location.reload();
 }
 
@@ -55,6 +66,11 @@ export function loadedFocusSessionId(): string | null {
   if (typeof window === "undefined") return null;
   const [navigation] = performance.getEntriesByType?.("navigation") ?? [];
   return focusSessionOfUrl(navigation?.name || window.location.href);
+}
+
+export function currentPath(): string {
+  const { pathname, search, hash } = window.location;
+  return pathname + search + hash;
 }
 
 export const NAVIGATE_EVENT = "aoe-navigate";

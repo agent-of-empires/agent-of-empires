@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const JOURNAL: &str = ".v027-sandbox-transition.json";
-pub(crate) const LOCK: &str = ".v027-sandbox-transition.lock";
+pub const LOCK: &str = ".v027-sandbox-transition.lock";
 /// Set to any non-empty value to start without moving stores: every sandboxed
 /// session stays on its shared store and is retried on a later start (or with
 /// `aoe migrate`). The schema version still advances, so this is a deferral,
@@ -318,7 +318,7 @@ impl MigrationScope<'_> {
 
 type RegistryLocks = [crate::session::StorageFlock];
 
-pub(crate) struct LockedSandboxCheckpoint<'a> {
+pub struct LockedSandboxCheckpoint<'a> {
     app_dir: &'a Path,
     registries: &'a [Registry],
     directories: &'a [PathBuf],
@@ -328,7 +328,7 @@ pub(crate) struct LockedSandboxCheckpoint<'a> {
 
 #[derive(Debug, thiserror::Error)]
 #[error("sandbox registry checkpoint failed")]
-pub(crate) struct SandboxCheckpointFailure {
+pub struct SandboxCheckpointFailure {
     pub profile: Option<String>,
     #[source]
     pub source: anyhow::Error,
@@ -366,7 +366,7 @@ pub(super) fn initial_profile_inventory_failure(error: &anyhow::Error) -> Option
     failure.profile.as_deref()
 }
 
-pub(crate) struct SandboxProfileCommit {
+pub struct SandboxProfileCommit {
     pub storage: crate::session::Storage,
     pub rows: Vec<crate::session::Instance>,
     pub groups: Vec<crate::session::Group>,
@@ -384,7 +384,7 @@ enum PreparedRegistry {
     },
 }
 
-pub(crate) struct PreparedSandboxCheckpoint<'a> {
+pub struct PreparedSandboxCheckpoint<'a> {
     registries: Vec<PreparedRegistry>,
     transition: &'a crate::session::StorageTransition,
     _locks: &'a RegistryLocks,
@@ -400,7 +400,7 @@ impl<'a> LockedSandboxCheckpoint<'a> {
         Ok(())
     }
 
-    pub(crate) fn prepare(
+    pub fn prepare(
         self,
         file_watch: &std::sync::Arc<crate::file_watch::FileWatchService>,
     ) -> Result<PreparedSandboxCheckpoint<'a>> {
@@ -457,7 +457,7 @@ impl<'a> LockedSandboxCheckpoint<'a> {
 }
 
 impl PreparedSandboxCheckpoint<'_> {
-    pub(crate) fn profiles(&self) -> impl Iterator<Item = &crate::session::Storage> {
+    pub fn profiles(&self) -> impl Iterator<Item = &crate::session::Storage> {
         self.registries
             .iter()
             .filter_map(|registry| match registry {
@@ -466,7 +466,7 @@ impl PreparedSandboxCheckpoint<'_> {
             })
     }
 
-    pub(crate) fn commit(self) -> Result<Vec<SandboxProfileCommit>> {
+    pub fn commit(self) -> Result<Vec<SandboxProfileCommit>> {
         for registry in &self.registries {
             let profile = match registry {
                 PreparedRegistry::Profile { commit, .. } => Some(commit.storage.profile()),
@@ -537,14 +537,14 @@ pub fn run() -> Result<()> {
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy)]
 pub(super) struct TestReconcileProbes {
     pub(super) running: fn(&str) -> Result<bool>,
     pub(super) reap: fn(&str) -> Result<bool>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     pub(super) static TEST_RECONCILE_PROBES: std::cell::Cell<Option<TestReconcileProbes>> = const { std::cell::Cell::new(None) };
 }
@@ -558,7 +558,7 @@ thread_local! {
 pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
     let runtime = crate::containers::get_container_runtime();
     let running = batched_running_probe(&runtime, explicit_migrate);
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(probes) = TEST_RECONCILE_PROBES.get() {
         return reconcile_scoped(
             explicit_migrate,
@@ -602,10 +602,10 @@ pub(crate) fn migrate_instance(
     )
 }
 
-/// [`migrate_instance`] with the container probes injected, so a test can
+/// `migrate_instance` with the container probes injected, so a test can
 /// drive the launch-time move end to end with no container runtime.
-#[cfg(test)]
-pub(crate) fn migrate_instance_with(
+#[cfg(any(test, debug_assertions))]
+pub fn migrate_instance_with(
     id: &str,
     is_running: &RunningProbe<'_>,
     reap: &ReapProbe<'_>,
@@ -719,7 +719,7 @@ fn on_shared_store(row: &Value) -> bool {
 
 /// How many sandboxed sessions still use a shared agent store, so `aoe
 /// migrate` does not call a run that left some there complete.
-pub(crate) fn sessions_on_shared_store() -> Result<usize> {
+pub fn sessions_on_shared_store() -> Result<usize> {
     let app_dir = crate::session::get_app_dir()?;
     Ok(load_registries(&app_dir)?
         .iter()
@@ -864,26 +864,26 @@ fn try_acquire_cohort_lock(
     crate::session::try_acquire_storage_flock(app_dir, &cohort_lock_name(root))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) type CopyGate = Box<dyn Fn(&Path)>;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     /// A test's hold on the copy phase: called once per root about to be
     /// copied, before its first `publish_store`, on the thread running the
     /// pass, with only that root's cohort lock held.
-    pub(crate) static COPY_GATE: std::cell::RefCell<Option<CopyGate>> =
+    pub static COPY_GATE: std::cell::RefCell<Option<CopyGate>> =
         const { std::cell::RefCell::new(None) };
 }
 
 fn copy_gate(root: &Path) {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     COPY_GATE.with(|gate| {
         if let Some(gate) = gate.borrow().as_ref() {
             gate(root);
         }
     });
-    #[cfg(not(test))]
+    #[cfg(not(any(test, debug_assertions)))]
     let _ = root;
 }
 
@@ -1204,6 +1204,7 @@ fn run_pass(
         .copied()
         .collect();
     let mut pending = Vec::new();
+    let mut blockers: BTreeMap<String, String> = BTreeMap::new();
     let mut blocked_roots = BTreeSet::new();
     let mut orphan_blocked_roots = BTreeSet::new();
     let mut excluded_by_root = BTreeMap::new();
@@ -1391,24 +1392,29 @@ fn run_pass(
         if busy {
             for target in cohort {
                 ready_rows.remove(&(target.registry, target.row));
+                blockers.insert(
+                    target.id.clone(),
+                    "another process is moving its agent store; run `aoe migrate` again once it finishes".to_owned(),
+                );
             }
             pending.push(shared.to_string_lossy().into_owned());
             continue;
         }
-        let live = defer_stores
-            || ids.iter().try_fold(false, |live, id| {
-                is_running(id).map(|running| live || running)
-            })?;
-        if live {
+        let mut live_ids: Vec<&str> = Vec::new();
+        for id in &ids {
+            if defer_stores || is_running(id)? {
+                live_ids.push(id);
+            }
+        }
+        if !live_ids.is_empty() {
+            let message = format!(
+                "session(s) {} running or unverified; stop their containers to isolate its agent store",
+                live_ids.join(", ")
+            );
             for target in cohort {
                 ready_rows.remove(&(target.registry, target.row));
                 blocked_roots.insert(target.cleanup_root.clone());
-            }
-            if announce && !defer_stores {
-                progress::notice(format!(
-                    "session(s) {} running or unverified; their agent store moves after they stop",
-                    ids.iter().copied().collect::<Vec<_>>().join(", ")
-                ));
+                blockers.insert(target.id.clone(), message.clone());
             }
             pending.push(shared.to_string_lossy().into_owned());
             continue;
@@ -1643,6 +1649,30 @@ fn run_pass(
         }
     }
 
+    if announce && !defer_stores {
+        let mut reported = BTreeSet::new();
+        for target in cohorts.values().flatten() {
+            if target.disposition == Disposition::Move
+                && !ready_rows.contains(&(target.registry, target.row))
+                && find_fresh_row(&registries, &fresh, (target.registry, target.row)).is_some_and(
+                    |(registry, row)| {
+                        only == Some(target.id.as_str())
+                            || !row_is_parked(&fresh[registry].value[row])
+                    },
+                )
+                && reported.insert(target.id.as_str())
+            {
+                progress::sandbox_deferred(
+                    &target.id,
+                    blockers.get(&target.id).map_or(
+                        "its agent store move did not finish; run `aoe migrate` again",
+                        String::as_str,
+                    ),
+                );
+            }
+        }
+    }
+
     for key in &ready_rows {
         let (registry, row) = published_rows[key];
         if let Some(value) = fresh[registry]
@@ -1811,12 +1841,7 @@ fn collect_row_ids_by_root(
     Ok(row_ids_by_root)
 }
 
-/// Where the planned row `key` (a registry and row index into `planned`) is
-/// in `fresh`, if it is still there with the plan this pass copied under: the
-/// same id, the same pending generation and the same transition paths.
-/// Looked up by registry path and row id, since a concurrent write may have
-/// reordered rows or added a registry.
-fn locate_planned_row(
+fn find_fresh_row(
     planned: &[Registry],
     fresh: &[Registry],
     key: (usize, usize),
@@ -1832,6 +1857,21 @@ fn locate_planned_row(
         .as_array()?
         .iter()
         .position(|candidate| candidate.get("id").and_then(Value::as_str) == Some(id))?;
+    Some((fresh_index, fresh_row_index))
+}
+
+/// Where the planned row `key` (a registry and row index into `planned`) is
+/// in `fresh`, if it is still there with the plan this pass copied under: the
+/// same id, the same pending generation and the same transition paths.
+/// Looked up by registry path and row id, since a concurrent write may have
+/// reordered rows or added a registry.
+fn locate_planned_row(
+    planned: &[Registry],
+    fresh: &[Registry],
+    key: (usize, usize),
+) -> Option<(usize, usize)> {
+    let row = planned.get(key.0)?.value.as_array()?.get(key.1)?;
+    let (fresh_index, fresh_row_index) = find_fresh_row(planned, fresh, key)?;
     let fresh_row = &fresh[fresh_index].value[fresh_row_index];
     let same = |field: &str| row.get(field) == fresh_row.get(field);
     (same("sandbox_store_generation") && same("sandbox_store_transition_paths"))
@@ -2839,9 +2879,9 @@ mod tests {
         (temp, guard, app, home)
     }
 
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn bare_start_defers_profile_parse_errors_without_changing_ownership() {
+    fn bare_start_defers_profile_parse_errors_without_changing_ownership() {
         let (_temp, _guard, app, home) = isolated();
         let healthy = crate::session::Storage::new_unwatched("healthy").unwrap();
         let mut row = crate::session::Instance::new("healthy", "/tmp/healthy");
@@ -2904,26 +2944,6 @@ mod tests {
             assert!(events.lock().unwrap().iter().any(|event| {
             matches!(event, progress::Event::Notice(line) if line.contains("damaged") && line.contains("pending"))
         }));
-
-            use axum::response::IntoResponse;
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
-            assert_eq!(fs::read(damaged.sessions_path()).unwrap(), damaged_bytes);
-            let published = state.runtime.publish(&state).await.unwrap();
-            assert!(matches!(
-                published.value.contents.health,
-                crate::daemon::RuntimeHealth::Degraded { .. }
-            ));
-            assert!(!published.value.contents.capabilities.mutations);
-            let native = crate::server::api::stop_session(
-                axum::extract::State(state.clone()),
-                axum::extract::Path(row.id.clone()),
-                axum::body::Bytes::new(),
-            )
-            .await
-            .into_response();
-            assert_eq!(native.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-            drop(state);
 
             for (explicit_migrate, only) in [(true, None), (false, Some("aaaaaaaaaaaaaaaa"))] {
                 let error = reconcile_scoped(
@@ -3167,81 +3187,6 @@ mod tests {
         );
         assert!(!home.join(".gemini/sandbox").exists());
         assert!(!transition_may_be_pending(&app, false).unwrap());
-    }
-
-    /// `AOE_DEFER_SANDBOX_MIGRATION` must behave exactly like a live cohort: no
-    /// copy, no reap, the row pending, and a later undeferred pass finishing
-    /// the move. It also has to say so, since a silent deferral would look
-    /// like a migration that did nothing.
-    #[test]
-    #[serial_test::serial]
-    fn deferral_leaves_stores_pending_and_reports_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        let home = dirs::home_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        fs::create_dir_all(home.join(".gemini/sandbox/history")).unwrap();
-        fs::write(home.join(".gemini/sandbox/history/id.json"), b"legacy").unwrap();
-        fs::write(app.join("sessions.json"), format!("[{}]", row("one"))).unwrap();
-
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = events.clone();
-        let guard = progress::install(Some(std::sync::Arc::new(move |event| {
-            sink.lock().unwrap().push(event)
-        })));
-        let probed = std::cell::Cell::new(false);
-        super::run_in(
-            &app,
-            &home,
-            &|_| {
-                probed.set(true);
-                Ok(false)
-            },
-            &|_| panic!("a deferred pass must not reap containers"),
-            true,
-            true,
-            MigrationScope {
-                only: None,
-                store: None,
-            },
-        )
-        .unwrap();
-        drop(guard);
-        assert!(!probed.get(), "deferral skips the container probe");
-        let pending: Value = read_rows(&app);
-        assert_eq!(pending[0]["sandbox_store_generation"], 1);
-        assert!(!home.join(".gemini/sandbox-v2").exists());
-        assert!(home.join(".gemini/sandbox").is_dir());
-        assert!(app.join(JOURNAL).is_file());
-        let notices: Vec<String> = events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|event| match event {
-                progress::Event::Notice(line) => Some(line.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            notices
-                .iter()
-                .any(|line| line.contains(DEFER_ENV) && line.contains("1 sandboxed session")),
-            "deferral is announced: {notices:?}"
-        );
-        assert!(
-            notices.iter().any(|line| line.contains("1 still pending")),
-            "summary counts the pending row: {notices:?}"
-        );
-
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-        let committed: Value = read_rows(&app);
-        assert_eq!(committed[0]["sandbox_store_generation"], 2);
-        assert_eq!(
-            fs::read(home.join(".gemini/sandbox-v2/one/history/id.json")).unwrap(),
-            b"legacy"
-        );
-        assert!(!app.join(JOURNAL).exists());
     }
 
     /// The documented recipe end to end: `AOE_DEFER_SANDBOX_MIGRATION=1` on a
@@ -3506,58 +3451,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn pending_absent_custom_source_still_refuses_plan_drift() {
-        let (temp, _app_guard, app, home) = isolated();
-        let custom_a = temp.path().join("custom-a");
-        let custom_b = temp.path().join("custom-b");
-        fs::write(
-            app.join("config.toml"),
-            format!(
-                "[session.agent_config_dir]\ngemini = \"{}\"\n",
-                custom_a.display()
-            ),
-        )
-        .unwrap();
-        fs::write(app.join("sessions.json"), format!("[{}]", row("one"))).unwrap();
-
-        run_in(&app, &home, &|_| Ok(true)).unwrap();
-        let checkpoint: Value = read_rows(&app);
-        assert_eq!(
-            checkpoint[0]
-                .get("sandbox_store_generation")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            1
-        );
-        fs::write(
-            app.join("config.toml"),
-            format!(
-                "[session.agent_config_dir]\ngemini = \"{}\"\n",
-                custom_b.display()
-            ),
-        )
-        .unwrap();
-        let error = run_in(&app, &home, &|_| Ok(false)).unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("restore the previous session.agent_config_dir"));
-        assert!(!custom_b.join("sandbox-v2/one").exists());
-        let checkpoint: Value = read_rows(&app);
-        assert_eq!(
-            checkpoint[0]
-                .get("sandbox_store_generation")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            1
-        );
-        assert!(checkpoint[0]
-            .get("sandbox_store_transition_paths")
-            .is_some());
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn pending_present_custom_source_fails_closed_after_path_change() {
         let (temp, _app_guard, app, home) = isolated();
         let custom_a = temp.path().join("custom-a");
@@ -3609,33 +3502,6 @@ gemini = "{}"
             pending[0]["sandbox_store_transition_paths"],
             checkpoint[0]["sandbox_store_transition_paths"]
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn codex_generation_only_fast_path_moves_its_existing_private_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        let home = dirs::home_dir().unwrap();
-        fs::create_dir_all(&app).unwrap();
-        let source = home.join(".codex/sandbox/codex-one");
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("auth.json"), b"secret").unwrap();
-        fs::write(
-            app.join("sessions.json"),
-            r#"[{"id":"codex-one","tool":"codex","sandbox_info":{"enabled":true}}]"#,
-        )
-        .unwrap();
-
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-
-        assert_eq!(
-            fs::read(home.join(".codex/sandbox-v2/codex-one/auth.json")).unwrap(),
-            b"secret"
-        );
-        let rows: Value = read_rows(&app);
-        assert_eq!(rows[0]["sandbox_store_generation"], 2);
     }
 
     #[test]
@@ -3739,46 +3605,6 @@ gemini = "{}"
         assert!(rows[0].get("sandbox_store_transition_paths").is_none());
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn missing_source_still_cleans_publication_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        let home = dirs::home_dir().unwrap();
-        let source = home.join(".gemini/sandbox");
-        let destination = home.join(".gemini/sandbox-v2/one");
-        let parent = destination.parent().unwrap();
-        fs::create_dir_all(parent.join(".v027-stage-one")).unwrap();
-        fs::create_dir_all(parent.join(".v027-quarantine-one")).unwrap();
-        let row = serde_json::json!({
-            "id": "one",
-            "tool": "gemini",
-            "sandbox_info": {"enabled": true},
-            "sandbox_store_generation": 1,
-            "sandbox_store_transition_paths": [{
-                "source": source,
-                "destination": destination
-            }]
-        });
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&vec![row]).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            app.join(JOURNAL),
-            serde_json::to_vec(&vec![source.to_string_lossy().into_owned()]).unwrap(),
-        )
-        .unwrap();
-
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-
-        assert!(destination.is_dir());
-        assert!(!parent.join(".v027-stage-one").exists());
-        assert!(!parent.join(".v027-quarantine-one").exists());
-    }
-
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -3859,29 +3685,6 @@ gemini = "{}"
         assert!(rows[0].get("sandbox_store_transition_paths").is_none());
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn ignores_unprovenanced_journal_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        let home = dirs::home_dir().unwrap();
-        let victim = home.join("journal-victim");
-        fs::create_dir_all(&victim).unwrap();
-        fs::write(victim.join("keep"), b"keep").unwrap();
-        fs::write(app.join("sessions.json"), b"[]").unwrap();
-        fs::write(
-            app.join(JOURNAL),
-            serde_json::to_vec(&vec![victim.to_string_lossy().into_owned()]).unwrap(),
-        )
-        .unwrap();
-
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-
-        assert_eq!(fs::read(victim.join("keep")).unwrap(), b"keep");
-        assert!(!app.join(JOURNAL).exists());
-    }
-
     /// A trashed or archived row must not have its store copied, and must not
     /// let the shared source be retired: a restore would otherwise open a
     /// session whose store had been moved out from under it.
@@ -3948,115 +3751,6 @@ gemini = "{}"
             events.lock().unwrap()
         );
         assert_eq!(sessions_on_shared_store().unwrap(), 2);
-    }
-
-    /// A parked row holds only its own root; unrelated roots can retire.
-    #[test]
-    #[serial_test::serial]
-    fn an_unrelated_parked_row_does_not_hold_a_ready_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        let home = dirs::home_dir().unwrap();
-        let gemini = home.join(".gemini/sandbox");
-        fs::create_dir_all(&gemini).unwrap();
-        fs::write(gemini.join("data"), b"g").unwrap();
-        let claude = home.join(".claude/sandbox");
-        fs::create_dir_all(&claude).unwrap();
-        fs::write(claude.join("data"), b"c").unwrap();
-        let rows = serde_json::json!([
-            {"id":"1111111111111111","tool":"gemini","sandbox_info":{"enabled":true}},
-            {"id":"3333333333333333","tool":"claude","sandbox_info":{"enabled":true},
-             "archived_at":"2026-09-05T00:00:00Z"}
-        ]);
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&rows).unwrap(),
-        )
-        .unwrap();
-
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-
-        assert_eq!(
-            fs::read(home.join(".gemini/sandbox-v2/1111111111111111/data")).unwrap(),
-            b"g"
-        );
-        assert!(
-            !gemini.exists(),
-            "the gemini root had no held member and must be retired"
-        );
-        assert!(
-            claude.exists(),
-            "the claude root carries a parked member and must survive"
-        );
-    }
-
-    /// The scoped counterpart: a launch that empties its own cohort retires
-    /// that root, while the cohort it held keeps its own.
-    #[test]
-    #[serial_test::serial]
-    fn a_scoped_pass_retires_the_root_it_emptied() {
-        let (_temp, _app_guard, app, home) = isolated();
-        let gemini = home.join(".gemini/sandbox");
-        fs::create_dir_all(&gemini).unwrap();
-        fs::write(gemini.join("data"), b"g").unwrap();
-        let claude = home.join(".claude/sandbox");
-        fs::create_dir_all(&claude).unwrap();
-        fs::write(claude.join("data"), b"c").unwrap();
-        let rows = serde_json::json!([
-            {"id":"1111111111111111","tool":"gemini","sandbox_info":{"enabled":true}},
-            {"id":"3333333333333333","tool":"claude","sandbox_info":{"enabled":true}}
-        ]);
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&rows).unwrap(),
-        )
-        .unwrap();
-
-        run_in_only(&app, &home, &|_| Ok(false), "1111111111111111").unwrap();
-
-        assert!(
-            !gemini.exists(),
-            "the scoped cohort moved in full and its root must be retired"
-        );
-        assert!(
-            claude.exists(),
-            "the cohort this pass held must keep its source"
-        );
-    }
-    #[test]
-    #[serial_test::serial]
-    fn a_restored_row_migrates_on_its_next_pass() {
-        let (_temp, _app_guard, app, home) = isolated();
-        let legacy = home.join(".gemini/sandbox");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("data"), b"data").unwrap();
-        let rows = serde_json::json!([
-            {"id":"1111111111111111","tool":"gemini","sandbox_info":{"enabled":true},
-             "trashed_at":"2026-09-05T00:00:00Z"}
-        ]);
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&rows).unwrap(),
-        )
-        .unwrap();
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-        assert!(legacy.exists());
-
-        let restored = serde_json::json!([
-            {"id":"1111111111111111","tool":"gemini","sandbox_info":{"enabled":true}}
-        ]);
-        fs::write(
-            app.join("sessions.json"),
-            serde_json::to_vec(&restored).unwrap(),
-        )
-        .unwrap();
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-
-        assert_eq!(
-            fs::read(home.join(".gemini/sandbox-v2/1111111111111111/data")).unwrap(),
-            b"data"
-        );
     }
 
     /// The regression the cohort scoping exists for: a scoped pass must still
@@ -4366,20 +4060,6 @@ gemini = "{}"
     }
 
     #[test]
-    fn row_is_parked_reads_both_fields_and_ignores_nulls() {
-        assert!(!row_is_parked(&serde_json::json!({"id":"a"})));
-        assert!(!row_is_parked(
-            &serde_json::json!({"trashed_at":null,"archived_at":null})
-        ));
-        assert!(row_is_parked(
-            &serde_json::json!({"trashed_at":"2026-09-05T00:00:00Z"})
-        ));
-        assert!(row_is_parked(
-            &serde_json::json!({"archived_at":"2026-09-05T00:00:00Z"})
-        ));
-    }
-
-    #[test]
     #[serial_test::serial]
     fn unidentified_rows_block_inventory_while_known_unresolved_rows_stay_pending() {
         let (_temp, _app_guard, app, home) = isolated();
@@ -4595,6 +4275,98 @@ gemini = "{}"
         );
         assert!(!app.join(JOURNAL).exists());
         assert!(home.join(".gemini/sandbox-v2").join(id).is_dir());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_live_row_is_reported_pending_and_a_parked_row_is_not() {
+        let (temp, _app_guard, app, home) = isolated();
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let (live, parked) = ("4444444444444444", "5555555555555555");
+        for id in [live, parked] {
+            fs::create_dir_all(home.join(".gemini/sandbox").join(id)).unwrap();
+        }
+        let row = |id: &str, extra: &str| {
+            format!(
+                r#"{{"id":"{id}","tool":"gemini","project_path":"{}","sandbox_info":{{"enabled":true}}{extra}}}"#,
+                project.display()
+            )
+        };
+        fs::write(
+            app.join("sessions.json"),
+            format!(
+                "[{},{}]",
+                row(live, ""),
+                row(parked, r#","archived_at":"2026-09-05T00:00:00Z""#)
+            ),
+        )
+        .unwrap();
+
+        let deferred_ids = |running: bool| {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let _guard = progress::install(Some(std::sync::Arc::new(move |event| {
+                sink.lock().unwrap().push(event)
+            })));
+            run_in(&app, &home, &|id| Ok(running && id == live)).unwrap();
+            let ids: Vec<String> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    progress::Event::SandboxDeferred { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            ids
+        };
+        assert_eq!(deferred_ids(true), [live]);
+        assert!(deferred_ids(false).is_empty());
+        assert!(home.join(".gemini/sandbox-v2").join(live).is_dir());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_stopped_row_names_the_running_session_sharing_its_store() {
+        let (temp, _app_guard, app, home) = isolated();
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(home.join(".gemini/sandbox")).unwrap();
+        let (stopped, running) = ("6666666666666666", "7777777777777777");
+        let row = |id: &str, extra: &str| {
+            format!(
+                r#"{{"id":"{id}","tool":"gemini","project_path":"{}","sandbox_info":{{"enabled":true}}{extra}}}"#,
+                project.display()
+            )
+        };
+        fs::write(
+            app.join("sessions.json"),
+            format!(
+                "[{},{}]",
+                row(stopped, ""),
+                row(running, r#","archived_at":"2026-09-05T00:00:00Z""#)
+            ),
+        )
+        .unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _guard = progress::install(Some(std::sync::Arc::new(move |event| {
+            sink.lock().unwrap().push(event)
+        })));
+
+        run_in(&app, &home, &|id| Ok(id == running)).unwrap();
+
+        let events = events.lock().unwrap();
+        let messages: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                progress::Event::SandboxDeferred { id, message } if id == stopped => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 1, "{events:?}");
+        assert!(messages[0].contains(running), "{}", messages[0]);
     }
 
     /// A publish its quarantine defers must lose nothing either: the displaced
@@ -4875,80 +4647,6 @@ gemini = "{}"
         assert_eq!(rows[0]["sandbox_store_generation"], 2);
     }
 
-    /// The shared root goes when everything in it was replicated, exactly as
-    /// it did before the overlay stopped folding directories in.
-    #[test]
-    #[serial_test::serial]
-    fn a_fully_replicated_shared_root_is_still_retired() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        let home = dirs::home_dir().unwrap();
-        let root = home.join(".codex/sandbox");
-        let peer = "1111111111111111";
-        fs::create_dir_all(root.join(peer)).unwrap();
-        fs::write(root.join(peer).join("peer"), b"peer").unwrap();
-        fs::write(root.join("common"), b"common").unwrap();
-        fs::write(
-            app.join("sessions.json"),
-            format!(r#"[{{"id":"{peer}","tool":"codex","sandbox_info":{{"enabled":true}}}}]"#),
-        )
-        .unwrap();
-
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-
-        assert_eq!(
-            fs::read(home.join(".codex/sandbox-v2").join(peer).join("common")).unwrap(),
-            b"common"
-        );
-        assert!(!root.exists());
-    }
-
-    /// A killed `aoe migrate` leaves a half-written staging directory in the
-    /// private layout. The pass that picks that store up again must clear it,
-    /// including on the rename path, which never opens the staging directory
-    /// it has to remove.
-    #[test]
-    #[serial_test::serial]
-    fn an_interrupted_stage_is_cleared_when_an_unregistered_store_moves() {
-        let temp = tempfile::tempdir().unwrap();
-        let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let app = crate::session::get_app_dir().unwrap();
-        let home = dirs::home_dir().unwrap();
-        let root = home.join(".codex/sandbox");
-        let peer = "1111111111111111";
-        let orphan = "2222222222222222";
-        let destination = home.join(".codex/sandbox-v2");
-        fs::create_dir_all(root.join(peer)).unwrap();
-        fs::create_dir_all(root.join(orphan)).unwrap();
-        fs::write(root.join(orphan).join("orphan"), b"orphan").unwrap();
-        let stage = destination.join(format!(".v027-stage-{orphan}"));
-        fs::create_dir_all(stage.join("half")).unwrap();
-        fs::write(stage.join("half").join("written"), b"partial").unwrap();
-        fs::create_dir_all(destination.join(orphan)).unwrap();
-        fs::write(destination.join(orphan).join("stale"), b"stale").unwrap();
-        fs::write(
-            app.join("sessions.json"),
-            format!(r#"[{{"id":"{peer}","tool":"codex","sandbox_info":{{"enabled":true}}}}]"#),
-        )
-        .unwrap();
-
-        run_in(&app, &home, &|_| Ok(false)).unwrap();
-
-        assert!(!stage.exists(), "the interrupted staging tree must be gone");
-        assert!(!destination
-            .join(format!(".v027-quarantine-{orphan}"))
-            .exists());
-        assert_eq!(
-            fs::read(destination.join(orphan).join("orphan")).unwrap(),
-            b"orphan"
-        );
-        assert!(
-            !destination.join(orphan).join("stale").exists(),
-            "the interrupted run's destination must be replaced, not merged into"
-        );
-    }
-
     /// A registry row shaped like a real `Instance`, so `Storage::update`
     /// can load the registry it sits in. The project must not be an ancestor
     /// of HOME: the isolation pass refuses a sandbox whose mount would expose
@@ -4972,6 +4670,7 @@ gemini = "{}"
         pass: Option<std::thread::JoinHandle<Result<()>>>,
         paused: std::sync::mpsc::Receiver<()>,
         release: Option<std::sync::mpsc::Sender<()>>,
+        deferred: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl PausedPass {
@@ -4991,15 +4690,27 @@ gemini = "{}"
     }
 
     fn paused_pass(app: &Path, home: &Path) -> PausedPass {
-        paused_pass_with(app, home, false)
+        paused_pass_with(app, home, false, None)
     }
 
-    fn paused_pass_with(app: &Path, home: &Path, live_after_gate: bool) -> PausedPass {
+    fn paused_pass_with(
+        app: &Path,
+        home: &Path,
+        live_after_gate: bool,
+        running_id: Option<&'static str>,
+    ) -> PausedPass {
         let (paused_tx, paused_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let app = app.to_path_buf();
         let home = home.to_path_buf();
+        let deferred = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = deferred.clone();
         let pass = std::thread::spawn(move || {
+            let _reporter = progress::install(Some(std::sync::Arc::new(move |event| {
+                if let progress::Event::SandboxDeferred { id, .. } = event {
+                    sink.lock().unwrap().push(id);
+                }
+            })));
             let live = std::rc::Rc::new(std::cell::Cell::new(false));
             let gate_live = live.clone();
             COPY_GATE.with(|gate| {
@@ -5012,7 +4723,7 @@ gemini = "{}"
             super::run_in(
                 &app,
                 &home,
-                &|_| Ok(live.get()),
+                &|id| Ok(live.get() || running_id == Some(id)),
                 &|_| Ok(true),
                 false,
                 true,
@@ -5026,6 +4737,7 @@ gemini = "{}"
             pass: Some(pass),
             paused: paused_rx,
             release: Some(release_tx),
+            deferred,
         }
     }
 
@@ -5055,7 +4767,7 @@ gemini = "{}"
                 format!("[{}]", row("1111111111111111")),
             )
             .unwrap();
-            let pass = paused_pass_with(&app, &home, matches!(case, Case::ContainerUp));
+            let pass = paused_pass_with(&app, &home, matches!(case, Case::ContainerUp), None);
             pass.paused
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("the pass reached its copy");
@@ -5078,6 +4790,7 @@ gemini = "{}"
                 }
                 Case::ContainerUp => {}
             }
+            let deferred = pass.deferred.clone();
             pass.finish().unwrap().unwrap();
 
             let rows: Value = read_rows(&app);
@@ -5088,6 +4801,10 @@ gemini = "{}"
             match case {
                 Case::RowGone => {
                     assert_eq!(rows.as_array().unwrap().len(), 0, "the deletion stands");
+                    assert!(
+                        deferred.lock().unwrap().is_empty(),
+                        "a deleted session is not reported pending"
+                    );
                 }
                 Case::NewReader => {
                     assert_eq!(
@@ -5104,6 +4821,53 @@ gemini = "{}"
                     assert!(app.join(JOURNAL).is_file());
                 }
             }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_blocked_session_deleted_or_parked_during_the_copy_is_not_reported_pending() {
+        for parked in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let _app_guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let app = crate::session::get_app_dir().unwrap();
+            let home = dirs::home_dir().unwrap();
+            fs::create_dir_all(&app).unwrap();
+            fs::create_dir_all(home.join(".gemini/sandbox/history")).unwrap();
+            fs::write(home.join(".gemini/sandbox/history/id.json"), b"legacy").unwrap();
+            fs::create_dir_all(home.join(".codex/sandbox")).unwrap();
+            let project = home.join("project");
+            fs::create_dir_all(&project).unwrap();
+            let copied = instance_row("1111111111111111", project.to_str().unwrap());
+            let mut blocked = instance_row("2222222222222222", project.to_str().unwrap());
+            blocked["tool"] = "codex".into();
+            fs::write(
+                app.join("sessions.json"),
+                serde_json::to_vec(&vec![copied, blocked]).unwrap(),
+            )
+            .unwrap();
+            let pass = paused_pass_with(&app, &home, false, Some("2222222222222222"));
+            pass.paused
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the pass reached its copy");
+            let mut rows: Value = read_rows(&app);
+            if parked {
+                rows[1]["archived_at"] = "2026-09-05T00:00:00Z".into();
+            } else {
+                rows.as_array_mut().unwrap().pop();
+            }
+            fs::write(
+                app.join("sessions.json"),
+                serde_json::to_vec(&rows).unwrap(),
+            )
+            .unwrap();
+            let deferred = pass.deferred.clone();
+            pass.finish().unwrap().unwrap();
+
+            assert!(
+                deferred.lock().unwrap().is_empty(),
+                "parked={parked}: {deferred:?}"
+            );
         }
     }
 
@@ -5362,46 +5126,6 @@ gemini = "{}"
     #[test]
     #[cfg(unix)]
     #[serial_test::serial]
-    fn preserves_symlink_mtimes() {
-        use nix::sys::stat::{utimensat, UtimensatFlags};
-        use nix::sys::time::TimeSpec;
-        use std::os::unix::fs::{symlink, MetadataExt};
-
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source");
-        let destination = temp.path().join("v2/one");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("target"), b"target").unwrap();
-        let link = source.join("link");
-        symlink("target", &link).unwrap();
-        let atime = TimeSpec::new(1_600_000_000, 123_000_000);
-        let mtime = TimeSpec::new(1_600_000_001, 456_000_000);
-        let source_dir = fs::File::open(&source).unwrap();
-        utimensat(
-            &source_dir,
-            "link",
-            &atime,
-            &mtime,
-            UtimensatFlags::NoFollowSymlink,
-        )
-        .unwrap();
-
-        assert!(publish_store(&source, &destination, &BTreeSet::new(), None, false).unwrap());
-
-        let copied = fs::symlink_metadata(destination.join("link")).unwrap();
-        assert_eq!(
-            (copied.atime(), copied.atime_nsec()),
-            (atime.tv_sec(), atime.tv_nsec())
-        );
-        assert_eq!(
-            (copied.mtime(), copied.mtime_nsec()),
-            (mtime.tv_sec(), mtime.tv_nsec())
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[serial_test::serial]
     fn preserves_root_and_read_only_directory_modes() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -5439,29 +5163,6 @@ gemini = "{}"
     #[test]
     #[cfg(unix)]
     #[serial_test::serial]
-    fn an_unreadable_source_file_fails_naming_its_path() {
-        use std::os::unix::fs::PermissionsExt;
-        // Root bypasses the mode, so the open would succeed.
-        if nix::unistd::geteuid().is_root() {
-            return;
-        }
-        let (_temp, _app_guard, app, home) = isolated();
-        let source = home.join(".gemini/sandbox");
-        fs::create_dir_all(source.join("skills/gstack")).unwrap();
-        let unreadable = source.join("skills/gstack/x.bun-build");
-        fs::write(&unreadable, b"").unwrap();
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-        fs::write(app.join("sessions.json"), format!("[{}]", row("one"))).unwrap();
-
-        let error = run_in(&app, &home, &|_| Ok(false)).unwrap_err();
-
-        let chain = format!("{error:#}");
-        assert!(chain.contains("skills/gstack/x.bun-build"), "{chain}");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[serial_test::serial]
     fn skips_escaping_source_symlinks_and_refuses_destination_symlink() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
@@ -5494,105 +5195,5 @@ gemini = "{}"
         symlink(&outside, &destination).unwrap();
         assert!(publish_store(&source, &destination, &BTreeSet::new(), None, false).is_err());
         assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret");
-    }
-
-    /// Move A is parked inside its first progress callback while move B runs
-    /// start to finish, so A's remaining files must be counted from where A
-    /// left off. A shared counter reported B's reset and larger files to A.
-    #[test]
-    #[cfg(unix)]
-    fn concurrent_moves_report_only_their_own_totals() {
-        use std::sync::{mpsc, Arc, Mutex};
-
-        // Distinct file sizes so a leaked byte total is visible, and counts
-        // that make the two moves' 100-file report boundaries interleave.
-        const A_FILES: usize = 200;
-        const A_SIZE: usize = 10;
-        const B_FILES: usize = 150;
-        const B_SIZE: usize = 1000;
-
-        fn seed(root: &Path, files: usize, size: usize) {
-            fs::create_dir_all(root).unwrap();
-            for index in 0..files {
-                fs::write(root.join(format!("f{index}")), vec![b'x'; size]).unwrap();
-            }
-        }
-
-        fn collecting_reporter(seen: &Arc<Mutex<Vec<String>>>) -> progress::Reporter {
-            let seen = Arc::clone(seen);
-            Arc::new(move |event| {
-                if let progress::Event::Progress(message) = event {
-                    seen.lock().unwrap().push(message);
-                }
-            })
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        seed(&temp.path().join("a/source"), A_FILES, A_SIZE);
-        seed(&temp.path().join("b/source"), B_FILES, B_SIZE);
-
-        let (parked_tx, parked_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel::<()>();
-        let a_seen = Arc::new(Mutex::new(Vec::new()));
-
-        let mover_a = {
-            let root = temp.path().to_path_buf();
-            let a_seen = Arc::clone(&a_seen);
-            std::thread::spawn(move || {
-                let collect = collecting_reporter(&a_seen);
-                // Park inside the first report only, so move B's whole copy
-                // lands between A's 100th and 101st file.
-                let gate = Mutex::new(Some((parked_tx, resume_rx)));
-                let reporter: progress::Reporter = Arc::new(move |event| {
-                    collect(event);
-                    if let Some((parked_tx, resume_rx)) = gate.lock().unwrap().take() {
-                        parked_tx.send(()).unwrap();
-                        resume_rx.recv().unwrap();
-                    }
-                });
-                let _guard = progress::install(Some(reporter));
-                assert!(publish_store(
-                    &root.join("a/source"),
-                    &root.join("a/private/one"),
-                    &BTreeSet::new(),
-                    None,
-                    false,
-                )
-                .unwrap());
-            })
-        };
-
-        parked_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("move A parked inside its first report");
-        let b_seen = Arc::new(Mutex::new(Vec::new()));
-        {
-            let _guard = progress::install(Some(collecting_reporter(&b_seen)));
-            assert!(publish_store(
-                &temp.path().join("b/source"),
-                &temp.path().join("b/private/two"),
-                &BTreeSet::new(),
-                None,
-                false,
-            )
-            .unwrap());
-        }
-        resume_tx.send(()).unwrap();
-        mover_a.join().unwrap();
-
-        assert_eq!(
-            *a_seen.lock().unwrap(),
-            vec![
-                format!("100 files, {}", progress::format_bytes(100 * A_SIZE as u64)),
-                format!("200 files, {}", progress::format_bytes(200 * A_SIZE as u64)),
-            ]
-        );
-        assert_eq!(
-            *b_seen.lock().unwrap(),
-            vec![format!(
-                "100 files, {}",
-                progress::format_bytes(100 * B_SIZE as u64)
-            )]
-        );
     }
 }

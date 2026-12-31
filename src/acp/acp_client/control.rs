@@ -44,9 +44,9 @@ impl Drop for ShutdownControlOnDrop {
 /// The runner owns the handshake and the turn. `PromptStarted` binds the local
 /// waiter to the runner's request id, and only that id's completion resolves
 /// it; before any local prompt, a waiterless completion ends an adopted turn.
-pub(super) struct DaemonControlClient {
-    pub(super) ingress: Arc<SessionIngress>,
-    pub(super) connection_state: Arc<ConnectionState>,
+pub struct DaemonControlClient {
+    pub ingress: Arc<SessionIngress>,
+    pub connection_state: Arc<ConnectionState>,
     pub(super) projection: Arc<crate::acp::event_sender::ProjectionState>,
     establishment_context: Arc<
         std::sync::Mutex<(
@@ -56,27 +56,26 @@ pub(super) struct DaemonControlClient {
     >,
     application: Arc<std::sync::Mutex<Option<ApplicationSlot>>>,
     write: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
-    handshake_rx: Mutex<mpsc::Receiver<ControlBody>>,
+    pub handshake_rx: Mutex<mpsc::Receiver<ControlBody>>,
     native_cache: Arc<AtomicBool>,
     native_ready: Arc<AtomicBool>,
-    pub(super) completion: Arc<std::sync::Mutex<PromptCompletion>>,
+    pub completion: Arc<std::sync::Mutex<PromptCompletion>>,
     /// Released waiters whose `PromptStarted` has not arrived. The runner
     /// starts prompts in order, so the next that many starts belong to them.
     /// Only touched under the `completion` lock.
-    abandoned_starts: Arc<AtomicUsize>,
+    pub abandoned_starts: Arc<AtomicUsize>,
     /// Outcomes awaiting their ordered [`PromptCompletedMarker`].
-    settled: Arc<std::sync::Mutex<Option<LocalOutcome>>>,
+    pub settled: Arc<std::sync::Mutex<Option<LocalOutcome>>>,
     raw_fd: RawFd,
     peer_identity: crate::acp::runner_lifecycle::RunnerIdentity,
-    peer_process: crate::process::CapturedProcess,
+    pub peer_process: crate::process::CapturedProcess,
     correlation: Arc<std::sync::Mutex<ShimCorrelation>>,
     reverse_changed: Arc<tokio::sync::Notify>,
     closed_locally: Arc<AtomicBool>,
     loss: Arc<std::sync::OnceLock<(Option<std::io::ErrorKind>, bool)>>,
+    prompt_in_flight: Arc<AtomicBool>,
     /// The agent sent a valid proxy hello on this connection.
     proxied: Arc<AtomicBool>,
-    #[cfg(test)]
-    disconnected: tokio_util::sync::CancellationToken,
 }
 
 struct ApplicationSlot {
@@ -137,29 +136,31 @@ impl Drop for EstablishmentApplication {
     }
 }
 
-struct LocalOutcome {
-    prompt_req_id: i64,
-    correlation: Option<crate::acp::establishment::NativeOperationCorrelation>,
+pub struct LocalOutcome {
+    pub prompt_req_id: i64,
+    pub correlation: Option<crate::acp::establishment::NativeOperationCorrelation>,
     tx: oneshot::Sender<ControlPromptResult>,
-    result: ControlPromptResult,
+    pub result: ControlPromptResult,
 }
-/// The runner side ended a channel this daemon did not close. The runner may
-/// still be alive and attachable.
+/// An unexpected transport end. The runner may still be alive and attachable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ControlLoss {
-    /// `None` for a clean EOF.
-    pub(crate) io_error: Option<std::io::ErrorKind>,
-    pub(crate) turn_in_flight: bool,
+pub struct ControlLoss {
+    /// `None` when no socket I/O error was observed.
+    pub io_error: Option<std::io::ErrorKind>,
+    pub turn_in_flight: bool,
     /// A proxied agent was behind the channel, so its loss is the proxy's.
     /// Read from the validated hello when the loss is read, never at EOF,
     /// which can beat the hello's handoff.
-    pub(crate) proxied: bool,
+    pub proxied: bool,
+    /// A typed sign-in report qualified for publication with this loss.
+    pub(crate) sign_in_reported: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct ControlLossHandle {
     loss: Arc<std::sync::OnceLock<(Option<std::io::ErrorKind>, bool)>>,
     proxied: Arc<AtomicBool>,
+    connection_state: Arc<ConnectionState>,
 }
 
 impl ControlLossHandle {
@@ -173,12 +174,13 @@ impl ControlLossHandle {
             io_error,
             turn_in_flight,
             proxied: self.proxied(),
+            sign_in_reported: self.connection_state.proxy_sign_in_reported(),
         })
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum ControlPromptResult {
+pub enum ControlPromptResult {
     Outcome {
         outcome: control_protocol::PromptOutcome,
         evidence: Option<Box<control_protocol::NativePromptCompletionEvidence>>,
@@ -220,7 +222,7 @@ struct CompletionMarkerLine<'a> {
     params: &'a PromptCompletedMarker,
 }
 
-pub(super) enum PromptCompletion {
+pub enum PromptCompletion {
     Adopted(Option<control_protocol::NativePromptHead>),
     Pending {
         // `None` until `PromptStarted`, so retained history read during send
@@ -340,22 +342,22 @@ fn release_settled(settled: &std::sync::Mutex<Option<LocalOutcome>>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TestRelayStage {
+pub enum TestRelayStage {
     Prepared,
     Relayed,
     Failed,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Debug)]
-pub(super) struct TestRelayObservation {
-    pub(super) stage: TestRelayStage,
-    pub(super) payload: serde_json::Value,
+pub struct TestRelayObservation {
+    pub stage: TestRelayStage,
+    pub payload: serde_json::Value,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn observe_test_relay<T: serde::Serialize + ?Sized>(
     state: &ConnectionState,
     value: &T,
@@ -375,6 +377,9 @@ fn settle_unreachable_sdk_route(
     cause: AcpConnectionCause,
 ) {
     state.observe(source, cause);
+    if let Some(control) = state.control.get().and_then(std::sync::Weak::upgrade) {
+        control.record_sdk_route_loss();
+    }
     release_settled(settled);
     state.mark_ordered_loss();
 }
@@ -386,10 +391,10 @@ async fn shim_write_line_releasing<T: serde::Serialize + ?Sized>(
     settled: &std::sync::Mutex<Option<LocalOutcome>>,
     state: &ConnectionState,
 ) -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     observe_test_relay(state, value, TestRelayStage::Prepared);
     if shim_write_line(duplex, value).await {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         observe_test_relay(state, value, TestRelayStage::Relayed);
         return true;
     }
@@ -399,7 +404,7 @@ async fn shim_write_line_releasing<T: serde::Serialize + ?Sized>(
         AcpConnectionSource::Control,
         AcpConnectionCause::ForwardPumpEnded,
     );
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     observe_test_relay(state, value, TestRelayStage::Failed);
     false
 }
@@ -696,6 +701,22 @@ impl DaemonControlClient {
             .map(|slot| (slot.attempt, slot.context))
     }
 
+    fn record_sdk_route_loss(&self) {
+        use crate::acp::state::AcpConnectionPhase;
+
+        if !self.closed_locally.load(AtomicOrdering::Acquire)
+            && !self.connection_state.is_stopping()
+            && !self.connection_state.driver_finished()
+            && self.connection_state.loss().is_some_and(|loss| {
+                loss.phase == AcpConnectionPhase::Established
+                    && loss.source != AcpConnectionSource::Native
+            })
+        {
+            let in_flight = self.prompt_in_flight.load(AtomicOrdering::Acquire);
+            let _ = self.loss.set((None, in_flight));
+        }
+    }
+
     pub(super) fn close_sdk_route(&self, source: AcpConnectionSource, cause: AcpConnectionCause) {
         // Only an already-correlated outcome may precede the ordered loss wakeup.
         settle_unreachable_sdk_route(&self.settled, &self.connection_state, source, cause);
@@ -717,6 +738,7 @@ impl DaemonControlClient {
         ControlLossHandle {
             loss: Arc::clone(&self.loss),
             proxied: Arc::clone(&self.proxied),
+            connection_state: Arc::clone(&self.connection_state),
         }
     }
 
@@ -732,7 +754,7 @@ impl DaemonControlClient {
             AcpError::Protocol("request exceeds runner control capacity".into())
         })?;
         let result = self.send_encoded(&wire, cached_management, None).await;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if result.is_ok() {
             if let Some(observer) = self
                 .connection_state
@@ -872,7 +894,7 @@ impl DaemonControlClient {
         self.native_ready.load(AtomicOrdering::Acquire) && self.connection_state.loss().is_none()
     }
 
-    pub(super) fn peer_identity(&self) -> crate::acp::runner_lifecycle::RunnerIdentity {
+    pub fn peer_identity(&self) -> crate::acp::runner_lifecycle::RunnerIdentity {
         self.peer_identity
     }
 
@@ -892,7 +914,7 @@ impl DaemonControlClient {
 
     /// A `HandshakeFailed` reconstructs the agent's own error, as direct stdio
     /// would.
-    pub(super) async fn initialize(
+    pub async fn initialize(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, agent_client_protocol::Error> {
@@ -1033,7 +1055,7 @@ impl DaemonControlClient {
         }
     }
 
-    pub(super) async fn session_replayed(&self) -> bool {
+    pub async fn session_replayed(&self) -> bool {
         self.projection.wait_wire().await
     }
 
@@ -1042,7 +1064,7 @@ impl DaemonControlClient {
             .close_wire(marker.attempt_id, marker.closure, marker.delivery);
     }
 
-    pub(super) fn deliver_prompt_completion(&self, marker: PromptCompletedMarker) {
+    pub fn deliver_prompt_completion(&self, marker: PromptCompletedMarker) {
         let mut settled = self.settled.lock().expect("settled mutex poisoned");
         if settled.as_ref().is_some_and(|outcome| {
             marker.prompt_req_id == Some(outcome.prompt_req_id)
@@ -1072,22 +1094,9 @@ impl DaemonControlClient {
         }
     }
 
-    /// Drop a local waiter the daemon abandons before the runner completes the
-    /// turn, so the next local prompt is not refused as a duplicate. The
-    /// runner's late `PromptCompleted` for the abandoned id is then ignored.
-    pub(super) fn release_local_prompt(&self) {
-        let mut completion = self.completion.lock().expect("completion mutex poisoned");
-        if let PromptCompletion::Pending { prompt_req_id, .. } = &*completion {
-            if prompt_req_id.is_none() {
-                self.abandoned_starts.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-            *completion = PromptCompletion::LocalIdle;
-        }
-    }
-
     /// Registers the completion waiter before sending the `Prompt` frame. A
     /// waiter already pending is refused locally, without a frame.
-    pub(super) async fn prompt(
+    pub async fn prompt(
         &self,
         request: serde_json::Value,
         scope: crate::acp::establishment::NativeRequestScope,
@@ -1126,7 +1135,7 @@ impl DaemonControlClient {
         Ok(rx)
     }
 
-    pub(super) async fn cancel(
+    pub async fn cancel(
         &self,
         scope: crate::acp::establishment::NativeRequestScope,
     ) -> Result<(), AcpError> {
@@ -1325,7 +1334,17 @@ pub(super) async fn connect_runner_control(
                 warn!(target: "acp.protocol", frame_kind = ?std::mem::discriminant(&frame), "runner sent a non-Hello frame before admission");
                 return Err(unconfirmed());
             }
-            Ok(None) => return Err(unconfirmed()),
+            Ok(None) => return Err(AcpError::AttachInterrupted),
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    )
+                }) =>
+            {
+                return Err(AcpError::AttachInterrupted);
+            }
             Err(error) => {
                 warn!(target: "acp.protocol", ?error, "runner Hello decoding failed");
                 return Err(unconfirmed());
@@ -1340,7 +1359,16 @@ pub(super) async fn connect_runner_control(
         .await
         .map_err(|error| {
             warn!(target: "acp.protocol", ?error, "runner Attach write failed");
-            unconfirmed()
+            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                )
+            }) {
+                AcpError::AttachInterrupted
+            } else {
+                unconfirmed()
+            }
         })?;
         Ok((
             read_half,
@@ -1353,7 +1381,7 @@ pub(super) async fn connect_runner_control(
     let (mut read_half, write_half, peer_process, prompt_head, mut native_autonomous) =
         tokio::time::timeout(bound, dial)
             .await
-            .map_err(|_| unconfirmed())??;
+            .map_err(|_| AcpError::AttachTimedOut)??;
 
     info!(
         target: "acp.protocol",
@@ -1389,7 +1417,7 @@ pub(super) async fn connect_runner_control(
         &state.original_quota,
     )));
     let connection_state = Arc::new(ConnectionState::default());
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let _ = connection_state.test_shim.set(shim_write.clone());
     let reader_ingress = ingress.clone();
     let reader_connection_state = connection_state.clone();
@@ -1406,10 +1434,6 @@ pub(super) async fn connect_runner_control(
     let loss = Arc::new(std::sync::OnceLock::new());
     let (reader_closed_locally, reader_loss) = (closed_locally.clone(), loss.clone());
     let proxied = Arc::new(AtomicBool::new(false));
-    #[cfg(test)]
-    let disconnected = tokio_util::sync::CancellationToken::new();
-    #[cfg(test)]
-    let reader_disconnected = disconnected.clone();
     let client = Arc::new(DaemonControlClient {
         correlation: Arc::clone(&correlation),
         reverse_changed,
@@ -1430,21 +1454,20 @@ pub(super) async fn connect_runner_control(
         peer_process,
         closed_locally,
         loss,
+        prompt_in_flight,
         proxied,
-        #[cfg(test)]
-        disconnected,
     });
     let _ = client.connection_state.control.set(Arc::downgrade(&client));
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let _ = client
         .connection_state
         .test_terminal
         .set(Arc::clone(&terminal_claim));
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let _ = client
         .connection_state
         .test_in_flight
-        .set(Arc::clone(&prompt_in_flight));
+        .set(Arc::clone(&client.prompt_in_flight));
     let reader_control = Arc::downgrade(&client);
     tokio::spawn(async move {
         let record_loss = |io_error| {
@@ -1609,10 +1632,24 @@ pub(super) async fn connect_runner_control(
                             ControlBody::EstablishmentFailed {
                                 receipt,
                                 error,
-                                origin: control_protocol::HandshakeFailureOrigin::NativeResponse,
+                                origin,
                                 original_delivery: true,
                                 ..
-                            } => {
+                            } if matches!(
+                                (&receipt.outcome, origin),
+                                (
+                                    crate::acp::establishment::NativeEstablishmentOutcome::Failed {
+                                        reason: crate::acp::establishment::EstablishmentBlockReason::Rejected
+                                            | crate::acp::establishment::EstablishmentBlockReason::Unsupported,
+                                    },
+                                    control_protocol::HandshakeFailureOrigin::NativeResponse,
+                                ) | (
+                                    crate::acp::establishment::NativeEstablishmentOutcome::Failed {
+                                        reason: crate::acp::establishment::EstablishmentBlockReason::NotIssued,
+                                    },
+                                    control_protocol::HandshakeFailureOrigin::LocalState,
+                                )
+                            ) => {
                                 *reader_connection_state.original_establishment_rejection
                                     .lock().expect("original establishment rejection") =
                                     Some((receipt.attempt.id, Arc::clone(error)));
@@ -1648,7 +1685,7 @@ pub(super) async fn connect_runner_control(
                                 adapter_baseline_applied = true;
                             }
                             reader_ingress.resolve(None, acp_session_id.clone().into());
-                            #[cfg(test)]
+                            #[cfg(any(test, debug_assertions))]
                             if reader_native_ready.load(AtomicOrdering::Acquire) {
                                 if let Some(observer) = reader_connection_state.test_native_session_seen.lock().unwrap().take() {
                                     let _ = observer.send(());
@@ -1734,6 +1771,12 @@ pub(super) async fn connect_runner_control(
                             if scope.correlation() == correlation {
                                 *id = Some(prompt_req_id);
                                 *window = Some(window_id);
+                                if let Some(local) = reader_connection_state
+                                    .native_prompt_window.lock().unwrap().as_mut()
+                                    .filter(|local| Some(local.correlation) == correlation)
+                                {
+                                    local.id = Some(window_id);
+                                }
                             }
                         }
                     }
@@ -1745,7 +1788,7 @@ pub(super) async fn connect_runner_control(
                         },
                         _,
                     ))) => {
-                        #[cfg(test)]
+                        #[cfg(any(test, debug_assertions))]
                         {
                             let gate = reader_connection_state.test_prompt_completed.lock().unwrap().take();
                             if let Some((entered, release)) = gate {
@@ -2011,7 +2054,8 @@ pub(super) async fn connect_runner_control(
                             }
                         }
                     }
-                    Ok(Some((ControlBody::AgentError { call_id, error }, _))) => {
+                    Ok(Some((ControlBody::AgentError { call_id, error, origin }, _))) => {
+                        debug!(target: "acp.protocol", session = %reader_session, call_id, ?origin, code = error.code, "agent call failed");
                         let ticket = reader_correlation.lock().expect("shim correlation")
                             .forward.remove(&ForwardKey::Runner(call_id));
                         if let Some(ForwardTicket::Runner { sdk_id }) = ticket {
@@ -2072,8 +2116,6 @@ pub(super) async fn connect_runner_control(
                 *completion = PromptCompletion::LocalIdle;
             }
         }
-        #[cfg(test)]
-        reader_disconnected.cancel();
         let mut shim_write = reader_shim_write.lock().await;
         let _ = shim_write.shutdown().await;
     });
@@ -2125,7 +2167,7 @@ pub(super) async fn connect_runner_control(
             let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                 continue;
             };
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(observer) = pump_connection_state
                 .test_sdk_output
                 .lock()
@@ -2135,7 +2177,7 @@ pub(super) async fn connect_runner_control(
                 let _ = observer.send(value.clone());
             }
             let mut forward = None;
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             let mut reverse_reply = false;
             let frame = if let Some(method) = value
                 .get("method")
@@ -2176,7 +2218,7 @@ pub(super) async fn connect_runner_control(
                 }) else {
                     continue;
                 };
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 {
                     reverse_reply = true;
                 }
@@ -2259,7 +2301,7 @@ pub(super) async fn connect_runner_control(
                     continue;
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if reverse_reply {
                 let gate = pump_connection_state
                     .test_reverse_send
@@ -2322,7 +2364,16 @@ fn adopted_prompt_completion(
     match prompt_outcome_to_response(outcome) {
         Ok(_) => (None, reason.into()),
         Err(error) => {
-            if let Some(info) =
+            if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                && super::is_authentication_failure(&error.message)
+            {
+                (
+                    control_protocol::AdoptedPromptDiagnostic::new(Event::auth_required(
+                        super::errors::public_error_message(&error),
+                    )),
+                    reason.into(),
+                )
+            } else if let Some(info) =
                 classify_rate_limit_error(&error, None, crate::time::Timestamp::now())
             {
                 (
@@ -2441,21 +2492,21 @@ fn prepare_adopted_completion(
     })
 }
 
-pub(super) enum AdoptedCompletionPublication {
+pub enum AdoptedCompletionPublication {
     Rejected,
     Historical,
     Settled(u64),
 }
 
-pub(super) async fn publish_adopted_completion(
+pub async fn publish_adopted_completion(
     adopted: control_protocol::AdoptedPromptCompletion,
     events: &crate::acp::event_sender::EventSender,
     control: &DaemonControlClient,
     in_flight: &std::sync::atomic::AtomicBool,
     terminal: &TerminalClaim,
-    calendar_hint: impl FnOnce(
+    signals: impl FnOnce(
         &control_protocol::NativePromptCompletionEvidence,
-    ) -> Option<(String, crate::time::Timestamp)>,
+    ) -> super::session_identity::OriginalTurnSignals,
     publication: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> AdoptedCompletionPublication {
     use crate::acp::event_sender::EventMetadata;
@@ -2468,7 +2519,7 @@ pub(super) async fn publish_adopted_completion(
         prompt_req_id,
         outcome_kind,
         mut diagnostic,
-        reason,
+        mut reason,
         evidence,
     } = adopted;
     let correlation = evidence
@@ -2481,7 +2532,59 @@ pub(super) async fn publish_adopted_completion(
     {
         return AdoptedCompletionPublication::Rejected;
     }
-    let original_hint = evidence.as_deref().and_then(calendar_hint);
+    let signals = evidence.as_deref().map(signals).unwrap_or_default();
+    if matches!(outcome_kind, AdoptedPromptOutcomeKind::Error) {
+        if let Some(error) = &signals.error {
+            let previous = diagnostic.take().map(|diagnostic| diagnostic.into_event());
+            let message = match previous.as_ref() {
+                Some(
+                    Event::PromptRuntimeError { message, .. }
+                    | Event::AgentStartupError { message, .. },
+                ) => message.as_str(),
+                Some(Event::RateLimit { info }) => info.status.as_str(),
+                _ => "Prompt failed",
+            };
+            let event = if let Some(info) =
+                super::rate_limit::turn_error_limit(error, message, signals.reset.as_ref())
+            {
+                reason = "rate_limited".into();
+                Event::RateLimit { info }
+            } else {
+                reason = "prompt_failed".into();
+                if error.kind == crate::acp::aoe_meta::TurnErrorKind::AuthRequired {
+                    Event::auth_required(message)
+                } else {
+                    prompt_runtime_error(
+                        &acp_internal_error(message.into()),
+                        crate::session::ErrorEvidenceSource::RunnerCompletion,
+                    )
+                }
+            };
+            diagnostic = control_protocol::AdoptedPromptDiagnostic::new(event);
+        }
+    }
+    if let Some(reset) = signals
+        .reset
+        .as_ref()
+        .filter(|_| signals.proxy_reset && signals.error.is_none())
+    {
+        let may_park_on_window = match outcome_kind {
+            AdoptedPromptOutcomeKind::Completed => reason == "prompt_complete",
+            AdoptedPromptOutcomeKind::Error => {
+                let previous = diagnostic.take().map(|diagnostic| diagnostic.into_event());
+                let may_park = matches!(&previous, None | Some(Event::PromptRuntimeError { .. }));
+                diagnostic = previous.and_then(control_protocol::AdoptedPromptDiagnostic::new);
+                may_park
+            }
+            AdoptedPromptOutcomeKind::Aborted => false,
+        };
+        if may_park_on_window {
+            reason = "rate_limited".into();
+            diagnostic = control_protocol::AdoptedPromptDiagnostic::new(Event::RateLimit {
+                info: reset.to_limit(),
+            });
+        }
+    }
     let native_outcome = match (evidence.as_ref(), outcome_kind) {
         (Some(_), AdoptedPromptOutcomeKind::Completed) => Some(AcpOriginalRequestResult::Succeeded),
         (Some(_), AdoptedPromptOutcomeKind::Error) => Some(AcpOriginalRequestResult::Failed),
@@ -2545,14 +2648,25 @@ pub(super) async fn publish_adopted_completion(
         None
     };
     if let Some(diagnostic) = &mut diagnostic {
-        diagnostic.inherit_rate_limit_hint(|| original_hint);
+        diagnostic.inherit_rate_limit_hint(|| {
+            signals
+                .reset
+                .and_then(|reset| reset.resets_at.map(|at| (reset.window, at)))
+        });
     }
     if let Some(event) = diagnostic {
         if sender.send(event.into_event()).await.is_err() {
             return AdoptedCompletionPublication::Rejected;
         }
     }
-    if sender.send(Event::Stopped { reason }).await.is_err() {
+    if sender
+        .send(Event::Stopped {
+            reason,
+            initiator: None,
+        })
+        .await
+        .is_err()
+    {
         return AdoptedCompletionPublication::Rejected;
     }
     if let Some(turn) = local_turn {
@@ -2577,9 +2691,26 @@ pub(super) async fn establish_session<Resp: serde::de::DeserializeOwned>(
 ) -> agent_client_protocol::Result<Resp> {
     let params = serde_json::to_value(request)
         .map_err(|e| acp_internal_error(format!("serialize {method} params: {e}")))?;
-    let (_id, result) = control.establish_session(method, params).await?;
-    serde::Deserialize::deserialize(result.as_ref())
-        .map_err(|e| acp_internal_error(format!("deserialize {method} result: {e}")))
+    let (id, result) = control.establish_session(method, params).await?;
+    serde::Deserialize::deserialize(result.as_ref()).or_else(|error| {
+        // A bad picker description cannot undo a confirmed session/new.
+        if method == "session/new"
+            && !id.is_empty()
+            && result.get("sessionId").and_then(serde_json::Value::as_str) == Some(id.as_str())
+            && (result.get("configOptions").is_some() || result.get("modes").is_some())
+        {
+            let mut response = Arc::unwrap_or_clone(result);
+            if let Some(fields) = response.as_object_mut() {
+                fields.remove("configOptions");
+                fields.remove("modes");
+            }
+            if let Ok(response) = serde_json::from_value(response) {
+                warn!(target: "acp.protocol", %error, "ignoring invalid session/new picker descriptions");
+                return Ok(response);
+            }
+        }
+        Err(acp_internal_error(format!("deserialize {method} result: {error}")))
+    })
 }
 
 fn native_stores_match(
@@ -2624,953 +2755,11 @@ pub(super) fn prompt_outcome_to_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::event_sender::EventScope;
+
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
-
-    struct ManagedControlFixture {
-        client: crate::acp::supervisor::test_support::managed::ManagedClient,
-        native: crate::acp::supervisor::test_support::managed::NativePeer,
-        prompts: mpsc::UnboundedReceiver<serde_json::Value>,
-        store: Arc<crate::acp::event_store::EventStore>,
-    }
-
-    impl ManagedControlFixture {
-        async fn new(
-            scope: &mut crate::acp::supervisor::test_support::managed::ManagedScope,
-        ) -> Self {
-            let directory = scope.tempdir();
-            let session_id = format!("control-native-{}", uuid::Uuid::new_v4());
-            let (seen, prompts) = mpsc::unbounded_channel();
-            let (config, native) =
-                scope.native_peer(directory.path().into(), "codex", "codex", move |request| {
-                    let id = request.get("id")?;
-                    match request["method"].as_str().unwrap() {
-                        "initialize" => Some(serde_json::json!({
-                            "jsonrpc":"2.0","id":id,
-                            "result":{"protocolVersion":1,"agentCapabilities":{}}
-                        })),
-                        "session/new" => Some(serde_json::json!({
-                            "jsonrpc":"2.0","id":id,"result":{"sessionId":session_id}
-                        })),
-                        "session/prompt" => {
-                            assert_eq!(request["params"]["sessionId"], session_id);
-                            seen.send(request.clone()).unwrap();
-                            None
-                        }
-                        "session/cancel" => None,
-                        method => panic!("unexpected native operation: {method}"),
-                    }
-                });
-            let store = Arc::clone(&scope.state.acp_event_store);
-            let client = scope.spawn(config, "control-contract").await.unwrap();
-            client.ready().await;
-            Self {
-                client,
-                native,
-                prompts,
-                store,
-            }
-        }
-
-        async fn start_prompt(&mut self, text: &str) -> serde_json::Value {
-            self.client.send_prompt(text, &[]).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(10), self.prompts.recv())
-                .await
-                .expect("actual Native prompt received")
-                .expect("Native peer remains live")
-        }
-
-        async fn adopt_in_flight(
-            self,
-            scope: &mut crate::acp::supervisor::test_support::managed::ManagedScope,
-        ) -> Self {
-            let Self {
-                client,
-                native,
-                prompts,
-                store,
-            } = self;
-            let client = scope.adopt(client, true).await;
-            client.ready().await;
-            Self {
-                client,
-                native,
-                prompts,
-                store,
-            }
-        }
-
-        async fn next_event(&mut self) -> Event {
-            tokio::time::timeout(Duration::from_secs(10), self.client.next_event())
-                .await
-                .expect("actual SDK publication before deadline")
-                .expect("observer remains live")
-        }
-
-        async fn complete(&self, request: &serde_json::Value, reason: &str) {
-            self.native
-                .send(serde_json::json!({
-                    "jsonrpc":"2.0","id":request["id"],"result":{"stopReason":reason}
-                }))
-                .await;
-        }
-    }
-    use std::future::Future;
-
-    async fn real_control_deadline<F: Future>(future: F) -> F::Output {
-        tokio::time::timeout(Duration::from_secs(15), future)
-            .await
-            .expect("actual managed control operation completes")
-    }
-
-    fn observe_real_relay(
-        control: &DaemonControlClient,
-    ) -> mpsc::UnboundedReceiver<TestRelayObservation> {
-        let (observer, observed) = mpsc::unbounded_channel();
-        assert!(control
-            .connection_state
-            .test_relay_observer
-            .lock()
-            .unwrap()
-            .replace(observer)
-            .is_none());
-        observed
-    }
-
-    async fn real_relay_observation(
-        observed: &mut mpsc::UnboundedReceiver<TestRelayObservation>,
-        stage: TestRelayStage,
-        method: &str,
-    ) -> serde_json::Value {
-        real_control_deadline(async {
-            loop {
-                let observation = observed
-                    .recv()
-                    .await
-                    .expect("actual relay remains observed");
-                if observation.stage == stage && observation.payload["method"] == method {
-                    return observation.payload;
-                }
-            }
-        })
-        .await
-    }
-
-    async fn real_completion_marker(
-        observed: &mut mpsc::UnboundedReceiver<TestRelayObservation>,
-        stage: TestRelayStage,
-        request: &serde_json::Value,
-    ) -> PromptCompletedMarker {
-        let method = PromptCompletedMarker::default().method().to_owned();
-        let payload = real_relay_observation(observed, stage, &method).await;
-        let marker: PromptCompletedMarker =
-            serde_json::from_value(payload["params"].clone()).unwrap();
-        let id = marker
-            .prompt_req_id
-            .or_else(|| marker.adopted.as_ref().map(|adopted| adopted.prompt_req_id));
-        assert_eq!(id, request["id"].as_i64());
-        marker
-    }
-
-    async fn real_pending_scope(
-        control: &DaemonControlClient,
-        request: &serde_json::Value,
-    ) -> (
-        crate::acp::establishment::NativeRequestScope,
-        crate::acp::protocol::AcpPromptWindowId,
-    ) {
-        let id = request["id"]
-            .as_i64()
-            .expect("actual native numeric request id");
-        real_control_deadline(async {
-            loop {
-                let snapshot = {
-                    let completion = control.completion.lock().unwrap();
-                    match &*completion {
-                        PromptCompletion::Pending {
-                            prompt_req_id: Some(pending),
-                            scope,
-                            window_id: Some(window),
-                            ..
-                        } if *pending == id => Some((scope.clone(), *window)),
-                        _ => None,
-                    }
-                };
-                if let Some(snapshot) = snapshot {
-                    assert_eq!(snapshot.0.owner(), Some(control.peer_identity()));
-                    assert!(snapshot.0.correlation().is_some());
-                    return snapshot;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_prompt_admission_waits_for_the_same_frozen_native_scope() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| {
-            Box::pin(async move {
-                let mut fixture = ManagedControlFixture::new(scope).await;
-                let actual = fixture.client.actual();
-                let state = actual.test_connection_state();
-                let control = actual.test_control();
-                let receipt = actual
-                    .establishment_projection()
-                    .unwrap()
-                    .receipt_snapshot()
-                    .unwrap();
-                let (prepared, prepared_wait) = oneshot::channel();
-                let (release, release_wait) = oneshot::channel();
-                let (busy, busy_wait) = oneshot::channel();
-                assert!(state
-                    .test_prompt_admission
-                    .lock()
-                    .unwrap()
-                    .replace((prepared, release_wait))
-                    .is_none());
-                assert!(state
-                    .test_prompt_admission_busy
-                    .lock()
-                    .unwrap()
-                    .replace(busy)
-                    .is_none());
-                fixture
-                    .client
-                    .send_prompt("one frozen original across actual contention", &[])
-                    .await
-                    .unwrap();
-                real_control_deadline(prepared_wait).await.unwrap();
-                let storage = crate::session::Storage::open_reference("test").unwrap();
-                let exclusion = storage
-                    .acquire_instance_lifecycle_lock(&fixture.client.id)
-                    .unwrap();
-                release.send(()).unwrap();
-                real_control_deadline(busy_wait).await.unwrap();
-                assert!(
-                    state.admission.try_lock().is_ok(),
-                    "no admission mutex is retained across the physical wait"
-                );
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), fixture.prompts.recv())
-                        .await
-                        .is_err(),
-                    "actual RegistryBusy was observed before this no-write window"
-                );
-                assert_eq!(
-                    fixture
-                        .native
-                        .requests()
-                        .iter()
-                        .filter(|method| method.as_str() == "session/prompt")
-                        .count(),
-                    0
-                );
-                drop(exclusion);
-                let request = real_control_deadline(fixture.prompts.recv()).await.unwrap();
-                let (original_scope, window) = real_pending_scope(&control, &request).await;
-                assert_eq!(original_scope.owner(), Some(receipt.owner));
-                assert_eq!(
-                    actual
-                        .establishment_projection()
-                        .unwrap()
-                        .receipt_snapshot()
-                        .unwrap()
-                        .as_ref(),
-                    receipt.as_ref()
-                );
-                fixture.complete(&request, "end_turn").await;
-                real_events_until_stopped(&mut fixture, "prompt_complete").await;
-                assert_one_real_stopped(&fixture, 0, &request, &original_scope, window);
-                let methods = fixture.native.requests();
-                assert_eq!(
-                    methods
-                        .iter()
-                        .filter(|method| method.as_str() == "session/new")
-                        .count(),
-                    1
-                );
-                assert_eq!(
-                    methods
-                        .iter()
-                        .filter(|method| method.as_str() == "session/prompt")
-                        .count(),
-                    1
-                );
-                assert!(!methods.iter().any(|method| method == "session/load"));
-                fixture.client.shutdown().await.unwrap();
-            })
-        })
-        .await;
-    }
-
-    fn assert_real_settled(
-        control: &DaemonControlClient,
-        request: &serde_json::Value,
-        scope: &crate::acp::establishment::NativeRequestScope,
-        window: crate::acp::protocol::AcpPromptWindowId,
-    ) {
-        let settled = control.settled.lock().unwrap();
-        let settled = settled
-            .as_ref()
-            .expect("actual correlated result is held for its marker");
-        assert_eq!(Some(settled.prompt_req_id), request["id"].as_i64());
-        assert_eq!(settled.correlation, scope.correlation());
-        match &settled.result {
-            ControlPromptResult::Outcome {
-                evidence: Some(evidence),
-                ..
-            } => {
-                assert_eq!(Some(evidence.prompt_req_id), request["id"].as_i64());
-                assert_eq!(&evidence.scope, scope);
-                assert_eq!(evidence.window_id, window);
-                assert_eq!(evidence.receipt.owner, control.peer_identity());
-                assert_eq!(
-                    evidence.receipt.session_id(),
-                    request["params"]["sessionId"].as_str()
-                );
-            }
-            other => panic!("actual native result must retain real evidence: {other:?}"),
-        }
-    }
-
-    async fn real_events_until_stopped(
-        fixture: &mut ManagedControlFixture,
-        expected_reason: &str,
-    ) -> Vec<Event> {
-        real_control_deadline(async {
-            let mut events = Vec::new();
-            loop {
-                let event = fixture.next_event().await;
-                assert!(
-                    !matches!(
-                        &event,
-                        Event::AgentStartupError { .. } | Event::AcpConnectionUnavailable { .. }
-                    ),
-                    "live native operation unexpectedly failed: {event:?}"
-                );
-                assert!(!serde_json::to_string(&event)
-                    .unwrap()
-                    .contains("privateTokenMarker"));
-                let stopped = if let Event::Stopped { reason } = &event {
-                    assert_eq!(reason, expected_reason);
-                    true
-                } else {
-                    false
-                };
-                events.push(event);
-                if stopped {
-                    return events;
-                }
-            }
-        })
-        .await
-    }
-
-    fn assert_one_real_stopped(
-        fixture: &ManagedControlFixture,
-        after: u64,
-        request: &serde_json::Value,
-        scope: &crate::acp::establishment::NativeRequestScope,
-        window: crate::acp::protocol::AcpPromptWindowId,
-    ) {
-        let stored = fixture
-            .store
-            .replay_from(&fixture.client.id, after)
-            .unwrap();
-        let stops: Vec<_> = stored
-            .iter()
-            .filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. }))
-            .collect();
-        assert_eq!(
-            stops.len(),
-            1,
-            "one publication belongs to this original request"
-        );
-        let metadata = &stops[0].metadata;
-        assert_eq!(metadata.native_prompt_id, request["id"].as_i64());
-        assert_eq!(
-            metadata.operation.map(|operation| operation.correlation),
-            scope.correlation()
-        );
-        assert_eq!(
-            metadata.prompt_observation,
-            Some(crate::acp::protocol::AcpPromptObservation::Written { window_id: window })
-        );
-        assert!(metadata.native_origin.is_some());
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum RealAdoptedOutcome {
-        Completed,
-        Error,
-        Quota,
-    }
-
-    impl RealAdoptedOutcome {
-        fn reason(self) -> &'static str {
-            match self {
-                Self::Completed => "prompt_complete",
-                Self::Error => "prompt_failed",
-                Self::Quota => "rate_limited",
-            }
-        }
-
-        async fn reply(self, fixture: &ManagedControlFixture, request: &serde_json::Value) {
-            if matches!(self, Self::Quota) {
-                fixture.native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "method":"session/update", "params":{
-                        "sessionId":request["params"]["sessionId"],
-                        "update":{"sessionUpdate":"usage_update","used":100,"size":200,
-                            "_meta":{"_claude/rateLimit":{
-                                "status":"rejected","rateLimitType":"five_hour","resetsAt":4_102_444_800_i64
-                            }}
-                        }
-                    }
-                })).await;
-            }
-            let response = match self {
-                Self::Completed => serde_json::json!({
-                    "jsonrpc":"2.0", "id":request["id"], "result":{"stopReason":"end_turn"}
-                }),
-                Self::Error => serde_json::json!({
-                    "jsonrpc":"2.0", "id":request["id"], "error":{
-                        "code":-32603, "message":"original request failed",
-                        "data":{"errorKind":"provider_error", "privateTokenMarker":"must-not-leak"}
-                    }
-                }),
-                Self::Quota => serde_json::json!({
-                    "jsonrpc":"2.0", "id":request["id"], "error":{
-                        "code":-32000, "message":"rate limit exceeded",
-                        "data":{"errorKind":"rate_limit", "privateTokenMarker":"must-not-leak"}
-                    }
-                }),
-            };
-            fixture.native.send(response).await;
-        }
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_adopted_original_outcomes_preserve_the_next_explicit_input() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| {
-            Box::pin(async move {
-                for case in [
-                    RealAdoptedOutcome::Completed,
-                    RealAdoptedOutcome::Error,
-                    RealAdoptedOutcome::Quota,
-                ] {
-                    let mut fixture = ManagedControlFixture::new(scope).await;
-                    let request = fixture.start_prompt("real original before adoption").await;
-                    let mut fixture = fixture.adopt_in_flight(scope).await;
-                    let actual = fixture.client.actual();
-                    let control = actual.test_control();
-                    let state = actual.test_connection_state();
-                    let terminal = state.test_terminal.get().unwrap().clone();
-                    let in_flight = state.test_in_flight.get().unwrap().clone();
-                    let head = match &*control.completion.lock().unwrap() {
-                        PromptCompletion::Adopted(Some(head)) => head.clone(),
-                        _ => panic!("actual adoption retains its genuine original head"),
-                    };
-                    assert_eq!(Some(head.prompt_req_id), request["id"].as_i64());
-                    assert_eq!(head.scope.owner(), Some(control.peer_identity()));
-                    assert!(head.scope.correlation().is_some());
-                    assert_ne!(control.peer_identity().pid, std::process::id());
-                    let turn = terminal.current_turn();
-                    let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                    assert!(!terminal.claimed());
-                    assert!(in_flight.load(AtomicOrdering::Acquire));
-                    case.reply(&fixture, &request).await;
-                    let events = real_events_until_stopped(&mut fixture, case.reason()).await;
-                    let errors: Vec<_> = events
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, event)| matches!(event, Event::PromptRuntimeError { .. }))
-                        .collect();
-                    let quotas: Vec<_> = events
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, event)| matches!(event, Event::RateLimit { .. }))
-                        .collect();
-                    match case {
-                        RealAdoptedOutcome::Completed => {
-                            assert!(errors.is_empty() && quotas.is_empty())
-                        }
-                        RealAdoptedOutcome::Error => {
-                            assert_eq!(errors.len(), 1);
-                            assert!(quotas.is_empty());
-                            assert!(errors[0].0 < events.len() - 1);
-                            match errors[0].1 {
-                                Event::PromptRuntimeError {
-                                    message,
-                                    evidence: Some(evidence),
-                                    ..
-                                } => {
-                                    assert_eq!(message, "original request failed");
-                                    assert_eq!(
-                                        evidence.source,
-                                        crate::session::ErrorEvidenceSource::RunnerCompletion
-                                    );
-                                    assert_eq!(
-                                        evidence.runtime,
-                                        crate::session::RuntimeEvidence::Unknown
-                                    );
-                                    assert_eq!(evidence.origin, None);
-                                    assert_eq!(evidence.retryable, None);
-                                }
-                                event => panic!("expected bounded original diagnostic: {event:?}"),
-                            }
-                        }
-                        RealAdoptedOutcome::Quota => {
-                            assert!(errors.is_empty());
-                            assert_eq!(quotas.len(), 1);
-                            assert!(quotas[0].0 < events.len() - 1);
-                            assert!(matches!(quotas[0].1, Event::RateLimit { info }
-                            if info.resets_at.is_some_and(|at| at.as_unix_secs() == 4_102_444_800)));
-                        }
-                    }
-                    assert_eq!(terminal.current_turn(), turn);
-                    assert!(terminal.claimed());
-                    assert!(!in_flight.load(AtomicOrdering::Acquire));
-                    assert_one_real_stopped(
-                        &fixture,
-                        before,
-                        &request,
-                        &head.scope,
-                        head.window_id,
-                    );
-                    let before_next = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                    let next = fixture
-                        .start_prompt("next explicit original after native result")
-                        .await;
-                    assert_ne!(next["id"], request["id"]);
-                    assert_eq!(next["params"]["sessionId"], request["params"]["sessionId"]);
-                    let (next_scope, next_window) = real_pending_scope(&control, &next).await;
-                    assert_ne!(next_scope.correlation(), head.scope.correlation());
-                    assert_ne!(next_window, head.window_id);
-                    fixture.complete(&next, "end_turn").await;
-                    let events = real_events_until_stopped(&mut fixture, "prompt_complete").await;
-                    assert!(!events.iter().any(|event| matches!(
-                        event,
-                        Event::PromptRuntimeError { .. }
-                            | Event::RateLimit { .. }
-                            | Event::SessionContextReset { .. }
-                    )));
-                    assert_one_real_stopped(&fixture, before_next, &next, &next_scope, next_window);
-                    let methods = fixture.native.requests();
-                    assert_eq!(
-                        methods
-                            .iter()
-                            .filter(|method| *method == "session/new")
-                            .count(),
-                        1
-                    );
-                    assert_eq!(
-                        methods
-                            .iter()
-                            .filter(|method| *method == "session/prompt")
-                            .count(),
-                        2
-                    );
-                    assert!(!methods.iter().any(|method| matches!(
-                        method.as_str(),
-                        "session/load" | "session/fork" | "session/cancel"
-                    )));
-                    fixture.client.shutdown().await.unwrap();
-                }
-            })
-        })
-        .await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_old_completion_markers_cannot_consume_the_next_local_outcome() {
-        use crate::acp::event_sender::{EventScope, SdkEvent};
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| Box::pin(async move {
-            for adopt_original in [false, true] {
-                let mut fixture = ManagedControlFixture::new(scope).await;
-                let original = fixture.start_prompt("first real original").await;
-                let mut fixture = if adopt_original { fixture.adopt_in_flight(scope).await } else { fixture };
-                let actual = fixture.client.actual();
-                let control = actual.test_control();
-                let state = actual.test_connection_state();
-                let terminal = state.test_terminal.get().unwrap().clone();
-                let in_flight = state.test_in_flight.get().unwrap().clone();
-                let mut observed = observe_real_relay(&control);
-                fixture.complete(&original, "end_turn").await;
-                let old_marker = real_completion_marker(&mut observed, TestRelayStage::Relayed, &original).await;
-                assert_eq!(old_marker.adopted.is_some(), adopt_original);
-                real_events_until_stopped(&mut fixture, "prompt_complete").await;
-                let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                let next = fixture.start_prompt("second real original").await;
-                let (next_scope, next_window) = real_pending_scope(&control, &next).await;
-                let next_turn = terminal.current_turn();
-                assert!(!terminal.claimed());
-                assert!(in_flight.load(AtomicOrdering::Acquire));
-                let shim = state.test_shim.get().unwrap().clone();
-                let write = shim.lock().await;
-                fixture.complete(&next, "end_turn").await;
-                let next_marker = real_completion_marker(&mut observed, TestRelayStage::Prepared, &next).await;
-                assert_real_settled(&control, &next, &next_scope, next_window);
-                control.deliver_prompt_completion(old_marker.clone());
-                assert_real_settled(&control, &next, &next_scope, next_window);
-                if let Some(adopted) = old_marker.adopted {
-                    let evidence = adopted.evidence.as_ref().expect("actual original evidence");
-                    assert_eq!(Some(evidence.prompt_req_id), original["id"].as_i64());
-                    let old_correlation = evidence.scope.correlation();
-                    let old_window = evidence.window_id;
-                    let (events, mut received) = mpsc::channel::<SdkEvent>(4);
-                    let events: crate::acp::event_sender::EventSender = events.into();
-                    let publication = publish_adopted_completion(
-                        *adopted, &events, &control, &in_flight, &terminal, |_| None, None,
-                    ).await;
-                    assert!(matches!(publication, AdoptedCompletionPublication::Historical));
-                    let data = match received.recv().await.unwrap() {
-                        SdkEvent::Data(data) => data,
-                        other => panic!("pure history consumer expects Data, got {other:?}"),
-                    };
-                    assert!(matches!(data.event.as_ref(), Event::Stopped { reason } if reason == "prompt_complete"));
-                    assert_eq!(data.metadata.scope, EventScope::HistoryOnly);
-                    assert_eq!(data.metadata.native_prompt_id, original["id"].as_i64());
-                    assert_eq!(data.metadata.operation.map(|operation| operation.correlation), old_correlation);
-                    assert_eq!(data.metadata.prompt_observation, Some(
-                        crate::acp::protocol::AcpPromptObservation::Written { window_id: old_window }
-                    ));
-                    assert!(matches!(received.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-                } else {
-                    assert_ne!(old_marker.prompt_req_id, next_marker.prompt_req_id);
-                    assert_ne!(old_marker.correlation, next_marker.correlation);
-                }
-                assert_real_settled(&control, &next, &next_scope, next_window);
-                assert_eq!(terminal.current_turn(), next_turn);
-                assert!(!terminal.claimed());
-                assert!(in_flight.load(AtomicOrdering::Acquire));
-                drop(write);
-                real_completion_marker(&mut observed, TestRelayStage::Relayed, &next).await;
-                real_events_until_stopped(&mut fixture, "prompt_complete").await;
-                assert_one_real_stopped(&fixture, before, &next, &next_scope, next_window);
-                assert_eq!(fixture.native.requests().iter().filter(|method| *method == "session/prompt").count(), 2);
-                fixture.client.shutdown().await.unwrap();
-            }
-        })).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_duplicate_local_prompt_preserves_the_real_first_waiter() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| {
-            Box::pin(async move {
-                let mut fixture = ManagedControlFixture::new(scope).await;
-                let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                let request = fixture
-                    .start_prompt("only this original may reach native stdin")
-                    .await;
-                let actual = fixture.client.actual();
-                let control = actual.test_control();
-                let (pending_scope, window) = real_pending_scope(&control, &request).await;
-                let duplicate = control
-                    .prompt(request["params"].clone(), pending_scope.clone())
-                    .await;
-                assert!(matches!(duplicate, Err(AcpError::Protocol(_))));
-                let (still_pending, still_window) = real_pending_scope(&control, &request).await;
-                assert_eq!(still_pending, pending_scope);
-                assert_eq!(still_window, window);
-                assert_eq!(
-                    fixture
-                        .native
-                        .requests()
-                        .iter()
-                        .filter(|method| *method == "session/prompt")
-                        .count(),
-                    1
-                );
-                fixture.complete(&request, "cancelled").await;
-                real_events_until_stopped(&mut fixture, "cancelled").await;
-                assert_one_real_stopped(&fixture, before, &request, &pending_scope, window);
-                assert_eq!(
-                    fixture
-                        .native
-                        .requests()
-                        .iter()
-                        .filter(|method| *method == "session/prompt")
-                        .count(),
-                    1
-                );
-                assert!(!fixture
-                    .native
-                    .requests()
-                    .iter()
-                    .any(|method| method == "session/cancel"));
-                fixture.client.shutdown().await.unwrap();
-            })
-        })
-        .await;
-    }
-    #[derive(Clone, Copy, Debug)]
-    enum RealRelayTiming {
-        MarkerWriteFails,
-        ControlEofAfterMarker,
-        LaterWriteFails,
-        ControlEofBeforeResult,
-    }
-    async fn run_managed_prompt_relay(name: &'static str, timing: RealRelayTiming) {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use tokio::io::AsyncWriteExt as _;
-        if crate::process::runner::test_support::managed_runner::child_if_requested(name).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-                let inspection = scope.inspect_next_runner(name);
-                let mut fixture = ManagedControlFixture::new(scope).await;
-                let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                let request = fixture.start_prompt("real local original held for relay timing").await;
-                let actual = fixture.client.actual();
-                let control = actual.test_control();
-                let state = actual.test_connection_state();
-                let (pending_scope, window) = real_pending_scope(&control, &request).await;
-                assert_ne!(control.peer_identity().pid, std::process::id());
-                let mut observed = observe_real_relay(&control);
-                let shim = state.test_shim.get().unwrap().clone();
-                let mut update_release = None;
-                if matches!(timing, RealRelayTiming::ControlEofAfterMarker | RealRelayTiming::LaterWriteFails) {
-                    let (gate, release, entered) = scope.gate();
-                    actual.gate_next_update(gate);
-                    fixture.native.send(serde_json::json!({
-                        "jsonrpc":"2.0", "method":"session/update", "params":{
-                            "sessionId":request["params"]["sessionId"], "update":{
-                                "sessionUpdate":"agent_message_chunk",
-                                "content":{"type":"text", "text":"real update before the original result"}
-                            }
-                        }
-                    })).await;
-                    real_control_deadline(entered).await.unwrap();
-                    update_release = Some(release);
-                }
-                match timing {
-                    RealRelayTiming::MarkerWriteFails => {
-                        let mut write = shim.lock().await;
-                        fixture.complete(&request, "cancelled").await;
-                        real_completion_marker(&mut observed, TestRelayStage::Prepared, &request).await;
-                        assert_real_settled(&control, &request, &pending_scope, window);
-                        write.shutdown().await.unwrap();
-                        drop(write);
-                        real_completion_marker(&mut observed, TestRelayStage::Failed, &request).await;
-                    }
-                    RealRelayTiming::ControlEofAfterMarker => {
-                        fixture.complete(&request, "cancelled").await;
-                        real_completion_marker(&mut observed, TestRelayStage::Relayed, &request).await;
-                        assert_real_settled(&control, &request, &pending_scope, window);
-                        inspection.query("close-control").await;
-                        real_control_deadline(async {
-                            loop {
-                                if control.handshake_rx.lock().await.is_closed() { break; }
-                                tokio::task::yield_now().await;
-                            }
-                        }).await;
-                    }
-                    RealRelayTiming::LaterWriteFails => {
-                        fixture.complete(&request, "cancelled").await;
-                        real_completion_marker(&mut observed, TestRelayStage::Relayed, &request).await;
-                        assert_real_settled(&control, &request, &pending_scope, window);
-                        let mut write = shim.lock().await;
-                        fixture.native.send(serde_json::json!({
-                            "jsonrpc":"2.0", "method":"session/update", "params":{
-                                "sessionId":request["params"]["sessionId"], "update":{
-                                    "sessionUpdate":"agent_message_chunk",
-                                    "content":{"type":"text", "text":"the later relay whose real write must fail"}
-                                }
-                            }
-                        })).await;
-                        let later = real_relay_observation(&mut observed, TestRelayStage::Prepared, "session/update").await;
-                        assert_eq!(later["params"]["update"]["content"]["text"],
-                            "the later relay whose real write must fail");
-                        write.shutdown().await.unwrap();
-                        drop(write);
-                        real_relay_observation(&mut observed, TestRelayStage::Failed, "session/update").await;
-                    }
-                    RealRelayTiming::ControlEofBeforeResult => { inspection.query("close-control").await; }
-                }
-                // A real loss may cancel the callback receiver before release.
-                if let Some(release) = update_release { let _ = release.release(); }
-                let events = real_control_deadline(async {
-                    let mut events = Vec::new();
-                    loop {
-                        let event = fixture.next_event().await;
-                        assert!(!matches!(&event, Event::AgentStartupError { .. }), "{event:?}");
-                        let unavailable = matches!(&event, Event::AcpConnectionUnavailable { .. });
-                        events.push(event);
-                        if unavailable { break events; }
-                    }
-                }).await;
-                let loss = state.loss().expect("a real relay/control endpoint ended");
-                if matches!(timing, RealRelayTiming::ControlEofAfterMarker | RealRelayTiming::ControlEofBeforeResult) {
-                    assert_eq!(loss.source, crate::acp::state::AcpConnectionSource::Control);
-                    assert_eq!(loss.cause, crate::acp::state::AcpConnectionCause::IncomingEnded);
-                } else {
-                    // The actual shim writer and SDK reader can race to observe
-                    // this physical closure. Failed above proves the write I/O;
-                    // the first real typed cause must remain sticky below.
-                    assert!(matches!((loss.source, loss.cause),
-                        (crate::acp::state::AcpConnectionSource::Control,
-                         crate::acp::state::AcpConnectionCause::ForwardPumpEnded)
-                        | (crate::acp::state::AcpConnectionSource::Sdk,
-                           crate::acp::state::AcpConnectionCause::IncomingEnded)
-                    ), "unexpected observed relay loss: {loss:?}");
-                }
-                assert!(!control.peer_process.exited().unwrap(), "control/shim EOF is not native owner death");
-                let fatal = events.iter().position(|event| matches!(event,
-                    Event::AcpConnectionUnavailable { .. }
-                )).unwrap();
-                assert_eq!(events.iter().filter(|event| matches!(event,
-                    Event::AcpConnectionUnavailable { .. }
-                )).count(), 1);
-                if matches!(timing, RealRelayTiming::ControlEofBeforeResult) {
-                    assert!(!events.iter().any(|event| matches!(event,
-                        Event::Stopped { reason } if reason == "prompt_complete" || reason == "cancelled"
-                    )));
-                    let stored = fixture.store.replay_from(&fixture.client.id, before).unwrap();
-                    assert!(!stored.iter().any(|stored|
-                        matches!(stored.event.as_ref(), Event::Stopped { .. })
-                            && stored.metadata.native_prompt_id == request["id"].as_i64()
-                            && stored.metadata.operation.is_some_and(|operation| operation.outcome.is_some())
-                    ), "an unanswered original has no native result evidence");
-                } else {
-                    let stopped = events.iter().position(|event| matches!(event,
-                        Event::Stopped { reason } if reason == "cancelled"
-                    )).expect("the actual original stop reason survives the failed route");
-                    assert!(stopped < fatal);
-                    assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { .. })).count(), 1);
-                    assert!(!events.iter().any(|event| matches!(event,
-                        Event::PromptRuntimeError { .. } | Event::RateLimit { .. }
-                    )));
-                    assert_one_real_stopped(&fixture, before, &request, &pending_scope, window);
-                }
-                let native_requests = fixture.native.requests();
-                assert_eq!(native_requests.iter().filter(|method| *method == "session/prompt").count(), 1);
-                assert!(matches!(control.cancel(pending_scope.clone()).await,
-                    Err(AcpError::ConnectionUnavailable(observation)) if observation == loss));
-                let refused = control.prompt(request["params"].clone(), pending_scope).await;
-                assert!(matches!(refused,
-                    Err(AcpError::ConnectionUnavailable(observation)) if observation == loss));
-                assert_eq!(fixture.native.requests(), native_requests);
-                assert_eq!(state.loss(), Some(loss));
-                fixture.client.shutdown().await.unwrap();
-                assert_eq!(fixture.native.requests(), native_requests,
-                    "physical cleanup cannot send native input after observed loss");
-                assert_eq!(state.loss(), Some(loss));
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_prompt_relays_preserve_results_and_fence_eof() {
-        run_managed_prompt_relay(
-            "acp::acp_client::control::tests::managed_prompt_relays_preserve_results_and_fence_eof",
-            RealRelayTiming::ControlEofBeforeResult,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn failed_marker_relay_preserves_completed_result_without_further_native_controls() {
-        run_managed_prompt_relay(
-            "acp::acp_client::control::tests::failed_marker_relay_preserves_completed_result_without_further_native_controls",
-            RealRelayTiming::MarkerWriteFails,
-        ).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn runner_hangup_still_delivers_a_relayed_outcome() {
-        run_managed_prompt_relay(
-            "acp::acp_client::control::tests::runner_hangup_still_delivers_a_relayed_outcome",
-            RealRelayTiming::ControlEofAfterMarker,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn failed_relay_after_a_relayed_marker_preserves_completed_result() {
-        run_managed_prompt_relay(
-            "acp::acp_client::control::tests::failed_relay_after_a_relayed_marker_preserves_completed_result",
-            RealRelayTiming::LaterWriteFails,
-        ).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn deferred_original_error_pair_cannot_settle_the_next_real_prompt() {
-        use crate::acp::event_sender::{EventScope, SdkEvent};
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| Box::pin(async move {
-            let mut fixture = ManagedControlFixture::new(scope).await;
-            let original = fixture.start_prompt("actual original before adoption").await;
-            let mut fixture = fixture.adopt_in_flight(scope).await;
-            let actual = fixture.client.actual();
-            let control = actual.test_control();
-            let state = actual.test_connection_state();
-            let terminal = state.test_terminal.get().unwrap().clone();
-            let in_flight = state.test_in_flight.get().unwrap().clone();
-            let mut observed = observe_real_relay(&control);
-            RealAdoptedOutcome::Error.reply(&fixture, &original).await;
-            let marker = real_completion_marker(&mut observed, TestRelayStage::Relayed, &original).await;
-            real_events_until_stopped(&mut fixture, "prompt_failed").await;
-            let adopted = marker.adopted.expect("real adopted Native error marker");
-            let evidence = adopted.evidence.as_ref().expect("real original result evidence");
-            let old_correlation = evidence.scope.correlation();
-            let old_window = evidence.window_id;
-            let (events, mut received) = mpsc::channel::<SdkEvent>(2);
-            let events: crate::acp::event_sender::EventSender = events.into();
-            events.send(Event::AvailableCommandsUpdated { commands: vec![] }).await.unwrap();
-            let publication = publish_adopted_completion(
-                *adopted, &events, &control, &in_flight, &terminal, |_| None, None,
-            );
-            tokio::pin!(publication);
-            assert!(futures_util::poll!(publication.as_mut()).is_pending());
-            let next = fixture.start_prompt("distinct actual input while historical pair waits").await;
-            let (next_scope, next_window) = real_pending_scope(&control, &next).await;
-            let next_turn = terminal.current_turn();
-            assert!(!terminal.claimed());
-            assert!(in_flight.load(AtomicOrdering::Acquire));
-            assert!(matches!(received.recv().await, Some(SdkEvent::Data(data))
-                if matches!(data.event.as_ref(), Event::AvailableCommandsUpdated { .. })));
-            assert!(matches!(real_control_deadline(publication).await,
-                AdoptedCompletionPublication::Historical));
-            for diagnostic in [true, false] {
-                let data = match real_control_deadline(received.recv()).await.unwrap() {
-                    SdkEvent::Data(data) => data,
-                    other => panic!("expected historical original component: {other:?}"),
-                };
-                assert_eq!(data.metadata.scope, EventScope::HistoryOnly);
-                assert_eq!(data.metadata.native_prompt_id, original["id"].as_i64());
-                assert_eq!(data.metadata.operation.map(|operation| operation.correlation), old_correlation);
-                assert_eq!(data.metadata.prompt_observation, Some(
-                    crate::acp::protocol::AcpPromptObservation::Written { window_id: old_window }));
-                if diagnostic {
-                    assert!(matches!(data.event.as_ref(), Event::PromptRuntimeError { .. }));
-                } else {
-                    assert!(matches!(data.event.as_ref(), Event::Stopped { reason } if reason == "prompt_failed"));
-                }
-            }
-            assert!(matches!(received.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-            assert_eq!(real_pending_scope(&control, &next).await, (next_scope, next_window));
-            assert_eq!(terminal.current_turn(), next_turn);
-            assert!(!terminal.claimed());
-            assert!(in_flight.load(AtomicOrdering::Acquire));
-            fixture.complete(&next, "end_turn").await;
-            real_events_until_stopped(&mut fixture, "prompt_complete").await;
-            assert_eq!(fixture.native.requests().iter().filter(|method| *method == "session/prompt").count(), 2);
-            fixture.client.shutdown().await.unwrap();
-        })).await;
-    }
 
     fn bind(tmp: &tempfile::TempDir) -> (std::path::PathBuf, UnixListener) {
         let control = crate::process::worker::control_socket_sibling(&tmp.path().join("s.sock"));
@@ -3623,391 +2812,6 @@ mod tests {
         )
         .await
     }
-    async fn own_stop(fixture: &ManagedControlFixture, request: &serde_json::Value) {
-        real_control_deadline(async {
-                loop {
-                    let events = fixture.store.replay_from(&fixture.client.id, 0).unwrap();
-                    if events.iter().any(|stored| {
-                        stored.metadata.scope == EventScope::OperationCurrent
-                            && stored.metadata.native_prompt_id == request["id"].as_i64()
-                            && matches!(stored.event.as_ref(), Event::Stopped { reason } if reason == "prompt_complete")
-                    }) { break; }
-                    tokio::task::yield_now().await;
-                }
-            }).await;
-    }
-
-    async fn drained_old_completion(
-        fixture: &mut ManagedControlFixture,
-        callback_id: &str,
-        forbidden: &std::path::Path,
-    ) {
-        fixture.native.send(serde_json::json!({"jsonrpc":"2.0","id":callback_id,
-                "method":"fs/write_text_file","params":{
-                    "sessionId":"foreign-correlation-barrier","path":forbidden,"content":"must not be written"
-                }})).await;
-        let reply = real_control_deadline(fixture.native.reply()).await;
-        assert_eq!(reply["id"], callback_id);
-        assert_eq!(reply["error"]["code"], control_protocol::INVALID_PARAMS);
-        assert!(!forbidden.exists());
-        // A direct refusal proves reader progress, not SDK or parent application.
-        let barrier = format!("parent-processed-{callback_id}");
-        fixture.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":"foreign-correlation-barrier","update":{
-                    "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":barrier}
-                }
-            }})).await;
-        real_control_deadline(async {
-            loop {
-                let events = fixture.store.replay_from(&fixture.client.id, 0).unwrap();
-                if let Some(stored) = events.iter().find(|stored| {
-                    matches!(stored.event.as_ref(),
-                        Event::AgentMessageChunk { text, .. } if text == &barrier
-                    )
-                }) {
-                    assert_eq!(stored.metadata.scope, EventScope::HistoryOnly);
-                    assert_eq!(
-                        stored
-                            .metadata
-                            .reported_session_id
-                            .as_ref()
-                            .map(|id| id.0.as_ref()),
-                        Some("foreign-correlation-barrier")
-                    );
-                    assert!(stored.metadata.operation.is_none());
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-    }
-
-    async fn release_real_prompt_and_keep_the_next_owner(release_before_start: bool) {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(move |scope| {
-            Box::pin(async move {
-                let directory = scope.tempdir();
-                let forbidden = directory.path().join("foreign-write");
-                let mut fixture = ManagedControlFixture::new(scope).await;
-                let actual = fixture.client.actual();
-                let control = actual.test_control();
-                let state = actual.test_connection_state();
-                let terminal = state.test_terminal.get().unwrap().clone();
-                let in_flight = state.test_in_flight.get().unwrap().clone();
-                let shim = state.test_shim.get().unwrap().clone();
-                let mut observed = observe_real_relay(&control);
-                let relay_gate = if release_before_start {
-                    let write = shim.lock().await;
-                    fixture.native.send(serde_json::json!({
-                        "jsonrpc":"2.0","method":"session/update","params":{
-                            "sessionId":"release-before-start-barrier","update":{
-                                "sessionUpdate":"agent_message_chunk",
-                                "content":{"type":"text","text":"block the actual control reader"}
-                            }
-                        }
-                    })).await;
-                    real_relay_observation(
-                        &mut observed,
-                        TestRelayStage::Prepared,
-                        "session/update",
-                    )
-                    .await;
-                    Some(write)
-                } else {
-                    None
-                };
-                let old = fixture.start_prompt("real abandoned input").await;
-                let (old_scope, old_window) = if release_before_start {
-                    let completion = control.completion.lock().unwrap();
-                    match &*completion {
-                        PromptCompletion::Pending {
-                            prompt_req_id: None,
-                            scope,
-                            window_id: None,
-                            ..
-                        } => (scope.clone(), None),
-                        _ => panic!("reader must not have bound the abandoned start"),
-                    }
-                } else {
-                    let (scope, window) = real_pending_scope(&control, &old).await;
-                    (scope, Some(window))
-                };
-                control.release_local_prompt();
-                assert!(matches!(
-                    *control.completion.lock().unwrap(),
-                    PromptCompletion::LocalIdle
-                ));
-                assert_eq!(
-                    control.abandoned_starts.load(AtomicOrdering::Relaxed),
-                    usize::from(release_before_start),
-                );
-                let next = fixture.start_prompt("real next explicit input").await;
-                assert_ne!(old["id"], next["id"]);
-                // Both requests reached the Native peer before the delayed start is released.
-                drop(relay_gate);
-                let (next_scope, next_window) = real_pending_scope(&control, &next).await;
-                assert_ne!(old_scope.correlation(), next_scope.correlation());
-                if let Some(old_window) = old_window {
-                    assert_ne!(old_window, next_window);
-                }
-                assert_eq!(control.abandoned_starts.load(AtomicOrdering::Relaxed), 0);
-                let turn = terminal.current_turn();
-                assert!(!terminal.claimed());
-                assert!(in_flight.load(AtomicOrdering::Acquire));
-                fixture.complete(&old, "end_turn").await;
-                drained_old_completion(&mut fixture, "released-original-barrier", &forbidden).await;
-                assert_eq!(
-                    real_pending_scope(&control, &next).await,
-                    (next_scope.clone(), next_window),
-                );
-                assert_eq!(terminal.current_turn(), turn);
-                assert!(!terminal.claimed());
-                assert!(in_flight.load(AtomicOrdering::Acquire));
-                let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                fixture.complete(&next, "end_turn").await;
-                own_stop(&fixture, &next).await;
-                assert_one_real_stopped(&fixture, before, &next, &next_scope, next_window);
-                assert_eq!(terminal.current_turn(), turn);
-                assert!(terminal.claimed());
-                assert!(!in_flight.load(AtomicOrdering::Acquire));
-                let methods = fixture.native.requests();
-                assert_eq!(
-                    methods
-                        .iter()
-                        .filter(|method| *method == "session/new")
-                        .count(),
-                    1
-                );
-                assert_eq!(
-                    methods
-                        .iter()
-                        .filter(|method| *method == "session/prompt")
-                        .count(),
-                    2
-                );
-                assert!(!methods.iter().any(|method| matches!(
-                    method.as_str(),
-                    "session/load" | "session/fork" | "session/cancel"
-                )));
-                fixture.client.shutdown().await.unwrap();
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn released_local_prompt_lets_the_next_prompt_through_and_ignores_the_late_completion() {
-        release_real_prompt_and_keep_the_next_owner(false).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn released_unbound_waiter_start_and_completion_never_settle_the_next_waiter() {
-        release_real_prompt_and_keep_the_next_owner(true).await;
-    }
-
-    #[tokio::test]
-    async fn oversized_reverse_reply_becomes_error_without_poisoning_connection() {
-        use tokio::io::AsyncWriteExt;
-        let tmp = tempfile::Builder::new()
-            .prefix("aoe-ctl-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let stream = accept_hello(
-                &listener,
-                "oversize",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            let (mut read, mut write) = stream.into_split();
-            let _ = control_protocol::read_frame(&mut read).await.unwrap();
-            for call_id in [41, 42] {
-                let call = ControlBody::ServerCall {
-                    call_id,
-                    method: "fs/read_text_file".into(),
-                    params: serde_json::json!({}),
-                    evidence: control_protocol::NativeNotifyEvidence::default(),
-                };
-                control_protocol::write_frame(&mut write, &call)
-                    .await
-                    .unwrap();
-                let reply = control_protocol::read_frame(&mut read)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(match (call_id, reply) {
-                    (41, ControlBody::ServerError { call_id: 41, error }) =>
-                        error.code == control_protocol::INTERNAL_ERROR,
-                    (
-                        42,
-                        ControlBody::ServerResult {
-                            call_id: 42,
-                            result,
-                        },
-                    ) => result == serde_json::json!({"ok": true}),
-                    _ => false,
-                });
-            }
-        });
-
-        let (_, crate_side) = connect(&control, "oversize", Arc::new(TerminalClaim::new()), false)
-            .await
-            .unwrap();
-        let (read, mut write) = tokio::io::split(crate_side);
-        let mut read = BufReader::new(read);
-        let huge = "x".repeat(control_protocol::MAX_CONTROL_FRAME_BYTES as usize);
-        for result in [
-            serde_json::json!({"content": huge}),
-            serde_json::json!({"ok": true}),
-        ] {
-            let mut line = String::new();
-            read.read_line(&mut line).await.unwrap();
-            let call: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            let mut response = serde_json::to_vec(&serde_json::json!({
-                "jsonrpc": "2.0", "id": call["id"], "result": result,
-            }))
-            .unwrap();
-            response.push(b'\n');
-            write.write_all(&response).await.unwrap();
-        }
-        fake.await.unwrap();
-    }
-
-    /// A shed marker keeps its place among the buffered adapter frames, so it
-    /// credits only after the frames sent before it.
-    #[tokio::test]
-    async fn a_shed_marker_keeps_its_stream_position() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let mut peer = accept_hello(
-                &listener,
-                "shed",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            let forged = ControlBody::Notify {
-                method: ADAPTER_FRAMES_SHED_METHOD.into(),
-                params: serde_json::json!({ "count": 100 }),
-                replay: None,
-                evidence: Default::default(),
-            };
-            control_protocol::write_frame(&mut peer, &forged)
-                .await
-                .unwrap();
-            for n in 1..=2 {
-                let body = ControlBody::Notify {
-                    method: "x/frame".into(),
-                    params: serde_json::json!({ "n": n }),
-                    replay: None,
-                    evidence: Default::default(),
-                };
-                control_protocol::write_frame(&mut peer, &body)
-                    .await
-                    .unwrap();
-            }
-            control_protocol::write_frame(&mut peer, &ControlBody::AdapterFramesShed { count: 3 })
-                .await
-                .unwrap();
-            peer
-        });
-        let (client, crate_side) = connect(&control, "shed", Arc::new(TerminalClaim::new()), false)
-            .await
-            .unwrap();
-        let _peer = fake.await.unwrap();
-        let mut lines = BufReader::new(crate_side).lines();
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-                .await
-                .expect("the reader relays every frame")
-                .unwrap()
-                .expect("stream open");
-            seen.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
-        }
-        let methods: Vec<_> = seen.iter().map(|v| v["method"].as_str().unwrap()).collect();
-        assert_eq!(methods, ["x/frame", "x/frame", ADAPTER_FRAMES_SHED_METHOD]);
-        assert_eq!(seen[2]["params"]["count"], 3);
-        assert_eq!(
-            client.ingress.take_discarded_adapter_frames(),
-            0,
-            "the reader credits nothing itself"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn attached_prompt_errors_never_rebase_a_successfully_resumed_session() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| Box::pin(async move {
-                let message = "Unsupported ACP session";
-                let directory = scope.tempdir();
-                let mut prompts = 0;
-                let (config, native) = scope.native_peer(directory.path().into(), "codex", "codex", move |request| {
-                    let id = request.get("id")?;
-                    Some(match request["method"].as_str().unwrap() {
-                        "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                        "session/new" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"sid-stored"}}),
-                        "session/prompt" => {
-                            assert_eq!(request["params"]["sessionId"], "sid-stored");
-                            prompts += 1;
-                            if prompts == 1 {
-                                serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
-                                    "code":-32603,"message":message,
-                                    "data":{"reason":"incoming_transport_closed","privateTokenMarker":"must-not-leak"}
-                                }})
-                            } else {
-                                serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
-                            }
-                        }
-                        method => panic!("unexpected native operation after genuine retained New: {method}"),
-                    })
-                });
-                let original = scope.spawn(config, "resumed-request-error").await.unwrap();
-                original.ready().await;
-                let mut client = scope.adopt(original, false).await;
-                client.ready().await;
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    for (text, expected_reason) in [
-                        ("continue", "prompt_rejected"),
-                        ("explicit next request", "prompt_complete"),
-                    ] {
-                        client.send_prompt(text, &[]).await.unwrap();
-                        let mut diagnostics = 0;
-                        loop {
-                            let event = client.next_event().await.expect("same real SDK connection remains live");
-                            assert!(!serde_json::to_string(&event).unwrap().contains("privateTokenMarker"));
-                            match event {
-                                Event::SessionContextReset { .. } => panic!("ordinary request prose must not rebase"),
-                                Event::AgentStartupError { message, .. } => panic!("{message}"),
-                                Event::AcpConnectionUnavailable { .. } => panic!("peer data is not an EOF observation"),
-                                Event::PromptRuntimeError { message: error, .. } => {
-                                    assert_eq!(expected_reason, "prompt_rejected");
-                                    assert_eq!(error, message);
-                                    diagnostics += 1;
-                                }
-                                Event::Stopped { reason } => {
-                                    assert_eq!(reason, expected_reason);
-                                    assert_eq!(diagnostics, usize::from(expected_reason == "prompt_rejected"));
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }).await.expect("same-runtime request recovery completes");
-                client.shutdown().await.unwrap();
-                let requests = native.requests();
-                assert_eq!(requests.iter().filter(|method| *method == "initialize").count(), 1);
-                assert_eq!(requests.iter().filter(|method| *method == "session/new").count(), 1);
-                assert_eq!(requests.iter().filter(|method| *method == "session/prompt").count(), 2);
-                assert!(!requests.iter().any(|method| matches!(method.as_str(), "session/load" | "session/fork")));
-        })).await;
-    }
 
     #[tokio::test]
     async fn runner_control_eof_closes_transport_and_cancels_prompt() {
@@ -4048,284 +2852,8 @@ mod tests {
         assert_eq!(read.unwrap(), 0);
     }
 
-    /// EOF can be read before `establish` marks the validated proxy hello. The
-    /// loss still reports the proxy, so the order is forced here: the reader
-    /// records the loss first, the mark lands after.
-    #[tokio::test]
-    async fn control_loss_reports_a_proxy_hello_validated_after_eof() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (control, listener) = bind(&tmp);
-        let fake = tokio::spawn(async move {
-            let mut peer = accept_hello(
-                &listener,
-                "late",
-                control_protocol::CONTROL_PROTOCOL_VERSION,
-            )
-            .await;
-            assert!(matches!(
-                control_protocol::read_frame(&mut peer).await.unwrap(),
-                Some(ControlBody::Attach { .. })
-            ));
-        });
-        let (client, _crate_side) =
-            connect(&control, "late", Arc::new(TerminalClaim::new()), false)
-                .await
-                .unwrap();
-        fake.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), client.disconnected.cancelled())
-            .await
-            .expect("reader must observe control EOF");
-        let handle = client.loss_handle();
-        assert!(!handle.get().expect("loss recorded").proxied);
-        client.mark_proxied();
-        assert!(handle.get().expect("loss recorded").proxied);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn native_identity_reattach_uses_runner_id_and_drains_adopted_updates() {
-        use crate::acp::acp_client::SdkTestOptions;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| Box::pin(async move {
-            let directory = scope.tempdir();
-            let own_file = directory.path().join("own");
-            let foreign_file = directory.path().join("foreign");
-            let (config, mut native) = scope.native_peer(directory.path().into(), "codex", "codex", |request| {
-                let id = request.get("id")?;
-                Some(match request["method"].as_str().unwrap() {
-                    "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                    "session/new" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"actual"}}),
-                    other => panic!("adoption must not issue another native session operation: {other}"),
-                })
-            });
-            let original = scope.spawn(config, "native-resume").await.unwrap();
-            original.ready().await;
-            let storage = crate::session::Storage::open_unwatched("test").unwrap();
-            let before = storage.load().unwrap().into_iter().find(|row| row.id == original.id).unwrap();
-            let (fence, release, entered) = scope.gate();
-            let (observed, mut control) = mpsc::unbounded_channel();
-            scope.configure_sdk(SdkTestOptions { bootstrap_fence: Some(fence), control_output: Some(observed), ..Default::default() });
-            let mut client = scope.adopt(original, false).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                entered.await.unwrap();
-                loop {
-                    match control.recv().await.unwrap() {
-                        ControlBody::Initialize { .. } => {}
-                        ControlBody::ResumeSession => break,
-                        other => panic!("unexpected actual adoption request: {other:?}"),
-                    }
-                }
-                let update = |text: &str| serde_json::json!({
-                    "sessionUpdate":"agent_message_chunk",
-                    "content":{"type":"text","text":text}
-                });
-                for index in 0..200 {
-                    native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                        "sessionId":"actual","update":update(&format!("own-{index}"))
-                    }})).await;
-                }
-                native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                    "sessionId":"stale","update":update("FOREIGN")
-                }})).await;
-                for params in [
-                    serde_json::Value::Null,
-                    serde_json::json!(7),
-                    serde_json::json!([]),
-                    serde_json::json!({"update":update("INVALID")}),
-                    serde_json::json!({"notification":{"sessionId":"actual","update":update("INVALID")},"__aoe_control_frame_bytes":0}),
-                    serde_json::json!(["actual", update("INVALID"), null, 0]),
-                ] {
-                    native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":params})).await;
-                }
-                let deep = (0..124).fold(serde_json::Value::Null, |value, _| serde_json::Value::Array(vec![value]));
-                for params in [
-                    serde_json::json!(["actual",update("own-200"),{"deep":deep}]),
-                    serde_json::json!({"sessionId":"actual","update":update("own-201"),"__aoe_control_frame_bytes":{"untrusted":true}}),
-                    serde_json::json!({"sessionId":"actual","update":update("own-202"),"__aoe_control_frame_bytes":u64::MAX}),
-                    serde_json::json!(["actual", update("own-203")]),
-                ] {
-                    native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":params})).await;
-                }
-                native.send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"fs/write_text_file","params":{
-                    "sessionId":"stale","path":foreign_file,"content":"owned"
-                }})).await;
-                let denied = native.reply().await;
-                assert_eq!(denied["id"], 2);
-                assert_eq!(denied["error"]["code"], -32602);
-                assert!(release.release());
-                client.ready().await;
-                native.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"fs/write_text_file","params":{
-                    "sessionId":"actual","path":own_file,"content":"owned"
-                }})).await;
-                let accepted = native.reply().await;
-                assert_eq!(accepted["id"], 1);
-                assert!(accepted.get("error").is_none(), "{accepted}");
-                let mut chunks = Vec::new();
-                let mut resets = 0;
-                let mut assigned = false;
-                while chunks.len() < 205 || !assigned {
-                    match client.next_event().await.unwrap() {
-                        Event::AgentMessageChunk { text, .. } => chunks.push(text),
-                        Event::SessionContextReset { .. } => resets += 1,
-                        Event::AcpSessionAssigned { .. } => assigned = true,
-                        Event::AgentStartupError { message, .. } => panic!("{message}"),
-                        Event::AcpConnectionUnavailable { .. } => panic!("actual native owner remains live"),
-                        _ => {}
-                    }
-                }
-                assert_eq!(resets, 0, "certified adoption cannot replace a different durable selection");
-                assert_eq!(chunks.remove(200), "FOREIGN");
-                assert_eq!(chunks, (0..204).map(|index| format!("own-{index}")).collect::<Vec<_>>());
-                let events = client.app_state().acp_event_store.replay_from(&client.id, 0).unwrap();
-                let foreign = events.iter().find(|event| matches!(&*event.event,
-                    Event::AgentMessageChunk { text, .. } if text == "FOREIGN"
-                )).expect("foreign neutral output remains visible as history");
-                assert_eq!(foreign.metadata.scope, crate::acp::event_sender::EventScope::HistoryOnly);
-                assert_eq!(foreign.metadata.reported_session_id.as_ref().map(|id| id.0.as_ref()), Some("stale"));
-                assert!(foreign.metadata.operation.is_none());
-                assert_eq!(std::fs::read_to_string(&own_file).unwrap(), "owned");
-                assert!(!foreign_file.exists());
-                let after = storage.load().unwrap().into_iter().find(|row| row.id == client.id).unwrap();
-                assert_eq!(after.acp_session_id, before.acp_session_id);
-                assert_eq!(after.resume_binding, before.resume_binding);
-                assert_eq!(after.acp_establishment, before.acp_establishment);
-                client.shutdown().await.unwrap();
-            }).await.expect("actual adopted callbacks and complete identity backlog finish");
-        })).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn same_id_reattach_announces_no_reset() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| Box::pin(async move {
-            let directory = scope.tempdir();
-            let (config, native) = scope.native_peer(directory.path().into(), "codex", "codex", |request| {
-                let id = request.get("id")?;
-                Some(match request["method"].as_str().unwrap() {
-                    "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                    "session/new" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"actual"}}),
-                    other => panic!("no new native operation on same-owner adoption: {other}"),
-                })
-            });
-            let original = scope.spawn(config, "same-id").await.unwrap();
-            original.ready().await;
-            let mut client = scope.adopt(original, false).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    match client.next_event().await.unwrap() {
-                        Event::SessionContextReset { .. } => panic!("same qualified choice must not reset"),
-                        Event::AcpSessionAssigned { .. } => break,
-                        Event::AgentStartupError { message, .. } => panic!("{message}"),
-                        Event::AcpConnectionUnavailable { .. } => panic!("same physical native owner remains live"),
-                        _ => {}
-                    }
-                }
-                client.shutdown().await.unwrap();
-            }).await.expect("real same-owner adoption assigns its certified session");
-            assert_eq!(native.requests().iter().filter(|method| *method == "session/new").count(), 1);
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn native_identity_reattach_preserves_a_full_wire_byte_backlog() {
-        use crate::acp::acp_client::SdkTestOptions;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| Box::pin(async move {
-            let directory = scope.tempdir();
-            let own_file = directory.path().join("own");
-            let (config, mut native) = scope.native_peer(directory.path().into(), "codex", "codex", |request| {
-                let id = request.get("id")?;
-                Some(match request["method"].as_str().unwrap() {
-                    "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                    "session/new" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"s"}}),
-                    other => panic!("no native RPC on read-only adoption: {other}"),
-                })
-            });
-            let original = scope.spawn(config, "byte-backlog").await.unwrap();
-            original.ready().await;
-            let (fence, release, entered) = scope.gate();
-            let (native_seen, received_native) = oneshot::channel();
-            scope.configure_sdk(SdkTestOptions {
-                bootstrap_fence: Some(fence), native_session_seen: Some(native_seen),
-                ..Default::default()
-            });
-            let mut client = scope.adopt(original, false).await;
-            tokio::time::timeout(Duration::from_secs(120), async {
-                entered.await.unwrap();
-                received_native.await.unwrap();
-                let ingress = Arc::clone(&client.actual().test_control().ingress);
-                let state = client.actual().test_connection_state();
-                for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
-                    // Typed f64 expansion exceeds the budget, but genuine wire
-                    // provenance and all three native updates still fit.
-                    let body = ControlBody::Notify { method: "session/update".into(), params: serde_json::json!({
-                        "sessionId":"s",
-                        "update":{"sessionUpdate":"tool_call","toolCallId":id,"title":"t",
-                            "content":vec![serde_json::json!({"type":"content","content":{
-                                "type":"text","text":"x","annotations":{"priority":1}}});20_000]},
-                        "_meta":{"pad":""}
-                    }), replay: None, evidence: crate::acp::control_protocol::NativeNotifyEvidence::default() };
-                    let frame = control_protocol::encode_frame(&body).unwrap();
-                    let padding = (control_protocol::MAX_CONTROL_QUEUE_BYTES - 65_536) / 3 - frame.len();
-                    drop(frame);
-                    let ControlBody::Notify { mut params, .. } = body else { unreachable!() };
-                    params["_meta"]["pad"] = serde_json::Value::String("x".repeat(padding));
-                    native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":params})).await;
-                    loop {
-                        let pending = ingress.test_pending_footprint(false);
-                        let loss = state.loss();
-                        assert!(loss.is_none(), "native byte admission {index}: loss={loss:?}; pending={pending:?}");
-                        let (failed, updates, wire_bytes, _) = pending.expect("actual bootstrap still owns pending replay");
-                        assert!(!failed, "native byte admission {index}: updates={updates}, wire_bytes={wire_bytes}");
-                        if updates == index + 1 {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                }
-                native.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"fs/read_text_file","params":{
-                    "sessionId":"unknown","path":own_file
-                }})).await;
-                let denied = native.reply().await;
-                assert_eq!(denied["id"], 1);
-                assert_eq!(denied["error"]["code"], -32602, "{denied}");
-                let (failed, updates, wire_bytes, typed_bytes) = ingress
-                    .test_pending_footprint(true).expect("bootstrap remains fenced");
-                assert!(!failed);
-                assert_eq!(updates, 3);
-                assert!(wire_bytes <= control_protocol::MAX_CONTROL_QUEUE_BYTES);
-                assert!(typed_bytes > control_protocol::MAX_CONTROL_QUEUE_BYTES);
-                while let Ok(event) = client.try_recv() {
-                    assert!(!matches!(event, Event::AcpSessionAssigned { .. } | Event::ToolCallStarted { .. }),
-                        "publication crossed the actual SDK bootstrap fence: {event:?}");
-                }
-                assert!(release.release());
-                client.ready().await;
-                native.send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"fs/write_text_file","params":{
-                    "sessionId":"s","path":own_file,"content":"owned"
-                }})).await;
-                let accepted = native.reply().await;
-                assert_eq!(accepted["id"], 2);
-                assert!(accepted.get("error").is_none(), "{accepted}");
-                let mut calls = Vec::new();
-                while calls.len() < 3 {
-                    match client.next_event().await.unwrap() {
-                        Event::ToolCallStarted { tool_call } => calls.push(tool_call.id),
-                        Event::AgentStartupError { message, .. } => panic!("{message}"),
-                        Event::AcpConnectionUnavailable { .. } => panic!("producer-admitted byte backlog must remain live"),
-                        _ => {}
-                    }
-                }
-                assert_eq!(calls, ["a", "b", "c"]);
-                assert_eq!(std::fs::read_to_string(&own_file).unwrap(), "owned");
-                client.shutdown().await.unwrap();
-            }).await.expect("full real wire-byte backlog survives actual SDK admission");
-        })).await;
-    }
-
-    /// An untrusted Hello, an absent socket, or a hard dial error yields no
-    /// client, no terminal claim, and no event.
+    /// Neither a transient attach failure nor an admission refusal claims the
+    /// terminal or produces a client.
     #[tokio::test]
     #[serial_test::serial]
     async fn failed_attach_leaves_guard_unclaimed() {
@@ -4339,1136 +2867,70 @@ mod tests {
             .unwrap();
         let (mismatch, listener) = bind(&tmp);
         let fake = tokio::spawn(async move { accept_hello(&listener, "s", 999).await });
+        let interrupted = tmp.path().join("interrupted.sock");
+        let listener = tokio::net::UnixListener::bind(&interrupted).unwrap();
+        let disconnect = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+        });
         let absent =
             crate::process::worker::control_socket_sibling(&tmp.path().join("absent.sock"));
         let overlong = tmp.path().join("x".repeat(200));
         use crate::process::worker_registry::ControlRefusalReason;
         for (path, expected) in [
-            (&mismatch, ControlRefusalReason::ProtocolIncompatible),
-            (&absent, ControlRefusalReason::OwnershipUnconfirmed),
-            (&overlong, ControlRefusalReason::OwnershipUnconfirmed),
+            (&mismatch, Some(ControlRefusalReason::ProtocolIncompatible)),
+            (&interrupted, None),
+            (&absent, None),
+            (&overlong, Some(ControlRefusalReason::OwnershipUnconfirmed)),
         ] {
             let guard = Arc::new(TerminalClaim::new());
             let Err(error) = connect(path, "s", guard.clone(), false).await else {
                 panic!("attach to {} must fail", path.display());
             };
-            let AcpError::RetainedRuntimeUnavailable(refusal) = error else {
-                panic!("attach failures must preserve typed non-destructive refusal");
-            };
-            assert_eq!(refusal.reason, expected);
-            assert_eq!(refusal.owner, Some(fixture_owner()));
+            match (path, expected, error) {
+                (_, Some(expected), AcpError::RetainedRuntimeUnavailable(refusal)) => {
+                    assert_eq!(refusal.reason, expected);
+                    assert_eq!(refusal.owner, Some(fixture_owner()));
+                }
+                (path, None, AcpError::AttachInterrupted) if path == &interrupted => {}
+                (path, None, AcpError::AttachTimedOut) if path == &absent => {}
+                (path, _, error) => {
+                    panic!("unexpected attach failure at {}: {error:?}", path.display());
+                }
+            }
             assert!(!guard.claimed());
         }
-        let _ = fake.await;
-    }
-
-    /// Actual SDK Load replay and prompt completion wait for preceding update application.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn barriers_wait_for_updates_applied_by_the_crate() {
-        use crate::acp::acp_client::SdkTestOptions;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use futures_util::FutureExt as _;
-        with_managed(|scope| Box::pin(async move {
-            let directory = scope.tempdir();
-            let (prime_config, _) = scope.native_peer(directory.path().into(), "codex", "codex", |request| {
-                let id = request.get("id")?;
-                Some(match request["method"].as_str().unwrap() {
-                    "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                    "session/new" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"s"}}),
-                    other => panic!("unexpected original native operation: {other}"),
-                })
-            });
-            let original = scope.spawn(prime_config, "replay-prime").await.unwrap();
-            original.ready().await;
-            let (load_id, load_requested) = oneshot::channel();
-            let (prompt_id, mut prompt_requested) = mpsc::unbounded_channel();
-            let mut load_id = Some(load_id);
-            let (config, native) = scope.native_peer(directory.path().into(), "codex", "codex", move |request| {
-                let id = request.get("id")?;
-                match request["method"].as_str().unwrap() {
-                    "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{
-                        "protocolVersion":1,"agentCapabilities":{"loadSession":true}
-                    }})),
-                    "session/load" => {
-                        assert_eq!(request["params"]["sessionId"], "s");
-                        load_id.take().unwrap().send(id.clone()).unwrap();
-                        None
-                    }
-                    "session/prompt" => {
-                        assert_eq!(request["params"]["sessionId"], "s");
-                        prompt_id.send(id.clone()).unwrap();
-                        None
-                    }
-                    other => panic!("no implicit New or retry in a real retained Load: {other}"),
-                }
-            });
-            let (update_gate, release_update, entered_update) = scope.gate();
-            scope.configure_sdk(SdkTestOptions { update: Some(update_gate), ..Default::default() });
-            let mut client = scope.retained_after(original, config, "replayed").await;
-            tokio::time::timeout(Duration::from_secs(15), async {
-                let id = load_requested.await.unwrap();
-                native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                    "sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed"}}
-                }})).await;
-                native.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
-                entered_update.await.unwrap();
-                let control = client.actual().test_control();
-                let replayed = control.session_replayed();
-                tokio::pin!(replayed);
-                assert!(replayed.as_mut().now_or_never().is_none(), "Load cannot count as replayed mid-handler");
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-                loop {
-                    match tokio::time::timeout_at(deadline, client.next_event()).await {
-                        Err(_) => break,
-                        Ok(None) => panic!("retained Load closed while its update handler was held"),
-                        Ok(Some(event)) => assert!(!matches!(event, Event::AcpSessionAssigned { .. }),
-                            "assignment crossed the actual held SDK update handler"),
-                    }
-                }
-                assert!(release_update.release());
-                replayed.await;
-                client.ready().await;
-                loop {
-                    match client.next_event().await.expect("actual parent publishes the replay") {
-                        Event::AcpSessionAssigned { .. } => break,
-                        Event::AgentStartupError { message, .. } => panic!("{message}"),
-                        Event::AcpConnectionUnavailable { .. } => panic!("retained Load remains live"),
-                        _ => {}
-                    }
-                }
-                for limited in [false, true] {
-                    let (update_gate, release_update, entered_update) = scope.gate();
-                    client.actual().gate_next_update(update_gate);
-                    client.send_prompt("apply usage before settling", &[]).await.unwrap();
-                    let id = prompt_requested.recv().await.unwrap();
-                    for (session, used, resets_at) in [("s", 100, 4_102_444_800_i64), ("foreign", 999, 4_102_444_900_i64)] {
-                        native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                            "sessionId":session,"update":{
-                                "sessionUpdate":"usage_update","used":used,"size":200,
-                                "_meta":{"_claude/rateLimit":{
-                                    "status":"rejected","rateLimitType":"five_hour","resetsAt":resets_at
-                                }}
-                            }
-                        }})).await;
-                    }
-                    let outcome = if limited {
-                        serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
-                            "code":-32000,"message":"actual native quota refusal","data":{"errorKind":"rate_limit"}
-                        }})
-                    } else {
-                        serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
-                    };
-                    native.send(outcome).await;
-                    entered_update.await.unwrap();
-                    while control.settled.lock().unwrap().is_none() {
-                        while let Ok(event) = client.try_recv() {
-                            assert!(!matches!(event, Event::Stopped { .. } | Event::RateLimit { .. }),
-                                "prompt settled before its actual SDK update handler: {event:?}");
-                        }
-                        tokio::task::yield_now().await;
-                    }
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-                    loop {
-                        match tokio::time::timeout_at(deadline, client.next_event()).await {
-                            Err(_) => break,
-                            Ok(None) => panic!("original native request remains live until update application"),
-                            Ok(Some(event)) => assert!(!matches!(event, Event::Stopped { .. } | Event::RateLimit { .. }),
-                                "native outcome crossed the held SDK update handler: {event:?}"),
-                        }
-                    }
-                    assert!(release_update.release());
-                    let mut events = Vec::new();
-                    loop {
-                        let event = client.next_event().await.unwrap();
-                        let stopped = matches!(event, Event::Stopped { .. });
-                        events.push(event);
-                        if stopped { break; }
-                    }
-                    let usage = events.iter().position(|event| matches!(event,
-                        Event::UsageUpdated { usage } if usage.used == 100)).unwrap();
-                    let stopped = events.iter().position(|event| matches!(event, Event::Stopped { .. })).unwrap();
-                    assert!(usage < stopped);
-                    let quotas: Vec<_> = events.iter().enumerate().filter(|(_, event)| matches!(event, Event::RateLimit { .. })).collect();
-                    assert_eq!(quotas.len(), usize::from(limited), "usage metadata cannot invent a Native quota outcome");
-                    if limited {
-                        assert!(usage < quotas[0].0 && quotas[0].0 < stopped);
-                        assert!(matches!(quotas[0].1, Event::RateLimit { info }
-                            if info.resets_at.is_some_and(|at| at.as_unix_secs() == 4_102_444_800)));
-                    }
-                    let expected = if limited { "rate_limited" } else { "prompt_complete" };
-                    assert!(matches!(&events[stopped], Event::Stopped { reason } if reason == expected));
-                }
-                assert_eq!(native.requests().iter().filter(|method| *method == "session/load").count(), 1);
-                assert_eq!(native.requests().iter().filter(|method| *method == "session/prompt").count(), 2);
-                assert!(!native.requests().iter().any(|method| method == "session/new"));
-                client.shutdown().await.unwrap();
-            }).await.expect("actual SDK replay and prompt barriers settle in order");
-        })).await;
-    }
-    async fn send_adopted_backlog(
-        native: &crate::acp::supervisor::test_support::managed::NativePeer,
-        prompt_id: &serde_json::Value,
-    ) {
-        for index in 0..12 {
-            native
-                .send(
-                    serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                        "sessionId":"sid-adopted","update":{
-                            "sessionUpdate":"agent_message_chunk",
-                            "content":{"type":"text","text":format!("prior output {index}\n")}
-                        }
-                    }}),
-                )
-                .await;
-        }
-        native
-            .send(serde_json::json!({"jsonrpc":"2.0","id":prompt_id,"error":{
-                "code":-32603,"message":"adopted request failed",
-                "data":{"privateTokenMarker":"must-not-leak"}
-            }}))
-            .await;
+        fake.await.unwrap();
+        disconnect.await.unwrap();
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn fresh_initialize_refusal_never_assigns_or_applies() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| {
-            Box::pin(async move {
-                // A genuine retained owner cannot change its cached successful
-                // initialize into failure. Keep Fresh refusal separate from adoption.
-                let directory = scope.tempdir();
-                let (config, native) =
-                    scope.native_peer(directory.path().into(), "gemini", "gemini", |request| {
-                        let id = request.get("id")?;
-                        assert_eq!(request["method"], "initialize");
-                        Some(serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
-                            "code":-32603,"message":"initialize failed",
-                            "data":{"privateTokenMarker":"must-not-leak"}
-                        }}))
-                    });
-                let (id, mut observed) = scope.create_observed(config, "initialize-refused").await;
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        let frame = observed
-                            .recv()
-                            .await
-                            .expect("pre-factory observer must not lag");
-                        if frame.session_id != id {
-                            continue;
-                        }
-                        assert!(!serde_json::to_string(&frame.event)
-                            .unwrap()
-                            .contains("privateTokenMarker"));
-                        assert!(!matches!(&*frame.event, Event::AcpSessionAssigned { .. }));
-                        if matches!(&*frame.event, Event::AgentStartupError { .. }) {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .expect("real native initialize refusal reaches its actual creator");
-                assert_eq!(
-                    native
-                        .requests()
-                        .iter()
-                        .filter(|method| *method == "initialize")
-                        .count(),
-                    1
-                );
-                assert!(!native
-                    .requests()
-                    .iter()
-                    .any(|method| method == "session/new"));
-                let rows = crate::session::Storage::open_unwatched("test")
-                    .unwrap()
-                    .load()
-                    .unwrap();
-                assert!(rows.iter().filter(|row| row.id == id).all(|row| !matches!(
-                    row.acp_establishment,
-                    Some(crate::acp::establishment::AcpEstablishment::Applied { .. })
-                )));
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_commit() {
-        use crate::acp::acp_client::SdkTestOptions;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use crate::process::runner::test_support::managed_runner::child_if_requested;
-        use futures_util::FutureExt as _;
-        const TEST_NAME: &str = "acp::acp_client::control::tests::adopted_failure_barrier_orders_buffered_notifications_and_bootstrap_commit";
-        if child_if_requested(TEST_NAME).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-            for (case_index, (cached_before_initialize, close_control, established_first)) in [
-                (true, false, false),
-                (false, false, false),
-                (false, false, true),
-                (true, true, false),
-                (false, true, false),
-                (false, true, true),
-            ].into_iter().enumerate() {
-                let directory = scope.tempdir();
-                let inspection = scope.inspect_next_runner(TEST_NAME);
-                let (first_prompt, prompt_started) = oneshot::channel();
-                let mut first_prompt = Some(first_prompt);
-                let (config, mut native) = scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
-                    let id = request.get("id")?;
-                    match request["method"].as_str().unwrap() {
-                        "initialize" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
-                        "session/new" => Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"sid-adopted"}})),
-                        "session/prompt" => {
-                            assert_eq!(request["params"]["sessionId"], "sid-adopted");
-                            if let Some(started) = first_prompt.take() {
-                                started.send(id.clone()).unwrap();
-                                None
-                            } else {
-                                Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}))
-                            }
-                        }
-                        other => panic!("no implicit native establishment during adoption: {other}"),
-                    }
-                });
-                let original = scope.spawn(config, "adopted-barrier").await.unwrap();
-                original.ready().await;
-                original.send_prompt("genuine in-flight original", &[]).await.unwrap();
-                let prompt_id = tokio::time::timeout(Duration::from_secs(10), prompt_started).await.unwrap().unwrap();
-                let (fence, release, entered) = scope.gate();
-                let (native_seen, received_native) = oneshot::channel();
-                scope.configure_sdk(SdkTestOptions {
-                    bootstrap_fence: (!established_first).then_some(fence),
-                    native_session_seen: Some(native_seen),
-                    ..Default::default()
-                });
-                let mut client = scope.adopt_with(original, true, || async {
-                    if cached_before_initialize {
-                        tokio::time::timeout(Duration::from_secs(10), async {
-                            // Detach joins the SDK, but the real runner still
-                            // has to observe that socket's EOF. No original
-                            // writer may consume this before-init backlog.
-                            loop {
-                                let snapshot = inspection.query("snapshot").await;
-                                if snapshot["attached"] == false {
-                                    assert_eq!(snapshot["queued_frames"], 0, "the original SDK left no earlier queue frames");
-                                    assert_eq!(snapshot["retained_bytes"], 0, "the original prompt has not completed yet");
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(5)).await;
-                            }
-                            send_adopted_backlog(&native, &prompt_id).await;
-                            loop {
-                                let snapshot = inspection.query("snapshot").await;
-                                let completions = snapshot["queued_prompt_completions"].as_array().unwrap();
-                                if let Some(completion) = completions.iter().find(|entry| entry[0] == prompt_id) {
-                                    assert_eq!(snapshot["attached"], false, "no second SDK has initialized");
-                                    assert_eq!(completions.len(), 1, "one real original outcome is cached");
-                                    assert_eq!(completion[1], 12, "native chunks precede their cached outcome");
-                                    assert_eq!(completion[2], 12, "all twelve native notifications are cached");
-                                    assert_eq!(completion[3], true, "the cached original result is the native error");
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(5)).await;
-                            }
-                        }).await.expect("the genuine native outcome is cached before the new SDK initializes");
-                    }
-                }).await;
-                let actual = client.actual();
-                let control = actual.test_control();
-                let state = actual.test_connection_state();
-                let terminal = state.test_terminal.get().unwrap().clone();
-                let in_flight = state.test_in_flight.get().unwrap().clone();
-                let task = actual.observe_sdk_task();
-                let adopted_turn = terminal.current_turn();
-                assert_ne!(control.peer_identity().pid, std::process::id());
-                let retain = |events: &mut Vec<Event>, event: Event| {
-                    if matches!(&event, Event::AcpSessionAssigned { connection_ready: true, .. }) {
-                        assert!(actual.establishment_projection().and_then(|projection| projection.applied()).is_some(),
-                            "a ready assignment requires the actual Applied projection");
-                    }
-                    events.push(event);
-                };
-                let mut events = Vec::new();
-                const PHASES: &[&str] = &[
-                    "bootstrap_gate",
-                    "native_seen",
-                    "ready_before_pressure",
-                    "assignment_before_pressure",
-                    "drain_receive_pause",
-                    "backlog_written",
-                    "ordered_reverse_denial",
-                    "control_close_requested",
-                    "control_rx_closed",
-                    "gate_released",
-                    "failed_stopped",
-                    "fatal_observed",
-                    "foreground_finished",
-                    "eof_cancel_refusal",
-                    "eof_prompt_refusal",
-                    "prepare_original_retirement",
-                    "sdk_task_joined",
-                    "retired",
-                    "forged_call_written",
-                    "forged_call_rejected",
-                    "plan_written",
-                    "plan_observed",
-                    "ready_before_next_prompt",
-                    "next_prompt_sent",
-                    "next_prompt_stopped",
-                ];
-                let phase = std::sync::atomic::AtomicUsize::new(0);
-                let completed = tokio::time::timeout(Duration::from_secs(10), async {
-                    if !established_first { entered.await.unwrap(); }
-                    phase.store(1, AtomicOrdering::Relaxed);
-                    received_native.await.unwrap();
-                    if established_first {
-                        phase.store(2, AtomicOrdering::Relaxed);
-                        client.ready().await;
-                        phase.store(3, AtomicOrdering::Relaxed);
-                        loop {
-                            let event = client.next_event().await.unwrap();
-                            let assigned = matches!(event, Event::AcpSessionAssigned { .. });
-                            retain(&mut events, event);
-                            if assigned { break; }
-                        }
-                    }
-                    // Fill the real SDK lane while its sole drain is paused.
-                    phase.store(4, AtomicOrdering::Relaxed);
-                    let pause = client.pause_drain().await;
-                    let sender = actual.test_event_queue().upgrade().unwrap();
-                    while let Some(result) = sender.historical().send(
-                        Event::AuthStatusUpdated { status: None },
-                    ).now_or_never() {
-                        result.expect("actual SDK event lane remains open");
-                    }
-                    assert_eq!(sender.capacity(), 0, "public queue is full before adopted publication");
-                    phase.store(5, AtomicOrdering::Relaxed);
-                    if !cached_before_initialize { send_adopted_backlog(&native, &prompt_id).await; }
-                    phase.store(6, AtomicOrdering::Relaxed);
-                    let barrier_id = 10_000_i64 + case_index as i64;
-                    let barrier_path = directory.path().join("denied-ordering-barrier");
-                    assert!(!barrier_path.exists());
-                    native.send(serde_json::json!({
-                        "jsonrpc": "2.0", "id": barrier_id,
-                        "method": "fs/write_text_file",
-                        "params": {
-                            "sessionId": "not-the-selected-session",
-                            "path": barrier_path,
-                            "content": "must not be written"
-                        }
-                    })).await;
-                    let denied = native.reply().await;
-                    assert_eq!(denied["id"], barrier_id);
-                    assert_eq!(denied["error"]["code"], -32602);
-                    assert!(!barrier_path.exists());
-                    assert_eq!(sender.capacity(), 0);
-                    assert!(!terminal.claimed(), "receipt is not publication under backpressure");
-                    assert_eq!(terminal.current_turn(), adopted_turn);
-                    assert!(in_flight.load(AtomicOrdering::Acquire));
-                    let operation_scope = match &*control.completion.lock().unwrap() {
-                        PromptCompletion::Adopted(Some(head)) => head.scope.clone(),
-                        _ => panic!("unpublished completion must retain its actual adopted head"),
-                    };
-                    while let Ok(event) = client.try_recv() {
-                        assert!(!matches!(&event,
-                            Event::PromptRuntimeError { .. }
-                                | Event::Stopped { .. }
-                                | Event::AcpConnectionUnavailable { .. }
-                                | Event::AgentStartupError { .. }),
-                            "completion crossed the actual publication boundary: {event:?}");
-                        retain(&mut events, event);
-                    }
-                    if close_control {
-                        phase.store(7, AtomicOrdering::Relaxed);
-                        inspection.query("close-control").await;
-                        phase.store(8, AtomicOrdering::Relaxed);
-                        loop {
-                            let ended = control.handshake_rx.lock().await.is_closed();
-                            if ended { break; }
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                    phase.store(9, AtomicOrdering::Relaxed);
-                    if !established_first { assert!(release.release()); }
-                    drop(pause);
-                    drop(sender);
-                    phase.store(10, AtomicOrdering::Relaxed);
-                    loop {
-                        let event = client.next_event().await.unwrap();
-                        let stopped = matches!(event, Event::Stopped { .. });
-                        retain(&mut events, event);
-                        if stopped { break; }
-                    }
-                    let diagnostic = events.iter().position(|event| matches!(event, Event::PromptRuntimeError { .. })).unwrap();
-                    assert_eq!(events[..diagnostic].iter().filter(|event| matches!(event, Event::AgentMessageChunk { .. })).count(), 12);
-                    assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { .. })).count(), 1);
-                    assert!(matches!(events.last(), Some(Event::Stopped { reason }) if reason == "prompt_failed"));
-                    assert_eq!(terminal.current_turn(), adopted_turn, "buffered output cannot invent a main-turn epoch");
-                    assert!(!in_flight.load(AtomicOrdering::Acquire));
-                    assert!(!serde_json::to_string(&events).unwrap().contains("privateTokenMarker"));
-                    if close_control {
-                        phase.store(11, AtomicOrdering::Relaxed);
-                        loop {
-                            let event = client.next_event().await.unwrap();
-                            let fatal = matches!(event, Event::AcpConnectionUnavailable { .. });
-                            retain(&mut events, event);
-                            if fatal { break; }
-                        }
-                        phase.store(12, AtomicOrdering::Relaxed);
-                        while !actual.connection_state.driver_finished() {
-                            tokio::task::yield_now().await;
-                        }
-                        let expected = actual.connection_unavailable().expect("actual sticky Control EOF");
-                        assert!(matches!(expected, crate::acp::state::AcpConnectionUnavailability {
-                            source: crate::acp::state::AcpConnectionSource::Control,
-                            cause: crate::acp::state::AcpConnectionCause::IncomingEnded, ..
-                        }));
-                        assert!(!control.peer_process.exited().unwrap());
-                        assert_eq!(actual.connected_runner(), Some(control.peer_identity()), "SDK EOF preserves the captured Native owner");
-                        phase.store(13, AtomicOrdering::Relaxed);
-                        let _ = control.cancel(operation_scope.clone()).await;
-                        let request: agent_client_protocol::v1::schema::PromptRequest =
-                            serde_json::from_value(serde_json::json!({
-                                "sessionId":"sid-adopted",
-                                "prompt":[{"type":"text","text":"must be refused after observed EOF"}]
-                            })).unwrap();
-                        phase.store(14, AtomicOrdering::Relaxed);
-                        let error = match control.prompt(serde_json::to_value(request).unwrap(), operation_scope).await {
-                            Err(error) => error,
-                            Ok(_) => panic!("known Control EOF admitted a native prompt"),
-                        };
-                        assert!(matches!(&error, AcpError::ConnectionUnavailable(observation) if *observation == expected),
-                            "unexpected EOF admission error: {error:?}");
-                        let requests = native.requests();
-                        for (method, count) in [("session/new", 1), ("session/prompt", 1),
-                            ("session/load", 0), ("session/fork", 0), ("session/cancel", 0)] {
-                            assert_eq!(requests.iter().filter(|request| request.as_str() == method).count(), count, "{method}");
-                        }
-                        phase.store(15, AtomicOrdering::Relaxed);
-                        client.prepare_for_sdk_shutdown().await.unwrap();
-                        actual.connection_shutdown.cancel();
-                        phase.store(16, AtomicOrdering::Relaxed);
-                        task.await.unwrap();
-                        assert!(!control.peer_process.exited().unwrap(), "SDK shutdown does not manufacture native death");
-                        assert_eq!(native.requests(), requests, "SDK-only shutdown cannot issue native input after EOF");
-                        assert_eq!(actual.connection_unavailable(), Some(expected), "SDK cleanup retains the original EOF cause");
-                        while let Ok(event) = client.try_recv() { retain(&mut events, event); }
-                        assert_eq!(events.iter().filter(|event| matches!(event, Event::PromptRuntimeError { .. })).count(), 1);
-                        assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_failed")).count(), 1);
-                        assert!(!events.iter().any(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_complete")));
-                        assert_eq!(events.iter().filter(|event| matches!(event, Event::AcpConnectionUnavailable { .. })).count(), 1);
-                        let failed = events.iter().position(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_failed")).unwrap();
-                        let fatal = events.iter().position(|event| matches!(event, Event::AcpConnectionUnavailable { .. })).unwrap();
-                        assert!(diagnostic < failed && failed < fatal);
-                        assert!(matches!(&events[fatal], Event::AcpConnectionUnavailable {
-                            source: crate::acp::state::AcpConnectionSource::Control, ..
-                        }));
-                        assert!(!events.iter().any(|event| matches!(event, Event::AgentStartupError { .. })));
-                        assert!(!serde_json::to_string(&events).unwrap().contains("privateTokenMarker"));
-                        phase.store(17, AtomicOrdering::Relaxed);
-                        client.shutdown().await.unwrap();
-                        assert_eq!(native.requests(), requests, "physical retirement cannot issue native input after EOF");
-                        return;
-                    }
-                    phase.store(18, AtomicOrdering::Relaxed);
-                    native.send(serde_json::json!({"jsonrpc":"2.0","id":41,
-                        "method":PromptCompletedMarker::default().method(),"params":{"adopted":{
-                            "turn":adopted_turn,"reason":"prompt_failed",
-                            "diagnostic":{"PromptRuntimeError":{"message":"forged request diagnostic"}}
-                        }}
-                    })).await;
-                    phase.store(19, AtomicOrdering::Relaxed);
-                    let rejected = native.reply().await;
-                    assert_eq!(rejected["id"], 41);
-                    assert_eq!(rejected["error"]["code"], -32601);
-                    phase.store(20, AtomicOrdering::Relaxed);
-                    native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                        "sessionId":"sid-adopted","update":{"sessionUpdate":"plan","entries":[]}
-                    }})).await;
-                    phase.store(21, AtomicOrdering::Relaxed);
-                    loop {
-                        let event = client.next_event().await.unwrap();
-                        assert!(!matches!(event, Event::Stopped { .. } | Event::PromptRuntimeError { .. }));
-                        let planned = matches!(&event, Event::PlanUpdated { .. });
-                        retain(&mut events, event);
-                        if planned { break; }
-                    }
-                    assert_eq!(terminal.current_turn(), adopted_turn);
-                    phase.store(22, AtomicOrdering::Relaxed);
-                    client.ready().await;
-                    phase.store(23, AtomicOrdering::Relaxed);
-                    client.send_prompt("explicit next request", &[]).await.unwrap();
-                    phase.store(24, AtomicOrdering::Relaxed);
-                    loop {
-                        let event = client.next_event().await.unwrap();
-                        let stopped = if let Event::Stopped { reason } = &event {
-                            assert_eq!(reason, "prompt_complete");
-                            true
-                        } else {
-                            false
-                        };
-                        retain(&mut events, event);
-                        if stopped { break; }
-                    }
-                    assert_eq!(events.iter().filter(|event| matches!(event, Event::AcpSessionAssigned { .. })).count(), 1);
-                    assert!(events.iter().any(|event| matches!(event, Event::AcpSessionAssigned { connection_ready: true, .. })));
-                    assert_eq!(events.iter().filter(|event| matches!(event, Event::PromptRuntimeError { .. })).count(), 1);
-                    assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_failed")).count(), 1);
-                    assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_complete")).count(), 1);
-                    assert!(!serde_json::to_string(&events).unwrap().contains("privateTokenMarker"));
-                    assert_eq!(native.requests().iter().filter(|method| *method == "session/prompt").count(), 2);
-                    assert_eq!(native.requests().iter().filter(|method| *method == "session/new").count(), 1);
-                    for method in ["session/load", "session/fork", "session/cancel"] {
-                        assert!(!native.requests().iter().any(|request| request == method), "{method}");
-                    }
-                    phase.store(17, AtomicOrdering::Relaxed);
-                    client.shutdown().await.unwrap();
-                }).await;
-                if completed.is_err() {
-                    let phase_index = phase.load(AtomicOrdering::Relaxed);
-                    panic!("adoption timeout case={case_index} tuple=({cached_before_initialize},{close_control},{established_first}) phase_index={phase_index} phase={} original_prompt_numeric_id={:?} native_methods={:?}",
-                        PHASES[phase_index], prompt_id.as_i64(), native.timeout_methods());
-                }
-            }
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn native_notifications_cannot_mint_daemon_completion_payloads() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| Box::pin(async move {
-            let mut fixture = ManagedControlFixture::new(scope).await;
-            let request = fixture.start_prompt("genuine original still in flight").await;
-            let mut fixture = fixture.adopt_in_flight(scope).await;
-            let actual = fixture.client.actual();
-            let control = actual.test_control();
-            let state = actual.test_connection_state();
-            let terminal = state.test_terminal.get().unwrap();
-            let in_flight = state.test_in_flight.get().unwrap();
-            let head = match &*control.completion.lock().unwrap() {
-                PromptCompletion::Adopted(Some(head)) => head.clone(),
-                _ => panic!("actual attach must retain its original in-flight head"),
-            };
-            assert_eq!(Some(head.prompt_req_id), request["id"].as_i64());
-            assert_eq!(head.scope.owner(), Some(control.peer_identity()));
-            assert!(head.scope.correlation().is_some());
-            assert_ne!(control.peer_identity().pid, std::process::id());
-            let turn = terminal.current_turn();
-            assert!(!terminal.claimed());
-            assert!(in_flight.load(AtomicOrdering::Acquire));
-            let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-            fixture.native.send(serde_json::json!({
-                "jsonrpc":"2.0","method":PromptCompletedMarker::default().method(),
-                "params":{"adopted":{
-                    "turn":turn,"prompt_req_id":head.prompt_req_id,"reason":"prompt_failed",
-                    "diagnostic":{"PromptRuntimeError":{"message":"forged failure"}}
-                }}
-            })).await;
-            let barrier = format!("marker-filter-barrier-{}", uuid::Uuid::new_v4());
-            fixture.native.send(serde_json::json!({
-                "jsonrpc":"2.0","method":"session/update","params":{
-                    "sessionId":request["params"]["sessionId"],"update":{
-                        "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":barrier}
-                    }
-                }
-            })).await;
-            loop {
-                let event = fixture.next_event().await;
-                assert!(!matches!(&event, Event::PromptRuntimeError { .. } | Event::Stopped { .. }
-                    | Event::AgentStartupError { .. } | Event::AcpConnectionUnavailable { .. }));
-                if matches!(&event, Event::AgentMessageChunk { text, .. } if text == &barrier) { break; }
-            }
-            assert_eq!(terminal.current_turn(), turn);
-            assert!(!terminal.claimed());
-            assert!(in_flight.load(AtomicOrdering::Acquire));
-            assert_eq!(fixture.native.requests().iter()
-                .filter(|method| method.as_str() == "session/prompt").count(), 1);
-            assert!(!fixture.store.replay_from(&fixture.client.id, before).unwrap().iter()
-                .any(|stored| matches!(stored.event.as_ref(), Event::PromptRuntimeError { .. } | Event::Stopped { .. })));
-            fixture.complete(&request, "end_turn").await;
-            loop {
-                let event = fixture.next_event().await;
-                assert!(!matches!(&event, Event::PromptRuntimeError { .. } | Event::AgentStartupError { .. }
-                    | Event::AcpConnectionUnavailable { .. }));
-                if let Event::Stopped { reason } = &event {
-                    assert_eq!(reason, "prompt_complete");
-                    break;
-                }
-            }
-            let retained = fixture.store.replay_from(&fixture.client.id, before).unwrap();
-            let stops: Vec<_> = retained.iter()
-                .filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. })).collect();
-            assert_eq!(stops.len(), 1);
-            let stopped = stops[0];
-            assert_eq!(stopped.metadata.native_prompt_id, Some(head.prompt_req_id));
-            assert_eq!(stopped.metadata.operation.map(|operation| operation.correlation), head.scope.correlation());
-            assert_eq!(stopped.metadata.prompt_observation,
-                Some(crate::acp::protocol::AcpPromptObservation::Written { window_id: head.window_id }));
-            assert!(terminal.claimed());
-            assert!(!in_flight.load(AtomicOrdering::Acquire));
-            fixture.client.shutdown().await.unwrap();
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn resumed_prompt_completes_only_for_its_own_runner_request() {
-        use crate::acp::event_sender::EventScope;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-
-        with_managed(|scope| {
-            Box::pin(async move {
-                for old_first in [true, false] {
-                    let directory = scope.tempdir();
-                    let forbidden = directory.path().join("foreign-write");
-                    let mut fixture = ManagedControlFixture::new(scope).await;
-                    let old = fixture
-                        .start_prompt("actual original before reattachment")
-                        .await;
-                    let mut fixture = fixture.adopt_in_flight(scope).await;
-                    let actual = fixture.client.actual();
-                    let control = actual.test_control();
-                    let state = actual.test_connection_state();
-                    let terminal = state.test_terminal.get().unwrap().clone();
-                    let in_flight = state.test_in_flight.get().unwrap().clone();
-                    let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                    let new = fixture.start_prompt("actual new local request").await;
-                    assert_ne!(old["id"], new["id"]);
-                    let (new_scope, new_window) = real_pending_scope(&control, &new).await;
-                    let turn = terminal.current_turn();
-                    if old_first {
-                        fixture.complete(&old, "cancelled").await;
-                        drained_old_completion(&mut fixture, "old-first-barrier", &forbidden).await;
-                        let still_pending = real_pending_scope(&control, &new).await;
-                        assert_eq!(still_pending, (new_scope.clone(), new_window));
-                        assert_eq!(terminal.current_turn(), turn);
-                        assert!(!terminal.claimed());
-                        assert!(in_flight.load(AtomicOrdering::Acquire));
-                    }
-                    fixture.complete(&new, "max_tokens").await;
-                    own_stop(&fixture, &new).await;
-                    assert_eq!(terminal.current_turn(), turn);
-                    assert!(terminal.claimed());
-                    assert!(!in_flight.load(AtomicOrdering::Acquire));
-                    if !old_first {
-                        fixture.complete(&old, "cancelled").await;
-                        drained_old_completion(&mut fixture, "new-first-barrier", &forbidden).await;
-                        assert_eq!(terminal.current_turn(), turn);
-                        assert!(terminal.claimed());
-                        assert!(!in_flight.load(AtomicOrdering::Acquire));
-                    }
-                    let following = fixture.start_prompt("following real local request").await;
-                    let (following_scope, following_window) =
-                        real_pending_scope(&control, &following).await;
-                    assert_ne!(following["id"], new["id"]);
-                    assert_ne!(following_scope.correlation(), new_scope.correlation());
-                    assert_ne!(following_window, new_window);
-                    fixture.complete(&following, "end_turn").await;
-                    own_stop(&fixture, &following).await;
-                    let stored = fixture
-                        .store
-                        .replay_from(&fixture.client.id, before)
-                        .unwrap();
-                    let current: Vec<_> = stored
-                        .iter()
-                        .filter(|stored| {
-                            stored.metadata.scope == EventScope::OperationCurrent
-                                && matches!(stored.event.as_ref(), Event::Stopped { .. })
-                        })
-                        .collect();
-                    assert_eq!(
-                        current.len(),
-                        2,
-                        "only the two actual local requests own current completion"
-                    );
-                    for (stored, request, scope, window) in [
-                        (current[0], &new, &new_scope, new_window),
-                        (current[1], &following, &following_scope, following_window),
-                    ] {
-                        assert_eq!(stored.metadata.native_prompt_id, request["id"].as_i64());
-                        assert_eq!(
-                            stored
-                                .metadata
-                                .operation
-                                .map(|operation| operation.correlation),
-                            scope.correlation()
-                        );
-                        assert_eq!(
-                            stored.metadata.prompt_observation,
-                            Some(crate::acp::protocol::AcpPromptObservation::Written {
-                                window_id: window
-                            })
-                        );
-                    }
-                    assert!(!stored.iter().any(|stored| stored.metadata.scope
-                        == EventScope::OperationCurrent
-                        && stored.metadata.native_prompt_id == old["id"].as_i64()
-                        && matches!(stored.event.as_ref(), Event::Stopped { .. })));
-                    let methods = fixture.native.requests();
-                    assert_eq!(
-                        methods
-                            .iter()
-                            .filter(|method| *method == "session/new")
-                            .count(),
-                        1
-                    );
-                    assert_eq!(
-                        methods
-                            .iter()
-                            .filter(|method| *method == "session/prompt")
-                            .count(),
-                        3
-                    );
-                    assert!(!methods.iter().any(|method| matches!(
-                        method.as_str(),
-                        "session/load" | "session/fork" | "session/cancel"
-                    )));
-                    fixture.client.shutdown().await.unwrap();
-                }
-            })
-        })
-        .await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_runner_on_another_protocol_version_fails_with_a_mismatch_error() {
+    async fn a_legacy_runner_refusal_retains_its_owner_without_admitting_attach() {
         use crate::process::worker_registry::ControlRefusalReason;
-        for version in [5, 6, control_protocol::CONTROL_PROTOCOL_VERSION + 1] {
-            let tmp = tempfile::Builder::new()
-                .prefix("aoe-protocol-refusal-")
-                .tempdir_in("/tmp")
-                .unwrap();
-            let (socket, listener) = bind(&tmp);
-            let peer = tokio::spawn(async move {
-                let mut stream = accept_hello(&listener, "s", version).await;
-                assert!(
-                    matches!(control_protocol::read_frame(&mut stream).await, Ok(None)),
-                    "an incompatible Hello cannot receive Attach or a Native mutation"
-                );
-            });
-            let terminal = Arc::new(TerminalClaim::new());
-            let error = match connect(&socket, "s", terminal.clone(), false).await {
-                Err(error) => error,
-                Ok(_) => panic!("protocol {version} must be refused before attachment"),
-            };
-            let AcpError::RetainedRuntimeUnavailable(refusal) = error else {
-                panic!("protocol mismatch must preserve typed non-destructive refusal");
-            };
-            assert_eq!(refusal.reason, ControlRefusalReason::ProtocolIncompatible);
-            assert_eq!(refusal.owner, Some(fixture_owner()));
-            assert!(!terminal.claimed());
-            peer.await.unwrap();
-        }
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_historical_quota_keeps_only_its_written_window() {
-        use crate::acp::event_sender::EventScope;
-        use crate::acp::protocol::AcpPromptObservation;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-
-        with_managed(|scope| Box::pin(async move {
-            for report_next in [false, true] {
-                let mut fixture = ManagedControlFixture::new(scope).await;
-                let original = fixture.start_prompt("original quota before adoption").await;
-                let mut fixture = fixture.adopt_in_flight(scope).await;
-                let actual = fixture.client.actual();
-                let control = actual.test_control();
-                let state = actual.test_connection_state();
-                let terminal = state.test_terminal.get().unwrap().clone();
-                let in_flight = state.test_in_flight.get().unwrap().clone();
-                let head = match &*control.completion.lock().unwrap() {
-                    PromptCompletion::Adopted(Some(head)) => head.clone(),
-                    _ => panic!("actual adoption retains the original head"),
-                };
-                let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                fixture.native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "method":"session/update", "params":{
-                        "sessionId":original["params"]["sessionId"],
-                        "update":{"sessionUpdate":"usage_update", "used":100, "size":200,
-                            "_meta":{"_claude/rateLimit":{
-                                "status":"rejected", "rateLimitType":"weekly",
-                                "resetsAt":4_102_444_800_i64
-                            }}
-                        }
-                    }
-                })).await;
-                real_control_deadline(async {
-                    loop {
-                        if matches!(fixture.next_event().await,
-                            Event::UsageUpdated { usage } if usage.used == 100)
-                        {
-                            break;
-                        }
-                    }
-                }).await;
-
-                let next = fixture.start_prompt("next explicit input while original is pending").await;
-                let (next_scope, next_window) = real_pending_scope(&control, &next).await;
-                let next_turn = terminal.current_turn();
-                assert_ne!(next_window, head.window_id);
-                assert!(!terminal.claimed());
-                assert!(in_flight.load(AtomicOrdering::Acquire));
-
-                // Both requests are physically outstanding, so this report is Ambiguous.
-                fixture.native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "method":"session/update", "params":{
-                        "sessionId":original["params"]["sessionId"],
-                        "update":{"sessionUpdate":"usage_update", "used":101, "size":200,
-                            "_meta":{"_claude/rateLimit":{
-                                "status":"rejected", "rateLimitType":"weekly",
-                                "resetsAt":4_102_445_000_i64
-                            }}
-                        }
-                    }
-                })).await;
-                real_control_deadline(async {
-                    loop {
-                        if matches!(fixture.next_event().await,
-                            Event::UsageUpdated { usage } if usage.used == 101)
-                        {
-                            break;
-                        }
-                    }
-                }).await;
-                fixture.native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "id":original["id"], "error":{
-                        "code":-32000, "message":"original quota refusal",
-                        "data":{"errorKind":"rate_limit"}
-                    }
-                })).await;
-                let original_events = real_events_until_stopped(&mut fixture, "rate_limited").await;
-                let original_quotas: Vec<_> = original_events.iter().filter_map(|event| {
-                    match event { Event::RateLimit { info } => Some(info), _ => None }
-                }).collect();
-                assert_eq!(original_quotas.len(), 1);
-                assert_eq!(original_quotas[0].kind, "weekly");
-                assert_eq!(original_quotas[0].resets_at.unwrap().as_unix_secs(), 4_102_444_800);
-                assert_eq!(terminal.current_turn(), next_turn);
-                assert!(!terminal.claimed());
-                assert!(in_flight.load(AtomicOrdering::Acquire));
-                assert_eq!(real_pending_scope(&control, &next).await, (next_scope.clone(), next_window));
-                let stored = fixture.store.replay_from(&fixture.client.id, before).unwrap();
-                let quota = stored.iter().find(|stored| {
-                    matches!(stored.event.as_ref(), Event::RateLimit { .. })
-                        && stored.metadata.native_prompt_id == original["id"].as_i64()
-                }).expect("historical original quota was published");
-                assert_eq!(quota.metadata.scope, EventScope::HistoryOnly);
-                assert_eq!(quota.metadata.operation.unwrap().correlation, head.scope.correlation().unwrap());
-                assert_eq!(quota.metadata.prompt_observation, Some(
-                    AcpPromptObservation::Written { window_id: head.window_id }
-                ));
-                assert!(stored.iter().any(|stored| {
-                    matches!(stored.event.as_ref(), Event::UsageUpdated { usage } if usage.used == 101)
-                        && stored.metadata.prompt_observation == Some(AcpPromptObservation::Ambiguous)
-                }));
-
-                if report_next {
-                    fixture.native.send(serde_json::json!({
-                        "jsonrpc":"2.0", "method":"session/update", "params":{
-                            "sessionId":next["params"]["sessionId"],
-                            "update":{"sessionUpdate":"usage_update", "used":102, "size":200,
-                                "_meta":{"_claude/rateLimit":{
-                                    "status":"rejected", "rateLimitType":"five_hour",
-                                    "resetsAt":4_102_444_900_i64
-                                }}
-                            }
-                        }
-                    })).await;
-                    real_control_deadline(async {
-                        loop {
-                            if matches!(fixture.next_event().await,
-                                Event::UsageUpdated { usage } if usage.used == 102)
-                            {
-                                break;
-                            }
-                        }
-                    }).await;
-                }
-                fixture.native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "id":next["id"], "error":{
-                        "code":-32000, "message":"next quota refusal",
-                        "data":{"errorKind":"rate_limit"}
-                    }
-                })).await;
-                let next_events = real_events_until_stopped(&mut fixture, "rate_limited").await;
-                let next_quotas: Vec<_> = next_events.iter().filter_map(|event| {
-                    match event { Event::RateLimit { info } => Some(info), _ => None }
-                }).collect();
-                assert_eq!(next_quotas.len(), 1);
-                if report_next {
-                    assert_eq!(next_quotas[0].kind, "five_hour");
-                    assert_eq!(next_quotas[0].resets_at.unwrap().as_unix_secs(), 4_102_444_900);
-                } else {
-                    assert_eq!(next_quotas[0].kind, "rate_limit");
-                    assert_eq!(next_quotas[0].resets_at, None);
-                }
-                assert_eq!(fixture.native.requests().iter().filter(|method| *method == "session/prompt").count(), 2);
-                fixture.client.shutdown().await.unwrap();
-            }
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn managed_quota_hints_keep_physical_custody_and_normalize_unnamed_windows() {
-        use crate::acp::state::NativePhysicalSource;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-
-        with_managed(|scope| {
-            Box::pin(async move {
-                for rebased in [false, true] {
-                    for adopted in [false, true] {
-                        for named in [false, true] {
-                            let mut fixture = ManagedControlFixture::new(scope).await;
-                            let receipt = fixture
-                                .client
-                                .actual()
-                                .establishment_projection()
-                                .unwrap()
-                                .receipt_snapshot()
-                                .unwrap();
-                            let physical = NativePhysicalSource::from_receipt(&receipt).unwrap();
-
-                            if rebased {
-                                let mut row = scope
-                                    .state
-                                    .instances
-                                    .read()
-                                    .await
-                                    .iter()
-                                    .find(|row| row.id == fixture.client.id)
-                                    .unwrap()
-                                    .clone();
-                                let generation = row.lifecycle_generation;
-                                {
-                                    let storage = crate::session::Storage::open_reference(
-                                        &row.source_profile,
-                                    )
-                                    .unwrap();
-                                    let _native =
-                                        storage.acquire_instance_lifecycle_lock(&row.id).unwrap();
-                                    row.advance_auxiliary_generation_in(&storage).unwrap();
-                                    assert!(row.lifecycle_generation > generation);
-                                }
-                                // Refresh only from the genuinely persisted lifecycle mutation.
-                                let mut rows = scope.state.instances.write().await;
-                                *rows
-                                    .iter_mut()
-                                    .find(|current| current.id == fixture.client.id)
-                                    .unwrap() = row;
-                            }
-
-                            let before = fixture.store.highest_seq(&fixture.client.id).unwrap();
-                            let request = fixture
-                                .start_prompt("quota hint after genuine admission")
-                                .await;
-                            let control = fixture.client.actual().test_control();
-                            let (original_scope, window) =
-                                real_pending_scope(&control, &request).await;
-                            let origin = original_scope.origin(Some(&receipt)).unwrap();
-                            assert_eq!(origin.owner, Some(control.peer_identity()));
-                            assert_eq!(origin.attempt_id, physical.witness.attempt_id);
-                            assert_eq!(origin.producer, physical.witness.producer);
-                            assert_eq!(origin == physical.witness, !rebased);
-                            assert_eq!(origin.generation == physical.witness.generation, !rebased);
-                            if adopted {
-                                fixture = fixture.adopt_in_flight(scope).await;
-                            }
-
-                            let mut report = serde_json::json!({
-                                "status":"rejected", "resetsAt":4_102_444_800_i64
-                            });
-                            if named {
-                                report["rateLimitType"] = serde_json::json!("weekly");
-                            }
-                            fixture.native.send(serde_json::json!({
-                            "jsonrpc":"2.0", "method":"session/update", "params":{
-                                "sessionId":request["params"]["sessionId"],
-                                "update":{"sessionUpdate":"usage_update", "used":100, "size":200,
-                                    "_meta":{"_claude/rateLimit":report}}
-                            }
-                        })).await;
-                            fixture
-                                .native
-                                .send(serde_json::json!({
-                                    "jsonrpc":"2.0", "id":request["id"], "error":{
-                                        "code":-32000, "message":"genuine original quota refusal",
-                                        "data":{"errorKind":"rate_limit"}
-                                    }
-                                }))
-                                .await;
-                            let events =
-                                real_events_until_stopped(&mut fixture, "rate_limited").await;
-                            let quotas: Vec<_> = events
-                                .iter()
-                                .filter_map(|event| match event {
-                                    Event::RateLimit { info } => Some(info),
-                                    _ => None,
-                                })
-                                .collect();
-                            assert_eq!(quotas.len(), 1);
-                            assert_eq!(quotas[0].kind, if named { "weekly" } else { "rate_limit" });
-                            assert_eq!(quotas[0].resets_at.unwrap().as_unix_secs(), 4_102_444_800);
-                            assert_one_real_stopped(
-                                &fixture,
-                                before,
-                                &request,
-                                &original_scope,
-                                window,
-                            );
-                            let stored = fixture
-                                .store
-                                .replay_from(&fixture.client.id, before)
-                                .unwrap();
-                            let quota = stored
-                                .iter()
-                                .find(|entry| {
-                                    matches!(entry.event.as_ref(), Event::RateLimit { .. })
-                                        && entry.metadata.native_prompt_id == request["id"].as_i64()
-                                })
-                                .unwrap();
-                            assert_eq!(quota.metadata.native_origin, Some(origin));
-                            assert_eq!(
-                                quota.metadata.operation.unwrap().correlation,
-                                original_scope.correlation().unwrap()
-                            );
-                            assert_eq!(
-                                quota.metadata.prompt_observation,
-                                Some(crate::acp::protocol::AcpPromptObservation::Written {
-                                    window_id: window,
-                                })
-                            );
-                            assert_eq!(
-                                fixture
-                                    .native
-                                    .requests()
-                                    .iter()
-                                    .filter(|method| *method == "session/new")
-                                    .count(),
-                                1
-                            );
-                            assert_eq!(
-                                fixture
-                                    .native
-                                    .requests()
-                                    .iter()
-                                    .filter(|method| *method == "session/prompt")
-                                    .count(),
-                                1
-                            );
-                            fixture.client.shutdown().await.unwrap();
-                        }
-                    }
-                }
-            })
-        })
-        .await;
+        let version = 5;
+        let tmp = tempfile::Builder::new()
+            .prefix("aoe-protocol-refusal-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let (socket, listener) = bind(&tmp);
+        let peer = tokio::spawn(async move {
+            let mut stream = accept_hello(&listener, "s", version).await;
+            assert!(
+                matches!(control_protocol::read_frame(&mut stream).await, Ok(None)),
+                "an incompatible Hello cannot receive Attach or a Native mutation"
+            );
+        });
+        let terminal = Arc::new(TerminalClaim::new());
+        let error = match connect(&socket, "s", terminal.clone(), false).await {
+            Err(error) => error,
+            Ok(_) => panic!("protocol {version} must be refused before attachment"),
+        };
+        let AcpError::RetainedRuntimeUnavailable(refusal) = error else {
+            panic!("protocol mismatch must preserve typed non-destructive refusal");
+        };
+        assert_eq!(refusal.reason, ControlRefusalReason::ProtocolIncompatible);
+        assert_eq!(refusal.owner, Some(fixture_owner()));
+        assert!(!terminal.claimed());
+        peer.await.unwrap();
     }
 }

@@ -10,9 +10,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-/// The user's own system/global `core.sshCommand` and `credential.helper`,
-/// as lowercase `(key, value)` pairs. `None` when git cannot answer within the
-/// deadline (a stalled `include.path`, or the caller's `deadline`) or fails to spawn.
+/// The user's own system/global `core.sshCommand` and credential helpers,
+/// URL-scoped ones included, as `(key, value)` pairs in config order. A URL with
+/// a `=` is left out: `-c` would split there and git would refuse to run. `None`
+/// when git cannot answer within the deadline (a stalled `include.path`, or the
+/// caller's `deadline`) or fails to spawn.
 fn discover_user_config(
     envs: &[(&str, &Path)],
     deadline: Option<Instant>,
@@ -26,7 +28,7 @@ fn discover_user_config(
             "--includes",
             "--null",
             "--get-regexp",
-            r"^(core\.sshcommand|credential\.helper)$",
+            r"^(core\.sshcommand|credential\.([^=]*\.)?helper)$",
         ])
         .envs(envs.iter().copied())
         .stdin(Stdio::null());
@@ -52,28 +54,15 @@ fn discover_user_config(
 /// `-c` overrides that pin what a repo-local config could use to run code on
 /// the host: repo values never apply, the user's own do.
 fn build_hardening_args(user: &[(String, String)]) -> Vec<String> {
-    let values = |key: &str| -> Vec<String> {
-        user.iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .collect()
-    };
     let mut kv = vec![
         "core.fsmonitor=false".to_owned(),
         "protocol.ext.allow=never".to_owned(),
+        "core.sshCommand=ssh".to_owned(),
+        // An empty `credential.helper` resets the list the repo config built up,
+        // which git shares with `credential.<url>.helper`.
+        "credential.helper=".to_owned(),
     ];
-    let ssh = values("core.sshcommand");
-    if ssh.is_empty() {
-        kv.push("core.sshCommand=ssh".to_owned());
-    }
-    kv.extend(ssh.into_iter().map(|v| format!("core.sshCommand={v}")));
-    // An empty `credential.helper` resets the list the repo config built up.
-    kv.push("credential.helper=".to_owned());
-    kv.extend(
-        values("credential.helper")
-            .into_iter()
-            .map(|v| format!("credential.helper={v}")),
-    );
+    kv.extend(user.iter().map(|(key, value)| format!("{key}={value}")));
     kv.into_iter()
         .flat_map(|kv| ["-c".to_owned(), kv])
         .collect()
@@ -148,6 +137,13 @@ where
     run(cwd, args, false, true)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The priority each `git worktree remove` so far was started with.
+    pub(crate) static REMOVED_IN_BACKGROUND: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn run<I, S>(cwd: &Path, args: I, quiet: bool, throttled: bool) -> std::io::Result<Output>
 where
     I: IntoIterator<Item = S>,
@@ -168,6 +164,10 @@ where
     command.args(&argv).current_dir(cwd);
     if throttled {
         crate::process::throttle_child(&mut command);
+    }
+    #[cfg(test)]
+    if argv.len() > 1 && argv[0] == "worktree" && argv[1] == "remove" {
+        REMOVED_IN_BACKGROUND.with_borrow_mut(|seen| seen.push(throttled));
     }
     let output = command.output()?;
     let dur = start.elapsed().as_millis() as u64;
@@ -211,8 +211,8 @@ where
 /// Used for bounded git mutations that normally finish quickly but could
 /// otherwise hang indefinitely on a stalled filesystem. stdin is nulled so a
 /// child can never block on a prompt, and `run_with_timeout_process_group`
-/// captures stdout/stderr in temporary regular files rather than pipes, so a
-/// grandchild that inherits the handles cannot stall the wait past `timeout`.
+/// does not wait for end of file, so a grandchild that inherits the handles
+/// cannot stall the wait past `timeout`.
 pub fn run_git_with_timeout<I, S>(
     cwd: &Path,
     args: I,
@@ -328,35 +328,6 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
-    #[test]
-    fn run_git_quiet_demotes_expected_failure_to_debug() {
-        let tmp = tempfile::tempdir().unwrap();
-        let logs = crate::session::test_support::LogCapture::start();
-        // Unlocking outside a repository fails without affecting any worktree.
-        let args = ["worktree", "unlock", "/nonexistent"];
-        let timeout = Duration::from_secs(30);
-        let loud = run_git_with_timeout(tmp.path(), args, timeout)
-            .expect("git should spawn")
-            .expect("git should not time out");
-        let quiet = run_git_quiet_with_timeout(tmp.path(), args, timeout)
-            .expect("git should spawn")
-            .expect("git should not time out");
-        assert!(!loud.status.success());
-        assert!(!quiet.status.success());
-
-        let logs = logs.contents();
-        let failures = |level: &str| {
-            logs.lines()
-                .filter(|line| line.contains(level) && line.contains("git command failed"))
-                .count()
-        };
-        assert_eq!(
-            (failures("WARN"), failures("DEBUG")),
-            (1, 1),
-            "expected 1 warn and 1 debug failure line: {logs}"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn run_git_with_timeout_kills_a_stalled_command() {
@@ -453,84 +424,6 @@ mod tests {
         assert!(!ran("post-checkout"), "repo hook ran");
     }
 
-    /// A stalled `include.path` must not hang discovery, and a plain one is read.
-    #[cfg(unix)]
-    #[test]
-    fn user_config_discovery_is_bounded_and_follows_includes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let included = tmp.path().join("included");
-        std::fs::write(&included, "[core]\n\tsshCommand = my-ssh\n").unwrap();
-        let fifo = tmp.path().join("stalled");
-        assert!(Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success());
-        let global = |include: &Path| {
-            let path = tmp.path().join("gitconfig");
-            std::fs::write(
-                &path,
-                format!("[include]\n\tpath = {}\n", include.display()),
-            )
-            .unwrap();
-            path
-        };
-        let none = Path::new("/dev/null");
-
-        let ok = global(&included);
-        let found = discover_user_config(
-            &[("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &ok)],
-            None,
-        );
-        assert_eq!(
-            found,
-            Some(vec![("core.sshcommand".into(), "my-ssh".into())])
-        );
-
-        let stalled = global(&fifo);
-        let start = Instant::now();
-        let found = discover_user_config(
-            &[("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &stalled)],
-            None,
-        );
-        assert_eq!(found, None);
-        assert!(start.elapsed() < Duration::from_secs(10));
-    }
-
-    /// The caller's deadline covers discovery and the cache lock wait.
-    #[cfg(unix)]
-    #[test]
-    fn hardening_discovery_honors_the_caller_deadline() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fifo = tmp.path().join("stalled");
-        assert!(Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success());
-        let global = tmp.path().join("gitconfig");
-        std::fs::write(&global, format!("[include]\n\tpath = {}\n", fifo.display())).unwrap();
-        let none = Path::new("/dev/null");
-        let envs = [("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &*global)];
-
-        let cache = Mutex::new(None);
-        let start = Instant::now();
-        let args = hardening_args_in(&cache, &envs, Some(start + Duration::from_millis(300)));
-        assert_eq!(args, None);
-        assert!(start.elapsed() < Duration::from_millis(1500));
-        assert!(
-            cache.lock().unwrap().is_none(),
-            "a timeout must not be cached"
-        );
-
-        let held = Mutex::new(None);
-        let _guard = held.lock().unwrap();
-        let start = Instant::now();
-        let args = hardening_args_in(&held, &[], Some(start + Duration::from_millis(100)));
-        assert_eq!(args, None);
-        assert!(start.elapsed() < Duration::from_millis(1500));
-    }
-
     #[test]
     fn user_config_discovery_rejects_unreadable_config() {
         let tmp = tempfile::tempdir().unwrap();
@@ -550,27 +443,118 @@ mod tests {
         assert_eq!(found, Some(vec![]));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn user_config_discovery_keeps_multiline_values() {
+    fn user_url_scoped_credential_helpers_survive_hardening() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let log = tmp.path().join("helpers.log");
         let global = tmp.path().join("gitconfig");
-        std::fs::write(
-            &global,
-            "[credential]\n\thelper = \"!f() {\\n echo x\\n}; f\"\n",
-        )
-        .unwrap();
         let none = Path::new("/dev/null");
-        let found = discover_user_config(
-            &[("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &global)],
-            None,
-        );
+        let helpers = tmp.path().join("helpers");
+        std::fs::create_dir(&helpers).unwrap();
+
+        let helper_value = |name: &str| {
+            let path = helpers.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = get ] && echo {name} >> '{}'\nexit 0\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            format!("!'{}'", path.display())
+        };
+        let repo_helper = helper_value("repo");
+        let scoped = helper_value("scoped");
+        let plain = helper_value("plain");
+
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| assert!(run_git(&repo, args).unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&[
+            "config",
+            "credential.https://github.com.helper",
+            &repo_helper,
+        ]);
+
+        let run = |args: &[String], global: &Path| {
+            let _ = std::fs::remove_file(&log);
+            let mut child = Command::new("git")
+                .args(args)
+                .args(["credential", "fill"])
+                .current_dir(&repo)
+                .env("GIT_CONFIG_SYSTEM", none)
+                .env("GIT_CONFIG_GLOBAL", global)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "")
+                .env("SSH_ASKPASS", "")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let request = b"protocol=https\nhost=github.com\n\n";
+            let _ = child.stdin.take().unwrap().write_all(request);
+            let out = child.wait_with_output().unwrap();
+            let ran: Vec<String> = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            (ran, String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+
+        let (ran, stderr) = run(&[], none);
         assert_eq!(
-            found,
-            Some(vec![(
-                "credential.helper".into(),
-                "!f() {\n echo x\n}; f".into()
-            )])
+            ran,
+            ["repo"],
+            "control: plain git runs the repo-local helper: {stderr}"
         );
+
+        for (name, config, expected) in [
+            (
+                "scoped helper after a leading reset",
+                "[credential \"https://github.com\"]\n\thelper =\n\thelper = @scoped@\n",
+                vec!["scoped"],
+            ),
+            (
+                "unscoped then scoped",
+                "[credential]\n\thelper = @plain@\n[credential \"https://github.com\"]\n\thelper = @scoped@\n",
+                vec!["plain", "scoped"],
+            ),
+            (
+                "scoped, unscoped reset, then unscoped",
+                "[credential \"https://github.com\"]\n\thelper = @scoped@\n[credential]\n\thelper =\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+            (
+                "scoped helper for another host",
+                "[credential \"https://example.com\"]\n\thelper = @scoped@\n[credential]\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+            (
+                "scoped key whose URL contains an equals sign",
+                "[credential \"https://h/?a=b\"]\n\thelper = @scoped@\n[credential]\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+        ] {
+            std::fs::write(
+                &global,
+                config
+                    .replace("@scoped@", &scoped)
+                    .replace("@plain@", &plain),
+            )
+            .unwrap();
+            let envs = [("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &*global)];
+            let args = hardening_args_in(&Mutex::new(None), &envs, None).unwrap();
+            let (ran, stderr) = run(&args, &global);
+            assert_eq!(ran, expected, "{name}: {stderr}");
+        }
     }
 
     #[test]

@@ -46,14 +46,15 @@ interface OptionProps {
 /** A stored value no longer offered stays visible as "(unavailable)"; the server is authoritative. */
 function PluginOptionSelect({
   value,
+  required,
   onChange,
   ...props
-}: OptionProps & { value: string; onChange: (v: string) => void }) {
+}: OptionProps & { value: string; required?: boolean; onChange: (v: string) => void }) {
   const options = useResolvedOptions(props.section, props.source, props.depends);
   const known = options.some((o) => o.value === value);
   const shown = value && !known ? [{ value, label: `${value} (unavailable)` }, ...options] : options;
-  // A placeholder keeps an unset field from silently adopting the first option.
-  const withPlaceholder = value ? shown : [{ value: "", label: "Select..." }, ...shown];
+  // Blank clears the field, and keeps an unset one from silently adopting the first option.
+  const withBlank = value && required ? shown : [{ value: "", label: "Select..." }, ...shown];
   return (
     <SelectField
       label={props.label}
@@ -61,7 +62,7 @@ function PluginOptionSelect({
       row={props.row}
       value={value}
       onChange={onChange}
-      options={withPlaceholder}
+      options={withBlank}
     />
   );
 }
@@ -130,7 +131,7 @@ export function CronField({
         mono
         placeholder="0 9 * * 1-5"
       />
-      {error && <div className="text-[13px] text-status-error-text mt-1">{error}</div>}
+      {error && <div className="text-[13px] md:text-body text-status-error-text mt-1">{error}</div>}
     </div>
   );
 }
@@ -189,6 +190,7 @@ function renderItemField(section: string, field: SettingsObjectField, item: Item
           section={section}
           source={widget.source}
           depends={strings(item, widget.depends_on ?? [])}
+          required={field.required}
           value={str(raw)}
           onChange={setField}
         />
@@ -299,7 +301,7 @@ export function ObjectListField({
       {working.map((item, index) => (
         <div key={String(item[idField] ?? index)} className={`${INSET} p-3 space-y-2`}>
           <div className="flex items-center justify-between">
-            <span className="text-[13px] text-text-dim">Item {index + 1}</span>
+            <span className="text-[13px] md:text-body text-text-secondary">Item {index + 1}</span>
             <div className="flex gap-1">
               {itemButtons(index).map((b) => (
                 <button

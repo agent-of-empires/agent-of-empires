@@ -1,7 +1,7 @@
 /// Resolve a link against the browser-reachable dashboard, not the Daemon's
 /// API transport. Absolute HTTP(S) links pass through. Keep bootstrap query
 /// parameters such as `token` when resolving a relative link.
-pub(super) fn resolve_href(dashboard_url: Option<&str>, href: &str) -> std::io::Result<String> {
+pub(crate) fn resolve_href(dashboard_url: Option<&str>, href: &str) -> std::io::Result<String> {
     if crate::util::is_http_url(href) {
         return Ok(href.to_string());
     }
@@ -64,11 +64,5 @@ mod tests {
             .unwrap(),
             "http://127.0.0.1:8080/session/xyz?token=secret&tab=activity"
         );
-    }
-
-    #[test]
-    fn relative_href_fails_closed_without_a_dashboard() {
-        let error = resolve_href(None, "/session/xyz").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

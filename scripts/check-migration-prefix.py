@@ -20,9 +20,11 @@ Usage:
     python3 scripts/check-migration-prefix.py [--allow-missing-tags] [--fetch-tags] [--self-test]
 """
 
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -105,9 +107,20 @@ def git(*args):
     ).stdout
 
 
+def git_remote(*args, seconds=60):
+    """git over the network, three short tries: a stalled connection holds it for 300 s."""
+    for last in (False, False, True):
+        # timeout(1) also ends git's transport helper, which would keep our pipes open.
+        run = subprocess.run(
+            ["timeout", str(seconds), "git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=last
+        )
+        if run.returncode == 0:
+            return run.stdout
+
+
 def list_tags(fetch):
     if fetch:
-        out = git("ls-remote", "--tags", "--refs", "origin")
+        out = git_remote("ls-remote", "--tags", "--refs", "origin")
         return [line.split("refs/tags/", 1)[1] for line in out.splitlines() if "refs/tags/" in line]
     return git("tag", "-l").split()
 
@@ -133,7 +146,7 @@ def run(allow_missing, fetch):
             errors.append(f"no {kind} tag found; fetch tags or pass --allow-missing-tags")
     if fetch and selected:
         args = [a for t in selected for a in ("tag", t)]
-        git("fetch", "--no-tags", "--depth=1", "origin", *args)
+        git_remote("fetch", "--no-tags", "--depth=1", "origin", *args)
 
     for tag in selected:
         errors += check_prefix(tag, tag_table(tag), head)
@@ -203,6 +216,18 @@ def self_test():
     assert newest_stable(["nightly-20261130", "foo"]) is None
     assert newest_nightly(["nightly-20261129", "nightly-20261130", "nightly-20260101", "v1.0.0"]) == "nightly-20261130"
     assert newest_nightly(["v1.0.0"]) is None
+
+    # A git whose first call never answers.
+    path = os.environ["PATH"]
+    with tempfile.TemporaryDirectory() as tmp:
+        fake = Path(tmp) / "git"
+        fake.write_text(f'#!/bin/sh\nmkdir "{tmp}/stalled" 2>/dev/null && sleep 8 && exit 1\necho ok\n')
+        fake.chmod(0o755)
+        os.environ["PATH"] = f"{tmp}:{path}"
+        try:
+            assert git_remote("ls-remote", seconds=1) == "ok\n"
+        finally:
+            os.environ["PATH"] = path
     print("self-test ok")
 
 

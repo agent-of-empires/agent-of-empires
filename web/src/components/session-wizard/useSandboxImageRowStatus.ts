@@ -48,7 +48,10 @@ export function useSandboxImageRowStatus(
     let timer: ReturnType<typeof setTimeout> | null = null;
     let pulling = false;
     const check = async () => {
-      const reply = await fetchSandboxImageStatus(image || undefined, { fresh: !answered.current, profile });
+      const reply = await fetchSandboxImageStatus(image || undefined, {
+        fresh: !answered.current,
+        profile,
+      });
       if (cancelled) return;
       answered.current = true;
       const conclusive = !!reply && "state" in reply;

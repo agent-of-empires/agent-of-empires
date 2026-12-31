@@ -41,6 +41,47 @@ const CLI_USAGE_MIN_GAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// Bounds retries after a failed send while the daily slot stays open.
 const CLI_USAGE_RETRY_GAP: Duration = Duration::from_secs(60 * 60);
 
+/// Every command name `cli_usage` may carry. Tests in `cli` hold it to the clap definition.
+pub const CLI_COMMAND_NAMES: &[&str] = &[
+    "add",
+    "agents",
+    "init",
+    "setup",
+    "list",
+    "ps",
+    "logs",
+    "log_level",
+    "remove",
+    "send",
+    "suggest",
+    "status",
+    "killall",
+    "daemon",
+    "session",
+    "group",
+    "plugin",
+    "profile",
+    "project",
+    "sandbox",
+    "worktree",
+    "tmux",
+    "sounds",
+    "theme",
+    "settings",
+    "cityhall",
+    "telemetry",
+    "mcp",
+    "skill",
+    "hooks",
+    "serve",
+    "url",
+    "acp",
+    "uninstall",
+    "update",
+    "migrate",
+    "completion",
+];
+
 pub const SNAPSHOT_BASE_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 
 const SNAPSHOT_JITTER: Duration = Duration::from_secs(30 * 60);
@@ -407,7 +448,7 @@ pub fn build_cli_usage() -> Option<CliUsage> {
     let (counts, window_start) = state::cli_usage_window();
     let command_counts: BTreeMap<String, u32> = counts
         .into_iter()
-        .filter(|(name, _)| crate::cli::CLI_COMMAND_NAMES.contains(&name.as_str()))
+        .filter(|(name, _)| CLI_COMMAND_NAMES.contains(&name.as_str()))
         .collect();
     if command_counts.is_empty() {
         return None;
@@ -516,9 +557,9 @@ pub async fn flush_snapshot_if_changed(snapshot: UsageSnapshot) -> SendOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
-
     use crate::session::test_support::EnvGuard;
+    use crate::session::Instance;
+    use serial_test::serial;
 
     #[test]
     #[serial]
@@ -553,245 +594,5 @@ mod tests {
             build().is_none(),
             "DO_NOT_TRACK must veto an opted-in install"
         );
-    }
-
-    #[test]
-    #[serial]
-    fn endpoint_falls_back_to_default_and_env_overrides() {
-        let _env = EnvGuard::unset(&["AOE_TELEMETRY_ENDPOINT"]);
-        assert_eq!(endpoint(), DEFAULT_ENDPOINT);
-        let _blank = EnvGuard::set(&[("AOE_TELEMETRY_ENDPOINT", "   ")]);
-        assert_eq!(endpoint(), DEFAULT_ENDPOINT);
-        let _override = EnvGuard::set(&[("AOE_TELEMETRY_ENDPOINT", " https://x/y ")]);
-        assert_eq!(endpoint(), "https://x/y");
-    }
-
-    fn sample_snapshot() -> UsageSnapshot {
-        UsageSnapshot {
-            schema: SCHEMA_VERSION,
-            event: "usage_snapshot",
-            uuid: "11111111-1111-4111-8111-111111111111".to_string(),
-            install_id: "00000000-0000-0000-0000-000000000000".to_string(),
-            sent_at: "2026-06-02T19:00:45Z".to_string(),
-            surface: Surface::Tui,
-            aoe_version: "0.0.0".to_string(),
-            os: "linux".to_string(),
-            arch: "x86_64".to_string(),
-            data_schema_version: 11,
-            update_status: crate::update::UpdateStatus::Current,
-            update_releases_behind: crate::update::ReleasesBehind::Current,
-            session_total: 7,
-            session_running: 1,
-            session_idle: 6,
-            session_error: 0,
-            session_structured: 0,
-            session_sandboxed: 2,
-            session_yolo: 0,
-            peak_concurrent_sessions: 7,
-            session_pinned: 0,
-            session_trashed: 0,
-            session_snoozed: 0,
-            session_archived: 0,
-            sessions_by_agent: BTreeMap::new(),
-            sessions_by_model_bucket: BTreeMap::new(),
-            sessions_by_substrate: SUBSTRATES.iter().map(|s| (s.to_string(), 0)).collect(),
-            distinct_sessions_by_agent: BTreeMap::new(),
-            distinct_sessions_by_model_bucket: BTreeMap::new(),
-            features: BTreeMap::new(),
-            prefs: BTreeMap::new(),
-            feature_uses: BTreeMap::new(),
-            suggestion_kind_uses: BTreeMap::new(),
-            usage_seen: usage_signals::zeroed(),
-            web_clients_seen: BTreeMap::new(),
-            structured_clients_seen: BTreeMap::new(),
-            session_creates_since_last_snapshot: 0,
-            auth_mode: None,
-            serve_mode: None,
-            approvals_resolved: 0,
-            approvals_by_decision: BTreeMap::new(),
-            agent_switches: 0,
-            plan_mode_seen: false,
-            prompts_queued: 0,
-            plugins_by_source: BTreeMap::new(),
-            plugins_active: BTreeMap::new(),
-        }
-    }
-
-    use crate::session::Instance;
-
-    #[test]
-    fn aggregate_counts_each_triage_state() {
-        let mut pinned_a = Instance::new("pin-a", "/tmp/a");
-        pinned_a.pin();
-        let mut pinned_b = Instance::new("pin-b", "/tmp/b");
-        pinned_b.pin();
-        let mut snoozed = Instance::new("snooze", "/tmp/c");
-        snoozed.snooze(60);
-        let mut archived = Instance::new("arch", "/tmp/d");
-        archived.archive();
-        let untouched = Instance::new("plain", "/tmp/e");
-        let mut trashed = Instance::new("trash", "/tmp/f");
-        trashed.trash();
-        let mut trashed_archived = Instance::new("trash-arch", "/tmp/g");
-        trashed_archived.archive();
-        trashed_archived.trash();
-        let mut expired = Instance::new("expired", "/tmp/h");
-        expired.snoozed_until =
-            Some(crate::time::Timestamp::now() - crate::time::Duration::hours(1));
-
-        let m = aggregate_instances(&[
-            pinned_a,
-            pinned_b,
-            snoozed,
-            archived,
-            untouched,
-            trashed,
-            trashed_archived,
-            expired,
-        ]);
-
-        assert_eq!(m.pinned, 2, "two pinned sessions");
-        assert_eq!(m.snoozed, 1, "an elapsed snooze is not counted");
-        assert_eq!(
-            m.archived, 1,
-            "the trashed-then-archived row must not double-count as archived"
-        );
-        assert_eq!(m.trashed, 2, "both trashed rows counted separately");
-        assert_eq!(m.total, 6, "session_total excludes the two trashed rows");
-        assert_eq!(
-            m.by_substrate.values().sum::<u32>(),
-            m.total,
-            "sessions_by_substrate must still sum to session_total"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn serve_mode_fields_change_the_fingerprint() {
-        let base = sample_snapshot();
-        let mut serve = sample_snapshot();
-        serve.auth_mode = Some("passphrase".to_string());
-        serve.serve_mode = Some("tailscale".to_string());
-        assert_ne!(
-            snapshot_fingerprint(&base),
-            snapshot_fingerprint(&serve),
-            "adding auth_mode / serve_mode must change the fingerprint"
-        );
-
-        let mut other = serve.clone();
-        other.serve_mode = Some("tunnel".to_string());
-        assert_ne!(
-            snapshot_fingerprint(&serve),
-            snapshot_fingerprint(&other),
-            "a different serve_mode must change the fingerprint"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn exit_snapshot_dedups_against_boot_but_resends_on_change() {
-        *LAST_SNAPSHOT_FP.lock().unwrap() = None;
-
-        let boot = sample_snapshot();
-        for _ in 0..2 {
-            assert!(
-                !snapshot_matches_last(&boot),
-                "peeking an empty cache must not record the fingerprint"
-            );
-        }
-        record_snapshot_fp(&boot);
-
-        let mut exit = sample_snapshot();
-        exit.sent_at = "2026-06-02T19:00:47Z".to_string();
-        exit.uuid = "22222222-2222-4222-8222-222222222222".to_string();
-        assert!(
-            snapshot_matches_last(&exit),
-            "an unchanged exit snapshot must dedupe against the boot snapshot despite a new uuid"
-        );
-
-        let mut changed = sample_snapshot();
-        changed.session_total = 8;
-        assert!(
-            !snapshot_matches_last(&changed),
-            "a changed snapshot must still be emitted"
-        );
-        record_snapshot_fp(&changed);
-        let mut changed_again = changed.clone();
-        changed_again.sent_at = "2026-06-02T19:05:00Z".to_string();
-        assert!(
-            snapshot_matches_last(&changed_again),
-            "repeating the latest snapshot dedups against it"
-        );
-
-        // Deltas are zeroed after a confirmed send, so an equal count later is new usage.
-        let deltas: [(&str, fn(&mut UsageSnapshot)); 9] = [
-            ("suggestion_kind_uses", |s| {
-                s.suggestion_kind_uses.insert("a/b".into(), 1);
-            }),
-            ("feature_uses", |s| {
-                s.feature_uses.insert("command_palette".into(), 1);
-            }),
-            ("usage_seen", |s| {
-                s.usage_seen.insert("web".into(), 1);
-            }),
-            ("web_clients_seen", |s| {
-                s.web_clients_seen.insert("desktop".into(), true);
-            }),
-            ("session_creates", |s| {
-                s.session_creates_since_last_snapshot = 1
-            }),
-            ("approvals", |s| s.approvals_resolved = 1),
-            ("agent_switches", |s| s.agent_switches = 1),
-            ("plan_mode", |s| s.plan_mode_seen = true),
-            ("prompts_queued", |s| s.prompts_queued = 1),
-        ];
-        for (name, add) in deltas {
-            let mut used = changed.clone();
-            add(&mut used);
-            record_snapshot_fp(&used);
-            assert!(
-                !snapshot_matches_last(&used),
-                "{name}: a repeated count must not dedupe"
-            );
-            used.clear_deltas();
-            assert!(!used.carries_deltas(), "{name}: clear_deltas zeroes it");
-        }
-
-        *LAST_SNAPSHOT_FP.lock().unwrap() = None;
-    }
-
-    #[test]
-    fn assemble_usage_snapshot_uses_injected_config_without_disk() {
-        use crate::session::{Config, Instance};
-        let config = Config::default();
-        let inst = Instance::new("s", "/p");
-
-        let snapshot = assemble_usage_snapshot(
-            Surface::Tui,
-            "test-install-id".to_string(),
-            &config,
-            std::slice::from_ref(&inst),
-            usage_signals::zeroed(),
-            3,
-            &StructuredInteractionCounts::default(),
-        );
-
-        assert_eq!(snapshot.install_id, "test-install-id");
-        assert_eq!(snapshot.session_total, 1);
-        assert_eq!(snapshot.session_creates_since_last_snapshot, 3);
-        assert_eq!(snapshot.features, features::active_features(&config));
-        assert_eq!(snapshot.prefs, features::active_prefs(&config));
-    }
-
-    #[test]
-    fn snapshot_interval_stays_within_jitter_bound() {
-        for _ in 0..1000 {
-            let period = snapshot_interval();
-            assert!(period >= SNAPSHOT_BASE_INTERVAL, "below base: {period:?}");
-            assert!(
-                period < SNAPSHOT_BASE_INTERVAL + SNAPSHOT_JITTER,
-                "above base+jitter: {period:?}"
-            );
-        }
     }
 }

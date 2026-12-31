@@ -394,6 +394,7 @@ pub(super) async fn maintenance_loop(
         }
         if last_purge_recovery.elapsed() >= std::time::Duration::from_secs(30) {
             super::api::sessions::recover_pending_purges(&state).await;
+            super::attach_project::recover_pending_moves(&state).await;
             last_purge_recovery = std::time::Instant::now();
         }
         if last_credential_refresh.elapsed() >= std::time::Duration::from_secs(1800) {
@@ -439,6 +440,38 @@ pub(super) async fn status_poll_loop(
     .await;
 }
 
+const STATUS_POLL_BASE_SUBSCRIBED_MS: u64 = 500;
+const STATUS_POLL_SLOW_TICK_MS: u64 = 200;
+const STATUS_POLL_FAST_TICK_MS: u64 = 120;
+const STATUS_POLL_STEP_UP_MS: u64 = 500;
+const STATUS_POLL_STEP_DOWN_MS: u64 = 250;
+const STATUS_POLL_MAX_BACKOFF_MS: u64 = 1_500;
+const STATUS_POLL_SLOW_STREAK_TRIGGER: u8 = 2;
+
+/// Require consecutive slow ticks before each step-up of the subscribed poll
+/// period, then decay smoothly once sampling ticks are fast again.
+fn next_poll_period(base_ms: u64, current_ms: u64, sample_ms: u64, slow_streak: u8) -> (u64, u8) {
+    let max_ms = STATUS_POLL_MAX_BACKOFF_MS.max(base_ms);
+    let current = current_ms.clamp(base_ms, max_ms);
+    if sample_ms > STATUS_POLL_SLOW_TICK_MS {
+        let next_streak = slow_streak.saturating_add(1);
+        if next_streak >= STATUS_POLL_SLOW_STREAK_TRIGGER {
+            ((current + STATUS_POLL_STEP_UP_MS).min(max_ms), 0)
+        } else {
+            (current, next_streak)
+        }
+    } else if sample_ms <= STATUS_POLL_FAST_TICK_MS {
+        (
+            current
+                .saturating_sub(STATUS_POLL_STEP_DOWN_MS)
+                .max(base_ms),
+            0,
+        )
+    } else {
+        (current, 0)
+    }
+}
+
 pub(super) async fn status_poll_loop_observed(
     state: Arc<AppState>,
     health: tokio::sync::watch::Receiver<
@@ -458,11 +491,15 @@ pub(super) async fn status_poll_loop_observed(
     }
     let mut first = true;
     let mut sessions_cache = super::reload::ProfileSessionsCache::default();
+    let mut current_subscribed_ms = STATUS_POLL_BASE_SUBSCRIBED_MS;
+    let mut slow_streak: u8 = 0;
     loop {
         if !first {
             let period = if state.runtime.has_subscribers() {
-                std::time::Duration::from_millis(500)
+                std::time::Duration::from_millis(current_subscribed_ms)
             } else {
+                current_subscribed_ms = STATUS_POLL_BASE_SUBSCRIBED_MS;
+                slow_streak = 0;
                 std::time::Duration::from_secs(2)
             };
             tokio::select! {
@@ -509,6 +546,7 @@ pub(super) async fn status_poll_loop_observed(
         let updated = tokio::task::spawn_blocking(move || {
             let (mut loaded, mut metadata) = sessions_cache.load(&file_watch_for_poll);
             drop(snapshot_guard);
+            let sample_started = std::time::Instant::now();
             seed_tick_tracking(&mut loaded.instances, &prev_tracking);
             crate::tmux::refresh_session_cache();
             let pane_metadata = crate::tmux::batch_pane_metadata();
@@ -570,7 +608,15 @@ pub(super) async fn status_poll_loop_observed(
                 &supplementary_prev,
                 pane_metadata.as_ref().ok(),
             );
-            (loaded, metadata, live_structured_worker_records(), prev, sessions_cache)
+            let sample_ms = sample_started.elapsed().as_millis() as u64;
+            (
+                loaded,
+                metadata,
+                live_structured_worker_records(),
+                prev,
+                sessions_cache,
+                sample_ms,
+            )
         })
         .await;
 
@@ -589,7 +635,21 @@ pub(super) async fn status_poll_loop_observed(
             }
         };
         {
-            let (mut loaded, metadata, live_worker_records, prev, returned_cache) = updated;
+            let (mut loaded, metadata, live_worker_records, prev, returned_cache, sample_ms) =
+                updated;
+            if state.runtime.has_subscribers() {
+                let (next_ms, next_streak) = next_poll_period(
+                    STATUS_POLL_BASE_SUBSCRIBED_MS,
+                    current_subscribed_ms,
+                    sample_ms,
+                    slow_streak,
+                );
+                current_subscribed_ms = next_ms;
+                slow_streak = next_streak;
+            } else {
+                current_subscribed_ms = STATUS_POLL_BASE_SUBSCRIBED_MS;
+                slow_streak = 0;
+            }
             sessions_cache = returned_cache;
             let instances = &mut loaded.instances;
             let unread_enabled = crate::session::unread_enabled();
@@ -624,8 +684,8 @@ pub(super) async fn status_poll_loop_observed(
             drop(namespace);
             // A status move must be published before the next tick so status hooks see every
             // transition; idle ticks only request a publish.
-            if !changes.is_empty() {
-                if let Err(error) = state.runtime.publish(&state).await {
+            if let Some(since) = changes.iter().map(|change| change.publication_fence).max() {
+                if let Err(error) = state.runtime.publish_after(&state, since).await {
                     tracing::error!(target: "server.status", %error, "terminal snapshot publication failed");
                 }
             }
@@ -644,7 +704,7 @@ pub(super) async fn status_poll_loop_observed(
                     if let Some((profile, id)) = candidate {
                         state.runtime.work.spawn(
                             "server.terminal_smart_rename",
-                            crate::session::smart_rename::try_terminal_smart_rename(
+                            crate::server::smart_rename::try_terminal_smart_rename(
                                 state.clone(),
                                 profile,
                                 id,
@@ -654,6 +714,14 @@ pub(super) async fn status_poll_loop_observed(
                     }
                 }
             }
+            let ids: Vec<String> = {
+                let instances = state.instances.read().await;
+                instances.iter().map(|row| row.id.clone()).collect()
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::tmux::theme_background::sync(&ids);
+            })
+            .await;
         }
     }
 }
@@ -661,87 +729,6 @@ pub(super) async fn status_poll_loop_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn queued_tick_preserves_an_auxiliary_created_while_waiting_for_reload() {
-        if !crate::tmux::is_tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let mut row = Instance::new("tick auxiliary", project.path().to_str().unwrap());
-        row.source_profile = "work".into();
-        row.status = Status::Stopped;
-        let storage = crate::session::Storage::new_unwatched("work").unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(row.clone());
-                Ok(())
-            })
-            .unwrap();
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        *state.canonical_metadata.write().await =
-            load_all_profiles(&state.file_watch).unwrap().metadata;
-        let (_health_tx, health_rx) =
-            tokio::sync::watch::channel(Arc::new(std::collections::HashMap::new()));
-        let lane = state.reload_lane.lock().await;
-        let mut polling = Box::pin(status_poll_loop(state.clone(), health_rx));
-        assert!(futures_util::poll!(polling.as_mut()).is_pending());
-        let name = crate::server::pane::respawn_paired_if_dead(&state, &row.id, &row, 1)
-            .await
-            .unwrap();
-        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
-        drop(lane);
-        let completed_tick = async {
-            loop {
-                let snapshot = state.runtime.publish(&state).await.unwrap();
-                if snapshot
-                    .value
-                    .contents
-                    .sessions
-                    .iter()
-                    .find(|item| item.id == row.id)
-                    .is_some_and(|item| {
-                        item.auxiliary.iter().any(|observation| {
-                            observation.target == crate::session::AuxiliaryTarget::Host { index: 0 }
-                        })
-                    })
-                {
-                    break snapshot;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        };
-        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::select! {
-                _ = &mut polling => panic!("status loop ended before its tick"),
-                snapshot = completed_tick => snapshot,
-            }
-        })
-        .await
-        .unwrap();
-        state.shutdown.cancel();
-        drop(polling);
-        let published = snapshot
-            .value
-            .contents
-            .sessions
-            .iter()
-            .find(|item| item.id == row.id)
-            .unwrap();
-        assert!(
-            published
-                .auxiliary
-                .iter()
-                .any(|observation| observation.target
-                    == crate::session::AuxiliaryTarget::Host { index: 1 }
-                    && observation.pane.state == crate::session::PanePresence::Alive),
-            "a queued tick discarded the live extra terminal: {:?}",
-            published.auxiliary
-        );
-    }
 
     async fn flush_test_rows(
         instances: &mut Vec<Instance>,
@@ -764,79 +751,17 @@ mod tests {
         .unwrap();
     }
 
-    /// #2758: the reconciler's persistent per-session maps must be swept
-    /// against the live instance set every tick, so a deleted session's id
-    /// does not linger and grow the daemon's footprint over its uptime.
     #[test]
-    fn gc_reconciler_session_maps_drops_deleted_session_ids() {
-        use std::collections::{HashMap, HashSet};
-        use std::time::Instant;
-
-        let mut attempted: HashSet<String> = HashSet::new();
-        let mut respawn_history: HashMap<String, Vec<Instant>> = HashMap::new();
-        let mut parked: HashSet<String> = HashSet::new();
-        let mut resume_deferred = std::collections::HashMap::new();
-
-        // A session that has been spawn-attempted, parked (crash-loop), has
-        // respawn history, and is capacity-deferred.
-        let doomed = "sess-deleted".to_string();
-        let kept = "sess-live".to_string();
-        for id in [&doomed, &kept] {
-            attempted.insert(id.clone());
-            respawn_history.insert(id.clone(), vec![Instant::now()]);
-            parked.insert(id.clone());
-            resume_deferred.insert(
-                id.clone(),
-                crate::server::acp_reconciler::ResumeDeferral::capacity(),
-            );
-        }
-
-        // Tick with both sessions live: nothing is swept.
-        let mut live: HashSet<&str> = HashSet::new();
-        live.insert(doomed.as_str());
-        live.insert(kept.as_str());
-        gc_reconciler_session_maps(
-            &live,
-            &mut attempted,
-            &mut respawn_history,
-            &mut parked,
-            &mut resume_deferred,
-        );
-        assert!(attempted.contains(&doomed) && attempted.contains(&kept));
-        assert!(parked.contains(&doomed) && parked.contains(&kept));
-
-        // Delete the session (drops out of the live set), then tick.
-        live.remove(doomed.as_str());
-        gc_reconciler_session_maps(
-            &live,
-            &mut attempted,
-            &mut respawn_history,
-            &mut parked,
-            &mut resume_deferred,
-        );
-
-        assert!(
-            !attempted.contains(&doomed),
-            "attempted must forget the deleted session id"
-        );
-        assert!(
-            !respawn_history.contains_key(&doomed),
-            "respawn_history must forget the deleted session id"
-        );
-        assert!(
-            !parked.contains(&doomed),
-            "parked must forget the deleted session id"
-        );
-        assert!(
-            !resume_deferred.contains_key(&doomed),
-            "resume_deferred must forget the deleted session id"
-        );
-
-        // The still-live session is untouched.
-        assert!(attempted.contains(&kept));
-        assert!(respawn_history.contains_key(&kept));
-        assert!(parked.contains(&kept));
-        assert!(resume_deferred.contains_key(&kept));
+    fn next_poll_period_uses_hysteresis_backoff_and_recovery() {
+        let base = STATUS_POLL_BASE_SUBSCRIBED_MS;
+        assert_eq!(next_poll_period(base, 500, 350, 0), (500, 1));
+        assert_eq!(next_poll_period(base, 500, 350, 1), (1_000, 0));
+        assert_eq!(next_poll_period(base, 1_000, 350, 0), (1_000, 1));
+        assert_eq!(next_poll_period(base, 1_000, 350, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 400, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 150, 1), (1_500, 0));
+        assert_eq!(next_poll_period(base, 1_500, 80, 1), (1_250, 0));
+        assert_eq!(next_poll_period(base, 500, 50, 0), (500, 0));
     }
 
     #[test]
@@ -846,7 +771,7 @@ mod tests {
         // poller-authoritative (the ACP overlay is), so a disk/detected
         // mismatch must not be persisted as a passive status patch.
         let mut inst = Instance::new("acp-session", "/tmp/test");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
 
         let decision = decide_passive_transition(&inst, Status::Starting, false);
@@ -881,38 +806,6 @@ mod tests {
     }
 
     #[test]
-    fn decide_passive_transition_patches_plain_tmux_session() {
-        let mut inst = Instance::new("tmux-session", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.idle_entered_at = Some(crate::time::Timestamp::now());
-        inst.last_accessed_at = Some(crate::time::Timestamp::now());
-
-        let decision = decide_passive_transition(&inst, Status::Running, false);
-
-        let patch = decision.patch.expect("plain tmux session must get a patch");
-        assert_eq!(patch.status, Status::Idle);
-        assert_eq!(patch.idle_entered_at, inst.idle_entered_at);
-        assert_eq!(patch.last_accessed_at, inst.last_accessed_at);
-    }
-
-    #[test]
-    fn decide_passive_transition_never_fabricates_last_accessed_at() {
-        // A session that transitions status before any user touch has
-        // last_accessed_at == None on disk; the patch must preserve that,
-        // not fabricate a stamp, or a brand-new session gains a spurious
-        // "touched" signal that idle-reap and the freshness sort rely on
-        // being absent.
-        let mut inst = Instance::new("tmux-session", "/tmp/test");
-        inst.status = Status::Idle;
-        inst.last_accessed_at = None;
-
-        let decision = decide_passive_transition(&inst, Status::Running, false);
-
-        let patch = decision.patch.expect("plain tmux session must get a patch");
-        assert_eq!(patch.last_accessed_at, None);
-    }
-
-    #[test]
     fn decide_passive_transition_marks_unread_only_on_running_to_idle() {
         let mut inst = Instance::new("tmux-session", "/tmp/test");
         inst.status = Status::Idle;
@@ -941,7 +834,7 @@ mod tests {
         // read structured session cannot be re-marked seconds after the user
         // read it (the #3162 defect).
         let mut structured = Instance::new("acp-session", "/tmp/test");
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         structured.status = Status::Idle;
         let decision = decide_passive_transition(&structured, Status::Running, true);
         assert!(

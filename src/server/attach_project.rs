@@ -3,7 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::session::attach_project::{AttachOutcome, ExistingBranch};
+use crate::session::attach_project::{
+    AttachMetadataUnconfirmed, AttachOutcome, AttachPrimaryRecovered,
+    AttachPrimaryRecoveryRequired, AttachRefusedWithRetainedPaths, AttachReplanRefused,
+    AttachRollbackIncomplete, AttachRolledBack, ExistingBranch,
+};
 
 use super::AppState;
 
@@ -22,8 +26,12 @@ pub(crate) enum WorkerOutcome {
 #[derive(Debug)]
 pub(crate) enum AttachError {
     NotFound,
+    Refused(crate::daemon::ApiErrorCode),
+    Unconfirmed,
     /// A turn is in flight.
     TurnInFlight,
+    /// `sandbox.required` refuses the restart, or the global config could not be read.
+    SandboxPolicy(anyhow::Error),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -32,12 +40,14 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AttachError::NotFound => write!(f, "session not found"),
+            AttachError::Refused(code) => f.write_str(code.as_str()),
+            AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
                 "the agent is mid-turn; wait for it to finish or cancel the turn, \
                  then attach the project again"
             ),
-            AttachError::Rejected(m) => write!(f, "{m}"),
+            AttachError::Rejected(m) | AttachError::SandboxPolicy(m) => write!(f, "{m}"),
         }
     }
 }
@@ -49,6 +59,7 @@ pub(crate) async fn attach_project(
     id: &str,
     repo_path: &Path,
     on_existing: ExistingBranch,
+    strict: bool,
 ) -> Result<(AttachOutcome, WorkerOutcome), AttachError> {
     let Some(_submission) = state
         .session_service
@@ -59,14 +70,26 @@ pub(crate) async fn attach_project(
     };
     let lock = state.instance_lock(id).await;
     let _guard = lock.lock().await;
-    let profile = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .map(|row| row.source_profile.clone())
-        .ok_or(AttachError::NotFound)?;
+    let profile = {
+        use crate::daemon::ApiErrorCode;
+        let rows = state.instances.read().await;
+        let row = rows
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or(AttachError::NotFound)?;
+        if strict {
+            if row.is_trashed() {
+                return Err(AttachError::Refused(ApiErrorCode::SessionTrashed));
+            }
+            if row.is_archived() {
+                return Err(AttachError::Refused(ApiErrorCode::SessionArchived));
+            }
+            if row.status.blocks_worktree_edit() {
+                return Err(AttachError::Refused(ApiErrorCode::SessionRunning));
+            }
+        }
+        row.source_profile.clone()
+    };
     let was_running = matches!(
         state.acp_supervisor.worker_state(id).await,
         crate::daemon::AcpWorkerState::Running
@@ -78,30 +101,48 @@ pub(crate) async fn attach_project(
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
-    let (mut instance, plan, restarts) = run_blocking(state, &profile, id, move |storage| {
-        let instance = storage
-            .load()?
-            .into_iter()
-            .find(|row| row.id == plan_id)
-            .ok_or(crate::session::SessionGone)?;
-        let plan = crate::session::attach_project::plan(
-            &instance,
-            storage.storage().profile(),
-            &repo,
-            on_existing,
-        )?;
-        let restarts =
-            crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
-        Ok((instance, plan, restarts))
-    })
-    .await
-    .map_err(|error| {
-        if error.is::<crate::session::SessionGone>() {
-            AttachError::NotFound
-        } else {
-            AttachError::Rejected(error)
-        }
-    })?;
+    let (mut instance, plan, restarts, original_identity) =
+        run_blocking(state, &profile, id, move |storage| {
+            let instance = storage
+                .load()?
+                .into_iter()
+                .find(|row| row.id == plan_id)
+                .ok_or(crate::session::SessionGone)?;
+            let plan = crate::session::attach_project::plan(
+                &instance,
+                storage.storage().profile(),
+                &repo,
+                on_existing,
+            )?;
+            if let Some(worktree) = plan.moved_worktree() {
+                ensure_worktree_unshared(storage.storage(), &instance.id, worktree)?;
+            }
+            plan.check_placement_filesystems()?;
+            let restarts =
+                crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
+            let original_identity = if restarts {
+                Some(
+                    crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
+                        .directory_identity()?,
+                )
+            } else {
+                None
+            };
+            Ok((instance, plan, restarts, original_identity))
+        })
+        .await
+        .map_err(|error| {
+            if error.is::<crate::session::SessionGone>() {
+                AttachError::NotFound
+            } else {
+                AttachError::Rejected(error)
+            }
+        })?;
+    // `sandbox.required` would refuse the restart after the move.
+    if restarts {
+        crate::session::config::enforce_sandbox(instance.is_sandboxed())
+            .map_err(AttachError::SandboxPolicy)?;
+    }
     if restarts && was_running {
         async {
             let target = state.acp_supervisor.capture_retirement(id)?;
@@ -115,9 +156,12 @@ pub(crate) async fn attach_project(
         }
         .await
         .map_err(|error| {
-            AttachError::Rejected(anyhow::anyhow!(
-                "could not stop the current worker: {error}"
-            ))
+            let error = anyhow::anyhow!("could not stop the current worker: {error}");
+            if strict {
+                unconfirmed(id, &error)
+            } else {
+                AttachError::Rejected(error)
+            }
         })?;
         let refresh_id = id.to_owned();
         instance = run_blocking(state, &profile, id, move |storage| {
@@ -131,17 +175,45 @@ pub(crate) async fn attach_project(
         .map_err(AttachError::Rejected)?;
     }
     let quiesced = if restarts {
-        let instance = instance.clone();
-        run_blocking(state, &profile, id, move |storage| {
-            crate::session::attach_project::quiesce_for_conversion(storage, &instance)
+        let mut instance = instance.clone();
+        let quiesced = run_blocking(state, &profile, id, move |storage| {
+            if strict && !instance.is_structured() {
+                instance.last_error_check = None;
+                instance.detection = Default::default();
+                crate::tmux::refresh_session_cache();
+                instance.update_status_once(None, None);
+                if instance.status.blocks_worktree_edit() {
+                    return Ok(None);
+                }
+            }
+            crate::session::attach_project::quiesce_for_conversion(
+                storage,
+                &instance,
+                original_identity,
+            )
+            .map(Some)
         })
         .await
-        .map_err(AttachError::Rejected)?
+        .map_err(|error| {
+            if strict {
+                unconfirmed(id, &error)
+            } else {
+                AttachError::Rejected(error)
+            }
+        })?;
+        quiesced.ok_or(AttachError::Refused(
+            crate::daemon::ApiErrorCode::SessionRunning,
+        ))?
     } else {
         crate::session::attach_project::Quiesced::default()
     };
     let attach_id = id.to_owned();
+    let original_path = PathBuf::from(&instance.project_path);
     let result = run_blocking(state, &profile, id, move |storage| {
+        if let Some(identity) = original_identity {
+            let path = Path::new(&instance.project_path);
+            crate::session::attach_project::verify_restore_target(path, path, Some(identity))?;
+        }
         crate::session::attach_project::attach_planned(
             storage,
             &attach_id,
@@ -154,21 +226,45 @@ pub(crate) async fn attach_project(
     let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
+            if error.is::<AttachMetadataUnconfirmed>() {
+                return Err(unconfirmed(id, &error));
+            }
+            if error.is::<AttachPrimaryRecoveryRequired>() || error.is::<AttachPrimaryRecovered>() {
+                return Err(AttachError::Rejected(error));
+            }
             // Only restore a rejected/precommit conversion. A durable write
             // whose canonical adoption failed must not be 'undone' on disk.
             if !error.is::<crate::session::SessionCommitApplied>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()
-                && !error.is::<crate::session::attach_project::AttachRollbackIncomplete>()
+                && !error.is::<AttachRollbackIncomplete>()
             {
-                let warnings =
-                    restore_after_failure(state, id, &profile, quiesced, was_running && restarts)
-                        .await;
-                if !warnings.is_empty() {
+                let warnings = restore_after_failure(
+                    state,
+                    id,
+                    &profile,
+                    quiesced,
+                    was_running && restarts,
+                    original_path,
+                )
+                .await;
+                if strict
+                    && warnings.is_empty()
+                    && (error.is::<AttachRolledBack>()
+                        || error.is::<AttachReplanRefused>()
+                        || error.is::<AttachRefusedWithRetainedPaths>())
+                {
+                    return Err(AttachError::Rejected(error));
+                }
+                if !warnings.is_empty() && !strict {
                     return Err(AttachError::Rejected(error.context(format!(
                         "restoring the previous session after the failed attachment also failed: {}", warnings.join("; ")))));
                 }
             }
-            return Err(AttachError::Rejected(error));
+            return Err(if strict {
+                unconfirmed(id, &error)
+            } else {
+                AttachError::Rejected(error)
+            });
         }
     };
     // Every write above has already adopted a complete canonical profile.
@@ -177,39 +273,106 @@ pub(crate) async fn attach_project(
         return Ok((outcome, WorkerOutcome::NotRunning));
     }
     let resume_id = id.to_owned();
-    let pane_warnings = run_blocking(state, &profile, id, move |storage| {
+    let (pane_warnings, pane_failure) = run_blocking(state, &profile, id, move |storage| {
         Ok(crate::session::attach_project::resume_after_conversion(
-            storage, &resume_id, quiesced,
+            storage, &resume_id, quiesced, None,
         ))
     })
     .await
-    .unwrap_or_else(|error| vec![format!("{error:#}")]);
-    if !pane_warnings.is_empty() {
-        let message = pane_warnings.join("; ");
-        outcome.warnings.extend(pane_warnings);
+    .unwrap_or_else(|error| (Vec::new(), Some(format!("{error:#}"))));
+    outcome.warnings.extend(pane_warnings);
+    if let Some(message) = pane_failure {
         return Ok((outcome, WorkerOutcome::RestartFailed(message)));
     }
     let worker = if was_running {
-        spawn_worker(state, id).await
+        spawn_worker(state, id, None).await
+    } else if quiesced.pane_was_live {
+        WorkerOutcome::Restarted
     } else {
         WorkerOutcome::NotRunning
     };
     Ok((outcome, worker))
 }
 
+pub(crate) async fn recover_pending_moves(state: &Arc<AppState>) {
+    if state.read_only {
+        return;
+    }
+    let _namespace = state.profile_namespace.read().await;
+    let pending = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter_map(|row| {
+            row.pending_attach_move.as_ref()?;
+            Some((row.id.clone(), row.source_profile.clone()))
+        })
+        .collect::<Vec<_>>();
+    for (id, profile) in pending {
+        let lock = state.instance_lock(&id).await;
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+        let recovering = id.clone();
+        if let Err(error) = run_blocking(state, &profile, &id, move |store| {
+            crate::session::attach_project::recover_pending_move(store, &recovering)
+        })
+        .await
+        {
+            tracing::warn!(target: "session.attach", session = %id,
+                error = %format_args!("{error:#}"), "attachment recovery retained");
+        }
+    }
+}
+
+fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
+    tracing::warn!(target: "session.attach", session = %id, error = %format_args!("{error:#}"), "attachment outcome unconfirmed");
+    AttachError::Unconfirmed
+}
+
 /// Include queued worker events before deciding whether attachment is safe.
 async fn turn_in_flight(state: &Arc<AppState>, id: &str) -> Result<bool, AttachError> {
-    let supervisor = Arc::clone(&state.acp_supervisor);
-    let id = id.to_owned();
-    let control = tokio::task::spawn_blocking(move || supervisor.has_in_flight_turn(&id))
+    let control = state
+        .acp_supervisor
+        .has_in_flight_turn(id)
         .await
-        .map_err(|error| AttachError::Rejected(error.into()))?
         .map_err(AttachError::Rejected)?;
     match control {
         crate::acp::event_store::ControlKnowledge::Known(in_flight) => Ok(in_flight),
         crate::acp::event_store::ControlKnowledge::Indeterminate => Err(AttachError::Rejected(
             anyhow::anyhow!("Conversation control history is unconfirmed"),
         )),
+    }
+}
+
+/// Refuses to move a worktree away from another Session that works in it.
+fn ensure_worktree_unshared(
+    storage: &crate::session::Storage,
+    id: &str,
+    worktree: &Path,
+) -> anyhow::Result<()> {
+    let registry = storage.sessions_path().to_path_buf();
+    let (id, worktree) = (id.to_owned(), worktree.to_path_buf());
+    // Another Session's path may be on a stalled mount.
+    let sample = super::alias_io::sample(storage.profile(), "attach-worktree-claims", move || {
+        let worktree = worktree.canonicalize()?;
+        crate::session::Storage::checkout_claimed_elsewhere(&registry, &id, &worktree, true)
+    });
+    match (sample.fresh, sample.value.as_deref()) {
+        (true, Some(Ok(None))) => Ok(()),
+        (true, Some(Ok(Some(other)))) => anyhow::bail!(
+            "'{other}' works in the same worktree, and adding a project would move it away from \
+             there. Nothing was changed. Create a new session with both projects instead."
+        ),
+        (_, value) => {
+            let error = value.and_then(|value| value.as_ref().err());
+            tracing::warn!(target: "session.attach", ?error, "could not check which sessions use the worktree");
+            anyhow::bail!(
+                "AoE could not check whether another session uses this worktree. Nothing was \
+                 changed. Try again."
+            )
+        }
     }
 }
 
@@ -233,10 +396,9 @@ where
         action(&store)
     })
     .await?;
-    if result
-        .as_ref()
-        .is_err_and(|error| error.is::<crate::session::attach_project::AttachRollbackIncomplete>())
-    {
+    if result.as_ref().is_err_and(|error| {
+        error.is::<AttachRollbackIncomplete>() || error.is::<AttachMetadataUnconfirmed>()
+    }) {
         state
             .mark_reload_failure(crate::daemon::RuntimeHealth::Degraded {
                 code: crate::daemon::ReloadFailureCode::ProfileData,
@@ -253,22 +415,34 @@ async fn restore_after_failure(
     profile: &str,
     quiesced: crate::session::attach_project::Quiesced,
     respawn_worker: bool,
+    original_path: PathBuf,
 ) -> Vec<String> {
     let resume_id = id.to_owned();
-    let mut warnings = run_blocking(state, profile, id, move |storage| {
+    let verify_path = original_path.clone();
+    let (mut warnings, pane_failure) = run_blocking(state, profile, id, move |storage| {
         Ok(crate::session::attach_project::resume_after_conversion(
-            storage, &resume_id, quiesced,
+            storage,
+            &resume_id,
+            quiesced,
+            Some(&verify_path),
         ))
     })
     .await
-    .unwrap_or_else(|error| vec![format!("{error:#}")]);
-    let can_respawn = warnings.is_empty();
+    .unwrap_or_else(|error| (Vec::new(), Some(format!("{error:#}"))));
+    let can_respawn = pane_failure.is_none();
+    warnings.extend(pane_failure);
     for warning in &warnings {
         tracing::warn!(target: "session.attach", session = %id,
             "could not restore the session after a failed attach: {warning}");
     }
     if respawn_worker && can_respawn {
-        if let WorkerOutcome::RestartFailed(error) = spawn_worker(state, id).await {
+        if let WorkerOutcome::RestartFailed(error) = spawn_worker(
+            state,
+            id,
+            Some((&original_path, quiesced.original_identity)),
+        )
+        .await
+        {
             tracing::warn!(target: "session.attach", session = %id,
                 "could not restart the worker after a failed attach: {error}");
             warnings.push(error);
@@ -278,12 +452,27 @@ async fn restore_after_failure(
 }
 
 /// Start the session's worker again, in the workspace the conversion produced.
-async fn spawn_worker(state: &Arc<AppState>, id: &str) -> WorkerOutcome {
-    let request = {
+async fn spawn_worker(
+    state: &Arc<AppState>,
+    id: &str,
+    restore: Option<(&std::path::Path, Option<crate::session::DirectoryIdentity>)>,
+) -> WorkerOutcome {
+    let agent_name;
+    let mut request = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return WorkerOutcome::RestartFailed("session disappeared mid-restart".to_string());
         };
+        if let Some((path, identity)) = restore {
+            if let Err(error) = crate::session::attach_project::verify_restore_target(
+                std::path::Path::new(&inst.project_path),
+                path,
+                identity,
+            ) {
+                return WorkerOutcome::RestartFailed(format!("{error:#}"));
+            }
+        }
+        agent_name = inst.agent_name.clone();
         crate::acp::supervisor::SpawnRequest {
             launch_admission: None,
             expected_lifecycle_generation: inst.lifecycle_generation,
@@ -319,8 +508,20 @@ async fn spawn_worker(state: &Arc<AppState>, id: &str) -> WorkerOutcome {
             prior_conversation: false,
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
+            account: crate::server::acp_reconciler::launch_account(inst),
+            minted_host_env: None,
         }
     };
+    // After an agent switch, `tool` still names the old agent.
+    request.agent = state
+        .acp_supervisor
+        .pick_agent_for_tool(
+            &request.tool,
+            agent_name.as_deref(),
+            request.source_profile.as_deref().unwrap_or_default(),
+            &request.config_path,
+        )
+        .await;
 
     match state
         .acp_supervisor
@@ -340,110 +541,184 @@ mod tests {
     use super::*;
     use crate::server::test_support as support;
 
-    /// A queued stop must reach disk before attachment checks turn state, so a
-    /// finished turn is not refused as mid-turn.
     #[tokio::test]
     #[serial_test::serial]
-    async fn attachment_waits_for_a_queued_stop() {
-        crate::acp::supervisor::test_support::managed::with_managed(|scope| {
-            Box::pin(async move {
-                use crate::acp::state::Event;
-                use std::time::Duration;
+    async fn attachment_replan_keeps_the_branch_exists_refusal() -> anyhow::Result<()> {
+        use crate::session::attach_project::{attach_planned, plan, AttachBranchExists};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, repo) = crate::git::test_support::init_repo();
+        let row = crate::session::Instance::new("Feature", main.path().to_str().unwrap());
+        let id = row.id.clone();
+        let planned = plan(&row, "default", added.path(), ExistingBranch::Refuse)?;
+        repo.branch("feature", &repo.head()?.peel_to_commit()?, false)?;
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
 
-                let mut managed =
-                    support::managed_control_session(scope, "queued-stop", "claude", None).await;
-                let not_a_repo = scope.tempdir();
-                let id = managed.id().to_owned();
-                let state = Arc::clone(&managed.state);
-                let request = managed.start_prompt("work").await;
-                assert_eq!(
-                    state.acp_event_store.has_in_flight_turn(&id).unwrap(),
-                    crate::acp::event_store::ControlKnowledge::Known(true)
-                );
-                let admission = state
-                    .acp_event_store
-                    .replay_from(&id, 0)
-                    .unwrap()
-                    .into_iter()
-                    .rev()
-                    .find(|frame| {
-                        matches!(frame.event.as_ref(), Event::ThinkingStarted)
-                            && frame.metadata.operation.is_some()
-                    })
-                    .expect("the actual Native request has a durable admission");
-                let correlation = admission.metadata.operation.unwrap().correlation;
-                let origin = admission
-                    .metadata
-                    .native_origin
-                    .expect("actual Native source");
-                let (entered, ready) = tokio::sync::oneshot::channel();
-                let (release, wait) = std::sync::mpsc::sync_channel(1);
-                state.acp_supervisor.test_run_on_writer(move || {
-                    entered.send(()).unwrap();
-                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                });
-                ready.await.unwrap();
-                let submitted =
-                    state
-                        .acp_supervisor
-                        .test_observe_stopped_submission(&id, correlation, origin);
-                managed
-                    .native
-                    .send(serde_json::json!({
-                        "jsonrpc": "2.0", "id": request["id"],
-                        "result": { "stopReason": "end_turn" }
-                    }))
-                    .await;
-                tokio::time::timeout(Duration::from_secs(5), submitted)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let flushes = state.acp_supervisor.test_flushes();
-                let attach = tokio::spawn({
-                    let state = Arc::clone(&state);
-                    let id = id.clone();
-                    let repo = not_a_repo.path().to_path_buf();
-                    async move {
-                        attach_project(
-                            &state,
-                            &id,
-                            &repo,
-                            crate::session::attach_project::ExistingBranch::Refuse,
-                        )
-                        .await
-                    }
-                });
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                while state.acp_supervisor.test_flushes() == flushes {
-                    assert!(
-                        !attach.is_finished(),
-                        "attachment decided without waiting for the queued stop"
-                    );
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "attachment never waited on the writer"
-                    );
-                    tokio::task::yield_now().await;
-                }
-                assert!(!attach.is_finished(), "the queued stop is still held");
-                release.send(()).unwrap();
-                let outcome = tokio::time::timeout(Duration::from_secs(5), attach)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    state.acp_event_store.has_in_flight_turn(&id).unwrap(),
-                    crate::acp::event_store::ControlKnowledge::Known(false)
-                );
-                // Past the turn check, planning rejects the directory as not a repository.
-                assert!(
-                    matches!(outcome, Err(AttachError::Rejected(_))),
-                    "{outcome:?}"
-                );
-                managed.client.shutdown().await.unwrap();
-            })
+        let error = run_blocking(&state, "default", &id, move |storage| {
+            attach_planned(storage, &row.id, &row, planned, None)
         })
-        .await;
+        .await
+        .unwrap_err();
+        assert!(
+            error.is::<AttachReplanRefused>() && error.is::<AttachBranchExists>(),
+            "{error:#}"
+        );
+        assert!(
+            crate::session::Storage::open_unwatched("default")?.load()?[0]
+                .workspace_info
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_refuses_an_attachment_that_restarts_a_host_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Host", main.path().to_str().unwrap());
+        row.runtime = crate::session::View::Structured;
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::SandboxPolicy(error)) = result else {
+            panic!("attachment was not refused");
+        };
+        assert!(error.is::<crate::session::config::SandboxRequired>());
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        assert!(stored.load().unwrap()[0].workspace_info.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worktree_that_another_session_uses_stays_where_it_is() {
+        use crate::session::{Instance, Storage, View, WorktreeInfo};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let shared = root.path().join("shared");
+        crate::git::GitWorktree::new(main.path().into())
+            .unwrap()
+            .create_worktree("feature", &shared, true, None)
+            .unwrap();
+        let mut row = Instance::new("First", shared.to_str().unwrap());
+        row.runtime = View::Structured;
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: main.path().to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        let rows = vec![
+            row.clone(),
+            Instance::new("Second", shared.to_str().unwrap()),
+        ];
+        support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = support::build_test_app_state(rows);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        let worker = state.acp_supervisor.test_insert_worker(&row.id).await;
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        let Err(AttachError::Rejected(error)) = result else {
+            panic!("attachment was not refused");
+        };
+        assert!(error.to_string().contains("'Second'"), "{error:#}");
+        assert!(
+            state
+                .acp_supervisor
+                .is_current_worker_generation(&row.id, worker)
+                .await
+        );
+        assert!(shared.join(".git").exists());
+        let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
+        assert!(stored.iter().all(|row| row.workspace_info.is_none()));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn attachment_distinguishes_failure_before_and_after_store_replacement(
+    ) -> anyhow::Result<()> {
+        use crate::session::{Instance, Status, Storage, WorktreeInfo};
+        for replaced in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let root = tempfile::tempdir()?;
+            let (main, _) = crate::git::test_support::init_repo();
+            let (added, _) = crate::git::test_support::init_repo();
+            let old = root.path().join("checkout");
+            crate::git::GitWorktree::new(main.path().into())?
+                .create_worktree("feature", &old, true, None)?;
+            std::fs::write(old.join("uncommitted"), "keep")?;
+            let mut row = Instance::new("Attach write failure", old.to_str().unwrap());
+            row.source_profile = "default".into();
+            row.status = Status::Stopped;
+            row.worktree_info = Some(WorktreeInfo {
+                branch: "feature".into(),
+                main_repo_path: main.path().to_str().unwrap().into(),
+                managed_by_aoe: true,
+                created_at: crate::time::Timestamp::now(),
+                base_branch: None,
+            });
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let state = support::build_test_app_state(vec![row.clone()]);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let source = added.path().to_path_buf();
+            let error = run_blocking(&state, "default", &id, move |storage| {
+                use crate::session::attach_project::{attach_planned, plan};
+                let plan = plan(&row, "default", &source, ExistingBranch::Refuse)?;
+                let disk = storage.storage();
+                let _failure = (!replaced).then(|| disk.fail_writes_for_test());
+                if replaced {
+                    crate::session::anchored_fs::FAIL_SYNC_ONCE
+                        .set(disk.sessions_path().parent().map(Path::to_path_buf));
+                }
+                attach_planned(storage, &row.id, &row, plan, None)
+            })
+            .await
+            .unwrap_err();
+            let durable = Storage::open_unwatched("default")?.load()?.remove(0);
+            let branch_exists =
+                crate::git::GitWorktree::new(added.path().into())?.branch_exists("feature")?;
+            let healthy =
+                *state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy;
+            assert!(branch_exists, "{error:#}");
+            assert_eq!(healthy, !replaced, "{error:#}");
+            if replaced {
+                assert!(error.is::<AttachMetadataUnconfirmed>(), "{error:#}");
+                assert!(format!("{error:#}").contains("injected anchored directory sync failure"));
+                assert!(!old.exists());
+                let repos = durable.all_repos();
+                assert!(Path::new(&repos[1].worktree_path).join(".git").exists());
+                assert_eq!(
+                    std::fs::read_to_string(
+                        Path::new(&repos[0].worktree_path).join("uncommitted")
+                    )?,
+                    "keep"
+                );
+            } else {
+                assert!(
+                    error.is::<crate::session::attach_project::AttachRolledBack>(),
+                    "{error:#}"
+                );
+                assert!(format!("{error:#}").contains("published branch 'feature' was retained"));
+                assert_eq!(durable.project_path, old.to_str().unwrap());
+                assert!(durable.workspace_info.is_none());
+                assert_eq!(std::fs::read_to_string(old.join("uncommitted"))?, "keep");
+            }
+        }
+        Ok(())
     }
 
     /// #4116: an archive committed while the restarted worker's `before_session` hook runs
@@ -456,7 +731,7 @@ mod tests {
         let hook = support::install_blocking_before_session_hook(barrier.path(), "attach");
         let mut inst =
             crate::session::Instance::new("attach-4116", barrier.path().to_str().unwrap());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.resume_intent = crate::session::ResumeIntent::Use("retained-attach-hook".into());
         let id = inst.id.clone();
@@ -469,7 +744,7 @@ mod tests {
         let restart = tokio::spawn({
             let state = Arc::clone(&state);
             let id = id.clone();
-            async move { spawn_worker(&state, &id).await }
+            async move { spawn_worker(&state, &id, None).await }
         });
         let archived = support::archive_while_hook_waits(&hook, &profile, |row| row.id == id).await;
         let outcome = restart.await.unwrap();
@@ -492,7 +767,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
         let mut inst = support::workspace_instance("attach-ws", dir.path());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         support::select_retained_for_test(&mut inst);
         inst.status = crate::session::Status::Idle;
         let id = inst.id.clone();
@@ -500,10 +775,47 @@ mod tests {
         let (launcher, seen) = support::workspace_capturing_launcher();
         let state = support::build_test_app_state_with_launcher(vec![inst.clone()], launcher);
 
-        spawn_worker(&state, &id).await;
+        spawn_worker(&state, &id, None).await;
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");
         support::assert_carries_workspace(seen[0].as_ref(), &inst, "attach_project::spawn_worker");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_uses_switched_agent_name() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let mut inst =
+            crate::session::Instance::new("attach-switched-agent", dir.path().to_str().unwrap());
+        inst.runtime = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        inst.tool = "claude".to_string();
+        inst.agent_name = Some("codex".to_string());
+        inst.acp_session_id = Some("retained-codex".into());
+        let id = inst.id.clone();
+        support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((config.agent_key.clone(), config.tool.clone()));
+            Box::pin(async {
+                Err::<crate::acp::acp_client::AcpClient, _>(
+                    crate::acp::acp_client::AcpError::Spawn("test launcher".into()),
+                )
+            })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        let outcome = spawn_worker(&state, &id, None).await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the worker was launched once: {outcome:?}");
+        assert_eq!(seen[0], ("codex".to_string(), "claude".to_string()));
     }
 }

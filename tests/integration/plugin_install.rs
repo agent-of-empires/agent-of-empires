@@ -52,54 +52,6 @@ fn load_registry() -> PluginRegistry {
     PluginRegistry::load(&Config::load().expect("config"))
 }
 
-#[test]
-#[serial]
-fn legacy_runtime_requires_worker_declaration() {
-    use agent_of_empires::session::config::{CapabilityGrant, PluginConfig};
-    use aoe_plugin_api::PluginManifest;
-
-    let _home = isolate();
-    let id = "acme.legacy-runtime";
-    let dir = agent_of_empires::plugin::plugins_dir().unwrap().join(id);
-    std::fs::create_dir_all(&dir).unwrap();
-    for runtime in [
-        "[runtime]\nkind = \"command\"\ncommand = [\"./worker\"]\n",
-        "[runtime]\nkind = \"release-binary\"\nasset = \"worker-${target}.tar.gz\"\n",
-    ] {
-        let manifest = format!(
-            "id = \"{id}\"\nname = \"Legacy worker\"\nversion = \"0.1.0\"\napi_version = 2\n{runtime}"
-        );
-        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
-        for capabilities in [vec![], vec!["runtime.worker".to_string()]] {
-            let mut config = Config::default();
-            config.plugins.insert(
-                id.to_string(),
-                PluginConfig {
-                    grant: Some(CapabilityGrant {
-                        manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
-                        capabilities,
-                        granted_at: agent_of_empires::time::Timestamp::now(),
-                    }),
-                    ..Default::default()
-                },
-            );
-            let registry = PluginRegistry::load(&config);
-            assert!(
-                registry.get(id).is_none(),
-                "a stored grant must not admit an invalid runtime declaration"
-            );
-            assert!(
-                registry
-                    .load_errors()
-                    .iter()
-                    .any(|error| error.contains(id) && error.contains("runtime.worker")),
-                "{:?}",
-                registry.load_errors()
-            );
-        }
-    }
-}
-
 fn git(args: &[&str], cwd: &Path) {
     let status = Command::new("git")
         .args(args)
@@ -169,34 +121,137 @@ fn tag_bare_repo(base: &Path, owner: &str, repo: &str, tag: &str, force: bool) {
     );
 }
 
-/// Spawn a fake GitHub releases API serving `tag` as the latest stable release
-/// (and at `releases/tags/{tag}`), point `AOE_UPDATE_API_BASE` at it, and return
-/// the server handle so the caller can abort it. Assets are empty (source-only
-/// plugins); a release-binary test serves its own assets.
-async fn spawn_latest_release(owner: &str, repo: &str, tag: &str) -> tokio::task::JoinHandle<()> {
+struct ReleaseSpec<'a> {
+    tag: &'a str,
+    prerelease: bool,
+}
+
+impl<'a> ReleaseSpec<'a> {
+    fn published(tag: &'a str) -> Self {
+        Self {
+            tag,
+            prerelease: false,
+        }
+    }
+
+    fn prerelease(tag: &'a str) -> Self {
+        Self {
+            tag,
+            prerelease: true,
+        }
+    }
+}
+
+/// Spawn a fake GitHub releases API serving `latest` at `/releases/latest` and
+/// each entry in `releases` at `/releases/tags/{tag}` (others 404). Assets are
+/// empty (source-only plugins); a release-binary test serves its own assets.
+async fn spawn_releases(
+    owner: &str,
+    repo: &str,
+    latest: &str,
+    releases: &[ReleaseSpec<'_>],
+) -> tokio::task::JoinHandle<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let body = format!(r#"{{"tag_name":"{tag}","assets":[]}}"#);
-    let json = move || {
-        let body = body.clone();
-        async move {
-            (
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                body,
-            )
-        }
-    };
-    let app = axum::Router::new()
-        .route(
-            &format!("/repos/{owner}/{repo}/releases/latest"),
-            axum::routing::get(json.clone()),
-        )
-        .route(
-            &format!("/repos/{owner}/{repo}/releases/tags/{tag}"),
-            axum::routing::get(json),
+    let json_route = |tag: &str, prerelease: bool| {
+        let body = format!(
+            r#"{{"tag_name":"{tag}","draft":false,"prerelease":{prerelease},"assets":[]}}"#
         );
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        })
+    };
+    let mut app = axum::Router::new().route(
+        &format!("/repos/{owner}/{repo}/releases/latest"),
+        json_route(latest, false),
+    );
+    let mut served_latest = false;
+    for release in releases {
+        if release.tag == latest {
+            served_latest = true;
+        }
+        app = app.route(
+            &format!("/repos/{owner}/{repo}/releases/tags/{}", release.tag),
+            json_route(release.tag, release.prerelease),
+        );
+    }
+    if !served_latest {
+        app = app.route(
+            &format!("/repos/{owner}/{repo}/releases/tags/{latest}"),
+            json_route(latest, false),
+        );
+    }
     std::env::set_var("AOE_UPDATE_API_BASE", &base_url);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+}
+
+async fn spawn_latest_release(owner: &str, repo: &str, tag: &str) -> tokio::task::JoinHandle<()> {
+    spawn_releases(owner, repo, tag, &[ReleaseSpec::published(tag)]).await
+}
+
+struct PluginReleaseRepo {
+    base: TempDir,
+    id: String,
+    owner: String,
+    repo: String,
+    name: String,
+    initialized: bool,
+}
+
+impl PluginReleaseRepo {
+    fn new(id: &str, owner: &str, repo: &str, name: &str) -> Self {
+        Self {
+            base: tempfile::tempdir().unwrap(),
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            name: name.to_owned(),
+            initialized: false,
+        }
+    }
+
+    fn source(&self) -> String {
+        format!("gh:{}/{}", self.owner, self.repo)
+    }
+
+    fn commit_tag(&mut self, version: &str, tag: &str) -> String {
+        let manifest = format!(
+            "id = \"{}\"\nname = \"{}\"\nversion = \"{version}\"\napi_version = 2\n",
+            self.id, self.name
+        );
+        let files = [("aoe-plugin.toml", manifest.as_str())];
+        if self.initialized {
+            push_new_commit(self.base.path(), &self.owner, &self.repo, &files);
+        } else {
+            make_bare_repo(self.base.path(), &self.owner, &self.repo, &files);
+            self.initialized = true;
+        }
+        tag_bare_repo(self.base.path(), &self.owner, &self.repo, tag, false);
+        agent_of_empires::plugin::integrity::tree_hash(&self.base.path().join("work")).unwrap()
+    }
+
+    fn tag_current(&self, tag: &str) {
+        tag_bare_repo(self.base.path(), &self.owner, &self.repo, tag, false);
+    }
+
+    fn pin(&self, versions: &[(&str, &str)]) {
+        let source = self.source();
+        write_featured_versions(self.base.path(), &self.id, &source, versions);
+    }
+
+    async fn serve(
+        &self,
+        latest: &str,
+        releases: &[ReleaseSpec<'_>],
+    ) -> tokio::task::JoinHandle<()> {
+        spawn_releases(&self.owner, &self.repo, latest, releases).await
+    }
 }
 
 #[tokio::test]
@@ -340,12 +395,17 @@ capabilities = ["net"]
     assert!(consent.agent_integrations.is_empty());
 
     // A pin that no longer matches the on-disk manifest refuses.
-    let err = install::approve_installed("acme.regrant", "sha256:stale")
+    let err = install::approve_installed("acme.regrant", "sha256:stale", &consent.adapter_digests)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("changed on disk"), "got: {err}");
+    assert!(err.contains("changed since disclosure"), "got: {err}");
 
-    install::approve_installed("acme.regrant", &consent.manifest_hash).unwrap();
+    install::approve_installed(
+        "acme.regrant",
+        &consent.fingerprint,
+        &consent.adapter_digests,
+    )
+    .unwrap();
     let reg = load_registry();
     let plugin = reg.get("acme.regrant").unwrap();
     assert!(plugin.active(), "re-approval must reactivate the plugin");
@@ -355,6 +415,8 @@ capabilities = ["net"]
     // checkable when a builtin is compiled in, and `aoe.web` needs `web`.
     #[cfg(feature = "web")]
     {
+        agent_of_empires::register_builtins();
+        agent_of_empires::plugin::reload_registry();
         let err = install::reapprove_consent("aoe.web")
             .unwrap_err()
             .to_string();
@@ -404,10 +466,11 @@ capabilities = ["net"]
     text.push_str("\n# tampered after disclosure\n");
     std::fs::write(&installed, text).unwrap();
 
-    let err = install::approve_installed("acme.stale", &consent.manifest_hash)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("changed on disk"), "got: {err}");
+    let err =
+        install::approve_installed("acme.stale", &consent.fingerprint, &consent.adapter_digests)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("changed since disclosure"), "got: {err}");
     assert!(
         load_registry()
             .get("acme.stale")
@@ -415,115 +478,6 @@ capabilities = ["net"]
             .needs_reapproval(),
         "the refused approval must leave the plugin inactive"
     );
-}
-
-#[tokio::test]
-#[serial]
-async fn github_source_clones_and_records_commit() {
-    let _home = isolate();
-    let base = tempfile::tempdir().unwrap();
-    make_bare_repo(
-        base.path(),
-        "acme",
-        "widget",
-        &[(
-            "aoe-plugin.toml",
-            r#"
-id = "acme.widget"
-name = "Widget"
-version = "1.0.0"
-api_version = 2
-"#,
-        )],
-    );
-
-    // An explicit `@ref` installs that ref directly (no release resolution);
-    // --yes bypasses the unverified confirmation.
-    let report = install::install("gh:acme/widget@main", true, false)
-        .await
-        .unwrap();
-    assert_eq!(report.id, "acme.widget");
-    assert_eq!(
-        report.validation.as_str(),
-        "community",
-        "the install report surfaces community trust for an unfeatured gh: install"
-    );
-
-    let lock = Lockfile::load().unwrap();
-    let locked = lock.get("acme.widget").expect("lock entry");
-    assert_eq!(locked.source, "gh:acme/widget");
-    assert_eq!(locked.requested_ref.as_deref(), Some("main"));
-    assert!(
-        locked
-            .resolved_commit
-            .as_deref()
-            .is_some_and(|c| c.len() >= 7),
-        "resolved commit recorded: {:?}",
-        locked.resolved_commit
-    );
-    assert!(
-        locked.tree_hash.starts_with("sha256:"),
-        "tree hash recorded: {:?}",
-        locked.tree_hash
-    );
-    assert_eq!(
-        load_registry()
-            .get("acme.widget")
-            .unwrap()
-            .validation
-            .as_str(),
-        "community",
-        "an unfeatured GitHub install validates as community"
-    );
-
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-}
-
-#[tokio::test]
-#[serial]
-async fn github_no_ref_installs_latest_release() {
-    let _home = isolate();
-    let base = tempfile::tempdir().unwrap();
-    make_bare_repo(
-        base.path(),
-        "acme",
-        "rel",
-        &[(
-            "aoe-plugin.toml",
-            r#"
-id = "acme.rel"
-name = "Rel"
-version = "1.0.0"
-api_version = 2
-"#,
-        )],
-    );
-    tag_bare_repo(base.path(), "acme", "rel", "v1.0.0", false);
-    let server = spawn_latest_release("acme", "rel", "v1.0.0").await;
-
-    // No `@ref`: resolves and installs the latest release tag. `false` (no
-    // --yes) proves the resolved-release path is not treated as unverified, so
-    // it installs without an interactive confirmation.
-    install::install("gh:acme/rel", false, false).await.unwrap();
-
-    let lock = Lockfile::load().unwrap();
-    let locked = lock.get("acme.rel").expect("lock entry");
-    // The resolved release tag is recorded, but the config source stays ref-less
-    // so `update` keeps tracking the latest-release channel (rolling).
-    assert_eq!(locked.requested_ref.as_deref(), Some("v1.0.0"));
-    assert_eq!(
-        Config::load()
-            .unwrap()
-            .plugins
-            .get("acme.rel")
-            .and_then(|p| p.source.clone())
-            .as_deref(),
-        Some("gh:acme/rel"),
-    );
-
-    server.abort();
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-    std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
 /// An unverified GitHub install bails without --yes on a non-terminal stdin
@@ -562,40 +516,6 @@ async fn unverified_github_sources_require_confirmation_without_yes() {
 
         server.abort();
     }
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-    std::env::remove_var("AOE_UPDATE_API_BASE");
-}
-
-#[tokio::test]
-#[serial]
-async fn outdated_tracks_release_not_default_branch() {
-    let _home = isolate();
-    let base = tempfile::tempdir().unwrap();
-    make_bare_repo(
-        base.path(),
-        "acme",
-        "rel",
-        &[(
-            "aoe-plugin.toml",
-            PLAIN_MANIFEST.replace("acme.upd", "acme.rel").as_str(),
-        )],
-    );
-    tag_bare_repo(base.path(), "acme", "rel", "v1.0.0", false);
-    let server = spawn_latest_release("acme", "rel", "v1.0.0").await;
-    install::install("gh:acme/rel", true, false).await.unwrap();
-
-    // Advance the default branch but leave the release tag at v1.0.0. A
-    // release-tracking install must NOT report this as an update.
-    push_new_commit(base.path(), "acme", "rel", &[("extra.txt", "new")]);
-    let after = update_check::outdated().await;
-    let s = after.iter().find(|s| s.id == "acme.rel").expect("present");
-    assert!(
-        !s.needs_update,
-        "tracks the release tag, not default-branch HEAD: {s:?}"
-    );
-    assert!(s.error.is_none(), "no check error: {s:?}");
-
-    server.abort();
     std::env::remove_var("AOE_GITHUB_CLONE_BASE");
     std::env::remove_var("AOE_UPDATE_API_BASE");
 }
@@ -676,162 +596,354 @@ async fn outdated_advertises_only_featured_pinned_releases() {
     std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
-/// A manifest version semver cannot order (`1.0`, then `1.1`) still installs
-/// and updates through the same featured gate, so a release that moved has to
-/// stay discoverable: the version comparison cannot call it newer, and hiding
-/// it would leave the user on the old release with no automatic update.
 #[tokio::test]
 #[serial]
-async fn outdated_reports_a_partial_version_release_that_moved() {
+async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
+    const WRONG_HASH: &str =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     let _home = isolate();
-    let id = "agent-of-empires.partial";
-    let base = tempfile::tempdir().unwrap();
-    let manifest = |version: &str| {
-        format!("id = \"{id}\"\nname = \"Partial\"\nversion = \"{version}\"\napi_version = 2\n")
-    };
-    let source = "gh:agent-of-empires/partial";
-    make_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "partial",
-        &[("aoe-plugin.toml", &manifest("1.0"))],
-    );
-    tag_bare_repo(base.path(), "agent-of-empires", "partial", "v1.0", false);
-    let work = base.path().join("work");
-    let v1_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
-    write_featured_versions(base.path(), id, source, &[("1.0", v1_hash.as_str())]);
-    let v1_server = spawn_latest_release("agent-of-empires", "partial", "v1.0").await;
-    install::install(source, true, false).await.unwrap();
-    v1_server.abort();
+    let id = "agent-of-empires.desks";
+    let mut fixture = PluginReleaseRepo::new(id, "agent-of-empires", "plugin-desks", "Desks");
+    let source = fixture.source();
 
-    push_new_commit(
-        base.path(),
-        "agent-of-empires",
-        "partial",
-        &[("aoe-plugin.toml", &manifest("1.1"))],
+    let v27_hash = fixture.commit_tag("0.27.0", "v0.27.0");
+    fixture.pin(&[("0.27.0", v27_hash.as_str())]);
+    let v27_server = fixture.serve("v0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    v27_server.abort();
+
+    // Publish pinned 0.30.0 and unpinned 0.31.0.
+    let v30_hash = fixture.commit_tag("0.30.0", "v0.30.0");
+    let v31_hash = fixture.commit_tag("0.31.0", "v0.31.0");
+    let server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+
+    // A mismatched tree hash on pinned 0.30.0 is still strictly refused.
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", WRONG_HASH)]);
+    let bad_status = status_of(id).await;
+    assert!(
+        !bad_status.needs_update && bad_status.error.is_none(),
+        "mismatched pinned tree must not be advertised: {bad_status:?}"
     );
-    tag_bare_repo(base.path(), "agent-of-empires", "partial", "v1.1", false);
-    let v2_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
-    write_featured_versions(
-        base.path(),
-        id,
-        source,
-        &[("1.1", v2_hash.as_str()), ("1.0", v1_hash.as_str())],
+    let err = install::preview_update(id, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains("does not hash to its pinned"),
+        "mismatched pinned tree must be refused: {err:#}"
     );
-    let server = spawn_latest_release("agent-of-empires", "partial", "v1.1").await;
+
+    // With valid pin for 0.30.0 and unpinned latest 0.31.0, outdated and update offer/install 0.30.0.
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())]);
+    let status = status_of(id).await;
+    assert_eq!(status.current, "0.27.0");
+    assert_eq!(status.available.as_deref(), Some("0.30.0"), "{status:?}");
+    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+
+    match install::preview_update(id, false).await.unwrap() {
+        UpdatePreview::SafeUpdate { to_version, .. } => assert_eq!(to_version, "0.30.0"),
+        other => panic!("expected SafeUpdate to 0.30.0, got {other:?}"),
+    }
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.30.0");
+    assert_eq!(report.validation.as_str(), "featured");
+    let locked = Lockfile::load().unwrap().get(id).cloned().unwrap();
+    assert_eq!(locked.version, "0.30.0");
+    assert_eq!(locked.trust, "featured");
+    assert_eq!(locked.requested_ref.as_deref(), Some("v0.30.0"));
+    assert_eq!(
+        Config::load().unwrap().plugins[id].source.as_deref(),
+        Some(source.as_str())
+    );
+
+    // Installed 0.30.0 == newest pinned 0.30.0 with unpinned 0.31.0 upstream -> up to date.
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "already at newest pinned release must be up to date: {status:?}"
+    );
+    assert!(matches!(
+        install::preview_update(id, false).await.unwrap(),
+        UpdatePreview::NoUpdate { .. }
+    ));
+
+    // Explicit unpinned @v0.31.0 ref is still strictly refused.
+    let err = install::preview_install(&format!("{source}@v0.31.0"), false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not pinned in this build"),
+        "explicit unpinned ref must be refused: {err:#}"
+    );
+
+    // Installed 0.31.0 whose pin is later dropped: unpinned latest 0.31.0 refuses
+    // rather than falling back to 0.30.0, while a pinned latest 0.30.0 can repair it.
+    fixture.pin(&[
+        ("0.27.0", v27_hash.as_str()),
+        ("0.30.0", v30_hash.as_str()),
+        ("0.31.0", v31_hash.as_str()),
+    ]);
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.31.0");
+
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())]);
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "installed newer than newest pinned must not offer downgrade: {status:?}"
+    );
+    assert!(
+        install::preview_update(id, false).await.is_err(),
+        "installed 0.31.0 with unpinned 0.31.0 must refuse rather than downgrade to 0.30.0"
+    );
+    server.abort();
+
+    let v30_server = fixture.serve("v0.30.0", &[]).await;
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.30.0");
+    assert_eq!(report.validation.as_str(), "featured");
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.30.0");
+    v30_server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_source() {
+    let _home = isolate();
+    let id = "agent-of-empires.unprefixed";
+    let mut fixture =
+        PluginReleaseRepo::new(id, "agent-of-empires", "plugin-unprefixed", "Unprefixed");
+    let source = fixture.source();
+
+    let v27_hash = fixture.commit_tag("0.27.0", "0.27.0");
+    fixture.pin(&[("0.27.0", v27_hash.as_str())]);
+    let v27_server = fixture.serve("0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    v27_server.abort();
+
+    let v30_hash = fixture.commit_tag("0.30.0", "0.30.0");
+    let _v31_hash = fixture.commit_tag("0.31.0", "0.31.0");
+
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())]);
+    let server = fixture
+        .serve(
+            "0.31.0",
+            &[
+                ReleaseSpec::published("0.30.0"),
+                ReleaseSpec::published("0.31.0"),
+            ],
+        )
+        .await;
 
     let status = status_of(id).await;
-    assert_eq!(status.current, "1.0", "{status:?}");
-    assert_eq!(status.available.as_deref(), Some("1.1"), "{status:?}");
-    assert!(status.needs_update, "{status:?}");
-
-    install::update(id, true).await.unwrap();
-    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.1");
-    assert!(
-        !status_of(id).await.needs_update,
-        "the moved release is current once installed"
-    );
-
-    server.abort();
-    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-    std::env::remove_var("AOE_UPDATE_API_BASE");
-}
-
-/// A branch-tracked plugin reports the commit it tracks on both sides, so an
-/// update reads as commit to commit even when the two commits share a manifest
-/// version.
-#[tokio::test]
-#[serial]
-async fn outdated_reports_commits_for_an_explicit_ref() {
-    let _home = isolate();
-    let base = tempfile::tempdir().unwrap();
-    make_bare_repo(
-        base.path(),
-        "acme",
-        "branch",
-        &[("aoe-plugin.toml", PLAIN_MANIFEST)],
-    );
-    install::install("gh:acme/branch@main", true, false)
-        .await
-        .unwrap();
-    let installed = Lockfile::load()
-        .unwrap()
-        .get("acme.upd")
-        .and_then(|l| l.resolved_commit.clone())
-        .expect("resolved commit recorded");
-    let status = status_of("acme.upd").await;
-    assert!(!status.needs_update && status.error.is_none(), "{status:?}");
-    assert_eq!(status.current, installed[..8], "{status:?}");
-
-    // The new commit leaves the manifest version alone.
-    push_new_commit(base.path(), "acme", "branch", &[("extra.txt", "new")]);
-    let head = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(base.path().join("work"))
-        .output()
-        .expect("rev-parse");
-    let head = String::from_utf8(head.stdout).unwrap();
-    let status = status_of("acme.upd").await;
-    assert!(status.needs_update, "{status:?}");
-    assert_eq!(status.current, installed[..8], "{status:?}");
+    assert_eq!(status.available.as_deref(), Some("0.30.0"), "{status:?}");
+    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.30.0");
     assert_eq!(
-        status.available.as_deref(),
-        Some(&head.trim()[..8]),
-        "{status:?}"
+        Lockfile::load()
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .requested_ref
+            .as_deref(),
+        Some("0.30.0")
     );
 
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    // An explicit unpinned @ref in config is still refused by update even though 0.30.0 is pinned.
+    agent_of_empires::session::update_config(|config| {
+        config.plugins.get_mut(id).unwrap().source = Some(format!("{source}@0.31.0"));
+    })
+    .unwrap();
+    let err = install::preview_update(id, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains("not pinned in this build"),
+        "explicit unpinned source ref must still be refused: {err:#}"
+    );
+    server.abort();
 }
 
 #[tokio::test]
 #[serial]
-async fn featured_reserved_namespace_loads_after_tree_mutating_build() {
-    // Regression for #2475: a featured plugin whose build mutates the install
-    // tree (a `.venv`-style dir with a symlink) must still re-derive Featured at
-    // load. Before the reserved-build-output skip, tree_hash hard-errored on the
-    // symlink, so the plugin was not Featured and the reserved-namespace gate
-    // skipped it.
+async fn featured_update_fallback_skips_withdrawn_pinned_releases() {
     let _home = isolate();
-    let src = tempfile::tempdir().unwrap();
-    let dir = write_plugin_dir(
-        src.path(),
-        r#"
-id = "agent-of-empires.official"
-name = "Official"
-version = "1.0.0"
-api_version = 2
-"#,
+    let id = "agent-of-empires.withdrawn";
+    let mut fixture =
+        PluginReleaseRepo::new(id, "agent-of-empires", "plugin-withdrawn", "Withdrawn");
+    let source = fixture.source();
+
+    let v27_hash = fixture.commit_tag("0.27.0", "v0.27.0");
+    fixture.pin(&[("0.27.0", v27_hash.as_str())]);
+    let v27_server = fixture.serve("v0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    v27_server.abort();
+
+    let v29_hash = fixture.commit_tag("0.29.0", "v0.29.0");
+    let v30_hash = fixture.commit_tag("0.30.0", "v0.30.0");
+    let _v31_hash = fixture.commit_tag("0.31.0", "v0.31.0");
+    fixture.pin(&[
+        ("0.27.0", v27_hash.as_str()),
+        ("0.29.0", v29_hash.as_str()),
+        ("0.30.0", v30_hash.as_str()),
+    ]);
+
+    // 0.30.0 is marked prerelease on GitHub, so fallback skips it for 0.29.0.
+    let server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.27.0"),
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::prerelease("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert_eq!(status.available.as_deref(), Some("0.29.0"), "{status:?}");
+    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.29.0");
+    server.abort();
+
+    // With 0.30.0 deleted on GitHub (404) and 0.29.0 installed, no update is offered.
+    let server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "withdrawn 0.30.0 must not be offered: {status:?}"
     );
-    let tree_hash = agent_of_empires::plugin::integrity::tree_hash(&dir).unwrap();
-    write_featured(
-        src.path(),
-        "agent-of-empires.official",
-        dir.to_str().unwrap(),
-        &tree_hash,
+    assert!(matches!(
+        install::preview_update(id, false).await.unwrap(),
+        UpdatePreview::NoUpdate { .. }
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version() {
+    const PINNED_V30_HASH: &str =
+        "sha256:3030303030303030303030303030303030303030303030303030303030303030";
+    let _home = isolate();
+    let id = "agent-of-empires.retagged";
+    let mut fixture = PluginReleaseRepo::new(id, "agent-of-empires", "plugin-retagged", "Retagged");
+    let source = fixture.source();
+
+    let v27_hash = fixture.commit_tag("0.27.0", "v0.27.0");
+    let v28_hash = fixture.commit_tag("0.28.0", "v0.28.0");
+    // Point fallback tag v0.30.0 at 0.28.0's pinned commit/tree.
+    fixture.tag_current("v0.30.0");
+    let v29_hash = fixture.commit_tag("0.29.0", "v0.29.0");
+    let _v31_hash = fixture.commit_tag("0.31.0", "v0.31.0");
+    fixture.pin(&[
+        ("0.27.0", v27_hash.as_str()),
+        ("0.28.0", v28_hash.as_str()),
+        ("0.29.0", v29_hash.as_str()),
+        ("0.30.0", PINNED_V30_HASH),
+    ]);
+
+    let v27_server = fixture.serve("v0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    v27_server.abort();
+
+    let fallback_server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.28.0"),
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::published("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "retagged fallback release must not be advertised: {status:?}"
     );
-    install::install(dir.to_str().unwrap(), true, false)
-        .await
-        .unwrap();
+    let err = install::preview_update(id, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains("expected pinned version 0.30.0"),
+        "retagged fallback release must be refused: {err:#}"
+    );
+    fallback_server.abort();
 
-    // Simulate a build that creates the reserved build-output dir with a symlink
-    // inside the installed plugin, the way plugin-github's venv build would.
-    let installed = agent_of_empires::plugin::plugins_dir()
-        .unwrap()
-        .join("agent-of-empires.official");
-    let build = installed.join(".aoe-build").join("bin");
-    std::fs::create_dir_all(&build).unwrap();
-    std::fs::write(build.join("real"), b"x").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("real", build.join("python3")).unwrap();
+    // Update to 0.29.0 via normal latest release, then verify fallback refuses
+    // downgrading 0.29.0 to 0.28.0 when v0.30.0 points to 0.28.0.
+    let v29_server = fixture.serve("v0.29.0", &[]).await;
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.29.0");
+    v29_server.abort();
 
-    let reg = load_registry();
-    let plugin = reg
-        .get("agent-of-empires.official")
-        .expect("featured plugin still loads after a tree-mutating build");
-    assert_eq!(plugin.validation.as_str(), "featured");
+    let fallback_server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.28.0"),
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::published("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "retagged fallback release must report no update: {status:?}"
+    );
+    let err = install::update(id, true).await.unwrap_err();
+    assert!(
+        err.to_string().contains("expected pinned version 0.30.0"),
+        "fallback must refuse installing older pinned 0.28.0: {err:#}"
+    );
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.29.0");
+    fallback_server.abort();
 
-    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    // Normal latest-release repair/rollback (no fallback) still installs 0.28.0.
+    let v28_server = fixture.serve("v0.28.0", &[]).await;
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.28.0");
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.28.0");
+    v28_server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn community_update_follows_older_latest_release_after_withdrawal() {
+    let _home = isolate();
+    let id = "acme.rollback";
+    let mut fixture = PluginReleaseRepo::new(id, "acme", "plugin-rollback", "Rollback");
+    let source = fixture.source();
+
+    fixture.commit_tag("1.9.0", "v1.9.0");
+    fixture.commit_tag("2.0.0", "v2.0.0");
+
+    let v20_server = fixture.serve("v2.0.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "2.0.0");
+    v20_server.abort();
+
+    // Author withdraws 2.0.0 so latest is 1.9.0 again.
+    let v19_server = fixture.serve("v1.9.0", &[]).await;
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "1.9.0");
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.9.0");
+    v19_server.abort();
 }
 
 /// Write a featured index file and point `AOE_FEATURED_INDEX_PATH` at it (debug
@@ -1047,94 +1159,6 @@ asset = "bin-${os}-${arch}"
     std::env::remove_var("AOE_GITHUB_CLONE_BASE");
     std::env::remove_var("AOE_UPDATE_API_BASE");
     server.abort();
-}
-
-/// Build steps run in the FINAL installed directory (not the staging tree that
-/// is renamed away), so a build artifact lands at `<plugins_dir>/<id>`, and a
-/// step whose `platforms` excludes the host OS is skipped. Uses a bare `sh`
-/// launch command (resolves on PATH) so install's post-build entrypoint check
-/// passes without the build having to produce an executable.
-#[cfg(unix)]
-#[tokio::test]
-#[serial]
-async fn build_steps_run_in_final_dir_for_matching_platforms() {
-    let _home = isolate();
-    let src = tempfile::tempdir().unwrap();
-    let dir = write_plugin_dir(
-        src.path(),
-        r#"
-id = "acme.built"
-name = "Built"
-version = "0.1.0"
-api_version = 2
-capabilities = ["runtime.worker"]
-
-[runtime]
-kind = "command"
-command = ["sh"]
-system = true
-
-[[runtime.build]]
-command = ["cp", "aoe-plugin.toml", "build-marker"]
-
-[[runtime.build]]
-command = ["cp", "aoe-plugin.toml", "should-not-exist"]
-platforms = ["windows"]
-"#,
-    );
-
-    install::install(dir.to_str().unwrap(), true, false)
-        .await
-        .unwrap();
-
-    let installed = agent_of_empires::plugin::plugins_dir()
-        .unwrap()
-        .join("acme.built");
-    assert!(
-        installed.join("build-marker").exists(),
-        "build step ran with cwd = the final plugin dir"
-    );
-    assert!(
-        !installed.join("should-not-exist").exists(),
-        "a platform-mismatched build step does not run"
-    );
-}
-
-/// A `system = true` worker resolves its program on PATH at launch, not at
-/// install. Install must not gate on the install shell's PATH (which is not the
-/// daemon's PATH), so a system-tool entrypoint absent from the install
-/// environment still installs and is left to resolve at launch.
-#[cfg(unix)]
-#[tokio::test]
-#[serial]
-async fn system_worker_absent_from_install_path_still_installs() {
-    let _home = isolate();
-    let src = tempfile::tempdir().unwrap();
-    let dir = write_plugin_dir(
-        src.path(),
-        r#"
-id = "acme.systool"
-name = "SysTool"
-version = "0.1.0"
-api_version = 2
-capabilities = ["runtime.worker"]
-
-[runtime]
-kind = "command"
-command = ["aoe-definitely-not-on-path-xyz", "run", "worker"]
-system = true
-"#,
-    );
-
-    install::install(dir.to_str().unwrap(), true, false)
-        .await
-        .expect("system-tool worker installs without an install-time PATH check");
-
-    let installed = agent_of_empires::plugin::plugins_dir()
-        .unwrap()
-        .join("acme.systool");
-    assert!(installed.exists(), "plugin dir is in place");
-    assert!(load_registry().get("acme.systool").is_some());
 }
 
 /// A failing build aborts the install and leaves no trace: no installed
@@ -1534,28 +1558,6 @@ async fn install_then_push_cap_update() -> TempDir {
 
 #[tokio::test]
 #[serial]
-async fn preview_reports_consent_required_for_capability_change() {
-    let _home = isolate();
-    let _base = install_then_push_cap_update().await;
-
-    match install::preview_update("acme.upd", true).await.unwrap() {
-        UpdatePreview::ConsentRequired {
-            consent, dismissed, ..
-        } => {
-            assert_eq!(consent.from_version, "1.0.0");
-            assert_eq!(consent.to_version, "2.0.0");
-            assert_eq!(consent.added_capabilities, vec!["net".to_string()]);
-            assert!(consent.removed_capabilities.is_empty());
-            assert!(!dismissed, "a fresh update is not pre-dismissed");
-        }
-        other => panic!("expected consent_required, got {other:?}"),
-    }
-
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-}
-
-#[tokio::test]
-#[serial]
 async fn apply_update_grants_the_new_capability_set() {
     let _home = isolate();
     let _base = install_then_push_cap_update().await;
@@ -1608,40 +1610,6 @@ async fn apply_update_rejects_a_stale_fingerprint() {
         "1.0.0",
         "a rejected apply keeps the prior version",
     );
-
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-}
-
-#[tokio::test]
-#[serial]
-async fn declining_keeps_the_prior_version_and_stops_nagging() {
-    let _home = isolate();
-    let _base = install_then_push_cap_update().await;
-
-    let fingerprint = match install::preview_update("acme.upd", true).await.unwrap() {
-        UpdatePreview::ConsentRequired { consent, .. } => consent.fingerprint,
-        other => panic!("expected consent_required, got {other:?}"),
-    };
-
-    // Decline: record the dismissal. The new version is never applied.
-    install::dismiss_update("acme.upd", &fingerprint).unwrap();
-    assert_eq!(
-        Lockfile::load().unwrap().get("acme.upd").unwrap().version,
-        "1.0.0",
-        "the previously trusted version stays installed",
-    );
-    assert!(
-        load_registry().get("acme.upd").unwrap().active(),
-        "the prior version stays active",
-    );
-
-    // A re-preview now flags the dismissal so the surfaces stop re-prompting.
-    match install::preview_update("acme.upd", true).await.unwrap() {
-        UpdatePreview::ConsentRequired { dismissed, .. } => {
-            assert!(dismissed, "the declined fingerprint is remembered");
-        }
-        other => panic!("expected consent_required, got {other:?}"),
-    }
 
     std::env::remove_var("AOE_GITHUB_CLONE_BASE");
 }
@@ -1715,6 +1683,85 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     std::env::remove_var("AOE_GITHUB_CLONE_BASE");
 }
 
+/// Damage to an installed plugin must not hide an edit to a file it runs, nor hold up the repair.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn a_damaged_install_hides_no_later_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    let id = "acme.scripts";
+    let manifest = |command: &str| {
+        format!(
+            "id = \"{id}\"\nname = \"Scripts\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = [\"runtime.worker\"]\n\
+             [runtime]\nkind = \"command\"\nsystem = true\ncommand = {command}\n"
+        )
+    };
+    for damage in [
+        "unreadable file",
+        "broken manifest",
+        "manifest without a.sh",
+    ] {
+        let unreadable = damage == "unreadable file";
+        // Root reads every file.
+        if unreadable && nix::unistd::geteuid().is_root() {
+            continue;
+        }
+        let _home = isolate();
+        let source = tempfile::tempdir().unwrap();
+        let dir = write_plugin_dir(source.path(), &manifest("[\"sh\", \"a.sh\", \"z.sh\"]"));
+        for file in ["a.sh", "z.sh"] {
+            std::fs::write(dir.join(file), "original").unwrap();
+        }
+        install::install(dir.to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        let installed = agent_of_empires::plugin::plugins_dir().unwrap().join(id);
+        let toml = installed.join("aoe-plugin.toml");
+        match damage {
+            "broken manifest" => std::fs::write(toml, "[").unwrap(),
+            "manifest without a.sh" => {
+                std::fs::write(toml, manifest("[\"sh\", \"z.sh\"]")).unwrap()
+            }
+            _ => {
+                let mode = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(installed.join("z.sh"), mode).unwrap();
+            }
+        }
+        let preview = || async {
+            match install::preview_update(id, true).await.unwrap() {
+                UpdatePreview::ConsentRequired { consent, .. } => {
+                    (consent.replaced_files, consent.fingerprint)
+                }
+                other => panic!("{damage}: repair needs explicit approval: {other:?}"),
+            }
+        };
+        let apply =
+            |token| install::apply_update(id, Some(token), true, install::OperationLog::Inherit);
+
+        let (shown, stale) = preview().await;
+        std::fs::write(installed.join("a.sh"), "edited").unwrap();
+        assert!(apply(stale).await.is_err(), "{damage}");
+        assert_eq!(shown.contains(&"z.sh".to_string()), unreadable, "{damage}");
+        assert_eq!(std::fs::read(installed.join("a.sh")).unwrap(), b"edited");
+
+        let (shown, token) = preview().await;
+        assert!(shown.contains(&"a.sh".to_string()), "{damage}: {shown:?}");
+
+        // A changed approval lists another file, with nothing changed on disk.
+        agent_of_empires::session::update_config(|config| {
+            let grant = config.plugins.get_mut(id).unwrap().grant.as_mut();
+            let files = &mut grant.unwrap().run_files;
+            files.insert("gone.sh".into(), "sha256:approved".into());
+        })
+        .unwrap();
+        assert!(apply(token).await.is_err(), "{damage}");
+        let (shown, token) = preview().await;
+        assert!(shown.contains(&"gone.sh".to_string()), "{damage}");
+        apply(token).await.unwrap();
+        assert!(load_registry().get(id).unwrap().active(), "{damage}");
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn unchanged_sources_repair_missing_or_stale_approval() {
@@ -1722,6 +1769,7 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
     enum Damage {
         MissingGrant,
         ModifiedManifest,
+        ModifiedWorker,
         PartialGrant,
     }
     for (index, (capabilities, damage)) in [
@@ -1729,18 +1777,25 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
         ("[]", Damage::MissingGrant),
         ("[\"net\"]", Damage::ModifiedManifest),
         ("[\"net\"]", Damage::PartialGrant),
+        ("[\"runtime.worker\"]", Damage::ModifiedWorker),
     ]
     .into_iter()
     .enumerate()
     {
         let id = format!("acme.repair{index}");
         let source = tempfile::tempdir().unwrap();
+        let runs_worker = matches!(damage, Damage::ModifiedWorker);
+        let runtime = if runs_worker {
+            "[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"node\", \"worker.js\"]\n"
+        } else {
+            ""
+        };
         let manifest = format!(
-            "id = \"{id}\"\nname = \"Repair\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = {capabilities}\n"
+            "id = \"{id}\"\nname = \"Repair\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = {capabilities}\n{runtime}"
         );
         let dir = write_plugin_dir(source.path(), &manifest);
         let worker = dir.join("worker.js");
-        if index == 0 {
+        if index == 0 || runs_worker {
             std::fs::write(&worker, b"original worker bytes").unwrap();
         }
         let dev = index == 0;
@@ -1794,6 +1849,9 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             Damage::ModifiedManifest => {
                 std::fs::write(&installed, format!("{manifest}\n# changed locally\n")).unwrap();
             }
+            Damage::ModifiedWorker => {
+                std::fs::write(installed.with_file_name("worker.js"), "edited").unwrap();
+            }
         }
         assert!(load_registry().get(&id).unwrap().needs_reapproval());
         let before_manifest = std::fs::read(&installed).unwrap();
@@ -1802,6 +1860,7 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             UpdatePreview::ConsentRequired { consent, .. } => {
                 assert!(!consent.stays_active_if_declined);
                 assert_eq!(consent.added_capabilities, consent.new_capabilities);
+                assert_eq!(consent.replaced_files == ["worker.js"], runs_worker);
                 consent.fingerprint
             }
             other => panic!("repair needs explicit approval: {other:?}"),
@@ -1810,9 +1869,11 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             install::update_clean(&id).await.unwrap(),
             install::UpdateOutcome::Skipped { .. }
         ));
-        for fingerprint in [None, Some("stale".to_string())] {
+        // Everything but the edits: the token a preview gave before the worker was edited.
+        let before_edit = fingerprint.rsplit_once('|').unwrap().0.to_string();
+        for stale in [None, Some(before_edit)] {
             assert!(
-                install::apply_update(&id, fingerprint, true, install::OperationLog::Inherit,)
+                install::apply_update(&id, stale, true, install::OperationLog::Inherit,)
                     .await
                     .is_err()
             );

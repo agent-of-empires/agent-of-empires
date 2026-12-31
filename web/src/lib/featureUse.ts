@@ -3,6 +3,7 @@
 // Mirrors the registry in `src/telemetry/feature_use.rs`; off-list names get a 400.
 export type FeatureUse =
   | "sort_custom"
+  | "sort_last_activity"
   | "sort_newest"
   | "sort_az"
   | "sort_plugin"
@@ -13,7 +14,6 @@ export type FeatureUse =
   | "snooze_toggle"
   | "unread_toggle"
   | "row_reorder"
-  | "attention_jump"
   | "focus_mode"
   | "fork"
   | "auto_name"

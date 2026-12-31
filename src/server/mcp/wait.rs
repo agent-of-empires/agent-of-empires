@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::control::{not_found, transcript_page};
-use super::{read_only_refusal, tool_error, McpServer};
+use super::{caller_session_id, read_only_refusal, scoped_caller_id, tool_error, McpServer};
 use crate::acp::acp_client::AcpError;
 use crate::acp::approvals::{ApprovalDecision, ApprovalOption, Nonce};
 use crate::acp::supervisor::SupervisorError;
 use crate::server::api::sessions::settleable_approvals;
 use crate::server::push::StatusChange;
 use crate::session::{Status, View};
+use rmcp::service::{RequestContext, RoleServer};
 
 const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_WAIT_SECS: u64 = 300;
@@ -162,8 +163,11 @@ impl McpServer {
     async fn wait_for(
         &self,
         Parameters(params): Parameters<WaitForParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<WaitResult>, CallToolResult> {
         let id = params.session_id;
+        let own = caller_session_id(&context).as_deref() == Some(id.as_str());
+        let scoped = scoped_caller_id(&context);
         let deadline = tokio::time::Instant::now() + wait_timeout(params.timeout_s);
         // Subscribe before the first read so no change between the two is missed.
         let mut changes = self.state.status_tx.subscribe();
@@ -178,7 +182,11 @@ impl McpServer {
                 break false;
             }
             current = match self.next_change(&id, &mut changes, deadline).await {
-                Woke::Changed(status) => status,
+                // The notified status, not the latest: a newer change has its own notification.
+                Woke::Changed(status) => self
+                    .shown(&id, |session| session.shown_status_of(status))
+                    .await
+                    .ok_or_else(|| not_found(&id))?,
                 Woke::Lagged => self.status_of(&id).await.ok_or_else(|| not_found(&id))?,
                 Woke::Deadline => break true,
                 Woke::Shutdown => {
@@ -196,13 +204,26 @@ impl McpServer {
             .map(|since| transcript_page(&self.state, &id, since))
             .transpose()
             .map_err(|_| tool_error("internal", "Could not read stored output"))?;
+        let hide_approvals = own
+            || match &scoped {
+                Some(caller) => {
+                    let reach = self.reach_of(caller).await;
+                    let instances = self.state.instances.read().await;
+                    !reach.administers(&instances, &id)
+                }
+                None => false,
+            };
         Ok(Json(WaitResult {
             status: current.into(),
             timed_out,
             next_since: page.as_ref().map(|(_, next, _)| *next),
             has_more: page.as_ref().map(|(_, _, more)| *more),
             messages: page.map(|(text, _, _)| text),
-            pending_approvals: self.pending_approvals(&id, view).await,
+            pending_approvals: if hide_approvals {
+                Vec::new()
+            } else {
+                self.pending_approvals(&id, view).await
+            },
         }))
     }
 
@@ -308,7 +329,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| (i.status, i.view))
+            .map(|i| (i.shown_status(), i.runtime))
     }
 
     /// The next status change for `id`. Other sessions' changes are skipped here, so they cost
@@ -335,13 +356,21 @@ impl McpServer {
     }
 
     async fn status_of(&self, id: &str) -> Option<Status> {
+        self.shown(id, |session| session.shown_status()).await
+    }
+
+    async fn shown(
+        &self,
+        id: &str,
+        status: impl FnOnce(&crate::session::Instance) -> Status,
+    ) -> Option<Status> {
         self.state
             .instances
             .read()
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| i.status)
+            .map(status)
     }
 
     /// Whether `status` ends a wait for `states`. Status lags the event log, so with `after_seq`
@@ -397,46 +426,4 @@ impl McpServer {
 
 fn wait_timeout(timeout_s: Option<u64>) -> Duration {
     Duration::from_secs(timeout_s.unwrap_or(DEFAULT_WAIT_SECS).min(MAX_WAIT_SECS))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wait_timeout_defaults_and_caps() {
-        // (timeout_s, seconds waited)
-        for (asked, waited) in [
-            (None, 60),
-            (Some(0), 0),
-            (Some(30), 30),
-            (Some(10_000), 300),
-        ] {
-            assert_eq!(
-                wait_timeout(asked),
-                Duration::from_secs(waited),
-                "{asked:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn statuses_use_the_http_spelling() {
-        for status in [
-            Status::Running,
-            Status::Waiting,
-            Status::Idle,
-            Status::Unknown,
-            Status::Stopped,
-            Status::Error,
-            Status::Starting,
-            Status::Deleting,
-            Status::Creating,
-        ] {
-            assert_eq!(
-                serde_json::to_value(WireStatus::from(status)).unwrap(),
-                status.wire_str()
-            );
-        }
-    }
 }

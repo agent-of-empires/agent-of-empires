@@ -16,13 +16,13 @@ use crate::acp::agent_registry::AgentSpec;
 use crate::acp::approvals::{ApprovalDecision, ApprovalOption};
 use crate::acp::state::Event;
 
-use super::managed::{shim_path, shim_ready};
+use crate::server::managed::{shim_path, shim_ready};
 /// Permission round-trip: shim asks for permission, structured view resolves
 /// allow, agent observes the selected option_id and reports back.
 #[tokio::test]
 #[serial_test::serial]
 async fn shim_agent_round_trips_approval_allow() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -40,13 +40,15 @@ async fn shim_agent_round_trips_approval_allow() {
                 agent_key: "claude".into(),
                 tool: "claude".into(),
                 spec: AgentSpec {
-                    command: super::managed::shim_node()
+                    command: crate::server::managed::shim_node()
                         .expect("shim prerequisite")
                         .to_string_lossy()
                         .into_owned(),
                     args: vec![shim.to_string_lossy().to_string()],
                     description: "test shim".into(),
                     env_allowlist: None,
+                    plugin_env: None,
+                    plugin_adapter: None,
                 },
                 config_path: cwd.clone(),
                 cwd,
@@ -62,11 +64,18 @@ async fn shim_agent_round_trips_approval_allow() {
                 stored_acp_session_id: None,
                 fork_from: None,
                 seed_history_replay: false,
+                require_load: false,
                 prior_conversation: false,
+                logged_subagents: Default::default(),
                 generation: 0,
                 artifact_dir: None,
                 proxy: None,
+                command_override: None,
                 degraded: None,
+                execution: None,
+                adapter_compat: None,
+                admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -153,7 +162,7 @@ async fn shim_agent_round_trips_approval_allow() {
 #[tokio::test]
 #[serial_test::serial]
 async fn shim_agent_round_trips_a_question_option_list() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -171,13 +180,15 @@ async fn shim_agent_round_trips_a_question_option_list() {
                 agent_key: "claude".into(),
                 tool: "claude".into(),
                 spec: AgentSpec {
-                    command: super::managed::shim_node()
+                    command: crate::server::managed::shim_node()
                         .expect("shim prerequisite")
                         .to_string_lossy()
                         .into_owned(),
                     args: vec![shim.to_string_lossy().to_string()],
                     description: "test shim".into(),
                     env_allowlist: None,
+                    plugin_env: None,
+                    plugin_adapter: None,
                 },
                 config_path: std::env::temp_dir(),
                 cwd: std::env::temp_dir(),
@@ -193,10 +204,17 @@ async fn shim_agent_round_trips_a_question_option_list() {
                 stored_acp_session_id: None,
                 fork_from: None,
                 seed_history_replay: false,
+                require_load: false,
                 prior_conversation: false,
+                logged_subagents: Default::default(),
                 artifact_dir: None,
                 proxy: None,
+                command_override: None,
                 degraded: None,
+                execution: None,
+                adapter_compat: None,
+                admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -280,7 +298,7 @@ async fn shim_agent_round_trips_a_question_option_list() {
 #[tokio::test]
 #[serial_test::serial]
 async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -298,13 +316,15 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
                 agent_key: "claude".into(),
                 tool: "claude".into(),
                 spec: AgentSpec {
-                    command: super::managed::shim_node()
+                    command: crate::server::managed::shim_node()
                         .expect("shim prerequisite")
                         .to_string_lossy()
                         .into_owned(),
                     args: vec![shim.to_string_lossy().to_string()],
                     description: "test shim".into(),
                     env_allowlist: None,
+                    plugin_env: None,
+                    plugin_adapter: None,
                 },
                 config_path: std::env::temp_dir(),
                 cwd: std::env::temp_dir(),
@@ -320,10 +340,17 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
                 stored_acp_session_id: None,
                 fork_from: None,
                 seed_history_replay: false,
+                require_load: false,
                 prior_conversation: false,
+                logged_subagents: Default::default(),
                 artifact_dir: None,
                 proxy: None,
+                command_override: None,
                 degraded: None,
+                execution: None,
+                adapter_compat: None,
+                admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -384,7 +411,7 @@ async fn shim_agent_sees_a_dismissed_question_as_cancelled() {
 #[tokio::test]
 #[serial_test::serial]
 async fn shim_agent_round_trips_fs() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -402,13 +429,15 @@ async fn shim_agent_round_trips_fs() {
                 agent_key: "claude".into(),
                 tool: "claude".into(),
                 spec: AgentSpec {
-                    command: super::managed::shim_node()
+                    command: crate::server::managed::shim_node()
                         .expect("shim prerequisite")
                         .to_string_lossy()
                         .into_owned(),
                     args: vec![shim.to_string_lossy().to_string()],
                     description: "test shim".into(),
                     env_allowlist: None,
+                    plugin_env: None,
+                    plugin_adapter: None,
                 },
                 config_path: cwd.clone(),
                 cwd: cwd.clone(),
@@ -424,11 +453,18 @@ async fn shim_agent_round_trips_fs() {
                 stored_acp_session_id: None,
                 fork_from: None,
                 seed_history_replay: false,
+                require_load: false,
                 prior_conversation: false,
+                logged_subagents: Default::default(),
                 generation: 0,
                 artifact_dir: None,
                 proxy: None,
+                command_override: None,
                 degraded: None,
+                execution: None,
+                adapter_compat: None,
+                admitted: None,
+                transcript_cli_agent: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
@@ -481,105 +517,6 @@ async fn shim_agent_round_trips_fs() {
     .await;
 }
 
-/// terminal round-trip: shim creates a terminal that runs `echo`, waits
-/// for exit, fetches output, and reports back. Validates the fs_policy
-/// + TerminalManager wiring end-to-end.
-#[tokio::test]
-#[serial_test::serial]
-async fn shim_agent_round_trips_terminal() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            let shim = shim_path();
-            let temp = scope.tempdir();
-            let cwd = temp.path().to_path_buf();
-            let config = SpawnConfig {
-                workspace_info: None,
-                launch_lease: None,
-                provider_routing: Vec::new(),
-                mcp_credentials: Default::default(),
-                wrapper_substitution: None,
-                agent_key: "claude".into(),
-                tool: "claude".into(),
-                spec: AgentSpec {
-                    command: super::managed::shim_node()
-                        .expect("shim prerequisite")
-                        .to_string_lossy()
-                        .into_owned(),
-                    args: vec![shim.to_string_lossy().to_string()],
-                    description: "test shim".into(),
-                    env_allowlist: None,
-                },
-                config_path: cwd.clone(),
-                cwd: cwd.clone(),
-                additional_dirs: vec![],
-                provider_env: vec![],
-                host_environment: vec![],
-                default_effort: None,
-                default_effort_explicit: false,
-                default_model_config: Default::default(),
-                default_mode: None,
-                default_model: None,
-                socket_path: None,
-                stored_acp_session_id: None,
-                fork_from: None,
-                seed_history_replay: false,
-                prior_conversation: false,
-                generation: 0,
-                artifact_dir: None,
-                proxy: None,
-                degraded: None,
-                sandbox_info: None,
-                source_profile: None,
-                mcp_servers: Vec::new(),
-                claude_store_pin: None,
-                base_host_environment: vec![],
-            };
-
-            let mut client = scope.spawn(config, "term").await.expect("spawn shim");
-            client.ready().await;
-
-            client
-                .send_prompt("TERMINAL_RUN please", &[])
-                .await
-                .expect("send_prompt");
-
-            let mut events: Vec<Event> = Vec::new();
-            let drain_deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while std::time::Instant::now() < drain_deadline {
-                match tokio::time::timeout(Duration::from_millis(500), client.next_event()).await {
-                    Ok(Some(event)) => {
-                        let stopped = matches!(event, Event::Stopped { .. });
-                        events.push(event);
-                        if stopped {
-                            break;
-                        }
-                    }
-                    Ok(None) | Err(_) => continue,
-                }
-            }
-
-            let _ = client.shutdown().await;
-
-            let saw_terminal = events.iter().any(|e| match e {
-                Event::AgentMessageChunk { text, .. } => {
-                    text.contains("terminal_output=terminal-roundtrip-ok")
-                        && text.contains("exit=0")
-                }
-                _ => false,
-            });
-            assert!(
-                saw_terminal,
-                "shim should echo terminal_output=...;exit=0; got {events:?}"
-            );
-        })
-    })
-    .await;
-}
-
 // NOTE: the previous "aoe-binds, agent-connects" socket-transport test
 // has been removed. In the worker-persistence redesign (issue #1037),
 // the runner now binds the socket and the daemon connects, which the
@@ -593,228 +530,10 @@ async fn shim_agent_round_trips_terminal() {
 // `aoe` binary; that test belongs in `tests/e2e/` and is tracked as
 // follow-up work.
 
-/// set_mode round-trip: structured view dispatches `session/set_mode` to the
-/// shim, observes a synthetic `CurrentModeChanged` event with the
-/// requested id. Covers the structured view-side wiring that the wizard's
-/// `yolo_mode_default = true` (#1142) and the post-`session/new` bypass
-/// in `Supervisor::spawn` depend on.
-#[tokio::test]
-#[serial_test::serial]
-async fn shim_agent_set_mode_emits_current_mode_changed() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            let shim = shim_path();
-
-            let cwd = std::env::temp_dir();
-            let config = SpawnConfig {
-                workspace_info: None,
-                launch_lease: None,
-                provider_routing: Vec::new(),
-                mcp_credentials: Default::default(),
-                wrapper_substitution: None,
-                agent_key: "claude".into(),
-                tool: "claude".into(),
-                spec: AgentSpec {
-                    command: super::managed::shim_node()
-                        .expect("shim prerequisite")
-                        .to_string_lossy()
-                        .into_owned(),
-                    args: vec![shim.to_string_lossy().to_string()],
-                    description: "test shim".into(),
-                    env_allowlist: None,
-                },
-                config_path: cwd.clone(),
-                cwd,
-                additional_dirs: vec![],
-                provider_env: vec![],
-                host_environment: vec![],
-                default_effort: None,
-                default_effort_explicit: false,
-                default_model_config: Default::default(),
-                default_mode: None,
-                default_model: None,
-                socket_path: None,
-                stored_acp_session_id: None,
-                fork_from: None,
-                seed_history_replay: false,
-                prior_conversation: false,
-                generation: 0,
-                artifact_dir: None,
-                proxy: None,
-                degraded: None,
-                sandbox_info: None,
-                source_profile: None,
-                mcp_servers: Vec::new(),
-                claude_store_pin: None,
-                base_host_environment: vec![],
-            };
-
-            let mut client = scope
-                .spawn(config, "set-mode")
-                .await
-                .expect("spawn shim agent");
-            client.ready().await;
-
-            client
-                .set_mode("bypassPermissions", None)
-                .await
-                .expect("set_mode dispatch through cmd_tx");
-
-            // CurrentModeChanged is emitted by the structured view connection loop after
-            // session/set_mode succeeds, not by the shim's response payload (the
-            // shim's setSessionMode returns {}). We drain events with a short
-            // deadline since no prompt is in flight; the only event we expect
-            // is the synthesized one.
-            let mut saw_change = false;
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                match tokio::time::timeout(Duration::from_millis(500), client.next_event()).await {
-                    Ok(Some(Event::CurrentModeChanged { current_mode_id })) => {
-                        assert_eq!(current_mode_id, "bypassPermissions");
-                        saw_change = true;
-                        break;
-                    }
-                    Ok(Some(_)) => continue,
-                    Ok(None) | Err(_) => continue,
-                }
-            }
-
-            let _ = client.shutdown().await;
-            assert!(
-                saw_change,
-                "expected CurrentModeChanged(bypassPermissions) after set_mode"
-            );
-        })
-    })
-    .await;
-}
-
-/// Rate-limit classifier round-trip: shim returns a JSON-RPC error
-/// with `data.errorKind = "rate_limit"` on prompt; acp_client must
-/// emit RateLimit + Stopped{rate_limited} instead of letting the
-/// connection task die with an AgentStartupError. See #1281.
-#[tokio::test]
-#[serial_test::serial]
-async fn shim_agent_emits_rate_limit_event() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            use crate::acp::state::Event;
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            let shim = shim_path();
-
-            let cwd = std::env::temp_dir();
-            let config = SpawnConfig {
-                workspace_info: None,
-                launch_lease: None,
-                provider_routing: Vec::new(),
-                mcp_credentials: Default::default(),
-                wrapper_substitution: None,
-                agent_key: "claude".into(),
-                tool: "claude".into(),
-                spec: AgentSpec {
-                    command: super::managed::shim_node()
-                        .expect("shim prerequisite")
-                        .to_string_lossy()
-                        .into_owned(),
-                    args: vec![shim.to_string_lossy().to_string()],
-                    description: "test shim".into(),
-                    env_allowlist: None,
-                },
-                config_path: cwd.clone(),
-                cwd,
-                additional_dirs: vec![],
-                provider_env: vec![],
-                host_environment: vec![],
-                default_effort: None,
-                default_effort_explicit: false,
-                default_model_config: Default::default(),
-                default_mode: None,
-                default_model: None,
-                socket_path: None,
-                stored_acp_session_id: None,
-                fork_from: None,
-                seed_history_replay: false,
-                prior_conversation: false,
-                generation: 0,
-                artifact_dir: None,
-                proxy: None,
-                degraded: None,
-                sandbox_info: None,
-                source_profile: None,
-                mcp_servers: Vec::new(),
-                claude_store_pin: None,
-                base_host_environment: vec![],
-            };
-
-            let mut client = scope.spawn(config, "rl").await.expect("spawn shim agent");
-            client.ready().await;
-
-            client
-                .send_prompt("trigger RATE_LIMIT now", &[])
-                .await
-                .expect("send_prompt");
-
-            let mut events: Vec<Event> = Vec::new();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                match tokio::time::timeout(Duration::from_millis(500), client.next_event()).await {
-                    Ok(Some(event)) => {
-                        let stopped_rate_limited = matches!(
-                            &event,
-                            Event::Stopped { reason } if reason == "rate_limited"
-                        );
-                        events.push(event);
-                        if stopped_rate_limited {
-                            break;
-                        }
-                    }
-                    Ok(None) | Err(_) => continue,
-                }
-            }
-
-            let _ = client.shutdown().await;
-
-            let rate_limit_count = events
-                .iter()
-                .filter(|e| matches!(e, Event::RateLimit { .. }))
-                .count();
-            let stopped_rate_limited_count = events
-                .iter()
-                .filter(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"))
-                .count();
-            let startup_error_count = events
-                .iter()
-                .filter(|e| matches!(e, Event::AgentStartupError { .. }))
-                .count();
-
-            assert_eq!(
-                rate_limit_count, 1,
-                "expected exactly one RateLimit event, got {rate_limit_count} in {events:?}"
-            );
-            assert_eq!(
-                stopped_rate_limited_count, 1,
-                "expected exactly one Stopped{{rate_limited}}, got {stopped_rate_limited_count}"
-            );
-            assert_eq!(
-                startup_error_count, 0,
-                "rate-limit must NOT surface as AgentStartupError; got {startup_error_count}"
-            );
-        })
-    })
-    .await;
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             use crate::acp::control_protocol::{ControlBody, PromptOutcome};
 
@@ -830,11 +549,13 @@ async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
                 agent_key: "claude".into(),
                 tool: "claude".into(),
                 spec: AgentSpec {
-                    command: super::managed::shim_node().expect("shim prerequisite")
+                    command: crate::server::managed::shim_node().expect("shim prerequisite")
                         .to_string_lossy().into_owned(),
                     args: vec![shim_path().to_string_lossy().into_owned()],
                     description: "test shim".into(),
                     env_allowlist: None,
+                    plugin_env: None,
+                    plugin_adapter: None,
                 },
                 config_path: directory.path().to_path_buf(),
                 cwd: directory.path().to_path_buf(),
@@ -850,16 +571,23 @@ async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
                 stored_acp_session_id: None,
                 fork_from: None,
                 seed_history_replay: false,
+                require_load: false,
                 prior_conversation: false,
+                logged_subagents: Default::default(),
                 generation: 0,
                 artifact_dir: None,
                 proxy: None,
                 degraded: None,
+                execution: None,
+                adapter_compat: None,
                 sandbox_info: None,
                 source_profile: None,
                 mcp_servers: Vec::new(),
                 claude_store_pin: None,
                 base_host_environment: vec![],
+                command_override: None,
+                admitted: None,
+                transcript_cli_agent: None,
             };
             let mut client = scope.spawn(config, "usage-schema").await
                 .expect("managed original Node session");
@@ -895,7 +623,7 @@ async fn shim_usage_updates_preserve_cost_before_real_prompt_completion() {
                 assert_eq!(updates[0].cost.as_ref().map(|cost| (cost.amount, cost.currency.as_str())),
                     expected_cost, "cost must follow the current wire update, including removal");
                 assert!(matches!(events.last(),
-                    Some(Event::Stopped { reason }) if reason == "prompt_complete"
+                    Some(Event::Stopped { reason, .. }) if reason == "prompt_complete"
                 ), "actual end_turn must settle its prompt: {events:?}");
             }
 

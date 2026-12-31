@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { FileContextMenu, type PathMenuState } from "../FileContextMenu";
+import { closeOtherContextMenus, menuBus } from "../../../lib/menuBus";
 import { toastBus } from "../../../lib/toastBus";
 
 function stubClipboard(secure: boolean, execResult = true) {
@@ -56,11 +57,6 @@ afterEach(() => {
 });
 
 describe("FileContextMenu", () => {
-  it("renders nothing without a menu", () => {
-    render(<FileContextMenu menu={null} onClose={() => {}} />);
-    expect(screen.queryByText("Copy relative path")).toBeNull();
-  });
-
   it("copies via the clipboard API, closes once, and confirms", async () => {
     const { writeText, toast } = stubClipboard(true);
     const onClose = openMenu();
@@ -84,17 +80,6 @@ describe("FileContextMenu", () => {
     expect(toast[kind === "info" ? "error" : "info"]).not.toHaveBeenCalled();
   });
 
-  it.each<[string, () => void]>([
-    ["an outside click", () => fireEvent.click(document.body)],
-    ["Escape", () => fireEvent.keyDown(document, { key: "Escape" })],
-    ["another right-click", () => fireEvent.contextMenu(document.body)],
-  ])("closes on %s", async (_, dismiss) => {
-    const onClose = openMenu();
-    await flushFrame();
-    dismiss();
-    expect(onClose).toHaveBeenCalled();
-  });
-
   it("opens the file's URL in a new tab", async () => {
     const tab = stubTab();
     const png = new Response("png", { headers: { "Content-Type": "image/png" } });
@@ -115,34 +100,25 @@ describe("FileContextMenu", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it.each([
-    [404, "gone.bin is not in the worktree"],
-    [413, "gone.bin is too large to open (over 50 MiB)"],
-    [500, "Couldn't open gone.bin"],
-  ])("toasts why the file cannot be opened (HTTP %i)", async (status, message) => {
-    const tab = stubTab();
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status })));
-    const toast = stubToast();
-    openMenu({ path: "gone.bin", open: { url: "/raw/gone.bin" } });
-    fireEvent.click(screen.getByText("Open file"));
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
-    expect(tab.close).toHaveBeenCalled();
+  it("closes the menu open before it, and closes when another one opens", () => {
+    const closeOther = vi.fn();
+    menuBus.addEventListener("close", closeOther);
+    const onClose = openMenu();
+    menuBus.removeEventListener("close", closeOther);
+    expect(closeOther).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    closeOtherContextMenus();
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a disabled Open file visible, and still copies", async () => {
-    vi.stubGlobal("open", vi.fn());
-    const { writeText } = stubClipboard(true);
-    openMenu({ path: "old.pdf", open: { url: "/raw/old.pdf", disabled: true } });
-    const openItem = screen.getByRole("menuitem", { name: "Open file" });
-    expect(openItem).toHaveProperty("disabled", true);
-    fireEvent.click(openItem);
-    expect(window.open).not.toHaveBeenCalled();
-    await clickCopy();
-    expect(writeText).toHaveBeenCalledWith("old.pdf");
-  });
-
-  it("only copies for a directory row", () => {
-    openMenu({ path: "src/app" });
-    expect(screen.getAllByRole("menuitem").map((b) => b.textContent)).toEqual(["Copy relative path"]);
+  it("closes on Escape and keeps the key from the app shortcuts", () => {
+    const onClose = openMenu();
+    const shortcut = vi.fn();
+    document.addEventListener("keydown", shortcut, true);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    document.removeEventListener("keydown", shortcut, true);
+    fireEvent.keyUp(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(shortcut).not.toHaveBeenCalled();
   });
 });

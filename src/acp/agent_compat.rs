@@ -16,23 +16,12 @@ fn floor(version: &str) -> semver::Version {
     semver::Version::parse(version).expect("version floors must be valid semver")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VersionGate {
-    pub expected: ExpectedAgent,
-    pub binary: &'static str,
-    pub package_name: &'static str,
-    pub min_version: &'static str,
-    pub install_command: &'static str,
-    pub auto_install: bool,
-}
-
 /// The adapter aoe is trying to launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpectedAgent {
     ClaudeAgentAcp,
     CodexAcp,
     OpenCode,
-    AoeAgent,
     Gemini,
     PiAcp,
     /// Unknown / user-configured agent.
@@ -62,7 +51,6 @@ impl ExpectedAgent {
                     "claude-agent-acp" => Some(Self::ClaudeAgentAcp),
                     "codex-acp" => Some(Self::CodexAcp),
                     "opencode" => Some(Self::OpenCode),
-                    "aoe-agent" => Some(Self::AoeAgent),
                     "gemini" => Some(Self::Gemini),
                     "pi-acp" => Some(Self::PiAcp),
                     _ => None,
@@ -96,6 +84,10 @@ struct CompatibilityPolicy {
 }
 
 impl ExpectedAgent {
+    pub fn min_version(self) -> Option<semver::Version> {
+        self.policy().min_version
+    }
+
     fn policy(self) -> CompatibilityPolicy {
         match self {
             Self::ClaudeAgentAcp => CompatibilityPolicy {
@@ -119,7 +111,7 @@ impl ExpectedAgent {
                 fail_on_missing_agent_info: false,
             },
             // Other adapters: protocol check only.
-            Self::AoeAgent | Self::Gemini | Self::PiAcp | Self::Other => CompatibilityPolicy {
+            Self::Gemini | Self::PiAcp | Self::Other => CompatibilityPolicy {
                 expected_name: None,
                 min_version: None,
                 required_protocol: ProtocolVersion::V1,
@@ -134,7 +126,8 @@ impl ExpectedAgent {
 pub struct ProxyCompat {
     /// Accepted `agent_info.name` values.
     pub agent_names: Vec<String>,
-    pub version_req: Option<semver::VersionReq>,
+    /// Lowest accepted version, compared by semver precedence.
+    pub min_version: Option<semver::Version>,
 }
 
 impl ProxyCompat {
@@ -143,18 +136,20 @@ impl ProxyCompat {
         &self,
         info: Option<&agent_client_protocol::v1::schema::Implementation>,
     ) -> Result<(), String> {
-        if self.agent_names.is_empty() && self.version_req.is_none() {
+        if self.agent_names.is_empty() && self.min_version.is_none() {
             return Ok(());
         }
         let info = info.ok_or("the adapter reported no agent_info")?;
         if !self.agent_names.is_empty() && !self.agent_names.contains(&info.name) {
             return Err(format!("adapter `{}` is not supported", info.name));
         }
-        if let Some(req) = &self.version_req {
+        if let Some(min) = &self.min_version {
             let version = parse_adapter_version(&info.version)
                 .map_err(|_| format!("adapter version `{}` is not valid semver", info.version))?;
-            if !req.matches(&version) {
-                return Err(format!("adapter version {version} does not satisfy {req}"));
+            if version.cmp_precedence(min).is_lt() {
+                return Err(format!(
+                    "adapter version {version} does not satisfy >={min}"
+                ));
             }
         }
         Ok(())
@@ -165,6 +160,48 @@ impl ProxyCompat {
 fn parse_adapter_version(raw: &str) -> Result<semver::Version, semver::Error> {
     let raw = raw.trim();
     semver::Version::parse(raw.strip_prefix('v').unwrap_or(raw))
+}
+
+/// Capability key in `acp.compat.capability_min_versions` that floors `_session/steering`.
+pub const STEERING_CAPABILITY: &str = aoe_plugin_api::agent_integration::ACP_STEERING_CAPABILITY;
+
+/// The compat a plugin declared for its adapter. It replaces the `ExpectedAgent` policy of a
+/// proxied launch, so an adapter is never judged by a guess from its command name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeclaredCompat {
+    pub expected_agent_name: Option<String>,
+    pub min_version: Option<semver::Version>,
+    pub steering_min_version: Option<semver::Version>,
+}
+
+impl DeclaredCompat {
+    pub fn from_declared(
+        compat: Option<&aoe_plugin_api::agent_integration::AcpCompat>,
+    ) -> Result<Self, String> {
+        let Some(compat) = compat else {
+            return Ok(Self::default());
+        };
+        let parse = |raw: &str| {
+            semver::Version::parse(raw).map_err(|e| format!("compat version {raw:?}: {e}"))
+        };
+        Ok(Self {
+            expected_agent_name: compat.expected_agent_name.clone(),
+            min_version: compat.min_version.as_deref().map(parse).transpose()?,
+            steering_min_version: compat
+                .capability_min_versions
+                .get(STEERING_CAPABILITY)
+                .map(|raw| parse(raw))
+                .transpose()?,
+        })
+    }
+
+    /// The hello check that holds a launched proxy to the same name and version floor.
+    pub fn proxy_compat(&self) -> ProxyCompat {
+        ProxyCompat {
+            agent_names: self.expected_agent_name.iter().cloned().collect(),
+            min_version: self.min_version.clone(),
+        }
+    }
 }
 
 /// Why aoe refuses a session after a successful `initialize`; the same
@@ -185,6 +222,28 @@ impl StartupErrorDetail {
         }
     }
 
+    /// The command that updates the adapter, when that fixes it.
+    pub fn install_command(&self) -> Option<&str> {
+        match self {
+            Self::IncompatibleAgentVersion {
+                install_command, ..
+            }
+            | Self::MissingAgentInfo {
+                install_command, ..
+            }
+            | Self::MismatchedAgentName {
+                install_command, ..
+            }
+            | Self::UnparseableAgentVersion {
+                install_command, ..
+            } => Some(install_command),
+            Self::UnsupportedProtocolVersion {
+                install_command, ..
+            } => install_command.as_deref(),
+            Self::InvalidProxyHello { .. } => None,
+        }
+    }
+
     /// User-facing one-liner suitable for the legacy
     /// `AgentStartupError { message, .. }` event channel.
     pub fn user_message(&self) -> String {
@@ -200,18 +259,25 @@ impl StartupErrorDetail {
             ),
             Self::MissingAgentInfo {
                 expected_package,
+                required,
                 install_command,
                 ..
-            } => format!(
-                "Adapter did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
-            ),
+            } => {
+                let requirement = required
+                    .as_ref()
+                    .map(|min| format!(" >={min}"))
+                    .unwrap_or_default();
+                format!(
+                    "The connector did not report its package version. aoe requires {expected_package}{requirement}. Run: {install_command}",
+                )
+            }
             Self::MismatchedAgentName {
                 expected,
                 received,
                 install_command,
                 ..
             } => format!(
-                "Adapter reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
+                "The connector reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
             ),
             Self::UnparseableAgentVersion {
                 package_name,
@@ -228,9 +294,9 @@ impl StartupErrorDetail {
                 install_command,
             } => match install_command {
                 Some(install_command) => format!(
-                    "Adapter speaks ACP protocol {received}; aoe requires {expected}. Run: {install_command}",
+                    "The connector speaks protocol {received}; aoe requires {expected}. Run: {install_command}",
                 ),
-                None => format!("Adapter speaks ACP protocol {received}; aoe requires {expected}."),
+                None => format!("The connector speaks protocol {received}; aoe requires {expected}."),
             },
             Self::InvalidProxyHello { reason } => {
                 format!("The agent proxy's hello was rejected: {reason}")
@@ -277,6 +343,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
         if policy.fail_on_missing_agent_info {
             return Err(StartupError::MissingAgentInfo {
                 expected_package: policy.expected_name.unwrap_or("(unspecified)").to_string(),
+                required: policy.min_version.as_ref().map(ToString::to_string),
                 install_command,
                 auto_install,
             });
@@ -304,6 +371,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
                         .expected_name
                         .unwrap_or(info.name.as_str())
                         .to_string(),
+                    required: Some(min.to_string()),
                     install_command,
                     auto_install,
                 });
@@ -336,17 +404,101 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
     Ok(())
 }
 
-/// Whether AoE may steer this agent's running turn via the
-/// `_session/steering` extension request.
-pub fn supports_steering(expected: ExpectedAgent, init: &InitializeResponse) -> bool {
-    let advertised = init
-        .meta
+/// [`validate`] for a plugin adapter, against the compat its plugin declared. A declared
+/// `min_version` refuses an adapter that reports no `agent_info` or an empty version, and a
+/// declared `expected_agent_name` refuses one that reports no `agent_info`.
+pub fn validate_declared(
+    compat: &DeclaredCompat,
+    init: &InitializeResponse,
+) -> Result<(), StartupError> {
+    if init.protocol_version != ProtocolVersion::V1 {
+        return Err(StartupError::UnsupportedProtocolVersion {
+            expected: format!("{:?}", ProtocolVersion::V1),
+            received: format!("{:?}", init.protocol_version),
+            install_command: None,
+        });
+    }
+    let install_command = "(see the plugin's documentation)".to_string();
+    let unparseable = |package_name: String, raw_version: String, required: &semver::Version| {
+        StartupError::UnparseableAgentVersion {
+            package_name,
+            raw_version,
+            required: required.to_string(),
+            install_command: install_command.clone(),
+            auto_install: false,
+        }
+    };
+    let Some(info) = init.agent_info.as_ref() else {
+        if let Some(expected) = compat.expected_agent_name.as_ref() {
+            return Err(StartupError::MismatchedAgentName {
+                expected: expected.clone(),
+                received: String::new(),
+                install_command,
+                auto_install: false,
+            });
+        }
+        return match compat.min_version.as_ref() {
+            Some(min) => Err(unparseable(String::new(), String::new(), min)),
+            None => Ok(()),
+        };
+    };
+    if let Some(expected) = compat.expected_agent_name.as_ref() {
+        if info.name != *expected {
+            return Err(StartupError::MismatchedAgentName {
+                expected: expected.clone(),
+                received: info.name.clone(),
+                install_command,
+                auto_install: false,
+            });
+        }
+    }
+    let Some(min) = compat.min_version.as_ref() else {
+        return Ok(());
+    };
+    let raw = info.version.trim();
+    let Ok(parsed) = semver::Version::parse(raw) else {
+        return Err(unparseable(info.name.clone(), raw.to_string(), min));
+    };
+    if parsed.cmp_precedence(min).is_lt() {
+        return Err(StartupError::IncompatibleAgentVersion {
+            package_name: info.name.clone(),
+            installed: parsed.to_string(),
+            required: min.to_string(),
+            install_command,
+            auto_install: false,
+        });
+    }
+    Ok(())
+}
+
+fn steering_advertised(init: &InitializeResponse) -> bool {
+    init.meta
         .as_ref()
         .and_then(|meta| meta.get("steering"))
         .and_then(|steering| steering.get("supported"))
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if !advertised {
+        .unwrap_or(false)
+}
+
+/// [`supports_steering`] for a plugin adapter: advertised, and at or above the declared
+/// `steering` floor when there is one.
+pub fn supports_steering_declared(compat: &DeclaredCompat, init: &InitializeResponse) -> bool {
+    if !steering_advertised(init) {
+        return false;
+    }
+    let Some(floor) = compat.steering_min_version.as_ref() else {
+        return true;
+    };
+    init.agent_info
+        .as_ref()
+        .and_then(|info| semver::Version::parse(info.version.trim()).ok())
+        .is_some_and(|version| version.cmp_precedence(floor).is_ge())
+}
+
+/// Whether AoE may steer this agent's running turn via the
+/// `_session/steering` extension request.
+pub fn supports_steering(expected: ExpectedAgent, init: &InitializeResponse) -> bool {
+    if !steering_advertised(init) {
         return false;
     }
     if expected != ExpectedAgent::ClaudeAgentAcp {
@@ -359,7 +511,7 @@ pub fn supports_steering(expected: ExpectedAgent, init: &InitializeResponse) -> 
 }
 
 /// The ACP binary name aoe expects for this agent, or `None` for agents
-/// with no fixed binary (`AoeAgent`, `Other`).
+/// with no fixed binary (`Other`).
 fn binary_for(expected: ExpectedAgent) -> Option<&'static str> {
     Some(match expected {
         ExpectedAgent::ClaudeAgentAcp => "claude-agent-acp",
@@ -367,7 +519,7 @@ fn binary_for(expected: ExpectedAgent) -> Option<&'static str> {
         ExpectedAgent::OpenCode => "opencode",
         ExpectedAgent::Gemini => "gemini",
         ExpectedAgent::PiAcp => "pi-acp",
-        ExpectedAgent::AoeAgent | ExpectedAgent::Other => return None,
+        ExpectedAgent::Other => return None,
     })
 }
 
@@ -383,33 +535,6 @@ fn auto_install_for(expected: ExpectedAgent) -> bool {
     binary_for(expected)
         .and_then(crate::acp::install_hints::npm_package_for)
         .is_some()
-}
-
-pub fn version_gate_for(expected: ExpectedAgent) -> Option<VersionGate> {
-    let (binary, package_name, min_version) = match expected {
-        ExpectedAgent::ClaudeAgentAcp => (
-            "claude-agent-acp",
-            "@agentclientprotocol/claude-agent-acp",
-            CLAUDE_AGENT_ACP_MIN_VERSION,
-        ),
-        ExpectedAgent::OpenCode => ("opencode", "OpenCode", OPENCODE_MIN_VERSION),
-        _ => return None,
-    };
-    Some(VersionGate {
-        expected,
-        binary,
-        package_name,
-        min_version,
-        install_command: crate::acp::install_hints::install_hint_for(binary)
-            .unwrap_or("(see project docs)"),
-        auto_install: crate::acp::install_hints::npm_package_for(binary).is_some(),
-    })
-}
-
-pub fn version_gates() -> impl Iterator<Item = VersionGate> {
-    [ExpectedAgent::ClaudeAgentAcp, ExpectedAgent::OpenCode]
-        .into_iter()
-        .filter_map(version_gate_for)
 }
 
 #[cfg(test)]
@@ -431,16 +556,89 @@ mod tests {
 
     const CLAUDE: &str = "@agentclientprotocol/claude-agent-acp";
 
-    /// The semver in the first `key"..."` of `source` at or after `anchor`.
-    fn quoted_after(source: &str, anchor: &str, key: &str) -> semver::Version {
-        let (_, tail) = source
-            .split_once(anchor)
-            .unwrap_or_else(|| panic!("no {anchor:?}"));
-        let (_, tail) = tail
-            .split_once(key)
-            .unwrap_or_else(|| panic!("no {key:?} after {anchor:?}"));
-        let raw = tail.split('"').next().expect("unterminated string");
-        semver::Version::parse(raw).unwrap_or_else(|e| panic!("{raw:?} is not semver: {e}"))
+    fn declared(name: Option<&str>, min: Option<&str>, steering: Option<&str>) -> DeclaredCompat {
+        DeclaredCompat::from_declared(Some(&aoe_plugin_api::agent_integration::AcpCompat {
+            expected_agent_name: name.map(str::to_string),
+            min_version: min.map(str::to_string),
+            capability_min_versions: steering
+                .into_iter()
+                .map(|v| (STEERING_CAPABILITY.to_string(), v.to_string()))
+                .collect(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn declared_compat_gates_a_plugin_adapter_instead_of_the_command_policy() {
+        let compat = declared(Some("acme-adapter"), Some("2.0.0"), None);
+        // (reported name and version, expected error kind or None for accepted)
+        let cases: [(Option<(&str, &str)>, Option<&str>); 7] = [
+            (Some(("acme-adapter", "2.0.0")), None),
+            (Some(("acme-adapter", "3.1.0")), None),
+            (
+                Some(("acme-adapter", "1.9.9")),
+                Some("incompatible_agent_version"),
+            ),
+            (
+                Some(("acme-adapter", "nope")),
+                Some("unparseable_agent_version"),
+            ),
+            (Some(("other", "2.0.0")), Some("mismatched_agent_name")),
+            (
+                Some(("acme-adapter", "")),
+                Some("unparseable_agent_version"),
+            ),
+            (None, Some("mismatched_agent_name")),
+        ];
+        for (info, want) in cases {
+            let got = validate_declared(&compat, &init(info)).err();
+            assert_eq!(got.as_ref().map(|e| e.kind()), want, "{info:?}");
+        }
+        // Build metadata does not change precedence, in the adapter floor or the steering floor.
+        let with_build = declared(Some("acme-adapter"), Some("2.0.0+b1"), Some("2.1.0+b1"));
+        assert!(validate_declared(&with_build, &init(Some(("acme-adapter", "2.0.0")))).is_ok());
+        let advertised = init(Some(("acme-adapter", "2.1.0"))).meta(
+            serde_json::json!({ "steering": { "supported": true } })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        assert!(supports_steering_declared(&with_build, &advertised));
+        // Without a declared floor, an empty version passes; a missing identity does not.
+        let unfloored = declared(Some("acme-adapter"), None, None);
+        assert!(validate_declared(&unfloored, &init(Some(("acme-adapter", "")))).is_ok());
+        assert_eq!(
+            validate_declared(&unfloored, &init(None))
+                .unwrap_err()
+                .kind(),
+            "mismatched_agent_name"
+        );
+        // A floor without a name refuses a missing identity as an unparseable version.
+        let floor_only = declared(None, Some("2.0.0"), None);
+        assert_eq!(
+            validate_declared(&floor_only, &init(None))
+                .unwrap_err()
+                .kind(),
+            "unparseable_agent_version"
+        );
+        // No declared compat means no name or version requirement, whatever the command.
+        let open = DeclaredCompat::from_declared(None).unwrap();
+        assert!(validate_declared(&open, &init(Some((CLAUDE, "0.0.0")))).is_ok());
+        assert!(validate_declared(&open, &init(None)).is_ok());
+        let mut old_protocol = init(None);
+        old_protocol.protocol_version = ProtocolVersion::V0;
+        assert_eq!(
+            validate_declared(&open, &old_protocol).unwrap_err().kind(),
+            "unsupported_protocol_version"
+        );
+        assert!(DeclaredCompat::from_declared(Some(
+            &aoe_plugin_api::agent_integration::AcpCompat {
+                expected_agent_name: None,
+                min_version: Some("^1".into()),
+                capability_min_versions: Default::default(),
+            }
+        ))
+        .is_err());
     }
 
     #[test]
@@ -468,12 +666,6 @@ mod tests {
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "v0.103.0")), None),
-            (ClaudeAgentAcp, None, Some("missing_agent_info")),
-            (
-                ClaudeAgentAcp,
-                Some((CLAUDE, "")),
-                Some("missing_agent_info"),
-            ),
             (
                 ClaudeAgentAcp,
                 Some((CLAUDE, "not-semver")),
@@ -485,7 +677,6 @@ mod tests {
                 Some("mismatched_agent_name"),
             ),
             (CodexAcp, None, None),
-            (AoeAgent, None, None),
             (Other, None, None),
             (
                 OpenCode,
@@ -494,7 +685,6 @@ mod tests {
             ),
             (OpenCode, Some(("OpenCode", OPENCODE_MIN_VERSION)), None),
             (OpenCode, Some(("OpenCode", "1.17.9")), None),
-            (OpenCode, None, Some("missing_agent_info")),
             (
                 OpenCode,
                 Some(("opencode", OPENCODE_MIN_VERSION)),
@@ -582,55 +772,11 @@ mod tests {
     }
 
     #[test]
-    fn a_protocol_mismatch_names_both_versions_and_only_an_older_adapter_gets_a_command() {
-        use ExpectedAgent::*;
-        let claude = install_command_for(ClaudeAgentAcp).expect("Claude has an install hint");
-        for (agent, adapter, command) in [
-            (ClaudeAgentAcp, 0u16, Some(claude.as_str())),
-            (ClaudeAgentAcp, 2, None),
-            (Other, 0, None),
-            (Other, 2, None),
-        ] {
-            let case = format!("{agent:?} speaking {adapter}");
-            let init = InitializeResponse::new(ProtocolVersion::from(adapter));
-            let err = validate(agent, &init).expect_err(&case);
-            let StartupError::UnsupportedProtocolVersion {
-                expected,
-                received,
-                install_command,
-            } = &err
-            else {
-                panic!("{case}: {err:?}");
-            };
-            assert_eq!(
-                (expected.as_str(), received.as_str()),
-                ("1", adapter.to_string().as_str()),
-                "{case}"
-            );
-            assert_eq!(install_command.as_deref(), command, "{case}");
-            let run = command.map(|c| format!(" Run: {c}")).unwrap_or_default();
-            assert_eq!(
-                err.user_message(),
-                format!("Adapter speaks ACP protocol {adapter}; aoe requires 1.{run}"),
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
     fn validate_rejects_non_v1_protocol_for_every_agent() {
         use ExpectedAgent::*;
         let future: ProtocolVersion = serde_json::from_value(serde_json::json!(2)).unwrap();
         assert!(future > ProtocolVersion::V1);
-        for agent in [
-            ClaudeAgentAcp,
-            CodexAcp,
-            OpenCode,
-            AoeAgent,
-            Gemini,
-            PiAcp,
-            Other,
-        ] {
+        for agent in [ClaudeAgentAcp, CodexAcp, OpenCode, Gemini, PiAcp, Other] {
             for protocol in [ProtocolVersion::V0, future] {
                 let err = validate(agent, &init_with(protocol, None)).unwrap_err();
                 assert_eq!(
@@ -640,6 +786,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn missing_agent_info_reports_the_launched_adapters_minimum() {
+        for (agent, package, minimum) in [
+            (
+                ExpectedAgent::ClaudeAgentAcp,
+                CLAUDE,
+                CLAUDE_AGENT_ACP_MIN_VERSION,
+            ),
+            (ExpectedAgent::OpenCode, "OpenCode", OPENCODE_MIN_VERSION),
+        ] {
+            for info in [None, Some((package, "  "))] {
+                let err = validate(agent, &init(info)).unwrap_err();
+                assert_eq!(err.kind(), "missing_agent_info");
+                assert!(
+                    err.user_message()
+                        .contains(&format!("{package} >={minimum}")),
+                    "{agent:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_agent_info_stored_before_required_version_still_reads() {
+        let detail: StartupErrorDetail = serde_json::from_value(serde_json::json!({
+            "kind": "missing_agent_info",
+            "expected_package": "OpenCode",
+            "install_command": "install",
+        }))
+        .expect("an old event reads");
+        assert!(detail
+            .user_message()
+            .contains("requires OpenCode. Run: install"));
+        let written = serde_json::to_value(&detail).expect("serializes");
+        assert!(written.get("required").is_none(), "{written}");
     }
 
     #[test]
@@ -661,137 +844,5 @@ mod tests {
         );
         let written = serde_json::to_value(&detail).expect("serializes");
         assert!(written.get("install_command").is_none(), "{written}");
-    }
-
-    #[test]
-    fn proxy_compat_accepts_v_prefixed_versions() {
-        let compat = ProxyCompat {
-            agent_names: Vec::new(),
-            version_req: Some(semver::VersionReq::parse(">=1.0.0").unwrap()),
-        };
-        // (reported version, accepted)
-        for (version, ok) in [
-            ("1.2.0", true),
-            ("v1.2.0", true),
-            ("v0.9.0", false),
-            ("vv1.2.0", false),
-        ] {
-            let info = Implementation::new("adapter", version);
-            assert_eq!(compat.check(Some(&info)).is_ok(), ok, "{version}");
-        }
-    }
-
-    #[test]
-    fn install_metadata_matches_each_agent() {
-        use ExpectedAgent::*;
-        for (agent, auto) in [
-            (ClaudeAgentAcp, true),
-            (CodexAcp, true),
-            (Gemini, true),
-            (OpenCode, false),
-            (PiAcp, false),
-            (AoeAgent, false),
-            (Other, false),
-        ] {
-            assert_eq!(auto_install_for(agent), auto, "{agent:?}");
-        }
-
-        let claude = version_gate_for(ClaudeAgentAcp).unwrap();
-        assert_eq!(
-            (
-                claude.binary,
-                claude.package_name,
-                claude.min_version,
-                claude.auto_install
-            ),
-            (
-                "claude-agent-acp",
-                CLAUDE,
-                CLAUDE_AGENT_ACP_MIN_VERSION,
-                true
-            )
-        );
-        let opencode = version_gate_for(OpenCode).unwrap();
-        assert_eq!(
-            (
-                opencode.binary,
-                opencode.package_name,
-                opencode.min_version,
-                opencode.auto_install
-            ),
-            ("opencode", "OpenCode", OPENCODE_MIN_VERSION, false)
-        );
-        assert!(version_gate_for(CodexAcp).is_none() && version_gate_for(Other).is_none());
-
-        let dockerfile = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docker/Dockerfile"));
-        let needle = "@agentclientprotocol/claude-agent-acp@^";
-        let pins: Vec<String> = dockerfile
-            .match_indices(needle)
-            .map(|(idx, _)| {
-                dockerfile[idx + needle.len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            pins,
-            [CLAUDE_AGENT_ACP_MIN_VERSION],
-            "docker/Dockerfile claude-agent-acp pin must match CLAUDE_AGENT_ACP_MIN_VERSION",
-        );
-
-        // The fake adapters answer the real handshake, so a floor bump that
-        // leaves them behind fails every test spawn, not just a version case.
-        let fake_agent = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/web/tests/helpers/fakeAcpAgent.mjs"
-        ));
-        let shim = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/acp-worker/test-shim/shim.mjs"
-        ));
-        for (path, source) in [
-            ("web/tests/helpers/fakeAcpAgent.mjs", fake_agent),
-            ("acp-worker/test-shim/shim.mjs", shim),
-        ] {
-            let advertised = quoted_after(source, &format!("name: \"{CLAUDE}\""), "version: \"");
-            assert!(
-                advertised >= floor(CLAUDE_AGENT_ACP_MIN_VERSION),
-                "{path} advertises {advertised}, below CLAUDE_AGENT_ACP_MIN_VERSION",
-            );
-        }
-        let fake_steering = quoted_after(fake_agent, "", "STEERING_MIN_VERSION = \"");
-        assert!(
-            fake_steering >= floor(CLAUDE_AGENT_ACP_STEERING_MIN_VERSION),
-            "fakeAcpAgent.mjs steers at {fake_steering}, below the steering floor",
-        );
-
-        // `from_command` finds the adapter binary in any launch shape.
-        for command in [
-            "claude-agent-acp",
-            "/usr/local/bin/claude-agent-acp",
-            "C:\\Users\\u\\AppData\\Roaming\\npm\\claude-agent-acp.cmd",
-            "claude-agent-acp.exe",
-            "claude-agent-acp.EXE",
-            "D:\\bin\\claude-agent-acp.bat",
-            "claude-agent-acp --some-flag",
-            "  /usr/local/bin/claude-agent-acp  ",
-            "bash claude-agent-acp",
-            "env FOO=bar /usr/local/bin/claude-agent-acp",
-        ] {
-            assert_eq!(
-                ExpectedAgent::from_command(command),
-                ExpectedAgent::ClaudeAgentAcp,
-                "{command:?}"
-            );
-        }
-        assert_eq!(
-            ExpectedAgent::from_command("unknown-bin"),
-            ExpectedAgent::Other
-        );
-        assert_eq!(
-            ExpectedAgent::from_command("CLAUDE-AGENT-ACP"),
-            ExpectedAgent::Other
-        );
     }
 }

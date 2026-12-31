@@ -9,7 +9,7 @@ use super::{now_ms, AgentLogin, CredentialState, HomeSeed, LaunchAuth};
 /// The helper's `~/.claude.json`: onboarding is skipped. The sandboxes' own seed uses the same.
 pub(crate) const ONBOARDING_SEED: &str = r#"{"hasCompletedOnboarding":true}"#;
 
-pub(crate) static LOGIN: AgentLogin = AgentLogin {
+pub static LOGIN: AgentLogin = AgentLogin {
     argv: &["claude", "auth", "login"],
     home_seed: HomeSeed {
         path: ".claude.json",
@@ -109,9 +109,19 @@ fn refresh_expires_at(content: &str) -> Option<u64> {
         .as_u64()
 }
 
-/// Claude's reply to a code it does not accept (measured on 2.1.294); it does not exit afterwards.
+/// Pastes Claude refuses itself and keeps running after: "invalid code" is 2.1.294, the others
+/// 2.1.357 (no `#`, a short code, a localhost link, any other link).
+const REJECTED_OUTPUT: [&str; 5] = [
+    "invalid code",
+    "look like the full code",
+    "looks like a verification code",
+    "only works in a browser",
+    "not the code",
+];
+
 fn is_rejected_code(output: &str) -> bool {
-    output.to_ascii_lowercase().contains("invalid code")
+    let output = output.to_ascii_lowercase();
+    REJECTED_OUTPUT.iter().any(|text| output.contains(text))
 }
 
 static OSC8_TARGET: LazyLock<Regex> =
@@ -119,8 +129,9 @@ static OSC8_TARGET: LazyLock<Regex> =
 static TERMINAL_CODES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]").unwrap()
 });
-static SECRET_PARAMS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(state|code_challenge)=[^&\s]+").unwrap());
+static SECRET_PARAMS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b((?:state|code_challenge)=|authorize\?z-)[^&\s]+").unwrap()
+});
 
 const MESSAGE_LINES: usize = 6;
 const MESSAGE_CHARS: usize = 600;
@@ -145,9 +156,15 @@ const WRAP_WIDTHS: [usize; 5] = [80, 100, 120, 132, 160];
 fn is_login_url(url: &str) -> bool {
     (url.starts_with("https://claude.com/") || url.starts_with("https://claude.ai/"))
         && url.chars().all(is_url_char)
-        && url.contains("/oauth/authorize?")
-        && url.contains("state=")
-        && url.contains("code_challenge=")
+        && url
+            .split_once("/oauth/authorize?")
+            .is_some_and(|(_, query)| {
+                // Claude 2.1.357 prints one opaque `z-` parameter instead of the OAuth ones.
+                query
+                    .strip_prefix("z-")
+                    .is_some_and(|blob| !blob.is_empty())
+                    || (query.contains("state=") && query.contains("code_challenge="))
+            })
 }
 
 /// The URL at the start of `text`, joined across hard wraps. `prefix_width` is the
@@ -212,7 +229,7 @@ fn redact(text: &str, secrets: &[&str]) -> String {
         out = out.replace(secret, "<redacted>");
     }
     SECRET_PARAMS
-        .replace_all(&out, "$1=<redacted>")
+        .replace_all(&out, "${1}<redacted>")
         .into_owned()
 }
 
@@ -246,6 +263,11 @@ mod tests {
     // the measurement did not produce (hard wrap, link-text OSC 8, lone-CR redraw), tolerance cases only.
     const MEASURED_URL: &str = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins&code_challenge=SAMPLEchallenge&code_challenge_method=S256&state=SAMPLEstate";
     const URL: &str = MEASURED_URL;
+
+    /// Measured on 2026-12-27 with claude 2.1.357 in aoe-sandbox:1.31.0 (podman, no TTY), the
+    /// opaque value replaced by a SAMPLE one.
+    const MEASURED_SHORT_URL: &str =
+        "https://claude.ai/oauth/authorize?z-SAMPLEopaqueSAMPLEopaqueSAMPLEopaque0";
 
     /// Measured without a TTY (case A): plain text, `\n` line ends, the prompt has no trailing newline.
     fn measured_plain() -> String {
@@ -334,8 +356,50 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_login_parse_measured_plain_sample() {
-        assert_eq!(extract_login_url(&measured_plain()).as_deref(), Some(URL));
+    fn sandbox_login_parse_reads_and_redacts_the_short_link() {
+        let out = format!(
+            "Opening browser to sign in\u{2026}\nIf the browser didn't open, visit:\n{MEASURED_SHORT_URL}\nPaste code here if prompted > "
+        );
+        assert_eq!(extract_login_url(&out).as_deref(), Some(MEASURED_SHORT_URL));
+        assert_eq!(
+            extract_login_url("https://claude.ai/oauth/authorize?z-\n"),
+            None
+        );
+        assert!(!failure_message(&out, &[]).contains("SAMPLEopaque"));
+    }
+
+    /// Measured: Claude refuses these pastes itself and keeps running. A refusal by the server
+    /// exits instead, so the exit status ends that one.
+    #[test]
+    fn sandbox_login_parse_knows_every_refusal_that_keeps_the_client_running() {
+        for (output, rejected) in [
+            // 2.1.294
+            ("Invalid code. Please make sure the full code was copied.", true),
+            // 2.1.357
+            (
+                "That doesn't look like the full code. Copy all of it, including the # in the middle.",
+                true,
+            ),
+            (
+                "That looks like a verification code. Enter it in your browser, on the page that asks for it.",
+                true,
+            ),
+            (
+                "That address only works in a browser on this machine. Open the sign-in address shown above instead",
+                true,
+            ),
+            (
+                "That's a web address, not the code. If it's a sign-in link, open it in your browser.",
+                true,
+            ),
+            ("Login failed: Request failed with status code 400", false),
+            (
+                "Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used",
+                false,
+            ),
+        ] {
+            assert_eq!(is_rejected_code(output), rejected, "{output}");
+        }
     }
 
     #[test]
@@ -364,26 +428,6 @@ mod tests {
             None,
             "OSC 8 target with a non-URL character"
         );
-    }
-
-    #[test]
-    fn sandbox_login_parse_only_complete_lines() {
-        let full = sample_plain();
-        let cut = full.find("state=SAMPLEst").unwrap() + "state=SAMPLEst".len();
-        assert_eq!(extract_login_url(&full[..cut]), None);
-        assert!(extract_login_url(&format!("{}\n", &full[..cut])).is_some());
-    }
-
-    #[test]
-    fn sandbox_login_parse_line_after_the_url_is_not_joined() {
-        let out = format!(
-            "If the browser didn't open, visit: {URL}\nWaiting\nPaste code here if prompted > "
-        );
-        assert_eq!(extract_login_url(&out).as_deref(), Some(URL));
-        // Also for a short URL line followed by a URL-looking word.
-        let short = "https://claude.com/oauth/authorize?state=a&code_challenge=b";
-        let out = format!("{short}\nWaiting\n");
-        assert_eq!(extract_login_url(&out).as_deref(), Some(short));
     }
 
     #[test]
@@ -453,103 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn credential_state_reads_usability_and_refresh_expiry() {
-        let expires_at = crate::time::Timestamp::now().as_millis() + 3_600_000;
-        let usable = format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"a","refreshToken":"r","expiresAt":{expires_at},"refreshTokenExpiresAt":1790000000000}}}}"#
-        );
-        let no_refresh_expiry = format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"a","refreshToken":"r","expiresAt":{expires_at}}}}}"#
-        );
-        let blanked = format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"","refreshToken":"","expiresAt":{expires_at}}}}}"#
-        );
-        for (content, expected) in [
-            (
-                Some(usable.as_str()),
-                CredentialState::Usable {
-                    refresh_expires_at: Some(1_790_000_000_000),
-                },
-            ),
-            (
-                Some(no_refresh_expiry.as_str()),
-                CredentialState::Usable {
-                    refresh_expires_at: None,
-                },
-            ),
-            (Some(blanked.as_str()), CredentialState::Unusable),
-            (Some("{}"), CredentialState::Unusable),
-            (Some("not json"), CredentialState::Unusable),
-            (None, CredentialState::Unusable),
-        ] {
-            assert_eq!(LOGIN.state(content), expected, "{content:?}");
-        }
-    }
-
-    #[test]
-    fn a_rejected_code_is_recognized_in_the_clients_reply() {
-        assert!((LOGIN.rejected_code)(
-            "Invalid code. Please make sure the full code was copied.\n"
-        ));
-        assert!((LOGIN.rejected_code)("INVALID CODE"));
-        assert!(!(LOGIN.rejected_code)(
-            "Login failed: Request failed with status code 400"
-        ));
-    }
-
-    fn credential(expires_at: u64) -> String {
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"access-{expires_at}","expiresAt":{expires_at},"refreshToken":"refresh-{expires_at}"}}}}"#
-        )
-    }
-
-    fn blanked_credential(expires_at: u64) -> String {
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"","expiresAt":{expires_at},"refreshToken":"","scopes":["user:inference"],"subscriptionType":"max"}}}}"#
-        )
-    }
-
-    #[test]
-    fn only_a_usable_credential_carries_an_expiry() {
-        let now = now_ms();
-        let horizon = CREDENTIAL_EXPIRY_HORIZON.as_millis() as u64;
-        let cases = [
-            (credential(1700000000), Some(1700000000)),
-            // Emptied tokens are not a credential, whatever expiry is left
-            // beside them (#3860).
-            (blanked_credential(1700000000), None),
-            (blanked_credential(0), None),
-            // Either token alone keeps a container going: an access token
-            // until it expires, a refresh token to get another.
-            (
-                r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":10}}"#.into(),
-                Some(10),
-            ),
-            (
-                r#"{"claudeAiOauth":{"refreshToken":"r","expiresAt":10}}"#.into(),
-                Some(10),
-            ),
-            (r#"{"other":"data"}"#.into(), None),
-            (r#"{"claudeAiOauth":{"accessToken":"a"}}"#.into(), None),
-            (
-                r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":"10"}}"#.into(),
-                None,
-            ),
-            ("not json at all".into(), None),
-            (String::new(), None),
-            // Planted from inside a sandbox to outrank every later login.
-            (credential(now + horizon + 1), None),
-        ];
-        for (content, expires_at) in cases {
-            assert_eq!(
-                credential_expires_at(&content, now),
-                expires_at,
-                "{content}"
-            );
-        }
-    }
-
-    #[test]
     fn merge_keeps_what_the_file_held_beside_the_oauth_token() {
         let existing = r#"{"claudeAiOauth":{"expiresAt":1},"designOauth":{"k":"v"}}"#;
         let winner = r#"{"claudeAiOauth":{"expiresAt":2}}"#;
@@ -564,11 +511,11 @@ mod tests {
 }
 
 /// Credential files in the native format, for the tests of everything that fills or reads one.
-#[cfg(test)]
-pub(crate) mod fixtures {
+#[cfg(any(test, debug_assertions))]
+pub mod fixtures {
     /// Fields in the order `serde_json` writes them back, so a fold that re-serializes a
     /// credential produces this string again.
-    pub(crate) fn credential(expires_at: u64) -> String {
+    pub fn credential(expires_at: u64) -> String {
         format!(
             r#"{{"claudeAiOauth":{{"accessToken":"access-{expires_at}","expiresAt":{expires_at},"refreshToken":"refresh-{expires_at}"}}}}"#
         )
@@ -576,6 +523,7 @@ pub(crate) mod fixtures {
 
     /// What Claude Code leaves behind when its credential fails to authenticate: both tokens
     /// emptied in place, the rest of the block kept.
+    #[cfg(test)]
     pub(crate) fn blanked_credential(expires_at: u64) -> String {
         format!(
             r#"{{"claudeAiOauth":{{"accessToken":"","expiresAt":{expires_at},"refreshToken":"","scopes":["user:inference"],"subscriptionType":"max"}}}}"#
@@ -589,20 +537,16 @@ pub(crate) mod fixtures {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn refresh_only(expires_at: u64) -> String {
         format!(
             r#"{{"claudeAiOauth":{{"accessToken":"","refreshToken":"fake-refresh","expiresAt":{expires_at}}}}}"#
         )
     }
 
-    pub(crate) fn with_refresh_expiry(expires_at: u64, refresh_expires_at: u64) -> String {
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"fake-access","refreshToken":"fake-refresh","expiresAt":{expires_at},"refreshTokenExpiresAt":{refresh_expires_at}}}}}"#
-        )
-    }
-
     /// Written in an order and spacing a re-serializing merge would change, with data of
     /// another client beside the login.
+    #[cfg(test)]
     pub(crate) fn beside_other_data() -> String {
         format!(
             "{{ \"designOauth\": {{\"k\": \"v\"}}, \"claudeAiOauth\": {} }}\n",

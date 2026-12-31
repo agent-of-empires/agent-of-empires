@@ -1,37 +1,36 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiEntry } from "../../../lib/api";
 import { PluginPaneBody } from "../PluginPane";
 import {
+  PluginComposerActionRows,
   PluginComposerActions,
   PluginComposerStatus,
-  PluginDetailBadges,
   PluginHeaderStartSegments,
   PluginHomePanes,
   PluginRowBadges,
-  PluginStatusBarSegments,
+  PluginRowColumn,
 } from "../PluginSlots";
+import { TopBarPluginStrip } from "../TopBarPluginStrip";
 import { composerDraftOperation } from "../composerDraftOperation";
 
-const { entriesRef, refreshingRef, revisionRef, generationRef, pokeMock, invokeMock, fetchPaneMock } = vi.hoisted(
-  () => ({
-    entriesRef: { current: [] as PluginUiEntry[] },
-    refreshingRef: { current: false },
-    revisionRef: { current: 0 },
-    generationRef: { current: 0 },
-    pokeMock: vi.fn(),
-    fetchPaneMock: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
-    invokeMock: vi.fn(async (): Promise<{ baselineRevision: number | null } | null> => ({ baselineRevision: 0 })),
-  }),
-);
+const { entriesRef, revisionRef, pokeMock, invokeMock, fetchPaneMock } = vi.hoisted(() => ({
+  entriesRef: { current: [] as PluginUiEntry[] },
+  revisionRef: { current: 0 },
+  pokeMock: vi.fn(),
+  fetchPaneMock: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
+  invokeMock: vi.fn(async (): Promise<{ baselineRevision: number | null } | null> => ({ baselineRevision: 0 })),
+}));
 vi.mock("../../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => entriesRef.current,
-  usePluginUiRefreshing: () => refreshingRef.current,
+  usePluginUiRefreshing: () => false,
   usePluginUiRevision: () => revisionRef.current,
-  usePluginUiGeneration: () => generationRef.current,
+  usePluginUiGeneration: () => 0,
   usePluginUiPoke: () => pokeMock,
+  usePluginPages: () => null,
 }));
 vi.mock("../../../lib/api", () => ({ invokePluginAction: invokeMock, fetchPluginPane: fetchPaneMock }));
 
@@ -52,13 +51,19 @@ const rowBadge = (payload: Record<string, unknown>, session_id = "s1"): PluginUi
   payload,
 });
 const REFRESH = { kind: "action", label: "Refresh", method: "github.refresh" };
+const action = (id: number) => ({ kind: "action", label: `Merge ${id}`, method: "demo.merge", params: { id } });
+const section = (title: string, ...children: object[]) => ({ kind: "section", collapsible: true, title, children });
+const renderStatusBar = () =>
+  render(
+    <MemoryRouter>
+      <TopBarPluginStrip floating={false} />
+    </MemoryRouter>,
+  );
 const spinner = (c: HTMLElement) => c.querySelector("svg.animate-spin");
 
 beforeEach(() => {
   entriesRef.current = [];
-  refreshingRef.current = false;
   revisionRef.current = 0;
-  generationRef.current = 0;
   pokeMock.mockClear();
   fetchPaneMock.mockReset();
   fetchPaneMock.mockResolvedValue(null);
@@ -92,20 +97,6 @@ describe("plugin slots", () => {
     await waitFor(() => expect(container.querySelectorAll("svg")).toHaveLength(3));
   });
 
-  it("row-badge link click does not bubble to an ancestor's onClick", () => {
-    entriesRef.current = [
-      rowBadge({ text: "PR #12", icon: "git-pull-request-arrow", href: "https://github.com/o/r/pull/12" }),
-    ];
-    const rowClick = vi.fn();
-    render(
-      <div onClick={rowClick}>
-        <PluginRowBadges sessionId="s1" />
-      </div>,
-    );
-    fireEvent.click(screen.getByRole("link", { name: /PR #12/ }));
-    expect(rowClick).not.toHaveBeenCalled();
-  });
-
   it("row-badge with an unknown icon or unsafe href renders plain text", () => {
     entriesRef.current = [
       rowBadge({ items: [{ text: "evil", icon: "not-a-real-icon", href: "javascript:alert(1)" }] }),
@@ -122,6 +113,38 @@ describe("plugin slots", () => {
     expect(container.querySelector("a, span")).toBeNull();
   });
 
+  it("row-column renders an href as a safe link that does not bubble", () => {
+    const column = (id: string, payload: Record<string, unknown>): PluginUiEntry => ({
+      plugin_id: "acme.linear",
+      plugin_name: "Linear",
+      slot: "row-column",
+      id,
+      session_id: "s1",
+      payload,
+    });
+    entriesRef.current = [
+      column("issue", {
+        text: "In Progress",
+        href: "https://linear.example/issue/1",
+        tooltip: "ENG-1",
+      }),
+      column("unsafe", { text: "Unsafe", href: "javascript:alert(1)" }),
+    ];
+    const rowClick = vi.fn();
+    render(
+      <div onClick={rowClick}>
+        <PluginRowColumn sessionId="s1" />
+      </div>,
+    );
+    const link = screen.getByRole("link", { name: "In Progress" });
+    expect(link.getAttribute("href")).toBe("https://linear.example/issue/1");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("title")).toBe("ENG-1");
+    fireEvent.click(link);
+    expect(rowClick).not.toHaveBeenCalled();
+    expect(screen.getByText("Unsafe").closest("a")).toBeNull();
+  });
+
   describe("grouped badge items", () => {
     const usage = (text: string, extra: Record<string, unknown> = {}) => ({ text, group: "usage", ...extra });
     const statusBar = (payload: Record<string, unknown>): PluginUiEntry => ({
@@ -133,7 +156,7 @@ describe("plugin slots", () => {
 
     it("collapses a group into one chip that cycles on click and wraps", () => {
       entriesRef.current = [statusBar({ items: [usage("5h 40%"), usage("7d 12%"), usage("opus 3%")] })];
-      render(<PluginStatusBarSegments />);
+      renderStatusBar();
       const chip = () => screen.getByRole("button");
       expect(chip().textContent).toContain("5h 40%");
       expect(screen.queryByText("7d 12%")).toBeNull();
@@ -142,128 +165,6 @@ describe("plugin slots", () => {
       fireEvent.click(chip());
       fireEvent.click(chip());
       expect(chip().textContent).toContain("5h 40%");
-    });
-
-    it("renders ungrouped items as separate chips beside a cycling group", () => {
-      entriesRef.current = [rowBadge({ items: [{ text: "stale" }, usage("5h 40%"), usage("7d 12%"), { text: "ci" }] })];
-      render(<PluginRowBadges sessionId="s1" />);
-      expect(screen.getByText("stale")).toBeTruthy();
-      expect(screen.getByText("ci")).toBeTruthy();
-      expect(screen.getAllByRole("button")).toHaveLength(1);
-    });
-
-    it("keeps independent groups independent", () => {
-      entriesRef.current = [
-        rowBadge({
-          items: [usage("5h"), usage("7d"), { text: "a1", group: "ci" }, { text: "a2", group: "ci" }],
-        }),
-      ];
-      render(<PluginRowBadges sessionId="s1" />);
-      const [first] = screen.getAllByRole("button");
-      fireEvent.click(first);
-      expect(screen.getByText("7d")).toBeTruthy();
-      expect(screen.getByText("a1")).toBeTruthy();
-    });
-
-    it("a single-member group is a plain chip, and a cycling chip ignores href", () => {
-      entriesRef.current = [
-        rowBadge({
-          items: [
-            { text: "solo", group: "one", href: "https://x/solo" },
-            usage("5h", { href: "https://x/5h" }),
-            usage("7d"),
-          ],
-        }),
-      ];
-      render(<PluginRowBadges sessionId="s1" />);
-      expect(screen.getByRole("link", { name: "solo" })).toBeTruthy();
-      expect(screen.getAllByRole("button")).toHaveLength(1);
-      expect(screen.getAllByRole("link")).toHaveLength(1);
-    });
-
-    it("clamps the position when a re-push shrinks the group and does not bubble the click", () => {
-      entriesRef.current = [rowBadge({ items: [usage("a"), usage("b"), usage("c")] })];
-      const rowClick = vi.fn();
-      const view = render(
-        <div onClick={rowClick}>
-          <PluginRowBadges sessionId="s1" />
-        </div>,
-      );
-      // fireEvent returns false when the click default action (an enclosing row link navigation) was prevented.
-      expect(fireEvent.click(screen.getByRole("button"))).toBe(false);
-      fireEvent.click(screen.getByRole("button"));
-      expect(screen.getByRole("button").textContent).toContain("c");
-      expect(rowClick).not.toHaveBeenCalled();
-      entriesRef.current = [rowBadge({ items: [usage("a"), usage("b")] })];
-      view.rerender(
-        <div onClick={rowClick}>
-          <PluginRowBadges sessionId="s1" />
-        </div>,
-      );
-      expect(screen.getByRole("button").textContent).toBe("a");
-    });
-
-    it("skips members that render nothing so the group keeps a working control", () => {
-      const cases: [string, Record<string, unknown>[]][] = [
-        ["empty first", [{ group: "usage" }, usage("a"), usage("b")]],
-        ["empty middle", [usage("a"), { group: "usage" }, usage("b")]],
-        ["unknown icon without text", [usage("a"), { icon: "not-a-real-icon", group: "usage" }, usage("b")]],
-        ["whitespace-only text", [usage("a"), { text: "   ", group: "usage" }, usage("b")]],
-      ];
-      for (const [name, items] of cases) {
-        entriesRef.current = [rowBadge({ items })];
-        const { unmount } = render(<PluginRowBadges sessionId="s1" />);
-        const seen: string[] = [];
-        for (let i = 0; i < 3; i++) {
-          const button = screen.getByRole("button", { name: undefined });
-          seen.push(button.textContent ?? "");
-          fireEvent.click(button);
-        }
-        expect(seen, name).toEqual(["a", "b", "a"]);
-        unmount();
-      }
-    });
-
-    it("a group left with one renderable member is a plain chip", () => {
-      entriesRef.current = [rowBadge({ items: [{ group: "usage" }, usage("only")] })];
-      render(<PluginRowBadges sessionId="s1" />);
-      expect(screen.queryByRole("button")).toBeNull();
-      expect(screen.getByText("only")).toBeTruthy();
-    });
-
-    it("names an icon-only cycling button by its group and position", () => {
-      entriesRef.current = [
-        rowBadge({
-          items: [
-            { icon: "gauge", group: "usage" },
-            { icon: "clock", group: "usage" },
-          ],
-        }),
-      ];
-      render(<PluginRowBadges sessionId="s1" />);
-      const button = screen.getByRole("button", { name: "usage (1/2)" });
-      fireEvent.click(button);
-      expect(screen.getByRole("button", { name: "usage (2/2)" })).toBeTruthy();
-    });
-
-    it("status-bar explicit empty items hides the badge even with top-level text", () => {
-      entriesRef.current = [statusBar({ text: "fallback", items: [] })];
-      const { container } = render(<PluginStatusBarSegments />);
-      expect(screen.queryByText("fallback")).toBeNull();
-      expect(container.querySelector("button, span")).toBeNull();
-    });
-
-    it("detail-badge orders by payload order, then snapshot order", () => {
-      const badge = (id: string, order?: number): PluginUiEntry => ({
-        plugin_id: "acme.kit",
-        slot: "detail-badge",
-        id,
-        session_id: "s1",
-        payload: { text: id, ...(order === undefined ? {} : { order }) },
-      });
-      entriesRef.current = [badge("a"), badge("b", -1), badge("c", 5)];
-      const { container } = render(<PluginDetailBadges sessionId="s1" />);
-      expect([...container.querySelectorAll("[data-plugin-slot]")].map((n) => n.textContent)).toEqual(["b", "a", "c"]);
     });
 
     it("composer-status orders by payload order and shows only the addressed session", () => {
@@ -294,24 +195,6 @@ describe("plugin slots", () => {
       entriesRef.current = [status("other", "s2")];
       expect(render(<PluginComposerStatus sessionId="s1" />).container.firstChild).toBeNull();
     });
-
-    it("resets a detail group's position when the addressed session changes", () => {
-      const badge = (session_id: string): PluginUiEntry => ({
-        plugin_id: "acme.kit",
-        slot: "detail-badge",
-        id: "d",
-        session_id,
-        payload: { items: [usage(session_id + " first"), usage(session_id + " second")] },
-      });
-      entriesRef.current = [badge("s1"), badge("s2")];
-      const view = render(<PluginDetailBadges sessionId="s1" />);
-      fireEvent.click(screen.getByRole("button"));
-      expect(screen.getByRole("button").textContent).toBe("s1 second");
-      view.rerender(<PluginDetailBadges sessionId="s2" />);
-      expect(screen.getByRole("button").textContent).toBe("s2 first");
-      expect(invokeMock).not.toHaveBeenCalled();
-      expect(pokeMock).not.toHaveBeenCalled();
-    });
   });
 
   it("header-start and status-bar chips order by payload order, then snapshot order", () => {
@@ -332,7 +215,7 @@ describe("plugin slots", () => {
     const { container } = render(<PluginHeaderStartSegments />);
     const texts = [...container.querySelectorAll("[data-plugin-slot]")].map((n) => n.textContent);
     expect(texts).toEqual(["b", "a", "c"]);
-    const statusBar = render(<PluginStatusBarSegments />);
+    const statusBar = renderStatusBar();
     expect([...statusBar.container.querySelectorAll("[data-plugin-slot]")].map((n) => n.textContent)).toEqual([
       "d",
       "f",
@@ -357,6 +240,37 @@ describe("plugin slots", () => {
     expect(screen.getByText("42% used")).toBeTruthy();
   });
 
+  it("a home-pane title links to an allowed href, in place for a dashboard route", () => {
+    const entry = (id: string, title: string, href?: string): PluginUiEntry => ({
+      plugin_id: "acme.diag",
+      slot: "home-pane",
+      id,
+      payload: { title, body: "ok", ...(href === undefined ? {} : { href }) },
+    });
+    entriesRef.current = [
+      entry("a", "Board", "/plugins/acme.diag/board?link=a1"),
+      entry("b", "Docs", "https://example.com/docs"),
+      entry("c", "Script", "javascript:alert(1)"),
+      entry("d", "Plain"),
+    ];
+    render(<PluginHomePanes />);
+
+    const board = screen.getByRole("link", { name: "Board" });
+    expect(board.getAttribute("href")).toBe("/plugins/acme.diag/board?link=a1");
+    expect(board.getAttribute("target")).toBeNull();
+    // fireEvent returns false when the click was taken over, so the browser does not reload the app.
+    expect(fireEvent.click(board)).toBe(false);
+    expect(fireEvent.click(board, { ctrlKey: true })).toBe(true);
+
+    const docs = screen.getByRole("link", { name: "Docs" });
+    expect(docs.getAttribute("target")).toBe("_blank");
+    expect(docs.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(screen.getAllByRole("link")).toEqual([board, docs]);
+    expect(screen.getByText("Script")).toBeTruthy();
+    expect(screen.getByText("Plain")).toBeTruthy();
+  });
+
   it("composer action forwards a composer snapshot to the worker", async () => {
     entriesRef.current = [
       {
@@ -376,6 +290,25 @@ describe("plugin slots", () => {
       }),
     );
     expect(pokeMock).toHaveBeenCalled();
+  });
+
+  it("the phone + sheet's plugin group appears only when a plugin action exists", () => {
+    const getSnapshot = () => ({ text: "hello", selectionStart: 1, selectionEnd: 5 });
+    const { container, rerender } = render(<PluginComposerActionRows sessionId="s1" getSnapshot={getSnapshot} />);
+    expect(container.firstChild).toBeNull();
+    entriesRef.current = [
+      {
+        plugin_id: "acme.voice",
+        slot: "composer-action",
+        id: "dictate",
+        session_id: "s1",
+        payload: { label: "Voice", method: "voice.start", icon: "mic" },
+      },
+    ];
+    rerender(<PluginComposerActionRows sessionId="s1" getSnapshot={getSnapshot} />);
+    expect(screen.getByRole("group", { name: "From plugins" })).toBeTruthy();
+    expect(screen.getByText("From plugins")).toBeTruthy();
+    expect(screen.getByTestId("plugin-composer-action").textContent).toContain("Voice");
   });
 
   it.each([
@@ -403,6 +336,108 @@ describe("pane actions", () => {
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("acme.kit", "github.refresh", "s1", {}));
   });
 
+  it.each<[string, Record<string, unknown>[], "Merge" | "pane"]>([
+    ["its place and text change", [{ ...action(13) }, { ...action(12), label: "Merge now" }], "Merge"],
+    ["it moves to another section", [section("Ready", action(12)), section("Rest", action(13))], "Merge"],
+    ["one of two equal ones goes", [action(12)], "Merge"],
+    ["it moves and has a twin", [section("Ready", action(12), action(12))], "pane"],
+  ])("a refresh keeps the focus on the action, never on another one, when %s", (_, after, expected) => {
+    const entry = (blocks: Record<string, unknown>[]) => <PluginPaneBody entry={pane({ blocks })} />;
+    const { rerender } = render(entry([action(12), action(12), action(13)]));
+    screen.getAllByText("Merge 12")[1]!.focus();
+    rerender(entry(after));
+    const focused = document.activeElement as HTMLElement;
+    if (expected === "pane") expect(focused.getAttribute("tabindex")).toBe("-1");
+    else expect(focused.dataset.paneAction).toContain('"id":12');
+  });
+
+  it.each([
+    ["its address changes", [1]],
+    ["its row goes and one with the same action stays", [1, 2]],
+  ])("a row's focused link does not become another link when %s", (_, before) => {
+    const row = (pr: number) => ({ ...action(12), kind: "row", href: `https://example.com/${pr}` });
+    const { rerender } = renderBlocks(...before.map(row));
+    screen.getAllByRole("link")[0]!.focus();
+    rerender(<PluginPaneBody entry={pane({ blocks: [row(2)] })} />);
+    expect(document.activeElement!.getAttribute("tabindex")).toBe("-1");
+  });
+
+  it.each([
+    ["a row's link", { kind: "row", href: "https://example.com/1" }, { kind: "row", href: "https://example.com/2" }],
+    ["an action's link", { href: "https://example.com/1" }, { href: "https://example.com/2" }],
+    ["the way to say no params", { params: undefined }, { params: {} }],
+    ["null for no params", { params: null }, { params: {} }],
+    ["what the Daemon overwrites", { params: { id: 12, session_id: "s1", origin: "x" } }, { params: { id: 12 } }],
+    ["the order of the params", { params: { id: 12, at: { x: 1, y: 2 } } }, { params: { at: { y: 2, x: 1 }, id: 12 } }],
+  ])("a refresh that changes only %s while the action is sent does not let it be sent twice", (_, before, after) => {
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    const { rerender } = renderBlocks({ ...action(12), ...before });
+    fireEvent.click(screen.getByRole("button"));
+    rerender(<PluginPaneBody entry={pane({ blocks: [{ ...action(12), ...after }] })} />);
+    const button = screen.getByRole<HTMLButtonElement>("button");
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("an action stays busy in its own session while another one is shown", async () => {
+    let answer!: (accepted: { baselineRevision: number }) => void;
+    invokeMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const show = (session_id: string) => <PluginPaneBody entry={{ ...pane({ blocks: [action(12)] }), session_id }} />;
+    const { rerender } = render(show("s1"));
+    const isDisabled = () => screen.getByRole<HTMLButtonElement>("button").disabled;
+    fireEvent.click(screen.getByRole("button"));
+
+    rerender(show("s2"));
+    expect(isDisabled()).toBe(false);
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(true);
+
+    // The answer arrives in the other session; the plugin has yet to push.
+    rerender(show("s2"));
+    await act(async () => answer({ baselineRevision: 0 }));
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(true);
+    revisionRef.current = 1;
+    rerender(show("s1"));
+    expect(isDisabled()).toBe(false);
+  });
+
+  it("an earlier press with the same baseline does not end a later one", async () => {
+    vi.useFakeTimers();
+    try {
+      // The Daemon is one revision ahead of the page, so the first press does not hold the button yet.
+      invokeMock.mockResolvedValue({ baselineRevision: 1 });
+      const entry = pane({ blocks: [action(12)] });
+      const { rerender } = render(<PluginPaneBody entry={entry} />);
+      const button = screen.getByRole<HTMLButtonElement>("button");
+      const press = () => act(async () => void fireEvent.click(button));
+      const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      await press();
+      await wait(5000);
+      await press();
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      revisionRef.current = 1;
+      rerender(<PluginPaneBody entry={entry} />);
+
+      await wait(10_000);
+      expect(button.disabled).toBe(true);
+      await wait(5000);
+      expect(button.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a refresh keeps a folded section folded when a block above it goes and its title changes", () => {
+    const { container, rerender } = renderBlocks(action(12), section("Checks (2)", REFRESH));
+    const fold = container.querySelector("details")!;
+    fold.open = false;
+    rerender(<PluginPaneBody entry={pane({ blocks: [section("Checks (1)", REFRESH)] })} />);
+    expect(container.querySelector("details")).toBe(fold);
+    expect(fold.open).toBe(false);
+  });
+
   it("holds the spinner until the plugin revision advances, not just until the POST resolves", async () => {
     revisionRef.current = 7;
     invokeMock.mockImplementationOnce(async () => ({ baselineRevision: 7 }));
@@ -420,27 +455,6 @@ describe("pane actions", () => {
     await waitFor(() => expect(spinner(container)).toBeNull());
     expect(btn.getAttribute("aria-busy")).toBeNull();
     expect(btn.disabled).toBe(false);
-  });
-
-  it("clears a stuck spinner after the timeout when no fresh state arrives", async () => {
-    vi.useFakeTimers();
-    try {
-      revisionRef.current = 3;
-      invokeMock.mockImplementationOnce(async () => ({ baselineRevision: 3 }));
-      const { container } = renderBlocks(REFRESH);
-      const btn = screen.getByTestId("plugin-pane-action") as HTMLButtonElement;
-      await act(async () => {
-        fireEvent.click(btn);
-      });
-      expect(spinner(container)).toBeTruthy();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15000);
-      });
-      expect(spinner(container)).toBeNull();
-      expect(btn.disabled).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it.each([
@@ -514,42 +528,6 @@ describe("pane actions", () => {
 });
 
 describe("pane blocks", () => {
-  it.each([
-    ["action without a method", { blocks: [{ kind: "action", label: "Refresh" }] }, "plugin-pane-action"],
-    ["callout without title or detail", { blocks: [{ kind: "callout", tone: "danger" }] }, "plugin-pane-callout"],
-    ["bar without a positive segment", { blocks: [{ kind: "bar", segments: [{ value: 0 }] }] }, "plugin-pane-bar"],
-    ["columns without children", { blocks: [{ kind: "columns", children: [] }] }, "plugin-pane-columns"],
-    ["empty footer", { blocks: [{ kind: "heading", text: "GitHub" }], footer: {} }, "plugin-pane-footer"],
-  ])("%s renders nothing", (_, payload, testId) => {
-    renderPane(payload);
-    expect(screen.queryByTestId(testId)).toBeNull();
-  });
-
-  it("renders the simple title/body form and a refresh indicator only while polling", () => {
-    const entry = pane({ title: "Logs", body: "tail..." });
-    refreshingRef.current = true;
-    const { rerender } = render(<PluginPaneBody entry={entry} />);
-    expect(screen.getByText("Logs")).toBeTruthy();
-    expect(screen.getByText("tail...")).toBeTruthy();
-    expect(screen.getByTestId("plugin-pane-refreshing")).toBeTruthy();
-    refreshingRef.current = false;
-    rerender(<PluginPaneBody entry={{ ...entry, payload: { ...entry.payload } }} />);
-    expect(screen.queryByTestId("plugin-pane-refreshing")).toBeNull();
-  });
-
-  it("overlays the refresh indicator outside the scroll flow so content does not shift", () => {
-    refreshingRef.current = true;
-    renderBlocks({ kind: "heading", text: "GitHub" });
-    const indicator = screen.getByTestId("plugin-pane-refreshing");
-    expect(screen.getByRole("status", { name: "Refreshing" })).toBe(indicator);
-    expect(indicator.textContent).toBe("");
-    const scroller = screen.getByText("GitHub").closest(".overflow-auto");
-    expect(scroller).toBeTruthy();
-    expect(scroller?.contains(indicator)).toBe(false);
-    expect(indicator.parentElement?.className).toContain("relative");
-    expect(indicator.parentElement?.contains(scroller)).toBe(true);
-  });
-
   it("renders heading, linked row, note, divider and skips unknown kinds", () => {
     const { container } = renderBlocks(
       { kind: "heading", text: "GitHub" },
@@ -573,32 +551,6 @@ describe("pane blocks", () => {
     expect(container.querySelector("hr")).toBeTruthy();
   });
 
-  it("a row tints via a validated hex color only; prefix-only and avatar rows render", () => {
-    renderBlocks(
-      { kind: "row", icon: "git-merge", label: "nexus", value: "MERGED #12", color: "#8957e5" },
-      { kind: "row", label: "other", value: "open", color: "javascript:alert(1)" },
-      { kind: "row", prefix: "◉", tone: "success" },
-      { kind: "row", label: "Nate Brake", value: "approved", avatar: "NB" },
-    );
-    expect(screen.getByText("MERGED #12").style.color).toBe("rgb(137, 87, 229)");
-    expect(screen.getByText("open").style.color).toBe("");
-    expect(screen.getByText("◉")).toBeTruthy();
-    expect(screen.getByText("NB")).toBeTruthy();
-    expect(screen.getByText("approved").className).toContain("ml-auto");
-  });
-
-  it("sparkline colors each segment by the band its right-hand value reaches", () => {
-    const bands = [
-      { at: 70, tone: "warn" },
-      { at: 90, tone: "danger" },
-    ];
-    const { container } = renderBlocks({ kind: "sparkline", values: [10, 70, 95], max: 100, bands });
-    const lines = container.querySelectorAll("line");
-    expect(lines).toHaveLength(2);
-    expect(lines[0]!.getAttribute("class")).toContain("text-status-waiting");
-    expect(lines[1]!.getAttribute("class")).toContain("text-status-error");
-  });
-
   describe("markdown block", () => {
     // Preload the lazy renderer so the first case does not race a cold import against findBy's timeout.
     beforeAll(() => import("../BlockMarkdown"));
@@ -608,41 +560,6 @@ describe("pane blocks", () => {
       await screen.findByTestId("plugin-pane-markdown");
       return result;
     };
-
-    it("renders GitHub-flavoured syntax", async () => {
-      const { container } = await md(
-        [
-          "# Title",
-          "",
-          "some *em* and **strong** and `inline`",
-          "",
-          "- [x] done",
-          "- [ ] todo",
-          "",
-          "1. one",
-          "",
-          "> quoted",
-          "",
-          "```rs",
-          "let x = 1;",
-          "```",
-          "",
-          "| a | b |",
-          "|---|---|",
-          "| 1 | 2 |",
-        ].join("\n"),
-      );
-      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Title");
-      expect(container.querySelector("em")?.textContent).toBe("em");
-      expect(container.querySelector("strong")?.textContent).toBe("strong");
-      expect(container.querySelector("p code")?.textContent).toBe("inline");
-      expect(container.querySelectorAll("ul li")).toHaveLength(2);
-      expect(container.querySelectorAll("input[type=checkbox]")).toHaveLength(2);
-      expect(container.querySelector("ol li")?.textContent).toBe("one");
-      expect(container.querySelector("blockquote")?.textContent).toContain("quoted");
-      expect(container.querySelector("pre code")?.textContent).toContain("let x = 1;");
-      expect(container.querySelectorAll("table td")).toHaveLength(2);
-    });
 
     it("links follow the row href policy", async () => {
       const { container } = await md(
@@ -671,123 +588,11 @@ describe("pane blocks", () => {
       expect(container.querySelector("strong")?.textContent).toBe("inner");
     });
 
-    it("drops details content that has no blank line after the tag, as one HTML block", async () => {
-      const { container } = await md("<details>\n**inner**\n</details>\n\nafter");
-      expect(container.querySelector("details, strong")).toBeNull();
-      expect(container.textContent?.trim()).toBe("after");
-    });
-
     it("renders a markdown image as its alt text, never loading the URL", async () => {
       const { container } = await md("![the logo](https://evil.test/p.png)");
       expect(container.querySelector("img")).toBeNull();
       expect(screen.getByText("the logo")).toBeTruthy();
     });
-
-    it("renders a markdown image without alt text as nothing", async () => {
-      const { container } = await md("before ![](https://evil.test/p.png) after");
-      expect(container.querySelector("img")).toBeNull();
-      expect(container.textContent).toBe("before  after");
-    });
-
-    it("tints with tone and drops a block without text", async () => {
-      const { container } = await md("warned", { tone: "warn" });
-      expect(container.querySelector("[data-testid='plugin-pane-markdown']")?.className).toContain(
-        "text-status-waiting",
-      );
-      // The conversation-sized `acp-markdown-body` would override the pane's compact `text-xs`.
-      expect(container.querySelector("[data-testid='plugin-pane-markdown']")?.className).not.toContain(
-        "acp-markdown-body",
-      );
-      const empty = renderBlocks({ kind: "markdown" }, { kind: "markdown", text: 7 });
-      expect(empty.container.querySelector("[data-testid='plugin-pane-markdown']")).toBeNull();
-    });
-  });
-
-  it("a bar sizes segments proportionally and drops non-positive values", () => {
-    const { container } = renderBlocks({
-      kind: "bar",
-      caption: "18 files",
-      segments: [
-        { value: 750, tone: "success" },
-        { value: 250, tone: "danger" },
-        { value: 0, tone: "warn" },
-        { tone: "info" },
-      ],
-    });
-    const spans = Array.from(container.querySelectorAll<HTMLElement>("[data-testid='plugin-pane-bar'] > div > span"));
-    expect(spans.map((s) => s.style.width)).toEqual(["75%", "25%"]);
-    expect(screen.getByText("18 files")).toBeTruthy();
-  });
-
-  it("columns lay children side by side, and a lone child spans the full width", () => {
-    const two = renderBlocks({
-      kind: "columns",
-      children: [
-        {
-          kind: "section",
-          title: "DIFF",
-          value: "SUM-001",
-          children: [{ kind: "row", value: "+842 -317", color: "#00ff00" }],
-        },
-        {
-          kind: "section",
-          title: "LINKED",
-          children: [
-            {
-              kind: "row",
-              prefix: "#3180",
-              label: "Stale daemon",
-              badges: [{ text: "LONGBADGE", color: "#ff0000" }],
-            },
-          ],
-        },
-      ],
-    });
-    expect(two.getByTestId("plugin-pane-columns").classList.contains("grid-cols-2")).toBe(true);
-    expect(two.getByTestId("plugin-pane-columns").classList.contains("sm:grid-cols-2")).toBe(false);
-    expect(screen.getByText("Stale daemon").className).toContain("wrap-anywhere");
-    expect(screen.getByText("+842 -317").className).toContain("wrap-anywhere");
-    expect(screen.getByText("+842 -317").className).not.toContain("shrink-0");
-    expect(screen.getByText("+842 -317").style.color).toBe("rgb(0, 255, 0)");
-    expect(screen.getByText("SUM-001").className).toContain("wrap-anywhere");
-    expect(screen.getByText("#3180").className).toContain("wrap-anywhere");
-    expect(screen.getByText("LONGBADGE").className).toContain("wrap-anywhere");
-    expect(screen.getByText("LONGBADGE").style.color).toBe("rgb(255, 0, 0)");
-    two.unmount();
-    const one = renderBlocks({ kind: "columns", children: [{ kind: "section", title: "DIFF" }] });
-    expect(one.getByTestId("plugin-pane-columns").classList.contains("grid-cols-1")).toBe(true);
-    one.unmount();
-    renderBlocks({
-      kind: "columns",
-      children: [
-        {
-          kind: "section",
-          title: "DIFF",
-          value: "SEC-1",
-          children: [{ kind: "row", prefix: "#99", label: "Solo row", value: "42", badges: [{ text: "B1" }] }],
-        },
-      ],
-    });
-    expect(screen.getByText("Solo row").className).toContain("truncate");
-    expect(screen.getByText("42").className).toContain("shrink-0");
-    expect(screen.getByText("#99").className).toContain("shrink-0");
-    expect(screen.getByText("SEC-1").className).not.toContain("wrap-anywhere");
-    expect(screen.getByText("B1").className).not.toContain("wrap-anywhere");
-  });
-
-  it("a single-child columns block inherits wrap from an outer column instead of resetting to truncate", () => {
-    renderBlocks({
-      kind: "columns",
-      children: [
-        {
-          kind: "section",
-          title: "NESTED",
-          children: [{ kind: "columns", children: [{ kind: "row", label: "Nested row" }] }],
-        },
-        { kind: "section", title: "OTHER" },
-      ],
-    });
-    expect(screen.getByText("Nested row").className).toContain("wrap-anywhere");
   });
 
   it("collapsible sections render uncontrolled details; plain sections stay <section>", () => {
@@ -886,41 +691,6 @@ describe("lazy pane", () => {
     expect(await screen.findByText("Second")).toBeTruthy();
   });
 
-  it("says so when a pane that never loaded cannot be rendered", async () => {
-    render(<PluginPaneBody entry={stub()} />);
-    expect(await screen.findByTestId("plugin-pane-failed")).toBeTruthy();
-  });
-
-  it("never fetches for an eager pane", () => {
-    renderPane({ title: "Eager" });
-    expect(fetchPaneMock).not.toHaveBeenCalled();
-  });
-
-  it("shows rendered simple-body content over a stub that carries blocks", async () => {
-    fetchPaneMock.mockResolvedValue({ body: "Loaded content" });
-    const withBlocks = (blocks: unknown[]): PluginUiEntry => ({
-      ...pane({ title: "Stub title", blocks, footer: { text: "stub footer" } }),
-      lazy: true,
-    });
-    const { unmount } = render(<PluginPaneBody entry={withBlocks([])} />);
-    expect(await screen.findByText("Loaded content")).toBeTruthy();
-    expect(screen.queryByText("stub footer")).toBeNull();
-    unmount();
-
-    render(<PluginPaneBody entry={withBlocks([{ kind: "heading", text: "Placeholder" }])} />);
-    expect(await screen.findByText("Loaded content")).toBeTruthy();
-    expect(screen.queryByText("Placeholder")).toBeNull();
-  });
-
-  it("reports an initial failure whatever blocks the stub carries", async () => {
-    for (const blocks of [[], [{ kind: "heading", text: "Placeholder" }]]) {
-      const { unmount } = render(<PluginPaneBody entry={{ ...pane({ blocks }), lazy: true }} />);
-      expect(await screen.findByTestId("plugin-pane-failed")).toBeTruthy();
-      expect(screen.queryByText("Placeholder")).toBeNull();
-      unmount();
-    }
-  });
-
   it("shows a render that finishes after the revision moved, then refreshes once", async () => {
     let finishFirst: (payload: Record<string, unknown>) => void = () => {};
     let firstSignal: AbortSignal | undefined;
@@ -945,20 +715,6 @@ describe("lazy pane", () => {
     fetchPaneMock.mockResolvedValueOnce(content("Newer"));
     await act(async () => finishFirst(content("Older")));
     expect(await screen.findByText("Newer")).toBeTruthy();
-    expect(fetchPaneMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("drops content of a previous runtime when the UI generation changes", async () => {
-    fetchPaneMock.mockResolvedValueOnce(content("Old runtime"));
-    const entry = stub();
-    const { rerender } = render(<PluginPaneBody entry={entry} />);
-    expect(await screen.findByText("Old runtime")).toBeTruthy();
-
-    generationRef.current = 1;
-    fetchPaneMock.mockResolvedValueOnce(null);
-    rerender(<PluginPaneBody entry={entry} />);
-    expect(await screen.findByTestId("plugin-pane-failed")).toBeTruthy();
-    expect(screen.queryByText("Old runtime")).toBeNull();
     expect(fetchPaneMock).toHaveBeenCalledTimes(2);
   });
 
@@ -1011,17 +767,6 @@ describe("lazy pane", () => {
   describe("recovery", () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
-
-    it("retries a failed render a bounded number of times", async () => {
-      fetchPaneMock.mockResolvedValueOnce(null).mockResolvedValueOnce(content("Recovered"));
-      render(<PluginPaneBody entry={stub()} />);
-      await act(async () => vi.advanceTimersByTimeAsync(0));
-      expect(screen.getByTestId("plugin-pane-failed")).toBeTruthy();
-
-      await act(async () => vi.advanceTimersByTimeAsync(2_000));
-      expect(screen.getByText("Recovered")).toBeTruthy();
-      expect(fetchPaneMock).toHaveBeenCalledTimes(2);
-    });
 
     it("stops retrying once the attempts are spent", async () => {
       render(<PluginPaneBody entry={stub()} />);

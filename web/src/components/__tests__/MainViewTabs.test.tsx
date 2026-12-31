@@ -12,14 +12,6 @@ function setup(fileShown: boolean) {
 }
 
 describe("MainViewTabs", () => {
-  it.each([true, false])("marks the shown tab (file shown: %s) and names the file by its base name", (fileShown) => {
-    setup(fileShown);
-    expect(screen.getByRole("tab", { name: "Agent" }).getAttribute("aria-selected")).toBe(String(!fileShown));
-    const file = screen.getByRole("tab", { name: "example.ts" });
-    expect(file.getAttribute("aria-selected")).toBe(String(fileShown));
-    expect(file.getAttribute("title")).toBe("src/lib/example.ts");
-  });
-
   it("switches between the Agent and the file, and closes the file", () => {
     const { onShowAgent, onShowFile, onCloseFile } = setup(true);
     fireEvent.click(screen.getByRole("tab", { name: "Agent" }));

@@ -16,7 +16,35 @@ use super::serve_snapshot::{
 use super::token::TokenManager;
 use crate::server::{login, session_service};
 
-pub(super) const ACP_CHANNEL_CAPACITY: usize = 256;
+pub(crate) const ACP_CHANNEL_CAPACITY: usize = 256;
+
+type ProfileRetirementLanes =
+    std::collections::HashMap<super::reload::ProfileIdentity, std::sync::Weak<RwLock<()>>>;
+
+pub(crate) struct BoundRetirementProfile {
+    pub(crate) storage: crate::session::Storage,
+    pub(crate) lane: Arc<RwLock<()>>,
+}
+
+pub(crate) struct WorkerProfileRetention {
+    _profile: tokio::sync::OwnedRwLockReadGuard<()>,
+    _aliased_store: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl BoundRetirementProfile {
+    pub(crate) fn retain_for_worker(&self, state: &AppState) -> Option<WorkerProfileRetention> {
+        let profile = self.lane.clone().try_read_owned().ok()?;
+        let aliased_store = if self.storage.has_data_file_aliases() {
+            Some(state.aliased_worker_stores.clone().try_read_owned().ok()?)
+        } else {
+            None
+        };
+        Some(WorkerProfileRetention {
+            _profile: profile,
+            _aliased_store: aliased_store,
+        })
+    }
+}
 
 /// Per-profile cleanup defaults with a refresh timestamp. Re-resolved from
 /// disk after `CLEANUP_DEFAULTS_TTL`.
@@ -160,12 +188,15 @@ pub struct AppState {
     pub cityhall_mode: bool,
     pub instances: Arc<RwLock<Vec<Instance>>>,
     pub(crate) profile_namespace: Arc<RwLock<()>>,
+    pub(crate) profile_retirements: std::sync::Mutex<ProfileRetirementLanes>,
+    pub(crate) aliased_worker_stores: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,
     pub(crate) reload_lane: tokio::sync::Mutex<()>,
     /// Orders sidebar view commits without holding `publication` across the storage write.
     pub(crate) sidebar_view_lane: Arc<tokio::sync::Mutex<()>>,
     /// The web plugin sort marker, kept out of `state.toml` so a Daemon restart drops it.
     pub(crate) web_plugin_sort: std::sync::Mutex<Option<String>>,
+    pub(crate) replaced_binary: std::sync::Mutex<super::api::replaced_binary::ReplacedBinary>,
     pub(crate) canonical_metadata: RwLock<super::reload::CanonicalMetadata>,
     pub(crate) canonical_health: RwLock<crate::daemon::RuntimeHealth>,
     pub(crate) canonical_diagnostics: std::sync::RwLock<Vec<crate::daemon::OwnerLoadDiagnostic>>,
@@ -180,6 +211,8 @@ pub struct AppState {
     /// bearer). `None` when neither `mcp.enabled` nor an installed `mcp.serve` plugin needs it,
     /// or the secret failed to load. Present does not mean `/mcp` is mounted.
     pub mcp_session_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
+    /// Always loaded, unlike `mcp_session_secret`; `None` only when loading failed.
+    pub mcp_oauth_proxy_secret: Option<Arc<super::session_credential::McpSessionSecret>>,
     pub passkey_manager: Arc<super::passkeys::PasskeyManager>,
     pub rate_limiter: Arc<RateLimiter>,
     pub behind_tunnel: bool,
@@ -222,8 +255,17 @@ pub struct AppState {
     /// the daemon has ever seen. See #3156.
     pub idempotency_locks:
         Arc<RwLock<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// What sessions asked their user to raise or link, one pending request each.
+    pub(crate) access_requests: super::access_requests::AccessRequests,
+    /// What plugin MCP tools asked sessions' users from inside a tool call.
+    pub(crate) plugin_prompts: super::plugin_prompts::PluginPrompts,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
+    /// The decision each pane Session's published approval has taken, so a second
+    /// answer under the same nonce is refused instead of replacing the reply the
+    /// provider is about to read. It persists to `pane_approvals.json` so an accepted
+    /// decision survives a restart; the reply file is the primary record.
+    pub(crate) pane_approvals: super::api::PaneApprovals,
     /// Disk config resolutions performed by `list_sessions`, one per unique
     /// `(profile, project_path)` per request, accumulated monotonically.
     /// Every cache a request opens reports here, so the shared-cache
@@ -257,6 +299,8 @@ pub struct AppState {
     pub summary_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Structured sessions a Retry holds at `Starting`, each with the attempt that owns it.
     pub(crate) retry_starting: super::acp_events::RetryStarting,
+    /// Structured sessions whose boot status seed is still deferred.
+    pub(crate) boot_seeds: super::acp_events::BootSeeds,
     /// Global cap on concurrent conversation-summary one-shots. Separate from
     /// `smart_rename_semaphore` (permits=2) and sized to 1: a summary runs the
     /// agent over the whole transcript, so it is slower and costlier than a
@@ -307,6 +351,9 @@ pub struct AppState {
     pub lifecycle: Arc<super::lifecycle_feed::LifecycleFeed>,
     /// Web Push state; absent when web notifications are disabled.
     pub push: Option<Arc<PushState>>,
+    /// Orders login sign-out against subscription registration, so a refresh authenticated
+    /// before logout cannot store a row after logout removes that login's subscriptions.
+    pub(crate) push_login_gate: tokio::sync::Mutex<()>,
     /// Cached value of `web.notifications_enabled` at startup. Changes
     /// to the config flag require a server restart to take effect; this
     /// is a documented limitation of the toggle for v1.
@@ -332,14 +379,20 @@ pub struct AppState {
     /// point and shared with `ChannelSink`. Prompt dispatch reads it instead
     /// of replaying the log on every POST; see `crate::acp::control_cache`.
     pub acp_control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
-    /// One orphan teardown per exact runner identity until its cleanup completes.
-    pub(crate) acp_orphan_cleanups: std::sync::Mutex<std::collections::HashSet<(String, u32, u64)>>,
+    /// Excludes an exact stop and the orphan sweep for the same runner incarnation.
+    pub(crate) acp_worker_retirements: std::sync::Mutex<
+        std::collections::HashSet<(String, crate::acp::runner_lifecycle::RunnerIdentity)>,
+    >,
     /// Owns the per-session ACP agent subprocesses.
     pub acp_supervisor:
         Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,
     /// The Tier 1 plugin worker host. `None` in test harnesses that do not
     /// stand up a host; `Some` in a live daemon.
     pub plugin_host: Option<Arc<crate::plugin::host::PluginHost>>,
+    pub mcp_auth: Arc<crate::server::mcp_auth::LoginManager>,
+    pub mcp_callback_base: Option<String>,
+    /// The Tunnel's address, while it answers.
+    pub(super) remote_serve_url: Option<Arc<super::startup::RemoteServeUrl>>,
     /// Tracks in-flight web plugin install / update / uninstall jobs so the
     /// dashboard can tail their host-side log. In-memory; see
     /// `api::plugins::PluginJobRegistry`.
@@ -350,6 +403,7 @@ pub struct AppState {
     /// not treat ordinary polling or a backgrounded PWA as evidence that
     /// somebody is looking at the dashboard.
     pub web_presence: std::sync::Mutex<std::collections::HashMap<WebPresenceKey, WebPresence>>,
+    pub(crate) unused: super::unused::Unused,
     /// Packed sleep-inhibit reconciler snapshot for read-only status reporting:
     /// bit `SLEEP_INHIBIT_SNAPSHOT_ENABLED` is the
     /// `prevent_sleep_when_active` toggle as the reconciler last read it, bit
@@ -423,7 +477,40 @@ pub struct AppState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, DiskWatchEntry>>>,
 }
 
+/// Whether a hide covers `inst`, its own or a hidden Group's above it, also while archived. A
+/// hidden Session plays no sound and sends no push.
+pub(crate) fn hidden_in(inst: &Instance, profiles: &[crate::daemon::ProfileSnapshot]) -> bool {
+    inst.is_hidden()
+        || profiles
+            .iter()
+            .find(|profile| profile.name == inst.source_profile)
+            .is_some_and(|profile| {
+                crate::session::hiding_group(&inst.group_path, &profile.groups).is_some()
+            })
+}
+
 impl AppState {
+    pub(crate) async fn bind_profile_for_retirement(
+        self: &Arc<Self>,
+        profile: String,
+    ) -> anyhow::Result<BoundRetirementProfile> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let storage = crate::session::Storage::open(&profile, state.file_watch.clone())?;
+            let identity = super::reload::ProfileIdentity::from_storage(&storage)?;
+            let mut lanes = state.profile_retirements.lock().unwrap();
+            lanes.retain(|_, lane| lane.strong_count() != 0);
+            let slot = lanes.entry(identity).or_default();
+            let lane = slot.upgrade().unwrap_or_else(|| {
+                let lane = Arc::new(RwLock::new(()));
+                *slot = Arc::downgrade(&lane);
+                lane
+            });
+            Ok(BoundRetirementProfile { storage, lane })
+        })
+        .await?
+    }
+
     /// Namespace exclusion must cover profile selection and configuration resolution.
     pub fn served_profile(&self) -> std::sync::RwLockReadGuard<'_, String> {
         self.profile
@@ -456,6 +543,7 @@ impl AppState {
         if *profile == old_name {
             new_name.clone_into(&mut *profile);
         }
+        crate::server::voice::session::VoiceRegistry::instance().rename_profile(old_name, new_name);
     }
 
     /// Invalidates disk reads taken before an in-memory row change, so a reload can't
@@ -576,6 +664,35 @@ impl AppState {
         }
     }
 
+    /// The device behind the most recently seen foreground dashboard window within
+    /// `threshold`, if any. Background tabs stop reporting and sleeping devices age out.
+    pub fn active_web_client_within(&self, threshold: std::time::Duration) -> Option<[u8; 32]> {
+        let now = crate::util::now_ms() as i64;
+        let max_age = threshold.as_millis() as i64;
+        let mut presence = self.web_presence.lock().expect("web_presence poisoned");
+        presence.retain(|_, p| now.saturating_sub(p.last_seen_ms) < max_age);
+        presence
+            .iter()
+            .max_by_key(|(key, p)| (p.last_seen_ms, key.client))
+            .map(|(key, _)| key.client)
+    }
+
+    /// Whether a hide covers the Session `id`, so it stays quiet; false once it is gone.
+    pub(crate) async fn session_hidden(&self, id: &str) -> bool {
+        // One lock at a time: the instances are read apart from the metadata.
+        let found = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == id)
+            .cloned();
+        match found {
+            Some(inst) => hidden_in(&inst, &self.canonical_metadata.read().await.profiles),
+            None => false,
+        }
+    }
+
     /// Returns what dashboard windows that recently reported themselves visible
     /// and focused are watching. Stale entries are swept here, on the only read
     /// path.
@@ -678,6 +795,39 @@ mod tests {
     use super::*;
     use crate::server::test_support;
 
+    #[test]
+    fn a_session_is_hidden_by_its_own_mark_or_a_hidden_group_of_its_profile() {
+        let mut old = crate::session::Group::new("old", "work/old");
+        old.hidden_at = Some(crate::time::Timestamp::now());
+        let profile = |name: &str| crate::daemon::ProfileSnapshot {
+            name: name.into(),
+            description: None,
+            groups: vec![old.clone()],
+            projects: Vec::new(),
+        };
+        let profiles = [profile("main")];
+        for (group, own, source, hidden) in [
+            ("work", false, "main", false),
+            ("work", true, "main", true),
+            ("work/old", false, "main", true),
+            ("work/old/deep", false, "main", true),
+            ("work/older", false, "main", false),
+            ("work/old", false, "other", false),
+        ] {
+            let mut inst = Instance::new("s", "/tmp/p");
+            inst.group_path = group.into();
+            inst.source_profile = source.into();
+            if own {
+                inst.hide();
+            }
+            assert_eq!(
+                hidden_in(&inst, &profiles),
+                hidden,
+                "{group} own={own} {source}"
+            );
+        }
+    }
+
     /// `idempotency_locks` must not grow for the daemon's lifetime: keys are
     /// caller-supplied and unbounded, so an entry nobody holds is pruned on
     /// the next miss. A key whose lock is still held must survive. See #3156.
@@ -710,65 +860,6 @@ mod tests {
                 .contains_key("held-key"),
             "a key with a live holder must survive pruning"
         );
-    }
-
-    #[test]
-    fn changed_files_cache_honors_the_callers_ttl() {
-        use crate::git::diff::{DiffBase, DiffFile, FileStatus};
-        let state = test_support::build_test_app_state(vec![]);
-        let dir = tempfile::tempdir().unwrap();
-        let key = (
-            dir.path().to_string_lossy().into_owned(),
-            "head".to_string(),
-        );
-        state.changed_files_cache.write().unwrap().insert(
-            key,
-            ChangedFilesEntry {
-                refreshed_at: std::time::Instant::now()
-                    - CHANGED_FILES_CONTENTS_TTL
-                    - std::time::Duration::from_secs(1),
-                scan: Arc::new(ChangedFiles {
-                    files: vec![DiffFile {
-                        path: "a.rs".into(),
-                        old_path: None,
-                        status: FileStatus::Modified,
-                        additions: 1,
-                        deletions: 0,
-                    }],
-                    base_ids: Default::default(),
-                    content_tokens: Default::default(),
-                }),
-            },
-        );
-
-        let listed = state
-            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_LIST_TTL)
-            .unwrap();
-        assert_eq!(listed.files.len(), 1, "the list TTL still serves the entry");
-        // A miss rescans; the tempdir is not a repository, so the rescan errors.
-        assert!(state
-            .changed_files_cached(dir.path(), DiffBase::Head, CHANGED_FILES_CONTENTS_TTL)
-            .is_err());
-    }
-
-    #[test]
-    fn cleanup_defaults_cache_stale_within_ttl_is_false() {
-        let cache = CleanupDefaultsCache {
-            refreshed_at: std::time::Instant::now(),
-            entries: std::collections::HashMap::new(),
-        };
-        assert!(!cache.stale());
-    }
-
-    #[test]
-    fn cleanup_defaults_cache_stale_past_ttl_is_true() {
-        let cache = CleanupDefaultsCache {
-            refreshed_at: std::time::Instant::now()
-                - CLEANUP_DEFAULTS_TTL
-                - std::time::Duration::from_millis(1),
-            entries: std::collections::HashMap::new(),
-        };
-        assert!(cache.stale());
     }
 
     #[test]
@@ -810,38 +901,31 @@ mod tests {
         assert_eq!(watch(), WebWatch::Nothing, "stale windows must expire");
     }
 
-    /// Without any reader (push disabled), a write still drops windows that
-    /// stopped reporting long ago, so per-page-load ids cannot pile up.
     #[test]
-    fn web_presence_writes_prune_abandoned_windows() {
+    fn active_web_device_prefers_the_most_recent_foreground_window() {
         let state = test_support::build_test_app_state(vec![]);
-        let key = |window: &str| WebPresenceKey {
-            client: [1; 32],
+        let key = |client: u8, window: &str| WebPresenceKey {
+            client: [client; 32],
             window: window.to_string(),
         };
-        let age = |window: &str, ms: i64| {
-            state
-                .web_presence
-                .lock()
-                .unwrap()
-                .get_mut(&key(window))
-                .unwrap()
-                .last_seen_ms -= ms;
-        };
-        state.set_web_presence(key("abandoned"), true, None);
-        state.set_web_presence(key("recent"), true, None);
-        age("abandoned", WEB_PRESENCE_MAX_AGE_MS);
-        age("recent", WEB_PRESENCE_MAX_AGE_MS - 60_000);
+        let threshold = std::time::Duration::from_secs(30);
+        assert_eq!(state.active_web_client_within(threshold), None);
 
-        state.set_web_presence(key("new"), false, None);
-        let mut windows: Vec<String> = state
+        state.set_web_presence(key(1, "a"), true, Some("s1".into()));
+        state.set_web_presence(key(2, "a"), true, Some("s2".into()));
+        state
             .web_presence
             .lock()
             .unwrap()
-            .keys()
-            .map(|k| k.window.clone())
-            .collect();
-        windows.sort();
-        assert_eq!(windows, ["recent"]);
+            .get_mut(&key(2, "a"))
+            .unwrap()
+            .last_seen_ms -= 40_000;
+        assert_eq!(
+            state.active_web_client_within(threshold),
+            Some([1; 32]),
+            "a stale window must not select a device"
+        );
+        state.set_web_presence(key(1, "a"), false, None);
+        assert_eq!(state.active_web_client_within(threshold), None);
     }
 }

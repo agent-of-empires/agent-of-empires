@@ -67,7 +67,28 @@
   font-display: swap;
 }
 
+/* Nerd Font icons and powerline symbols for any monospace font, fetched only when one is on screen. The range is the
+   font's icon coverage minus ☰ ♥ ⚡ ❬-❱, which terminals show as text (Claude Code's ❯ prompt) or emoji.
+   MIT, with per-icon-set licenses: /fonts/SymbolsNerdFont-LICENSE.txt */
+@font-face {
+  font-family: "Symbols Nerd Font";
+  src: url("/fonts/SymbolsNerdFont-Regular.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+23FB-23FE, U+2B58, U+E000-E00A, U+E0A0-E0A3, U+E0B0-E0C8, U+E0CA, U+E0CC-E0D2, U+E0D4, U+E0D6-E0D7, U+E200-E2A9,
+    U+E300-E3E3, U+E5FA-E6BB, U+E700-E958, U+EA60-EA88, U+EA8A-EA8C, U+EA8F-EAC7, U+EAC9, U+EACC-EB09, U+EB0B-EB4E,
+    U+EB50-EC5E, U+EC60-EC84, U+ED00-EFCF, U+F000-F385, U+F400-F533, U+F0001-F1AF0;
+}
+
 @import "tailwindcss";
+
+@custom-variant light-theme (:root[data-theme-appearance="light"] &);
+
+/* A phone on its side, where the keyboard leaves about 170px. By width, not orientation: on Android the keyboard
+   shortens the page, which can make an upright phone count as landscape. */
+@custom-variant phone-landscape (@media (pointer: coarse) and (width >= 35rem) and (height < 31.25rem));
 
 /* Build-time fallback palette. Mirrors the `zinc` builtin theme
    (themes/builtin/zinc.toml) so the cold-load paint, before
@@ -75,6 +96,13 @@
    matches the resolved palette for zinc. Keep these values in
    sync with that TOML file. */
 @theme {
+  /* Desktop text sizes: `md:text-body` (14px) for body and rows, `md:text-meta` (13px) for labels. Phones keep the
+     size their own class sets; unprefixed `text-meta` is the 13px floor for secondary prose on every width. */
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-meta: 0.8125rem;
+  --text-meta--line-height: 1.25rem;
+
   /* Elevation: layered shadows with a hairline edge and a faint top highlight, so cards, menus and dialogs sit
      above the canvas the way a native app's do. Every shadow-* utility in the app reads these. */
   --shadow-md: 0 0 0 1px rgb(255 255 255 / 0.03), 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 28px -14px rgb(0 0 0 / 0.55);
@@ -99,6 +127,9 @@
   --color-brand-800: #865606;
   --color-brand-900: #6e4705;
   --color-text-on-brand: #000000;
+  /* brand-500 unless its label reads under AA there (resolved.rs); a theme cached before the projection had this
+     token falls back to brand-600, which its label is picked for. */
+  --color-brand-hover: var(--color-brand-600);
 
   /* Accent -- Muted Teal (used sparingly) */
   --color-accent-500: #14b8a6;
@@ -116,10 +147,10 @@
 
   /* Semantic Text */
   --color-text-primary: #e5e5e5;
-  --color-text-secondary: #a3a3a3;
-  --color-text-muted: #737373;
-  --color-text-dim: #9a9a9a;
-  --color-text-subtle: #9a9a9a;
+  --color-text-secondary: #bfbfbf;
+  --color-text-muted: #bfbfbf;
+  --color-text-dim: #989898;
+  --color-text-subtle: #989898;
   --color-text-bright: #fafafa;
 
   /* Semantic Status */
@@ -142,9 +173,21 @@
   --color-status-error: #ef4444;
   /* Text on a solid status-error fill: black or white, whichever reads (see resolved.rs). */
   --color-text-on-status-error: #000000;
-  /* Error as body text: projected as the theme error lifted until it clears
-     4.5:1 on surface-900, -850 and the error banner's tint (see resolved.rs). This default is zinc's. */
-  --color-status-error-text: #f26969;
+  /* Status hues as text, lifted to 4.5:1 on the surfaces and their tints (resolved.rs); zinc's defaults. */
+  --color-status-error-text: #f26666;
+  --color-status-warning-text: var(--color-status-warning);
+  --color-status-unread-text: var(--color-status-unread);
+  --color-status-waiting-text: var(--color-status-waiting);
+  /* A group header's counts: a tint and text that reads on it, or the hue opaque where none does (resolved.rs). */
+  --color-status-error-count: color-mix(in oklab, var(--color-status-error) 10%, transparent);
+  --color-status-error-count-text: var(--color-status-error-text);
+  --color-status-unread-count: color-mix(in oklab, var(--color-status-unread) 10%, transparent);
+  --color-status-unread-count-text: var(--color-status-unread-text);
+  --color-status-unread-badge-text: var(--color-status-unread-text);
+  --color-status-waiting-badge-text: var(--color-status-waiting-text);
+  --color-status-waiting-control-text: var(--color-status-waiting-text);
+  --color-status-waiting-count: color-mix(in oklab, var(--color-status-waiting) 15%, transparent);
+  --color-status-waiting-count-text: var(--color-status-waiting-text);
   --color-status-starting: #f59e0b;
   --color-status-stopped: #525252;
   /* Dormant: a structured-view worker auto-stopped for inactivity
@@ -156,7 +199,7 @@
   --color-status-dormant: #b38742;
 
   /* Extended semantic tokens populated by the resolved theme
-     projection (see src/tui/styles/resolved.rs). These build-time
+     projection (see src/theme/resolved.rs). These build-time
      defaults match the `zinc` builtin theme so cold-load paint
      matches the post-fetch paint when no localStorage cache exists. */
   --color-selection: #404040;
@@ -175,7 +218,7 @@
   --color-diff-header: #0d9488;
 
   /* Terminal cold-load defaults, the `zinc` builtin's projection in
-     src/tui/styles/resolved.rs; the resolved theme overrides them. */
+     src/theme/resolved.rs; the resolved theme overrides them. */
   --term-bg: #1f1f1f;
   --term-fg: #e5e5e5;
   --term-cursor: #f59e0b;
@@ -198,8 +241,11 @@
   --term-color-15: #fbbf24;
 
   /* Typography */
-  --font-sans: "Geist Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", monospace;
+  /* `--aoe-app-font` is the font picked under Settings > Theme; useAppFont sets it on <html> for the whole app. */
+  --font-sans: var(--aoe-app-font, "Geist Sans"), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--aoe-app-font, "Geist Mono"), "Symbols Nerd Font", ui-monospace, "SFMono-Regular", monospace;
+  /* Conversation prose. Kept on the UI face: transcripts mix prose with paths and inline code. */
+  --font-prose: var(--font-sans);
 
   /* Wide-screen steps above the default 2xl (96rem) */
   --breakpoint-3xl: 120rem;
@@ -238,6 +284,11 @@ html {
      making the document taller than the viewport (which lets iOS scroll
      the page when the keyboard opens, breaking keyboard-height math). */
   --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  /* Where a page starts: under the safe area, or up to 8px higher where that ends below the 54px status bar of an
+     iPhone with a Dynamic Island. Never higher than 54px, so a safe area up to there, as with a notch, stays. */
+  --page-top: min(env(safe-area-inset-top, 0px), max(54px, env(safe-area-inset-top, 0px) - 8px));
+  /* A phone's header. */
+  --phone-bar: 3.5rem;
   --typing-bar-edge-gap: calc(env(safe-area-inset-bottom, 0px) + 0.375rem);
   /* Live sidebar width, published by WorkspaceSidebar so the TopBar's left
      zone can match the column and extend the divider up through the header.
@@ -249,6 +300,12 @@ html {
   /* The phone session drawer's width; the Session it pushes aside moves by as much. */
   --aoe-drawer-w: min(85vw, 400px);
 }
+/* Under a phone's clock the header needs less air of its own. In a browser tab there is no clock above it. */
+@media (width < 40rem) {
+  html {
+    --phone-bar: calc(3.5rem - min(6px, env(safe-area-inset-top, 0px)));
+  }
+}
 
 body {
   height: 100%;
@@ -259,24 +316,17 @@ body {
   overscroll-behavior: none;
   overscroll-behavior-x: none;
   touch-action: pan-y pinch-zoom;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
-/* Grayscale smoothing thins monospace stems on macOS; terminal text uses the platform default like native terminals. */
-[data-live-terminal] {
-  -webkit-font-smoothing: auto;
-  -moz-osx-font-smoothing: auto;
 }
 
 #root {
   height: 100%;
 }
 
-/* iOS 26 installed apps report `100dvh` short by the top safe-area inset; lib/editingFocus.ts sets these attributes
-   only there, so `100lvh` spans the screen with no keyboard and `100dvh` keeps the keyboard shrink. */
-html[data-ios-standalone]:not([data-editing]) {
-  --app-height: 100lvh;
+/* An installed iOS app's viewport units can miss its window: `100dvh` has come up short and `100lvh` long. The app
+   fills its window through the fixed root instead, keyboard or not: useMobileKeyboard lifts the bottom rows by
+   `innerHeight` less the visible viewport, which only lands on the keyboard when the app is `innerHeight` tall. */
+html[data-ios-standalone] {
+  --app-height: 100%;
 }
 
 /* iOS 26 blurs an installed app's top and bottom edges unless a fixed or sticky box there paints one solid colour,
@@ -289,6 +339,33 @@ html[data-ios-standalone]:not([data-editing]) {
     width: 100%;
     overflow: hidden;
     background-color: var(--color-surface-900);
+  }
+}
+
+/* iOS 26 and later colour the strip behind an installed app's clock from the topmost full-width fixed box at the top
+   edge, if it is over 10px tall. #root fills the screen, and iOS keeps the first colour such a box had, so this one
+   declares the page's top surface, over everything. Clipped to text it has none of, it paints nothing. */
+#top-edge {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 2147483647;
+  height: 12px;
+  pointer-events: none;
+  --top-surface: var(--color-surface-900);
+  background-color: var(--top-surface);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+html[data-page-surface="950"] #top-edge {
+  --top-surface: var(--color-surface-950);
+}
+/* Under a dialog's dim the page's top is darker too. */
+@media (width < 48rem) {
+  html:has(.page-dim:not(.invisible, .invisible *, [hidden] > *)) #top-edge {
+    background-color: color-mix(in srgb, #000 60%, var(--top-surface));
+  }
+  html:has(.page-dim-image) #top-edge {
+    background-color: color-mix(in srgb, #000 85%, var(--top-surface));
   }
 }
 
@@ -319,6 +396,7 @@ html[data-ios-standalone]:not([data-editing]) {
   /* Fallback matches the previous fixed `text-sm` for transcript markdown
      rendered outside the structured-view root (e.g. the skills manager). */
   font-size: var(--acp-conversation-font-size, 0.875rem);
+  font-family: var(--font-prose);
 }
 .acp-markdown p {
   margin: 0.5rem 0;
@@ -366,9 +444,9 @@ html[data-ios-standalone]:not([data-editing]) {
   margin: 0.5rem 0;
 }
 .acp-markdown blockquote.acp-callout-warn {
-  border-left: 3px solid var(--color-status-waiting);
-  background: color-mix(in srgb, var(--color-status-waiting) 8%, transparent);
-  color: var(--color-status-waiting);
+  border-left: 3px solid var(--color-status-warning);
+  background: color-mix(in srgb, var(--color-status-warning) 8%, transparent);
+  color: var(--color-status-warning-text);
   font-style: normal;
   padding: 0.5rem 0.75rem;
   border-radius: 0.25rem;
@@ -763,7 +841,7 @@ select:focus-visible,
      clipped at the padding edge on iOS. Instead each bottom-anchored surface
      owns its own `env(safe-area-inset-bottom)` clearance, and the composer
      hugs the bottom with no reservation. */
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  padding: var(--page-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 
 /* Line-wrapped code: each source line hangs 2ch, and a corner arrow in that
@@ -797,15 +875,7 @@ select:focus-visible,
   pointer-events: none;
 }
 
-/* Barely-there washes for the chrome around the cards, mixed from theme surfaces so every theme gets them:
-   lighter at the top, where the header sits, settling into the canvas. */
-@utility chrome-canvas {
-  background-image: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--color-surface-900) 55%, var(--color-surface-950)) 0%,
-    var(--color-surface-950) 55%
-  );
-}
+/* A barely-there wash for a phone's sheets, mixed from theme surfaces so every theme gets it. */
 @utility chrome-drawer {
   background-image: linear-gradient(
     to bottom,
@@ -854,6 +924,15 @@ select:focus-visible,
   background-color: var(--color-surface-800);
   border: 1px solid color-mix(in srgb, var(--color-text-primary) 9%, transparent);
   box-shadow: var(--float-shadow);
+}
+/* Takes taps 2px past the edge of a positioned 40px control, for the 44px a finger needs. */
+@utility tap-44 {
+  &::before {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: inherit;
+  }
 }
 /* A frosted popover for menus: translucent surface, blur behind, a deep soft shadow. */
 @utility glass-menu {

@@ -2,13 +2,13 @@
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    RequestId, SessionId, SessionNotification, SessionUpdate, SubagentUpdate,
+    RequestId, SessionId, SessionNotification, SessionUpdate, StateUpdate, SubagentUpdate,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{
     Agent, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, UntypedMessage,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use super::connection::ConnectionState;
 use super::errors::{acp_internal_error, AcpError};
 use super::tool_context::ToolContextCache;
 use super::update_events::{AgentMessageDedup, CompactionTracker};
+use super::WindowTimes;
 use crate::acp::control_protocol::{
     AdoptedPromptCompletion, NativeChannelLostMarker, PromptCompletedMarker, SessionReplayed,
     MAX_COMPLETION_MARKER_BYTES, MAX_CONTROL_QUEUE_BYTES, MAX_CONTROL_QUEUE_FRAMES,
@@ -35,8 +36,8 @@ const MAX_PENDING_UPDATES: usize = MAX_CONTROL_QUEUE_FRAMES
     + crate::acp::control_protocol::CONTROL_REPLAY_RESERVED_FRAMES;
 const MAX_PENDING_BYTES: usize = MAX_CONTROL_QUEUE_BYTES;
 
-// Bounds the child routes one connection can admit.
-const MAX_CHILDREN: usize = 256;
+// Bounds the child routes one connection holds at once.
+pub(in crate::acp) const MAX_CHILDREN: usize = 256;
 
 // Only the daemon control reader writes this synthetic transport field.
 pub(super) const CONTROL_FRAME_BYTES_FIELD: &str = "__aoe_control_frame_bytes";
@@ -301,15 +302,20 @@ fn take_control_metadata(
 }
 
 #[derive(Default)]
-pub(super) struct SessionIngress {
+pub struct SessionIngress {
     state: StateMutex<IdentityState>,
     original_quota: Arc<StateMutex<OriginalQuotaCaptures>>,
     projection: StateMutex<std::sync::Weak<crate::acp::event_sender::ProjectionState>>,
-    pub(super) fence: RwLock<()>,
+    pub fence: RwLock<()>,
     /// Requests awaiting the human with the fence released.
     parked: AtomicUsize,
     changed: Notify,
     failure: Notify,
+}
+
+pub(super) struct FreshPredecessorIngress {
+    original: Option<Arc<OriginalCallbackGrant>>,
+    history: Option<Arc<OriginalIngressHistory>>,
 }
 
 #[derive(Default)]
@@ -318,6 +324,8 @@ struct IdentityState {
     /// Subagent sessions announced by an admitted session. Routing metadata
     /// only; titles and state live in the reduced event state.
     children: HashMap<SessionId, ChildRoute>,
+    /// Routes evicted at the cap, so a re-announcement keeps its capability.
+    evicted: Tombstones,
     pending: Option<Establishment>,
     generation: u64,
     failed: bool,
@@ -326,6 +334,10 @@ struct IdentityState {
     callbacks_revoked: bool,
     /// Adapter frames dropped for another session id retain proxy numbering.
     discarded_adapter_frames: u64,
+    /// A new subagent was refused at the route cap since the last drain.
+    route_limit_hit: bool,
+    /// Monotonic stamp source for `ChildRoute::idle_since`.
+    idle_clock: u64,
     native_autonomous: bool,
 }
 
@@ -334,29 +346,77 @@ fn is_adapter_frame(notification: &SessionNotification) -> bool {
         .is_ok_and(|update| crate::acp::aoe_meta::is_anchored(&update))
 }
 
+/// Evicted child ids with their `cancel_capable`, bounded at `MAX_CHILDREN`.
+#[derive(Default)]
+pub(in crate::acp) struct Tombstones {
+    order: VecDeque<SessionId>,
+    capable: HashMap<SessionId, (Option<crate::acp::state::NativeEventOrigin>, bool)>,
+}
+
+impl Tombstones {
+    fn insert(&mut self, id: SessionId, route: ChildRoute) {
+        if self
+            .capable
+            .insert(id.clone(), (route.source, route.cancel_capable))
+            .is_none()
+        {
+            self.order.push_back(id);
+        }
+        if self.order.len() > MAX_CHILDREN {
+            if let Some(oldest) = self.order.pop_front() {
+                self.capable.remove(&oldest);
+            }
+        }
+    }
+
+    fn take(
+        &mut self,
+        id: &SessionId,
+        source: Option<crate::acp::state::NativeEventOrigin>,
+    ) -> Option<bool> {
+        let (previous, capable) = self.capable.remove(id)?;
+        self.order.retain(|queued| queued != id);
+        (previous == source).then_some(capable)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ChildRoute {
+pub struct ChildRoute {
     pub(super) parent: SessionId,
     pub(super) cancel_capable: bool,
+    /// Stamp of when its delivered state went idle; only idle leaves may be
+    /// evicted at the cap.
+    idle_since: Option<u64>,
     pub(super) source: Option<crate::acp::state::NativeEventOrigin>,
     pub(super) provenance: Option<Arc<crate::acp::event_sender::NativeChildProvenance>>,
 }
 
+impl ChildRoute {
+    pub(super) fn same_delivery_route(&self, other: &Self) -> bool {
+        self.parent == other.parent
+            && self.cancel_capable == other.cancel_capable
+            && self.source == other.source
+            && self.provenance == other.provenance
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum RequestPolicy {
+pub enum RequestPolicy {
     ParentOnly,
     ParentOrChild,
 }
 
 /// Only an admitted parent can announce a child; routes cannot re-parent or loop.
-fn register_child(
+pub(in crate::acp) fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
+    evicted: &mut Tombstones,
     root: Option<&SessionId>,
     notification: &SessionNotification,
     source: Option<crate::acp::state::NativeEventOrigin>,
-) {
+    evict: bool,
+) -> bool {
     let SessionUpdate::SubagentUpdate(update) = &notification.update else {
-        return;
+        return false;
     };
     let parent = &notification.session_id;
     let child = &update.session_id;
@@ -367,14 +427,40 @@ fn register_child(
         || child == parent
         || Some(child) == root
     {
-        return;
+        return false;
     }
+    let mut retained = None;
     match children.get(child) {
-        Some(existing) if existing.parent != *parent => return,
+        Some(existing) if existing.parent != *parent => return false,
         None if children.len() >= MAX_CHILDREN => {
-            tracing::warn!(target: "acp.protocol", child = %child.0, limit = MAX_CHILDREN,
-                "subagent route limit reached; ignoring announcement");
-            return;
+            // Evict an idle leaf so finished subagents do not starve new ones.
+            let parents: HashSet<&SessionId> = children.values().map(|r| &r.parent).collect();
+            let idle = children
+                .iter()
+                .filter(|(id, _)| evict && *id != parent && !parents.contains(id))
+                .filter_map(|(id, route)| Some((route.idle_since?, id)))
+                .min_by_key(|(since, _)| *since)
+                .map(|(_, id)| id.clone());
+            let Some(idle) = idle else {
+                tracing::warn!(
+                    target: "acp.protocol",
+                    child = %child.0,
+                    limit = MAX_CHILDREN,
+                    "subagent route limit reached; ignoring announcement"
+                );
+                return true;
+            };
+            // Taken before the victim's tombstone can push it out of the bounded set.
+            retained = evicted.take(child, source);
+            tracing::debug!(
+                target: "acp.protocol",
+                evicted = %idle.0,
+                new_child = %child.0,
+                "evicted idle subagent route at the cap"
+            );
+            if let Some(route) = children.remove(&idle) {
+                evicted.insert(idle, route);
+            }
         }
         _ => {}
     }
@@ -396,11 +482,14 @@ fn register_child(
             }))
         });
     if source.is_some() && provenance.is_none() {
-        return;
+        return false;
     }
     let route = children.entry(child.clone()).or_insert_with(|| ChildRoute {
         parent: parent.clone(),
-        cancel_capable: false,
+        cancel_capable: retained
+            .or_else(|| evicted.take(child, source))
+            .unwrap_or(false),
+        idle_since: None,
         source,
         provenance: None,
     });
@@ -410,6 +499,15 @@ fn register_child(
     }
     route.cancel_capable = cancel_capable(update, route.cancel_capable);
     route.provenance = provenance;
+    // Only delivery stamps idle, but any admitted non-idle state pins the route
+    // now, even if the ordering gate holds that frame.
+    if !matches!(
+        update.state,
+        MaybeUndefined::Undefined | MaybeUndefined::Value(StateUpdate::Idle(_))
+    ) {
+        route.idle_since = None;
+    }
+    false
 }
 
 /// Freeze the specific direct association, not a future lookup by session string.
@@ -444,6 +542,31 @@ fn freeze_child_route(
     let route = children.get(child)?;
     (route.source == source && (source.is_none() || route.provenance.is_some()))
         .then(|| (child.clone(), route.clone()))
+}
+
+/// The delivery half of [`SessionIngress::mark_delivered`].
+pub(in crate::acp) fn stamp_delivered(
+    children: &mut HashMap<SessionId, ChildRoute>,
+    idle_clock: &mut u64,
+    parent: &SessionId,
+    update: &SubagentUpdate,
+) {
+    let Some(route) = children
+        .get_mut(&update.session_id)
+        .filter(|route| route.parent == *parent)
+    else {
+        return;
+    };
+    match &update.state {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Value(StateUpdate::Idle(_)) => {
+            if route.idle_since.is_none() {
+                *idle_clock += 1;
+                route.idle_since = Some(*idle_clock);
+            }
+        }
+        MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
+    }
 }
 
 fn cancel_capable(update: &SubagentUpdate, current: bool) -> bool {
@@ -485,7 +608,49 @@ pub(super) struct OriginalQuotaCaptures {
 struct OriginalWindowQuota {
     history: Arc<OriginalIngressHistory>,
     window_id: crate::acp::protocol::AcpPromptWindowId,
-    rejections: HashMap<String, i64>,
+    windows: HashMap<String, WindowReport>,
+    proxy_reset: bool,
+    turn_error: Option<crate::acp::aoe_meta::TurnError>,
+}
+
+#[derive(Clone, Copy)]
+struct WindowReport {
+    times: WindowTimes,
+    // Outer None marks recovery, inner None marks a rejection with no reset.
+    rejection: Option<Option<i64>>,
+}
+
+impl WindowReport {
+    fn new(received_ms: i64, rejection: Option<Option<i64>>) -> Self {
+        let mut times = WindowTimes::default();
+        times.record(received_ms, rejection == Some(None));
+        Self { times, rejection }
+    }
+
+    fn apply(&mut self, received_ms: i64, rejection: Option<Option<i64>>) {
+        if received_ms < self.times.latest_ms {
+            if let Some(kept) = &mut self.rejection {
+                self.times.revise_reset(kept, received_ms, rejection);
+            }
+            return;
+        }
+        self.times.record(received_ms, rejection == Some(None));
+        if rejection != Some(None)
+            || !self
+                .rejection
+                .flatten()
+                .is_some_and(|at| at > received_ms / 1000)
+        {
+            self.rejection = rejection;
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct OriginalTurnSignals {
+    pub(super) reset: Option<super::rate_limit::CapturedReset>,
+    pub(super) proxy_reset: bool,
+    pub(super) error: Option<crate::acp::aoe_meta::TurnError>,
 }
 
 impl OriginalQuotaCaptures {
@@ -493,10 +658,12 @@ impl OriginalQuotaCaptures {
         &mut self,
         history: &Arc<OriginalIngressHistory>,
         window_id: crate::acp::protocol::AcpPromptWindowId,
-        meta: &Option<agent_client_protocol::v1::schema::Meta>,
+        limit: Option<Result<(&str, Option<i64>), &str>>,
+        turn_error: Option<&crate::acp::aoe_meta::TurnError>,
+        proxy: bool,
+        received_ms: i64,
     ) -> Result<(), ()> {
-        use super::rate_limit::{rate_limit_rejection_from_meta, recovered_rate_limit_window};
-        let index = self.windows.iter().position(|window| {
+        let mut index = self.windows.iter().position(|window| {
             window.window_id == window_id
                 && window.history.original.same_source(
                     &history.original.attempt,
@@ -504,63 +671,110 @@ impl OriginalQuotaCaptures {
                     history.original.store.as_ref(),
                 )
         });
-        if let Some(rejection) = rate_limit_rejection_from_meta(meta) {
-            let exists = index.is_some_and(|index| {
-                self.windows[index]
-                    .rejections
-                    .contains_key(&rejection.window)
-            });
-            if !exists
-                && (self.reports >= MAX_PENDING_UPDATES
-                    || rejection.window.len() > MAX_PENDING_BYTES - self.name_bytes)
+        if let Some(turn_error) = turn_error {
+            let old = index.and_then(|i| self.windows[i].turn_error.as_ref());
+            let old_bytes = old
+                .and_then(|error| error.message.as_ref())
+                .map_or(0, String::len);
+            let bytes = turn_error.message.as_ref().map_or(0, String::len);
+            if (old.is_none() && self.reports >= MAX_PENDING_UPDATES)
+                || bytes > MAX_PENDING_BYTES - self.name_bytes + old_bytes
             {
                 return Err(());
             }
-            let index = match index {
-                Some(index) => index,
-                None => {
-                    self.windows.push(OriginalWindowQuota {
-                        history: Arc::clone(history),
-                        window_id,
-                        rejections: HashMap::new(),
-                    });
-                    self.windows.len() - 1
+            self.reports += usize::from(old.is_none());
+            self.name_bytes = self.name_bytes - old_bytes + bytes;
+            let slot = *index.get_or_insert_with(|| self.open(history, window_id));
+            self.windows[slot].turn_error = Some(turn_error.clone());
+        }
+        let Some(limit) = limit else { return Ok(()) };
+        let (name, rejection) = match limit {
+            Ok((name, reset)) => (name, Some(reset)),
+            Err(name) => (name, None),
+        };
+        if !proxy && rejection.is_none() {
+            if let Some(index) = index {
+                let window = &mut self.windows[index];
+                if let Some((name, _)) = window.windows.remove_entry(name) {
+                    self.reports -= 1;
+                    self.name_bytes -= name.len();
                 }
-            };
-            if !exists {
-                self.reports += 1;
-                self.name_bytes += rejection.window.len();
+                if window.windows.is_empty() && window.turn_error.is_none() {
+                    self.windows.swap_remove(index);
+                }
             }
-            self.windows[index]
-                .rejections
-                .insert(rejection.window, rejection.resets_at_secs);
             return Ok(());
         }
-        if let (Some(index), Some(quota_window)) = (index, recovered_rate_limit_window(meta)) {
-            if let Some((name, _)) = self.windows[index].rejections.remove_entry(quota_window) {
-                self.reports -= 1;
-                self.name_bytes -= name.len();
-            }
-            if self.windows[index].rejections.is_empty() {
-                self.windows.swap_remove(index);
+        if let Some(index) = index {
+            let window = &mut self.windows[index];
+            if let Some(report) = window.windows.get_mut(name) {
+                report.apply(received_ms, rejection);
+                if rejection.is_some() {
+                    window.proxy_reset = proxy;
+                }
+                return Ok(());
             }
         }
+        if self.reports >= MAX_PENDING_UPDATES || name.len() > MAX_PENDING_BYTES - self.name_bytes {
+            // Recoveries never open a quota park. Keep a tombstone only when it fits.
+            return if rejection.is_some() { Err(()) } else { Ok(()) };
+        }
+        let index = index.unwrap_or_else(|| self.open(history, window_id));
+        self.reports += 1;
+        self.name_bytes += name.len();
+        let window = &mut self.windows[index];
+        if rejection.is_some() {
+            window.proxy_reset = proxy;
+        }
+        window
+            .windows
+            .insert(name.to_owned(), WindowReport::new(received_ms, rejection));
         Ok(())
+    }
+
+    fn open(
+        &mut self,
+        history: &Arc<OriginalIngressHistory>,
+        window_id: crate::acp::protocol::AcpPromptWindowId,
+    ) -> usize {
+        self.windows.push(OriginalWindowQuota {
+            history: Arc::clone(history),
+            window_id,
+            windows: HashMap::new(),
+            proxy_reset: false,
+            turn_error: None,
+        });
+        self.windows.len() - 1
     }
 
     fn take(
         &mut self,
         evidence: &crate::acp::control_protocol::NativePromptCompletionEvidence,
         now: crate::time::Timestamp,
-    ) -> Option<super::rate_limit::CapturedReset> {
-        let index = self.windows.iter().position(|window| {
+    ) -> OriginalTurnSignals {
+        let Some(index) = self.windows.iter().position(|window| {
             window.window_id == evidence.window_id
                 && window.history.accepts_quota_completion(evidence)
-        })?;
+        }) else {
+            return OriginalTurnSignals::default();
+        };
         let window = self.windows.swap_remove(index);
-        self.reports -= window.rejections.len();
-        self.name_bytes -= window.rejections.keys().map(String::len).sum::<usize>();
-        super::rate_limit::latest_future_reset(window.rejections.iter(), now)
+        self.reports -= window.windows.len();
+        self.name_bytes -= window.windows.keys().map(String::len).sum::<usize>();
+        if let Some(error) = &window.turn_error {
+            self.reports -= 1;
+            self.name_bytes -= error.message.as_ref().map_or(0, String::len);
+        }
+        OriginalTurnSignals {
+            reset: super::rate_limit::latest_future_reset(
+                window.windows.iter().filter_map(|(name, report)| {
+                    report.rejection.as_ref().map(|reset| (name, reset))
+                }),
+                now,
+            ),
+            proxy_reset: window.proxy_reset,
+            error: window.turn_error,
+        }
     }
 }
 
@@ -658,7 +872,7 @@ impl OriginalCallbackGrant {
 
 /// Captured before native relay delivery, never refreshed after queueing.
 #[derive(Debug, Clone)]
-pub(super) struct IngressRequestScope {
+pub struct IngressRequestScope {
     generation: u64,
     expected: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
 }
@@ -768,6 +982,53 @@ impl SessionIngress {
 
     /// Captures original evidence without granting Current permission.
     pub(super) fn capture_original_rate_limit(&self, update: &IngressUpdate) -> bool {
+        use super::rate_limit::{rate_limit_rejection_from_meta, recovered_rate_limit_window};
+        let SessionUpdate::UsageUpdate(usage) = &update.notification.update else {
+            return true;
+        };
+        let rejection = rate_limit_rejection_from_meta(&usage.meta);
+        let limit = rejection
+            .as_ref()
+            .map(|report| Ok((report.window.as_str(), Some(report.resets_at_secs))))
+            .or_else(|| recovered_rate_limit_window(&usage.meta).map(Err));
+        self.capture_original_signals(update, limit, None, false, 0)
+    }
+
+    pub(super) fn capture_original_proxy_signals(
+        &self,
+        update: &IngressUpdate,
+        envelope: &crate::acp::aoe_meta::Envelope,
+        received_ms: i64,
+    ) -> bool {
+        if envelope.rate_limit.is_none() && envelope.turn_error.is_none() {
+            return true;
+        }
+        // Text updates do not carry a Current stamp. They may annotate only
+        // their matched original result; they cannot grant Current authority.
+        if update.child_route.is_some() {
+            return true;
+        }
+        let limit = envelope
+            .rate_limit
+            .as_ref()
+            .and_then(super::rate_limit::primitive_rate_limit_update);
+        self.capture_original_signals(
+            update,
+            limit,
+            envelope.turn_error.as_ref(),
+            true,
+            received_ms,
+        )
+    }
+
+    fn capture_original_signals(
+        &self,
+        update: &IngressUpdate,
+        limit: Option<Result<(&str, Option<i64>), &str>>,
+        turn_error: Option<&crate::acp::aoe_meta::TurnError>,
+        proxy: bool,
+        received_ms: i64,
+    ) -> bool {
         use crate::acp::protocol::AcpPromptObservation;
         if update.suppress_replay {
             return true;
@@ -794,14 +1055,14 @@ impl SessionIngress {
         else {
             return true;
         };
-        let SessionUpdate::UsageUpdate(usage) = &update.notification.update else {
+        if limit.is_none() && turn_error.is_none() {
             return true;
-        };
+        }
         let recorded = self
             .original_quota
             .lock()
             .expect("original quota captures")
-            .record(history, window_id, &usage.meta);
+            .record(history, window_id, limit, turn_error, proxy, received_ms);
         if recorded.is_ok() {
             return true;
         }
@@ -819,11 +1080,11 @@ impl SessionIngress {
     }
 
     /// Consumes only this authenticated original's exact Written window.
-    pub(super) fn take_original_rate_limit_reset(
+    pub(super) fn take_original_turn_signals(
         &self,
         evidence: &crate::acp::control_protocol::NativePromptCompletionEvidence,
         now: crate::time::Timestamp,
-    ) -> Option<super::rate_limit::CapturedReset> {
+    ) -> OriginalTurnSignals {
         self.original_quota
             .lock()
             .expect("original quota captures")
@@ -835,6 +1096,13 @@ impl SessionIngress {
             .lock()
             .expect("ingress identity")
             .native_autonomous = enabled;
+    }
+
+    pub(super) fn autonomous_negotiated(&self) -> bool {
+        self.state
+            .lock()
+            .expect("ingress identity")
+            .native_autonomous
     }
 
     pub(super) fn capture_autonomous(
@@ -913,6 +1181,7 @@ impl SessionIngress {
             }
             crate::acp::control_protocol::NativeAutonomousPhase::Ended => {
                 crate::acp::state::Event::Stopped {
+                    initiator: None,
                     reason: match notification.stop_reason.as_deref() {
                         Some("end_turn") => "agent_idle".into(),
                         Some(reason) => reason.into(),
@@ -935,8 +1204,8 @@ impl SessionIngress {
         crate::acp::state::NativeEventOrigin::owned_attempt(&original.attempt, Some(original.owner))
     }
 
-    #[cfg(test)]
-    pub(super) fn test_pending_footprint(
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_pending_footprint(
         &self,
         measure_typed: bool,
     ) -> Option<(bool, usize, usize, usize)> {
@@ -990,13 +1259,100 @@ impl SessionIngress {
         !state.failed && state.pending.is_none() && state.current.as_ref() == Some(id)
     }
 
-    pub(super) fn current(&self) -> Option<SessionId> {
+    pub fn current(&self) -> Option<SessionId> {
         self.state.lock().unwrap().current.clone()
     }
 
     /// Called under the mutation fence, or before the connection starts.
-    pub(super) fn begin(&self) -> u64 {
+    pub fn begin(&self) -> u64 {
+        Self::begin_locked(&mut self.state.lock().unwrap())
+    }
+
+    pub(super) fn begin_live_fresh(&self) -> FreshPredecessorIngress {
         let mut state = self.state.lock().unwrap();
+        let predecessor = FreshPredecessorIngress {
+            original: state.original.take(),
+            history: state.history.take(),
+        };
+        Self::begin_locked(&mut state);
+        predecessor
+    }
+
+    pub(super) fn restore_refused_fresh(
+        &self,
+        predecessor: FreshPredecessorIngress,
+        rejected: &crate::acp::establishment::NativeEstablishmentReceipt,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.failed
+            || state.pending.is_some()
+            || !state.callbacks_revoked
+            || !state.original.as_ref().is_some_and(|grant| {
+                grant.attempt.same_source(&rejected.attempt) && grant.owner == rejected.owner
+            })
+            || !predecessor.original.as_ref().is_some_and(|grant| {
+                rejected
+                    .attempt
+                    .preimage
+                    .authority
+                    .is_some_and(|key| key.id == grant.attempt.id)
+                    && grant.owner == rejected.owner
+                    && grant.postimage.get().is_some_and(|postimage| {
+                        postimage.choice == rejected.attempt.preimage
+                            && postimage.choice.acp_session_id.as_deref()
+                                == state.current.as_ref().map(|id| id.0.as_ref())
+                    })
+            })
+        {
+            return false;
+        }
+        state.original = predecessor.original;
+        state.history = predecessor.history;
+        state.callbacks_revoked = false;
+        drop(state);
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// The caller has restored the exact predecessor after sealing an unsent
+    /// Fresh. No notification can establish a candidate for that invocation.
+    pub(super) fn restore_unissued_fresh(
+        &self,
+        predecessor: FreshPredecessorIngress,
+        attempt: &crate::acp::establishment::EstablishmentAttempt,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.failed
+            || !state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.candidate.is_none())
+            || !predecessor.original.as_ref().is_some_and(|grant| {
+                attempt
+                    .preimage
+                    .authority
+                    .is_some_and(|key| key.id == grant.attempt.id)
+                    && grant.owner == owner
+                    && grant.postimage.get().is_some_and(|postimage| {
+                        postimage.choice == attempt.preimage
+                            && postimage.choice.acp_session_id.as_deref()
+                                == state.current.as_ref().map(|id| id.0.as_ref())
+                    })
+            })
+        {
+            return false;
+        }
+        state.pending = None;
+        state.original = predecessor.original;
+        state.history = predecessor.history;
+        state.callbacks_revoked = false;
+        drop(state);
+        self.changed.notify_waiters();
+        true
+    }
+
+    fn begin_locked(state: &mut IdentityState) -> u64 {
         state.generation += 1;
         let generation = state.generation;
         state.original = None;
@@ -1009,6 +1365,19 @@ impl SessionIngress {
             encoded_bytes: 0,
         });
         generation
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_restore_original(&self) -> impl FnOnce() -> bool + '_ {
+        let original = self.state.lock().unwrap().original.clone().unwrap();
+        move || {
+            self.authorize_original(
+                Arc::clone(&original.attempt),
+                original.owner,
+                original.store.clone(),
+                original.postimage.get().cloned(),
+            )
+        }
     }
 
     pub(super) fn authorize_original(
@@ -1201,7 +1570,7 @@ impl SessionIngress {
         }))
     }
 
-    pub(super) fn capture_request(&self) -> IngressRequestScope {
+    pub fn capture_request(&self) -> IngressRequestScope {
         let generation = self.state.lock().unwrap().generation;
         let expected = self
             .projection
@@ -1215,13 +1584,13 @@ impl SessionIngress {
         }
     }
 
-    pub(super) fn revoke_requests(&self) {
+    pub fn revoke_requests(&self) {
         self.state.lock().unwrap().callbacks_revoked = true;
         self.changed.notify_waiters();
     }
 
     /// Publish a response fact under the wire's ordering barrier, not an update's ID.
-    pub(super) fn resolve(&self, generation: Option<u64>, id: SessionId) {
+    pub fn resolve(&self, generation: Option<u64>, id: SessionId) {
         let mut state = self.state.lock().unwrap();
         if !state.failed {
             if let Some(pending) = state.pending.as_mut() {
@@ -1257,6 +1626,11 @@ impl SessionIngress {
     }
 
     /// Caller retains the fence through boundary publication and returned replay.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_finish(&self, id: SessionId) {
+        self.finish(Some(id)).unwrap();
+    }
+
     pub(super) fn finish(
         &self,
         id: Option<SessionId>,
@@ -1277,10 +1651,13 @@ impl SessionIngress {
             .map(|pending| pending.updates)
             .unwrap_or_default();
         // A failed reset keeps its session, so its children stay routable.
-        let mut children = if state.current == id {
-            std::mem::take(&mut state.children)
+        let (mut children, mut evicted) = if state.current == id {
+            (
+                std::mem::take(&mut state.children),
+                std::mem::take(&mut state.evicted),
+            )
         } else {
-            HashMap::new()
+            Default::default()
         };
         // Wire order: an announcement admits the child frames after it.
         let mut updates = pending;
@@ -1308,11 +1685,13 @@ impl SessionIngress {
                                     == update.evidence.physical_source.map(|source| source.witness)
                             }));
                 if routed {
-                    register_child(
+                    state.route_limit_hit |= register_child(
                         &mut children,
+                        &mut evicted,
                         id.as_ref(),
                         &update.notification,
                         update.evidence.physical_source.map(|source| source.witness),
+                        false,
                     );
                     if update.child_route.is_none() {
                         update.child_route = freeze_child_route(
@@ -1340,6 +1719,7 @@ impl SessionIngress {
         });
         state.current = id;
         state.children = children;
+        state.evicted = evicted;
         drop(state);
         self.changed.notify_waiters();
         Ok(updates)
@@ -1417,9 +1797,20 @@ impl SessionIngress {
             });
             if update.original_source.is_some() && state.pending.is_none() {
                 let IdentityState {
-                    current, children, ..
+                    current,
+                    children,
+                    evicted,
+                    route_limit_hit,
+                    ..
                 } = &mut *state;
-                register_child(children, current.as_ref(), &update.notification, source);
+                *route_limit_hit |= register_child(
+                    children,
+                    evicted,
+                    current.as_ref(),
+                    &update.notification,
+                    source,
+                    true,
+                );
                 update.child_route = freeze_child_route(children, &update.notification, source);
             }
             state
@@ -1578,7 +1969,7 @@ impl SessionIngress {
         let guard = self.fence.read().await;
         Ok(self
             .route(notification, wire_bytes)?
-            .map(|notification| (notification, guard)))
+            .map(|admitted| (admitted, guard)))
     }
 
     fn route(
@@ -1654,16 +2045,22 @@ impl SessionIngress {
                     }));
         if routed {
             let IdentityState {
-                current, children, ..
-            } = &mut *state;
-            register_child(
+                current,
                 children,
+                evicted,
+                route_limit_hit,
+                ..
+            } = &mut *state;
+            *route_limit_hit |= register_child(
+                children,
+                evicted,
                 current.as_ref(),
                 &notification.notification,
                 notification
                     .evidence
                     .physical_source
                     .map(|source| source.witness),
+                true,
             );
             if notification.child_route.is_none() {
                 notification.child_route = freeze_child_route(
@@ -1697,8 +2094,25 @@ impl SessionIngress {
         std::mem::take(&mut self.state.lock().unwrap().discarded_adapter_frames)
     }
 
-    /// The caller retains the ingress fence while inspecting this route.
-    pub(super) fn child_route(&self, id: &SessionId) -> Option<ChildRoute> {
+    /// Stamp a delivered idle announcement's route evictable. Admission never
+    /// does, so a held or duplicate announcement cannot make a route evictable.
+    pub(super) fn mark_delivered(&self, parent: &SessionId, update: &SubagentUpdate) {
+        let mut state = self.state.lock().unwrap();
+        let IdentityState {
+            children,
+            idle_clock,
+            ..
+        } = &mut *state;
+        stamp_delivered(children, idle_clock, parent, update);
+    }
+
+    /// Whether the route cap refused a new subagent since the last call.
+    pub(super) fn take_route_limit_hit(&self) -> bool {
+        std::mem::take(&mut self.state.lock().unwrap().route_limit_hit)
+    }
+
+    /// Route of a subagent session as of now; a later live frame may evict it.
+    pub fn child_route(&self, id: &SessionId) -> Option<ChildRoute> {
         self.state.lock().unwrap().children.get(id).cloned()
     }
 
@@ -1767,11 +2181,11 @@ impl SessionIngress {
         ParkedRequest(Arc::clone(self))
     }
 
-    pub(super) fn has_parked(&self) -> bool {
+    pub fn has_parked(&self) -> bool {
         self.parked.load(Ordering::Acquire) > 0
     }
 
-    pub(super) async fn request(
+    pub async fn request(
         &self,
         scope: &IngressRequestScope,
         id: &SessionId,
@@ -2098,7 +2512,7 @@ where
     match state.admit(|| {
         let cancellation = state.clone();
         connection.spawn(async move {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             {
                 let gate = cancellation.test_callback.lock().unwrap().take();
                 if let Some((entered, release)) = gate {
@@ -2182,7 +2596,14 @@ where
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::text_chunk;
-    use crate::acp::state::AuthStatusKind;
+
+    #[test]
+    fn an_original_window_uses_the_last_reset_received_before_an_undated_rejection() {
+        let mut report = WindowReport::new(100_000, Some(Some(500)));
+        report.apply(200_000, Some(None));
+        report.apply(150_000, Some(Some(400)));
+        assert_eq!(report.rejection, Some(Some(400)));
+    }
 
     fn notif(id: &str) -> IngressUpdate {
         SessionIngressNotification::decode_update(
@@ -2195,98 +2616,6 @@ mod tests {
         )
         .unwrap()
         .0
-    }
-
-    #[test]
-    fn cancel_capable_follows_the_capabilities_field() {
-        // Table: absent keeps the current value, null clears it, an object
-        // is capable only when it carries `cancel`.
-        let cases = [
-            ("undefined keeps true", None, true, true),
-            ("undefined keeps false", None, false, false),
-            (
-                "null clears true",
-                Some(serde_json::Value::Null),
-                true,
-                false,
-            ),
-            (
-                "null keeps false",
-                Some(serde_json::Value::Null),
-                false,
-                false,
-            ),
-            (
-                "cancel sets from false",
-                Some(serde_json::json!({"cancel": {}})),
-                false,
-                true,
-            ),
-            (
-                "cancel keeps true",
-                Some(serde_json::json!({"cancel": {}})),
-                true,
-                true,
-            ),
-            (
-                "no cancel clears true",
-                Some(serde_json::json!({})),
-                true,
-                false,
-            ),
-            (
-                "no cancel keeps false",
-                Some(serde_json::json!({})),
-                false,
-                false,
-            ),
-        ];
-        for (name, capabilities, current, expected) in cases {
-            let mut update = serde_json::json!({"sessionId": "child"});
-            if let Some(capabilities) = capabilities {
-                update["capabilities"] = capabilities;
-            }
-            let update: SubagentUpdate = serde_json::from_value(update).unwrap();
-            assert_eq!(cancel_capable(&update, current), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn dropped_old_session_frames_keep_their_adapter_position() {
-        let ingress = SessionIngress::default();
-        ingress
-            .finish(Some(SessionId::from("old".to_string())))
-            .unwrap();
-        ingress.begin();
-        // Buffered during the reset, then dropped at the commit.
-        assert!(ingress.route(notif("old"), None).unwrap().is_none());
-        let mut tailer = notif("old");
-        let anchored =
-            serde_json::json!({"aoe": {"v": 2, "key": "t", "after_adapter_sequence": 2}});
-        if let agent_client_protocol::v1::schema::SessionUpdate::AgentMessageChunk(chunk) =
-            &mut tailer.notification.update
-        {
-            chunk.meta = anchored.as_object().cloned();
-        }
-        assert!(ingress.route(tailer, None).unwrap().is_none());
-        let replay = ingress.finish(Some(SessionId::from("new"))).unwrap();
-        assert!(matches!(
-            replay.as_slice(),
-            [PendingIngress::AdapterFramesShed(1)]
-        ));
-        assert_eq!(ingress.take_discarded_adapter_frames(), 0);
-        // A late old-session frame is dropped as well.
-        assert!(ingress.route(notif("old"), None).unwrap().is_none());
-        assert_eq!(ingress.take_discarded_adapter_frames(), 1);
-        assert_eq!(ingress.take_discarded_adapter_frames(), 0, "drained");
-    }
-
-    #[test]
-    fn runner_reported_adapter_frames_add_to_dropped_ones() {
-        let ingress = SessionIngress::new(Some(SessionId::from("cur".to_string())));
-        ingress.skip_adapter_frames(2);
-        assert!(ingress.route(notif("other"), None).unwrap().is_none());
-        assert_eq!(ingress.take_discarded_adapter_frames(), 3);
     }
 
     #[test]
@@ -2310,61 +2639,6 @@ mod tests {
                 PendingIngress::AdapterFramesShed(3),
                 PendingIngress::Update(_),
             ]
-        ));
-    }
-
-    #[test]
-    fn auth_status_update_parses_without_a_session_id() {
-        // Table: the wire payloads the extension can send, including a kind
-        // added after this code was written and the vendor bag it drops.
-        let cases = [
-            (
-                "subscription",
-                serde_json::json!({"authStatus": {
-                    "kind": "account",
-                    "label": "Claude Max",
-                    "account": {"email": "a@b.co", "organization": "Acme", "plan": "max"},
-                }}),
-                AuthStatusKind::Account,
-                "Claude Max",
-            ),
-            (
-                "api key, vendor bag dropped",
-                serde_json::json!({"authStatus": {
-                    "kind": "api_key",
-                    "label": "Anthropic API key",
-                    "detail": "apiKeyHelper",
-                    "vendor": {"claudeCode": {"anything": [1, 2, 3]}},
-                }}),
-                AuthStatusKind::ApiKey,
-                "Anthropic API key",
-            ),
-            (
-                "logged out",
-                serde_json::json!({"authStatus": {"kind": "none", "label": "Not logged in"}}),
-                AuthStatusKind::None,
-                "Not logged in",
-            ),
-            (
-                "kind added upstream later",
-                serde_json::json!({"authStatus": {"kind": "quantum", "label": "Future Auth"}}),
-                AuthStatusKind::Unknown,
-                "Future Auth",
-            ),
-        ];
-        for (name, params, kind, label) in cases {
-            let parsed =
-                SessionIngressNotification::parse_message(AUTH_STATUS_UPDATE_METHOD, &params)
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-            let SessionIngressNotification::AuthStatus(status) = parsed else {
-                panic!("{name}: expected AuthStatus");
-            };
-            let (auth, _) = SessionIngressNotification::decode_auth(status, false).unwrap();
-            assert_eq!(auth.status.kind, kind, "{name}");
-            assert_eq!(auth.status.label, label, "{name}");
-        }
-        assert!(SessionIngressNotification::matches_method(
-            AUTH_STATUS_UPDATE_METHOD
         ));
     }
 
@@ -2425,166 +2699,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn admitted_callbacks_share_progress_but_exclude_identity_writes() {
-        use futures_util::FutureExt as _;
-        crate::acp::supervisor::test_support::managed::with_managed(|host| {
-            Box::pin(async move {
-                let directory = host.tempdir();
-                let (config, peer) =
-                    host.native_peer(directory.path().into(), "codex", "codex", |request| {
-                        let result = match request["method"].as_str() {
-                            Some("initialize") => {
-                                serde_json::json!({"protocolVersion":1,"agentCapabilities":{}})
-                            }
-                            Some("session/new") => {
-                                serde_json::json!({"sessionId":"shared-native-root"})
-                            }
-                            _ => serde_json::json!({}),
-                        };
-                        Some(
-                            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
-                        )
-                    });
-                let mut client = host.spawn(config, "shared-native-admission").await.unwrap();
-                client.ready().await;
-                let control = client.actual().test_control();
-                let ingress = Arc::clone(&control.ingress);
-                let old = ingress.current().expect("actual Original result");
-                let scope = ingress.capture_request();
-                let request = ingress
-                    .request(&scope, &old, RequestPolicy::ParentOnly)
-                    .await
-                    .unwrap()
-                    .expect("committed Original admission");
-                peer.send(
-                    serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                        "sessionId":old,"update":{"sessionUpdate":"agent_message_chunk",
-                        "content":{"type":"text","text":"progress while read admission is held"}}
-                    }}),
-                )
-                .await;
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    loop {
-                        match client.next_event().await {
-                            Some(crate::acp::state::Event::AgentMessageChunk { text, .. })
-                                if text == "progress while read admission is held" =>
-                            {
-                                break
-                            }
-                            Some(_) => {}
-                            None => panic!("actual native stream ended before progress"),
-                        }
-                    }
-                })
-                .await
-                .expect("native progress cannot wait for the held admission");
-                let second = ingress
-                    .request(&scope, &old, RequestPolicy::ParentOnly)
-                    .now_or_never()
-                    .expect("another admitted callback shares the session")
-                    .unwrap()
-                    .expect("committed Original admission");
-                drop(second);
-                let mut transition = std::pin::pin!(ingress.fence.write());
-                assert!(futures_util::poll!(transition.as_mut()).is_pending());
-                let mut stale =
-                    std::pin::pin!(ingress.request(&scope, &old, RequestPolicy::ParentOnly));
-                assert!(
-                    futures_util::poll!(stale.as_mut()).is_pending(),
-                    "queued writer excludes later readers"
-                );
-                drop(request);
-                let transition = transition.await;
-                ingress.revoke_requests();
-                drop(transition);
-                assert!(
-                    stale.await.is_err(),
-                    "old admission must be rechecked after the write"
-                );
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn candidate_callback_waits_without_blocking_commit_write() {
-        crate::acp::supervisor::test_support::managed::with_managed(|host| {
-            Box::pin(async move {
-                let directory = host.tempdir();
-                let (config, _peer) =
-                    host.native_peer(directory.path().into(), "codex", "codex", |request| {
-                        let result = match request["method"].as_str() {
-                            Some("initialize") => {
-                                serde_json::json!({"protocolVersion":1,"agentCapabilities":{}})
-                            }
-                            Some("session/new") => {
-                                serde_json::json!({"sessionId":"candidate-native-root"})
-                            }
-                            _ => serde_json::json!({}),
-                        };
-                        Some(
-                            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
-                        )
-                    });
-                let client = host
-                    .spawn(config, "candidate-native-admission")
-                    .await
-                    .unwrap();
-                client.ready().await;
-                let control = client.actual().test_control();
-                let ingress = Arc::clone(&control.ingress);
-                let id = ingress.current().expect("actual Original result");
-                let original = ingress.state.lock().unwrap().original.clone().unwrap();
-                let generation = {
-                    let _guard = ingress.fence.write().await;
-                    ingress.begin()
-                };
-                ingress.resolve(Some(generation), id.clone());
-                let scope = ingress.capture_request();
-                let mut request =
-                    std::pin::pin!(ingress.request(&scope, &id, RequestPolicy::ParentOnly));
-                assert!(futures_util::poll!(request.as_mut()).is_pending());
-                let commit = ingress
-                    .fence
-                    .try_write()
-                    .expect("AwaitCommit holds no read guard");
-                assert!(ingress.authorize_original(
-                    Arc::clone(&original.attempt),
-                    original.owner,
-                    original.store.clone(),
-                    original.postimage.get().cloned()
-                ));
-                ingress.finish(Some(id.clone())).unwrap();
-                assert!(
-                    futures_util::poll!(request.as_mut()).is_pending(),
-                    "callback cannot overtake commit replay"
-                );
-                drop(commit);
-                let admitted = request
-                    .await
-                    .unwrap()
-                    .expect("committed Original admission");
-                drop(admitted);
-            })
-        })
-        .await;
-    }
-
     fn announce(parent: &str, child: &str) -> IngressUpdate {
+        announce_in_state(parent, child, serde_json::Value::Null)
+    }
+
+    fn announce_in_state(parent: &str, child: &str, state: serde_json::Value) -> IngressUpdate {
+        let mut update =
+            serde_json::json!({ "sessionUpdate": "subagent_update", "sessionId": child });
+        if !state.is_null() {
+            update["state"] = state;
+        }
         SessionIngressNotification::decode_update(
-            serde_json::json!({
-                "sessionId": parent,
-                "update": { "sessionUpdate": "subagent_update", "sessionId": child },
-            }),
+            serde_json::json!({ "sessionId": parent, "update": update }),
             false,
         )
         .expect("subagent_update")
         .0
     }
 
+    /// Admits `n` and delivers it at once, as the ordering gate does an
+    /// unordered frame.
     async fn admitted(ingress: &SessionIngress, n: IngressUpdate) -> bool {
         ingress.notification(n, None).await.unwrap().is_some()
     }
@@ -2615,67 +2749,19 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
-    async fn requests_from_a_child_obey_the_policy() {
-        crate::acp::supervisor::test_support::managed::with_managed(|host| {
-            Box::pin(async move {
-                let directory = host.tempdir();
-                let (config, peer) =
-                    host.native_peer(directory.path().into(), "codex", "codex", |request| {
-                        let result = match request["method"].as_str() {
-                            Some("initialize") => {
-                                serde_json::json!({"protocolVersion":1,"agentCapabilities":{}})
-                            }
-                            Some("session/new") => {
-                                serde_json::json!({"sessionId":"policy-native-root"})
-                            }
-                            _ => serde_json::json!({}),
-                        };
-                        Some(
-                            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
-                        )
-                    });
-                let client = host.spawn(config, "child-native-policy").await.unwrap();
-                client.ready().await;
-                let control = client.actual().test_control();
-                let ingress = Arc::clone(&control.ingress);
-                let root = ingress.current().expect("actual Original result");
-                let scope = ingress.capture_request();
-                let child = SessionId::from("c1");
-                assert!(ingress
-                    .request(&scope, &child, RequestPolicy::ParentOrChild)
-                    .await
-                    .is_err());
-                peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":root,"update":{"sessionUpdate":"subagent_update","sessionId":child}
-            }})).await;
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while ingress.child_route(&child).is_none() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("the actual native parent declares its child");
-                assert!(ingress
-                    .request(&scope, &child, RequestPolicy::ParentOrChild)
-                    .await
-                    .is_ok());
-                let refused = ingress
-                    .request(&scope, &child, RequestPolicy::ParentOnly)
-                    .await
-                    .map(|_| ())
-                    .unwrap_err();
-                assert_eq!(
-                    refused.message,
-                    "subagent sessions cannot make this request"
-                );
-                assert!(ingress
-                    .request(&scope, &root, RequestPolicy::ParentOnly)
-                    .await
-                    .is_ok());
-            })
-        })
-        .await;
+    async fn running_children_are_kept_and_a_new_one_is_refused_at_the_cap() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        for i in 0..MAX_CHILDREN {
+            let state = serde_json::json!({ "state": "running" });
+            admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
+        }
+        assert!(!ingress.take_route_limit_hit());
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(ingress.take_route_limit_hit());
+        assert!(!ingress.take_route_limit_hit(), "drained");
+        assert!(!admitted(&ingress, notif("new")).await);
+        assert!(admitted(&ingress, notif("c0")).await);
+        assert!(admitted(&ingress, notif(&format!("c{}", MAX_CHILDREN - 1))).await);
     }
 
     #[tokio::test]

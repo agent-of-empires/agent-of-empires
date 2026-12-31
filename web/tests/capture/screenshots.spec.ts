@@ -98,7 +98,7 @@ base("web dashboard surfaces", async ({ page }, testInfo) => {
     }
     await shot(page, "web/diff.png");
 
-    await page.goto(`${serve.baseUrl}/settings/session`);
+    await page.goto(`${serve.baseUrl}/settings/defaults`);
     await page.waitForTimeout(600);
     await shot(page, "web/settings.png");
   } finally {
@@ -226,7 +226,7 @@ base("structured view surfaces", async ({ page }, testInfo) => {
   });
 
   try {
-    seedSessionViaAoeAdd({ title: "wire-auth", structuredView: true })(serve);
+    seedSessionViaAoeAdd({ title: "wire-auth", tool: "claude", structuredView: true })(serve);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.setViewportSize(DESKTOP);
 
@@ -318,7 +318,7 @@ base("structured view approval card", async ({ page }, testInfo) => {
   });
 
   try {
-    seedSessionViaAoeAdd({ title: "approve-push", structuredView: true })(serve);
+    seedSessionViaAoeAdd({ title: "approve-push", tool: "claude", structuredView: true })(serve);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.setViewportSize(DESKTOP);
 

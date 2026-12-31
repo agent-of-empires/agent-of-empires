@@ -1,5 +1,6 @@
-// New-session wizard DSL, shared by mocked and live specs: one-line rows whose details open in
-// sub-panels. Queries scope to the modal because the app shell behind it owns colliding labels.
+// New-session wizard DSL, shared by mocked and live specs: Project and Agent rows (over a
+// First message in Structured view or a suggestion's prompt), then one-line rows, whose details open in sub-panels. Queries scope to the modal because the app
+// shell behind it owns colliding labels.
 
 import { expect, type Locator, type Page, type Route } from "@playwright/test";
 import { sessionResponse } from "./sessions";
@@ -9,24 +10,18 @@ export function wizard(page: Page): Locator {
 }
 
 export async function openWizard(page: Page) {
-  // Navigation/body actionability can precede AppContent mounting past the
-  // login-status gate. Match the scratch-shortcut readiness guard before
-  // sending a one-shot key event that would otherwise be lost during startup.
   // A phone's drawer holds a New session too, hidden until ☰ opens it.
-  await expect(
-    page
-      .getByRole("button", { name: /New session/ })
-      .filter({ visible: true })
-      .first(),
-  ).toBeVisible();
-  // Blur rather than click the body: a centre click lands on the empty dashboard's New session card,
-  // which opens the wizard early and the "n" then types into its autofocused search.
-  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-  await page.keyboard.press("n");
+  const newSession = page
+    .getByRole("button", { name: /New session/ })
+    .filter({ visible: true })
+    .first();
+  await expect(page.locator("html[data-shortcuts-ready]")).toBeAttached();
+  // Pressed on the button, not the body: a new composer takes focus back from the body, and the "n" with it.
+  await newSession.press("n");
   await expect(page.getByTestId("session-wizard")).toBeVisible();
 }
 
-/** Pick a recent or saved project by a substring of its path or name; opens the picker if needed. */
+/** Pick a recent or saved project by a substring of its path or name; opens the picker from its row if needed. */
 export async function selectProject(page: Page, pathText: string) {
   const w = wizard(page);
   if (!(await w.getByRole("button", { name: "Done" }).isVisible())) await w.getByTestId("wizard-project-row").click();
@@ -35,12 +30,22 @@ export async function selectProject(page: Page, pathText: string) {
   await recent.click();
 }
 
+/** Unfolds More options in the open wizard, where Title, View, Yolo, Worktree, Sandbox and Group live. */
+export async function showMoreOptions(page: Page) {
+  const toggle = wizard(page).getByTestId("wizard-more-options");
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+}
+
 export type WizardPanel = "Profile" | "Project" | "Extra repos" | "Agent" | "Worktree" | "Sandbox";
 
 /** Open a row's sub-panel; Worktree and Sandbox open from their switch row's summary. */
 export async function openPanel(page: Page, panel: WizardPanel) {
   const w = wizard(page);
-  if (panel === "Worktree" || panel === "Sandbox") {
+  if (panel !== "Profile" && panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
+  if (panel === "Project" || panel === "Agent") {
+    await w.getByTestId(`wizard-${panel.toLowerCase()}-row`).click();
+  } else if (panel === "Worktree" || panel === "Sandbox") {
     await w.getByRole("button", { name: `Configure ${panel.toLowerCase()}` }).click();
   } else {
     await w
@@ -63,7 +68,8 @@ export async function selectAgent(page: Page, name: string | RegExp) {
 }
 
 export async function setTitle(page: Page, title: string) {
-  await wizard(page).getByPlaceholder("Auto-generated if empty").fill(title);
+  await showMoreOptions(page);
+  await wizard(page).locator("#wizard-title").fill(title);
 }
 
 export async function launch(page: Page) {
@@ -72,9 +78,10 @@ export async function launch(page: Page) {
     .click();
 }
 
-export const CLAUDE_AGENT = {
-  name: "claude",
-  binary: "claude",
+/** A worktree- and sandbox-capable mock; not the real host-only `fake-agent`. */
+export const MOCK_AGENT = {
+  name: "mock-agent",
+  binary: "mock-agent",
   host_only: false,
   installed: true,
   install_hint: "",
@@ -113,16 +120,12 @@ export function sessionStub(overrides: Record<string, unknown> = {}) {
 export interface WizardMockOptions {
   servedProfile?: string;
   agents?: unknown[];
-  /** Per-profile agent lists keyed by the `?profile=` query param. */
-  profileAgents?: Record<string, unknown[]>;
   profiles?: unknown[];
   /** Default `/api/settings` body; `worktree.enabled` drives the "Create a worktree" default (#2423). */
   settings?: Record<string, unknown>;
   /** Per-profile settings keyed by the `?profile=` query param. */
   profileSettings?: Record<string, Record<string, unknown>>;
   docker?: boolean;
-  /** `/api/settings/schema` body; served when Settings opens and cached per page load. */
-  schema?: unknown[];
   /** `/api/groups` body. */
   groups?: unknown[];
   projects?: unknown[];
@@ -147,7 +150,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
     const profile = new URL(r.request().url()).searchParams.get("profile");
     return r.fulfill({ json: (profile && opts.profileSettings?.[profile]) || opts.settings || {} });
   });
-  await page.route("**/api/settings/schema", (r) => r.fulfill({ json: opts.schema ?? [] }));
+  await page.route("**/api/settings/schema", (r) => r.fulfill({ json: [] }));
   await page.route("**/api/profiles", (r) =>
     r.fulfill({ json: opts.profiles ?? [{ name: "default", is_default: true }] }),
   );
@@ -159,10 +162,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
   await page.route("**/api/groups**", (r) => r.fulfill({ json: opts.groups ?? [] }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (r) => {
-      const profile = new URL(r.request().url()).searchParams.get("profile");
-      return r.fulfill({ json: (profile && opts.profileAgents?.[profile]) || opts.agents || [CLAUDE_AGENT] });
-    },
+    (r) => r.fulfill({ json: opts.agents ?? [MOCK_AGENT] }),
   );
   await page.route("**/api/sessions/creation-trust", (r) =>
     r.fulfill({ json: opts.creationTrustReview ?? DEFAULT_CREATION_TRUST_REVIEW }),

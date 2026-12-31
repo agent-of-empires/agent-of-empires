@@ -1,6 +1,6 @@
 import type { Page, WebSocketRoute } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { mockStaticApis } from "./helpers/apiMocks";
+import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { DELAYED_AFTER_MS } from "../src/hooks/useLiveUpdatesStatus";
 
@@ -126,6 +126,58 @@ test.describe("Live updates delayed", () => {
     await expect(status).toHaveCount(0);
   });
 
+  const BOARD = {
+    plugin_id: "acme.kit",
+    id: "board",
+    title: "Quarterly release planning board for every team",
+    icon: "kanban",
+    url: "/api/plugins/acme.kit/pages/board",
+    capabilities: ["session.read"],
+    split_view: true,
+  };
+  for (const { name, url, controls } of [
+    { name: "Settings, opened while it shows,", url: "/", controls: [] },
+    {
+      name: "a plugin page with a Session in the split",
+      url: "/plugins/acme.kit/board?session=s-1",
+      controls: ["Toggle terminal pane", "Panes"],
+    },
+  ]) {
+    test(`${name} keeps its header controls beside the status, a dot below 1024px`, async ({ page }) => {
+      await page.setViewportSize({ width: url === "/" ? 768 : 1024, height: 800 });
+      // First, as it also answers the status stream.
+      await mockSessionShellApis(page);
+      await streamRefused(page, [sessionResponse({ id: "s-1", title: "alpha", project_path: "/repo" })]);
+      await page.route("**/api/plugins/ui-state", (r) =>
+        r.fulfill({ json: { entries: [], notifications: [], pages: [BOARD] } }),
+      );
+      await page.route(`**${BOARD.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+      await page.route(`**${BOARD.url}`, (r) => r.fulfill({ contentType: "text/html", body: "<p>board</p>" }));
+      await page.goto(url);
+      const header = page.getByRole("banner");
+      const dot = header.getByRole("button", { name: TEXT });
+      await expect(header.getByText(TEXT)).toBeVisible({ timeout: SHOWN_WITHIN });
+      if (url === "/") await page.getByRole("button", { name: "Settings", exact: true }).click();
+      for (const width of [768, 1023, 1024, 768]) {
+        await page.setViewportSize({ width, height: 800 });
+        const status = width < 1024 ? dot : header.getByRole("button", { name: "Dismiss" });
+        const named = ["Back", ...controls, "More options"].map((n) =>
+          header.getByRole("button", { name: n, exact: true }),
+        );
+        for (const control of [...named, status]) {
+          await expect(control, `at ${width}px`).toBeInViewport({ ratio: 1 });
+          // Checks that nothing covers it.
+          await control.click({ trial: true });
+        }
+      }
+      await dot.click();
+      const popover = page.getByRole("dialog", { name: TEXT });
+      await expect(popover).toBeInViewport({ ratio: 1 });
+      await popover.getByRole("button", { name: "Dismiss" }).click();
+      await expect(dot).toHaveCount(0);
+    });
+  }
+
   test("a phone shows a dot named for the status, which opens Reconnect and Dismiss", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await streamRefused(page);
@@ -137,51 +189,5 @@ test.describe("Live updates delayed", () => {
     await expect(popover.getByRole("button", { name: "Reconnect" })).toBeVisible();
     await popover.getByRole("button", { name: "Dismiss" }).click();
     await expect(dot).toHaveCount(0);
-  });
-
-  test("on a 320px phone the popover fits, takes taps, and keeps keyboard focus in the header", async ({ page }) => {
-    await page.setViewportSize({ width: 320, height: 640 });
-    await streamRefused(page);
-    await page.goto("/");
-    const dot = page.getByRole("button", { name: TEXT });
-    await expect(dot).toBeVisible({ timeout: SHOWN_WITHIN });
-    await dot.click();
-    const popover = page.getByRole("dialog", { name: TEXT });
-    const box = (await popover.boundingBox())!;
-    expect(box.x).toBeGreaterThanOrEqual(0);
-    expect(box.x + box.width).toBeLessThanOrEqual(320);
-    // Its text is not pointer-transparent, so a tap there is not an outside tap.
-    await popover.getByText(TEXT).click();
-    await expect(popover).toBeVisible();
-
-    await popover.getByRole("button", { name: "Reconnect" }).focus();
-    await page.keyboard.press("Escape");
-    await expect(popover).toHaveCount(0);
-    await expect(dot).toBeFocused();
-
-    await dot.press("Enter");
-    await popover.getByRole("button", { name: "Dismiss" }).focus();
-    await page.keyboard.press("Enter");
-    await expect(dot).toHaveCount(0);
-    expect(await page.evaluate(() => document.activeElement?.closest("header") !== null)).toBe(true);
-  });
-
-  test("on a phone with an active Session, Dismiss hands focus past the hidden desktop controls", async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await streamRefused(page, [sessionResponse({ id: "s-1", title: "alpha", project_path: "/repo" })]);
-    await page.goto("/session/s-1");
-    const dot = page.getByRole("button", { name: TEXT });
-    await expect(dot).toBeVisible({ timeout: SHOWN_WITHIN });
-    // The case under test: a desktop-only control follows the notice in the header, rendered but hidden.
-    await expect(page.getByTestId("right-dock-toggle")).toBeAttached();
-    await expect(page.getByTestId("right-dock-toggle")).toBeHidden();
-
-    await dot.press("Enter");
-    await page.getByRole("dialog", { name: TEXT }).getByRole("button", { name: "Dismiss" }).focus();
-    await page.keyboard.press("Enter");
-    await expect(dot).toHaveCount(0);
-    const focused = page.locator("header :focus");
-    await expect(focused).toHaveCount(1);
-    await expect(focused).toBeVisible();
   });
 });

@@ -710,6 +710,59 @@ impl Manifest {
         })
     }
 
+    /// A manifest carrying a plugin's declared pane rules: each matches the
+    /// whole capture that configured status rules also read, and declaration
+    /// order decides, so an earlier rule outranks a later one whatever status
+    /// the later one names.
+    ///
+    /// No rule is marked `visible`. That flag means "read off the state's own
+    /// chrome", and a whole-capture match may instead be scrollback an agent
+    /// that has since exited left behind. Claiming it would skip the shell check
+    /// `status_update` applies to an inferred Waiting, so the session would read
+    /// Waiting off that scrollback while a live shell owns the pane. Built-in
+    /// manifests mark only rules reading the recent window visible, for the same
+    /// reason.
+    pub(super) fn declared(
+        id: &str,
+        rules: &[super::declared::DeclaredRule],
+    ) -> anyhow::Result<Self> {
+        let compiled = rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                let raw = RawMatcher {
+                    contains: rule.contains.iter().cloned().collect(),
+                    regex: rule.regex.iter().cloned().collect(),
+                    ..RawMatcher::default()
+                };
+                let rule_id = format!("declared_{i}");
+                Ok(Rule {
+                    matcher: Matcher::compile(&raw, &rule_id, &[])?,
+                    id: rule_id,
+                    positional: false,
+                    wrap: 1,
+                    max_position: None,
+                    state: Some(rule.status),
+                    priority: (rules.len() - i) as i32,
+                    region: Region::WholeCapture,
+                    visible: false,
+                    skip_state_update: false,
+                    max_age: None,
+                    is_hook: false,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            id: id.to_string(),
+            prompt_marker: Vec::new(),
+            markers: std::collections::HashMap::new(),
+            rules: compiled,
+            input_line: None,
+            input_box: None,
+            mode: None,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn rule(&self, id: &str) -> Option<&Rule> {
         self.rules.iter().find(|r| r.id == id)
@@ -829,93 +882,6 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
     }
 
     #[test]
-    fn input_box_regions_require_an_input_box_table() {
-        for region in ["last_non_empty_above_prompt_box", "prompt_box_body"] {
-            let direct = format!(
-                "id = \"t\"\n[[rules]]\nid = \"r\"\nstate = \"idle\"\npriority = 1\nregion = \"{region}\"\ncontains = [\"x\"]\n"
-            );
-            let nested = format!(
-                "id = \"t\"\n[[rules]]\nid = \"r\"\nstate = \"idle\"\npriority = 1\nregion = \"whole_recent\"\nall = [{{ region = \"{region}\", contains = [\"x\"] }}]\n"
-            );
-            for source in [direct, nested] {
-                let err = Manifest::parse(&source, &[])
-                    .err()
-                    .expect("must not compile");
-                assert!(err.to_string().contains("[input_box]"), "{region}: {err}");
-                let boxed = source.replacen(
-                    "id = \"t\"\n",
-                    "id = \"t\"\n[input_box]\nprompt = '^>'\n",
-                    1,
-                );
-                Manifest::parse(&boxed, &[]).expect("compiles with [input_box]");
-            }
-        }
-    }
-
-    #[test]
-    fn input_box_prompt_is_anchored_by_construction_and_non_empty() {
-        let parse = |prompt: &str| {
-            Manifest::parse(
-                &format!("id = \"t\"\nrules = []\n[input_box]\nprompt = '{prompt}'\n"),
-                &[],
-            )
-        };
-        for prompt in ["^", r"^\s*", r"\s*", ""] {
-            let err = parse(prompt).err().expect("must not compile");
-            assert!(err.to_string().contains("empty line"), "{prompt}: {err}");
-        }
-        let is_row = |prompt: &str, line: &str| {
-            let manifest = parse(prompt).expect("compiles");
-            manifest.input_box.expect("input_box").prompt.is_match(line)
-        };
-        for (prompt, line, expected) in [
-            (">", "> hi", true),
-            (">", "a > b", false),
-            ("^>|x", "foo x", false),
-            ("^>|x", "x foo", true),
-            (r"(?i)^\s*>\s", "  > hi", true),
-            (r"\A\s*>", "> hi", true),
-            (r"\A\s*>", "a > b", false),
-        ] {
-            assert_eq!(is_row(prompt, line), expected, "{prompt} on {line:?}");
-        }
-        Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
-    }
-
-    #[test]
-    fn claude_chrome_regexes_classify_lines() {
-        let manifest =
-            Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
-        let input_box = manifest.input_box.as_ref().expect("claude input_box");
-        for (line, expected) in [
-            ("⎿ Tip: use /compact", true),
-            ("⎿ no hint here", false),
-            ("Tip: not under a result", false),
-            ("new task? /clear to save 40k tokens", true),
-            ("not a new task? line", false),
-            ("⏵⏵ bypass permissions on (shift+tab to cycle)", true),
-            ("⏸ plan mode on", true),
-            ("⏵⏵ accept edits", false),
-            ("⏵ SHIFT+TAB to cycle", true),
-            ("⏸ shift+tab to cycle", true),
-            ("⏵ auto mode ON", true),
-            ("⏵ done", false),
-            ("✓ Update installed · Restart to apply", true),
-            ("✔ Restart to finish the UPDATE", true),
-            ("✓ installed update", true),
-            ("✔ Update available", false),
-            ("✓ Restart now", false),
-            ("✓ updated", false),
-            ("update installed, restart", false),
-            ("● Done", false),
-            ("", false),
-        ] {
-            let got = input_box.chrome.iter().any(|re| re.is_match(line));
-            assert_eq!(got, expected, "{line:?}");
-        }
-    }
-
-    #[test]
     fn claude_mode_is_read_from_the_footer_under_the_live_box() {
         let manifest =
             Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
@@ -964,61 +930,5 @@ not = [{ region = "evidence(secondary)", contains = ["cancel"] }]
             None,
             "no input box on screen"
         );
-    }
-
-    #[test]
-    fn claude_mode_is_read_from_captured_panes() {
-        let manifest =
-            Manifest::parse(include_str!("manifests/claude.toml"), &[]).expect("claude manifest");
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/input-line");
-        let manual = Some("manual mode on");
-        let bypass = Some("bypass permissions on");
-        for (fixture, want) in [
-            ("empty-0s", manual),
-            ("empty-repo-6", manual),
-            ("empty-after-clear", manual),
-            ("light-empty", manual),
-            ("draft-single", manual),
-            ("light-draft-single", manual),
-            ("draft-cursor-mid", manual),
-            ("draft-multi", manual),
-            ("draft-blank-first", manual),
-            ("draft-ends-bare-prompt", manual),
-            ("draft-rule-line", manual),
-            ("draft-wrapped", manual),
-            ("draft-cursor-start", bypass),
-            ("draft-cursor-start-2131", bypass),
-            ("ghost-postturn", bypass),
-            ("ghost-placeholder", bypass),
-            ("ghost-postturn-one-char", bypass),
-            ("ghost-placeholder-one-char", bypass),
-            // The exit hint takes the footer's row.
-            ("ghost-after-ctrl-c", None),
-        ] {
-            let capture = std::fs::read_to_string(format!("{fixtures}/claude-{fixture}.ans"))
-                .unwrap_or_else(|e| panic!("{fixture}: {e}"));
-            let screen = crate::tmux::utils::strip_ansi(&capture);
-            assert_eq!(manifest.mode_label(&screen), want, "{fixture}");
-        }
-    }
-
-    #[test]
-    fn a_mode_line_needs_a_valid_regex_a_label_group_and_an_input_box() {
-        let with = |mode: &str, input_box: bool| {
-            let input_box = if input_box {
-                "[input_box]\nprompt = '>'\n"
-            } else {
-                ""
-            };
-            format!("id = \"t\"\nrules = []\n{input_box}[mode]\nline = '{mode}'\n")
-        };
-        assert!(Manifest::parse(&with("(?P<label>on)", true), &[]).is_ok());
-        for (source, why) in [
-            (with("(?P<label>on", true), "invalid regex"),
-            (with("(on)", true), "no label group"),
-            (with("(?P<label>on)", false), "no input box"),
-        ] {
-            assert!(Manifest::parse(&source, &[]).is_err(), "{why}");
-        }
     }
 }

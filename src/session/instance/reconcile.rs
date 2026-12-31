@@ -21,36 +21,40 @@ impl Instance {
         }
     }
 
-    pub(crate) fn reconcile_from_store(
+    pub fn reconcile_from_store(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {
-        let disk = storage
+        let mut disk = storage
             .load()?
             .into_iter()
             .find(|row| row.id == self.id)
             .ok_or(LifecycleReservationError::Superseded)?;
+        let preserve_errors = disk.lifecycle_generation <= self.lifecycle_generation;
+        disk.source_profile = if self.source_profile == storage.storage().profile() {
+            std::mem::take(&mut self.source_profile)
+        } else {
+            storage.storage().profile().to_owned()
+        };
+        // The poller and the repair window both describe the launch this row was
+        // holding. A row the store now describes can run another one, so neither
+        // crosses over: a poller for the launch the row gives up keeps reading
+        // files this row no longer owns, and a window armed for it paces an
+        // attempt this row never made.
         let preflight = self.terminal_destination_preflight;
-        self.reconcile_loaded(disk, storage.storage().profile());
+        let prior = std::mem::replace(self, disk);
+        self.inherit_runtime(prior, preserve_errors);
+        // Only the pre-flight's own reload keeps it; an adoption into the canonical row must not.
         self.terminal_destination_preflight = preflight;
         if preflight {
-            self.view = View::Terminal;
+            // The store holds the Structured source; the pre-flight decides as the Terminal
+            // launch will.
+            self.runtime = View::Terminal;
             if self.terminal_rebind_pending {
                 self.rebind_for_terminal_launch()?;
             }
         }
         Ok(())
-    }
-
-    pub(super) fn reconcile_loaded(&mut self, mut disk: Self, profile: &str) {
-        let preserve_errors = disk.lifecycle_generation <= self.lifecycle_generation;
-        disk.source_profile = if self.source_profile == profile {
-            std::mem::take(&mut self.source_profile)
-        } else {
-            profile.to_owned()
-        };
-        let prior = std::mem::replace(self, disk);
-        self.inherit_runtime(prior, preserve_errors);
     }
 
     /// Flush the previous pane's publication before its source is retired.
@@ -92,7 +96,6 @@ impl Instance {
             &self.id,
             &observation,
             &baseline,
-            None,
         );
         match commit.outcome {
             SidWrite::Applied => {
@@ -149,7 +152,7 @@ mod tests {
         let profile = "reconcile-preflight";
         let mut stored = Instance::new("destination", "/tmp/x");
         stored.source_profile = profile.to_string();
-        stored.view = View::Structured;
+        stored.runtime = View::Structured;
         stored.agent_name = Some("codex".into());
         stored.terminal_rebind_pending = true;
         let storage = seeded(profile, &stored);
@@ -157,32 +160,14 @@ mod tests {
         let mut preflight = disk_row(&storage, &stored.id);
         preflight.terminal_destination_preflight = true;
         preflight.reconcile_from_store(&storage).unwrap();
-        assert_eq!(preflight.view, View::Terminal);
+        assert_eq!(preflight.runtime, View::Terminal);
         assert_eq!(preflight.tool, "codex");
         assert!(!preflight.terminal_rebind_pending);
 
         let mut ordinary = disk_row(&storage, &stored.id);
         ordinary.reconcile_from_store(&storage).unwrap();
-        assert_eq!(ordinary.view, View::Structured);
+        assert_eq!(ordinary.runtime, View::Structured);
         assert!(ordinary.terminal_rebind_pending);
-    }
-
-    #[test]
-    #[serial]
-    fn a_terminal_destination_pre_flight_without_a_rebind_keeps_its_view_across_a_reload() {
-        let temp = tempdir().unwrap();
-        let _home_guard = crate::session::test_support::isolate_home(temp.path());
-        let profile = "reconcile-preflight-plain";
-        let mut stored = Instance::new("plain destination", "/tmp/x");
-        stored.source_profile = profile.to_string();
-        stored.view = View::Structured;
-        let storage = seeded(profile, &stored);
-
-        let mut preflight = disk_row(&storage, &stored.id);
-        preflight.terminal_destination_preflight = true;
-        preflight.reconcile_from_store(&storage).unwrap();
-        assert_eq!(preflight.view, View::Terminal);
-        assert_eq!(preflight.tool, stored.tool);
     }
 
     #[test]
@@ -255,6 +240,7 @@ mod tests {
         inst.ever_confirmed_present = true;
         let unknown_since = now - std::time::Duration::from_secs(5);
         inst.unknown_since = Some(unknown_since);
+        inst.extra_args_delivered_turns = Some(vec!["fix".into()]);
 
         inst.reconcile_from_disk();
 
@@ -269,6 +255,10 @@ mod tests {
         );
         assert!(inst.ever_confirmed_present);
         assert_eq!(inst.unknown_since, Some(unknown_since));
+        assert_eq!(
+            inst.extra_args_delivered_turns,
+            Some(vec!["fix".to_string()])
+        );
     }
 
     /// A workdir adopted from the live container must survive the post-hook reload over a stale

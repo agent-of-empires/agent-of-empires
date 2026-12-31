@@ -1,12 +1,13 @@
 import { StructuredSessionStack } from "./StructuredSessionStack";
 import { TerminalSessionStack } from "./TerminalSessionStack";
 import { PairedShellPane, ShellModeToggle, type ShellMode } from "./PairedTerminal";
-import { shellLabel } from "../lib/pairedShells";
+import { shellLabel, type ShellOwner } from "../lib/pairedShells";
+import { linkPeerAccess, linkPeerTitle } from "../lib/aoeTools";
 import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
 import { recreateContainer } from "./sidebar/sessionActionTargets";
-import type { NewSessionLike } from "./acp/ContainerGoneBanner";
+import type { NewSessionLike } from "./acp/ContainerGoneCard";
 import { FilesPane } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
 import { FileContentViewer } from "./diff/FileContentViewer";
@@ -15,10 +16,12 @@ import { PluginPaneBody } from "./plugin/PluginPane";
 import type { RightPanelView } from "../lib/rightPanelView";
 import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
 import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
+import { structuredCandidates } from "../lib/sessionSurface";
 import type { useDiffComments } from "../hooks/useDiffComments";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
-import type { ServerAbout } from "../lib/api";
+import type { ServerAbout, SessionMutation } from "../lib/api";
+import type { Surface } from "../lib/sessionSurface";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "../lib/agentModelDefault";
 import { lazyView } from "../lib/lazyView";
@@ -38,7 +41,11 @@ const StructuredView = lazyView(() => import("./acp/StructuredView").then((m) =>
 interface Props {
   /** Start a Session, for a queued row's "Start and send". */
   onStartSession?: (sessionId: string) => void;
+  /** Opens the delete confirmation, for a Session whose create's outcome is unknown. */
+  onDeleteSession?: (sessionIds: string[]) => void;
   onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
+  /** Applies a session the Daemon returned for an answer given in the view. */
+  onSessionMutation?: (mutation: SessionMutation) => void;
   readOnly: boolean;
   recoveryCurrentIds?: readonly string[];
   view: RightPanelView;
@@ -55,12 +62,17 @@ interface Props {
   /** Opens the wizard for a Session like that one; undefined on a read-only server. */
   newSessionLike?: (session: SessionResponse) => NewSessionLike | undefined;
   /** The shell the paired view shows, which may be another Session's, and its mode. */
-  pairedShell: { session: SessionResponse | null; index: number };
+  pairedShell: { session: ShellOwner | null; index: number };
   shellMode: ShellMode;
   onShellModeChange: (mode: ShellMode) => void;
   pairedMounted: boolean;
+  /** The surface this device draws for `activeSession`, which is not always its runtime's own. */
+  surface: Surface;
+  /** The pane Sessions this device has drawn as cards, so the stack keeps their feeds mounted. */
+  cardSessions: ReadonlySet<string>;
   activeSession: SessionResponse | null;
   activeSessionId: string | null;
+  missingCreating?: boolean;
   sessions: SessionResponse[];
   webSettings: Pick<
     WebSettings,
@@ -103,7 +115,9 @@ function layerClass(active: boolean): string {
  *  surface owns keyboard input. */
 export function MobileMainPane({
   onStartSession,
+  onDeleteSession,
   onRestoreTrashed,
+  onSessionMutation,
   readOnly,
   recoveryCurrentIds,
   view,
@@ -119,8 +133,11 @@ export function MobileMainPane({
   shellMode,
   onShellModeChange,
   pairedMounted,
+  surface,
+  cardSessions,
   activeSession,
   activeSessionId,
+  missingCreating,
   sessions,
   webSettings,
   selectedFilePath,
@@ -150,15 +167,14 @@ export function MobileMainPane({
 }: Props) {
   const activePluginPane = isPluginPaneId(view) ? (pluginPanes.find((p) => p.id === view) ?? null) : null;
   return (
-    // Only the agent scrolls under the floating header; other views start below it.
-    <div className={`flex-1 flex flex-col min-h-0 ${view === "agent" ? "" : "pt-[var(--phone-overlay-top,0px)]"}`}>
+    <div className="flex-1 flex flex-col min-h-0">
       {view === "paired" && (
         // Which shell shows, since it can be another Session's, and its Host/Container control.
         <div
           data-testid="mobile-paired-bar"
           className="flex items-center gap-2 h-8 px-3 border-b border-surface-700/40 bg-surface-900 shrink-0"
         >
-          <span className="text-xs text-text-dim truncate">
+          <span className="text-meta text-text-secondary truncate">
             {pairedShell.session ? `${pairedShell.session.title} · ${pairedShell.index + 1}` : "Paired terminal"}
           </span>
           {pairedShell.session?.is_sandboxed && (
@@ -174,28 +190,41 @@ export function MobileMainPane({
       )}
       <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
         <div className={layerClass(view === "agent")} inert={view !== "agent"}>
-          {activeSession?.view === "structured" ? (
+          {surface === "structured" ? (
             <StructuredSessionStack
+              onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
-              sessions={sessions.filter((session) => session.view === "structured")}
+              missingCreating={missingCreating}
+              sessions={structuredCandidates(sessions, cardSessions)}
               persistent={webSettings.persistentStructuredViews}
               maxPersistentViews={webSettings.maxPersistentStructuredViews}
               renderSession={(session, active, selected) => (
                 <StructuredView
                   active={active}
                   selected={selected}
+                  feedOnly={session.view !== "structured"}
+                  paneApprovals={session.pending_approvals}
                   sessionId={session.id}
                   readOnly={readOnly}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}
+                  hidden={session.hidden}
+                  rateLimitPoolExhausted={session.rate_limit_pool_exhausted}
+                  accessRequest={session.access_request}
+                  accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
+                  accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                  pluginPrompts={session.plugin_prompts}
+                  sessionTitle={(id) => sessions.find((s) => s.id === id)?.title}
+                  onSessionMutation={onSessionMutation}
                   settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                   agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
                   onOpenSettings={onOpenSettings}
                   tool={session.tool}
                   acpAgent={session.acp_agent ?? null}
                   startedBefore={hasStartedBefore(session)}
+                  sessionStopped={session.status === "Stopped"}
                   acpProvider={session.acp_provider ?? null}
                   agentProfile={session.agent_profile}
                   onStartSession={onStartSession && (() => onStartSession(session.id))}
@@ -213,6 +242,8 @@ export function MobileMainPane({
                   onOpenTerminal={onOpenTerminal ? (mode) => onOpenTerminal(session.id, mode) : undefined}
                   canRestartAgent={canRestartAgent}
                   newSessionLike={newSessionLike?.(session)}
+                  initialPromptError={session.initial_prompt_error}
+                  initialPromptErrorCode={session.initial_prompt_error_code}
                 />
               )}
             />
@@ -221,9 +252,11 @@ export function MobileMainPane({
             <div className="home-indicator-clearance flex-1 flex flex-col min-h-0 overflow-hidden">
               <TerminalSessionStack
                 readOnly={readOnly}
+                onDeleteCreating={onDeleteSession}
                 recoveryCurrentIds={recoveryCurrentIds}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
+                missingCreating={missingCreating}
                 sessions={sessions.filter((session) => session.view !== "structured")}
                 persistent={webSettings.persistentTerminals}
                 maxPersistentTerminals={webSettings.maxPersistentTerminals}
@@ -317,6 +350,7 @@ export function MobileMainPane({
               readOnly={readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
               focus={agentFocus}
               onShowThread={onBackToAgent}
+              agentProfile={activeSession?.agent_profile}
             />
           </div>
         )}

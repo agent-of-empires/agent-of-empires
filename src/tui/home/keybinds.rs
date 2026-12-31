@@ -13,7 +13,7 @@ use crossterm::event::KeyCode;
 
 use super::bindings::{
     action_by_name, chord_from_parts, default_chords, format_chord, palette_id, parse_chord,
-    ActionId, Binding, Chord, BINDINGS,
+    ActionId, Binding, Chord, BINDINGS, CONFIRM_CANCEL_PULL,
 };
 
 /// Accepted overrides, keyed by action.
@@ -129,7 +129,7 @@ pub fn from_config(config: &crate::session::Config) -> (Keymap, Vec<EntryWarning
 
 /// Bare keys the home view's navigation arms handle after the registry, which an
 /// override would take from them, and the Ctrl chords handled before the registry runs.
-fn navigation_owner(c: &Chord) -> Option<&'static str> {
+pub(super) fn navigation_owner(c: &Chord) -> Option<&'static str> {
     if c.ctrl && !c.alt {
         match c.code {
             KeyCode::Char('c') => return Some("quit"),
@@ -158,13 +158,7 @@ fn navigation_owner(c: &Chord) -> Option<&'static str> {
 
 /// Live mode checks these before relaying a key to the Agent.
 pub(super) fn is_live_action(id: ActionId) -> bool {
-    matches!(
-        id,
-        ActionId::JumpPrevFinished
-            | ActionId::JumpNextFinished
-            | ActionId::PreviewScrollUp
-            | ActionId::PreviewScrollDown
-    )
+    matches!(id, ActionId::PreviewScrollUp | ActionId::PreviewScrollDown)
 }
 
 /// Whether one key event can match both chords. An unset `shift` also matches the shifted
@@ -205,6 +199,13 @@ fn fixed_conflict(id: ActionId, c: &Chord, reserved: &Reserved) -> Option<String
         return Some(format!(
             "{key}: quit takes a key without Ctrl, Alt or Shift"
         ));
+    }
+    // Every press would reopen the prompt that key confirms, so the cancel couldn't be confirmed.
+    if id == ActionId::CancelImagePull
+        && c.code == CONFIRM_CANCEL_PULL
+        && !(c.ctrl || c.alt || c.shift)
+    {
+        return Some(format!("{key} confirms the cancel, so it can't open it"));
     }
     if is_live_action(id) {
         let typing = matches!(
@@ -389,8 +390,8 @@ mod tests {
             &entries(&[
                 ("delete", &["C-x", "F2"]),
                 ("dismiss-update-banner", &["M-x"]),
-                ("previous-finished", &["M-k"]),
-                ("next-finished", &["M-j"]),
+                ("preview-scroll-up", &["M-k"]),
+                ("preview-scroll-down", &["M-j"]),
                 ("stop", &[]),
                 ("projects", &["p", "F3"]),
                 ("toggle-view", &["C-S-PageUp"]),
@@ -415,12 +416,16 @@ mod tests {
     fn each_bad_entry_warns_and_keeps_its_defaults() {
         let cases: &[(&str, &[&str], &str)] = &[
             ("no-such-action", &["F2"], "unknown action"),
+            // Removed actions a config can still name.
+            ("next-waiting", &["w"], "unknown action"),
+            ("previous-finished", &["M-k"], "unknown action"),
+            ("next-finished", &["M-j"], "unknown action"),
             ("delete", &["F2", "Ctrl+K+J"], "cannot parse \"Ctrl+K+J\""),
             ("delete", &["x"], "x is bound to stop"),
             ("delete", &["C-k"], "Ctrl+K is bound to command-palette"),
             ("delete", &["j"], "j is reserved for navigation"),
             ("delete", &["Enter"], "Enter is bound to activate"),
-            ("next-finished", &["Tab"], "live mode relays typing"),
+            ("preview-scroll-up", &["Tab"], "live mode relays typing"),
             ("delete", &["C-c"], "Ctrl+C is reserved for quit"),
             ("delete", &["M-g"], "Alt+G is the hotkey for tool lazygit"),
             ("quit", &["g"], "g is the hotkey for tool lazygit"),
@@ -429,6 +434,8 @@ mod tests {
                 &["C-x"],
                 "Ctrl+X is bound to dismiss-update-banner",
             ),
+            ("delete", &["C-e"], "Ctrl+E is bound to cancel-image-pull"),
+            ("cancel-image-pull", &["y"], "y confirms the cancel"),
             (
                 "delete",
                 &["C-l"],
@@ -446,13 +453,17 @@ mod tests {
             ),
             ("delete", &["M-q"], "Alt+Q is taken by quit"),
             ("delete", &["C-q"], "Ctrl+Q is taken by quit"),
-            ("next-finished", &["S-x"], "live mode relays typing"),
+            ("preview-scroll-up", &["S-x"], "live mode relays typing"),
             (
                 "preview-scroll-up",
                 &["Backspace"],
                 "live mode relays typing",
             ),
-            ("next-finished", &["C-b"], "Ctrl+B is the live-send leader"),
+            (
+                "preview-scroll-up",
+                &["C-b"],
+                "Ctrl+B is the live-send leader",
+            ),
             ("preview-scroll-up", &["C-q"], "Ctrl+Q exits live mode"),
         ];
         for (name, specs, want) in cases {
@@ -467,48 +478,17 @@ mod tests {
                 assert!(!km.is_overridden(id), "{name}");
             }
         }
-    }
-
-    #[test]
-    fn conflicts_are_checked_against_the_merged_result_in_the_active_mode() {
-        // A swap is valid once both sides move.
+        // Strict mode binds no other action to y, so only the confirm rule refuses it there.
         let (km, warnings) = build(
-            &entries(&[("delete", &["x"]), ("stop", &["d"])]),
-            false,
+            &entries(&[("cancel-image-pull", &["y"])]),
+            true,
             &reserved(),
         );
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(chords(&km, ActionId::Stop, false), ["d"]);
-
-        // A remapped quit claims its key under every modifier: strict stop is `X`, but App
-        // would read dismiss-update-banner's Ctrl+X as quit.
-        let (_, warnings) = build(&entries(&[("quit", &["x"])]), true, &reserved());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            warnings[0]
-                .reason
-                .contains("bound to dismiss-update-banner"),
-            "{warnings:?}"
+            matches!(warnings.as_slice(), [w] if w.reason.contains("y confirms the cancel")),
+            "strict: {warnings:?}"
         );
-
-        // `d` is free in strict mode, where delete is Shift+D, and taken otherwise.
-        let one = entries(&[("stop", &["d"])]);
-        assert!(build(&one, true, &reserved()).1.is_empty());
-        assert_eq!(build(&one, false, &reserved()).1.len(), 1);
-
-        // Two overrides onto one chord both drop, and the default each restores is
-        // checked again: rename's `r` returns and now clashes with diff's override.
-        let (km, warnings) = build(
-            &entries(&[("rename", &["F2"]), ("stop", &["F2"]), ("diff", &["r"])]),
-            false,
-            &reserved(),
-        );
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        assert_eq!(
-            warnings[2].to_string(),
-            "[keybinds] diff: r is bound to rename; keeping the default keys"
-        );
-        assert!(km.overrides.is_empty());
+        assert!(!km.is_overridden(ActionId::CancelImagePull));
     }
 
     #[test]
@@ -517,7 +497,7 @@ mod tests {
         use crossterm::event::{KeyEvent, KeyModifiers};
         let (km, warnings) = build(
             &entries(&[
-                ("delete", &["C-e"]),
+                ("delete", &["C-f"]),
                 ("restart", &[]),
                 ("activate", &["C-Enter"]),
             ]),
@@ -531,10 +511,11 @@ mod tests {
             session_selected: false,
             project_group_selected: false,
             preview_scroll: false,
+            session_filter_active: false,
         };
         for (key, want) in [
             (
-                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
                 Some(ActionId::Delete),
             ),
             (KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), None),
@@ -547,7 +528,7 @@ mod tests {
         ] {
             assert_eq!(resolve_in(&km, &key, false, &ctx), want, "{key:?}");
         }
-        assert_eq!(label_in(&km, ActionId::Delete, true), "Ctrl+E");
+        assert_eq!(label_in(&km, ActionId::Delete, true), "Ctrl+F");
         assert_eq!(label_in(&km, ActionId::Restart, false), "");
     }
 }

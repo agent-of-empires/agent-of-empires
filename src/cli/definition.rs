@@ -47,7 +47,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(
     long_about = "Agent of Empires (aoe) is a terminal session manager that uses tmux to help \
     you manage and monitor AI coding agents like Claude Code and OpenCode.\n\n\
-    Run without arguments to launch the TUI dashboard."
+    Run without arguments to launch the TUI dashboard.\n\n\
+    Use `aoe plugin commands` to list CLI commands from the selected Daemon."
 )]
 pub struct Cli {
     /// Profile to use (separate workspace with its own sessions). Commands that
@@ -70,7 +71,10 @@ pub struct Cli {
     #[arg(long, global = true, value_parser = parse_daemon_url)]
     pub daemon_url: Option<String>,
 
-    /// Fail instead of starting a local daemon when none is running
+    /// Disable local Daemon autostart
+    ///
+    /// Without a Daemon, Daemon-backed CLI commands fail and the local TUI
+    /// shows start and reconnect guidance.
     ///
     /// Also read from `AOE_NO_AUTOSTART=1`. Has no effect with `--daemon-url`
     /// or `AOE_DAEMON_URL`, which never start a daemon.
@@ -107,9 +111,9 @@ pub enum Commands {
     /// Initialize .agent-of-empires/config.toml in a repository
     Init(InitArgs),
 
-    /// Configure the default Structured view in one run: the bundled aoe-agent
-    /// adapter, structured view as the new-session default, and the Otari steps
-    /// when no provider key is present. Never overwrites a value you set.
+    /// Configure the default Structured view in one run: Pi through the
+    /// `pi-acp` adapter, structured view as the new-session default. Never
+    /// overwrites a value you set.
     Setup(SetupArgs),
 
     /// List all sessions
@@ -225,7 +229,7 @@ pub enum Commands {
         command: SettingsCommands,
     },
 
-    /// Export and apply the CityHall config bundle (settings, projects, MCP servers)
+    /// Export and apply the CityHall config bundle (settings, projects, MCP servers, plugins)
     Cityhall {
         #[command(subcommand)]
         command: CityHallCommands,
@@ -260,8 +264,8 @@ pub enum Commands {
     /// builds that embed it
     Serve(ServeArgs),
 
-    /// Control the background aoe daemon; each verb is the matching `aoe serve`
-    /// flag (`--daemon`, `--stop`, `--status`, `--restart`)
+    /// Control the background aoe daemon; `start` is `aoe serve --no-open`, the
+    /// other verbs are its `--stop`, `--status` and `--restart` flags
     Daemon {
         #[command(subcommand)]
         command: DaemonCommands,
@@ -313,7 +317,8 @@ pub enum Commands {
 
 #[derive(Subcommand, Clone, Copy)]
 pub enum DaemonCommands {
-    /// Start the daemon in the background (`aoe serve --daemon`)
+    /// Start the daemon in the background without opening a browser (`aoe serve --no-open`);
+    /// a service manager or container init that owns this process keeps it in the foreground
     Start,
     /// Stop the running daemon (`aoe serve --stop`)
     Stop,
@@ -330,13 +335,14 @@ impl Commands {
         let Commands::Daemon { command } = self else {
             return self;
         };
-        let flag = match command {
-            DaemonCommands::Start => "--daemon",
-            DaemonCommands::Stop => "--stop",
-            DaemonCommands::Status => "--status",
-            DaemonCommands::Restart => "--restart",
+        let argv: &[&str] = match command {
+            // A service-style start, like the deprecated `--daemon`: no browser tab.
+            DaemonCommands::Start => &["serve", "--no-open"],
+            DaemonCommands::Stop => &["serve", "--stop"],
+            DaemonCommands::Status => &["serve", "--status"],
+            DaemonCommands::Restart => &["serve", "--restart"],
         };
-        let args = ServeCli::parse_from(["serve", flag]).args;
+        let args = ServeCli::parse_from(argv).args;
         Commands::Serve(args)
     }
 }
@@ -346,46 +352,6 @@ struct ServeCli {
     #[command(flatten)]
     args: ServeArgs,
 }
-
-pub const CLI_COMMAND_NAMES: &[&str] = &[
-    "add",
-    "agents",
-    "init",
-    "setup",
-    "list",
-    "ps",
-    "logs",
-    "log_level",
-    "remove",
-    "send",
-    "suggest",
-    "status",
-    "killall",
-    "daemon",
-    "session",
-    "group",
-    "plugin",
-    "profile",
-    "project",
-    "sandbox",
-    "worktree",
-    "tmux",
-    "sounds",
-    "theme",
-    "settings",
-    "cityhall",
-    "telemetry",
-    "mcp",
-    "skill",
-    "hooks",
-    "serve",
-    "url",
-    "acp",
-    "uninstall",
-    "update",
-    "migrate",
-    "completion",
-];
 
 pub fn command_name(command: &Commands) -> Option<&'static str> {
     Some(match command {
@@ -457,121 +423,41 @@ mod tests {
     #[test]
     fn daemon_verbs_resolve_to_the_serve_lifecycle_flags() {
         for (verb, expect) in [
-            ("start", "--daemon"),
-            ("stop", "--stop"),
-            ("status", "--status"),
-            ("restart", "--restart"),
+            ("start", &["aoe", "serve", "--no-open"][..]),
+            ("stop", &["aoe", "serve", "--stop"]),
+            ("status", &["aoe", "serve", "--status"]),
+            ("restart", &["aoe", "serve", "--restart"]),
         ] {
             let alias = Cli::try_parse_from(["aoe", "daemon", verb]).expect("parse");
             let Some(Commands::Serve(got)) = alias.command.map(Commands::resolve_daemon_alias)
             else {
                 panic!("daemon {verb} did not resolve to serve");
             };
-            let Some(Commands::Serve(want)) = Cli::try_parse_from(["aoe", "serve", expect])
-                .expect("parse")
-                .command
+            let Some(Commands::Serve(want)) = Cli::try_parse_from(expect).expect("parse").command
             else {
                 unreachable!()
             };
             assert_eq!(
-                (got.daemon, got.stop, got.status, got.restart),
-                (want.daemon, want.stop, want.status, want.restart),
+                (
+                    got.daemon,
+                    got.foreground,
+                    got.no_open,
+                    got.stop,
+                    got.status,
+                    got.restart
+                ),
+                (
+                    want.daemon,
+                    want.foreground,
+                    want.no_open,
+                    want.stop,
+                    want.status,
+                    want.restart
+                ),
                 "daemon {verb}"
             );
             assert_eq!(got.resolved_port(), want.resolved_port());
             assert_eq!(got.host, want.host);
         }
-    }
-
-    #[test]
-    fn command_name_is_allowlisted_and_identifier_safe() {
-        let cases: &[(&[&str], &str)] = &[
-            (&["aoe", "add", "demo"], "add"),
-            (&["aoe", "agents"], "agents"),
-            (&["aoe", "ls"], "list"), // alias collapses to canonical
-            (&["aoe", "rm", "demo"], "remove"),
-            (&["aoe", "session", "current"], "session"),
-            (&["aoe", "telemetry", "status"], "telemetry"),
-            (&["aoe", "update"], "update"),
-            (&["aoe", "completion", "bash"], "completion"),
-        ];
-        for (argv, expected) in cases {
-            let cli = Cli::try_parse_from(*argv).expect("parse");
-            let name = command_name(cli.command.as_ref().expect("command")).expect("named");
-            assert_eq!(name, *expected, "argv {argv:?}");
-            assert!(
-                CLI_COMMAND_NAMES.contains(&name),
-                "`{name}` missing from CLI_COMMAND_NAMES"
-            );
-            assert!(
-                name.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-                "`{name}` is not an identifier-safe token"
-            );
-        }
-        let cli = Cli::try_parse_from(["aoe", "__extract-session-id"]).expect("parse");
-        assert_eq!(command_name(cli.command.as_ref().expect("command")), None);
-    }
-
-    #[test]
-    fn allowlist_covers_every_visible_subcommand() {
-        use clap::CommandFactory;
-        let visible: Vec<String> = Cli::command()
-            .get_subcommands()
-            .filter(|s| !s.is_hide_set())
-            .map(|s| s.get_name().replace('-', "_"))
-            .collect();
-        assert!(!visible.is_empty(), "expected visible subcommands");
-        for name in &visible {
-            assert!(
-                CLI_COMMAND_NAMES.contains(&name.as_str()),
-                "visible subcommand `{name}` is missing from CLI_COMMAND_NAMES; \
-                 it would be silently dropped from cli_usage telemetry"
-            );
-        }
-    }
-
-    #[test]
-    fn restart_tool_and_switch_account_parse() {
-        let Commands::Session {
-            command: crate::cli::session::SessionCommands::Restart(args),
-        } = Cli::try_parse_from([
-            "aoe",
-            "session",
-            "restart",
-            "demo",
-            "--tool",
-            "claude-b",
-            "--to-profile",
-            "work",
-        ])
-        .expect("parse")
-        .command
-        .expect("command")
-        else {
-            panic!("not a session restart");
-        };
-        assert_eq!(args.identifier.as_deref(), Some("demo"));
-        assert_eq!(args.tool.as_deref(), Some("claude-b"));
-        assert_eq!(args.to_profile.as_deref(), Some("work"));
-
-        for argv in [
-            ["aoe", "session", "restart", "--all", "--tool", "claude-b"],
-            ["aoe", "session", "restart", "--tool", "claude-b", "--all"],
-        ] {
-            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
-        }
-
-        let Commands::Acp {
-            command: crate::cli::acp::AcpCommands::SwitchAccount { session, tool },
-        } = Cli::try_parse_from(["aoe", "acp", "switch-account", "abc123", "claude-b"])
-            .expect("parse")
-            .command
-            .expect("command")
-        else {
-            panic!("not a switch-account");
-        };
-        assert_eq!((session.as_str(), tool.as_str()), ("abc123", "claude-b"));
-        assert!(Cli::try_parse_from(["aoe", "acp", "switch-account", "abc123"]).is_err());
     }
 }

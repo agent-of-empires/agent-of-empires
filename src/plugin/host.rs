@@ -17,19 +17,21 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::time::Instant as RequestInstant;
 
 use crate::plugin::host_api::{dispatch, HostApiState, PluginRpcContext, CAP_SESSION_READ};
 use crate::plugin::launch::{resolve_launch, OsLaunchResolver};
 use crate::plugin::protocol::{self, codes, RpcResponse};
 use crate::plugin::registry::PluginRegistry;
 use crate::plugin::sandbox::{NoSandbox, SandboxBackend};
+use crate::plugin::session_rpc::{self, SessionRpc};
 use crate::plugin::worker_logs;
 use crate::plugin::worker_requests::{
-    CallTicket, PendingRequests, WorkerInput, WorkerRef, WorkerRequestError,
+    ActiveRequest, CallTicket, PendingRequests, WorkerInput, WorkerRef, WorkerRequestError,
 };
 use crate::process::worker;
-use crate::server::push::StatusChange;
 use crate::session::lifecycle::LifecycleChange;
+use crate::session::status_change::StatusChange;
 
 const EVENT_RETENTION_PER_TOPIC: usize = 10_000;
 const MAX_WORKERS: usize = 32;
@@ -64,14 +66,34 @@ impl Drop for LaneProbe {
 }
 /// Worker requests served at once per worker; the rest queue without pausing reads.
 const MAX_INFLIGHT_WORKER_RPCS: usize = 32;
+
+enum RequestAdmission<F> {
+    WaitUntil(RequestInstant),
+    Active(F),
+}
+
+fn active_worker_registry(
+    worker: WorkerRef<'_>,
+) -> Option<std::sync::RwLockReadGuard<'static, Option<Arc<PluginRegistry>>>> {
+    let registry = super::REGISTRY
+        .read()
+        .unwrap_or_else(|error| error.into_inner());
+    let active = registry
+        .as_ref()
+        .and_then(|registry| registry.get(worker.plugin_id))
+        .is_some_and(|plugin| plugin.active() && plugin.manifest_hash == worker.manifest_hash);
+    active.then_some(registry)
+}
 type WorkerCall<'a> = Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
-// Unit tests reap `sleep` workers that ignore SIGTERM; don't wait out the grace.
-const REAP_GRACE: Duration = if cfg!(test) {
-    Duration::from_millis(50)
-} else {
-    Duration::from_secs(2)
-};
+/// Tests reap `sleep` workers that ignore SIGTERM, so they don't wait out the grace.
+fn reap_grace() -> Duration {
+    if crate::test_mode::on() {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(2)
+    }
+}
 
 /// First manifest schema version whose workers receive `session.status.changed`.
 const SESSION_STATUS_API_VERSION: u32 = 14;
@@ -154,18 +176,27 @@ fn session_lifecycle_changed_params(change: &LifecycleChange) -> Value {
     params
 }
 
-fn session_status_changed_params(change: &StatusChange) -> Value {
-    serde_json::json!({
+fn session_status_changed_params(
+    change: &StatusChange,
+    error: Option<crate::acp::control_cache::StartError>,
+) -> Value {
+    let mut params = serde_json::json!({
         "session_id": change.instance_id,
         "title": change.instance_title,
         "from": change.old.wire_str(),
         "to": change.new.wire_str(),
         "at": change.at.to_rfc3339(),
-    })
+    });
+    if let Some(error) = error {
+        params["error"] = serde_json::json!(error);
+    }
+    params
 }
 
 /// The plugin worker host, owned by the daemon for its lifetime.
 pub struct PluginHost {
+    /// Tells this host's workers from those of another Daemon start.
+    id: uuid::Uuid,
     api: Arc<HostApiState>,
     sandbox: Arc<dyn SandboxBackend>,
     workers_dir: PathBuf,
@@ -173,8 +204,8 @@ pub struct PluginHost {
     /// Worker concurrency cap: [`MAX_WORKERS`] outside tests.
     max_workers: usize,
     /// Missing when the automation ledger could not open or in reduced tests.
-    session_rpc: Option<Arc<crate::plugin::session_api::SessionRpcDeps>>,
-    work: Arc<crate::server::runtime::RuntimeWork>,
+    session_rpc: Option<Arc<dyn SessionRpc>>,
+    work: Arc<crate::runtime_work::RuntimeWork>,
     pending: Arc<PendingRequests>,
 }
 
@@ -182,22 +213,24 @@ impl PluginHost {
     /// Build a host bound to `app_dir` (where the worker logs and the plugin
     /// event-bus database live) and `profile` (whose session storage the host
     /// API reads and writes). The only v1 sandbox backend is [`NoSandbox`].
-    pub(crate) fn new(
+    pub fn new(
         app_dir: &std::path::Path,
         profile: &str,
-        session_rpc: Option<Arc<crate::plugin::session_api::SessionRpcDeps>>,
-        work: Arc<crate::server::runtime::RuntimeWork>,
+        session_rpc: Option<Arc<dyn SessionRpc>>,
+        work: Arc<crate::runtime_work::RuntimeWork>,
     ) -> Result<Arc<Self>> {
         let workers_dir = app_dir.join("plugin-workers");
         worker::ensure_dir(&workers_dir)
             .with_context(|| format!("prepare {}", workers_dir.display()))?;
         worker_logs::prune_legacy(&workers_dir);
-        let api = HostApiState::open(
+        let mut api = HostApiState::open(
             &app_dir.join(crate::plugin::host_api::EVENTS_DB),
             profile,
             EVENT_RETENTION_PER_TOPIC,
         )?;
+        api.start_errors = session_rpc.as_ref().map(|rpc| rpc.start_errors());
         Ok(Arc::new(Self {
+            id: uuid::Uuid::new_v4(),
             api: Arc::new(api),
             sandbox: Arc::new(NoSandbox),
             workers_dir,
@@ -213,36 +246,48 @@ impl PluginHost {
         }))
     }
 
+    /// Installs the server's handler for the suggestions consumer RPCs.
+    pub fn set_suggestions_rpc(
+        &self,
+        rpc: std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>,
+    ) {
+        self.api.set_suggestions_rpc(rpc);
+    }
+
     /// Wakes [`Self::wait_suggestions_published`]; for publishes that bypass a worker.
-    pub(crate) fn notify_suggestions_published(&self) {
+    pub fn notify_suggestions_published(&self) {
         self.api.notify_published();
     }
 
     /// Resolves after a publish since the last wait, or at once if one is already pending.
-    pub(crate) async fn wait_suggestions_published(&self) {
+    pub async fn wait_suggestions_published(&self) {
         self.api.wait_published().await;
     }
 
     /// Wakes the sweep for the criterion whose switch was just turned on.
-    pub(crate) fn wake_auto_start(&self, provider_id: String, criterion: String) {
+    pub fn wake_auto_start(&self, provider_id: String, criterion: String) {
         self.api.wake_auto_start(provider_id, criterion);
     }
 
     /// One wake per switch turned on; see [`Self::wake_auto_start`].
-    pub(crate) fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+    pub fn auto_start_wakes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
         self.api.auto_start_wakes()
     }
 
+    /// The phone notifications workers ask for.
+    pub fn phone_pushes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::plugin::phone_push::PhonePush> {
+        self.api.phone_pushes()
+    }
+
     /// The profile workers publish suggestions under; takes no lock.
-    pub(crate) fn suggestions_profile(&self) -> String {
+    pub fn suggestions_profile(&self) -> String {
         self.api.suggestions_profile()
     }
 
     /// Run `f` on the suggestions store, keyed by the profile workers publish under.
-    pub(crate) fn with_suggestions_db<T>(
-        &self,
-        f: impl FnOnce(&rusqlite::Connection, &str) -> T,
-    ) -> T {
+    pub fn with_suggestions_db<T>(&self, f: impl FnOnce(&rusqlite::Connection, &str) -> T) -> T {
         self.api.with_suggestions_db(f)
     }
 
@@ -309,7 +354,7 @@ impl PluginHost {
     }
 
     /// Providers with a refresh in flight.
-    pub(crate) fn refreshing_suggestions(&self) -> std::collections::HashSet<String> {
+    pub fn refreshing_suggestions(&self) -> std::collections::HashSet<String> {
         self.api.refreshing_providers()
     }
 
@@ -370,6 +415,24 @@ impl PluginHost {
     /// synchronously off the in-memory store; never awaits a worker.
     pub fn ui_snapshot(&self) -> crate::plugin::ui_state::UiSnapshot {
         self.api.ui_snapshot()
+    }
+
+    /// Plugins whose worker used up its restarts.
+    pub async fn crashed_workers(&self) -> HashSet<String> {
+        self.state.lock().await.crashed.clone()
+    }
+
+    /// The worker of each active plugin of `registry` that can be asked now, by plugin id. Every start
+    /// has another name. A worker launched from another manifest is asked nothing, so it has none.
+    pub async fn worker_names(&self, registry: &PluginRegistry) -> HashMap<String, String> {
+        let table = self.state.lock().await;
+        let name = |plugin: &super::registry::LoadedPlugin| {
+            let worker = table.running.get(plugin.id())?;
+            let generation = worker.ui_generation?;
+            (worker.manifest_hash == plugin.manifest_hash)
+                .then(|| (plugin.id().to_owned(), format!("{}.{generation}", self.id)))
+        };
+        registry.active().filter_map(name).collect()
     }
 
     /// The UI mutation counter for one `(plugin, session)` scope. The action
@@ -445,31 +508,85 @@ impl PluginHost {
         start_wait: Duration,
         timeout: Duration,
     ) -> Result<Value, WorkerRequestError> {
+        let now = RequestInstant::now();
+        self.request_worker_until(
+            ticket,
+            worker,
+            method,
+            params,
+            RequestAdmission::<std::future::Ready<Result<(), WorkerRequestError>>>::WaitUntil(
+                now + start_wait.min(timeout),
+            ),
+            now + timeout,
+        )
+        .await
+    }
+
+    /// Call a reachable worker. Hold validated context through enqueue, never through its reply.
+    pub async fn request_active_worker<G>(
+        &self,
+        worker: WorkerRef<'_>,
+        method: &str,
+        params: Value,
+        deadline: RequestInstant,
+        context: impl Future<Output = Result<G, WorkerRequestError>>,
+    ) -> Result<Value, WorkerRequestError> {
+        let ticket = CallTicket::new(self.pending.next_id());
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                if ticket.queued_to().is_some() {
+                    Err(WorkerRequestError::Timeout)
+                } else {
+                    Err(WorkerRequestError::AdmissionTimeout)
+                }
+            },
+            result = self.request_worker_until(
+                &ticket, worker, method, params, RequestAdmission::Active(context), deadline,
+            ) => result,
+        }
+    }
+
+    async fn request_worker_until<G, F: Future<Output = Result<G, WorkerRequestError>>>(
+        &self,
+        ticket: &CallTicket,
+        worker: WorkerRef<'_>,
+        method: &str,
+        params: Value,
+        admission: RequestAdmission<F>,
+        deadline: RequestInstant,
+    ) -> Result<Value, WorkerRequestError> {
         let id = ticket.id();
         let plugin_id = worker.plugin_id;
-        let deadline = Instant::now() + timeout;
-        let start_deadline = Instant::now() + start_wait.min(timeout);
+        let require_active = matches!(admission, RequestAdmission::Active(_));
         let (generation, inbound, permits) = loop {
-            let found = {
+            let wait_until = {
                 let table = self.state.lock().await;
-                table.running.get(plugin_id).and_then(|w| {
-                    w.inbound.clone().map(|tx| {
-                        (
-                            w.manifest_hash == worker.manifest_hash,
-                            w.supervisor_id,
-                            tx,
-                            w.request_permits.clone(),
-                        )
-                    })
-                })
+                let slot = table.running.get(plugin_id);
+                if let Some((w, tx)) =
+                    slot.and_then(|worker| worker.inbound.as_ref().map(|tx| (worker, tx)))
+                {
+                    if w.manifest_hash != worker.manifest_hash {
+                        return Err(WorkerRequestError::Superseded);
+                    }
+                    break (w.supervisor_id, tx.clone(), w.request_permits.clone());
+                }
+                match &admission {
+                    RequestAdmission::WaitUntil(start_deadline) => *start_deadline,
+                    RequestAdmission::Active(_) if slot.is_some() => {
+                        if active_worker_registry(worker).is_none() {
+                            return Err(WorkerRequestError::Superseded);
+                        }
+                        deadline
+                    }
+                    RequestAdmission::Active(_) => return Err(WorkerRequestError::NoWorker),
+                }
             };
-            let remaining = start_deadline.saturating_duration_since(Instant::now());
-            match found {
-                Some((false, ..)) => return Err(WorkerRequestError::Superseded),
-                Some((true, generation, inbound, permits)) => break (generation, inbound, permits),
-                None if remaining.is_zero() => return Err(WorkerRequestError::NoWorker),
-                None => tokio::time::sleep(remaining.min(Duration::from_millis(50))).await,
+            let remaining = wait_until.saturating_duration_since(RequestInstant::now());
+            if remaining.is_zero() {
+                return Err(WorkerRequestError::NoWorker);
             }
+            tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
         };
         let permit = permits
             .try_acquire_owned()
@@ -488,9 +605,31 @@ impl PluginHost {
             id: id.to_string(),
             line,
             permit,
+            deadline,
+            active: require_active.then(|| ActiveRequest {
+                plugin_id: plugin_id.to_owned(),
+                manifest_hash: worker.manifest_hash.to_owned(),
+                generation,
+            }),
         };
         let queued = {
+            let _context = match admission {
+                RequestAdmission::Active(context) => Some(context.await?),
+                RequestAdmission::WaitUntil(_) => None,
+            };
             let table = self.state.lock().await;
+            let _registry = if require_active {
+                Some(active_worker_registry(worker).ok_or(WorkerRequestError::Superseded)?)
+            } else {
+                None
+            };
+            if RequestInstant::now() >= deadline {
+                return Err(if require_active {
+                    WorkerRequestError::AdmissionTimeout
+                } else {
+                    WorkerRequestError::Timeout
+                });
+            }
             table.running.get(plugin_id).is_some_and(|w| {
                 w.inbound.as_ref().is_some_and(|tx| {
                     tx.same_channel(&inbound)
@@ -504,17 +643,12 @@ impl PluginHost {
             return Err(WorkerRequestError::WorkerGone);
         }
         ticket.set_queued_to(inbound);
-        match tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(e))) => Err(e),
             Ok(Err(_)) => Err(WorkerRequestError::WorkerGone),
             Err(_) => Err(WorkerRequestError::Timeout),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn settings_revision_for_test(&self) -> u64 {
-        self.api.settings_revision()
     }
 
     /// Emit `plugin.settings.changed` to each plugin whose settings a write
@@ -559,7 +693,10 @@ impl PluginHost {
     pub async fn emit_session_status_changed(&self, change: &StatusChange) {
         self.push_session_event(
             "session.status.changed",
-            session_status_changed_params(change),
+            session_status_changed_params(
+                change,
+                self.api.start_error(&change.instance_id, change.new),
+            ),
             &change.effective_profile,
             false,
         )
@@ -753,6 +890,7 @@ impl PluginHost {
         for id in uninstalled {
             self.settle_owed_cleanup(&id, true).await;
         }
+        let _ = tokio::task::spawn_blocking(super::page_terminal::stop_undeclared).await;
     }
 
     /// Clear what a plugin gone from the registry published. Runs after its
@@ -904,39 +1042,25 @@ impl PluginHost {
     }
 
     /// Abort each supervisor, retire its UI generation, and reap its group.
-    /// Reaps in parallel and off the table lock; each escalating reap awaits up
-    /// to [`REAP_GRACE`] before SIGKILL, so join_all bounds the whole thing to
-    /// one grace period. Aborting the task, and waiting for it to stop, keeps it
-    /// from respawning or signalling the worker we are about to reap.
+    /// Reaps in parallel and off the table lock; each ends once its group is gone,
+    /// so join_all costs at most one [`reap_grace`]. Aborting the task, and waiting
+    /// for it to stop, keeps it from respawning or signalling the worker we are
+    /// about to reap.
     async fn teardown_workers(&self, workers: Vec<(String, RunningWorker)>) {
-        let session_service = self
-            .session_rpc
-            .as_ref()
-            .map(|deps| deps.session_service.clone());
-        futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| {
-            let session_service = session_service.clone();
-            async move {
-                w.task.abort();
-                let _ = w.task.await;
-                self.pending.fail_worker(&plugin_id, w.supervisor_id);
-                if let Some(generation) = w.ui_generation {
-                    self.api.clear_ui(&plugin_id, generation);
-                }
-                if w.pid != 0 {
-                    worker::reap_group_escalating(w.pid, REAP_GRACE).await;
-                }
-                // The worker is gone, so no session it was reviving will ever report a real
-                // status again; apply_status_intent has nothing left to clear this on.
-                if let Some(session_service) = session_service {
-                    let mut instances = session_service.instances.write().await;
-                    for inst in instances.iter_mut() {
-                        if inst.created_by_plugin.as_deref() == Some(plugin_id.as_str()) {
-                            inst.plugin_revival_pending = false;
-                        }
-                    }
-                }
-                tracing::debug!(target: "plugin.host", plugin = %plugin_id, "stopped plugin worker");
+        futures_util::future::join_all(workers.into_iter().map(|(plugin_id, w)| async move {
+            w.task.abort();
+            let _ = w.task.await;
+            self.pending.fail_worker(&plugin_id, w.supervisor_id);
+            if let Some(generation) = w.ui_generation {
+                self.api.clear_ui(&plugin_id, generation);
             }
+            if w.pid != 0 {
+                worker::reap_group_escalating(w.pid, reap_grace()).await;
+            }
+            if let Some(rpc) = &self.session_rpc {
+                rpc.worker_stopped(&plugin_id).await;
+            }
+            tracing::debug!(target: "plugin.host", plugin = %plugin_id, "stopped plugin worker");
         }))
         .await;
     }
@@ -1038,6 +1162,14 @@ impl PluginHost {
     /// registry each spawn so an enable/disable/regrant between restarts is
     /// honored.
     async fn spawn_once(&self, plugin_id: &str, supervisor_id: u64) -> Result<()> {
+        let external = crate::plugin::registry()
+            .get(plugin_id)
+            .is_some_and(|p| !p.builtin() && p.active());
+        if external {
+            let id = plugin_id.to_string();
+            tokio::task::spawn_blocking(move || crate::plugin::run_files::check_approved(&id))
+                .await??;
+        }
         let registry = crate::plugin::registry();
         let plugin = registry
             .get(plugin_id)
@@ -1107,6 +1239,7 @@ impl PluginHost {
                 Ok(())
             });
         }
+        crate::process::close_descriptors_on_exec(cmd.as_std_mut());
 
         if !plugin.builtin() {
             if let Err(error) = super::install::check_recovery_evidence() {
@@ -1189,7 +1322,7 @@ impl PluginHost {
             writer.abort();
             self.api.clear_ui(plugin_id, ui_generation);
             if pid != 0 {
-                worker::reap_group_escalating(pid, REAP_GRACE).await;
+                worker::reap_group_escalating(pid, reap_grace()).await;
             }
             let _ = child.wait().await;
             anyhow::bail!("plugin {plugin_id} worker slot was torn down before registration");
@@ -1240,14 +1373,16 @@ impl PluginHost {
         self.pending.fail_worker(plugin_id, supervisor_id);
         writer.abort();
 
-        // The loop returned: the worker closed its stdout (exited or crashed).
-        // Drop this generation's UI state (a respawn repopulates it); guarded by
-        // the generation so it never wipes a newer worker's state. Then reap the
-        // whole group so no forked helper is left behind, and let the caller
-        // decide whether to respawn.
+        // The worker closed its stdout (exited or crashed). Drop this generation's
+        // UI state, sparing a newer worker's. Then reap the group and pause, so a
+        // crashing worker is not respawned at once. Both come before the wait, as
+        // the unreaped child keeps its pid reserved.
         self.api.clear_ui(plugin_id, ui_generation);
         if pid != 0 {
-            worker::reap_group_escalating(pid, REAP_GRACE).await;
+            tokio::join!(
+                worker::reap_group_escalating(pid, reap_grace()),
+                tokio::time::sleep(reap_grace()),
+            );
         }
         let uptime_s = started.elapsed().as_secs();
         match child.wait().await {
@@ -1317,10 +1452,22 @@ async fn write_stdin(
             biased;
             Some(input) = inbound_rx.recv() => match input {
                 WorkerInput::Reliable(line) => line,
-                WorkerInput::Request { id, line, permit } => {
+                WorkerInput::Request { id, line, permit, deadline, active } => {
                     drop(permit);
-                    if !pending.is_registered(&id) {
+                    if RequestInstant::now() >= deadline || !pending.is_registered(&id) {
                         continue;
+                    }
+                    if let Some(active) = active {
+                        let worker = WorkerRef { plugin_id: &active.plugin_id, manifest_hash: &active.manifest_hash };
+                        let Some(_registry) = active_worker_registry(worker) else {
+                            pending.resolve(worker.plugin_id, active.generation, protocol::WorkerReply {
+                                id, outcome: Err(WorkerRequestError::Superseded),
+                            });
+                            continue;
+                        };
+                        if RequestInstant::now() >= deadline || !pending.is_registered(&id) {
+                            continue;
+                        }
                     }
                     line
                 }
@@ -1355,8 +1502,8 @@ async fn serve_connection(
     ctx: &Arc<PluginRpcContext>,
     stdout: tokio::process::ChildStdout,
     stdin: mpsc::UnboundedSender<WorkerInput>,
-    session_rpc: Option<&Arc<crate::plugin::session_api::SessionRpcDeps>>,
-    work: &crate::server::runtime::RuntimeWork,
+    session_rpc: Option<&Arc<dyn SessionRpc>>,
+    work: &crate::runtime_work::RuntimeWork,
     requests: HostRequests<'_>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -1470,21 +1617,26 @@ async fn serve_connection(
 
         let invocation_api = api.clone();
         let invocation_ctx = ctx.clone();
-        let invocation_deps = session_rpc.cloned();
+        let invocation_rpc = session_rpc.cloned();
         let plugin_id = ctx.plugin_id.clone();
         let params = request.params;
         let method_log = method.clone();
         let request_id = request.id;
-        let concurrent = crate::plugin::session_api::handles(&method) || {
-            #[cfg(test)]
-            {
-                method == TEST_HOLD_METHOD
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        };
+        let confirm = method == aoe_plugin_api::MCP_CONFIRM_METHOD;
+        let held = (requests.pending.clone(), requests.generation);
+        let concurrent = confirm
+            || session_rpc::handles(&method)
+            || crate::plugin::suggestions_rpc::handles(&method)
+            || {
+                #[cfg(test)]
+                {
+                    method == TEST_HOLD_METHOD
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
         let queue = if concurrent {
             &mut backlog
         } else {
@@ -1498,24 +1650,45 @@ async fn serve_connection(
                     TEST_HOLD.acquire().await.unwrap().forget();
                     return Ok(serde_json::json!({ "held": true }));
                 }
-                if crate::plugin::session_api::handles(&method) {
-                    match invocation_deps {
-                        Some(deps) => {
-                            crate::plugin::session_api::dispatch(
-                                &deps,
-                                &invocation_ctx,
-                                &method,
-                                &params,
-                            )
-                            .await
+                if confirm {
+                    invocation_ctx.require(aoe_plugin_api::MCP_CONFIRM_CAPABILITY)?;
+                    let rpc = invocation_rpc.as_ref().ok_or_else(|| {
+                        crate::plugin::host_api::DispatchError::with_kind(
+                            codes::SERVICE_UNAVAILABLE,
+                            "service_unavailable",
+                            "the daemon has no user to ask",
+                        )
+                    })?;
+                    let (pending, generation) = held;
+                    let plugin = invocation_ctx.plugin_id.clone();
+                    let held = |id: &str| pending.held_by(id, &plugin, generation);
+                    return rpc.ask_user().confirm(&plugin, &held, &params).await;
+                }
+                if crate::plugin::suggestions_rpc::handles(&method) {
+                    match invocation_api.suggestions_rpc() {
+                        Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
+                        None => {
+                            let unavailable = crate::plugin::host_api::DispatchError::with_kind(
+                                codes::SERVICE_UNAVAILABLE,
+                                "service_unavailable",
+                                "suggestions service is not available in this host",
+                            );
+                            match crate::plugin::suggestions_rpc::required_capability(&method) {
+                                Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
+                                None => Err(unavailable),
+                            }
                         }
+                    }
+                } else if session_rpc::handles(&method) {
+                    match invocation_rpc {
+                        Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
                         None => {
                             let unavailable = crate::plugin::host_api::DispatchError::with_kind(
                                 codes::SERVICE_UNAVAILABLE,
                                 "service_unavailable",
                                 "session service is not available in this host",
                             );
-                            match crate::plugin::session_api::required_capability(&method) {
+                            match session_rpc::required_capability(&method) {
                                 Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
                                 None => Err(unavailable),
                             }
@@ -1543,14 +1716,14 @@ async fn serve_connection(
             let outcome = work.run("plugin.rpc", invocation).await;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
-                Err(crate::server::runtime::RuntimeWorkError::ShuttingDown) => {
+                Err(crate::runtime_work::RuntimeWorkError::ShuttingDown) => {
                     Err(crate::plugin::host_api::DispatchError::with_kind(
                         codes::SERVICE_UNAVAILABLE,
                         "service_unavailable",
                         "daemon is shutting down",
                     ))
                 }
-                Err(crate::server::runtime::RuntimeWorkError::Interrupted) => Err(
+                Err(crate::runtime_work::RuntimeWorkError::Interrupted) => Err(
                     crate::plugin::host_api::DispatchError::internal("host dispatch task failed"),
                 ),
             };
@@ -1576,11 +1749,11 @@ async fn serve_connection(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl PluginHost {
     /// Registers a fake worker and returns the receiver of its session-event queue. `None` models a
     /// plugin that did not opt in, so the receiver never gets a line.
-    pub(crate) async fn register_test_worker(
+    pub async fn register_test_worker(
         &self,
         plugin_id: &str,
         event_capacity: Option<usize>,
@@ -1590,7 +1763,7 @@ impl PluginHost {
     }
 
     /// [`Self::register_test_worker`] for a worker that also opted into lifecycle events.
-    pub(crate) async fn register_lifecycle_test_worker(
+    pub async fn register_lifecycle_test_worker(
         &self,
         plugin_id: &str,
         event_capacity: usize,
@@ -1629,7 +1802,7 @@ impl PluginHost {
     }
 
     /// Publishes session-scoped UI entries as the plugin's live worker would.
-    pub(crate) fn set_test_ui_entries(
+    pub fn set_test_ui_entries(
         &self,
         plugin_id: &str,
         session_id: &str,
@@ -1640,7 +1813,7 @@ impl PluginHost {
     }
 
     /// Answers the host request in `frame` as the worker registered for `plugin_id` would.
-    pub(crate) async fn answer_test_request(
+    pub async fn answer_test_request(
         &self,
         plugin_id: &str,
         frame: &str,
@@ -1660,7 +1833,7 @@ impl PluginHost {
 
     /// Registers a fake worker launched from `manifest_hash` and returns what the host writes
     /// to its stdin.
-    pub(crate) async fn register_test_inbound(
+    pub async fn register_test_inbound(
         &self,
         plugin_id: &str,
         manifest_hash: &str,
@@ -1689,6 +1862,7 @@ impl PluginHost {
     }
 
     /// A worker that records every line the host writes to its stdin.
+    #[cfg(test)]
     pub(crate) async fn register_inbound_test_worker(
         &self,
         plugin_id: &str,
@@ -1718,6 +1892,7 @@ impl PluginHost {
 
     /// Publishes a new stdin channel for `plugin_id` under the same supervisor, as an automatic
     /// restart does.
+    #[cfg(test)]
     pub(crate) async fn replace_test_inbound(
         &self,
         plugin_id: &str,
@@ -1731,12 +1906,14 @@ impl PluginHost {
     }
 
     /// Status events dropped for `plugin_id` since it last accepted one.
+    #[cfg(test)]
     pub(crate) async fn dropped_events(&self, plugin_id: &str) -> Option<u64> {
         let table = self.state.lock().await;
         table.running.get(plugin_id).map(|w| w.dropped_events)
     }
 
     /// Whether `plugin_id` opted into status events.
+    #[cfg(test)]
     pub(crate) async fn has_event_queue(&self, plugin_id: &str) -> bool {
         let table = self.state.lock().await;
         table
@@ -1750,8 +1927,8 @@ impl PluginHost {
 mod tests {
     use super::*;
     use crate::plugin::host_api::PluginRpcContext;
-    use crate::server::push::StatusChange;
     use crate::session::lifecycle::LifecycleKind;
+    use crate::session::status_change::StatusChange;
     use crate::session::Status;
     use serde_json::json;
 
@@ -1763,7 +1940,9 @@ mod tests {
             old,
             new,
             at: crate::time::Timestamp::parse_rfc3339("2026-10-03T12:00:00Z").unwrap(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
+            boot_seed: false,
         }
     }
 
@@ -1905,7 +2084,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
 
@@ -1924,7 +2103,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut lifecycle = host
@@ -1957,7 +2136,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut worker = host.register_inbound_test_worker("acme.github").await;
@@ -2006,7 +2185,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut stuck = host.register_lifecycle_test_worker("acme.stuck", 2).await;
@@ -2054,7 +2233,7 @@ mod tests {
         ];
         for (old, new, from, to) in cases {
             assert_eq!(
-                session_status_changed_params(&status_change(old, new)),
+                session_status_changed_params(&status_change(old, new), None),
                 json!({
                     "session_id": "sess-1",
                     "title": "My session",
@@ -2064,6 +2243,18 @@ mod tests {
                 })
             );
         }
+        let error = crate::acp::control_cache::StartError {
+            kind: "incompatible_agent_version".into(),
+            message: "too old".into(),
+            hint: Some("npm i -g x".into()),
+        };
+        assert_eq!(
+            session_status_changed_params(
+                &status_change(Status::Starting, Status::Error),
+                Some(error)
+            )["error"],
+            json!({ "kind": "incompatible_agent_version", "message": "too old", "hint": "npm i -g x" })
+        );
     }
 
     #[tokio::test]
@@ -2073,7 +2264,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut worker = host.register_test_worker("acme.flagged", Some(8)).await;
@@ -2100,7 +2291,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         // A worker that never drains stdin: nothing reads the queue until the asserts.
@@ -2135,7 +2326,7 @@ mod tests {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut flagged = host.register_test_worker("acme.flagged", Some(8)).await;
@@ -2259,7 +2450,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"session.meta.set
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
 
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2343,7 +2534,7 @@ rl.on('line', (line) => {
         ))
         .unwrap();
 
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2423,7 +2614,7 @@ rl.on('line', (line) => {
                 + "\n",
         ))
         .unwrap();
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2487,7 +2678,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
             let stdout = child.stdout.take().unwrap();
             // The line and EOF are both in the pipe before the host reads, so the loop sees them together.
             let _ = child.wait().await;
-            let work = crate::server::runtime::RuntimeWork::default();
+            let work = crate::runtime_work::RuntimeWork::default();
             serve_connection(
                 &api,
                 &ctx,
@@ -2546,7 +2737,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
         if wait_for_exit_first {
             let _ = child.wait().await;
         }
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         serve_connection(
             &api,
             &ctx,
@@ -2636,7 +2827,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"test.hold",param
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (_id, rx) = pending.register(&ctx.plugin_id, 1);
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         let serve = serve_connection(
             &api,
             &ctx,
@@ -2764,7 +2955,7 @@ rl.on('line', (line) => {
             json!({"jsonrpc":"2.0","id":id,"method":"mcp.rewrite","params":{}}).to_string() + "\n",
         ))
         .unwrap();
-        let work = crate::server::runtime::RuntimeWork::default();
+        let work = crate::runtime_work::RuntimeWork::default();
         let serve = serve_connection(
             &api,
             &ctx,
@@ -2807,7 +2998,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut stdin = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -2839,7 +3030,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut stdin = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -2884,7 +3075,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let started = Instant::now();
@@ -2914,7 +3105,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let id = host.next_request_id();
@@ -2945,7 +3136,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut first = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -3005,7 +3196,7 @@ rl.on('line', (line) => {
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         let mut first = host.register_test_inbound("acme.hook", "sha256:v1").await;
@@ -3107,7 +3298,7 @@ rl.on('line', (line) => {
                 &root,
                 "default",
                 None,
-                std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+                std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
             )
             .unwrap();
             for restart in [false, true] {
@@ -3145,7 +3336,7 @@ rl.on('line', (line) => {
             &crate::session::get_app_dir().unwrap(),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3179,7 +3370,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         Arc::get_mut(&mut host).unwrap().max_workers = 1;
@@ -3242,7 +3433,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3281,7 +3472,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3341,7 +3532,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3398,6 +3589,103 @@ rl.on('line', (line) => {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_worker_does_not_inherit_a_descriptor_that_was_open_when_it_started() {
+        use nix::fcntl::{fcntl, FcntlArg};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
+            ("HOME", temp.path().to_path_buf()),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        // Inheritable, as every pipe is for a moment on macOS. The number is one no shell uses.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = fcntl(&null, FcntlArg::F_DUPFD(200)).unwrap();
+        // SAFETY: `fd` is new and owned here only.
+        let _open = unsafe { OwnedFd::from_raw_fd(fd) };
+        let report = temp.path().join("report");
+        let command = [
+            "sh",
+            "-c",
+            r#"if [ -e "/dev/fd/$1" ]; then echo inherited; else echo clean; fi > "$2"; sleep 60"#,
+            "sh",
+            &fd.to_string(),
+            report.to_str().unwrap(),
+        ]
+        .map(|arg| toml::Value::String(arg.into()));
+        install_worker("acme.fds", &toml::Value::Array(command.into()).to_string());
+        let registry = crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &temp.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        host.start(&registry).await;
+        let read = || std::fs::read_to_string(&report).unwrap_or_default();
+        wait_until("the worker's report", || async { read().ends_with('\n') }).await;
+        assert_eq!(read(), "clean\n");
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_that_keeps_exiting_waits_the_grace_after_each_exit() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "acme.flapping";
+        install_worker(id, r#"["true"]"#);
+        let registry = crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &home.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        let started = Instant::now();
+        host.start(&registry).await;
+        wait_until("the host to give up", || async {
+            host.crashed_workers().await.contains(id)
+        })
+        .await;
+        assert!(started.elapsed() >= reap_grace() * MAX_RESPAWNS as u32);
+        host.shutdown().await;
+    }
+
+    /// The registry was loaded while the script was still the approved one.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_edited_since_its_approval_is_not_launched() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "acme.edited";
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("worker.sh"), "exit 0\n").unwrap();
+        install_worker(id, r#"["sh", "worker.sh"]"#);
+        crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &home.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        std::fs::write(dir.join("worker.sh"), ": > ran\n").unwrap();
+        let error = host.spawn_once(id, 0).await.unwrap_err().to_string();
+        assert!(error.contains("not approved as it is"), "{error}");
+        assert!(!dir.join("ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
     async fn request_worker_fails_promptly_when_the_worker_is_torn_down() {
         let temp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
@@ -3413,7 +3701,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3470,7 +3758,7 @@ rl.on('line', (line) => {
             &temp.path().join("host"),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3549,6 +3837,10 @@ variables = []
                                 manifest.as_bytes(),
                             ),
                             capabilities: vec!["runtime.worker".to_string()],
+                            env_policy: None,
+                            run_files: Default::default(),
+                            takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -3563,7 +3855,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3666,7 +3958,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&registry).await;
@@ -3736,7 +4028,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.api.with_suggestions_db(|conn, _| {
@@ -3786,7 +4078,7 @@ variables = []
             &temp.path().join("host"),
             "default",
             None,
-            std::sync::Arc::new(crate::server::runtime::RuntimeWork::default()),
+            std::sync::Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         host.start(&crate::plugin::reload_registry()).await;
@@ -3911,7 +4203,7 @@ variables = []
             tmp.path(),
             "default",
             None,
-            Arc::new(crate::server::runtime::RuntimeWork::default()),
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
         )
         .unwrap();
         (tmp, host)
@@ -3923,6 +4215,144 @@ variables = []
             assert!(Instant::now() < deadline, "frame never queued");
             tokio::task::yield_now().await;
         }
+    }
+
+    fn test_cli_worker() -> crate::plugin::registry::LoadedPlugin {
+        crate::plugin::registry::LoadedPlugin {
+            manifest: aoe_plugin_api::PluginManifest::from_toml_str(
+                "id = \"acme.cli\"\nname = \"CLI\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[commands]]\nid = \"status\"\ncli = \"daemon\"\n",
+            )
+            .unwrap(),
+            enabled: true,
+            granted: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: "sha256:selection".into(),
+        }
+    }
+
+    fn disable_test_cli_worker(mut plugin: crate::plugin::registry::LoadedPlugin) {
+        plugin.enabled = false;
+        *crate::plugin::REGISTRY
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(PluginRegistry::from_test_plugins(vec![plugin])));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stale_cli_selection_does_not_queue_to_a_matching_live_worker() {
+        let (_tmp, host) = queue_test_host();
+        let plugin = test_cli_worker();
+        let mut stdin = host
+            .register_test_inbound(plugin.id(), &plugin.manifest_hash)
+            .await;
+        let _restore = crate::plugin::install_test_registry(vec![plugin.clone()]);
+        let snapshot = crate::plugin::registry();
+        let selected = snapshot.active().find(|p| p.id() == plugin.id()).unwrap();
+        let table = host.state.lock().await;
+        let call = host.request_active_worker(
+            worker_ref(selected.id(), &selected.manifest_hash),
+            "plugin.command.run",
+            json!({"command_id":"status","argv":[]}),
+            RequestInstant::now() + Duration::from_secs(30),
+            std::future::ready(Ok(())),
+        );
+        tokio::pin!(call);
+        assert!(futures_util::poll!(call.as_mut()).is_pending());
+
+        disable_test_cli_worker(plugin);
+        drop(table);
+        tokio::select! {
+            frame = stdin.recv() => panic!("stale selection queued: {frame:?}"),
+            result = &mut call => assert!(matches!(result, Err(WorkerRequestError::Superseded))),
+        }
+        assert!(matches!(
+            stdin.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn writer_refuses_a_cli_request_disabled_after_enqueue() {
+        let (_tmp, host) = queue_test_host();
+        let plugin = test_cli_worker();
+        let stdin = host
+            .register_test_inbound(plugin.id(), &plugin.manifest_hash)
+            .await;
+        let _restore = crate::plugin::install_test_registry(vec![plugin.clone()]);
+        let snapshot = crate::plugin::registry();
+        let selected = snapshot.active().find(|p| p.id() == plugin.id()).unwrap();
+        let call = host.request_active_worker(
+            worker_ref(selected.id(), &selected.manifest_hash),
+            "plugin.command.run",
+            json!({"command_id":"status","argv":[]}),
+            RequestInstant::now() + Duration::from_secs(30),
+            std::future::ready(Ok(())),
+        );
+        tokio::pin!(call);
+        assert!(futures_util::poll!(call.as_mut()).is_pending());
+        assert_eq!(stdin.len(), 1);
+        disable_test_cli_worker(plugin);
+
+        let sender = host.state.lock().await.running[selected.id()]
+            .inbound
+            .clone()
+            .unwrap();
+        sender
+            .send(WorkerInput::Reliable("fence\n".into()))
+            .unwrap();
+        let (writer, reader) = tokio::io::duplex(128);
+        let (_status_tx, status_rx) = mpsc::channel(1);
+        let task = tokio::spawn(write_stdin(writer, stdin, status_rx, host.pending.clone()));
+        assert!(matches!(call.await, Err(WorkerRequestError::Superseded)));
+        let line = BufReader::new(reader).lines().next_line().await.unwrap();
+        assert_eq!(line.as_deref(), Some("fence"));
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_skips_an_expired_request_still_registered_by_its_caller() {
+        let (_tmp, host) = queue_test_host();
+        let stdin = host.register_test_inbound("acme.hook", "sha256:v1").await;
+        let expired = CallTicket::new(host.next_request_id());
+        let live = CallTicket::new(host.next_request_id());
+        let call = |ticket, seconds| {
+            host.request_worker_as(
+                ticket,
+                worker_ref("acme.hook", "sha256:v1"),
+                "plugin.command.run",
+                json!({}),
+                Duration::ZERO,
+                Duration::from_secs(seconds),
+            )
+        };
+        let short = call(&expired, 1);
+        let long = call(&live, 30);
+        tokio::pin!(short, long);
+        assert!(futures_util::poll!(short.as_mut()).is_pending());
+        assert!(futures_util::poll!(long.as_mut()).is_pending());
+        assert_eq!(stdin.len(), 2);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(host.pending.is_registered(expired.id()));
+        let (writer, reader) = tokio::io::duplex(128);
+        let (_status_tx, status_rx) = mpsc::channel(1);
+        let task = tokio::spawn(write_stdin(writer, stdin, status_rx, host.pending.clone()));
+        let mut lines = BufReader::new(reader).lines();
+        let line = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["id"], live.id());
+        assert!(host.pending.is_registered(expired.id()));
+        task.abort();
     }
 
     /// A request whose caller timed out while the worker was not reading never reaches stdin,

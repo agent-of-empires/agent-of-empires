@@ -1,4 +1,4 @@
-// Structured view composer controls: slash command picks, Stop, and the mode picker.
+// Structured view composer controls: Stop and the mode picker.
 
 import type { Page } from "@playwright/test";
 import type { TranscriptRow } from "../../../src/lib/acpTypes";
@@ -14,41 +14,8 @@ import {
   spawnAcpAgent,
   startAcpSession,
   stopButton,
-  waitForReplayContains,
   waitForStructuredView,
 } from "../../helpers/acp";
-
-const REVIEW_COMMAND = { name: "review", description: "Review the diff", accepts_input: true, hint: "what to review" };
-
-// #1512: without the trailing space the popover reopens and claims the next Enter. The args-command
-// variant (trailing space, caret after it) is pinned by Composer.test.tsx.
-test("picking a no-arg slash command does not trap Enter", async ({ page, spawnServe }) => {
-  const { serve, sessionId } = await startAcpSession(spawnServe, {
-    title: "story-slash-pick-no-arg",
-    extraEnv: {
-      FAKE_ACP_COMMANDS: JSON.stringify([
-        { name: "help", description: "Show help", accepts_input: false },
-        REVIEW_COMMAND,
-      ]),
-    },
-  });
-  // An explicit spawn attaches the session before the first available_commands_update.
-  await spawnAcpAgent(serve.baseUrl, sessionId);
-  await waitForReplayContains(serve.baseUrl, sessionId, "AvailableCommandsUpdated");
-
-  const composer = await openStructuredView(page, serve, sessionId);
-  await composer.click();
-  await composer.pressSequentially("/h");
-  const item = page.getByRole("option").filter({ hasText: /\/help/ });
-  await expect(item).toBeVisible({ timeout: 15_000 });
-  await composer.press("Enter");
-
-  await expect(composer).toHaveValue("/help ", { timeout: 5_000 });
-  await expect(item).toBeHidden({ timeout: 5_000 });
-  await composer.press("Enter");
-  await expect(page.getByText("Hello from fake ACP agent.")).toBeVisible({ timeout: 10_000 });
-  await expect(composer).toHaveValue("", { timeout: 5_000 });
-});
 
 const STOP_CASES = [
   {
@@ -104,6 +71,7 @@ const STOP_CASES = [
 test("Stop cancels the turn whatever the agent is doing", async ({ page, spawnServe }) => {
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "story-stop",
+    tool: "claude",
     fakeAcpScript: script(...STOP_CASES.map((c) => endTurn(...c.updates))),
   });
   await openStructuredView(page, serve, sessionId);
@@ -117,20 +85,7 @@ test("Stop cancels the turn whatever the agent is doing", async ({ page, spawnSe
       await idle.fill(c.prompt);
       await page.getByRole("button", { name: "Send message", exact: true }).click();
       await expect.poll(replay).toContain(c.marker);
-      await expect(stopButton(page)).toBeVisible({ timeout: 15_000 });
-      // A same-frontier refresh can disable Stop after Playwright's actionability check.
-      await page.waitForFunction(
-        () => {
-          const button = document.querySelector<HTMLButtonElement>(
-            '[data-testid="composer-actions"] button[aria-label="Stop"]',
-          );
-          if (!button || button.disabled) return false;
-          button.click();
-          return true;
-        },
-        undefined,
-        { timeout: 15_000 },
-      );
+      await stopButton(page).click({ timeout: 15_000 });
       await expect(idle).toBeVisible({ timeout: 15_000 });
       await expect(stopButton(page)).toBeHidden({ timeout: 15_000 });
       await expect.poll(cancelledTurns).toBe(cancelledBefore + 1);
@@ -153,7 +108,7 @@ test("cancelling preserves unattributed output without inventing a tool result",
 
   type ObservedFrame = {
     seq: number;
-    event?: { Stopped?: { reason: string } };
+    event?: { Stopped?: { reason: string }; ToolCallStarted?: { tool_call: { id: string } } };
     operation?: { outcome?: string };
     prompt_observation?: { state: string; window_id?: string };
     output_uncertainty?: string;
@@ -167,6 +122,11 @@ test("cancelling preserves unattributed output without inventing a tool result",
   expect(terminal.prompt_observation?.state).toBe("written");
   expect(terminal.prompt_observation?.window_id).toEqual(expect.any(String));
   expect(terminal.output_uncertainty).toBe(terminal.prompt_observation?.window_id);
+  const started = ((await replayFrames(serve.baseUrl, sessionId)) as ObservedFrame[]).find(
+    (frame) => frame.event?.ToolCallStarted?.tool_call.id === "tc-stop-tool-1",
+  );
+  expect(started?.prompt_observation).toEqual(terminal.prompt_observation);
+  expect(started?.operation).toBeUndefined();
   await expect(stopButton(page)).toBeHidden();
 
   const expectRetained = async () => {

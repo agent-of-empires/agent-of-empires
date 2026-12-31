@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+pub mod fake_oauth;
 mod node;
-pub use node::*;
+pub use node::{disable_systemd_scopes, EnvGuard};
 
 /// Sets the process-stable cached tmux socket; callers must be `#[serial]`.
 pub fn tmux_socket() -> PathBuf {
@@ -21,16 +22,19 @@ pub fn tmux_socket() -> PathBuf {
 /// Point `HOME` (and `XDG_CONFIG_HOME`) at a fresh temp dir; drop the guard to
 /// restore. `set_var` is not thread-safe, so callers must be `#[serial]`.
 ///
-/// Rooted in `/tmp` on macOS because the Daemon socket lives under the home and
-/// `$TMPDIR` overflows the 104-byte `sun_path` limit. Elsewhere the default root
-/// is kept, since fixtures execute files under the home and `/tmp` may be noexec.
+/// Rooted in `/tmp` on macOS because `$TMPDIR` overflows the 104-byte `sun_path`
+/// limit. Elsewhere the default root is kept, since fixtures execute files under
+/// the home and `/tmp` may be noexec.
 pub fn setup_temp_home() -> TestHome {
     #[cfg(target_os = "macos")]
     let temp = TempDir::new_in("/tmp").unwrap();
     #[cfg(not(target_os = "macos"))]
     let temp = TempDir::new().unwrap();
     let env = set_temp_home(temp.path());
-    TestHome { env, temp }
+    TestHome {
+        env,
+        temp: HomeDir(temp),
+    }
 }
 
 /// A temp home whose PATH holds no `docker`: v002 probes it, and the real
@@ -71,12 +75,50 @@ impl Drop for CwdGuard {
 #[must_use]
 pub struct TestHome {
     pub env: EnvGuard,
-    temp: TempDir,
+    temp: HomeDir,
+}
+
+struct HomeDir(TempDir);
+
+/// A Daemon left running would outlive the test and write to its deleted home.
+impl Drop for HomeDir {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
+}
+
+impl HomeDir {
+    fn daemon_pid_file(&self) -> PathBuf {
+        self.0
+            .path()
+            .join(".config")
+            .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+            .join("serve.pid")
+    }
+
+    fn stop_daemon(&self) {
+        if self.daemon_pid_file().exists() {
+            let _ = std::process::Command::new(env!("CARGO_BIN_EXE_aoe"))
+                .args(["serve", "--stop"])
+                .env("HOME", self.0.path())
+                .env("XDG_CONFIG_HOME", self.0.path().join(".config"))
+                .output();
+        }
+    }
 }
 
 impl TestHome {
     pub fn path(&self) -> &Path {
-        self.temp.path()
+        self.temp.0.path()
+    }
+
+    /// The pid file of a Daemon that a CLI write started here.
+    pub fn daemon_pid_file(&self) -> PathBuf {
+        self.temp.daemon_pid_file()
+    }
+
+    pub fn stop_daemon(&self) {
+        self.temp.stop_daemon();
     }
 }
 

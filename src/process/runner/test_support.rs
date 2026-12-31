@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 
-pub(crate) use super::shared::managed_runner;
+pub use super::shared::managed_runner;
 
 #[cfg(unix)]
 #[path = "../../../tests/integration/acp_proxy_launch.rs"]
@@ -71,14 +71,18 @@ pub(crate) struct OwnedNativeFixture {
 
 impl OwnedNativeFixture {
     pub(crate) fn load(sid: &str) -> Self {
-        Self::selected(sid, false)
+        Self::selected(sid, false, true, None)
     }
 
     pub(crate) fn fork(parent: &str) -> Self {
-        Self::selected(parent, true)
+        Self::selected(parent, true, true, None)
     }
 
-    fn selected(sid: &str, fork: bool) -> Self {
+    pub(crate) fn fork_with_terminal_conversation(parent: &str, shared: bool) -> Self {
+        Self::selected(parent, true, shared, Some("terminal-original"))
+    }
+
+    fn selected(sid: &str, fork: bool, shared: bool, terminal: Option<&str>) -> Self {
         assert!(!sid.is_empty());
         let home = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
@@ -96,7 +100,7 @@ impl OwnedNativeFixture {
         };
         let mut row = Instance::new("owned raw native", project.path().to_str().unwrap());
         row.source_profile = storage.profile().into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.lifecycle_generation = 5;
         row.agent_name = Some("claude".into());
@@ -106,6 +110,18 @@ impl OwnedNativeFixture {
             provenance: ConversationProvenance::Asserted,
             transcript_path: None,
         });
+        if let Some(terminal) = terminal {
+            row.set_agent_conversation(
+                Some(terminal.into()),
+                Some(ConversationBinding {
+                    session_id: terminal.into(),
+                    execution: Some(store.clone()),
+                    provenance: ConversationProvenance::Observed,
+                    transcript_path: None,
+                }),
+                None,
+            );
+        }
         if fork {
             row.fork_pending = Some(sid.into());
         } else {
@@ -151,8 +167,13 @@ impl OwnedNativeFixture {
         );
         let stdin = tokio::process::ChildStdin::from_std(child.0.stdin.take().unwrap()).unwrap();
         let output = tokio::process::ChildStdout::from_std(child.0.stdout.take().unwrap()).unwrap();
+        let shared_transcript_agent = shared.then(|| store.agent.clone());
         Self {
-            shared: Arc::new(RunnerShared::new(Some((row.id, record.pid)))),
+            shared: {
+                let mut shared = RunnerShared::new(Some((row.id, record.pid)));
+                shared.transcript_cli_agent = shared_transcript_agent;
+                Arc::new(shared)
+            },
             stdin: Arc::new(Mutex::new(stdin)),
             attempt,
             store,
@@ -299,14 +320,24 @@ impl OwnedNativeFixture {
             .await;
     }
 
-    pub(super) fn assert_no_more_requests(&mut self) {
-        use futures_util::FutureExt as _;
-        let mut line = String::new();
-        match self.output.read_line(&mut line).now_or_never() {
-            None => {}
-            Some(Ok(0)) => assert!(self.child.0.try_wait().unwrap().is_some()),
-            other => panic!("unexpected second native request: {other:?}, {line:?}"),
-        }
+    pub(super) async fn assert_no_requests_before_fence(&mut self) {
+        use tokio::io::AsyncWriteExt as _;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            {
+                let mut input = self.stdin.lock().await;
+                input.write_all(b"\x1e").await.unwrap();
+                input.flush().await.unwrap();
+            }
+            let mut observed = Vec::new();
+            self.output.read_until(0x1e, &mut observed).await.unwrap();
+            assert_eq!(
+                observed,
+                [0x1e],
+                "unexpected native request or EOF before stream fence"
+            );
+        })
+        .await
+        .expect("native echo did not reach the stream fence");
     }
 
     pub(super) fn kill_native(&mut self) {

@@ -1,21 +1,23 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   applyPluginUpdate,
   discoverPlugins,
   dismissPluginUpdate,
   fetchPluginUpdates,
+  fetchPlugins,
   previewPluginInstall,
   previewPluginUpdate,
   startPluginInstall,
   type PluginDiscoveryResult,
   type PluginInstallConsent,
+  type PluginListResponse,
   type PluginUpdateChangelog,
   type PluginUpdateConsent,
-  type PluginUpdateStatus,
   type PluginView,
 } from "../../lib/api";
 import { reportInfo } from "../../lib/toastBus";
+import { loadUpdateCheck, saveUpdateCheck, startUpdateCheck } from "./installedPlugins";
 
 export interface PluginJobRef {
   id: string;
@@ -32,9 +34,47 @@ interface UpdateReview {
   fingerprint: string;
 }
 
+/** The installed plugins; `data` is null until they load. Read once at mount, and again each time `shown` turns true. */
+export function usePluginList(shown = true) {
+  const [data, setData] = useState<PluginListResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const asked = useRef(false);
+  // Moved on by each read and each write, so an answer older than either is dropped.
+  const latest = useRef(0);
+
+  const reload = useCallback(async () => {
+    const read = ++latest.current;
+    const next = await fetchPlugins();
+    if (read !== latest.current) return next;
+    if (next) setData(next);
+    setError(next ? null : "Failed to load plugins.");
+    return next;
+  }, []);
+
+  useEffect(() => {
+    if (asked.current && !shown) return;
+    // Deferred so the effect body does not set state synchronously.
+    const timer = setTimeout(() => {
+      asked.current = true;
+      void reload();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [reload, shown]);
+
+  const commit = useCallback((next: PluginListResponse) => {
+    latest.current += 1;
+    setData(next);
+  }, []);
+
+  return { data, setData: commit, error, setError, reload };
+}
+
+export type PluginList = ReturnType<typeof usePluginList>;
+
 /** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(setError: (e: string | null) => void, startJob: (job: PluginJobRef) => void) {
-  const [updates, setUpdates] = useState<Record<string, PluginUpdateStatus>>({});
+  const [lastCheck, setLastCheck] = useState(loadUpdateCheck);
+  const updates = lastCheck?.updates ?? {};
   const [checking, setChecking] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [review, setReview] = useState<UpdateReview | null>(null);
@@ -42,21 +82,38 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   const clearBadge = (id: string) =>
-    setUpdates((u) => {
-      const next = { ...u };
-      delete next[id];
+    setLastCheck((last) => {
+      if (!last?.updates[id]) return last;
+      const next = { ...last, updates: { ...last.updates } };
+      delete next.updates[id];
+      saveUpdateCheck(next);
       return next;
     });
 
-  const check = async () => {
+  /** `plugins` is the list the check ran against, so a later reinstall or update retires its result. */
+  const check = async (plugins: PluginView[]) => {
+    const seq = startUpdateCheck();
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
-        setUpdates(Object.fromEntries(res.updates.map((s) => [s.id, s])));
+        // A check started later, in this tab or another, has already saved its result; keep it.
+        const stored = loadUpdateCheck();
+        if (stored && (stored.seq ?? 0) > seq) {
+          setLastCheck(stored);
+          return;
+        }
+        const installed = new Map(plugins.map((p) => [p.id, p.revision]));
+        const updates = res.updates.flatMap((s) => {
+          const revision = installed.get(s.id);
+          return revision === undefined ? [] : [[s.id, { ...s, installed: revision }] as const];
+        });
+        const next = { at: Date.now(), seq, updates: Object.fromEntries(updates) };
+        setLastCheck(next);
+        saveUpdateCheck(next);
       } else {
-        setUpdates({});
+        // The last check that worked still stands.
         setError(res.message);
       }
     } finally {
@@ -134,6 +191,7 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
 
   return {
     updates,
+    checkedAt: lastCheck?.at ?? null,
     checking,
     updatingId,
     review,

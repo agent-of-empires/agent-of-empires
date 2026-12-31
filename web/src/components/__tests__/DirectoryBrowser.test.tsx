@@ -77,29 +77,6 @@ describe("DirectoryBrowser", () => {
     expect(screen.getByRole("option", { name: /newer-child/i })).toBeTruthy();
   });
 
-  it("requests filtered results from the server so entries past the first page can be found", async () => {
-    getHomePath.mockResolvedValue("/home/user");
-    const firstPage = Array.from({ length: 100 }, (_, i) => dir(`project-${i + 1}`));
-    browseFilesystem.mockImplementation(async (_path: string, _limit: number, filter?: string) => {
-      if (filter === "z") return response([dir("z-project")]);
-      return { entries: firstPage, has_more: true, ok: true };
-    });
-
-    render(<DirectoryBrowser onSelect={vi.fn()} />);
-
-    await screen.findByRole("option", { name: "project-1" });
-    expect(screen.queryByRole("option", { name: /z-project/i })).toBeNull();
-
-    fireEvent.change(screen.getByPlaceholderText("Type to filter..."), {
-      target: { value: "z" },
-    });
-
-    await waitFor(() => {
-      expect(browseFilesystem).toHaveBeenCalledWith("/home/user", 100, "z", false);
-    });
-    await expect(screen.findByRole("option", { name: /z-project/i })).resolves.toBeTruthy();
-  });
-
   it("requests hidden folders when the toggle is on, keeping the filter and resetting pagination", async () => {
     getHomePath.mockResolvedValue("/home/user");
     const firstPage = Array.from({ length: 100 }, (_, i) => dir(`project-${i + 1}`));

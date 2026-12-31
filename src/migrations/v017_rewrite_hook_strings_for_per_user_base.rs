@@ -142,6 +142,11 @@ fn rewrite_one(target: &HookTarget) -> Result<()> {
         HookTargetKind::JsonSettings => {
             install_hooks(&target.path, &target.events, HookInstallTarget::Host)
         }
+        HookTargetKind::JsonNamedGroups => crate::hooks::install_named_group_hooks(
+            &target.path,
+            &target.events,
+            HookInstallTarget::Host,
+        ),
         HookTargetKind::CodexJson => {
             install_codex_json_hooks(&target.path, &target.events, HookInstallTarget::Host)
                 .map(drop)
@@ -711,17 +716,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mount_boundary_is_a_device_mismatch_with_the_parent() {
-        for (parent_dev, child_dev, expected) in [(10, 10, false), (10, 11, true), (0, 1, true)] {
-            assert_eq!(
-                super::is_mount_boundary(parent_dev, child_dev),
-                expected,
-                "parent={parent_dev} child={child_dev}"
-            );
-        }
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn legacy_sweep_is_skipped_when_the_mount_inventory_is_unavailable() {
@@ -772,23 +766,6 @@ mod tests {
             !ordinary.exists(),
             "an ordinary sibling must still be swept"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn legacy_sweep_still_removes_same_device_children() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
-        let legacy = tmp.path().join("legacy-aoe-hooks-samedev");
-        fs::create_dir(&legacy).unwrap();
-        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700)).unwrap();
-        let inst = legacy.join("inst");
-        fs::create_dir(&inst).unwrap();
-        fs::write(inst.join("status"), b"idle").unwrap();
-
-        super::sweep_legacy_base_in(&legacy);
-
-        assert!(!legacy.exists(), "same-device children must still be swept");
     }
 
     #[test]

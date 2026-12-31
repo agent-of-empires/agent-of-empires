@@ -1,11 +1,7 @@
 //! Shared in-process VT channel.
 //!
 //! A `tmux pipe-pane` stream feeds a pane's raw output into an in-process
-//! [`vt100::Parser`] (a real grid: alt-screen buffer, cursor, mouse/DEC modes),
-//! and, where tmux can take it safely (`tmux_supports_pipe_pane_input`), the
-//! same full-duplex unix socket carries keystroke bytes back to the pane. tmux
-//! still owns the pane (process, persistence, kill-tree); only the live
-//! render/input transport lives here.
+//! [`vt100::Parser`] (alt-screen buffer, cursor, mouse and DEC modes).
 //!
 //! One [`VtChannel`] per tmux session, shared and refcounted by native live
 //! previews. The channel tears down (disables the pipe, stops the forwarder)
@@ -24,7 +20,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 
 use crate::tmux::osc8::GridLinks;
-use crate::tmux::session::OwnerClaim;
+use crate::tmux::session::{OwnerClaim, VtPipeScope};
 use crate::tmux::PaneCursor;
 
 /// Largest base64 payload an OSC 52 sequence may carry before the scanner
@@ -32,7 +28,7 @@ use crate::tmux::PaneCursor;
 /// bytes anyway, and an unbounded accumulator would let a malformed stream
 /// grow it forever).
 const OSC52_MAX_PAYLOAD: usize = 2 * 1024 * 1024;
-const INPUT_WRITE_BUDGET: Duration = Duration::from_secs(5);
+
 /// A pane grid plus the OSC 8 targets its cells name (see [`GridLinks`]).
 type Grid = vt100::Parser<GridLinks>;
 
@@ -483,14 +479,6 @@ fn open_within(since: u64, now_ms: u64, window_ms: u64) -> bool {
     since != 0 && now_ms.saturating_sub(since) < window_ms
 }
 
-/// `aoe __vt-pipe <socket>`: the `pipe-pane` forwarder. tmux connects the
-/// pane's OUTPUT to this process's stdin and, when armed `-IO`, the pane's
-/// INPUT to its stdout (`-O` only leaves stdout on /dev/null), so:
-///   - stdin (pane output) -> socket  (a viewer reads it into a vt100 grid)
-///   - socket -> stdout (pane input)  (a viewer writes keystrokes, no fork)
-///
-/// One full-duplex unix socket carries both directions. Unbuffered: direct
-/// `write(2)` per chunk so a keystroke is not stalled behind a stdio buffer.
 /// Drain-barrier probe and acknowledgement exchanged on the forwarder's
 /// control socket. The channel sends [`DRAIN_PROBE`] before installing a
 /// snapshot; the forwarder answers [`DRAIN_ACK`] only between forwarding
@@ -533,14 +521,13 @@ fn read_raw(fd: std::os::fd::RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 
-pub(crate) fn run_pipe(socket: &str) -> std::io::Result<()> {
+pub fn run_pipe(socket: &str) -> std::io::Result<()> {
     run_pipe_from(libc::STDIN_FILENO, socket)
 }
 
 /// Returns as soon as the reader closes the socket, even with the pane idle;
 /// tmux then clears the pipe because this process exits.
 fn run_pipe_from(stdin_fd: std::os::fd::RawFd, socket: &str) -> std::io::Result<()> {
-    use std::io::Write;
     let sock_r = UnixStream::connect(socket)?;
     let sock_w = sock_r.try_clone()?;
     // Drain-barrier control socket next to the data socket. Read-only OSC 52
@@ -552,26 +539,11 @@ fn run_pipe_from(stdin_fd: std::os::fd::RawFd, socket: &str) -> std::io::Result<
 
     // stdin (pane output) -> socket
     std::thread::spawn(move || {
-        pump_pane_output(stdin_fd, &sock_w, ctl.as_ref());
+        pump_pane_output(stdin_fd, &sock_w, ctl);
         let _ = sock_w.shutdown(std::net::Shutdown::Write);
     });
 
-    // socket -> stdout (pane input)
-    let mut sock_r = sock_r;
-    let mut stdout = std::io::stdout().lock();
-    let mut buf = [0u8; 4096];
-    loop {
-        match sock_r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if stdout.write_all(&buf[..n]).is_err() {
-                    break;
-                }
-                let _ = stdout.flush();
-            }
-            Err(_) => break,
-        }
-    }
+    let _ = std::io::copy(&mut &sock_r, &mut std::io::sink());
     Ok(())
 }
 
@@ -588,19 +560,19 @@ fn run_pipe_from(stdin_fd: std::os::fd::RawFd, socket: &str) -> std::io::Result<
 /// loop, where this thread holds nothing, and only after forwarding the
 /// whole stdin backlog; a probe arriving mid-forward waits out the
 /// iteration, which the channel reads as a timeout and answers with Busy.
-fn pump_pane_output(stdin_fd: std::os::fd::RawFd, sock_w: &UnixStream, ctl: Option<&UnixStream>) {
+fn pump_pane_output(stdin_fd: std::os::fd::RawFd, sock_w: &UnixStream, ctl: Option<UnixStream>) {
     pump_pane_output_with_hook(stdin_fd, sock_w, ctl, &mut || {});
 }
 
+#[deny(clippy::let_underscore_must_use)]
 fn pump_pane_output_with_hook<F: FnMut()>(
     stdin_fd: std::os::fd::RawFd,
     mut sock_w: &UnixStream,
-    ctl: Option<&UnixStream>,
+    mut ctl: Option<UnixStream>,
     after_read: &mut F,
 ) {
     use std::io::Write;
     let mut buf = [0u8; 8192];
-    let mut ctl_open = ctl.is_some();
     loop {
         let mut fds = [
             libc::pollfd {
@@ -609,10 +581,7 @@ fn pump_pane_output_with_hook<F: FnMut()>(
                 revents: 0,
             },
             libc::pollfd {
-                fd: match (ctl, ctl_open) {
-                    (Some(c), true) => c.as_raw_fd(),
-                    _ => -1,
-                },
+                fd: ctl.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -637,12 +606,11 @@ fn pump_pane_output_with_hook<F: FnMut()>(
                 Err(_) => break,
             }
         }
-        if ctl_open && fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            let Some(mut ctl) = ctl else {
-                unreachable!("ctl_open implies ctl")
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            let Some(mut control) = ctl.as_ref() else {
+                continue;
             };
-            match read_drain_frame(ctl) {
-                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => ctl_open = false,
+            match read_drain_frame(control) {
                 Ok((DRAIN_PROBE, generation)) => {
                     // Forward the backlog first so the ACK covers it; if it cannot be proven
                     // empty, stay silent and let the channel time out into Busy.
@@ -669,11 +637,15 @@ fn pump_pane_output_with_hook<F: FnMut()>(
                             }
                         }
                     }
-                    if ack {
-                        let _ = ctl.write_all(&drain_frame(DRAIN_ACK, generation));
+                    if ack
+                        && control
+                            .write_all(&drain_frame(DRAIN_ACK, generation))
+                            .is_err()
+                    {
+                        ctl = None;
                     }
                 }
-                Ok(_) | Err(_) => ctl_open = false,
+                Ok(_) | Err(_) => ctl = None,
             }
         }
     }
@@ -709,7 +681,7 @@ struct DrainControl {
     next_generation: u64,
     #[cfg(test)]
     before_deadline: Option<TestRendezvous>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     next_now: Option<Instant>,
 }
 
@@ -720,6 +692,7 @@ fn drain_forwarder(control: &Mutex<DrainControl>) -> bool {
     drain_forwarder_with_io(control, Instant::now, |stream| read_drain_frame(stream))
 }
 
+#[deny(clippy::let_underscore_must_use)]
 fn drain_forwarder_with_io(
     control: &Mutex<DrainControl>,
     now: impl Fn() -> Instant,
@@ -732,9 +705,9 @@ fn drain_forwarder_with_io(
     };
     #[cfg(test)]
     let before_deadline = control.before_deadline.take();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let fixed_now = control.next_now.take();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let now = || fixed_now.unwrap_or_else(&now);
     let generation = control.next_generation;
     control.next_generation = control.next_generation.wrapping_add(1);
@@ -841,9 +814,9 @@ fn notify_change_wakeup(slot: &Mutex<Option<ChangeWakeup>>) {
 /// the pane. Matches tmux's default `history-limit` so a freshly armed channel
 /// (e.g. after switching away from a session and back) has the pane's history
 /// immediately, not just the visible screen.
-pub(crate) const SCROLLBACK_LINES: usize = 2000;
+pub const SCROLLBACK_LINES: usize = 2000;
 
-pub(crate) fn lookup(session: &str) -> Option<Arc<VtChannel>> {
+fn lookup(session: &str) -> Option<Arc<VtChannel>> {
     REGISTRY
         .lock()
         .unwrap()
@@ -853,6 +826,7 @@ pub(crate) fn lookup(session: &str) -> Option<Arc<VtChannel>> {
 
 /// The tmux server's pid, which tells a restarted server apart: it renumbers
 /// panes from `%0`, so an id alone can name an unrelated pane.
+#[cfg(test)]
 pub(super) fn server_pid(
     target: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
@@ -892,33 +866,19 @@ fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
         .and_then(Weak::upgrade)
 }
 
-/// tmux's paste: LF becomes CR, wrapped in bracketed-paste markers only when the pane
-/// enabled DECSET 2004.
-fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let body = text.replace('\n', "\r");
-    if bracketed {
-        format!("\x1b[200~{body}\x1b[201~").into_bytes()
-    } else {
-        body.into_bytes()
-    }
+/// DECCKM from the live grid only if it represents the same pane as guarded input.
+pub fn cursor_mode_for_pane(
+    session: &str,
+    pane: &crate::session::LegacyToolObservation,
+) -> Option<bool> {
+    lookup(session)
+        .filter(|channel| channel.is_alive() && channel.matches_input_pane(pane))
+        .map(|channel| channel.app_cursor.load(Ordering::Relaxed))
 }
 
 /// Single-quote a path for the `/bin/sh -c` line `tmux pipe-pane` runs.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-fn pipe_executable() -> Option<PathBuf> {
-    #[cfg(test)]
-    if let Some(executable) = crate::process::test_support::executable() {
-        return Some(executable);
-    }
-    std::env::current_exe().ok()
-}
-
-#[cfg(test)]
-pub(crate) fn pipe_input_supported_for_test() -> bool {
-    tmux_supports_pipe_pane_input(&crate::tmux::TmuxCommandDeadline::new())
 }
 
 /// The pane's geometry AND cursor in one `display-message` fork:
@@ -1071,11 +1031,16 @@ struct PaneSeedState {
     /// pane content, so a body captured before it pairs with stale geometry
     /// even when height, history, and cursor all happen to compare equal.
     pane_width: u16,
+    /// `#{bracket_paste_flag}`: DECSET 2004. A paste through the channel is
+    /// wrapped in bracketed-paste markers only when the parser has this mode,
+    /// so a channel armed after the app enabled it (agents set it once at
+    /// startup) would otherwise send each pasted line break as Enter.
+    bracketed_paste: bool,
 }
 
 /// The `display-message` format both seed probes share. Field order matches
 /// [`parse_seed_state`].
-const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width}";
+const SEED_STATE_FMT: &str = "#{alternate_on} #{mouse_any_flag} #{mouse_sgr_flag} #{mouse_all_flag} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{history_size} #{pane_height} #{pane_width} #{bracket_paste_flag}";
 
 /// Parse one [`SEED_STATE_FMT`] line. Missing or malformed fields fall back to
 /// the same defaults the old single-probe parser used, so a truncated line
@@ -1093,6 +1058,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
     let history_size = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_height = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
     let pane_width = it.next().and_then(|f| f.parse().ok()).unwrap_or(0);
+    let bracketed_paste = it.next().map(|f| f == "1").unwrap_or(false);
     PaneSeedState {
         alt,
         mouse,
@@ -1105,6 +1071,7 @@ fn parse_seed_state(line: &str) -> PaneSeedState {
         history_size,
         pane_height,
         pane_width,
+        bracketed_paste,
     }
 }
 
@@ -1143,7 +1110,7 @@ fn lf_to_crlf(raw: &[u8]) -> Vec<u8> {
 
 /// Why no VT channel is available. `PipeOwned` is a confirmed live competing owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VtUnavailable {
+pub enum VtUnavailable {
     PipeOwned,
     Other,
 }
@@ -1158,10 +1125,10 @@ pub(crate) enum VtUnavailable {
 ///
 /// The seed is rendered content (`capture-pane -e`), so it carries no DEC
 /// private-mode SETs, no cursor position, and no DECTCEM state. The pane's
-/// modes, cursor, and hide flag come from [`capture_seed_snapshot`] and are
-/// woven into the byte stream by [`assemble_seed_stream`].
+/// modes, cursor, and hide flag come from `capture_seed_snapshot` and are
+/// woven into the byte stream by `assemble_seed_stream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VtRefreshResult {
+pub enum VtRefreshResult {
     Refreshed,
     Busy,
     Failed,
@@ -1564,9 +1531,11 @@ struct SeedBody {
 /// token numeric. Guards the one hole in the chained transport, verified
 /// against tmux 3.6: the invocation exits 0 even when its `display-message`
 /// half silently fails (the pane died between the sub-commands), so status
-/// alone cannot prove the probe line is present.
+/// alone cannot prove the probe line is present. The last field,
+/// `#{bracket_paste_flag}`, expands to nothing on a tmux that predates it, so a
+/// line one token short is still the probe (2004 then seeds off, as before).
 fn is_probe_line(line: &str) -> bool {
-    let expected = SEED_STATE_FMT.split_whitespace().count();
+    let full = SEED_STATE_FMT.split_whitespace().count();
     let mut tokens = 0usize;
     for tok in line.split_whitespace() {
         if tok.bytes().any(|b| !b.is_ascii_digit()) {
@@ -1574,7 +1543,7 @@ fn is_probe_line(line: &str) -> bool {
         }
         tokens += 1;
     }
-    tokens == expected
+    tokens == full || tokens == full - 1
 }
 
 /// Split a chained `capture-pane ; display-message` output into the capture
@@ -1600,8 +1569,8 @@ fn split_seed_capture(raw: &[u8]) -> (&[u8], &str) {
 ///
 /// Order matters: the DEC private-mode SETs come first (the body carries none),
 /// then the CRLF-normalised body (capture-pane joins rows with bare LF; the
-/// parser needs CR to reset the column or each row staircases), then an
-/// absolute CUP and the DECTCEM show/hide.
+/// parser needs CR to reset the column or each row staircases), then an SGR
+/// reset, an absolute CUP and the DECTCEM show/hide.
 ///
 /// The body is fed faithfully, including the blank rows capture-pane pads out to
 /// the full pane height, so the parser's visible screen replicates the pane
@@ -1641,7 +1610,17 @@ fn assemble_seed_stream(
     if state.app_cursor {
         out.extend_from_slice(b"\x1b[?1h");
     }
+    // DECSET 2004: seed bracketed paste so the input writer wraps a paste in
+    // markers from the first paste after arming, instead of sending each line
+    // break as Enter until the app happens to re-emit the mode.
+    if state.bracketed_paste {
+        out.extend_from_slice(b"\x1b[?2004h");
+    }
     out.extend_from_slice(&seed_rows(body, wraps, cols));
+    // capture-pane's trailing SGR is the last captured cell's style, not the
+    // pane's pen, which tmux does not report. Apps send no SGR for plain text
+    // after their own reset, so continuing that style would paint it on.
+    out.extend_from_slice(b"\x1b[0m");
     // 1-based CUP, clamped to the grid.
     let cy = seeded_cursor_row(body, state, rows).min(rows.saturating_sub(1)) + 1;
     let cx = state.cursor_x + 1;
@@ -1753,18 +1732,6 @@ fn tmux_supports_pipe_pane_io(deadline: &crate::tmux::TmuxCommandDeadline) -> bo
     })
 }
 
-/// Whether keystrokes may ride the pipe's `-I` side. Through 3.7a, a pane that
-/// exits under `remain-on-exit` frees its pty event but keeps its pipe, so the
-/// next byte the pipe process writes is a NULL `bufferevent_write` that kills
-/// the whole tmux server and every session on it (upstream fix f751d3f, after
-/// 3.7a). Below that, channels arm `-O` only and input stays on `send-keys`.
-fn tmux_supports_pipe_pane_input(deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cached_tmux_support(&SUPPORTED, || {
-        parse_tmux_pipe_input_support(&tmux_version(deadline)?)
-    })
-}
-
 fn tmux_version(deadline: &crate::tmux::TmuxCommandDeadline) -> Option<String> {
     let mut command = crate::tmux::tmux_command();
     command.arg("-V");
@@ -1789,15 +1756,11 @@ fn cached_tmux_support(
     supported
 }
 
-fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
+pub(super) fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 4))
 }
 
-pub(super) fn parse_tmux_pipe_input_support(version: &str) -> Option<bool> {
-    parse_tmux_version(version).map(|v| v >= (3, 8))
-}
-
-fn parse_tmux_version(version: &str) -> Option<(u32, u32)> {
+pub(super) fn parse_tmux_version(version: &str) -> Option<(u32, u32)> {
     let digits: String = version
         .trim()
         .trim_start_matches(|c: char| !c.is_ascii_digit())
@@ -2187,10 +2150,7 @@ fn stop_and_wake_reader(stop: &AtomicBool, sock_path: &std::path::Path) {
     let _ = UnixStream::connect(sock_path);
 }
 
-/// The channel's reader loop: accept the forwarder's connection, publish the
-/// writable half for input dispatch, then pump pane output into the vt100
-/// grid, waking viewers on every change. Runs on its own thread; exits on
-/// pipe EOF, socket error, or `stop`.
+/// Pump the forwarder's output into the grid until it closes or we stop.
 fn run_reader(listener: UnixListener, ctx: ReaderCtx, clock: impl Fn() -> u64) {
     run_reader_with_wait(listener, ctx, clock, |fd| unsafe { libc::poll(fd, 1, 200) });
 }
@@ -2205,15 +2165,10 @@ fn run_reader_with_wait(
         VtLifecycle::fail(&ctx.lifecycle);
         return;
     };
-    // Publish the writable half so input dispatch can reach the pane.
+    // The seed fence inspects the data socket queue through this descriptor.
     if let Ok(w) = conn.try_clone() {
-        // Keep raw transport blocking, but do not pin native lifecycle exclusion
-        // indefinitely when the receiving PTY stops draining. Failure is never replayed.
-        if w.set_write_timeout(Some(INPUT_WRITE_BUDGET)).is_ok() {
-            *ctx.stream.lock().unwrap() = Some(w);
-        }
+        *ctx.stream.lock().unwrap() = Some(w);
     }
-    // Now the live single-writer; `acquire` waits for this.
     VtLifecycle::Live.store(&ctx.lifecycle);
     let mut buf = [0u8; 8192];
     let mut osc52 = Osc52Scanner::new();
@@ -2319,7 +2274,6 @@ fn run_reader_with_wait(
             },
         }
     }
-    // No longer the live single-writer: input and capture fall back.
     VtLifecycle::fail(&ctx.lifecycle);
     // Wake parked viewers so they observe the death promptly
     // instead of waiting out their heartbeat sleep.
@@ -2327,21 +2281,24 @@ fn run_reader_with_wait(
     ctx.notify_viewers();
 }
 
-/// One shared pane channel: a vt100 grid fed by a `pipe-pane` byte stream,
-/// plus the writable half of the same socket for keystroke injection. Methods
-/// take `&self` (interior mutability) so many viewers share one `Arc`.
-pub(crate) struct VtChannel {
+/// By id when known: a rename changes the session name, not its id.
+fn release_session(
+    receipt: Option<&crate::session::LegacyToolObservation>,
+    name: &str,
+) -> crate::tmux::Session {
+    crate::tmux::Session::from_name(receipt.map_or(name, |r| &r.identity.session_id))
+}
+
+/// One shared vt100 grid fed by a `pipe-pane` output stream.
+pub struct VtChannel {
     /// tmux session name; the registry key.
     name: String,
-    /// Armed `-IO` (keystrokes ride the socket) rather than `-O` only (input
-    /// stays on `send-keys`); see `tmux_supports_pipe_pane_input`.
-    input: bool,
     /// Fencing token for this exact pipe generation.
     owner_id: String,
     /// Server-unique pane ID, fixed for this channel generation.
     target: String,
-    physical: Option<Arc<crate::session::LegacyToolObservation>>,
     server_pid: String,
+    physical: Option<crate::session::LegacyToolObservation>,
     parser: Arc<Mutex<Grid>>,
     /// Writable half of the socket, `Some` once the forwarder connects. Shared
     /// with the reader thread, which fills it after `accept`.
@@ -2517,18 +2474,18 @@ struct SampleCache {
 }
 
 /// [`VtChannel::sample_with_deadline`] output and its publishability.
-pub(crate) struct VtSample {
-    pub(crate) content: String,
-    pub(crate) cursor: Option<PaneCursor>,
+pub struct VtSample {
+    pub content: String,
+    pub cursor: Option<PaneCursor>,
     /// Rows of `content` that soft-wrap onto the next row, ascending.
-    pub(crate) wrapped: Vec<u32>,
+    pub wrapped: Vec<u32>,
     /// True when `content` was serialized from a grid inside an unclosed
     /// synchronized-output bracket, i.e. a half-drawn frame. Decided under the
     /// same parser lock that assembled `content`, so a caller's publish
     /// decision describes the state the payload came from; a later
     /// [`VtChannel::sync_hold_active`] call can see an expired hold or an
     /// entirely different bracket.
-    pub(crate) incomplete: bool,
+    pub incomplete: bool,
 }
 
 impl VtSample {
@@ -2545,7 +2502,7 @@ impl VtSample {
 /// A pane resize in progress. Holding one keeps the channel counting a resize
 /// in flight, so a geometry probe overlapping it knows not to retire the
 /// expectation the resize declared; dropping it closes the window.
-pub(crate) struct ResizeInFlight<'a> {
+pub struct ResizeInFlight<'a> {
     channel: &'a VtChannel,
     /// The declaration this resize opened, so a withdrawal names that one and
     /// not whatever has since replaced it.
@@ -2556,10 +2513,10 @@ pub(crate) struct ResizeInFlight<'a> {
 impl ResizeInFlight<'_> {
     /// The resize never ran (this caller turned out not to own the pane size):
     /// withdraw its expectation, unless a newer declaration has replaced it or
-    /// another resize is still in flight behind it (see [`ResizeState::finish`]
+    /// another resize is still in flight behind it (see `ResizeState::finish`
     /// for why both). Marks rather than acts, so closing the window and
     /// withdrawing the declaration are the one locked step below.
-    pub(crate) fn abandon(mut self) {
+    pub fn abandon(mut self) {
         self.withdrawn = true;
     }
 }
@@ -2574,14 +2531,14 @@ impl Drop for ResizeInFlight<'_> {
 
 /// One [`VtChannel::sample_rows_padded_with_deadline`] result: the visible grid
 /// as display rows, plus the same publishability [`VtSample`] carries.
-pub(crate) struct VtRowsSample {
-    pub(crate) rows: Vec<String>,
-    pub(crate) cursor: PaneCursor,
-    pub(crate) incomplete: bool,
+pub struct VtRowsSample {
+    pub rows: Vec<String>,
+    pub cursor: PaneCursor,
+    pub incomplete: bool,
 }
 
 impl VtChannel {
-    pub(crate) fn pane_id(&self) -> &str {
+    pub fn pane_id(&self) -> &str {
         &self.target
     }
 
@@ -2589,19 +2546,21 @@ impl VtChannel {
     /// tmux is too old, another process owns the pipe, or any step fails; callers
     /// then use capture/send-keys.
     #[cfg(test)]
-    pub(crate) fn acquire(session: &str) -> Option<Arc<VtChannel>> {
+    pub fn acquire(session: &str) -> Option<Arc<VtChannel>> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         Self::acquire_with_deadline(session, &deadline).ok()
     }
 
-    pub(crate) fn acquire_with_deadline(
+    pub fn acquire_with_deadline(
         session: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Arc<VtChannel>, VtUnavailable> {
         // A dead entry (the session was recreated) must not be reused.
         if let Some(ch) = lookup(session) {
-            if ch.lifecycle() == VtLifecycle::Live {
-                return Ok(ch);
+            match ch.matches_live_pane(deadline) {
+                Ok(true) => return Ok(ch),
+                Ok(false) => {}
+                Err(_) => return Err(VtUnavailable::Other),
             }
         }
         // Serialize arming per session so the loser adopts the winner's channel.
@@ -2614,10 +2573,13 @@ impl VtChannel {
         let result = {
             let _armed = arm_lock.lock().unwrap();
             if let Some(ch) = lookup(session) {
-                if ch.lifecycle() == VtLifecycle::Live {
-                    Ok(ch)
-                } else {
-                    Self::arm_and_register(session, deadline)
+                match ch.matches_live_pane(deadline) {
+                    Ok(true) => Ok(ch),
+                    Ok(false) => {
+                        ch.shutdown_with_deadline(deadline);
+                        Self::arm_and_register(session, deadline)
+                    }
+                    Err(_) => Err(VtUnavailable::Other),
                 }
             } else {
                 // No `?`: a failure must still prune ARM_LOCKS below.
@@ -2633,6 +2595,23 @@ impl VtChannel {
             .unwrap()
             .retain(|_, l| Arc::strong_count(l) > 1);
         result
+    }
+
+    fn matches_live_pane(
+        &self,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> anyhow::Result<bool> {
+        if self.lifecycle() != VtLifecycle::Live {
+            return Ok(false);
+        }
+        let Some(physical) = &self.physical else {
+            return Ok(true);
+        };
+        match crate::tmux::utils::observe_input_pane(&self.name, &self.target, deadline) {
+            Ok(observed) => Ok(&observed == physical),
+            Err(error) if error.is::<crate::tmux::InputTargetChanged>() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn arm_and_register(
@@ -2651,18 +2630,14 @@ impl VtChannel {
         if !tmux_supports_pipe_pane_io(deadline) {
             return Err(VtUnavailable::Other);
         }
-        let (physical, state, _) = super::utils::observe_pane(name, deadline)
+        let (physical, _, _) = super::utils::observe_pane(name, deadline)
             .map_err(|_| VtUnavailable::Other)?
             .ok_or(VtUnavailable::Other)?;
-        if state != crate::tmux::utils::PaneProbe::Alive {
-            return Err(VtUnavailable::Other);
-        }
-        let physical = Arc::new(physical);
         let target = physical.identity.pane_id.clone();
         // Arming only needs the geometry; the cursor rides along because the
         // probe is shared with `reconcile_grid` and costs one fork either way.
         let (cols, rows, _, _) = pane_size_cursor(&target, deadline).ok_or(VtUnavailable::Other)?;
-        let server_pid = server_pid(&target, deadline).ok_or(VtUnavailable::Other)?;
+        let server_pid = physical.server.pid.to_string();
         // `pipe-pane` is exclusive per pane, so defer to another live VT owner.
         let session = crate::tmux::Session::from_name(name);
         let owner = new_pipe_owner_id();
@@ -2716,7 +2691,7 @@ impl VtChannel {
             session.release_vt_owner_with_deadline(&owner, deadline);
             return Err(VtUnavailable::Other);
         };
-        let Some(exe) = pipe_executable() else {
+        let Some(exe) = std::env::current_exe().ok() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return Err(VtUnavailable::Other);
@@ -2756,13 +2731,17 @@ impl VtChannel {
             sh_quote(&exe.to_string_lossy()),
             sh_quote(&sock_path.to_string_lossy())
         );
-        let input = tmux_supports_pipe_pane_input(deadline);
-        let flags = if input { "-IO" } else { "-O" };
         // The grid needs the pipe, so it replaces any existing pipe-pane. Release closes
         // it only when the recorded pid matches, so the replaced pipe is not restored.
         // The observer can poll instead, so it refuses to arm over one.
-        let armed = session
-            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, flags, &pipe_cmd, false, deadline);
+        let armed = session.arm_vt_pipe_if_owner_with_deadline(
+            &owner,
+            &target,
+            "-O",
+            &pipe_cmd,
+            VtPipeScope::Grid,
+            deadline,
+        );
         if !armed {
             tracing::warn!(%target, "vt: tmux pipe-pane failed; falling back to capture");
             stop_and_wake_reader(&stop, &sock_path);
@@ -2779,12 +2758,7 @@ impl VtChannel {
             run_drain_listener(control_listener, control_stop, control_drain)
         });
 
-        // Wait for the forwarder to actually connect before publishing the
-        // channel. `input_mode` treats a live channel as the single-writer and
-        // sends ALL pane input through the socket; if we returned during this
-        // startup gap, early keystrokes would hit a not-yet-connected socket
-        // and be dropped instead of falling back to `send-keys`. If the
-        // forwarder never connects, tear down and fall back to capture.
+        // Publish only after the data and drain sockets both connect.
         let connect_deadline = (Instant::now() + Duration::from_millis(500)).min(deadline.deadline);
         while VtLifecycle::load(&lifecycle) != VtLifecycle::Live
             || drain.lock().unwrap().stream.is_none()
@@ -2835,19 +2809,18 @@ impl VtChannel {
                 VtRefreshResult::Busy => {}
             }
         }
-        if seed_result != VtRefreshResult::Refreshed
-            || !matches!(
-                super::utils::probe_owned_pane(name, &physical, deadline),
-                Ok(Some(super::utils::OwnedPaneProbe {
-                    state: crate::tmux::utils::PaneProbe::Alive,
-                    ..
-                }))
-            )
-        {
+        let still_armed = || {
+            super::utils::observe_pane(name, deadline).is_ok_and(|observed| {
+                observed.is_some_and(|(current, state, _)| {
+                    current == physical && state == super::utils::PaneProbe::Alive
+                })
+            })
+        };
+        if seed_result != VtRefreshResult::Refreshed || !still_armed() {
             tracing::warn!(
                 %target,
                 result = ?seed_result,
-                "vt: initial seed or physical validation failed; falling back to capture"
+                "vt: initial seed failed; falling back to capture"
             );
             stop_and_wake_reader(&stop, &sock_path);
             let _ = UnixStream::connect(&control_path);
@@ -2860,18 +2833,16 @@ impl VtChannel {
             %target,
             cols,
             rows,
-            flags,
             pid = std::process::id(),
-            "vt channel armed (pipe-pane <-> vt100 grid)"
+            "vt output channel armed"
         );
 
         Ok(Self {
             name: name.to_string(),
-            input,
             owner_id: owner,
             target,
-            physical: Some(physical),
             server_pid,
+            physical: Some(physical),
             parser,
             stream,
             app_cursor,
@@ -3055,7 +3026,7 @@ impl VtChannel {
 
     /// Rebuild from an authoritative tmux snapshot even when cursor and
     /// geometry probes agree, healing cell drift those probes cannot see.
-    pub(crate) fn refresh_authoritatively(
+    pub fn refresh_authoritatively(
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> VtRefreshResult {
@@ -3066,18 +3037,7 @@ impl VtChannel {
             deadline,
         )
     }
-    /// Serialize up to max_lines of (scrollback + screen) to per-row ANSI,
-    /// plus the authoritative cursor (with history_size set to the full
-    /// scrollback depth). `max_lines` mirrors the capture path's window: both
-    /// the TUI scroll and the web's virtual scroll spacer need real history
-    /// here, not just the visible screen.
-    #[cfg(test)]
-    pub(crate) fn sample(&self, max_lines: usize) -> VtSample {
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        self.sample_with_deadline(max_lines, &deadline)
-    }
-
-    pub(crate) fn sample_with_deadline(
+    pub fn sample_with_deadline(
         &self,
         max_lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -3141,7 +3101,7 @@ impl VtChannel {
     /// Sample the VISIBLE grid as `want_rows` rows padded to `want_cols`
     /// display columns, for splicing this pane into a composited window.
     ///
-    /// Unlike [`sample`](Self::sample) this never reaches into scrollback: a
+    /// Unlike `sample` this never reaches into scrollback: a
     /// composite shows the live window only, since panes have independent
     /// histories with no coherent way to stack them.
     ///
@@ -3149,7 +3109,7 @@ impl VtChannel {
     /// briefly disagree with the grid mid-resize. Padding and truncating to the
     /// requested rectangle keeps that frame merely stale instead of shifting
     /// every pane to its right.
-    pub(crate) fn sample_rows_padded_with_deadline(
+    pub fn sample_rows_padded_with_deadline(
         &self,
         want_cols: u16,
         want_rows: u16,
@@ -3207,20 +3167,20 @@ impl VtChannel {
     /// A receiver that fires on every publishable grid change, OSC 52 write, and
     /// on channel death. Each viewer holds its own so all of them wake;
     /// `changed()` also resolves at once when a bump landed since the last wait.
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
         self.signals.changed_tx.subscribe()
     }
 
     /// Start a clipboard consumer at the current sequence, skipping writes
     /// that predate it (a newly opened viewer must not replay an old copy).
-    pub(crate) fn clipboard_sequence(&self) -> u64 {
+    pub fn clipboard_sequence(&self) -> u64 {
         self.signals.clipboard_seq.load(Ordering::Acquire)
     }
 
     /// The latest OSC 52 write after `seen`, advancing only this consumer's
     /// cursor. Non-consuming, unlike [`Self::take_clipboard`], so every viewer
     /// observes the event.
-    pub(crate) fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
+    pub fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
         osc52_clipboard_after(
             &self.signals.clipboard_latest,
             &self.signals.clipboard_seq,
@@ -3232,7 +3192,7 @@ impl VtChannel {
     /// `resize-window`, instead of waiting for the periodic reconcile. Reseeds
     /// from `capture-pane` because tmux reflows on resize while `pipe-pane`
     /// carries no reflow redraw (see `seed_parser`).
-    pub(crate) fn set_grid_size_with_deadline(
+    pub fn set_grid_size_with_deadline(
         &self,
         cols: u16,
         rows: u16,
@@ -3279,7 +3239,7 @@ impl VtChannel {
     /// guard drops. Callers that resize the pane must go through this, so a
     /// concurrent geometry probe can tell that what it read may already be
     /// obsolete.
-    pub(crate) fn begin_resize(&self, cols: u16, rows: u16) -> ResizeInFlight<'_> {
+    pub fn begin_resize(&self, cols: u16, rows: u16) -> ResizeInFlight<'_> {
         let token = self.resize_state().begin(pack_size(cols, rows));
         ResizeInFlight {
             channel: self,
@@ -3343,13 +3303,13 @@ impl VtChannel {
     /// last resized to. Its grid still describes the old layout, so viewers
     /// render from `capture-pane` (which reads the resized pane) until a reseed
     /// lands, rather than publishing cells for a pane that is gone.
-    pub(crate) fn grid_resync_pending(&self) -> bool {
+    pub fn grid_resync_pending(&self) -> bool {
         self.pending_resync_target().is_some()
     }
 
     /// The geometry still owed, for a caller that wants to drive the reseed
     /// rather than wait for the periodic reconcile.
-    pub(crate) fn pending_resync_target(&self) -> Option<(u16, u16)> {
+    pub fn pending_resync_target(&self) -> Option<(u16, u16)> {
         let mut state = self.resize_state();
         if state.owed == 0 {
             return None;
@@ -3372,18 +3332,23 @@ impl VtChannel {
     /// bypasses [`Self::sample_with_deadline`], so without this nothing would
     /// re-read the pane while the grid is out of service and the expectation
     /// could never resolve. Rate-limited inside, like every other caller.
-    pub(crate) fn reconcile_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
+    pub fn reconcile_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         self.reconcile_grid(deadline);
     }
 
     /// Time since this channel armed (and seeded from `capture-pane`).
-    pub(crate) fn seed_age(&self) -> Duration {
+    pub fn seed_age(&self) -> Duration {
         self.armed_at.elapsed()
+    }
+
+    /// Moves with every chunk of pane output, inside a synchronized-output bracket too.
+    pub fn output_generation(&self) -> u64 {
+        self.grid_gen.load(Ordering::Relaxed)
     }
 
     /// Whether the pane is inside a synchronized-output bracket, i.e. the grid
     /// currently holds a frame the app has not finished drawing.
-    pub(crate) fn sync_hold_active(&self) -> bool {
+    pub fn sync_hold_active(&self) -> bool {
         self.signals.hold_active()
     }
 
@@ -3391,16 +3356,16 @@ impl VtChannel {
     /// channel that never connected, or whose pipe has since closed, reports
     /// `false` so input and capture fall back to the legacy tmux path instead
     /// of writing into a dead socket or sampling a frozen grid.
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.lifecycle() == VtLifecycle::Live
     }
 
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
         VtLifecycle::load(&self.lifecycle)
     }
-    #[cfg(feature = "e2e-tests")]
-    pub(crate) fn e2e_arm_result(&self) -> (bool, &str) {
-        (self.input, &self.owner_id)
+    #[cfg(debug_assertions)]
+    pub fn e2e_owner(&self) -> &str {
+        &self.owner_id
     }
 
     /// Take the newest OSC 52 clipboard write the pane has emitted since the
@@ -3409,7 +3374,7 @@ impl VtChannel {
     /// TUI capture worker, which forwards it to the host clipboard. Queries
     /// and empty writes are filtered out at the scanner, so a taken value is
     /// always non-empty text.
-    pub(crate) fn take_clipboard(&self) -> Option<String> {
+    pub fn take_clipboard(&self) -> Option<String> {
         self.clipboard
             .lock()
             .ok()
@@ -3421,7 +3386,7 @@ impl VtChannel {
     /// condvar pair its retarget/cadence nudges use, so pane output wakes it
     /// into an immediate sample instead of letting the echo sit out the
     /// remainder of a poll interval.
-    pub(crate) fn set_change_wakeup(&self, wakeup: ChangeWakeup) {
+    pub fn set_change_wakeup(&self, wakeup: ChangeWakeup) {
         if let Ok(mut guard) = self.wakeup.lock() {
             *guard = Some(wakeup);
         }
@@ -3434,7 +3399,7 @@ impl VtChannel {
     /// lone keystroke echo) and small during a back-to-back stream (a
     /// multi-chunk repaint). `None` until the first chunk arrives, so the caller
     /// leaves frame pacing untouched.
-    pub(crate) fn chunk_timing(&self) -> Option<(u64, u64)> {
+    pub fn chunk_timing(&self) -> Option<(u64, u64)> {
         if self.chunk_seq.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -3442,81 +3407,19 @@ impl VtChannel {
         Some((since_last, self.prev_gap_ms.load(Ordering::Relaxed)))
     }
 
-    pub(crate) fn belongs_to(
-        &self,
-        physical: Option<&crate::session::LegacyToolObservation>,
-    ) -> bool {
-        self.physical.as_deref() == physical
+    pub fn input_receipt(&self) -> Option<&crate::session::LegacyToolObservation> {
+        self.physical.as_ref()
     }
 
-    pub(crate) fn input_mode(&self) -> Option<bool> {
-        (self.input && self.is_alive()).then(|| self.app_cursor.load(Ordering::Relaxed))
+    pub fn matches_input_pane(&self, physical: &crate::session::LegacyToolObservation) -> bool {
+        self.physical.as_ref() == Some(physical)
     }
 
-    pub(crate) fn cursor_mode(&self) -> Option<bool> {
-        self.is_alive()
-            .then(|| self.app_cursor.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn paste_text(&self, text: &str) -> bool {
-        if self.input_mode().is_none() {
-            return false;
-        }
-        let bracketed = self
-            .parser
-            .lock()
-            .is_ok_and(|p| p.screen().bracketed_paste());
-        self.write_input(&paste_bytes(text, bracketed))
-    }
-
-    pub(crate) fn write_input(&self, bytes: &[u8]) -> bool {
-        use std::io::Write;
-        if !self.input || !self.is_alive() {
-            return false;
-        }
-        let mut guard = self.stream.lock().unwrap();
-        let Some(stream) = guard.as_mut() else {
-            return false;
-        };
-        let deadline = Instant::now() + INPUT_WRITE_BUDGET;
-        let mut pending = bytes;
-        let mut adjusted = false;
-        let delivered = loop {
-            if pending.is_empty() {
-                break true;
-            }
-            match stream.write(pending) {
-                Ok(0) => break false,
-                Ok(count) => pending = &pending[count..],
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break false,
-            }
-            if pending.is_empty() {
-                break true;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break false;
-            }
-            // SO_SNDTIMEO alone bounds one write, not a progressively drained
-            // batch. Only the uncommon partial/EINTR path adjusts the remainder.
-            if stream.set_write_timeout(Some(remaining)).is_err() {
-                break false;
-            }
-            adjusted = true;
-        };
-        if adjusted && stream.set_write_timeout(Some(INPUT_WRITE_BUDGET)).is_err() {
-            // Do not change a confirmed prefix/full write into a replay request.
-            // Retire only this writer; output has its own read-side descriptor.
-            *guard = None;
-        }
-        delivered
-    }
-    pub(crate) fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
+    pub fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        crate::tmux::Session::from_name(&self.name).release_vt_pipe_owner_with_deadline(
+        release_session(self.physical.as_ref(), &self.name).release_vt_pipe_owner_with_deadline(
             &self.owner_id,
             &self.target,
             deadline,
@@ -3553,8 +3456,9 @@ impl Drop for VtChannel {
 /// grid, so prompt redraws cannot affect the displayed frame. It is also the
 /// output-wake source for snapshot surfaces: [`Self::subscribe_output`] fires
 /// when the pane writes and once more when the observer dies.
-pub(crate) struct Osc52Channel {
+pub struct Osc52Channel {
     name: String,
+    receipt: Option<crate::session::LegacyToolObservation>,
     /// Fencing token for this exact pipe generation.
     owner_id: String,
     target: String,
@@ -3577,17 +3481,31 @@ impl Osc52Channel {
     /// Arm a read-only observer. `pipe-pane` is exclusive, so this uses the
     /// same cross-process owner lease as a VT grid and only runs when the grid
     /// transport is disabled for the displayed terminal pane.
-    pub(crate) fn acquire(name: &str) -> Option<Arc<Self>> {
+    pub fn acquire(
+        name: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+    ) -> Option<Arc<Self>> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        Self::acquire_with_deadline(name, &deadline)
+        Self::acquire_for_pane(name, receipt, &deadline)
     }
 
-    pub(crate) fn acquire_with_deadline(
+    pub fn acquire_with_deadline(
         name: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<Arc<Self>> {
+        Self::acquire_for_pane(name, None, deadline)
+    }
+
+    fn acquire_for_pane(
+        name: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<Arc<Self>> {
+        let matches = |channel: &Self| {
+            receipt.is_none_or(|receipt| channel.receipt.as_ref() == Some(receipt))
+        };
         if let Some(channel) = lookup_osc52(name).filter(|channel| channel.is_alive()) {
-            return Some(channel);
+            return matches(&channel).then_some(channel);
         }
         let arm_lock = OSC52_ARM_LOCKS
             .lock()
@@ -3598,9 +3516,9 @@ impl Osc52Channel {
         let result = {
             let _armed = arm_lock.lock().unwrap();
             if let Some(channel) = lookup_osc52(name).filter(|channel| channel.is_alive()) {
-                Some(channel)
+                matches(&channel).then_some(channel)
             } else {
-                Self::arm(name, deadline).map(|channel| {
+                Self::arm(name, receipt, deadline).map(|channel| {
                     let channel = Arc::new(channel);
                     OSC52_REGISTRY
                         .lock()
@@ -3618,11 +3536,18 @@ impl Osc52Channel {
         result
     }
 
-    fn arm(name: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> Option<Self> {
+    fn arm(
+        name: &str,
+        receipt: Option<&crate::session::LegacyToolObservation>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<Self> {
         if !tmux_supports_pipe_pane_io(deadline) {
             return None;
         }
-        let target = super::utils::first_pane_id_with_deadline(name, deadline)?;
+        let target = match receipt {
+            Some(receipt) => receipt.identity.pane_id.clone(),
+            None => super::utils::first_pane_id_with_deadline(name, deadline)?,
+        };
         let session = crate::tmux::Session::from_name(name);
         let owner = new_pipe_owner_id();
         if session.claim_vt_owner_with_deadline(
@@ -3650,7 +3575,7 @@ impl Osc52Channel {
             session.release_vt_owner_with_deadline(&owner, deadline);
             return None;
         };
-        let Some(exe) = pipe_executable() else {
+        let Some(exe) = std::env::current_exe().ok() else {
             let _ = std::fs::remove_dir_all(&sock_dir);
             session.release_vt_owner_with_deadline(&owner, deadline);
             return None;
@@ -3676,8 +3601,9 @@ impl Osc52Channel {
             sh_quote(&exe.to_string_lossy()),
             sh_quote(&sock_path.to_string_lossy())
         );
+        let scope = receipt.map_or(VtPipeScope::Unpiped, VtPipeScope::Bound);
         let armed = session
-            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, true, deadline);
+            .arm_vt_pipe_if_owner_with_deadline(&owner, &target, "-O", &pipe_cmd, scope, deadline);
         if !armed {
             stop.store(true, Ordering::Relaxed);
             session.release_vt_pipe_owner_with_deadline(&owner, &target, deadline);
@@ -3700,6 +3626,7 @@ impl Osc52Channel {
         }
         Some(Self {
             name: name.to_string(),
+            receipt: receipt.cloned(),
             owner_id: owner,
             target,
             clipboard,
@@ -3714,43 +3641,43 @@ impl Osc52Channel {
         })
     }
 
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
     /// The pane this observer's pipe is armed on.
-    pub(crate) fn target(&self) -> &str {
+    pub fn target(&self) -> &str {
         &self.target
     }
 
     /// A per-viewer receiver that changes on every pane write and when the
     /// observer dies (then [`Self::is_alive`] is false).
-    pub(crate) fn subscribe_output(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub fn subscribe_output(&self) -> tokio::sync::watch::Receiver<u64> {
         self.output.subscribe()
     }
 
     /// Start a new consumer at the current event sequence. This intentionally
     /// skips a value emitted before the consumer began observing, mirroring the
     /// old per-WebSocket watch receiver's `borrow_and_update` baseline.
-    pub(crate) fn clipboard_sequence(&self) -> u64 {
+    pub fn clipboard_sequence(&self) -> u64 {
         self.clipboard_seq.load(Ordering::Acquire)
     }
 
     /// Return the latest clipboard write after `seen`, advancing only this
     /// consumer's cursor. Unlike a destructive slot read, every WebSocket can
     /// mark an event seen while only its size owner forwards it.
-    pub(crate) fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
+    pub fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
         osc52_clipboard_after(&self.clipboard, &self.clipboard_seq, seen)
     }
 
     /// Keep the exclusive pipe owner lease alive while the terminal snapshot
     /// worker still observes this pane.
-    pub(crate) fn refresh_owner_heartbeat(&self) {
+    pub fn refresh_owner_heartbeat(&self) {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         self.refresh_owner_heartbeat_with_deadline(&deadline);
     }
 
-    pub(crate) fn refresh_owner_heartbeat_with_deadline(
+    pub fn refresh_owner_heartbeat_with_deadline(
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
@@ -3765,11 +3692,11 @@ impl Osc52Channel {
         let _ = crate::tmux::Session::from_name(&self.name)
             .refresh_vt_owner_with_deadline(&self.owner_id, deadline);
     }
-    pub(crate) fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
+    pub fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        let session = crate::tmux::Session::from_name(&self.name);
+        let session = release_session(self.receipt.as_ref(), &self.name);
         session.release_vt_pipe_owner_with_deadline(&self.owner_id, &self.target, deadline);
         let _ = UnixStream::connect(&self.sock_path);
         if let Some(reader) = self.reader.lock().unwrap().take() {
@@ -3850,35 +3777,16 @@ impl Drop for Osc52Channel {
     }
 }
 
-/// Test double for a channel that never armed a pipe: no reader thread, no
-/// socket, flags set by the caller. Shared with consumer tests in other modules.
-#[cfg(test)]
-pub(crate) fn dummy_channel_with_input(
-    name: &str,
-    dir: &std::path::Path,
-    input: bool,
-) -> (Arc<VtChannel>, Arc<AtomicU8>) {
-    dummy_channel_with_physical(name, dir, input, None)
-}
-
-#[cfg(test)]
-fn dummy_channel_with_physical(
-    name: &str,
-    dir: &std::path::Path,
-    input: bool,
-    physical: Option<Arc<crate::session::LegacyToolObservation>>,
-) -> (Arc<VtChannel>, Arc<AtomicU8>) {
+/// Test double for a channel that never armed a pipe.
+#[cfg(any(test, debug_assertions))]
+fn dummy_output_channel(name: &str, dir: &std::path::Path) -> (Arc<VtChannel>, Arc<AtomicU8>) {
     let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
     let ch = Arc::new(VtChannel {
         name: name.to_string(),
-        input,
         owner_id: new_pipe_owner_id(),
-        target: physical
-            .as_ref()
-            .map(|pane| pane.identity.pane_id.clone())
-            .unwrap_or_else(|| format!("={name}:^")),
-        physical,
+        target: format!("={name}:^"),
         server_pid: String::new(),
+        physical: None,
         parser: Arc::new(Mutex::new(new_parser(4, 20, SCROLLBACK_LINES))),
         stream: Arc::new(Mutex::new(None)),
         app_cursor: Arc::new(AtomicBool::new(false)),
@@ -3909,16 +3817,22 @@ fn dummy_channel_with_physical(
     (ch, lifecycle)
 }
 
-/// Publish a live test double for `name` with the given input capability and
-/// DECCKM state, as `acquire` would. The returned `Arc` keeps it registered.
-#[cfg(test)]
-pub(crate) fn register_live_for_test(
+/// Publish a test grid with the same physical receipt as a real pipe.
+#[cfg(any(test, debug_assertions))]
+pub fn register_live_for_test(
     name: &str,
     dir: &std::path::Path,
-    input: bool,
     app_cursor: bool,
 ) -> Arc<VtChannel> {
-    let (channel, lifecycle) = dummy_channel_with_input(name, dir, input);
+    let (mut channel, lifecycle) = dummy_output_channel(name, dir);
+    let (receipt, _, _) =
+        crate::tmux::utils::observe_pane(name, &crate::tmux::TmuxCommandDeadline::new())
+            .expect("observe the test pipe's pane")
+            .expect("the test pipe has a pane");
+    let fixture = Arc::get_mut(&mut channel).unwrap();
+    fixture.target.clone_from(&receipt.identity.pane_id);
+    fixture.server_pid = receipt.server.pid.to_string();
+    fixture.physical = Some(receipt);
     channel.app_cursor.store(app_cursor, Ordering::Relaxed);
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
@@ -3929,13 +3843,13 @@ pub(crate) fn register_live_for_test(
 }
 
 /// [`register_live_for_test`] holding `target`, as a channel armed on that pane would.
-#[cfg(test)]
-pub(crate) fn register_live_target_for_test(
+#[cfg(any(test, debug_assertions))]
+pub fn register_live_target_for_test(
     name: &str,
     dir: &std::path::Path,
     target: &str,
 ) -> Arc<VtChannel> {
-    let (mut channel, lifecycle) = dummy_channel_with_input(name, dir, false);
+    let (mut channel, lifecycle) = dummy_output_channel(name, dir);
     Arc::get_mut(&mut channel).expect("fresh channel").target = target.to_string();
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
@@ -3945,30 +3859,8 @@ pub(crate) fn register_live_target_for_test(
     channel
 }
 
-#[cfg(test)]
-pub(crate) fn register_live_with_physical_for_test(
-    name: &str,
-    dir: &std::path::Path,
-    physical: Arc<crate::session::LegacyToolObservation>,
-    app_cursor: bool,
-) -> (Arc<VtChannel>, UnixStream) {
-    let (channel, lifecycle) = dummy_channel_with_physical(name, dir, true, Some(physical));
-    let (stream, peer) = UnixStream::pair().expect("input pair");
-    stream
-        .set_write_timeout(Some(INPUT_WRITE_BUDGET))
-        .expect("bounded input writer");
-    *channel.stream.lock().unwrap() = Some(stream);
-    channel.app_cursor.store(app_cursor, Ordering::Relaxed);
-    VtLifecycle::Live.store(&lifecycle);
-    REGISTRY
-        .lock()
-        .unwrap()
-        .insert(name.to_owned(), Arc::downgrade(&channel));
-    (channel, peer)
-}
-
-#[cfg(test)]
-pub(crate) struct HeldVtDrain {
+#[cfg(any(test, debug_assertions))]
+pub struct HeldVtDrain {
     drain: Arc<Mutex<DrainControl>>,
     original: Option<DrainControl>,
     peer: UnixStream,
@@ -3976,13 +3868,13 @@ pub(crate) struct HeldVtDrain {
     reader: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl HeldVtDrain {
-    pub(crate) fn observed_probe(&mut self) -> bool {
+    pub fn observed_probe(&mut self) -> bool {
         self.probes.recv_timeout(Duration::from_secs(5)).is_ok()
     }
 
-    pub(crate) fn acknowledge_next(&mut self) {
+    pub fn acknowledge_next(&mut self) {
         use std::io::Write;
         let mut control = self.drain.lock().unwrap();
         control.next_now = Some(Instant::now());
@@ -3994,7 +3886,7 @@ impl HeldVtDrain {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for HeldVtDrain {
     fn drop(&mut self) {
         // Wake the native reader before joining, including on assertion unwind.
@@ -4010,9 +3902,9 @@ impl Drop for HeldVtDrain {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl VtChannel {
-    pub(crate) fn hold_drain_for_test(&self) -> HeldVtDrain {
+    pub fn hold_drain_for_test(&self) -> HeldVtDrain {
         let (stream, peer) = UnixStream::pair().expect("held native drain socket");
         peer.set_write_timeout(Some(Duration::from_secs(5)))
             .expect("held drain ACK timeout");
@@ -4053,73 +3945,14 @@ impl VtChannel {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn unregister_for_test(name: &str) {
+#[cfg(any(test, debug_assertions))]
+pub fn unregister_for_test(name: &str) {
     REGISTRY.lock().unwrap().remove(name);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn paste_bytes_mirror_tmux_paste_buffer() {
-        assert_eq!(paste_bytes("a\nb", false), b"a\rb");
-        assert_eq!(paste_bytes("a\nb", true), b"\x1b[200~a\rb\x1b[201~");
-        assert_eq!(paste_bytes("", true), b"\x1b[200~\x1b[201~");
-    }
-
-    #[test]
-    fn pipe_owner_ids_are_unique_per_channel_generation() {
-        assert_ne!(new_pipe_owner_id(), new_pipe_owner_id());
-    }
-
-    #[test]
-    fn transient_version_failure_is_not_cached() {
-        let cache = std::sync::OnceLock::new();
-        assert!(!cached_tmux_support(&cache, || None));
-        assert!(cache.get().is_none());
-        assert!(cached_tmux_support(&cache, || parse_tmux_pipe_support(
-            "tmux 3.4"
-        )));
-        assert_eq!(cache.get(), Some(&true));
-        assert!(cached_tmux_support(&cache, || panic!(
-            "cached result must win"
-        )));
-
-        let cases = [
-            ("tmux 3.3a", Some(false)),
-            ("tmux next-3.5", Some(true)),
-            ("bad", None),
-        ];
-        for (version, expected) in cases {
-            assert_eq!(parse_tmux_pipe_support(version), expected, "{version}");
-        }
-    }
-
-    #[test]
-    fn pipe_input_requires_a_tmux_that_survives_a_dead_pane_write() {
-        // Through 3.7a, tmux keeps the pipe-pane bufferevent after a pane's
-        // process exits under remain-on-exit, so the next byte written to the
-        // dead pane's input is a NULL bufferevent_write that takes the whole
-        // server (every session) down. Output streaming is unaffected.
-        let cases = [
-            ("tmux 3.4", Some(false)),
-            ("tmux 3.5a", Some(false)),
-            ("tmux 3.7a", Some(false)),
-            ("tmux 3.8", Some(true)),
-            ("tmux next-3.8", Some(true)),
-            ("tmux 4.0", Some(true)),
-            ("bad", None),
-        ];
-        for (version, expected) in cases {
-            assert_eq!(
-                parse_tmux_pipe_input_support(version),
-                expected,
-                "{version}"
-            );
-        }
-    }
 
     fn osc8(uri: &str, text: &str) -> String {
         format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\")
@@ -4219,123 +4052,6 @@ mod tests {
     }
 
     #[test]
-    fn osc8_split_across_reads_still_marks_its_cells() {
-        let url = "https://example.com/x";
-        let raw = format!("{}\r\n", osc8(url, "link"));
-        let raw = raw.as_bytes();
-        for split in 1..raw.len() {
-            let mut grid = new_parser(2, 20, 0);
-            feed(&mut grid, &raw[..split]);
-            feed(&mut grid, &raw[split..]);
-            assert_eq!(
-                row_to_ansi(&grid, 0, 20),
-                format!("\x1b[0m{}", osc8(url, "link")),
-                "split at {split}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_linked_emoji_presentation_keeps_its_width() {
-        let url = "https://example.com/heart";
-        for text in ["\u{2764}\u{FE0F}", "e\u{301}\u{2764}\u{FE0F}"] {
-            let mut plain = new_parser(2, 20, 0);
-            feed(&mut plain, format!("{text}x").as_bytes());
-            let linked = format!("{}x", osc8(url, text));
-            // Whole, and split at every byte, including before and within U+FE0F.
-            for split in 0..linked.len() {
-                let mut grid = new_parser(2, 20, 0);
-                feed(&mut grid, &linked.as_bytes()[..split]);
-                feed(&mut grid, &linked.as_bytes()[split..]);
-                assert_eq!(
-                    grid.screen().cursor_position(),
-                    plain.screen().cursor_position(),
-                    "{text:?} split at {split}"
-                );
-                assert_eq!(
-                    row_to_ansi(&grid, 0, 20),
-                    format!("\x1b[0m{}x", osc8(url, text)),
-                    "{text:?} split at {split}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_link_never_costs_its_cell_text() {
-        let url = "https://example.com/cell";
-        let six = "\u{301}".repeat(6);
-        let ten = "\u{301}".repeat(10);
-        // (linked input, the same text unlinked, whether its first cell still
-        // has room for the link); each ends on a linked `x`.
-        let cases = [
-            (
-                osc8(url, "\u{845b}\u{E0101}x"),
-                "\u{845b}\u{E0101}x".to_string(),
-                true,
-            ),
-            (osc8(url, "e\u{301}x"), "e\u{301}x".to_string(), true),
-            (osc8(url, &format!("e{ten}x")), format!("e{ten}x"), false),
-            // Escapes that leave the cursor put, so the marks wait for the accents.
-            (
-                osc8(url, &format!("e\x1b[31m{six}x")),
-                format!("e\x1b[31m{six}x"),
-                true,
-            ),
-            (
-                format!("{}{six}{}", osc8(url, "e"), osc8(url, "x")),
-                format!("e{six}x"),
-                true,
-            ),
-        ];
-        let shown = |grid: &Grid| crate::tmux::utils::strip_ansi(&row_to_ansi(grid, 0, 20));
-        for (linked_input, plain_input, linked_cell) in cases {
-            let mut plain = new_parser(2, 20, 0);
-            feed(&mut plain, plain_input.as_bytes());
-            let x = plain.screen().cursor_position().1 - 1;
-            // Split at every byte, so a read can end between the glyph and its
-            // accents; the last `x` is linked only once its mark is flushed.
-            for split in 0..=linked_input.len() {
-                let mut linked = new_parser(2, 20, 0);
-                feed(&mut linked, &linked_input.as_bytes()[..split]);
-                feed_whole(&mut linked, &linked_input.as_bytes()[split..]);
-                let at = format!("{plain_input:?} split at {split}");
-                assert_eq!(shown(&linked), shown(&plain), "{at}");
-                let first =
-                    crate::tmux::osc8::split_cell(linked.screen().cell(0, 0).unwrap().contents());
-                assert_eq!(first.1.is_some(), linked_cell, "{at}");
-                let last =
-                    crate::tmux::osc8::split_cell(linked.screen().cell(0, x).unwrap().contents());
-                assert!(last.1.is_some(), "{at}: the next cell keeps its link");
-            }
-        }
-    }
-
-    #[test]
-    fn an_osc8_target_keeps_every_semicolon() {
-        // vte keeps 16 parameters: `8`, the params field, then the target's
-        // pieces, so a target with 14 or more semicolons passes its cap.
-        for semicolons in [13, 14, 30] {
-            let url = format!("https://example.com/a{}", ";x".repeat(semicolons));
-            let want = format!("\x1b[0m{}", osc8(&url, "go"));
-            // vt100 and the scan both skip U+FFFD, so it ends no event.
-            for lead in ["", "\u{fffd}"] {
-                let input = format!("{lead}{}", osc8(&url, "go"));
-                for split in 0..input.len() {
-                    let mut grid = new_parser(2, 20, 0);
-                    feed(&mut grid, &input.as_bytes()[..split]);
-                    feed_whole(&mut grid, &input.as_bytes()[split..]);
-                    assert_eq!(
-                        row_to_ansi(&grid, 0, 20),
-                        want,
-                        "{semicolons} semicolons, lead {lead:?}, split at {split}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn osc8_ids_free_once_no_cell_names_them() {
         let uri = |n: usize| format!("https://example.com/{n}");
         let runs = 3 * 1024;
@@ -4404,125 +4120,6 @@ mod tests {
         assert_eq!(
             row_to_ansi(&grid, 0, 30),
             format!("\x1b[0m{}", osc8(&uri(runs), "fresh"))
-        );
-    }
-
-    #[test]
-    fn a_seed_restores_the_soft_wraps_tmux_reported() {
-        // (name, body, wrapped rows from the joined capture, grid rows' wraps)
-        let cases: &[(&str, &str, &[u32], &[u32])] = &[
-            ("a full row continues", "abcdefghij\nkl\n$\n", &[0], &[0]),
-            ("no wraps", "abc\ndef\n", &[], &[]),
-            // A capture at another width: joining would shift the layout.
-            (
-                "a row short of the grid keeps its break",
-                "abcdef\ngh\n",
-                &[0],
-                &[],
-            ),
-            (
-                "a selector widening the last glyph fills the row",
-                "abcdefgh\u{2764}\u{FE0F}\nkl\n",
-                &[0],
-                &[0],
-            ),
-            (
-                "a row a wide glyph left short keeps its break",
-                "abcdefghi\n\u{4e2d}x\n",
-                &[0],
-                &[],
-            ),
-        ];
-        for (name, body, wraps, want) in cases {
-            let mut grid = new_parser(4, 10, 100);
-            feed(
-                &mut grid,
-                &assemble_seed_stream(body.as_bytes(), wraps, &PaneSeedState::default(), (10, 4)),
-            );
-            let window = grid_content(&mut grid, 4, 10, 4);
-            assert_eq!(window.wrapped, *want, "{name}");
-            let texts: Vec<String> = window
-                .content
-                .lines()
-                .map(crate::tmux::utils::strip_ansi)
-                .map(|l| l.trim_end().to_string())
-                .collect();
-            let expect: Vec<&str> = body.lines().collect();
-            assert_eq!(&texts[..expect.len()], &expect[..], "{name}: rows stay put");
-        }
-    }
-
-    #[test]
-    fn grid_content_preserves_interior_padding() {
-        // A TUI lays a row out by positioning the cursor, not by writing runs of
-        // spaces: "A" at col 0, then jump the cursor to col 11 (`ESC[12G`) and
-        // write "B". The 10 cells in between are *default* (never written), so
-        // vt100's `rows_formatted` skips them with `ESC[10C` (cursor forward).
-        // `ansi_to_tui` ignores cursor movement, so the gap collapsed to "AB"
-        // and aligned UIs lost their spacing (#2433). The literal serializer
-        // must emit those columns as real spaces.
-        let mut p = new_parser(2, 20, 0);
-        p.process(b"A\x1b[12GB");
-        let content = grid_content(&mut p, 2, 20, 2).content;
-        assert!(
-            content.contains("A          B"),
-            "interior padding collapsed:\n{content:?}"
-        );
-        // No cursor-forward escape may leak into preview content.
-        assert!(
-            !content.contains("\x1b[10C") && !content.contains("\x1b[C"),
-            "cursor-forward escape leaked:\n{content:?}"
-        );
-    }
-
-    /// Display columns a row occupies once its escape sequences are removed.
-    /// Measured as width, not `chars().count()`, so a wide glyph is counted as
-    /// the two columns it actually paints.
-    fn visible_width(row: &str) -> usize {
-        use unicode_width::UnicodeWidthStr;
-        UnicodeWidthStr::width(crate::tmux::utils::strip_ansi(row).as_str())
-    }
-
-    #[test]
-    fn capture_rows_padded_fills_every_row_to_the_pane_width() {
-        // (capture, width, height, visible text per row when it is pinned)
-        let cases: [(&str, u16, u16, Option<&[&str]>); 8] = [
-            ("ab\nlonger\n", 8, 3, Some(&["ab", "longer", ""])),
-            ("line-1\nline-2\n", 10, 2, Some(&["line-1", "line-2"])),
-            ("\x1b[41mred", 8, 1, Some(&["red"])),
-            ("ab漢", 4, 1, Some(&["ab漢"])),
-            ("ab漢", 7, 1, Some(&["ab漢"])),
-            ("abc漢", 4, 2, None),
-            ("keep", 3, 1, None),
-            ("abcdefgh", 4, 2, None),
-        ];
-        for (capture, width, height, text) in cases {
-            let rows = capture_rows_padded(capture.as_bytes(), width, height);
-            assert_eq!(rows.len(), usize::from(height), "{capture:?}");
-            for row in &rows {
-                assert_eq!(
-                    visible_width(row),
-                    usize::from(width),
-                    "{capture:?}: {row:?}"
-                );
-            }
-            if let Some(text) = text {
-                let plain: Vec<String> = rows
-                    .iter()
-                    .map(|r| crate::tmux::utils::strip_ansi(r).trim_end().to_string())
-                    .collect();
-                assert_eq!(plain, text, "{capture:?}");
-            }
-        }
-        let styled = &capture_rows_padded(b"\x1b[41mred", 8, 1)[0];
-        assert!(
-            styled.ends_with("\x1b[0m     "),
-            "padding not reset: {styled:?}"
-        );
-        let full = &capture_rows_padded("ab漢".as_bytes(), 4, 1)[0];
-        assert!(
-            !full.ends_with(' '),
-            "a full row takes no padding: {full:?}"
         );
     }
 
@@ -4597,61 +4194,6 @@ mod tests {
             VtRefreshResult::Failed,
         );
     }
-    #[test]
-    fn lf_to_crlf_unstaircases_seed_rows() {
-        // capture-pane joins rows with bare LF; fed raw, the vt100 parser
-        // staircases each row off the previous one's end column. lf_to_crlf
-        // must make every row start at column 0 (regression: an idle/parked
-        // prompt whose seed never gets a live repaint rendered staircased,
-        // putting the cursor on the wrong row).
-        let raw = b"line-1\nline-2\nREADY> ";
-        let mut staircased = new_parser(6, 40, 0);
-        staircased.process(raw);
-        assert_eq!(
-            staircased.screen().cell(1, 0).map(|c| c.contents()),
-            Some(""),
-            "control: bare LF should staircase (row 1 col 0 empty)"
-        );
-
-        let mut fixed = new_parser(6, 40, 0);
-        fixed.process(&lf_to_crlf(raw));
-        assert_eq!(
-            fixed.screen().cell(0, 0).map(|c| c.contents()),
-            Some("l"),
-            "row 0 starts at col 0"
-        );
-        assert_eq!(
-            fixed.screen().cell(1, 0).map(|c| c.contents()),
-            Some("l"),
-            "row 1 must start at col 0, not staircase"
-        );
-        assert_eq!(
-            fixed.screen().cell(2, 0).map(|c| c.contents()),
-            Some("R"),
-            "prompt row starts at col 0"
-        );
-    }
-
-    #[test]
-    fn lf_to_crlf_leaves_existing_crlf_alone() {
-        assert_eq!(lf_to_crlf(b"a\r\nb"), b"a\r\nb");
-        assert_eq!(lf_to_crlf(b"a\nb"), b"a\r\nb");
-    }
-
-    #[test]
-    fn strip_trailing_row_terminator_drops_only_the_last_newline() {
-        // Only the single terminating newline goes; the padded blank rows stay
-        // so the visible screen keeps its true vertical position.
-        assert_eq!(
-            strip_trailing_row_terminator(b"line-1\nREADY> \n\n\n"),
-            b"line-1\nREADY> \n\n"
-        );
-        // A CRLF terminator drops both bytes.
-        assert_eq!(strip_trailing_row_terminator(b"a\r\nb\r\n"), b"a\r\nb");
-        // No terminator: unchanged.
-        assert_eq!(strip_trailing_row_terminator(b"READY>"), b"READY>");
-        assert_eq!(strip_trailing_row_terminator(b""), b"");
-    }
 
     /// The seed lands the cursor at the queried, visible-screen-relative
     /// position (bottom-anchored when the pane outgrew the grid), honours its
@@ -4695,344 +4237,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn seeded_cursor_row_reduces_to_cursor_y_when_heights_agree() {
-        // The mapping must be the identity on the normal path (any scrollback
-        // depth, grid as tall as the pane) and fall back to it when the probe
-        // reported no geometry at all.
-        let body = |rows: usize| -> Vec<u8> {
-            let mut out = Vec::new();
-            for i in 0..rows {
-                out.extend_from_slice(format!("r{i}\n").as_bytes());
-            }
-            out
-        };
-        // (body rows, pane_height, cursor_y, grid rows, expected row)
-        let cases: [(usize, u16, u16, u16, u16); 4] = [
-            (4, 4, 2, 4, 2),
-            // Six rows of scrollback ahead of a 4-row pane.
-            (10, 4, 2, 4, 2),
-            // No geometry in the probe: keep the plain mapping.
-            (4, 0, 2, 4, 2),
-            // Grid taller than the pane, so nothing scrolled off: the body's
-            // own history still offsets the cursor by its depth.
-            (4, 2, 1, 6, 3),
-        ];
-        for (body_rows, pane_height, cursor_y, rows, want) in cases {
-            let state = PaneSeedState {
-                cursor_y,
-                pane_height,
-                ..Default::default()
-            };
-            assert_eq!(
-                seeded_cursor_row(&body(body_rows), &state, rows),
-                want,
-                "body_rows={body_rows} pane_height={pane_height} cursor_y={cursor_y} rows={rows}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_seed_state_reads_extended_probe_fields() {
-        // The probe line carries the drift-detector fields (history_size,
-        // pane_height, pane_width) after the mode/cursor fields; all must
-        // parse.
-        let s = parse_seed_state("1 0 1 0 7 12 0 1 345 48 120");
-        assert!(s.alt && !s.mouse && s.mouse_sgr && !s.mouse_all);
-        assert_eq!((s.cursor_x, s.cursor_y), (7, 12));
-        assert!(!s.cursor_visible && s.app_cursor);
-        assert_eq!(
-            (s.history_size, s.pane_height, s.pane_width),
-            (345, 48, 120)
-        );
-        // A truncated line falls back to the old defaults instead of erroring,
-        // so a probe against an odd tmux build still seeds something usable.
-        let short = parse_seed_state("0 0 0 0 3 4");
-        assert_eq!((short.cursor_x, short.cursor_y), (3, 4));
-        assert!(short.cursor_visible);
-        assert_eq!(
-            (short.history_size, short.pane_height, short.pane_width),
-            (0, 0, 0)
-        );
-    }
-
-    #[test]
-    fn split_seed_capture_separates_body_and_probe() {
-        // The probe rides the same tmux invocation as the capture and lands as
-        // the LAST output line. The body must survive byte-for-byte, blank
-        // padded rows included, with its own trailing newline intact (that is
-        // what `strip_trailing_row_terminator` expects to drop).
-        let raw = b"row-a\n\n\nrow-d\n0 0 0 0 5 3 1 0 12 24\n";
-        let (body, probe) = split_seed_capture(raw);
-        assert_eq!(body, b"row-a\n\n\nrow-d\n");
-        let post = parse_seed_state(probe);
-        assert_eq!((post.cursor_x, post.cursor_y), (5, 3));
-        assert_eq!((post.history_size, post.pane_height), (12, 24));
-
-        // No capture rows at all (a zero-height oddity): the single line is
-        // the probe, the body is empty.
-        let (body, probe) = split_seed_capture(b"0 0 0 0 1 2 1 0 0 5\n");
-        assert!(body.is_empty());
-        assert_eq!(parse_seed_state(probe).cursor_y, 2);
-
-        assert_eq!(split_seed_capture(b""), (&b""[..], ""));
-    }
-
-    #[test]
-    fn is_probe_line_rejects_swallowed_capture_rows() {
-        // A chained `capture-pane ; display-message` exits 0 even when the
-        // display-message half silently fails (pane died mid-chain, verified
-        // on tmux 3.6), so the split can hand back a capture row where the
-        // probe belongs. The gate must reject anything that isn't the probe's
-        // exact all-numeric field shape.
-        let fields = SEED_STATE_FMT.split_whitespace().count();
-        let probe = vec!["7"; fields].join(" ");
-        assert!(is_probe_line(&probe));
-        // Shell-ish pane content.
-        assert!(!is_probe_line("$ cargo build --release"));
-        assert!(!is_probe_line("zsh: command not found: python"));
-        // Numeric but truncated (an old tmux missing a format variable, or a
-        // half-written line).
-        assert!(!is_probe_line(&vec!["1"; fields - 1].join(" ")));
-        // One extra field is just as wrong as one missing.
-        assert!(!is_probe_line(&vec!["1"; fields + 1].join(" ")));
-        assert!(!is_probe_line(""));
-    }
-
-    #[test]
-    fn seed_probe_agreement_detects_drift() {
-        // `capture_seed_snapshot` accepts a snapshot only when the probes
-        // bracketing the capture compare equal; every drift a mid-seed pane can
-        // exhibit must break equality so the seed retries instead of pairing a
-        // stale cursor with newer cells.
-        let base = parse_seed_state("0 0 0 0 10 20 1 0 100 40 80");
-        assert_eq!(base, parse_seed_state("0 0 0 0 10 20 1 0 100 40 80"));
-        // Cursor moved (an echo, a CUP).
-        assert_ne!(base, parse_seed_state("0 0 0 0 11 20 1 0 100 40 80"));
-        // Scrolled with the cursor pinned to the same row: only history grew.
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 1 0 101 40 80"));
-        // Alt-screen flip (a full-screen app starting or quitting).
-        assert_ne!(base, parse_seed_state("1 0 0 0 10 20 1 0 100 40 80"));
-        // Resize mid-seed changes the cursor's coordinate space.
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 1 0 100 41 80"));
-        // Width-only resize rewraps the body while height, history, and cursor
-        // can all compare equal.
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 1 0 100 40 79"));
-        // DECTCEM toggle (app showed/hid the caret between the probes).
-        assert_ne!(base, parse_seed_state("0 0 0 0 10 20 0 0 100 40 80"));
-    }
-
     /// A hand-built channel (no tmux, no forwarder) for registry / sample tests.
     fn dummy_channel(name: &str, dir: &std::path::Path) -> (Arc<VtChannel>, Arc<AtomicU8>) {
-        dummy_channel_with_input(name, dir, true)
-    }
-
-    #[test]
-    fn output_only_channel_never_writes_to_the_pane() {
-        // An output-only channel (tmux without the dead-pane pipe fix) must
-        // steer every keystroke to the send-keys fallback and never touch the
-        // socket, even when a forwarder is connected; a full channel delivers.
-        for (input, delivered) in [(false, false), (true, true)] {
-            let name = format!("aoe_test_vt_input_{input}_{}", std::process::id());
-            let dir = tempfile::tempdir().expect("tempdir");
-            let listener = UnixListener::bind(dir.path().join("s.sock")).expect("bind");
-            let writer = UnixStream::connect(dir.path().join("s.sock")).expect("connect");
-            let (mut pane_side, _) = listener.accept().expect("accept");
-            pane_side
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .expect("read timeout");
-            let (channel, lifecycle) = dummy_channel_with_input(&name, dir.path(), input);
-            *channel.stream.lock().unwrap() = Some(writer);
-            VtLifecycle::Live.store(&lifecycle);
-            REGISTRY
-                .lock()
-                .unwrap()
-                .insert(name.clone(), Arc::downgrade(&channel));
-
-            assert_eq!(channel.input_mode().is_some(), delivered, "input={input}");
-            assert_eq!(channel.write_input(b"x"), delivered, "input={input}");
-            let mut buf = [0u8; 8];
-            let got = pane_side.read(&mut buf).unwrap_or(0);
-            let want: &[u8] = if delivered { b"x" } else { b"" };
-            assert_eq!(&buf[..got], want, "input={input}");
-
-            REGISTRY.lock().unwrap().remove(&name);
-        }
-    }
-
-    #[test]
-    fn output_only_channel_still_reports_the_pane_cursor_mode() {
-        // The web terminal re-encodes the browser's normal-mode cursor keys for
-        // a DECCKM app before `send-keys -H` delivers them literally, so the
-        // grid's cursor mode must stay readable while socket input is off.
-        let name = format!("aoe_test_vt_cursor_mode_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let channel = register_live_for_test(&name, dir.path(), false, true);
-
-        assert_eq!(channel.cursor_mode(), Some(true));
-        assert_eq!(channel.input_mode(), None);
-
-        VtLifecycle::fail(&channel.lifecycle);
-        assert_eq!(channel.cursor_mode(), None, "a dead grid's mode is stale");
-
-        unregister_for_test(&name);
-    }
-
-    /// An authoritative refresh reinstalls the grid rather than standing the
-    /// channel down. The install goes through the same fence as the arm-time
-    /// seed, so a snapshot still cannot land ahead of bytes the forwarder or
-    /// the reader socket are holding; a refresh that cannot capture reports
-    /// Failed and leaves the current grid in service.
-    #[test]
-    fn authoritative_refresh_reseeds_rather_than_standing_down() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (channel, lifecycle) = dummy_channel("aoe_test_vt_fallback", dir.path());
-        VtLifecycle::Live.store(&lifecycle);
-        channel.stop.store(true, Ordering::Relaxed);
-
-        let deadline = crate::tmux::TmuxCommandDeadline::with_timeout(Duration::ZERO);
-        assert_eq!(
-            channel.refresh_authoritatively(&deadline),
-            VtRefreshResult::Failed,
-            "a capture that cannot run reports Failed, not a stand-down"
-        );
-        assert_eq!(
-            channel.lifecycle(),
-            VtLifecycle::Live,
-            "a failed refresh must leave the live grid in service"
-        );
-    }
-
-    /// A channel whose forwarder disconnected is recoverable: the pane usually
-    /// comes back under the same tmux name after a restart, so `acquire` must
-    /// re-arm rather than hand out the corpse.
-    #[test]
-    fn failed_registry_entry_is_rearmed_rather_than_reused() {
-        let name = format!("aoe_test_vt_failed_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (channel, lifecycle) = dummy_channel(&name, dir.path());
-        VtLifecycle::fail(&lifecycle);
-        REGISTRY
-            .lock()
-            .unwrap()
-            .insert(name.clone(), Arc::downgrade(&channel));
-
-        assert_eq!(
-            lookup(&name).map(|c| c.lifecycle()),
-            Some(VtLifecycle::Failed),
-        );
-        // No tmux pane backs this name, so the re-arm fails and yields None;
-        // the point is that it was attempted rather than short-circuited.
-        assert!(VtChannel::acquire(&name).is_none());
-
-        REGISTRY.lock().unwrap().remove(&name);
-    }
-
-    #[test]
-    fn reader_exit_marks_the_lifecycle_failed() {
-        let lifecycle = AtomicU8::new(VtLifecycle::Live as u8);
-        VtLifecycle::fail(&lifecycle);
-        assert_eq!(VtLifecycle::load(&lifecycle), VtLifecycle::Failed);
-    }
-
-    #[test]
-    fn expired_deadline_bounds_worker_owned_channel_shutdown() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (channel, _) = dummy_channel("aoe_test_vt_shutdown", dir.path());
-        let channel = Arc::try_unwrap(channel).ok().expect("sole channel owner");
-        let deadline = crate::tmux::TmuxCommandDeadline::with_timeout(Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(5));
-        let started = Instant::now();
-        channel.shutdown_with_deadline(&deadline);
-        assert!(channel.stop.load(Ordering::Relaxed));
-        assert!(started.elapsed() < Duration::from_millis(500));
-        drop(channel);
-
-        let late_dir = tempfile::tempdir().expect("late reader tempdir");
-        let sock_path = late_dir.path().join("late-reader.sock");
-        let listener = UnixListener::bind(&sock_path).expect("bind late reader");
-        let stop = Arc::new(AtomicBool::new(false));
-        let reader_stop = stop.clone();
-        let reader = std::thread::spawn(move || {
-            let _ = listener.accept();
-            let deadline = Instant::now() + Duration::from_millis(750);
-            while !reader_stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let started = Instant::now();
-        stop_and_wake_reader(&stop, &sock_path);
-        reader.join().expect("late reader exits");
-        assert!(stop.load(Ordering::Relaxed));
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "arm-timeout cleanup must stop a reader accepted after the deadline",
-        );
-    }
-
-    #[test]
-    fn sample_rows_padded_renders_the_visible_grid_at_the_requested_rectangle() {
-        // The live composite asks for pane 0's rectangle as tmux reports it,
-        // which can differ from the grid's own size mid-resize. Every returned
-        // row must occupy exactly the requested width, and there must be
-        // exactly the requested number of them, or the panes spliced to the
-        // right of this one shift.
-        let name = format!("aoe_test_vt_padded_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel(&name, dir.path());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let sample_rows =
-            |cols, rows| ch.sample_rows_padded_with_clock(cols, rows, &deadline, || 100);
-        ch.parser
-            .lock()
-            .unwrap()
-            .process(b"hello\r\nworld\r\n\x1b[41mfilled");
-
-        // Exact rectangle.
-        let sample = sample_rows(20, 4).expect("sample");
-        let (rows, cursor) = (sample.rows, sample.cursor);
-        assert!(!sample.incomplete, "no bracket open: publishable");
-        assert_eq!(rows.len(), 4);
-        for (i, r) in rows.iter().enumerate() {
-            assert_eq!(
-                crate::tmux::utils::strip_ansi(r).chars().count(),
-                20,
-                "row {i} not padded to width: {r:?}"
-            );
-        }
-        assert!(crate::tmux::utils::strip_ansi(&rows[0]).starts_with("hello"));
-        assert!(crate::tmux::utils::strip_ansi(&rows[1]).starts_with("world"));
-        // Cursor comes straight off the grid and is always trustworthy.
-        assert!(cursor.position_reliable);
-
-        // Narrower and shorter than the grid: truncate, never overflow.
-        let rows = sample_rows(6, 2).expect("sample").rows;
-        assert_eq!(rows.len(), 2);
-        for r in &rows {
-            assert_eq!(crate::tmux::utils::strip_ansi(r).chars().count(), 6);
-        }
-
-        // Taller than the grid (tmux says the pane grew before the grid caught
-        // up): the extra rows are blank filler at the right width, not rows
-        // borrowed from elsewhere.
-        let rows = sample_rows(10, 6).expect("sample").rows;
-        assert_eq!(rows.len(), 6);
-        for (i, r) in rows.iter().enumerate() {
-            let plain = crate::tmux::utils::strip_ansi(r);
-            assert_eq!(plain.chars().count(), 10, "row {i}: {r:?}");
-            if i >= 4 {
-                assert!(plain.trim().is_empty(), "row {i} should be filler: {r:?}");
-            }
-        }
-
-        // Mid-bracket the rows are a half-drawn repaint. A composite splices
-        // them into the window next to panes captured whole, so the sample says
-        // so and the preview keeps the frame it has.
-        ch.signals.begin_hold(100);
-        let held = sample_rows(20, 4).expect("sample");
-        assert!(held.incomplete, "mid-bracket rows are not publishable");
-        ch.signals.end_hold();
-        assert!(!sample_rows(20, 4).expect("sample").incomplete);
+        dummy_output_channel(name, dir)
     }
 
     #[test]
@@ -5062,6 +4269,82 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn live_channel_survives_a_split_before_its_pane() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_reorder");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("cat"), "default")?;
+        let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let receipt = session.observe_input_pane(&pane)?;
+        let dir = tempfile::tempdir()?;
+        let (mut before, lifecycle) = dummy_output_channel(guard.name(), dir.path());
+        let channel = Arc::get_mut(&mut before).expect("fresh channel");
+        channel.target = pane;
+        channel.server_pid = receipt.server.pid.to_string();
+        channel.physical = Some(receipt);
+        VtLifecycle::Live.store(&lifecycle);
+        REGISTRY
+            .lock()
+            .unwrap()
+            .insert(guard.name().to_owned(), Arc::downgrade(&before));
+        let output = crate::tmux::tmux_command()
+            .args(["split-window", "-b", "-d", "-t", &before.target, "cat"])
+            .output()?;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_ne!(
+            crate::tmux::utils::first_pane_id_with_deadline(guard.name(), &deadline).as_deref(),
+            Some(before.target.as_str()),
+        );
+
+        let unavailable = VtChannel::acquire_with_deadline(
+            guard.name(),
+            &crate::tmux::TmuxCommandDeadline::expiring_after_commands(0),
+        );
+        assert!(matches!(unavailable, Err(VtUnavailable::Other)));
+        assert!(
+            before.is_alive(),
+            "an unknown probe cannot shut down the shared channel"
+        );
+        let after = VtChannel::acquire(guard.name()).expect("acquire after reordering");
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the original pane did not change"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn grid_shutdown_frees_its_lease_after_a_rename() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_renamed");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("cat"), "default")?;
+        let dir = tempfile::tempdir()?;
+        let grid = register_live_for_test(guard.name(), dir.path(), false);
+        assert!(session.claim_vt_owner(&grid.owner_id, crate::tmux::VT_OWNER_TTL));
+        let renamed = crate::tmux::test_helpers::TmuxTestSession::from_name(format!(
+            "{}_renamed",
+            guard.name()
+        ));
+        session.rename(renamed.name())?;
+
+        grid.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
+
+        let owner = crate::tmux::test_helpers::pane_field(&grid.target, "#{@aoe_vt_owner}");
+        assert_eq!(owner, "");
+        Ok(())
+    }
+
+    #[test]
     fn paste_through_a_failed_channel_keeps_its_pane_only_while_it_is_in_the_session() {
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -5076,7 +4359,12 @@ mod tests {
                 .args(args)
                 .output()
                 .expect("tmux");
-            assert!(output.status.success(), "tmux {args:?}");
+            assert!(
+                output.status.success(),
+                "tmux {args:?}: {}, {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
         let create = |name: &str| {
@@ -5173,168 +4461,33 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_acquire_for_one_session_serializes_without_deadlock() {
-        // Two racing acquires for the same (nonexistent) session must both
-        // come back (None here, since there is no pane to arm), not deadlock
-        // on the per-session arm lock, and a dead registry entry must not
-        // wedge the serialized path either.
-        let name = format!("aoe_test_vt_race_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (dead, _alive) = dummy_channel(&name, dir.path());
-        REGISTRY
-            .lock()
-            .unwrap()
-            .insert(name.clone(), Arc::downgrade(&dead));
-
-        let arm_lock = Arc::new(Mutex::new(()));
-        ARM_LOCKS
-            .lock()
-            .unwrap()
-            .insert(name.clone(), arm_lock.clone());
-        let held_arm = arm_lock.lock().unwrap();
-        let n1 = name.clone();
-        let t1 = std::thread::spawn(move || VtChannel::acquire(&n1));
-        let n2 = name.clone();
-        let t2 = std::thread::spawn(move || VtChannel::acquire(&n2));
-        let arrival = Instant::now() + Duration::from_secs(5);
-        while Arc::strong_count(&arm_lock) < 4 {
-            assert!(
-                Instant::now() < arrival,
-                "both acquires must reach the held arm lock"
-            );
-            std::thread::yield_now();
-        }
-        drop(held_arm);
-        drop(arm_lock);
-        let r1 = t1.join().expect("thread 1");
-        let r2 = t2.join().expect("thread 2");
-        assert!(
-            r1.is_none_or(|c| c.is_alive()) && r2.is_none_or(|c| c.is_alive()),
-            "neither racer may receive a dead channel"
-        );
-        // Finished arm locks are pruned by the next acquire (the last
-        // finisher retains only its own): after an unrelated acquire runs,
-        // the raced session's lock must be gone from the map.
-        let other = format!("aoe_test_vt_race_other_{}", std::process::id());
-        let _ = VtChannel::acquire(&other);
-        assert!(
-            !ARM_LOCKS.lock().unwrap().contains_key(&name),
-            "arm locks must prune once no acquire is in flight"
-        );
-
-        REGISTRY.lock().unwrap().remove(&name);
-    }
-
-    #[test]
-    fn sample_serves_cache_until_grid_gen_bumps() {
-        // The cache must key on the grid generation: same gen => cached
-        // assembly (even if the parser has quietly advanced, the reader
-        // always bumps gen first in real operation); bumped gen => fresh
-        // assembly. `reconcile_grid` stays quiescent here because
-        // `last_size_check` is fresh, so no tmux fork runs.
-        let name = format!("aoe_test_vt_cache_{}", std::process::id());
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel(&name, dir.path());
-
-        ch.parser.lock().unwrap().process(b"one");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let first = ch.sample(4).content;
-        assert!(first.contains("one"), "fresh assembly:\n{first:?}");
-
-        // Advance the parser WITHOUT bumping gen: the cache must still serve
-        // the old frame (this is what makes an idle pane's cadence cheap).
-        ch.parser.lock().unwrap().process(b" two");
-        let cached = ch.sample(4).content;
-        assert!(
-            !cached.contains("two"),
-            "same generation must serve the cached assembly:\n{cached:?}"
-        );
-
-        // Bump gen (what the reader does per chunk): fresh assembly.
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let fresh = ch.sample(4).content;
-        assert!(
-            fresh.contains("two"),
-            "bumped generation must reassemble:\n{fresh:?}"
-        );
-
-        // A different window size also misses the cache.
-        let wider = ch.sample(3).content;
-        assert!(wider.contains("two"), "window change must reassemble");
-    }
-
-    #[test]
-    fn seed_replays_application_cursor_mode() {
-        // `#{keypad_cursor_flag}` reports DECCKM; the seed must replay it so a
-        // channel armed while an app is already in application-cursor mode
-        // (vim, a full-screen agent) encodes arrows as `ESC O A` from the
-        // first keystroke, instead of misencoding until the app re-emits the
-        // mode. This also pins the vt100 primitive: `ESC [ ? 1 h` must
-        // surface as `application_cursor()`, which is what `seed_parser`
-        // stores into the channel's input-path flag.
+    fn seed_replays_bracketed_paste_mode() {
+        // An agent enables DECSET 2004 once at startup. A channel armed later
+        // seeds from `capture-pane`, which carries no modes, so the flag must be
+        // replayed or the input writer sends a multi-line paste unbracketed and
+        // the agent submits it line by line.
         let on = PaneSeedState {
-            app_cursor: true,
+            bracketed_paste: true,
             ..Default::default()
         };
         let mut p = new_parser(4, 10, 0);
         p.process(&assemble_seed_stream(b"hi\n", &[], &on, (80, 4)));
         assert!(
-            p.screen().application_cursor(),
-            "keypad_cursor_flag=1 must seed DECCKM"
+            p.screen().bracketed_paste(),
+            "bracket_paste_flag=1 must seed DECSET 2004"
         );
 
-        let off = PaneSeedState::default();
         let mut p = new_parser(4, 10, 0);
-        p.process(&assemble_seed_stream(b"hi\n", &[], &off, (80, 4)));
+        p.process(&assemble_seed_stream(
+            b"hi\n",
+            &[],
+            &PaneSeedState::default(),
+            (80, 4),
+        ));
         assert!(
-            !p.screen().application_cursor(),
-            "keypad_cursor_flag=0 must leave DECCKM off"
+            !p.screen().bracketed_paste(),
+            "bracket_paste_flag=0 must leave DECSET 2004 off"
         );
-    }
-
-    #[test]
-    fn reader_bumps_grid_gen_per_chunk() {
-        use std::io::Write;
-
-        // The sample cache keys on the grid generation; every parsed chunk
-        // must bump it, or a stale cached assembly would be served after new
-        // output landed.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let stop = Arc::new(AtomicBool::new(false));
-        let grid_gen = Arc::new(AtomicU64::new(0));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: Arc::new(Mutex::new(new_parser(24, 80, 0))),
-            stop: stop.clone(),
-            seeded: Arc::new(AtomicBool::new(true)),
-            snapshot: Arc::new(Mutex::new(())),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: Arc::new(AtomicU64::new(0)),
-            settled_chunk_seq: Arc::new(AtomicU64::new(0)),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: grid_gen.clone(),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        conn.write_all(b"first-chunk").expect("write");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while grid_gen.load(Ordering::Relaxed) < 1 {
-            assert!(Instant::now() < deadline, "reader never bumped grid_gen");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
     }
 
     #[test]
@@ -5386,60 +4539,6 @@ mod tests {
         assert!(
             available,
             "snapshot must stay available during the readiness wait"
-        );
-    }
-
-    #[test]
-    fn an_idle_reader_links_the_last_glyph_of_a_closed_run() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let stop = Arc::new(AtomicBool::new(false));
-        let parser = Arc::new(Mutex::new(new_parser(2, 20, 0)));
-        let grid_gen = Arc::new(AtomicU64::new(0));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            seeded: Arc::new(AtomicBool::new(true)),
-            snapshot: Arc::new(Mutex::new(())),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: Arc::new(AtomicU64::new(0)),
-            settled_chunk_seq: Arc::new(AtomicU64::new(0)),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: grid_gen.clone(),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        let url = "https://example.com/idle";
-        conn.write_all(osc8(url, "go").as_bytes()).expect("write");
-
-        // The read ends on the run's close, so the `o` mark waits for a read
-        // that never comes until the idle poll flushes it.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let linked = loop {
-            let row = row_to_ansi(&parser.lock().unwrap(), 0, 20);
-            if row == format!("\x1b[0m{}", osc8(url, "go")) || Instant::now() > deadline {
-                break row;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
-        assert_eq!(linked, format!("\x1b[0m{}", osc8(url, "go")));
-        assert!(
-            grid_gen.load(Ordering::Relaxed) >= 2,
-            "the flush bumps grid_gen"
         );
     }
 
@@ -5557,301 +4656,6 @@ mod tests {
     }
 
     #[test]
-    fn seed_swap_abandons_a_chunk_that_landed_during_capture() {
-        use std::io::Write;
-
-        // #3617: `capture_seed_stream` forks tmux, so a chunk can reach the
-        // live parser between the snapshot and the swap. Replacing the parser
-        // would drop it from both grids and pipe-pane cannot redeliver it, so
-        // the swap must stand down instead. Deterministic without tmux: drive
-        // `run_reader` over a raw socket, then call the swap directly with the
-        // generation a snapshot swap would have sampled before its capture.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let stop = Arc::new(AtomicBool::new(false));
-        let parser = Arc::new(Mutex::new(new_parser(24, 80, 0)));
-        let app_cursor = Arc::new(AtomicBool::new(false));
-        let grid_gen = Arc::new(AtomicU64::new(0));
-        let chunk_seq = Arc::new(AtomicU64::new(0));
-        let settled_chunk_seq = Arc::new(AtomicU64::new(0));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            seeded: Arc::new(AtomicBool::new(true)),
-            snapshot: Arc::new(Mutex::new(())),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: app_cursor.clone(),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: chunk_seq.clone(),
-            settled_chunk_seq: settled_chunk_seq.clone(),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: grid_gen.clone(),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-
-        // The generation a snapshot swap reads before forking its capture.
-        let since = grid_gen.load(Ordering::Relaxed);
-        // The pane resumes output while that capture is in flight.
-        conn.write_all(b"post-snapshot-chunk").expect("write");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while grid_gen.load(Ordering::Relaxed) == since {
-            assert!(Instant::now() < deadline, "reader never applied the chunk");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-
-        let seed =
-            assemble_seed_stream(b"snapshot-body\n", &[], &PaneSeedState::default(), (80, 24));
-        assert_eq!(
-            swap_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                Some(since),
-                &seed,
-                (80, 24),
-                SeedGuard {
-                    chunk: Some((&chunk_seq, &settled_chunk_seq, 0)),
-                    pipe: None,
-                },
-            ),
-            VtRefreshResult::Busy,
-            "swap must stand down once a chunk has landed"
-        );
-        let grid = parser.lock().expect("parser").screen().contents();
-        assert!(
-            grid.contains("post-snapshot-chunk"),
-            "the raced chunk must survive in the live grid:\n{grid:?}"
-        );
-
-        // Same swap once the grid is quiet at the sampled generation: applies.
-        let quiet = grid_gen.load(Ordering::Relaxed);
-        let expected_chunk_seq = chunk_seq.load(Ordering::Acquire);
-        assert_eq!(
-            swap_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                Some(quiet),
-                &seed,
-                (80, 24),
-                SeedGuard {
-                    chunk: Some((&chunk_seq, &settled_chunk_seq, expected_chunk_seq)),
-                    pipe: None,
-                },
-            ),
-            VtRefreshResult::Refreshed,
-            "an unraced swap must apply the snapshot"
-        );
-        let grid = parser.lock().expect("parser").screen().contents();
-        assert!(
-            grid.contains("snapshot-body") && !grid.contains("post-snapshot-chunk"),
-            "snapshot must replace the grid:\n{grid:?}"
-        );
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
-    }
-
-    #[test]
-    fn seed_counts_output_from_before_the_capture_fork_as_captured() {
-        use std::io::Write;
-
-        // Arming probes the pane before forking the capture, and a repainting
-        // pane lands chunks in that window. tmux parses a chunk before it can
-        // run a command sent after it, so those chunks are in the snapshot and
-        // must not make the install stand down. A chunk after the fork still must.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let stop = Arc::new(AtomicBool::new(false));
-        let parser = Arc::new(Mutex::new(new_parser(24, 80, 0)));
-        let app_cursor = Arc::new(AtomicBool::new(false));
-        let grid_gen = Arc::new(AtomicU64::new(0));
-        let chunk_seq = Arc::new(AtomicU64::new(0));
-        let settled_chunk_seq = Arc::new(AtomicU64::new(0));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            seeded: Arc::new(AtomicBool::new(true)),
-            snapshot: Arc::new(Mutex::new(())),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: app_cursor.clone(),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: chunk_seq.clone(),
-            settled_chunk_seq: settled_chunk_seq.clone(),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: grid_gen.clone(),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        let wait_settled = |n: u64| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while settled_chunk_seq.load(Ordering::Acquire) < n {
-                assert!(Instant::now() < deadline, "reader never settled chunk {n}");
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        };
-        let no_fence = || SeedInstallFence {
-            snapshot: None,
-            socket: None,
-            control: None,
-        };
-        let sink = || SeedSink {
-            parser: &parser,
-            app_cursor: &app_cursor,
-            grid_gen: &grid_gen,
-        };
-
-        let result = seed_parser_with(
-            sink(),
-            true,
-            (80, 24),
-            Some((&chunk_seq, &settled_chunk_seq)),
-            no_fence(),
-            |sample| {
-                conn.write_all(b"probe-window-chunk").expect("write");
-                wait_settled(1);
-                let sampled = sample();
-                let body = assemble_seed_stream(
-                    b"snapshot-body\n",
-                    &[],
-                    &PaneSeedState::default(),
-                    (80, 24),
-                );
-                Some((body, sampled))
-            },
-        );
-        assert_eq!(
-            result,
-            VtRefreshResult::Refreshed,
-            "output settled before the capture fork is part of the snapshot"
-        );
-        let grid = parser.lock().expect("parser").screen().contents();
-        assert!(
-            grid.contains("snapshot-body"),
-            "snapshot must be installed:\n{grid:?}"
-        );
-
-        let result = seed_parser_with(
-            sink(),
-            true,
-            (80, 24),
-            Some((&chunk_seq, &settled_chunk_seq)),
-            no_fence(),
-            |sample| {
-                let sampled = sample();
-                conn.write_all(b"capture-window-chunk").expect("write");
-                wait_settled(2);
-                let body = assemble_seed_stream(
-                    b"stale-snapshot\n",
-                    &[],
-                    &PaneSeedState::default(),
-                    (80, 24),
-                );
-                Some((body, sampled))
-            },
-        );
-        assert_eq!(
-            result,
-            VtRefreshResult::Busy,
-            "output after the capture fork must still fence the install"
-        );
-        let grid = parser.lock().expect("parser").screen().contents();
-        assert!(
-            grid.contains("capture-window-chunk") && !grid.contains("stale-snapshot"),
-            "the raced chunk must survive in the live grid:\n{grid:?}"
-        );
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
-    }
-
-    #[test]
-    fn unread_pipe_chunk_blocks_snapshot_replay() {
-        use std::io::{Read, Write};
-
-        let (mut reader, mut writer) = UnixStream::pair().expect("pipe pair");
-        writer.write_all(b"UNREAD-MARKER").expect("queue output");
-
-        let parser = Mutex::new(new_parser(24, 80, 0));
-        let app_cursor = AtomicBool::new(false);
-        let grid_gen = AtomicU64::new(0);
-        let chunk_seq = AtomicU64::new(0);
-        let settled_chunk_seq = AtomicU64::new(0);
-        let seed_state = PaneSeedState {
-            cursor_x: b"UNREAD-MARKER".len() as u16,
-            ..PaneSeedState::default()
-        };
-        let seed = assemble_seed_stream(b"UNREAD-MARKER\n", &[], &seed_state, (80, 24));
-
-        assert_eq!(
-            swap_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                None,
-                &seed,
-                (80, 24),
-                SeedGuard {
-                    chunk: Some((&chunk_seq, &settled_chunk_seq, 0)),
-                    pipe: Some(&reader),
-                },
-            ),
-            VtRefreshResult::Busy,
-            "a snapshot must not overtake output still queued in the pipe",
-        );
-
-        let mut unread = [0; b"UNREAD-MARKER".len()];
-        reader.read_exact(&mut unread).expect("drain output");
-        parser.lock().unwrap().process(&unread);
-
-        assert_eq!(
-            swap_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                None,
-                &seed,
-                (80, 24),
-                SeedGuard {
-                    chunk: Some((&chunk_seq, &settled_chunk_seq, 0)),
-                    pipe: Some(&reader),
-                },
-            ),
-            VtRefreshResult::Refreshed,
-            "a drained pipe allows the snapshot to install",
-        );
-
-        let contents = parser.lock().unwrap().screen().contents();
-        assert!(
-            contents.matches("UNREAD-MARKER").count() == 1,
-            "the unread pipe chunk must be applied exactly once:\n{contents:?}"
-        );
-    }
-
-    #[test]
     fn forwarder_read_barrier_blocks_snapshot_installation() {
         use std::io::{Read, Write};
         use std::sync::mpsc;
@@ -5866,7 +4670,7 @@ mod tests {
             pump_pane_output_with_hook(
                 pane_reader.as_raw_fd(),
                 &forwarder,
-                Some(&forwarder_control),
+                Some(forwarder_control),
                 &mut || {
                     if pause_once {
                         pause_once = false;
@@ -5923,353 +4727,42 @@ mod tests {
         forwarder_thread.join().expect("forwarder exits");
     }
 
-    /// Input remains usable while drain owns control, before its native deadline.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn entered_drain_leaves_input_socket_available() {
+    fn forwarder_closes_control_after_failed_ack_but_keeps_forwarding() {
         use std::io::{Read, Write};
+        use std::net::Shutdown;
 
-        let (mut data_reader, data_forwarder) = UnixStream::pair().expect("data pair");
-        let (parent_control, mut forwarder_control) = UnixStream::pair().expect("control pair");
-        forwarder_control
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("bound probe wait");
-        let (before_deadline, entered_rx, resume_tx) = TestRendezvous::new();
-        let socket = Arc::new(Mutex::new(Some(data_forwarder)));
-        let control = Mutex::new(DrainControl {
-            stream: Some(parent_control),
-            next_generation: 0,
-            before_deadline: Some(before_deadline),
-            next_now: None,
-        });
-        let parser = Mutex::new(new_parser(6, 40, 0));
-        let app_cursor = AtomicBool::new(false);
-        let grid_gen = AtomicU64::new(0);
-        let snapshot = Mutex::new(());
-        let seed_socket = Arc::clone(&socket);
-        let seed = std::thread::spawn(move || {
-            install_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                None,
-                b"INPUT-MUTEX-SEED\r\n",
-                (40, 6),
-                SeedGuard {
-                    chunk: None,
-                    pipe: None,
-                },
-                SeedInstallFence {
-                    snapshot: Some(&snapshot),
-                    socket: Some(&seed_socket),
-                    control: Some(&control),
-                },
-            )
-        });
-
-        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
-        let wrote_input = socket
-            .try_lock()
-            .map(|mut guard| {
-                guard
-                    .as_mut()
-                    .is_some_and(|stream| stream.write_all(b"x").is_ok())
-            })
-            .unwrap_or(false);
-        let mut input = [0; 1];
-        let received_input = wrote_input && data_reader.read_exact(&mut input).is_ok();
-
-        let resumed = resume_tx.send(());
-        drop(resume_tx);
-        let probe = read_drain_frame(&mut forwarder_control);
-        if let Ok((DRAIN_PROBE, generation)) = probe {
-            let _ = forwarder_control.write_all(&drain_frame(DRAIN_ACK, generation));
-        }
-        let result = seed.join();
-
-        entered.expect("drain is held after acquiring control and before its deadline");
-        resumed.expect("resume drain");
-        assert!(
-            received_input,
-            "input must traverse the socket while drain is held"
+        let (pane_reader, mut pane_writer) = UnixStream::pair().unwrap();
+        let (mut reader, forwarder) = UnixStream::pair().unwrap();
+        let (mut parent, mut control) = UnixStream::pair().unwrap();
+        control.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(
+            control.write_all(b"ack").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
         );
-        assert_eq!(&input, b"x");
-        assert!(matches!(probe, Ok((DRAIN_PROBE, _))), "receive drain probe");
-        // The native deadline can expire after release; drain protocol has separate tests.
-        assert!(matches!(
-            result.expect("seed exits"),
-            VtRefreshResult::Busy | VtRefreshResult::Refreshed
-        ));
-    }
+        let mut fd = libc::pollfd {
+            fd: parent.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+        parent.write_all(&drain_frame(DRAIN_PROBE, 0)).unwrap();
 
-    #[test]
-    fn drain_timeout_ignores_late_ack_and_recovers_on_retry() {
-        use std::io::{Read, Write};
-        use std::sync::mpsc;
-
-        let (mut data_reader, mut data_forwarder) = UnixStream::pair().expect("data pair");
-        let (parent_control, mut forwarder_control) = UnixStream::pair().expect("control pair");
-        let (probe_tx, probe_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let (late_ack_tx, late_ack_rx) = mpsc::channel();
-        let (matching_tx, matching_rx) = mpsc::channel();
-        let (written_tx, written_rx) = mpsc::channel();
-        forwarder_control
+        let thread = std::thread::spawn(move || {
+            pump_pane_output(pane_reader.as_raw_fd(), &forwarder, Some(control));
+        });
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+        assert_ne!(fd.revents & libc::POLLHUP, 0);
+        reader
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let forwarder = std::thread::spawn(move || {
-            let (kind, generation) =
-                read_drain_frame(&mut forwarder_control).expect("receive first drain probe");
-            assert_eq!(kind, DRAIN_PROBE);
-            probe_tx.send(()).expect("signal held probe");
-            resume_rx.recv().expect("release held pane byte");
-            data_forwarder
-                .write_all(b"RETRY-MARKER")
-                .expect("forward held pane byte");
-            late_ack_tx
-                .send(
-                    forwarder_control
-                        .write_all(&drain_frame(DRAIN_ACK, generation))
-                        .is_ok(),
-                )
-                .expect("report late ack");
-            let (kind, generation) =
-                read_drain_frame(&mut forwarder_control).expect("receive retry drain probe");
-            assert_eq!(kind, DRAIN_PROBE);
-            matching_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("release matching ACK");
-            forwarder_control
-                .write_all(&drain_frame(DRAIN_ACK, generation))
-                .expect("acknowledge retry probe");
-            // The final positive seed is not a scheduling test: queue its ACK
-            // before that operation starts its native deadline.
-            forwarder_control
-                .write_all(&drain_frame(DRAIN_ACK, generation.wrapping_add(1)))
-                .expect("prequeue seed ACK");
-            written_tx.send(()).expect("matching and seed ACKs written");
-            let (kind, next) =
-                read_drain_frame(&mut forwarder_control).expect("receive seed probe");
-            assert_eq!((kind, next), (DRAIN_PROBE, generation.wrapping_add(1)));
-        });
-
-        let control = Mutex::new(DrainControl {
-            stream: Some(parent_control),
-            next_generation: 0,
-            before_deadline: None,
-            next_now: None,
-        });
-        let parser = Mutex::new(new_parser(6, 40, 0));
-        let app_cursor = AtomicBool::new(false);
-        let grid_gen = AtomicU64::new(0);
-        let first = swap_drained_seeded_parser(
-            SeedSink {
-                parser: &parser,
-                app_cursor: &app_cursor,
-                grid_gen: &grid_gen,
-            },
-            None,
-            b"RETRY-MARKER\r\n",
-            (40, 6),
-            DrainedSeedGuard {
-                guard: SeedGuard {
-                    chunk: None,
-                    pipe: Some(&data_reader),
-                },
-                control: &control,
-            },
-        );
-        probe_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("forwarder receives first probe");
-        assert_eq!(
-            first,
-            VtRefreshResult::Busy,
-            "timed-out drain must stand down"
-        );
-        assert!(
-            control.lock().unwrap().stream.is_some(),
-            "a timed-out control connection remains available for a correlated retry"
-        );
-
-        resume_tx.send(()).expect("release forwarder");
-        let mut marker = [0; b"RETRY-MARKER".len()];
-        data_reader
-            .read_exact(&mut marker)
-            .expect("drain late pane byte");
-        assert_eq!(&marker, b"RETRY-MARKER");
-        assert!(
-            late_ack_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("late ack result"),
-            "the control stream remains open so the retry can observe generations"
-        );
-
-        let (second_read, rejected_rx, resume_read) = TestRendezvous::new();
-        let (rejected, written, retried) = std::thread::scope(|scope| {
-            let control = &control;
-            let retry = scope.spawn(move || {
-                let now = Instant::now();
-                let mut reads = 0;
-                let mut second_read = Some(second_read);
-                drain_forwarder_with_io(
-                    control,
-                    || now,
-                    |stream| {
-                        reads += 1;
-                        if reads == 2 && !second_read.take().unwrap().hold() {
-                            return Err(std::io::ErrorKind::Interrupted.into());
-                        }
-                        read_drain_frame(stream)
-                    },
-                )
-            });
-            let rejected = rejected_rx.recv_timeout(Duration::from_secs(5));
-            let _ = matching_tx.send(());
-            let written = written_rx.recv_timeout(Duration::from_secs(5));
-            let _ = resume_read.send(());
-            (rejected, written, retry.join())
-        });
-
-        control.lock().unwrap().next_now = Some(Instant::now());
-        assert_eq!(
-            swap_drained_seeded_parser(
-                SeedSink {
-                    parser: &parser,
-                    app_cursor: &app_cursor,
-                    grid_gen: &grid_gen,
-                },
-                None,
-                b"RETRY-MARKER\r\n",
-                (40, 6),
-                DrainedSeedGuard {
-                    guard: SeedGuard {
-                        chunk: None,
-                        pipe: Some(&data_reader),
-                    },
-                    control: &control,
-                },
-            ),
-            VtRefreshResult::Refreshed,
-            "the correlated connection remains usable for the seed retry"
-        );
-        forwarder.join().expect("forwarder exits");
-        rejected.expect("drain rejected the stale ACK before requesting another frame");
-        written.expect("matching ACK was written before the next read");
-        assert!(
-            retried.expect("retry exits"),
-            "matching ACK completes the retry"
-        );
-    }
-
-    #[test]
-    fn grid_content_preserves_color() {
-        // SGR 31 (red fg) on "X" must round-trip as an SGR escape, not a bare
-        // cursor move, so color survives into the preview.
-        let mut p = new_parser(2, 20, 0);
-        p.process(b"\x1b[31mX\x1b[0m");
-        let content = grid_content(&mut p, 2, 20, 2).content;
-        assert!(content.contains('X'), "glyph missing:\n{content:?}");
-        assert!(
-            content.contains("\x1b[31m") || content.contains("31m"),
-            "red foreground lost:\n{content:?}"
-        );
-    }
-
-    #[test]
-    fn grid_content_keeps_trailing_styled_fill() {
-        // "Hi" then a blue background erased to the end of the line (`ESC[K`
-        // with a bg set): cols 2..10 carry a bgcolor but no glyph, like a status
-        // bar or selection that runs to the right edge. They must survive as
-        // colored spaces, not be trimmed as if blank.
-        let mut p = new_parser(2, 10, 0);
-        p.process(b"Hi\x1b[44m\x1b[K");
-        let content = grid_content(&mut p, 2, 10, 2).content;
-        let first = content.split('\n').next().unwrap_or("");
-        assert!(
-            first.contains("44m"),
-            "trailing background fill dropped:\n{content:?}"
-        );
-        assert!(
-            first.matches(' ').count() >= 8,
-            "trailing fill should keep its eight cells as spaces:\n{content:?}"
-        );
-    }
-
-    #[test]
-    fn reader_pokes_registered_wakeup_on_grid_change() {
-        use std::io::Write;
-
-        // Drive run_reader against a raw socket pair (posing as the
-        // pipe-pane forwarder), no tmux needed. This pins the echo-latency
-        // wiring: pane output must poke the registered wakeup so the TUI
-        // capture worker samples immediately instead of waiting out its poll
-        // interval.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let parser = Arc::new(Mutex::new(new_parser(24, 80, 0)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let stream: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
-        let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
-        let wakeup_slot: Arc<Mutex<Option<ChangeWakeup>>> = Arc::new(Mutex::new(None));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            // Seeded upfront: this test has no capture-pane seed to wait for.
-            seeded: Arc::new(AtomicBool::new(true)),
-            snapshot: Arc::new(Mutex::new(())),
-            stream,
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            lifecycle: lifecycle.clone(),
-            wakeup: wakeup_slot.clone(),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: Arc::new(AtomicU64::new(0)),
-            settled_chunk_seq: Arc::new(AtomicU64::new(0)),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: Arc::new(AtomicU64::new(0)),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-
-        let pair: ChangeWakeup = Arc::new((Mutex::new(0), Condvar::new()));
-        *wakeup_slot.lock().unwrap() = Some(pair.clone());
-        // Hold the parker's mutex BEFORE writing: the reader's notify takes
-        // the same lock, so the wakeup cannot fire into the gap between this
-        // write and the wait below (i.e. the wait result is deterministic).
-        let guard = pair.0.lock().unwrap();
-        conn.write_all(b"echo-marker").expect("write pane output");
-        let (wake_guard, res) = pair
-            .1
-            .wait_timeout_while(guard, Duration::from_secs(5), |generation| *generation == 0)
-            .expect("wait");
-        // Release the pair's mutex before joining: the reader's exit path
-        // notifies the wakeup one last time (death), and that notify takes
-        // this same lock. Holding it across `join` would deadlock.
-        drop(wake_guard);
-        assert!(
-            !res.timed_out(),
-            "a grid change must poke the registered wakeup"
-        );
-        // The wake postdates the parse (notify runs after the parser lock is
-        // released), so the change is already in the grid.
-        assert!(
-            parser
-                .lock()
-                .unwrap()
-                .screen()
-                .contents()
-                .contains("echo-marker"),
-            "pane bytes must land in the grid before the wakeup fires"
-        );
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
+        pane_writer.write_all(b"marker").unwrap();
+        let mut marker = [0; 6];
+        reader.read_exact(&mut marker).unwrap();
+        assert_eq!(&marker, b"marker");
+        drop(pane_writer);
+        thread.join().unwrap();
     }
 
     #[test]
@@ -6304,142 +4797,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn osc52_scanner_survives_arbitrary_chunk_splits() {
-        // pipe-pane delivers reads at arbitrary boundaries; a copy split at
-        // every byte position must still extract.
-        let seq = b"noise\x1b]52;c;aGVsbG8=\x07more";
-        for split in 1..seq.len() {
-            let mut s = Osc52Scanner::new();
-            let first = s.feed(&seq[..split]);
-            let second = s.feed(&seq[split..]);
-            assert_eq!(
-                first.or(second),
-                Some("hello".to_string()),
-                "split at byte {split} lost the copy"
-            );
-        }
-    }
-
-    #[test]
-    fn reader_publishes_osc52_clipboard_from_pane_stream() {
-        use std::io::Write;
-
-        // Drive run_reader against a raw socket (posing as the pipe-pane
-        // forwarder): an OSC 52 write in the pane stream must land in the
-        // channel's clipboard slot (#2420), while the surrounding bytes
-        // still reach the grid.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let parser = Arc::new(Mutex::new(new_parser(24, 80, 0)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
-        let clipboard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            seeded: Arc::new(AtomicBool::new(true)),
-            snapshot: Arc::new(Mutex::new(())),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            lifecycle: lifecycle.clone(),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: clipboard.clone(),
-            chunk_seq: Arc::new(AtomicU64::new(0)),
-            settled_chunk_seq: Arc::new(AtomicU64::new(0)),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: Arc::new(AtomicU64::new(0)),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let settled = ctx.settled_chunk_seq.clone();
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        conn.write_all(b"visible\x1b]52;c;aGVsbG8=\x07")
-            .expect("write pane output");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let copied = loop {
-            if let Some(text) = clipboard.lock().unwrap().take() {
-                break Some(text);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(copied.as_deref(), Some("hello"));
-        while settled.load(Ordering::Acquire) < 1 {
-            assert!(
-                Instant::now() < deadline,
-                "reader never settled copied chunk"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            parser
-                .lock()
-                .unwrap()
-                .screen()
-                .contents()
-                .contains("visible"),
-            "non-clipboard bytes must still reach the grid"
-        );
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
-    }
-
-    #[test]
-    fn reader_keeps_osc8_targets_on_the_grid() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let parser = Arc::new(Mutex::new(new_parser(24, 80, 0)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            seeded: Arc::new(AtomicBool::new(true)),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            snapshot: Arc::new(Mutex::new(())),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: Arc::new(AtomicU64::new(0)),
-            settled_chunk_seq: Arc::new(AtomicU64::new(0)),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: Arc::new(AtomicU64::new(0)),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        conn.write_all(b"see \x1b]8;;https://example.com/repo\x1b\\the repo\x1b]8;;\x1b\\ now")
-            .expect("write pane output");
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !parser.lock().unwrap().screen().contents().contains(" now")
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        reader.join().expect("reader thread");
-        assert_eq!(
-            row_to_ansi(&parser.lock().unwrap(), 0, 80),
-            "\x1b[0msee \x1b]8;;https://example.com/repo\x1b\\the repo\x1b]8;;\x1b\\ now"
-        );
-    }
-
     /// tmux only learned to re-emit OSC 8 from `capture-pane -e` in 3.4 (its
     /// CHANGES lists "Add support for OSC 8 hyperlinks" under 3.3a -> 3.4), and
     /// aoe supports older tmux on the capture fallback. Skip rather than fail
@@ -6470,164 +4827,6 @@ mod tests {
             parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
             parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
         )
-    }
-
-    /// The unit tests hand-build a `PaneSeedState`; this drives the real
-    /// probe/capture/seed path against a live pane whose height differs from
-    /// the grid being seeded, which is the shape #3824 turned on. Skips when
-    /// tmux is unavailable, like the OSC 8 test below.
-    #[test]
-    #[serial_test::serial]
-    fn real_tmux_seed_lands_the_cursor_on_the_prompt_at_a_shorter_grid() {
-        if crate::tmux::tmux_command().arg("-V").output().is_err() {
-            crate::test_require::skip_or_fail("tmux unavailable");
-            return;
-        }
-        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_seed_geom");
-        // The live spec's fixture: scrollback, then a prompt the cursor parks on.
-        let script = "for i in $(seq 1 20); do echo \"line-$i\"; done; printf 'READY> '; sleep 30";
-        let out = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                guard.name(),
-                "-x",
-                "80",
-                "-y",
-                "40",
-                script,
-                ";",
-                "set-option",
-                "-t",
-                guard.name(),
-                "pane-base-index",
-                "0",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(out.status.success());
-        let target = crate::tmux::test_helpers::only_pane_id(guard.name());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-
-        // Wait for the prompt to be painted before seeding.
-        let mut probe = PaneSeedState::default();
-        for _ in 0..50 {
-            probe = pane_seed_state(&target, &deadline).unwrap_or_default();
-            if probe.cursor_y == 20 && probe.cursor_x == 7 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert_eq!(
-            (probe.pane_height, probe.cursor_y, probe.cursor_x),
-            (40, 20, 7),
-            "fixture must park the cursor on the prompt row of a 40-row pane"
-        );
-
-        // Seed a grid SHORTER than the pane, the racing shape: the body's top
-        // rows scroll into history and take the prompt with them.
-        let rows: u16 = 24;
-        let stream = capture_seed_stream(&target, (80, rows), &deadline, || ())
-            .expect("capture seed stream")
-            .0;
-        let mut p = new_parser(rows, 80, SCROLLBACK_LINES);
-        p.process(&stream);
-
-        let (cy, cx) = p.screen().cursor_position();
-        let contents = p.screen().contents();
-        let prompt_row = contents
-            .lines()
-            .position(|l| l.contains("READY>"))
-            .expect("prompt must be on the visible screen");
-        assert_eq!(
-            (cy as usize, cx),
-            (prompt_row, 7),
-            "cursor must sit on the prompt row the shorter grid pushed up:\n{contents}"
-        );
-        assert_eq!(
-            contents.lines().filter(|l| l.contains("READY>")).count(),
-            1,
-            "one prompt row only:\n{contents}"
-        );
-    }
-
-    /// The seed and the capture fallback against a real tmux: a URL the pane
-    /// soft-wrapped comes back flagged on both, and a link an app hard-wrapped
-    /// itself keeps its whole target on every row it covers.
-    #[test]
-    #[serial_test::serial]
-    fn real_tmux_keeps_wraps_and_wrapped_links() {
-        if !tmux_reemits_hyperlinks() {
-            eprintln!("Skipping test: tmux missing or older than 3.4 (no OSC 8)");
-            return;
-        }
-        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_wraps");
-        let url = "https://example.com/a-long/path/that-wraps";
-        let script = format!(
-            concat!(
-                r"printf 'see {url} done\n'; ",
-                r"printf '\033]8;;{url}\033\\https://example.com/a-long\033]8;;\033\\\n'; ",
-                r"printf '  \033]8;;{url}\033\\/path/that-wraps\033]8;;\033\\\n'; ",
-                "sleep 30",
-            ),
-            url = url
-        );
-        let out = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                guard.name(),
-                "-x",
-                "30",
-                "-y",
-                "8",
-                &script,
-                ";",
-                "set-option",
-                "-t",
-                guard.name(),
-                "pane-base-index",
-                "0",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(out.status.success());
-        let target = crate::tmux::test_helpers::only_pane_id(guard.name());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let link = |text: &str| format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\");
-        let mut seen = (Vec::new(), String::new());
-        for _ in 0..50 {
-            let stream = capture_seed_stream(&target, (30, 8), &deadline, || ())
-                .map(|(stream, ())| stream)
-                .unwrap_or_default();
-            let mut grid = new_parser(8, 30, SCROLLBACK_LINES);
-            feed(&mut grid, &stream);
-            let window = grid_content(&mut grid, 8, 30, 8);
-            seen = (window.wrapped, window.content);
-            if seen.1.contains(&link("/path/that-wraps")) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let (wrapped, content) = seen;
-        let rows: Vec<&str> = content.lines().collect();
-        assert_eq!(
-            wrapped,
-            vec![0],
-            "the soft-wrapped URL spans rows 0 and 1:\n{content}"
-        );
-        assert!(
-            rows[2].contains(&link("https://example.com/a-long")),
-            "{content}"
-        );
-        assert!(rows[3].contains(&link("/path/that-wraps")), "{content}");
-
-        let capture = crate::tmux::Session::from_name(guard.name())
-            .capture_window_with_wraps_cached(8, &mut None)
-            .expect("capture");
-        assert_eq!(capture.wrapped, vec![0], "{}", capture.content);
     }
 
     /// `capture-pane -e` drops a soft-wrapped link's target past its first
@@ -6718,86 +4917,6 @@ mod tests {
         }
     }
 
-    /// The seed and the capture fallback both read `capture-pane -e`, and the
-    /// whole fix rests on tmux re-emitting a stored hyperlink there. Assert it
-    /// against a real tmux rather than a hand-built fixture, so a change in how
-    /// tmux serializes hyperlinks fails here instead of silently making every
-    /// preview link inert.
-    #[test]
-    #[serial_test::serial]
-    fn real_tmux_seed_keeps_hyperlinks_on_the_grid() {
-        if !tmux_reemits_hyperlinks() {
-            eprintln!("Skipping test: tmux missing or older than 3.4 (no OSC 8)");
-            return;
-        }
-        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc8_seed");
-        // Two shapes that serialize differently: one with text after the link
-        // on the same row, one where the link ends the row.
-        let script = concat!(
-            r"printf 'A: \033]8;;https://example.com/mid\033\\mid link\033]8;;\033\\ after\n'; ",
-            r"printf 'B: \033]8;;https://example.com/eol\033\\eol link\033]8;;\033\\\n'; ",
-            "sleep 30",
-        );
-        let out = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                guard.name(),
-                "-x",
-                "80",
-                "-y",
-                "24",
-                script,
-                ";",
-                "set-option",
-                "-t",
-                guard.name(),
-                "pane-base-index",
-                "0",
-            ])
-            .output()
-            .expect("tmux new-session");
-        assert!(out.status.success());
-        let expected = vec![
-            (
-                "mid link".to_string(),
-                "https://example.com/mid".to_string(),
-            ),
-            (
-                "eol link".to_string(),
-                "https://example.com/eol".to_string(),
-            ),
-        ];
-        let links_of = |content: &[u8]| -> Vec<(String, String)> {
-            crate::tmux::osc8::row_links(&String::from_utf8_lossy(content))
-                .into_iter()
-                .map(|l| (l.text, l.uri))
-                .collect()
-        };
-        let target = crate::tmux::test_helpers::only_pane_id(guard.name());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let mut stream = Vec::new();
-        for _ in 0..50 {
-            stream = capture_seed_stream(&target, (80, 24), &deadline, || ())
-                .map(|(stream, ())| stream)
-                .unwrap_or_default();
-            if links_of(&stream) == expected {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        let mut grid = new_parser(24, 80, SCROLLBACK_LINES);
-        feed(&mut grid, &stream);
-        let window = grid_content(&mut grid, 24, 80, 24);
-        assert_eq!(
-            links_of(window.content.as_bytes()),
-            expected,
-            "capture-pane -e must round-trip both hyperlink shapes"
-        );
-    }
-
     #[test]
     fn osc52_observer_publishes_copy_without_a_vt_grid() {
         use std::io::Write;
@@ -6870,6 +4989,73 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn osc52_arm_follows_the_bound_pane_but_refuses_a_respawn() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_bound");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("exec cat"), "default")?;
+        let original = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let receipt = session.observe_input_pane(&original)?;
+        let other = crate::tmux::test_helpers::split_pane(guard.name(), "exec cat");
+        let window = format!("={}:7", guard.name());
+        let tmux = |args: &[&str]| -> anyhow::Result<String> {
+            let out = crate::tmux::tmux_command().args(args).output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "tmux {args:?}: {}, {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        tmux(&["break-pane", "-d", "-s", &original, "-t", &window])?;
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let owner = "bound-osc52-test";
+        assert_eq!(
+            session.claim_vt_owner_with_deadline(
+                owner,
+                crate::tmux::session::VT_OWNER_TTL,
+                &deadline,
+            ),
+            OwnerClaim::Claimed,
+        );
+        let arm = || {
+            session.arm_vt_pipe_if_owner_with_deadline(
+                owner,
+                &original,
+                "-O",
+                "cat >/dev/null",
+                VtPipeScope::Bound(&receipt),
+                &deadline,
+            )
+        };
+        assert!(arm(), "moving a pane must not change its receipt");
+        assert_eq!(
+            tmux(&["display-message", "-p", "-t", &original, "#{pane_pipe}"])?,
+            "1"
+        );
+        assert_eq!(
+            tmux(&["display-message", "-p", "-t", &other, "#{pane_pipe}"])?,
+            "0"
+        );
+        tmux(&["pipe-pane", "-t", &original])?;
+        tmux(&["respawn-pane", "-k", "-t", &original, "exec cat"])?;
+        assert!(
+            !arm(),
+            "a replacement with the same pane ID must not be observed"
+        );
+        assert_eq!(
+            tmux(&["display-message", "-p", "-t", &original, "#{pane_pipe}"])?,
+            "0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn osc52_shutdown_closes_only_its_own_live_pipe() {
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -6900,17 +5086,20 @@ mod tests {
         // `replace`: a user pipe-pane lands before shutdown. `alive` is the
         // reader flag, which shutdown must not depend on. `unset_pid` drops
         // the recorded pid, as for a pane armed by an older binary. Release
-        // closes a pipe only with `pane_pipe_pid`; the pid-less contract is
-        // covered by `osc52_shutdown_without_pipe_pid_leaves_a_replacement_open`.
+        // closes a pipe only with `pane_pipe_pid`.
         if !crate::tmux::test_helpers::pane_pipe_pid_supported(&pane) {
             eprintln!("Skipping test: tmux lacks pane_pipe_pid");
             return;
         }
+        let receipt = session.observe_input_pane(&pane).expect("receipt");
+        let renamed = format!("{}_renamed", guard.name());
+        let _renamed_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(renamed.clone());
         let rows = [
             ("live", false, true, false, "0"),
             ("replaced_alive", true, true, false, "1"),
             ("replaced_dead", true, false, false, "1"),
             ("pid_unset", false, true, true, "1"),
+            ("renamed", false, true, false, "0"),
         ];
         for (name, replace, alive, unset_pid, pane_pipe) in rows {
             let owner = format!("osc-{name}");
@@ -6927,7 +5116,7 @@ mod tests {
                 &pane,
                 "-O",
                 "cat >/dev/null",
-                true,
+                VtPipeScope::Unpiped,
                 &deadline,
             ));
             assert_ne!(show("#{@aoe_vt_pipe_pid}"), "", "{name}: pid recorded");
@@ -6949,6 +5138,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let channel = Osc52Channel {
                 name: guard.name().to_string(),
+                receipt: (name == "renamed").then(|| receipt.clone()),
                 owner_id: owner.clone(),
                 target: pane.clone(),
                 clipboard: Arc::new(Mutex::new(None)),
@@ -6961,6 +5151,9 @@ mod tests {
                 sock_path: dir.path().join("sock").join("s.sock"),
                 last_owner_hb: Mutex::new(Instant::now()),
             };
+            if name == "renamed" {
+                session.rename(&renamed).expect("rename");
+            }
             channel.shutdown_with_deadline(&deadline);
             assert_eq!(show("#{pane_pipe}"), pane_pipe, "{name}");
             if pane_pipe == "1" {
@@ -7000,246 +5193,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn osc52_shutdown_without_pipe_pid_leaves_a_replacement_open() {
-        if !crate::tmux::test_helpers::tmux_available() || which::which("perl").is_err() {
-            crate::test_require::skip_or_fail("tmux or perl not available");
-            return;
-        }
-        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_osc52_eof");
-        let mut args: Vec<String> = ["new-session", "-d", "-s", guard.name(), "cat"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
-        crate::tmux::utils::append_pane_base_index_args(&mut args, guard.name());
-        let created = crate::tmux::tmux_command()
-            .args(&args)
-            .output()
-            .expect("tmux new-session");
-        assert!(created.status.success());
-        let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
-        let session = crate::tmux::Session::from_name(guard.name());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-
-        for (name, replace) in [("ours", false), ("replaced", true)] {
-            let owner = format!("osc-eof-{name}");
-            assert_eq!(
-                session.claim_vt_owner_with_deadline(
-                    &owner,
-                    crate::tmux::session::VT_OWNER_TTL,
-                    &deadline
-                ),
-                OwnerClaim::Claimed
-            );
-            let dir = tempfile::tempdir().expect("tempdir");
-            let sock_path = dir.path().join("s.sock");
-            let listener = UnixListener::bind(&sock_path).expect("bind");
-            let stop = Arc::new(AtomicBool::new(false));
-            let alive = Arc::new(AtomicBool::new(false));
-            let reader = {
-                let stop = stop.clone();
-                let alive = alive.clone();
-                std::thread::spawn(move || {
-                    run_osc52_reader(
-                        listener,
-                        stop,
-                        alive,
-                        Arc::new(Mutex::new(None)),
-                        Arc::new(AtomicU64::new(0)),
-                        Arc::new(tokio::sync::watch::channel(0u64).0),
-                    )
-                })
-            };
-            let forwarder = format!(
-                "perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; 1 while sysread($s, $b, 4096)' '{}'",
-                sock_path.display()
-            );
-            assert!(session.arm_vt_pipe_if_owner_with_deadline(
-                &owner, &pane, "-O", &forwarder, true, &deadline,
-            ));
-            let connect_by = Instant::now() + Duration::from_secs(5);
-            while !alive.load(Ordering::Relaxed) {
-                assert!(
-                    Instant::now() < connect_by,
-                    "{name}: forwarder never connected"
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            if replace {
-                let replaced = crate::tmux::tmux_command()
-                    .args(["pipe-pane", "-O", "-t", &pane, "cat >/dev/null"])
-                    .output()
-                    .expect("user pipe-pane");
-                assert!(replaced.status.success());
-            }
-            let unset = crate::tmux::tmux_command()
-                .args(["set-option", "-u", "-t", &pane, "@aoe_vt_pipe_pid"])
-                .output()
-                .expect("unset recorded pipe pid");
-            assert!(unset.status.success());
-            let channel = Osc52Channel {
-                name: guard.name().to_string(),
-                owner_id: owner,
-                target: pane.clone(),
-                clipboard: Arc::new(Mutex::new(None)),
-                clipboard_seq: Arc::new(AtomicU64::new(0)),
-                alive,
-                output: Arc::new(tokio::sync::watch::channel(0u64).0),
-                stop,
-                reader: Mutex::new(Some(reader)),
-                sock_dir: dir.path().to_path_buf(),
-                sock_path,
-                last_owner_hb: Mutex::new(Instant::now()),
-            };
-            channel.shutdown_with_deadline(&deadline);
-            let piped = || crate::tmux::test_helpers::pane_field(&pane, "#{pane_pipe}");
-            if replace {
-                assert_eq!(piped(), "1", "the user's pipe survives shutdown");
-            } else {
-                let closed_by = Instant::now() + Duration::from_secs(5);
-                // tmux notices a dead pipe only when it next writes pane output.
-                while piped() != "0" {
-                    assert!(
-                        Instant::now() < closed_by,
-                        "forwarder EOF never closed the pipe"
-                    );
-                    let _ = crate::tmux::tmux_command()
-                        .args(["send-keys", "-t", &pane, "x"])
-                        .output();
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            let _ = crate::tmux::tmux_command()
-                .args(["pipe-pane", "-t", &pane])
-                .output();
-        }
-    }
-
-    #[test]
-    fn osc52_observer_signals_output_and_death() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let alive = Arc::new(AtomicBool::new(false));
-        let output = Arc::new(tokio::sync::watch::channel(0u64).0);
-        let mut rx = output.subscribe();
-        let reader = {
-            let alive = alive.clone();
-            let output = output.clone();
-            std::thread::spawn(move || {
-                run_osc52_reader(
-                    listener,
-                    Arc::new(AtomicBool::new(false)),
-                    alive,
-                    Arc::new(Mutex::new(None)),
-                    Arc::new(AtomicU64::new(0)),
-                    output,
-                )
-            })
-        };
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut wait_for_change = |what: &str| {
-            while !rx.has_changed().unwrap() {
-                assert!(Instant::now() < deadline, "{what}");
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            rx.borrow_and_update();
-        };
-
-        conn.write_all(b"prompt$ ").expect("write pane output");
-        wait_for_change("output never signalled");
-        assert!(alive.load(Ordering::Relaxed));
-
-        drop(conn);
-        wait_for_change("death never signalled");
-        assert!(!alive.load(Ordering::Relaxed));
-        let _ = reader.join();
-    }
-
-    #[test]
-    fn reader_chunk_timing_distinguishes_stream_from_lone_chunk() {
-        use std::io::Write;
-
-        // Socket reads remain separate; arrival times are local test input.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let parser = Arc::new(Mutex::new(new_parser(24, 80, 0)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let chunk_seq = Arc::new(AtomicU64::new(0));
-        let settled_chunk_seq = Arc::new(AtomicU64::new(0));
-        let last_chunk_ms = Arc::new(AtomicU64::new(0));
-        let prev_gap_ms = Arc::new(AtomicU64::new(u64::MAX));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            // Seeded upfront: this test has no capture-pane seed to wait for.
-            seeded: Arc::new(AtomicBool::new(true)),
-            snapshot: Arc::new(Mutex::new(())),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq,
-            settled_chunk_seq: settled_chunk_seq.clone(),
-            last_chunk_ms: last_chunk_ms.clone(),
-            prev_gap_ms: prev_gap_ms.clone(),
-            grid_gen: Arc::new(AtomicU64::new(0)),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let now = Arc::new(AtomicU64::new(100));
-        let reader_now = now.clone();
-        let reader = std::thread::spawn(move || {
-            run_reader(listener, ctx, || reader_now.load(Ordering::Acquire))
-        });
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-
-        // Wait for the reader to publish the nth chunk's complete parser
-        // and timing state. Writing the next chunk only after the previous is
-        // settled also keeps them as separate reads (a unix stream is a byte
-        // stream, so two pending writes could otherwise coalesce).
-        let wait_seq = |n: u64| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while settled_chunk_seq.load(Ordering::Acquire) < n {
-                assert!(
-                    Instant::now() < deadline,
-                    "reader did not settle {n} chunks"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-
-        for (index, (at, bytes, gap)) in [
-            (100, &b"\x1b[2J"[..], u64::MAX),
-            (104, &b"partial"[..], 4),
-            (109, &b" repaint"[..], 5),
-            (149, &b"!"[..], 40),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            now.store(at, Ordering::Release);
-            conn.write_all(bytes).expect("write chunk");
-            wait_seq(index as u64 + 1);
-            assert_eq!(last_chunk_ms.load(Ordering::Relaxed), at);
-            assert_eq!(prev_gap_ms.load(Ordering::Relaxed), gap);
-        }
-        assert_eq!(
-            parser.lock().unwrap().screen().contents(),
-            "partial repaint!"
-        );
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
-    }
-
-    #[test]
     fn grid_content_assembles_scrollback_and_screen() {
         // 4-row screen; 12 distinct lines means several rows scroll into
         // history. Markers are non-substrings of each other (LINE01 vs LINE12).
@@ -7270,309 +5223,6 @@ mod tests {
             "screen-only window should not include scrollback:\n{screen_only}"
         );
         assert_eq!(p.screen().scrollback(), 0, "live-edge offset not restored");
-    }
-
-    #[test]
-    fn reader_fences_seed_windows_and_still_taps_clipboard() {
-        use std::io::Write;
-
-        // Output received before the initial capture is not replayed because
-        // that later snapshot already contains it. The read still advances the
-        // seed fence, and OSC 52 remains observable while the grid is unseeded.
-        // Once seeded, every read advances the same fence before waiting on the
-        // parser so an authoritative refresh cannot duplicate a queued chunk.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let stop = Arc::new(AtomicBool::new(false));
-        let grid_gen = Arc::new(AtomicU64::new(0));
-        let seeded = Arc::new(AtomicBool::new(false));
-        let parser = Arc::new(Mutex::new(new_parser(6, 40, 0)));
-        let clipboard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let snapshot = Arc::new(Mutex::new(()));
-        let stream = Arc::new(Mutex::new(None));
-        let app_cursor = Arc::new(AtomicBool::new(false));
-        let chunk_seq = Arc::new(AtomicU64::new(0));
-        let settled_chunk_seq = Arc::new(AtomicU64::new(0));
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: parser.clone(),
-            stop: stop.clone(),
-            seeded: seeded.clone(),
-            snapshot: snapshot.clone(),
-            stream: stream.clone(),
-            app_cursor: app_cursor.clone(),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: clipboard.clone(),
-            chunk_seq: chunk_seq.clone(),
-            settled_chunk_seq: settled_chunk_seq.clone(),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: grid_gen.clone(),
-            signals: Arc::new(ViewerSignals::new()),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, chunk_now_ms));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-
-        // Pre-seed: pane output plus an OSC 52 copy, all while `seeded == false`.
-        conn.write_all(b"PRE-SEED-OUTPUT\x1b]52;c;aGVsbG8=\x07")
-            .expect("write pre-seed");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while settled_chunk_seq.load(Ordering::Acquire) < 1 {
-            assert!(
-                Instant::now() < deadline,
-                "reader never settled the pre-seed chunk"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(
-            clipboard.lock().unwrap().as_deref(),
-            Some("hello"),
-            "clipboard must still be tapped while arming"
-        );
-        assert_eq!(
-            grid_gen.load(Ordering::Relaxed),
-            0,
-            "a dropped pre-seed chunk must not bump the grid generation"
-        );
-
-        assert_eq!(chunk_seq.load(Ordering::Acquire), 1);
-        assert_eq!(
-            settled_chunk_seq.load(Ordering::Acquire),
-            1,
-            "a discarded pre-seed read must be settled before capture"
-        );
-
-        // Hold the parser while a live chunk arrives. The sequence must move
-        // before the reader can acquire this lock, otherwise a concurrent seed
-        // could install a snapshot containing the chunk and then apply it again.
-        let parser_guard = parser.lock().unwrap();
-        seeded.store(true, Ordering::Release);
-        conn.write_all(b"POST-SEED-OUTPUT")
-            .expect("write post-seed");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while chunk_seq.load(Ordering::Acquire) < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "reader did not fence queued chunk"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(grid_gen.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            settled_chunk_seq.load(Ordering::Acquire),
-            1,
-            "a queued chunk must remain unsettled until it mutates the parser"
-        );
-        assert!(
-            snapshot.try_lock().is_err(),
-            "the reader must hold the snapshot fence while waiting to parse"
-        );
-        let (swap_tx, swap_rx) = std::sync::mpsc::channel();
-        let swap_parser = parser.clone();
-        let swap_snapshot = snapshot.clone();
-        let swap_stream = stream.clone();
-        let swap_cursor = app_cursor.clone();
-        let swap_grid_gen = grid_gen.clone();
-        let swap_chunk_seq = chunk_seq.clone();
-        let swap_settled_chunk_seq = settled_chunk_seq.clone();
-        let swap = std::thread::spawn(move || {
-            let _snapshot = swap_snapshot.lock().expect("reader fence");
-            let pipe = swap_stream.lock().expect("socket clone");
-            let result = swap_seeded_parser(
-                SeedSink {
-                    parser: &swap_parser,
-                    app_cursor: &swap_cursor,
-                    grid_gen: &swap_grid_gen,
-                },
-                None,
-                b"POST-SEED-OUTPUT\r\n",
-                (40, 6),
-                SeedGuard {
-                    chunk: Some((&swap_chunk_seq, &swap_settled_chunk_seq, 1)),
-                    pipe: pipe.as_ref(),
-                },
-            );
-            swap_tx.send(result).expect("report seed result");
-        });
-        // Snapshot ownership was observed before starting the swap, so the
-        // held parser cannot mask a missing reader fence.
-        stop.store(true, Ordering::Relaxed);
-        drop(parser_guard);
-        assert_eq!(
-            swap_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("seed result"),
-            VtRefreshResult::Busy,
-            "a snapshot must not replace the parser behind a received chunk"
-        );
-        swap.join().expect("snapshot exits");
-        while settled_chunk_seq.load(Ordering::Acquire) < 2 {
-            assert!(Instant::now() < deadline, "post-seed chunk never settled");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(grid_gen.load(Ordering::Relaxed), 1);
-
-        let screen = {
-            let p = parser.lock().unwrap();
-            let s = p.screen();
-            (0..6)
-                .map(|r| {
-                    (0..40)
-                        .map(|c| match s.cell(r, c) {
-                            Some(cell) if cell.has_contents() => cell.contents(),
-                            _ => " ",
-                        })
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(
-            !screen.contains("PRE-SEED"),
-            "pre-seed bytes were replayed into the grid (double-applied):\n{screen}"
-        );
-        assert!(
-            screen.contains("POST-SEED-OUTPUT"),
-            "post-seed bytes must still reach the grid:\n{screen}"
-        );
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
-    }
-
-    #[test]
-    fn reconcile_step_resizes_and_confirms_drift_before_capture_fallback() {
-        // (tmux, grid, pending, grid_gen) -> decision
-        let cases = [
-            // Geometry and cursor agree: nothing to do, any armed drift clears.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 5, 3),
-                None,
-                7,
-                GridReconcile::InSync,
-            ),
-            (
-                (80, 24, 5, 3),
-                (80, 24, 5, 3),
-                Some(7),
-                7,
-                GridReconcile::InSync,
-            ),
-            // Geometry wins over a cursor mismatch: the reflow moves it anyway.
-            (
-                (80, 30, 5, 3),
-                (80, 24, 9, 9),
-                None,
-                7,
-                GridReconcile::Resize,
-            ),
-            (
-                (81, 24, 5, 3),
-                (80, 24, 5, 3),
-                Some(7),
-                7,
-                GridReconcile::Resize,
-            ),
-            // First sighting of a cursor mismatch only arms; a probe that raced
-            // the byte stream must not cost a reseed.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 4, 3),
-                None,
-                7,
-                GridReconcile::ArmDrift,
-            ),
-            // Still mismatched but the grid took output in between, so the
-            // earlier probe was a race, not drift. Re-arm at the new generation.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 4, 3),
-                Some(7),
-                8,
-                GridReconcile::ArmDrift,
-            ),
-            // Same mismatch, generation unchanged: no output could explain it.
-            (
-                (80, 24, 5, 3),
-                (80, 24, 4, 3),
-                Some(7),
-                7,
-                GridReconcile::Reseed,
-            ),
-            // Row drift alone is enough (the doubled-output case shifts rows,
-            // not columns).
-            (
-                (80, 24, 5, 6),
-                (80, 24, 5, 3),
-                Some(0),
-                0,
-                GridReconcile::Reseed,
-            ),
-            // A pane parked at a pending wrap: tmux reports `cursor_x ==
-            // pane_width` (verified against tmux 3.6) while the seeded grid is
-            // clamped to `pane_width - 1` by vt100's CUP. Reading that as drift
-            // reseeds every other pass forever, since the reseed reproduces
-            // the same clamped column.
-            (
-                (10, 5, 10, 0),
-                (10, 5, 9, 0),
-                None,
-                7,
-                GridReconcile::InSync,
-            ),
-            (
-                (10, 5, 10, 0),
-                (10, 5, 9, 0),
-                Some(7),
-                7,
-                GridReconcile::InSync,
-            ),
-            // The clamp is per-pane-width, not a blanket "ignore column 9".
-            (
-                (80, 24, 10, 0),
-                (80, 24, 9, 0),
-                Some(7),
-                7,
-                GridReconcile::Reseed,
-            ),
-        ];
-        for (tmux, grid, pending, gen, want) in cases {
-            assert_eq!(
-                reconcile_step(tmux, grid, pending, gen),
-                want,
-                "tmux={tmux:?} grid={grid:?} pending={pending:?} gen={gen}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_size_cursor_rejects_short_or_non_numeric_probes() {
-        // A partial parse would hand `reconcile_step` a bogus cursor, which reads
-        // as drift and reseeds the grid every pass. Short and unparseable lines
-        // must come back None so the reconcile pass simply skips.
-        let cases = [
-            ("80 24 5 3", Some((80u16, 24u16, 5u16, 3u16))),
-            // tmux pads with a trailing newline.
-            ("80 24 5 3\n", Some((80, 24, 5, 3))),
-            // Extra trailing fields are ignored, not an error.
-            ("80 24 5 3 99", Some((80, 24, 5, 3))),
-            // A pane that vanished mid-probe: fewer fields than asked for.
-            ("80 24 5", None),
-            ("80 24", None),
-            ("", None),
-            // A format tmux could not resolve comes back non-numeric.
-            ("80 24 5 #{cursor_y}", None),
-            // Negative / overflowing values are not u16.
-            ("80 24 -1 3", None),
-            ("80 24 5 99999", None),
-        ];
-        for (raw, want) in cases {
-            assert_eq!(parse_size_cursor(raw), want, "{raw:?}");
-        }
     }
 
     #[test]
@@ -7612,118 +5262,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_hold_plan_gives_each_bracket_its_own_lifetime() {
-        // (transitions in one chunk, plan)
-        for (events, want) in [
-            (
-                &[][..],
-                SyncHoldPlan {
-                    open: false,
-                    restart: false,
-                    close: false,
-                },
-            ),
-            (
-                &[true][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: false,
-                    close: false,
-                },
-            ),
-            (
-                &[false][..],
-                SyncHoldPlan {
-                    open: false,
-                    restart: false,
-                    close: true,
-                },
-            ),
-            // A whole repaint in one read: hold across the apply, release after.
-            (
-                &[true, false][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: false,
-                    close: true,
-                },
-            ),
-            // Back-to-back brackets: the new one must not inherit the old age.
-            (
-                &[false, true][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: true,
-                    close: false,
-                },
-            ),
-            (
-                &[false, true, false, true][..],
-                SyncHoldPlan {
-                    open: true,
-                    restart: true,
-                    close: false,
-                },
-            ),
-        ] {
-            assert_eq!(SyncHoldPlan::from_events(events), want, "{events:?}");
-        }
-
-        // The restart is what refreshes the timestamp: a bare re-open keeps
-        // the running bracket's age (its abandon window must stay bounded),
-        // while a close-then-open starts a new one.
-        let signals = ViewerSignals::new();
-        let stale = u64::MAX;
-        signals.sync_hold_since_ms.store(stale, Ordering::Relaxed);
-        SyncHoldPlan::from_events(&[true]).begin(&signals, || 100);
-        assert_eq!(signals.sync_hold_since_ms.load(Ordering::Relaxed), stale);
-        SyncHoldPlan::from_events(&[false, true]).begin(&signals, || 100);
-        let fresh = signals.sync_hold_since_ms.load(Ordering::Relaxed);
-        assert_ne!(fresh, stale, "a new bracket gets a new timestamp");
-        // The restart is one store: the previous repaint's tail bytes have not
-        // been applied yet, so a hold released even briefly here would let a
-        // sampler cache that half-drawn grid as a whole frame.
-        assert_ne!(fresh, 0, "and the hold is never dropped between them");
-    }
-
-    #[test]
-    fn viewer_signals_hold_opens_and_closes() {
-        let signals = ViewerSignals::new();
-        assert!(!signals.hold_active_at(100));
-        signals.begin_hold(100);
-        assert!(signals.hold_active_at(100));
-        // Re-opening does not restart the clock.
-        let since = signals.sync_hold_since_ms.load(Ordering::Relaxed);
-        signals.begin_hold(101);
-        assert_eq!(signals.sync_hold_since_ms.load(Ordering::Relaxed), since);
-        signals.end_hold();
-        assert!(!signals.hold_active_at(100));
-        assert!(!signals.incomplete_within(100));
-
-        // A repaint slower than the wakeup hold stops suppressing publication
-        // but must still read as incomplete, or the sampler would serve the
-        // half-drawn grid instead of the last whole frame it already has.
-        signals.begin_hold(100);
-        let since = signals.sync_hold_since_ms.load(Ordering::Relaxed);
-        for (elapsed, hold, incomplete) in [
-            (0, true, true),
-            (SYNC_HOLD_MAX_MS - 1, true, true),
-            (SYNC_HOLD_MAX_MS, false, true),
-            (SYNC_BRACKET_ABANDON_MS - 1, false, true),
-            // Past this the app is stuck and its partial screen is all there is.
-            (SYNC_BRACKET_ABANDON_MS, false, false),
-        ] {
-            let now = since + elapsed;
-            assert_eq!(signals.hold_active_at(now), hold, "hold at {elapsed}ms");
-            assert_eq!(
-                signals.incomplete_within(now),
-                incomplete,
-                "incomplete at {elapsed}ms"
-            );
-        }
-    }
-
-    #[test]
     fn repeated_close_open_reads_cannot_freeze_the_view() {
         // A full-screen agent repainting continuously delivers
         // `tail(A) close(A) open(B) head(B)` in one socket read, over and over.
@@ -7760,27 +5298,6 @@ mod tests {
         signals.begin_hold(100);
         assert!(signals.incomplete_within(100));
         assert!(signals.hold_active_at(100));
-    }
-
-    #[test]
-    fn a_restart_over_a_settled_grid_starts_the_incomplete_run() {
-        // One read can open a bracket, close it and open the next over a grid
-        // that was not mid-repaint when the read arrived. That still takes the
-        // restart path, and it still leaves the second repaint half applied, so
-        // it has to START the run rather than only move the bracket: with no
-        // run the grid reads as publishable and the tear goes out.
-        let signals = ViewerSignals::new();
-        assert_eq!(signals.incomplete_since_ms.load(Ordering::Relaxed), 0);
-        let plan = SyncHoldPlan::from_events(&[true, false, true]);
-        assert!(plan.restart, "the last opener follows a close");
-        assert!(!plan.close, "and the read ends inside the new bracket");
-        plan.begin(&signals, || 100);
-        assert!(
-            signals.incomplete_within(100),
-            "the half-applied repaint is held"
-        );
-        assert!(signals.hold_active_at(100));
-        assert_ne!(signals.incomplete_since_ms.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -7864,331 +5381,5 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         drop(conn);
         let _ = reader.join();
-    }
-
-    #[test]
-    fn reader_releases_a_bracket_closed_before_the_grid_is_seeded() {
-        use std::io::Write;
-
-        // Reads that arrive before the seed are discarded: the snapshot taken
-        // later already contains them. A bracket opened and closed inside that
-        // window must still end, or its timestamp survives into the seeded
-        // grid and the next repaint is born already past its abandon window.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock = dir.path().join("s.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let stop = Arc::new(AtomicBool::new(false));
-        let settled = Arc::new(AtomicU64::new(0));
-        let signals = Arc::new(ViewerSignals::new());
-        let ctx = ReaderCtx {
-            snapshot_contended: None,
-            parser: Arc::new(Mutex::new(new_parser(24, 80, 0))),
-            stop: stop.clone(),
-            seeded: Arc::new(AtomicBool::new(false)),
-            stream: Arc::new(Mutex::new(None)),
-            app_cursor: Arc::new(AtomicBool::new(false)),
-            snapshot: Arc::new(Mutex::new(())),
-            lifecycle: Arc::new(AtomicU8::new(VtLifecycle::Starting as u8)),
-            wakeup: Arc::new(Mutex::new(None)),
-            clipboard: Arc::new(Mutex::new(None)),
-            chunk_seq: Arc::new(AtomicU64::new(0)),
-            settled_chunk_seq: settled.clone(),
-            last_chunk_ms: Arc::new(AtomicU64::new(0)),
-            prev_gap_ms: Arc::new(AtomicU64::new(u64::MAX)),
-            grid_gen: Arc::new(AtomicU64::new(0)),
-            signals: signals.clone(),
-        };
-        let reader = std::thread::spawn(move || run_reader(listener, ctx, || 100));
-        let mut conn = UnixStream::connect(&sock).expect("connect");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let await_chunk = |seq: u64| {
-            while settled.load(Ordering::Acquire) < seq {
-                assert!(
-                    Instant::now() < deadline,
-                    "reader never consumed chunk {seq}"
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        };
-
-        conn.write_all(b"\x1b[?2026h\x1b[2JPART-A").expect("write");
-        await_chunk(1);
-        assert!(signals.hold_active_at(100), "pre-seed opener still holds");
-
-        conn.write_all(b"PART-B\x1b[?2026l").expect("write");
-        await_chunk(2);
-        assert!(
-            !signals.hold_active_at(100),
-            "pre-seed close releases the hold"
-        );
-        assert!(!signals.incomplete_within(100));
-
-        stop.store(true, Ordering::Relaxed);
-        drop(conn);
-        let _ = reader.join();
-    }
-
-    #[test]
-    fn sample_serves_last_complete_frame_while_bracket_open() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-hold-test", dir.path());
-        ch.parser.lock().unwrap().process(b"before");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let first = ch.sample_with_clock(4, &deadline, || 100).content;
-        assert!(first.contains("before"));
-
-        // Output lands inside a bracket: the sample must not follow it yet.
-        ch.signals.begin_hold(100);
-        ch.parser.lock().unwrap().process(b"\r\x1b[Kafter");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let held = ch.sample_with_clock(4, &deadline, || 100).content;
-        assert_eq!(
-            held, first,
-            "mid-bracket sample serves the last complete frame"
-        );
-
-        ch.signals.end_hold();
-        let fresh = ch.sample_with_clock(4, &deadline, || 100).content;
-        assert!(
-            fresh.contains("after"),
-            "closing the bracket publishes the new frame"
-        );
-        assert!(!fresh.contains("before"));
-    }
-
-    #[test]
-    fn a_resize_holds_every_viewer_off_the_grid_until_the_parser_catches_up() {
-        // The expectation is declared before tmux resizes, so there is no
-        // window where the pane has moved and the parser's old layout is still
-        // publishable, and it lives on the shared channel: a viewer that did
-        // not drive the resize renders the same stale cells if it does not see
-        // it. Only reaching the geometry clears it, whichever path gets there.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-resync-test", dir.path());
-        assert!(!ch.grid_resync_pending(), "a settled grid owes nothing");
-
-        ch.expect_grid_size(40, 10);
-        assert!(ch.grid_resync_pending());
-        assert_eq!(ch.pending_resync_target(), Some((40, 10)));
-
-        // A reseed that comes back Busy or Failed leaves the stored geometry
-        // alone, so the expectation stands and the viewers stay on snapshots.
-        assert!(ch.grid_resync_pending());
-
-        // Committing the geometry is what clears it.
-        ch.cols.store(40, Ordering::Relaxed);
-        ch.rows.store(10, Ordering::Relaxed);
-        assert_eq!(ch.pending_resync_target(), None);
-        assert!(!ch.grid_resync_pending());
-
-        // A resize that turned out not to be ours withdraws its own
-        // expectation, and only its own: another viewer's newer one stands.
-        ch.begin_resize(80, 24).abandon();
-        assert!(!ch.grid_resync_pending());
-        let mine = ch.begin_resize(80, 24);
-        let theirs = ch.begin_resize(100, 30);
-        mine.abandon();
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "a superseded expectation must not clear the live one"
-        );
-        drop(theirs);
-
-        // Same again with both viewers asking for the SAME geometry (#3817).
-        // An ownership handover is exactly that shape, and the geometry cannot
-        // tell the two declarations apart: the loser's withdrawal must not take
-        // the winner's still-pending resize with it.
-        let mine = ch.begin_resize(100, 30);
-        let theirs = ch.begin_resize(100, 30);
-        mine.abandon();
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "an identical declaration is still someone else's"
-        );
-        drop(theirs);
-        assert!(
-            ch.grid_resync_pending(),
-            "and it outlives the resize window"
-        );
-
-        // The mirror of it: naming the declaration protects a NEWER one, which
-        // has replaced this token, but not an older resize still running behind
-        // it. Both viewers declare before either learns who owns the pane size,
-        // so the one that declared second is as likely to be the one that turns
-        // out not to own it.
-        ch.cols.store(100, Ordering::Relaxed);
-        ch.rows.store(30, Ordering::Relaxed);
-        let owner = ch.begin_resize(132, 43);
-        let follower = ch.begin_resize(132, 43);
-        follower.abandon();
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((132, 43)),
-            "a live resize still owes its geometry after a later one withdraws"
-        );
-        drop(owner);
-        ch.cols.store(40, Ordering::Relaxed);
-        ch.rows.store(10, Ordering::Relaxed);
-        ch.expect_grid_size(100, 30);
-
-        // tmux is the authority on whether the grid is behind, and reconcile
-        // hands its answer here. A pane that already matches the grid owes
-        // nothing: this expectation described a resize tmux refused or clamped,
-        // and honoring it would strand every viewer on capture-pane over a
-        // geometry that is never coming. Note this resolves the request without
-        // a reseed ever succeeding, so no failing retry can extend it.
-        let grid = (
-            ch.cols.load(Ordering::Relaxed),
-            ch.rows.load(Ordering::Relaxed),
-        );
-        ch.observe_pane_geometry(grid, ch.resize_observation());
-        assert!(!ch.grid_resync_pending(), "an unmet request is dropped");
-
-        // With nothing outstanding, a probe opens no gate of its own: ordinary
-        // drift is the reseed's job, not this one's.
-        ch.observe_pane_geometry((132, 43), ch.resize_observation());
-        assert!(!ch.grid_resync_pending(), "reconcile opens no expectation");
-
-        // A pane that disagrees while one IS outstanding is a real divergence:
-        // it is re-aimed at tmux's own geometry and holds for as long as the
-        // reseed takes, however many attempts that is.
-        drop(ch.begin_resize(1, 1));
-        ch.observe_pane_geometry((132, 43), ch.resize_observation());
-        assert_eq!(ch.pending_resync_target(), Some((132, 43)));
-        for _ in 0..10 {
-            // Every failed reseed re-declares the same target; none of them
-            // may quietly retire it while the pane still disagrees.
-            ch.expect_grid_size(132, 43);
-            assert!(ch.grid_resync_pending(), "a live divergence stays gated");
-        }
-        ch.cols.store(132, Ordering::Relaxed);
-        ch.rows.store(43, Ordering::Relaxed);
-        assert!(!ch.grid_resync_pending(), "landing the reseed ends it");
-    }
-
-    #[test]
-    fn a_geometry_probe_that_straddles_a_resize_cannot_retire_it() {
-        // Two viewers. The owner declares a resize, a follower reads the pane
-        // before tmux applies it, and the resize then lands while the reseed
-        // comes back Busy. The follower's probe now says the pane matches the
-        // grid, which was true when it was taken and is not any more: retiring
-        // the expectation on it would put the follower straight back on a grid
-        // laid out for the size the pane just left, with no settle window of
-        // its own and a second to wait before it could look again.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-resize-race", dir.path());
-        let settled = (
-            ch.cols.load(Ordering::Relaxed),
-            ch.rows.load(Ordering::Relaxed),
-        );
-
-        // Owner: resize to 100x30 declared, tmux has not applied it yet.
-        let in_flight = ch.begin_resize(100, 30);
-        // Follower: probe starts here and reads the pane's pre-resize size.
-        let probe = ch.resize_observation();
-        // Owner: tmux applies the resize, the reseed fails, the window closes.
-        drop(in_flight);
-
-        ch.observe_pane_geometry(settled, probe);
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "a probe that straddled the resize must not retire it"
-        );
-
-        // A probe taken wholly inside the window is no better.
-        let in_flight = ch.begin_resize(100, 30);
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry(settled, probe);
-        assert!(ch.grid_resync_pending(), "nor one taken mid-resize");
-        drop(in_flight);
-
-        // Nor one taken while TWO viewers are resizing (#3817). An ownership
-        // handover leaves the old caller's declaration open while the new
-        // owner opens its own, and counting resizes by parity reads that pair
-        // as quiescent: the follower would retire an expectation with both
-        // resizes still running and go straight back to the old layout.
-        let old_owner = ch.begin_resize(100, 30);
-        let new_owner = ch.begin_resize(100, 30);
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry(settled, probe);
-        assert!(
-            ch.grid_resync_pending(),
-            "overlapping resizes must not read as none in flight"
-        );
-        // The new owner's resize lands, its reseed comes back Busy, and the old
-        // caller then loses the ownership check and withdraws. Both resize
-        // windows are closed now, but the grid is still laid out for the size
-        // the pane left, so every follower stays gated: the withdrawal names
-        // the old caller's own declaration, not the identical live one.
-        drop(new_owner);
-        old_owner.abandon();
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry((100, 30), probe);
-        assert_eq!(
-            ch.pending_resync_target(),
-            Some((100, 30)),
-            "a follower stays gated while the reseed still owes the geometry"
-        );
-        // The retry lands and the gate opens for every viewer.
-        ch.cols.store(100, Ordering::Relaxed);
-        ch.rows.store(30, Ordering::Relaxed);
-        assert!(
-            !ch.grid_resync_pending(),
-            "a landed reseed resumes the grid"
-        );
-
-        // A probe with no resize anywhere near it is the case that may retire
-        // an expectation, and still does.
-        ch.expect_grid_size(80, 24);
-        let probe = ch.resize_observation();
-        ch.observe_pane_geometry((100, 30), probe);
-        assert!(
-            !ch.grid_resync_pending(),
-            "a quiescent probe still resolves a request the pane never took"
-        );
-    }
-
-    #[test]
-    fn sample_reports_a_mid_bracket_cache_miss_as_incomplete() {
-        // The single-entry cache serves the last complete frame only for the
-        // window it was assembled for. A second viewer at a different window
-        // misses it and can only serialize the grid, which mid-bracket is half
-        // drawn: that payload must carry its own "do not publish", because the
-        // caller's later hold check can see an expired hold or a closed
-        // bracket and would publish the tear.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (ch, _alive) = dummy_channel("aoe-vt-partial-test", dir.path());
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        ch.parser.lock().unwrap().process(b"whole");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-        let cached = ch.sample_with_clock(4, &deadline, || 100);
-        assert!(cached.content.contains("whole"));
-        assert!(!cached.incomplete);
-
-        // A repaint opens a bracket and only its first half has been applied.
-        ch.signals.begin_hold(100);
-        ch.parser.lock().unwrap().process(b"\r\x1b[Kpart");
-        ch.grid_gen.fetch_add(1, Ordering::Relaxed);
-
-        let hit = ch.sample_with_clock(4, &deadline, || 100);
-        assert_eq!(hit.content, cached.content, "cache hit stays whole");
-        assert!(!hit.incomplete);
-
-        let miss = ch.sample_with_clock(3, &deadline, || 100);
-        assert!(miss.content.contains("part"), "cache miss reassembles");
-        assert!(miss.incomplete, "a mid-bracket assembly is not publishable");
-
-        // The bracket closing after the sample does not make that payload
-        // publishable: completeness travels with it.
-        ch.signals.end_hold();
-        assert!(miss.incomplete);
-
-        let after = ch.sample_with_clock(3, &deadline, || 100);
-        assert!(!after.incomplete, "a closed bracket publishes again");
-        assert!(after.content.contains("part"));
     }
 }

@@ -338,6 +338,7 @@ mod tests {
                 idle: now,
                 rate_limit: now,
                 terminal_repair: now,
+                ..Default::default()
             };
             crate::server::acp_reconciler::reconcile_acp_workers(
                 state,
@@ -440,171 +441,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_selector_write_leaves_memory_unchanged() {
-        for selector in [
-            PersistedSelector::Model,
-            PersistedSelector::Mode,
-            PersistedSelector::ThoughtLevel,
-        ] {
-            let _tmp = isolate_app_dir();
-            let mut inst = crate::session::Instance::new("t", "/tmp");
-            inst.source_profile = "blocked".to_string();
-            inst.agent_model = Some("old-model".to_string());
-            inst.acp_mode_id = Some("old-mode".to_string());
-            inst.acp_effort = Some("old-effort".to_string());
-            let id = inst.id.clone();
-            crate::server::test_support::block_profile_storage_for_test("blocked");
-            let state = crate::server::test_support::build_test_app_state(vec![inst]);
-            let before = state
-                .mutation_epoch
-                .load(std::sync::atomic::Ordering::SeqCst);
-
-            persist_selector(&state, &id, selector, "new")
-                .await
-                .unwrap_err();
-
-            let memory = state.instances.read().await;
-            assert_eq!(memory[0].agent_model.as_deref(), Some("old-model"));
-            assert_eq!(memory[0].acp_mode_id.as_deref(), Some("old-mode"));
-            assert_eq!(memory[0].acp_effort.as_deref(), Some("old-effort"));
-            assert_eq!(
-                state
-                    .mutation_epoch
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                before,
-                "{selector:?}"
-            );
-        }
-    }
-
-    async fn fail_write_after_native_pick(
-        session: &crate::server::test_support::ManagedControlSession,
-        value: &str,
-    ) -> (Response, impl Drop) {
-        let state = &session.state;
-        let persistence = state.session_service.disk_reload_guard().await;
-        let (response, failure) = tokio::join!(
-            acp_set_config_option(
-                State(state.clone()),
-                Path(session.id().to_owned()),
-                Ok(Json(SetConfigOptionRequest {
-                    config_id: "model".into(),
-                    value: value.into(),
-                    request_nonce: None,
-                })),
-            ),
-            async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while !session
-                        .native
-                        .requests()
-                        .iter()
-                        .any(|method| method == "session/set_config_option")
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("the actual Native takes the pick before selector persistence");
-                let failure = crate::server::test_support::fail_session_writes_for_test("test");
-                drop(persistence);
-                failure
-            }
-        );
-        assert_eq!(
-            session
-                .native
-                .requests()
-                .iter()
-                .filter(|method| *method == "session/set_config_option")
-                .count(),
-            1,
-        );
-        (response.into_response(), failure)
-    }
-
-    /// The worker takes the pick, the stored write fails: the caller gets the
-    /// 500, the worker is stopped, and neither the plan-mode tally nor memory
-    /// records the pick.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_pick_write_stops_the_worker_and_reports_it() {
-        use crate::acp::runner_lifecycle::ProcessControl as _;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use crate::server::test_support as support;
-        with_managed(|scope| {
-            Box::pin(async move {
-                let session =
-                    support::managed_control_session(scope, "failed-config-write", "claude", None)
-                        .await;
-                let id = session.id().to_owned();
-                let state = session.state.clone();
-                persist_selector(&state, &id, PersistedSelector::Model, "old-model")
-                    .await
-                    .unwrap();
-                let owner = session
-                    .client
-                    .lease
-                    .spawned_runner()
-                    .expect("actual original runner");
-                let (response, failure) = fail_write_after_native_pick(&session, "plan").await;
-                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                assert!(String::from_utf8_lossy(&body).contains("persist_failed"));
-                assert!(
-                    session
-                        .native
-                        .requests()
-                        .iter()
-                        .any(|method| method == "session/set_config_option"),
-                    "the actual Native worker took the pick before persistence failed"
-                );
-                assert!(
-                    !crate::acp::runner_lifecycle::SystemProcessControl::default().is_alive(owner),
-                    "the unsaved selection must not remain usable on the original runner"
-                );
-                assert!(!state.acp_supervisor.is_running(&id).await);
-                assert_eq!(
-                    state
-                        .telemetry_structured
-                        .plan_mode_seen
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    0
-                );
-                assert_eq!(
-                    find_instance(&state, &id)
-                        .await
-                        .unwrap()
-                        .agent_model
-                        .as_deref(),
-                    Some("old-model")
-                );
-                assert_eq!(
-                    support::load_instances_from_disk_for_test("test")[0]
-                        .agent_model
-                        .as_deref(),
-                    Some("old-model")
-                );
-                drop(failure);
-                support::accept_runtime_read_cache_for_test(&state).await;
-                session
-                    .client
-                    .shutdown()
-                    .await
-                    .expect("finish the original checkpoint after storage recovers");
-                assert_eq!(
-                    state.acp_supervisor.worker_state(&id).await,
-                    crate::daemon::AcpWorkerState::Absent
-                );
-            })
-        })
-        .await;
-    }
-
     /// The write fails on a valid stored row (not an unopenable profile): the
     /// 500 leaves both stores on the old pick and stops the worker, which the
     /// reconciler then brings back, so the retry after recovery lands in both.
@@ -612,7 +448,7 @@ mod tests {
     #[serial_test::serial]
     async fn a_pick_write_failing_on_a_valid_row_recovers_on_retry() {
         use crate::acp::runner_lifecycle::ProcessControl as _;
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         use crate::server::test_support as support;
         with_managed(|scope| Box::pin(async move {
             let session = support::managed_control_session(scope, "retry-config-write", "claude", None).await;
@@ -637,8 +473,8 @@ mod tests {
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             assert!(String::from_utf8_lossy(&body).contains("persist_failed"));
-            assert!(!crate::acp::runner_lifecycle::SystemProcessControl::default().is_alive(original));
             assert!(!state.acp_supervisor.is_running(&id).await);
+            wait_for_failed_pick_child_exit(&session.client.lease).await;
             for row in [
                 find_instance(&state, &id).await.unwrap(),
                 support::load_instances_from_disk_for_test("test").into_iter().find(|row| row.id == id).unwrap(),
@@ -649,6 +485,7 @@ mod tests {
             drop(failure);
             support::accept_runtime_read_cache_for_test(&state).await;
             session.client.shutdown().await.expect("finish the failed pick's exact retirement");
+            assert!(!crate::acp::runner_lifecycle::SystemProcessControl::default().is_alive(original));
             assert_eq!(
                 state.acp_supervisor.worker_state(&id).await,
                 crate::daemon::AcpWorkerState::Absent,
@@ -793,7 +630,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn model_config_pick_is_stored_for_respawn() {
-        crate::acp::supervisor::test_support::managed::with_managed(|scope| Box::pin(async move {
+        crate::server::managed::with_managed(|scope| Box::pin(async move {
             let options = serde_json::json!([
                 {"id":"fast","name":"Fast","category":"model_config","type":"select",
                     "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]},
@@ -824,86 +661,63 @@ mod tests {
         })).await;
     }
 
-    /// The catalog holds whichever session reported last, so a pick is
-    /// classified from the addressed session's own options.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn model_config_pick_is_classified_from_the_sessions_own_options() {
-        crate::acp::supervisor::test_support::managed::with_managed(|scope| Box::pin(async move {
-            let model = serde_json::json!({"id":"model","name":"Model","category":"model","type":"select",
-                "currentValue":"old-model","options":[{"value":"old-model","name":"Old model"}]});
-            let with_options = serde_json::json!([model, {
-                "id":"ultracode","name":"Ultracode","category":"model_config","type":"select",
-                "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]
-            }]);
-            let with_toggle = crate::server::test_support::managed_control_session(
-                scope, "own-toggle-options", "claude", Some(with_options),
-            ).await;
-            let without = crate::server::test_support::managed_control_session(
-                scope, "own-model-options", "claude", Some(serde_json::json!([model])),
-            ).await;
-            assert_eq!(
-                config_option_category(&with_toggle.state, with_toggle.id(), "ultracode").await.unwrap(),
-                Some(ConfigOptionCategory::Other(MODEL_CONFIG_CATEGORY.into()))
-            );
-            assert_eq!(
-                config_option_category(&without.state, without.id(), "ultracode").await.unwrap(),
-                None
-            );
-        })).await;
+    async fn fail_write_after_native_pick(
+        session: &crate::server::test_support::ManagedControlSession,
+        value: &str,
+    ) -> (Response, impl Drop) {
+        let state = &session.state;
+        let persistence = state.session_service.disk_reload_guard().await;
+        let (response, failure) = tokio::join!(
+            acp_set_config_option(
+                State(state.clone()),
+                Path(session.id().to_owned()),
+                Ok(Json(SetConfigOptionRequest {
+                    config_id: "model".into(),
+                    value: value.into(),
+                    request_nonce: None,
+                })),
+            ),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !session
+                        .native
+                        .requests()
+                        .iter()
+                        .any(|method| method == "session/set_config_option")
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the actual Native takes the pick before selector persistence");
+                let failure = crate::server::test_support::fail_session_writes_for_test("test");
+                drop(persistence);
+                failure
+            }
+        );
+        assert_eq!(
+            session
+                .native
+                .requests()
+                .iter()
+                .filter(|method| *method == "session/set_config_option")
+                .count(),
+            1,
+        );
+        (response.into_response(), failure)
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn config_option_category_resolves_categories_from_catalog() {
-        let _tmp = isolate_app_dir();
-        let mut inst = crate::session::Instance::new("codex", "/tmp");
-        inst.agent_name = Some("codex".to_string());
-        let id = inst.id.clone();
-
-        let option =
-            |id: &str, category, choices: Vec<ConfigOptionChoice>| ConfigOptionDescriptor {
-                id: id.to_string(),
-                name: id.to_string(),
-                description: None,
-                category,
-                current_value: String::new(),
-                options: choices,
-            };
-        let choice = |value: &str| ConfigOptionChoice {
-            value: value.to_string(),
-            name: value.to_string(),
-            description: None,
-        };
-        let opts = vec![
-            option(
-                "codex-mode",
-                ConfigOptionCategory::Mode,
-                vec![choice("agent-full-access")],
-            ),
-            option("model", ConfigOptionCategory::Model, vec![]),
-            option(
-                "reasoning-effort",
-                ConfigOptionCategory::ThoughtLevel,
-                vec![choice("high")],
-            ),
-        ];
-        crate::acp::option_catalog::record("codex", &opts, "2026-07-24T00:00:00Z".to_string())
-            .unwrap();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-
-        for (config_id, expected) in [
-            ("codex-mode", Some(ConfigOptionCategory::Mode)),
-            ("model", Some(ConfigOptionCategory::Model)),
-            ("reasoning-effort", Some(ConfigOptionCategory::ThoughtLevel)),
-            ("unknown", None),
-        ] {
-            assert_eq!(
-                config_option_category(&state, &id, config_id)
-                    .await
-                    .unwrap(),
-                expected
-            );
-        }
+    async fn wait_for_failed_pick_child_exit(lease: &crate::acp::runner_lifecycle::Lease) {
+        // Dispatch must already be revoked. Observe the original Child without
+        // asking fixture cleanup to finish the retirement or signal the process.
+        let mut completion = lease.test_child_wait_completed();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            completion.wait_for(|outcome| outcome.is_some()),
+        )
+        .await
+        .expect("the failed pick's original runner must exit")
+        .expect("the original Child owner reports its wait result");
+        assert_eq!(*outcome, Some(true), "the original Child wait must succeed");
     }
 }

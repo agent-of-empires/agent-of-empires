@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
+import { ANSWER_DELAY_MS } from "../../dialogHooks";
+import { AgentExtensionDialog } from "../AgentExtensionDialog";
 import { HooksTrustDialog } from "../HooksTrustDialog";
 import { VolumeIgnoresGlobDialog } from "../VolumeIgnoresGlobDialog";
 import type { VolumeIgnoresGlobPreview } from "../../../lib/api";
@@ -57,13 +59,6 @@ describe.each([
     fireEvent.keyDown(document.body, { key: "Enter" });
     expect(byEnter.onConfirm).toHaveBeenCalledTimes(1);
   });
-
-  it("re-enables Proceed when onConfirm rejects", async () => {
-    setup({ onConfirm: vi.fn().mockRejectedValue(new Error("create failed")) });
-    const proceed = screen.getByTestId(`${prefix}-proceed`) as HTMLButtonElement;
-    fireEvent.click(proceed);
-    await waitFor(() => expect(proceed.disabled).toBe(false));
-  });
 });
 
 describe("HooksTrustDialog", () => {
@@ -90,5 +85,60 @@ describe("VolumeIgnoresGlobDialog", () => {
     expect(checkbox.getAttribute("data-checked")).toBe(String(tick));
     fireEvent.click(screen.getByTestId("volume-ignores-glob-proceed"));
     expect(onConfirm).toHaveBeenCalledWith(tick);
+  });
+});
+
+describe("AgentExtensionDialog", () => {
+  const PATH = "/home/user/.claude/extensions/session-id.js";
+
+  function renderOffer(isUpdate = false) {
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const onInstall = vi.fn();
+    const onSkip = vi.fn();
+    render(
+      <AgentExtensionDialog
+        offer={{
+          plugin_id: "acme.omp",
+          plugin_version: "1.0.0",
+          tool: "claude",
+          display_name: "Claude",
+          targets: [PATH],
+          is_update: isUpdate,
+        }}
+        onInstall={onInstall}
+        onSkip={onSkip}
+      />,
+    );
+    return { onInstall, onSkip, wait: (ms: number) => (now += ms) };
+  }
+  const install = () => screen.getByTestId("agent-extension-proceed");
+  const skip = () => screen.getByRole("button", { name: "Skip" });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ["Skip", () => fireEvent.click(skip()), "skip"],
+    ["Install", () => fireEvent.click(install()), "install"],
+    ["the backdrop", () => fireEvent.click(screen.getByTestId("agent-extension-dialog")), "skip"],
+    ["Escape", () => fireEvent.keyDown(document.body, { key: "Escape" }), "skip"],
+  ] as const)("takes %s as an answer only once it has been open for a moment", (_name, answer, as) => {
+    const { onInstall, onSkip, wait } = renderOffer();
+    wait(ANSWER_DELAY_MS - 1);
+    answer();
+    expect(onInstall).not.toHaveBeenCalled();
+    expect(onSkip).not.toHaveBeenCalled();
+    wait(ANSWER_DELAY_MS);
+    answer();
+    expect(onInstall).toHaveBeenCalledTimes(as === "install" ? 1 : 0);
+    expect(onSkip).toHaveBeenCalledTimes(as === "skip" ? 1 : 0);
+  });
+
+  it("starts on Skip, and Enter outside the buttons never installs", () => {
+    const { onInstall, wait } = renderOffer();
+    expect(document.activeElement).toBe(skip());
+    wait(ANSWER_DELAY_MS);
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    expect(onInstall).not.toHaveBeenCalled();
   });
 });

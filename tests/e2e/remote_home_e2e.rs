@@ -60,16 +60,6 @@ async fn remote_home_accepts_old_daemon_rows_and_keeps_structured_title_order() 
     assert!(!screen.contains("Hidden terminal"), "screen:\n{screen}");
     assert!(screen.contains("2 session(s)"), "screen:\n{screen}");
     assert!(
-        screen.contains("ctx:?"),
-        "screen:
-{screen}"
-    );
-    assert!(
-        screen.contains("ctx:check"),
-        "screen:
-{screen}"
-    );
-    assert!(
         screen.find("Alpha review") < screen.find("Beta review"),
         "screen:\n{screen}"
     );

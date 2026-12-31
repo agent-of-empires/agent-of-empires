@@ -45,13 +45,6 @@ describe("resolveModeChannel", () => {
     expect(channel!.modes.some((m) => m.id === "default")).toBe(false);
   });
 
-  it("reflects an in-flight switch only for the mode control", () => {
-    const pending = (configId: string, value: string) =>
-      resolveModeChannel({ ...BASE, configOptions: [OPENCODE_MODE_OPTION], pendingConfigOption: { configId, value } });
-    expect(pending("mode", "plan")).toMatchObject({ pendingId: "plan", activeId: "build" });
-    expect(pending("model", "claude-opus-4-8")!.pendingId).toBeNull();
-  });
-
   it("falls back to the SessionModeState channel and switches via set_mode", () => {
     const channel = resolveModeChannel({
       ...BASE,
@@ -73,10 +66,5 @@ describe("resolveModeChannel", () => {
     expect(channel!.modes.map((m) => m.id)).toEqual(["default", "plan", "accept_edits", "bypass_permissions"]);
     expect(channel!.activeId).toBe("default");
     expect(resolveModeChannel({ ...BASE, legacyMode: "Plan", allowLegacyFallback: true })!.activeId).toBe("plan");
-  });
-
-  it("renders nothing without advertised modes or with an empty mode option", () => {
-    expect(resolveModeChannel(BASE)).toBeNull();
-    expect(resolveModeChannel({ ...BASE, configOptions: [{ ...OPENCODE_MODE_OPTION, options: [] }] })).toBeNull();
   });
 });

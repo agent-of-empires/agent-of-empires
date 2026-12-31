@@ -1,9 +1,5 @@
 //! Canonical runtime subscription. Disconnects retain the last displayed state.
 
-use crate::daemon::NativePreparationExt;
-#[cfg(test)]
-use std::future::Future;
-
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -18,6 +14,7 @@ use crate::daemon::{
     StartSessionBody, TerminalSize, TerminalTarget,
 };
 use crate::daemon::{RuntimeConnection, RuntimeCursor, RuntimeSnapshot, SessionMutation};
+use crate::plugin::ui_state::TerminalPage;
 use crate::session::AuxiliaryTarget;
 
 #[derive(Debug, Clone)]
@@ -56,6 +53,13 @@ pub(crate) struct VersionMismatch {
     pub attention: crate::tui::dialogs::DaemonAttention,
     /// Both versions, for the Connections row.
     pub detail: String,
+}
+
+impl VersionMismatch {
+    /// What a view that needs a matching Daemon tells the user to do.
+    pub(crate) fn advice(&self) -> String {
+        format!("The Daemon is {}. {}", self.detail, self.attention.detail())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -162,12 +166,34 @@ pub(crate) enum SessionRequest {
         target: AuxiliaryTarget,
         size: Option<TerminalSize>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     },
     EnsureAgent {
+        size: Option<TerminalSize>,
+        only_if_running: bool,
+    },
+    StartAgent {
         size: Option<TerminalSize>,
     },
     CancelCreation,
     SmartRename,
+}
+
+impl SessionRequest {
+    /// A click's request: it changes nothing, so however it fails there is no outcome to resolve.
+    fn changes_nothing(&self) -> bool {
+        matches!(
+            self,
+            Self::EnsureAgent {
+                only_if_running: true,
+                ..
+            } | Self::EnsureAuxiliary {
+                only_if_running: true,
+                adoption: None,
+                ..
+            }
+        )
+    }
 }
 
 pub(crate) enum SessionCommandOutcome {
@@ -306,387 +332,12 @@ pub(crate) struct NativeLease {
     grant: Arc<AtomicU64>,
     generation: u64,
     cancelled: Arc<AtomicBool>,
-    scope: Arc<std::sync::OnceLock<NativeInputScope>>,
-    latest: Option<tokio::sync::watch::Receiver<Option<SessionFeedResult>>>,
-    preparation: Option<Arc<NativePreparationScope>>,
-}
-
-struct NativePreparationScope {
-    id: String,
-    epoch: String,
-    identity: crate::daemon::NativePreparationIdentity,
-    auxiliary: Option<AuxiliaryTarget>,
-    pane: crate::session::PaneObservation,
-    profile_binding: Option<Arc<crate::session::Storage>>,
-}
-
-impl std::fmt::Debug for NativePreparationScope {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativePreparationScope")
-            .field("id", &self.id)
-            .field("identity", &self.identity)
-            .field("auxiliary", &self.auxiliary)
-            .finish_non_exhaustive()
-    }
-}
-
-impl NativePreparationScope {
-    fn owner<'a>(
-        &self,
-        snapshot: &'a RuntimeSnapshot,
-    ) -> Option<&'a crate::daemon::SessionResponse> {
-        (snapshot.cursor.epoch == self.epoch)
-            .then(|| {
-                snapshot.contents.sessions.iter().find(|row| {
-                    row.id == self.id
-                        && row.created_at == self.identity.created_at
-                        && row.profile == self.identity.profile
-                })
-            })
-            .flatten()
-    }
-
-    fn matches_initial(&self, snapshot: &RuntimeSnapshot) -> bool {
-        self.owner(snapshot).is_some_and(|row| {
-            let pane = self
-                .auxiliary
-                .as_ref()
-                .map_or(Some(&row.agent_pane), |target| {
-                    row.auxiliary
-                        .iter()
-                        .find(|observation| observation.target == *target)
-                        .map(|observation| &observation.pane)
-                });
-            let fixed = self.pane.physical.is_some() || self.pane.legacy_tool.is_some();
-            row.lifecycle_generation == self.identity.lifecycle_generation
-                && (!fixed
-                    || pane.is_some_and(|pane| {
-                        ((self.pane.physical.is_some()
-                            && pane
-                                .tmux_session
-                                .as_deref()
-                                .is_some_and(|name| !name.is_empty()))
-                            || pane.tmux_session == self.pane.tmux_session)
-                            && pane.physical == self.pane.physical
-                            && pane.legacy_tool == self.pane.legacy_tool
-                    }))
-        })
-    }
-}
-
-#[derive(Debug)]
-struct NativeInputScope {
-    id: String,
-    epoch: String,
-    created_at: String,
-    auxiliary: Option<AuxiliaryTarget>,
-    target: Arc<crate::daemon::TerminalTarget>,
-    checked_revision: AtomicU64,
-    input_fence: std::sync::Mutex<Option<Arc<crate::session::NativeInputFence>>>,
-}
-
-impl NativeInputScope {
-    fn matches(&self, snapshot: &RuntimeSnapshot) -> bool {
-        snapshot.cursor.epoch == self.epoch
-            && snapshot.contents.sessions.iter().any(|row| {
-                if row.id != self.id
-                    || row.profile != self.target.profile
-                    || row.lifecycle_generation != self.target.lifecycle_generation
-                    || row.created_at != self.created_at
-                {
-                    return false;
-                }
-                let pane = match &self.auxiliary {
-                    None => {
-                        if !matches!(
-                            row.status.as_str(),
-                            "Running" | "Waiting" | "Idle" | "Starting" | "Unknown"
-                        ) {
-                            return false;
-                        }
-                        &row.agent_pane
-                    }
-                    Some(target) => {
-                        let Some(observation) = row
-                            .auxiliary
-                            .iter()
-                            .find(|observation| observation.target == *target)
-                        else {
-                            return false;
-                        };
-                        &observation.pane
-                    }
-                };
-                pane.state == crate::session::PanePresence::Alive
-                    && pane.legacy_tool.is_none()
-                    && pane
-                        .tmux_session
-                        .as_deref()
-                        .is_some_and(|name| !name.is_empty())
-                    && self.target.physical.is_some()
-                    && pane.physical == self.target.physical
-            })
-    }
-
-    fn accepts(&self, snapshot: &RuntimeSnapshot) -> bool {
-        if snapshot.cursor.epoch != self.epoch {
-            return false;
-        }
-        if self.checked_revision.load(Ordering::SeqCst) == snapshot.cursor.revision {
-            return true;
-        }
-        if !self.matches(snapshot) {
-            return false;
-        }
-        self.checked_revision
-            .store(snapshot.cursor.revision, Ordering::SeqCst);
-        true
-    }
 }
 
 impl NativeLease {
     pub(crate) fn is_valid(&self) -> bool {
-        if self.cancelled.load(Ordering::SeqCst)
-            || self.grant.load(Ordering::SeqCst) != self.generation
-        {
-            return false;
-        }
-        if let Some(scope) = self.scope.get() {
-            let current = self.latest.as_ref().is_some_and(|latest| {
-                matches!(&*latest.borrow(), Some(SessionFeedResult::Snapshot(snapshot))
-                    if scope.accepts(snapshot))
-            });
-            if !current {
-                self.cancel_continuation();
-                return false;
-            }
-        }
-        if self.scope.get().is_none() {
-            if let Some(preparation) = &self.preparation {
-                let current = self.latest.as_ref().is_some_and(|latest| {
-                    matches!(&*latest.borrow(), Some(SessionFeedResult::Snapshot(snapshot))
-                        if preparation.owner(snapshot).is_some())
-                });
-                if !current {
-                    self.cancel_continuation();
-                    return false;
-                }
-            }
-        }
         !self.cancelled.load(Ordering::SeqCst)
             && self.grant.load(Ordering::SeqCst) == self.generation
-    }
-
-    fn can_dispatch(&self) -> bool {
-        let current = self.is_valid()
-            && self.preparation.as_ref().is_none_or(|preparation| {
-                preparation
-                    .profile_binding
-                    .as_ref()
-                    .is_none_or(|storage| preparation.identity.matches_source(storage))
-                    && self.latest.as_ref().is_some_and(|latest| {
-                        matches!(&*latest.borrow(), Some(SessionFeedResult::Snapshot(snapshot))
-                    if preparation.matches_initial(snapshot))
-                    })
-            });
-        if !current {
-            self.cancel_continuation();
-        }
-        current
-    }
-
-    pub(crate) fn preparation_profile_identity(&self) -> Option<(u64, u64)> {
-        self.preparation
-            .as_ref()
-            .and_then(|preparation| preparation.identity.profile_identity)
-    }
-
-    fn bind(
-        &self,
-        id: &str,
-        auxiliary: Option<AuxiliaryTarget>,
-        target: Arc<crate::daemon::TerminalTarget>,
-        snapshot: &RuntimeSnapshot,
-        latest: Option<&SessionFeedResult>,
-    ) -> bool {
-        if self.cancelled.load(Ordering::SeqCst)
-            || self.grant.load(Ordering::SeqCst) != self.generation
-        {
-            return false;
-        }
-        if self.preparation.as_ref().is_some_and(|preparation| {
-            preparation
-                .profile_binding
-                .as_ref()
-                .is_some_and(|storage| !preparation.identity.matches_source(storage))
-        }) {
-            return false;
-        }
-        if self.preparation.as_ref().is_some_and(|preparation| {
-            preparation.id != id
-                || preparation.auxiliary != auxiliary
-                || preparation.owner(snapshot).is_none()
-        }) {
-            return false;
-        }
-        if let Some(scope) = self.scope.get() {
-            return scope.id == id
-                && scope.auxiliary == auxiliary
-                && scope.target.lifecycle_generation == target.lifecycle_generation
-                && scope.target.profile == target.profile
-                && scope.target.physical == target.physical
-                && scope.matches(snapshot)
-                && matches!(latest, Some(SessionFeedResult::Snapshot(latest)) if scope.matches(latest));
-        }
-        let Some(row) = snapshot.contents.sessions.iter().find(|row| row.id == id) else {
-            return false;
-        };
-        let scope = NativeInputScope {
-            id: id.to_owned(),
-            epoch: snapshot.cursor.epoch.clone(),
-            created_at: row.created_at.clone(),
-            auxiliary,
-            target,
-            checked_revision: AtomicU64::new(snapshot.cursor.revision),
-            input_fence: std::sync::Mutex::new(None),
-        };
-        if !scope.matches(snapshot) {
-            return false;
-        }
-        let Some(SessionFeedResult::Snapshot(latest)) = latest else {
-            return false;
-        };
-        if !scope.matches(latest) {
-            return false;
-        }
-        scope
-            .checked_revision
-            .store(latest.cursor.revision, Ordering::SeqCst);
-        self.scope.set(scope).is_ok()
-    }
-
-    pub(crate) fn target(&self) -> Option<&Arc<crate::daemon::TerminalTarget>> {
-        self.scope.get().map(|scope| &scope.target)
-    }
-
-    pub(crate) fn input_fence(
-        &self,
-        agent: bool,
-    ) -> anyhow::Result<Arc<crate::session::NativeInputFence>> {
-        use crate::session::NativeInputError;
-        anyhow::ensure!(self.is_valid(), NativeInputError::Ownership);
-        let scope = self.scope.get().ok_or(NativeInputError::Ownership)?;
-        let expected_profile = self
-            .preparation
-            .as_ref()
-            .map(|preparation| {
-                preparation
-                    .identity
-                    .profile_identity
-                    .ok_or(NativeInputError::Ownership)
-            })
-            .transpose()?;
-        let capture = || {
-            let created = crate::time::Timestamp::parse_rfc3339(&scope.created_at)
-                .map_err(|_| NativeInputError::Ownership)?;
-            crate::session::NativeInputFence::capture(
-                &scope.target.profile,
-                &scope.id,
-                created,
-                scope.target.lifecycle_generation,
-                agent,
-                expected_profile,
-            )
-        };
-        // Programmatic Agent admission has its own stronger policy; never
-        // recycle a raw-human fence that deliberately has no Agent readiness rule.
-        if agent {
-            return capture();
-        }
-        let mut cached = scope
-            .input_fence
-            .lock()
-            .map_err(|_| NativeInputError::Ownership)?;
-        if let Some(fence) = cached.as_ref() {
-            return Ok(fence.clone());
-        }
-        let fence = capture()?;
-        *cached = Some(fence.clone());
-        Ok(fence)
-    }
-
-    /// Capture before handing any bytes to a worker queue; effects recheck native custody.
-    pub(crate) fn input_session(&self) -> anyhow::Result<Arc<crate::tmux::Session>> {
-        use crate::session::NativeInputError;
-        let fence = self.input_fence(false)?;
-        let scope = self.scope.get().ok_or(NativeInputError::Ownership)?;
-        let physical = scope
-            .target
-            .physical
-            .clone()
-            .ok_or(NativeInputError::Ownership)?;
-        let session = crate::tmux::Session::from_observation(&scope.target.tmux_session, physical)
-            .with_native_input_fence(fence)
-            .capture_input_channel();
-        anyhow::ensure!(self.is_valid(), NativeInputError::Ownership);
-        Ok(Arc::new(session))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bound_for_test(
-        instance: &crate::session::Instance,
-        auxiliary: Option<AuxiliaryTarget>,
-        target: Arc<crate::daemon::TerminalTarget>,
-    ) -> Self {
-        let pane = crate::session::PaneObservation {
-            state: crate::session::PanePresence::Alive,
-            tmux_session: Some(target.tmux_session.clone()),
-            physical: target.physical.clone(),
-            legacy_tool: None,
-        };
-        let observations: Vec<_> = auxiliary
-            .iter()
-            .map(|target| crate::session::AuxiliaryObservation {
-                target: target.clone(),
-                pane: pane.clone(),
-            })
-            .collect();
-        let row = serde_json::from_value(serde_json::json!({
-            "id": instance.id, "profile": target.profile,
-            "created_at": instance.created_at.to_rfc3339(),
-            "lifecycle_generation": instance.lifecycle_generation,
-            "status": instance.status,
-            "agent_pane": if auxiliary.is_none() { pane } else { Default::default() },
-            "auxiliary": observations,
-        }))
-        .expect("bound native fixture row");
-        let snapshot = Arc::new(RuntimeSnapshot {
-            cursor: RuntimeCursor {
-                epoch: "native-input-test".into(),
-                revision: 1,
-            },
-            contents: crate::daemon::RuntimeContents {
-                health: crate::daemon::RuntimeHealth::Healthy,
-                capabilities: crate::daemon::RuntimeCapabilities {
-                    mutations: true,
-                    native_interaction: true,
-                },
-                default_profile: target.profile.clone(),
-                sessions: vec![row],
-                profiles: vec![],
-                workspace_ordering: vec![],
-                placed_workspaces: Default::default(),
-                repository_order: Default::default(),
-                sidebar_view: Default::default(),
-                global_projects: vec![],
-            },
-        });
-        let latest = SessionFeedResult::Snapshot(snapshot.clone());
-        let (_sender, receiver) = tokio::sync::watch::channel(Some(latest.clone()));
-        let mut lease = Self::valid_for_test();
-        lease.latest = Some(receiver);
-        assert!(lease.bind(&instance.id, auxiliary, target, &snapshot, Some(&latest)));
-        lease
     }
 
     pub(crate) fn cancel_continuation(&self) {
@@ -704,9 +355,6 @@ impl NativeLease {
             grant: Arc::new(AtomicU64::new(1)),
             generation: 1,
             cancelled: Arc::new(AtomicBool::new(false)),
-            scope: Arc::new(std::sync::OnceLock::new()),
-            preparation: None,
-            latest: None,
         }
     }
 }
@@ -750,7 +398,20 @@ impl NativeInputLease {
 
 pub(crate) struct NativePreparation {
     pub lease: NativeLease,
-    pub result: tokio::sync::oneshot::Receiver<Result<Arc<crate::daemon::TerminalTarget>, String>>,
+    pub result: tokio::sync::oneshot::Receiver<Result<PreparedTerminal, String>>,
+}
+
+pub(crate) struct PreparedTerminal {
+    pub tmux_name: String,
+    pub recovery: Option<RecoveryPane>,
+    pub input_pane: Option<crate::session::LegacyToolObservation>,
+    /// A plugin page's view is open, but its plugin didn't take the link to show.
+    pub link_refused: bool,
+}
+
+pub(crate) struct RecoveryPane {
+    pub generation: u64,
+    pub identity: crate::daemon::AgentPaneIdentity,
 }
 
 enum CommandRequest {
@@ -831,6 +492,23 @@ impl CapturedRequest {
             .map_err(CommandFailure::Rejected);
         assert!(self.reply.send(reply).is_ok());
     }
+
+    /// Answer with the pane the Daemon confirmed.
+    pub fn prepared(self, cursor: RuntimeCursor, outcome: TerminalTarget) {
+        let reply = CommandReply::Terminal(MutationReceipt { cursor, outcome });
+        assert!(self.reply.send(Ok(reply)).is_ok());
+    }
+
+    /// Answer with a committed change, and with `refused` that what followed it was refused.
+    pub fn commit(self, cursor: RuntimeCursor, refused: bool) {
+        let reply = if refused {
+            let failure = CommandFailure::Rejected("refused".into());
+            CommandReply::CommittedFailure { cursor, failure }
+        } else {
+            CommandReply::Mutation(cursor)
+        };
+        assert!(self.reply.send(Ok(reply)).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -881,8 +559,14 @@ struct PendingTerminal {
     /// `None` means the session's own agent pane, which the snapshot reports
     /// through `agent_pane` rather than the auxiliary list.
     target: Option<AuxiliaryTarget>,
-    native: NativeLease,
-    result: tokio::sync::oneshot::Sender<Result<Arc<crate::daemon::TerminalTarget>, String>>,
+    agent_origin: Option<AgentPreparationOrigin>,
+    cancelled: Arc<AtomicBool>,
+    result: tokio::sync::oneshot::Sender<Result<PreparedTerminal, String>>,
+}
+
+struct AgentPreparationOrigin {
+    generation: u64,
+    live_error: bool,
 }
 
 struct DeferredNativePreparation {
@@ -919,11 +603,42 @@ struct PendingCommand {
     terminal: Option<PendingTerminal>,
     marks_unread: bool,
     is_engagement: bool,
+    changes_nothing: bool,
     deferred_native: Option<Box<DeferredNativePreparation>>,
     diff_save: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
 }
 
 impl PendingCommand {
+    /// Whether the person moved on from the pane this command prepares.
+    fn superseded(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// The failure of a command whose answer was lost.
+    fn interrupted(&self, message: &str) -> CommandFailure {
+        if self.changes_nothing {
+            CommandFailure::Rejected(message.into())
+        } else {
+            CommandFailure::Unknown(format!("{message}; outcome unknown"))
+        }
+    }
+
+    /// Whether `failure` leaves a change someone asked for in doubt. A lost "last used" or read stamp
+    /// does not: the next snapshot shows the row as it is.
+    fn in_doubt(&self, failure: &CommandFailure) -> bool {
+        matches!(failure, CommandFailure::Unknown(_)) && !self.is_engagement
+    }
+
+    /// The pane request waiting behind a superseded one, if `failure` is a known refusal: that is
+    /// about the pane left behind, not the next one.
+    fn successor(&mut self, failure: &CommandFailure) -> Option<Box<DeferredNativePreparation>> {
+        (self.superseded() && !matches!(failure, CommandFailure::Unknown(_)))
+            .then(|| self.deferred_native.take())
+            .flatten()
+    }
+
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
         let unknown = matches!(&failure, CommandFailure::Unknown(_));
         let diff_failure = self.diff_save.take();
@@ -943,6 +658,9 @@ impl PendingCommand {
             // queued error is the only path to that prompt. A native command
             // carrying a terminal must queue it too, or the row stays blocked
             // with nothing to unblock it.
+        }
+        if unknown && self.is_engagement {
+            return;
         }
         errors.push(SessionCommandError {
             id: id.into(),
@@ -969,6 +687,14 @@ struct PendingCreation {
     receipt: Option<Box<MutationReceipt<crate::daemon::SessionResponse>>>,
 }
 
+/// Statuses that permit attachment without a separate confirmation that the pane survived.
+fn status_allows_attachment(status: &str) -> bool {
+    matches!(
+        status,
+        "Running" | "Waiting" | "Idle" | "Starting" | "Unknown"
+    )
+}
+
 /// Why the daemon refuses mutations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MutationBlock {
@@ -977,10 +703,7 @@ pub(crate) enum MutationBlock {
 }
 
 fn set_grant(grant: &AtomicU64, allowed: bool) {
-    // Renamed to try_update in the standard library; the MSRV this builds against
-    // does not have it yet. Upstream carries the same allowance.
-    #[allow(deprecated)]
-    let _ = grant.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+    let _ = grant.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
         ((value & 1 == 1) != allowed).then(|| value + 1)
     });
 }
@@ -1010,6 +733,13 @@ async fn run_namespace(
                     outcome: O::Committed,
                 })
         }
+        N::HideGroup(body) => client
+            .hide_group(&body, epoch)
+            .await
+            .map(|cursor| MutationReceipt {
+                cursor,
+                outcome: O::Committed,
+            }),
         N::MoveGroup(body) => client
             .move_group(&body, epoch)
             .await
@@ -1035,6 +765,15 @@ async fn run_namespace(
                 .map(|cursor| MutationReceipt {
                     cursor,
                     outcome: O::Committed,
+                })
+        }
+        N::ArchiveUnused(body) => {
+            client
+                .archive_unused(&body, epoch)
+                .await
+                .map(|r| MutationReceipt {
+                    cursor: r.cursor,
+                    outcome: O::ArchivedUnused(r.outcome),
                 })
         }
     }
@@ -1067,7 +806,7 @@ async fn run_command_writer(
         if matches!(&request.request, CommandRequest::Create(_))
             && request.native.as_ref().map_or_else(
                 || grant.load(Ordering::SeqCst) == request.lease,
-                NativeLease::can_dispatch,
+                NativeLease::is_valid,
             )
         {
             let SessionCommand {
@@ -1098,7 +837,9 @@ async fn run_command_writer(
             &request.request,
             CommandRequest::Session {
                 request: SessionRequest::EnsureAgent { .. }
+                    | SessionRequest::StartAgent { .. }
                     | SessionRequest::EnsureAuxiliary { .. }
+                    | SessionRequest::AttachProject(_)
                     | SessionRequest::Mutation(
                         SessionMutation::Start(_) | SessionMutation::Restart(_)
                     ),
@@ -1132,40 +873,34 @@ async fn run_queued_command(
 ) {
     let allowed = request.native.as_ref().map_or_else(
         || grant.load(Ordering::SeqCst) == request.lease,
-        NativeLease::can_dispatch,
+        NativeLease::is_valid,
     );
-    let expected = if allowed {
-        request.native.as_ref().and_then(|native| {
-            native
-                .preparation
-                .as_ref()
-                .map(|preparation| preparation.identity.clone())
-        })
+    let changes_nothing = matches!(
+        &request.request,
+        CommandRequest::Session { request, .. } if request.changes_nothing()
+    );
+    let result = if !allowed {
+        Err(CommandFailure::Rejected(
+            "Request not submitted: runtime permission changed or continuation was cancelled"
+                .into(),
+        ))
     } else {
-        None
-    };
-    let result =
-        if !allowed {
-            Err(CommandFailure::Rejected(
-                "Request not submitted: runtime permission changed or continuation was cancelled"
-                    .into(),
-            ))
-        } else {
-            match request.request {
-                CommandRequest::Create(_) => unreachable!(),
-                CommandRequest::Namespace(mutation) => run_namespace(client, mutation, epoch)
-                    .await
-                    .map(CommandReply::Namespace),
-                CommandRequest::SidebarView(patch) => client
-                    .set_sidebar_view(&patch, epoch)
-                    .await
-                    .map(CommandReply::Mutation),
-                CommandRequest::WorkspaceOrdering(patch) => client
-                    .set_workspace_ordering(&patch, epoch)
-                    .await
-                    .map(CommandReply::Mutation),
-                CommandRequest::Session { id, request } => match request {
-                    SessionRequest::SmartRename => client
+        match request.request {
+            CommandRequest::Create(_) => unreachable!(),
+            CommandRequest::Namespace(mutation) => run_namespace(client, mutation, epoch)
+                .await
+                .map(CommandReply::Namespace),
+            CommandRequest::SidebarView(patch) => client
+                .set_sidebar_view(&patch, epoch)
+                .await
+                .map(CommandReply::Mutation),
+            CommandRequest::WorkspaceOrdering(patch) => client
+                .set_workspace_ordering(&patch, epoch)
+                .await
+                .map(CommandReply::Mutation),
+            CommandRequest::Session { id, request } => match request {
+                SessionRequest::SmartRename => {
+                    client
                         .smart_rename_session(&id, epoch)
                         .await
                         .map(|receipt| {
@@ -1173,119 +908,177 @@ async fn run_queued_command(
                                 cursor: receipt.cursor,
                                 outcome: (),
                             })
-                        }),
-                    SessionRequest::Trash {
-                        body,
-                        expected_epoch,
-                    } => client
-                        .trash_session(&id, &body, &expected_epoch)
-                        .await
-                        .map(CommandReply::Trash),
-                    SessionRequest::Purge(body) => client
-                        .purge_session(&id, &body, epoch)
-                        .await
-                        .map(CommandReply::Purge),
-                    SessionRequest::Restore => client
-                        .restore_session(&id, epoch)
-                        .await
-                        .map(CommandReply::Restore),
-                    SessionRequest::Rename(body) => client
-                        .rename_session(&id, &body, epoch)
-                        .await
-                        .map(CommandReply::Rename),
-                    SessionRequest::SetWorktreeName(body) => client
-                        .set_worktree_name(&id, &body, epoch)
-                        .await
-                        .map(CommandReply::WorktreeName),
-                    SessionRequest::AttachProject(body) => client
-                        .attach_session_project(&id, &body, epoch)
-                        .await
-                        .map(CommandReply::AttachProject),
-                    SessionRequest::Mutation(SessionMutation::Restart(body)) => client
-                        .restart_session(&id, &body, epoch)
-                        .await
-                        .map(CommandReply::Restart),
-                    SessionRequest::Mutation(mutation) => client
-                        .mutate_session(&id, &mutation, epoch)
-                        .await
-                        .map(CommandReply::Mutation),
-                    SessionRequest::EnsureAuxiliary {
-                        target,
-                        size,
-                        adoption,
-                    } => {
-                        let receipt = match target {
-                            AuxiliaryTarget::Host { index } => {
-                                client
-                                    .ensure_terminal(
-                                        &id,
-                                        index,
-                                        &StartSessionBody { expected, size },
-                                        epoch,
-                                    )
-                                    .await
-                            }
-                            AuxiliaryTarget::Container { index } => {
-                                client
-                                    .ensure_container_terminal(
-                                        &id,
-                                        index,
-                                        &StartSessionBody { expected, size },
-                                        epoch,
-                                    )
-                                    .await
-                            }
-                            AuxiliaryTarget::Tool { tool_name } => {
-                                client
-                                    .ensure_tool(
-                                        &id,
-                                        &EnsureToolBody {
-                                            expected,
-                                            tool_name,
-                                            size,
-                                            adoption,
-                                        },
-                                        epoch,
-                                    )
-                                    .await
-                            }
-                        };
-                        receipt.map(CommandReply::Terminal)
-                    }
-                    SessionRequest::EnsureAgent { size } => client
-                        .ensure_agent(&id, &StartSessionBody { expected, size }, epoch)
-                        .await
-                        .map(CommandReply::Terminal),
-
-                    SessionRequest::CancelCreation => client
-                        .cancel_creation(&id, epoch)
-                        .await
-                        .map(CommandReply::Mutation),
-                },
-            }
-            .or_else(|error| match error {
-                error @ crate::daemon::DaemonClientError::Committed { .. } => {
-                    let message = error.to_string();
-                    let crate::daemon::DaemonClientError::Committed { cursor, code } = error else {
-                        unreachable!();
-                    };
-                    let failure = if matches!(
-                        code,
-                        crate::daemon::ApiErrorCode::PurgeFailed
-                            | crate::daemon::ApiErrorCode::ManagedResumeRefused(_)
-                            | crate::daemon::ApiErrorCode::SandboxMigrationDeferred
-                            | crate::daemon::ApiErrorCode::LaunchIndeterminate
-                            | crate::daemon::ApiErrorCode::SandboxMigrationFailed
-                    ) {
-                        CommandFailure::Rejected(message)
-                    } else {
-                        CommandFailure::Unknown(message)
-                    };
-                    Ok(CommandReply::CommittedFailure { cursor, failure })
+                        })
                 }
-                error => Err(CommandFailure::submitted(error)),
-            })
-        };
+                SessionRequest::Trash {
+                    body,
+                    expected_epoch,
+                } => client
+                    .trash_session(&id, &body, &expected_epoch)
+                    .await
+                    .map(CommandReply::Trash),
+                SessionRequest::Purge(body) => client
+                    .purge_session(&id, &body, epoch)
+                    .await
+                    .map(CommandReply::Purge),
+                SessionRequest::Restore => client
+                    .restore_session(&id, epoch)
+                    .await
+                    .map(CommandReply::Restore),
+                SessionRequest::Rename(body) => client
+                    .rename_session(&id, &body, epoch)
+                    .await
+                    .map(CommandReply::Rename),
+                SessionRequest::SetWorktreeName(body) => client
+                    .set_worktree_name(&id, &body, epoch)
+                    .await
+                    .map(CommandReply::WorktreeName),
+                SessionRequest::AttachProject(body) => client
+                    .attach_session_project(&id, &body, epoch)
+                    .await
+                    .map(CommandReply::AttachProject),
+                SessionRequest::Mutation(SessionMutation::Restart(body)) => client
+                    .restart_session(&id, &body, epoch)
+                    .await
+                    .map(CommandReply::Restart),
+                SessionRequest::Mutation(mutation) => client
+                    .mutate_session(&id, &mutation, epoch)
+                    .await
+                    .map(CommandReply::Mutation),
+                SessionRequest::EnsureAuxiliary {
+                    target,
+                    size,
+                    adoption,
+                    only_if_running,
+                } => {
+                    let body = StartSessionBody {
+                        size,
+                        only_if_running,
+                    };
+                    let receipt = match target {
+                        AuxiliaryTarget::Host { index } => {
+                            client.ensure_terminal(&id, index, &body, epoch).await
+                        }
+                        AuxiliaryTarget::Container { index } => {
+                            client
+                                .ensure_container_terminal(&id, index, &body, epoch)
+                                .await
+                        }
+                        AuxiliaryTarget::Tool { tool_name } => {
+                            client
+                                .ensure_tool(
+                                    &id,
+                                    &EnsureToolBody {
+                                        tool_name,
+                                        size,
+                                        adoption,
+                                        only_if_running,
+                                    },
+                                    epoch,
+                                )
+                                .await
+                        }
+                    };
+                    receipt.map(CommandReply::Terminal)
+                }
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                } => client
+                    .ensure_agent(
+                        &id,
+                        &StartSessionBody {
+                            size,
+                            only_if_running,
+                        },
+                        epoch,
+                    )
+                    .await
+                    .map(CommandReply::Terminal),
+                SessionRequest::StartAgent { size } => match client
+                    .mutate_session(
+                        &id,
+                        &SessionMutation::Start(StartSessionBody {
+                            size,
+                            ..Default::default()
+                        }),
+                        epoch,
+                    )
+                    .await
+                {
+                    Ok(cursor) => match client
+                        .ensure_agent(&id, &StartSessionBody::default(), epoch)
+                        .await
+                    {
+                        Ok(mut receipt) => {
+                            receipt.cursor.revision = receipt.cursor.revision.max(cursor.revision);
+                            Ok(CommandReply::Terminal(receipt))
+                        }
+                        Err(error) => {
+                            let mut cursor = cursor;
+                            if let crate::daemon::DaemonClientError::Committed {
+                                cursor: committed,
+                                ..
+                            } = &error
+                            {
+                                cursor.revision = cursor.revision.max(committed.revision);
+                            }
+                            let mut failure = match error {
+                                error @ crate::daemon::DaemonClientError::Committed {
+                                    code:
+                                        crate::daemon::ApiErrorCode::ManagedResumeRefused(_)
+                                        | crate::daemon::ApiErrorCode::SandboxMigrationDeferred
+                                        | crate::daemon::ApiErrorCode::LaunchIndeterminate
+                                        | crate::daemon::ApiErrorCode::SandboxMigrationFailed,
+                                    ..
+                                } => CommandFailure::Rejected(error.to_string()),
+                                error => CommandFailure::submitted(error),
+                            };
+                            match &mut failure {
+                                CommandFailure::Rejected(message)
+                                | CommandFailure::CreateHookFailed(message)
+                                | CommandFailure::Unknown(message) => {
+                                    message.insert_str(
+                                        0,
+                                        "Session started; pane preparation failed: ",
+                                    );
+                                }
+                            }
+                            Ok(CommandReply::CommittedFailure { cursor, failure })
+                        }
+                    },
+                    Err(error) => Err(error),
+                },
+                SessionRequest::CancelCreation => client
+                    .cancel_creation(&id, epoch)
+                    .await
+                    .map(CommandReply::Mutation),
+            },
+        }
+        .or_else(|error| match error {
+            error if changes_nothing => Err(CommandFailure::Rejected(error.to_string())),
+            error @ crate::daemon::DaemonClientError::Committed { .. } => {
+                let message = error.to_string();
+                let crate::daemon::DaemonClientError::Committed { cursor, code, .. } = error else {
+                    unreachable!();
+                };
+                let failure = if matches!(
+                    code,
+                    crate::daemon::ApiErrorCode::PurgeFailed
+                        | crate::daemon::ApiErrorCode::ManagedResumeRefused(_)
+                        | crate::daemon::ApiErrorCode::SandboxMigrationDeferred
+                        | crate::daemon::ApiErrorCode::LaunchIndeterminate
+                        | crate::daemon::ApiErrorCode::SandboxMigrationFailed
+                ) {
+                    CommandFailure::Rejected(message)
+                } else {
+                    CommandFailure::Unknown(message)
+                };
+                Ok(CommandReply::CommittedFailure { cursor, failure })
+            }
+            error => Err(CommandFailure::submitted(error)),
+        })
+    };
     let _ = request.result.send(result);
 }
 
@@ -1311,8 +1104,6 @@ pub struct SessionFeed {
     task: Option<tokio::task::JoinHandle<()>>,
     grant: Arc<AtomicU64>,
     native_grant: Arc<AtomicU64>,
-    /// One preview channel's native witness; forwarded mouse/key actions reuse it.
-    preview_input: std::sync::Mutex<Option<NativeLease>>,
     /// CityHall client mode is a handshake property rather than a per-revision
     /// grant, so it is recorded once per connection and read by the local-write
     /// gate on the home view.
@@ -1360,7 +1151,6 @@ impl SessionFeed {
             sandbox_progress_receiver,
             grant: Arc::new(AtomicU64::new(0)),
             native_grant: Arc::new(AtomicU64::new(0)),
-            preview_input: std::sync::Mutex::new(None),
             cityhall: Arc::new(AtomicBool::new(false)),
             read_only: Arc::new(AtomicBool::new(false)),
             version_mismatch: Arc::default(),
@@ -1428,8 +1218,7 @@ impl SessionFeed {
                     Some(prepared) => prepared,
                     None => {
                         let endpoint =
-                            crate::acp::client::daemon_manager::ensure_native_daemon(&profile)
-                                .await?;
+                            crate::cli::daemon_start::ensure_native_daemon(&profile).await?;
                         prepare(endpoint, &profile).await?
                     }
                 };
@@ -1553,9 +1342,6 @@ impl SessionFeed {
             grant: self.native_grant.clone(),
             generation: self.native_grant.load(Ordering::SeqCst),
             cancelled: Arc::new(AtomicBool::new(false)),
-            scope: Arc::new(std::sync::OnceLock::new()),
-            preparation: None,
-            latest: Some(self.receiver.clone()),
         }
     }
 
@@ -1609,68 +1395,6 @@ impl SessionFeed {
                 .commands
                 .as_ref()
                 .is_some_and(|commands| !commands.is_closed())
-    }
-
-    /// A fresh human key aimed at an already displayed pane does not authorize
-    /// starting anything. Bind the applied physical observation before queuing it.
-    pub(crate) fn preview_input_lease(&self, id: &str, name: &str) -> Option<NativeLease> {
-        if !self.native_interaction_available() || !self.current_snapshot_applied() {
-            return None;
-        }
-        let mut cached = self.preview_input.lock().ok()?;
-        if let Some(lease) = cached.as_ref() {
-            if lease
-                .scope
-                .get()
-                .is_some_and(|scope| scope.id == id && scope.target.tmux_session == name)
-                && lease.is_valid()
-            {
-                return Some(lease.clone());
-            }
-        }
-        let snapshot = self.applied.as_ref()?;
-        let row = snapshot.contents.sessions.iter().find(|row| row.id == id)?;
-        let (auxiliary, pane) = if row.agent_pane.tmux_session.as_deref() == Some(name) {
-            (None, &row.agent_pane)
-        } else {
-            let observation = row
-                .auxiliary
-                .iter()
-                .find(|observation| observation.pane.tmux_session.as_deref() == Some(name))?;
-            (Some(observation.target.clone()), &observation.pane)
-        };
-        if pane.state != crate::session::PanePresence::Alive
-            || pane.legacy_tool.is_some()
-            || pane.physical.is_none()
-        {
-            return None;
-        }
-        let target = Arc::new(crate::daemon::TerminalTarget {
-            tmux_session: name.to_owned(),
-            status: crate::daemon::TerminalTargetStatus::Alive,
-            lifecycle_generation: row.lifecycle_generation,
-            profile: row.profile.clone(),
-            physical: pane.physical.clone(),
-        });
-        let lease = NativeLease {
-            grant: self.native_grant.clone(),
-            generation: self.native_grant.load(Ordering::SeqCst),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            scope: Arc::new(std::sync::OnceLock::new()),
-            preparation: None,
-            latest: Some(self.receiver.clone()),
-        };
-        if !lease.bind(
-            id,
-            auxiliary,
-            target,
-            snapshot,
-            self.receiver.borrow().as_ref(),
-        ) {
-            return None;
-        }
-        *cached = Some(lease.clone());
-        Some(lease)
     }
 
     pub(crate) fn native_input_lease(&self) -> Option<NativeInputLease> {
@@ -2294,124 +2018,58 @@ impl SessionFeed {
         settled
     }
 
-    /// Freeze the original role and owner before queueing any native preparation.
-    fn preparation_lease(
-        &self,
-        id: &str,
-        auxiliary: Option<AuxiliaryTarget>,
-    ) -> anyhow::Result<NativeLease> {
-        let generation = self.native_grant.load(Ordering::SeqCst);
-        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
-        let snapshot = self
-            .applied
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Runtime snapshot is not current"))?;
-        let row = snapshot
-            .contents
-            .sessions
-            .iter()
-            .find(|row| row.id == id)
-            .ok_or_else(|| {
-                anyhow::anyhow!("Native preparation requires the original session snapshot")
-            })?;
-        let created_at = crate::time::Timestamp::parse_rfc3339(&row.created_at)?;
-        let profile_binding = crate::session::Storage::open_reference(&row.profile)
-            .ok()
-            .map(Arc::new);
-        let pane = auxiliary
-            .as_ref()
-            .and_then(|target| {
-                row.auxiliary
-                    .iter()
-                    .find(|observation| observation.target == *target)
-                    .map(|observation| &observation.pane)
-            })
-            .or_else(|| auxiliary.is_none().then_some(&row.agent_pane))
-            .cloned()
-            .unwrap_or_default();
-        // A living physical owner needs no selected-context read. If it disappears,
-        // this intent must refuse rather than silently prepare a replacement.
-        let selection = if auxiliary.is_none() && pane.state != crate::session::PanePresence::Alive
-        {
-            profile_binding.as_ref().and_then(|storage| {
-                let rows = storage.load_instances_complete().ok()?;
-                let mut owners = rows.iter().filter(|candidate| candidate.id == row.id);
-                let owner = owners.next()?;
-                if owners.next().is_some()
-                    || owner.created_at != created_at
-                    || owner.lifecycle_generation != row.lifecycle_generation
-                    || owner.source_profile != row.profile
-                {
-                    return None;
-                }
-                owner.native_preparation_selection().ok()
-            })
-        } else {
-            None
-        };
-        let preparation = Arc::new(NativePreparationScope {
-            id: id.to_owned(),
-            epoch: snapshot.cursor.epoch.clone(),
-            identity: crate::daemon::NativePreparationIdentity {
-                created_at: row.created_at.clone(),
-                lifecycle_generation: row.lifecycle_generation,
-                profile: row.profile.clone(),
-                profile_identity: profile_binding
-                    .as_ref()
-                    .and_then(|storage| storage.bound_profile_identity().ok()),
-                selection,
-            },
-            auxiliary: auxiliary.clone(),
-            pane,
-            profile_binding,
-        });
-        let latest = self.receiver.borrow();
-        anyhow::ensure!(
-            matches!(latest.as_ref(), Some(SessionFeedResult::Snapshot(latest))
-                if preparation.matches_initial(latest)),
-            "Native preparation scope changed before admission"
-        );
-        let lease = NativeLease {
-            grant: self.native_grant.clone(),
-            generation,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            scope: Arc::new(std::sync::OnceLock::new()),
-            latest: Some(self.receiver.clone()),
-            preparation: Some(preparation.clone()),
-        };
-        if preparation.pane.state == crate::session::PanePresence::Alive
-            && preparation.pane.legacy_tool.is_none()
-        {
-            if let (Some(name), Some(physical)) =
-                (&preparation.pane.tmux_session, &preparation.pane.physical)
-            {
-                anyhow::ensure!(
-                    lease.bind(
-                        id,
-                        auxiliary,
-                        Arc::new(TerminalTarget {
-                            tmux_session: name.clone(),
-                            status: crate::daemon::TerminalTargetStatus::Alive,
-                            lifecycle_generation: row.lifecycle_generation,
-                            profile: row.profile.clone(),
-                            physical: Some(physical.clone()),
-                        }),
-                        snapshot,
-                        latest.as_ref()
-                    ),
-                    "Original native target is no longer current"
-                );
-            }
-        }
-        Ok(lease)
-    }
-
+    /// Prepare the session's own agent pane. Readiness is confirmed by the
+    /// applied snapshot's agent observation, like an auxiliary's.
     pub(crate) fn ensure_agent(
         &mut self,
         id: String,
         size: Option<(u16, u16)>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
-        let lease = self.preparation_lease(&id, None)?;
+        self.prepare_agent(id, size, false, only_if_running)
+    }
+
+    pub(crate) fn start_agent(
+        &mut self,
+        id: String,
+        size: Option<(u16, u16)>,
+    ) -> anyhow::Result<NativePreparation> {
+        self.prepare_agent(id, size, true, false)
+    }
+
+    fn prepare_agent(
+        &mut self,
+        id: String,
+        size: Option<(u16, u16)>,
+        start: bool,
+        only_if_running: bool,
+    ) -> anyhow::Result<NativePreparation> {
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
+        // No row-membership check here: the applied snapshot can trail by a frame
+        // while the row is already known locally, and the daemon validates the id
+        // itself. Only the epoch must match, so the receipt can be fenced.
+        anyhow::ensure!(
+            self.applied.as_ref().is_some_and(|applied| {
+                matches!(&*self.sender.borrow(), Some(SessionFeedResult::Snapshot(latest))
+                    if latest.cursor.epoch == applied.cursor.epoch)
+            }),
+            "Runtime snapshot is not current"
+        );
+        let agent_origin = if start {
+            None
+        } else {
+            self.applied_session(&id).map(|row| AgentPreparationOrigin {
+                generation: row.lifecycle_generation,
+                live_error: row.status == "Error"
+                    && row.agent_pane.state == crate::session::PanePresence::Alive,
+            })
+        };
+        let lease = NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
         let size = size.and_then(|(cols, rows)| {
             Some(TerminalSize {
                 cols: std::num::NonZeroU16::new(cols)?,
@@ -2421,11 +2079,53 @@ impl SessionFeed {
         let (ready, result) = tokio::sync::oneshot::channel();
         self.enqueue(
             id,
-            SessionRequest::EnsureAgent { size },
+            if start {
+                SessionRequest::StartAgent { size }
+            } else {
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                }
+            },
             Some(lease.clone()),
             Some(PendingTerminal {
                 target: None,
-                native: lease.clone(),
+                agent_origin,
+                cancelled: lease.cancelled.clone(),
+                result: ready,
+            }),
+        )?;
+        Ok(NativePreparation { lease, result })
+    }
+
+    pub(crate) fn restart_agent(
+        &mut self,
+        id: String,
+        body: crate::daemon::RestartSessionBody,
+    ) -> anyhow::Result<NativePreparation> {
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
+        anyhow::ensure!(
+            self.applied.as_ref().is_some_and(|applied| {
+                matches!(&*self.sender.borrow(), Some(SessionFeedResult::Snapshot(latest))
+                if latest.cursor.epoch == applied.cursor.epoch)
+            }),
+            "Runtime snapshot is not current"
+        );
+        let lease = NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let (ready, result) = tokio::sync::oneshot::channel();
+        self.enqueue(
+            id,
+            SessionRequest::Mutation(SessionMutation::Restart(body)),
+            Some(lease.clone()),
+            Some(PendingTerminal {
+                target: None,
+                agent_origin: None,
+                cancelled: lease.cancelled.clone(),
                 result: ready,
             }),
         )?;
@@ -2446,12 +2146,30 @@ impl SessionFeed {
         target: AuxiliaryTarget,
         size: Option<(u16, u16)>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         anyhow::ensure!(
             adoption.is_none() || matches!(&target, AuxiliaryTarget::Tool { .. }),
             "Only a tool can adopt a legacy pane"
         );
-        let lease = self.preparation_lease(&id, Some(target.clone()))?;
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
+        // Only the epoch is checked at admission: the applied snapshot can trail
+        // by a frame while the row is already known locally, and the daemon
+        // validates the id itself. Readiness still requires a snapshot that
+        // reports this target alive, which is what fences the receipt.
+        anyhow::ensure!(
+            self.applied.as_ref().is_some_and(|applied| {
+                matches!(&*self.sender.borrow(), Some(SessionFeedResult::Snapshot(latest))
+                    if latest.cursor.epoch == applied.cursor.epoch)
+            }),
+            "Runtime snapshot is not current"
+        );
+        let lease = NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
         let size = size.and_then(|(cols, rows)| {
             Some(TerminalSize {
                 cols: std::num::NonZeroU16::new(cols)?,
@@ -2465,14 +2183,113 @@ impl SessionFeed {
                 target: target.clone(),
                 size,
                 adoption,
+                only_if_running,
             },
             Some(lease.clone()),
             Some(PendingTerminal {
                 target: Some(target),
-                native: lease.clone(),
+                agent_origin: None,
+                cancelled: lease.cancelled.clone(),
                 result: ready,
             }),
         )?;
+        Ok(NativePreparation { lease, result })
+    }
+
+    /// Asks the Daemon what each of `pages` finds for `query`.
+    pub(crate) fn search_plugin_pages(
+        &self,
+        pages: &[crate::tui::dialogs::SearchPage],
+        query: &str,
+    ) -> crate::tui::dialogs::PendingAnswers {
+        let (sender, answers) = std::sync::mpsc::channel();
+        let mut requests = tokio::task::JoinSet::new();
+        let control = self.quit_control.borrow();
+        let client = control.as_ref().map(|control| control.client.clone());
+        for (index, page) in pages.iter().cloned().enumerate() {
+            let Some(client) = client.clone() else { break };
+            let (sender, query) = (sender.clone(), query.to_owned());
+            requests.spawn(crate::task_util::supervise(
+                "tui.plugin_search",
+                crate::task_util::PanicPolicy::Log,
+                async move {
+                    let found = client
+                        .search_plugin_page(&page.plugin_id, &page.id, &query)
+                        .await;
+                    if let Err(error) = &found {
+                        tracing::debug!(target: "tui.plugin_ui", plugin = %page.plugin_id, page = %page.id, %error, "plugin search failed");
+                    }
+                    let _ = sender.send((index, found.ok()));
+                },
+            ));
+        }
+        crate::tui::dialogs::PendingAnswers::new(answers, requests)
+    }
+
+    /// Start the program of a plugin page or the home terminal, or find the running one. It
+    /// belongs to no session, so it doesn't wait in a session's queue.
+    pub(crate) fn open_plugin_page(
+        &self,
+        page: TerminalPage,
+        size: Option<(u16, u16)>,
+        restart: bool,
+        only_if_running: bool,
+        link: Option<String>,
+    ) -> anyhow::Result<NativePreparation> {
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
+        let client = self
+            .quit_control
+            .borrow()
+            .as_ref()
+            .map(|control| control.client.clone())
+            .ok_or_else(|| anyhow::anyhow!("Runtime disconnected"))?;
+        let lease = NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let size = size.and_then(|(cols, rows)| {
+            Some(TerminalSize {
+                cols: std::num::NonZeroU16::new(cols)?,
+                rows: std::num::NonZeroU16::new(rows)?,
+            })
+        });
+        let (ready, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(crate::task_util::supervise(
+            "tui.plugin_page",
+            crate::task_util::PanicPolicy::Log,
+            async move {
+                let opened = if page.is_home_terminal() {
+                    let body = crate::daemon::HomeTerminalBody {
+                        size,
+                        only_if_running,
+                    };
+                    let shell = client.open_home_terminal(&body).await;
+                    shell.map(|shell| (shell.tmux_session, shell.input_pane, false))
+                } else {
+                    let body = crate::daemon::PluginPageTerminalBody {
+                        size,
+                        restart,
+                        only_if_running,
+                        link,
+                    };
+                    let view = client
+                        .open_plugin_page_terminal(&page.plugin_id, &page.id, &body)
+                        .await;
+                    view.map(|view| (view.tmux_session, view.input_pane, view.link_refused))
+                };
+                let opened = opened
+                    .map(|(tmux_name, input_pane, link_refused)| PreparedTerminal {
+                        tmux_name,
+                        recovery: None,
+                        input_pane,
+                        link_refused,
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = ready.send(opened);
+            },
+        ));
         Ok(NativePreparation { lease, result })
     }
 
@@ -2513,8 +2330,11 @@ impl SessionFeed {
         );
         if let Some(pending) = self.pending.get_mut(&id) {
             anyhow::ensure!(
-                pending.is_engagement
-                    && pending.deferred_native.is_none()
+                (pending.is_engagement || pending.superseded())
+                    && pending
+                        .deferred_native
+                        .as_ref()
+                        .is_none_or(|child| !child.native.is_valid())
                     && matches!(
                         &request,
                         SessionRequest::EnsureAgent { .. } | SessionRequest::EnsureAuxiliary { .. }
@@ -2552,10 +2372,9 @@ impl SessionFeed {
         }
         let (result, receiver) = tokio::sync::oneshot::channel();
         let marks_unread = matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if body.unread);
-        let is_engagement = matches!(
-            &request,
-            SessionRequest::Mutation(SessionMutation::Access | SessionMutation::InputRecency(_))
-        ) || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
+        let changes_nothing = request.changes_nothing();
+        let is_engagement = matches!(&request, SessionRequest::Mutation(SessionMutation::Access))
+            || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
         commands
             .try_send(SessionCommand {
                 request: CommandRequest::Session {
@@ -2579,6 +2398,7 @@ impl SessionFeed {
                 terminal,
                 marks_unread,
                 is_engagement,
+                changes_nothing,
                 deferred_native: None,
                 diff_save: None,
             },
@@ -2622,6 +2442,17 @@ impl SessionFeed {
         self.applied.clone()
     }
 
+    pub(crate) fn applied_profile_missing(&self, name: &str) -> bool {
+        self.applied.as_ref().is_some_and(|snapshot| {
+            snapshot.contents.health == crate::daemon::RuntimeHealth::Healthy
+                && !snapshot
+                    .contents
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.name == name)
+        })
+    }
+
     pub(crate) fn mark_snapshot_applied(&mut self, snapshot: Arc<RuntimeSnapshot>) -> bool {
         let permissions_changed = self.applied.as_ref().is_none_or(|previous| {
             previous.contents.health != snapshot.contents.health
@@ -2654,31 +2485,30 @@ impl SessionFeed {
                 match pending.result.try_recv() {
                     Ok(Ok(reply)) => pending.reply = Some(reply),
                     Ok(Err(error)) => {
-                        if matches!(&error, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&error) {
                             unknown_ids.push(id.clone());
                         }
+                        deferred.extend(pending.successor(&error).map(|child| (id.clone(), child)));
                         pending.fail(id, error, &mut errors);
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        unknown_ids.push(id.clone());
-                        pending.fail(
-                            id,
-                            CommandFailure::Unknown("runtime request interrupted; outcome unknown".into()),
-                            &mut errors,
-                        );
+                        let failure = pending.interrupted("runtime request interrupted");
+                        if pending.in_doubt(&failure) {
+                            unknown_ids.push(id.clone());
+                        }
+                        pending.fail(id, failure, &mut errors);
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return true,
                 }
             }
             if pending.grant.load(Ordering::SeqCst) != pending.lease {
-                unknown_ids.push(id.clone());
-                pending.fail(
-                    id,
-                    CommandFailure::Unknown("runtime permission changed before confirmation; outcome unknown".into()),
-                    &mut errors,
-                );
+                let failure = pending.interrupted("runtime permission changed before confirmation");
+                if pending.in_doubt(&failure) {
+                    unknown_ids.push(id.clone());
+                }
+                pending.fail(id, failure, &mut errors);
                 return false;
             }
             if let (Some(reply), Some(snapshot)) = (&pending.reply, snapshot) {
@@ -2690,9 +2520,10 @@ impl SessionFeed {
                         let Some(CommandReply::CommittedFailure { failure, .. }) = pending.reply.take() else {
                             unreachable!();
                         };
-                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                        if pending.in_doubt(&failure) {
                             unknown_ids.push(id.clone());
                         }
+                        deferred.extend(pending.successor(&failure).map(|child| (id.clone(), child)));
                         pending.fail(id, failure, &mut errors);
                         return false;
                     }
@@ -2702,22 +2533,106 @@ impl SessionFeed {
                         return true;
                     }
                     if let Some(terminal) = pending.terminal.take() {
-                        let PendingTerminal { target, native, result } = terminal;
-                        let prepared = match pending.reply.take() {
-                            Some(CommandReply::Terminal(receipt)) => Some(receipt.outcome),
-                            _ => None,
-                        }.map(Arc::new);
-                        match prepared {
-                            Some(prepared) if native.bind(id, target, prepared.clone(),
-                                snapshot, latest.as_ref()) => {
-                                let _ = result.send(Ok(native.target().expect("bound native scope").clone()));
-                            }
-                            _ => {
-                                native.cancel_continuation();
-                                let _ = result.send(Err(
-                                    "Prepared target no longer matches the current physical snapshot".into(),
-                                ));
-                            }
+                        if terminal.cancelled.load(Ordering::SeqCst) {
+                            let _ = terminal.result.send(Err("Native continuation cancelled".into()));
+                            deferred.extend(pending.deferred_native.take().map(|child| (id.clone(), child)));
+                            return false;
+                        }
+                        let PendingTerminal {
+                            target,
+                            agent_origin,
+                            result: terminal,
+                            ..
+                        } = terminal;
+                        let mut recovery_generation = None;
+                        let target_matches = snapshot
+                            .contents
+                            .sessions
+                            .iter()
+                            .find(|row| row.id == *id)
+                            .is_some_and(|row| {
+                                match &target {
+                                    None => match reply {
+                                        CommandReply::Restart(receipt) => row.lifecycle_generation == receipt.outcome.lifecycle_generation
+                                            && row.profile == receipt.outcome.profile
+                                            && row.agent_pane.state == crate::session::PanePresence::Alive
+                                            && receipt.outcome.target.as_ref().is_some_and(|target|
+                                                row.agent_pane.tmux_session.as_deref() == Some(target.tmux_session.as_str()))
+                                            && status_allows_attachment(row.status.as_str()),
+                                        CommandReply::Terminal(receipt) => {
+                                            let identity_matches = row.lifecycle_generation
+                                                == receipt.outcome.lifecycle_generation
+                                                && row.profile == receipt.outcome.profile;
+                                            // Recovery checks fence reuse of a running agent, not a
+                                            // new launch performed by this Ensure request.
+                                            let recovering = matches!(receipt.outcome.status, crate::daemon::TerminalTargetStatus::Alive)
+                                                && (row.status == "Error"
+                                                    || agent_origin.as_ref().is_some_and(|origin| origin.live_error));
+                                            recovery_generation = recovering.then_some(receipt.outcome.lifecycle_generation);
+                                            let status_ok = (recovering && row.status == "Error")
+                                                || status_allows_attachment(row.status.as_str());
+                                            let origin_matches = !recovering
+                                                || agent_origin.as_ref().is_some_and(|origin|
+                                                    origin.generation == receipt.outcome.lifecycle_generation);
+                                            let pane_ok = match row.agent_pane.state {
+                                                crate::session::PanePresence::Alive => {
+                                                    row.agent_pane.tmux_session.as_deref()
+                                                        == Some(receipt.outcome.tmux_session.as_str())
+                                                }
+                                                crate::session::PanePresence::Absent
+                                                | crate::session::PanePresence::Unknown => {
+                                                    !recovering && row.status == "Starting"
+                                                }
+                                                crate::session::PanePresence::Dead => false,
+                                            };
+                                            identity_matches && status_ok && pane_ok && origin_matches
+                                        }
+                                        _ => false,
+                                    },
+                                    Some(target) => row
+                                        .auxiliary
+                                        .iter()
+                                        .find(|observation| observation.target == *target)
+                                        .map(|observation| &observation.pane)
+                                        .is_some_and(|pane| {
+                                            pane.state == crate::session::PanePresence::Alive
+                                                && pane.legacy_tool.is_none()
+                                                && matches!(reply, CommandReply::Terminal(receipt)
+                                                    if row.lifecycle_generation == receipt.outcome.lifecycle_generation
+                                                        && row.profile == receipt.outcome.profile
+                                                        && pane.tmux_session.as_deref()
+                                                            == Some(receipt.outcome.tmux_session.as_str()))
+                                        }),
+                                }
+                            });
+                        if !target_matches {
+                            let _ = terminal.send(Err(
+                                "Prepared target no longer matches the applied snapshot".into(),
+                            ));
+                        } else {
+                            let outcome = match pending.reply.take() {
+                                Some(CommandReply::Terminal(receipt)) => Some(receipt.outcome),
+                                Some(CommandReply::Restart(receipt)) => receipt.outcome.target,
+                                _ => None,
+                            };
+                            let ready = outcome.ok_or("Prepared target unavailable").and_then(|outcome| {
+                                let recovery = match recovery_generation {
+                                    Some(generation) => {
+                                        let Some(identity) = outcome.agent_pane_identity else {
+                                            return Err("Could not confirm the agent process is running. Restart the session and try again.");
+                                        };
+                                        Some(RecoveryPane { generation, identity })
+                                    }
+                                    None => None,
+                                };
+                                Ok(PreparedTerminal {
+                                    tmux_name: outcome.tmux_session,
+                                    recovery,
+                                    input_pane: outcome.input_pane,
+                                    link_refused: false,
+                                })
+                            });
+                            let _ = terminal.send(ready.map_err(str::to_owned));
                         }
                     }
                     if let Some(reply) = pending.reply.take() {
@@ -2838,8 +2753,7 @@ impl SessionFeed {
             assert!(matches!(
                 command.request,
                 CommandRequest::Session {
-                    request: SessionRequest::EnsureAgent { .. }
-                        | SessionRequest::EnsureAuxiliary { .. },
+                    request: SessionRequest::EnsureAuxiliary { .. },
                     ..
                 }
             ));
@@ -2878,6 +2792,37 @@ impl SessionFeed {
                     "CAS refused stale legacy identity".into()
                 )))
                 .is_ok());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restart_driver_for_test(
+        &mut self,
+    ) -> impl FnMut(
+        Result<MutationReceipt<crate::daemon::RestartOutcome>, String>,
+    ) -> Option<(String, crate::daemon::RestartSessionBody)> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
+        self.commands = Some(sender);
+        set_grant(&self.grant, true);
+        set_grant(&self.native_grant, true);
+        move |result| {
+            let command = receiver.try_recv().ok()?;
+            assert!(command
+                .result
+                .send(
+                    result
+                        .map(CommandReply::Restart)
+                        .map_err(CommandFailure::Rejected)
+                )
+                .is_ok());
+            let CommandRequest::Session {
+                id,
+                request: SessionRequest::Mutation(SessionMutation::Restart(body)),
+            } = command.request
+            else {
+                panic!("expected restart");
+            };
+            Some((id, body))
         }
     }
 
@@ -2972,19 +2917,6 @@ impl SessionFeed {
     }
 
     #[cfg(test)]
-    pub(crate) fn command_writer_for_test(
-        &mut self,
-        client: crate::daemon::DaemonClient,
-        epoch: String,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        let (sender, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-        self.commands = Some(sender);
-        set_grant(&self.grant, true);
-        set_grant(&self.native_grant, true);
-        run_command_writer(client, epoch, self.grant.clone(), receiver, None)
-    }
-
-    #[cfg(test)]
     pub(crate) fn command_driver_for_test(
         &mut self,
     ) -> impl FnMut(Result<RuntimeCursor, String>) -> Option<(String, SessionMutation)> {
@@ -3009,48 +2941,6 @@ impl SessionFeed {
                 panic!("expected session mutation");
             };
             Some((id, mutation))
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn command_dispatch_driver_for_test<F>(
-        &mut self,
-        mut dispatch: F,
-    ) -> impl FnMut() -> Option<String>
-    where
-        F: FnMut(&str, &SessionMutation) -> Result<RuntimeCursor, String>,
-    {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<SessionCommand>(COMMAND_CAPACITY);
-        self.commands = Some(sender);
-        set_grant(&self.grant, true);
-        let grant = self.grant.clone();
-        move || {
-            let command = receiver.try_recv().ok()?;
-            let allowed = command.native.as_ref().map_or_else(
-                || grant.load(Ordering::SeqCst) == command.lease,
-                NativeLease::is_valid,
-            );
-            let CommandRequest::Session {
-                id,
-                request: SessionRequest::Mutation(mutation),
-            } = command.request
-            else {
-                panic!("expected session mutation");
-            };
-            let result = if allowed {
-                dispatch(&id, &mutation)
-            } else {
-                Err("Request not submitted: runtime permission changed or continuation was cancelled".into())
-            };
-            assert!(command
-                .result
-                .send(
-                    result
-                        .map(CommandReply::Mutation)
-                        .map_err(CommandFailure::Rejected)
-                )
-                .is_ok());
-            Some(id)
         }
     }
 
@@ -3195,6 +3085,16 @@ impl SessionFeed {
     }
 
     #[cfg(test)]
+    pub(crate) fn connect_for_test(&self, client: crate::daemon::DaemonClient) {
+        set_grant(&self.native_grant, true);
+        self.quit_control.send_replace(Some(QuitCancellationHandle {
+            client,
+            epoch: "test".into(),
+            grant: self.grant.clone(),
+        }));
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish_for_test(&self, result: SessionFeedResult) {
         self.sender.send_replace(Some(result));
     }
@@ -3210,13 +3110,6 @@ impl SessionFeed {
         self.applied
             .as_ref()
             .map_or(2, |snapshot| snapshot.cursor.revision + 1)
-    }
-
-    /// What a reconnect leaves behind: no applied snapshot until the new connection's first.
-    #[cfg(test)]
-    pub(crate) fn forget_applied_for_test(&mut self) {
-        (self.sender, self.receiver) = tokio::sync::watch::channel(None);
-        self.applied = None;
     }
 
     #[cfg(test)]
@@ -3242,68 +3135,6 @@ impl SessionFeed {
     #[cfg(test)]
     pub(crate) fn set_read_only_for_test(&self, read_only: bool) {
         self.read_only.store(read_only, Ordering::SeqCst);
-    }
-
-    /// Puts a store move on screen for an applied Session. Hold the receiver to keep the lane open.
-    #[cfg(test)]
-    pub(crate) fn show_sandbox_progress_for_test(&mut self, activity: &str) -> impl Sized {
-        let row = serde_json::from_value(serde_json::json!({
-            "id": "moving", "title": "moving-title", "profile": "test", "lifecycle_generation": 1,
-            "created_at": "2026-01-01T00:00:00Z", "status": "Idle",
-        }))
-        .unwrap();
-        self.applied = Some(Arc::new(RuntimeSnapshot {
-            cursor: RuntimeCursor {
-                epoch: "test".into(),
-                revision: 1,
-            },
-            contents: crate::daemon::RuntimeContents {
-                health: crate::daemon::RuntimeHealth::Healthy,
-                capabilities: crate::daemon::RuntimeCapabilities {
-                    mutations: true,
-                    native_interaction: true,
-                },
-                default_profile: "test".into(),
-                sessions: vec![row],
-                profiles: vec![],
-                workspace_ordering: vec![],
-                placed_workspaces: vec![],
-                repository_order: vec![],
-                global_projects: vec![],
-                sidebar_view: Default::default(),
-            },
-        }));
-        let (commands, requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-        self.commands = Some(commands);
-        set_grant(&self.native_grant, true);
-        self.pending.insert(
-            "moving".into(),
-            PendingCommand {
-                grant: self.native_grant.clone(),
-                lease: 0,
-                result: tokio::sync::oneshot::channel().1,
-                reply: None,
-                terminal: None,
-                marks_unread: false,
-                is_engagement: false,
-                deferred_native: None,
-                diff_save: None,
-            },
-        );
-        self.sandbox_progress
-            .send_replace(vec![crate::daemon::SandboxProgress {
-                operation_id: "move".into(),
-                session_id: "moving".into(),
-                profile: "test".into(),
-                activity: activity.into(),
-            }]);
-        requests
-    }
-
-    /// The Daemon's report that the store move finished: no progress left.
-    #[cfg(test)]
-    pub(crate) fn finish_sandbox_progress_for_test(&self) {
-        self.sandbox_progress.send_replace(Vec::new());
     }
 }
 
@@ -3360,80 +3191,6 @@ mod tests {
                 "{daemon:?} vs {app}"
             );
         }
-    }
-
-    #[test]
-    fn an_outdated_daemon_without_a_verified_peer_is_never_offered_a_restart() {
-        use crate::tui::dialogs::{DaemonAttention, SkewRemedy};
-        let skew = version_mismatch(Some("0.0.1"), None).expect("older Daemon");
-        assert_eq!(
-            skew.attention,
-            DaemonAttention::VersionSkew(SkewRemedy::Manual)
-        );
-    }
-
-    #[test]
-    fn create_transport_timeout_is_not_reported_as_refusal() {
-        use crate::daemon::DaemonClientError;
-        for error in [
-            DaemonClientError::Timeout,
-            DaemonClientError::Transport,
-            DaemonClientError::Status {
-                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                code: None,
-                body: String::new(),
-                truncated: false,
-            },
-            DaemonClientError::Status {
-                status: reqwest::StatusCode::REQUEST_TIMEOUT,
-                code: None,
-                body: String::new(),
-                truncated: false,
-            },
-        ] {
-            assert!(matches!(
-                CommandFailure::creation(error),
-                CommandFailure::Unknown(_)
-            ));
-        }
-        assert!(matches!(
-            CommandFailure::creation(DaemonClientError::Status {
-                status: reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-                code: None,
-                body: String::new(),
-                truncated: false,
-            }),
-            CommandFailure::Rejected(_),
-        ));
-    }
-
-    #[test]
-    fn only_a_creation_refused_by_its_hook_is_told_apart() {
-        use crate::daemon::{ApiErrorCode, DaemonClientError};
-        let status = |code, body: &str| DaemonClientError::Status {
-            status: reqwest::StatusCode::BAD_REQUEST,
-            code,
-            body: body.into(),
-            truncated: false,
-        };
-        let hook = Some(ApiErrorCode::CreateHookFailed);
-        assert!(matches!(
-            CommandFailure::creation(status(hook, "on_create hook failed: exit 3")),
-            CommandFailure::CreateHookFailed(text) if text == "on_create hook failed: exit 3"
-        ));
-        // Without the body the summary still names the refusal.
-        assert!(matches!(
-            CommandFailure::creation(status(hook, "")),
-            CommandFailure::CreateHookFailed(text) if !text.is_empty()
-        ));
-        assert!(matches!(
-            CommandFailure::creation(status(None, "on_create hook failed: exit 3")),
-            CommandFailure::Rejected(_)
-        ));
-        assert!(matches!(
-            CommandFailure::submitted(status(hook, "x")),
-            CommandFailure::Rejected(_)
-        ));
     }
 
     #[test]
@@ -3627,6 +3384,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_click_does_not_block_its_session() {
+        let app = axum::Router::new()
+            .fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for click in [true, false] {
+            for agent in [true, false] {
+                let (mut feed, requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let writer = tokio::spawn(run_command_writer(
+                    crate::daemon::DaemonClient::new(&url, None).unwrap(),
+                    "test".into(),
+                    feed.grant.clone(),
+                    requests,
+                    None,
+                ));
+                let mut prepared = if agent {
+                    feed.ensure_agent("session".into(), None, click)
+                } else {
+                    let target = AuxiliaryTarget::Host { index: 0 };
+                    feed.ensure_auxiliary("session".into(), target, None, None, click)
+                }
+                .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while prepared.result.try_recv().is_err() {
+                        feed.drain_command_errors();
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the failure arrives");
+                assert_eq!(feed.can_submit("session"), click, "agent: {agent}");
+                writer.abort();
+            }
+            for disconnected in [true, false] {
+                let (mut feed, mut requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                let cursor = initial.cursor.clone();
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let _prepared = feed.ensure_agent("session".into(), None, click).unwrap();
+                let command = requests.try_recv().unwrap();
+                if disconnected {
+                    set_grant(&feed.native_grant, false);
+                    let reply = Ok(CommandReply::Mutation(cursor));
+                    command.result.send(reply).unwrap();
+                } else {
+                    drop(command);
+                }
+                feed.drain_command_errors();
+                let blocked = feed.quarantined.contains("session");
+                assert_eq!(blocked, !click, "disconnected: {disconnected}");
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn unknown_outcome_is_sent_once_and_follows_the_next_snapshot() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let requests: [fn() -> SessionRequest; 7] = [
@@ -3741,97 +3559,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn auto_name_ack_only_settles_after_its_canonical_revision() {
-        let (mut feed, requests) = feed_with_native_lane();
-        let mut instance = crate::session::Instance::new("original-title", "/tmp/rename");
-        instance.id = "rename".into();
-        instance.source_profile = "test".into();
-        let row = crate::server::api::sessions::session_response_from_instance(&instance);
-        let mut original = snapshot("test", 1);
-        Arc::make_mut(&mut original)
-            .contents
-            .sessions
-            .push(row.clone());
-        feed.publish_for_test(SessionFeedResult::Snapshot(original.clone()));
-        feed.mark_snapshot_applied(original);
-
-        let mut response_row = row.clone();
-        response_row.title = "receipt-only-title".into();
-        let app = axum::Router::new().route(
-            "/api/sessions/{id}/smart-rename",
-            axum::routing::post(move |request: axum::extract::Request| {
-                let response_row = response_row.clone();
-                async move {
-                    assert_eq!(
-                        request.headers()[crate::daemon::RUNTIME_EPOCH_HEADER],
-                        "test"
-                    );
-                    (
-                        [
-                            (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
-                            (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
-                        ],
-                        axum::Json(response_row),
-                    )
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
-        let writer = tokio::spawn(run_command_writer(
-            client,
-            "test".into(),
-            feed.grant.clone(),
-            requests,
-            None,
-        ));
-        feed.submit_request("rename".into(), SessionRequest::SmartRename)
-            .unwrap();
-        assert!(!feed.can_submit("rename"));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                assert!(feed.drain_command_errors().is_empty());
-                if feed.pending["rename"].reply.is_some() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the native writer receives the HTTP acknowledgment");
-        assert!(
-            !feed.can_submit("rename"),
-            "an ACK alone cannot release the row fence"
-        );
-        assert_eq!(
-            feed.applied_session("rename").unwrap().title,
-            "original-title"
-        );
-
-        let mut canonical_row = row;
-        canonical_row.title = "canonical-title".into();
-        let mut next = snapshot("test", 2);
-        Arc::make_mut(&mut next)
-            .contents
-            .sessions
-            .push(canonical_row);
-        feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
-        feed.mark_snapshot_applied(next);
-        assert!(feed.drain_command_errors().is_empty());
-        assert!(feed.can_submit("rename"));
-        assert_eq!(
-            feed.applied_session("rename").unwrap().title,
-            "canonical-title"
-        );
-        drop(feed.commands.take());
-        writer.await.unwrap();
-        server.abort();
-        let _ = server.await;
-    }
-
     /// A feed with a live command lane, both grants open, and one revision
     /// already applied: what a native command needs to be admitted.
     fn feed_with_native_lane() -> (SessionFeed, tokio::sync::mpsc::Receiver<SessionCommand>) {
@@ -3845,117 +3572,15 @@ mod tests {
         (feed, requests)
     }
 
-    fn native_physical_fixture() -> Arc<crate::session::LegacyToolObservation> {
-        let pid = std::process::id();
-        Arc::new(crate::session::LegacyToolObservation {
-            identity: crate::session::LegacyToolIdentity {
-                session_id: "$1".into(),
-                pane_id: "%1".into(),
-                pane_pid: Some(pid),
-            },
-            server: Arc::new(crate::session::TmuxServerIdentity {
-                socket: "/fixture-tmux.sock".into(),
-                pid,
-                birth: crate::process::process_birth_identity(pid)
-                    .unwrap()
-                    .unwrap(),
-            }),
-        })
-    }
-
-    #[test]
-    fn sandbox_progress_follows_applied_identity_and_pending_canonical_settlement() {
-        let (mut feed, mut requests) = feed_with_native_lane();
-        let mut original = native_identity_snapshot(1);
-        Arc::make_mut(&mut original).contents.sessions[0].title = "original-title".into();
-        feed.publish_for_test(SessionFeedResult::Snapshot(original.clone()));
-        feed.mark_snapshot_applied(original);
-        let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
-        let command = requests.try_recv().unwrap();
-        let progress = |id: &str, profile: &str, activity: &str| crate::daemon::SandboxProgress {
-            operation_id: format!("{id}-{profile}"),
-            session_id: id.into(),
-            profile: profile.into(),
-            activity: activity.into(),
-        };
-        feed.sandbox_progress.send_replace(vec![
-            progress("unrelated", "test", "unrelated-activity"),
-            progress("session", "foreign", "foreign-activity"),
-            progress("session", "test", "owned-activity"),
-        ]);
-        let line = feed.sandbox_status_line().unwrap();
-        assert!(
-            line.contains("original-title") && line.contains("owned-activity"),
-            "{line}"
-        );
-        assert!(!line.contains("foreign-activity") && !line.contains("unrelated-activity"));
-        assert!(feed.has_pending("session"));
-        assert!(prepared.result.try_recv().is_err());
-
-        let mut moved = native_identity_snapshot(2);
-        let row = &mut Arc::make_mut(&mut moved).contents.sessions[0];
-        row.profile = "moved".into();
-        row.title = "moved-title".into();
-        feed.publish_for_test(SessionFeedResult::Snapshot(moved.clone()));
-        let line = feed.sandbox_status_line().unwrap();
-        assert!(line.contains("original-title") && !line.contains("moved-title"));
-        feed.mark_snapshot_applied(moved);
-        assert!(feed.sandbox_status_line().is_none());
-        feed.sandbox_progress
-            .send_replace(vec![progress("session", "moved", "current-activity")]);
-        let line = feed.sandbox_status_line().unwrap();
-        assert!(line.contains("moved-title") && line.contains("current-activity"));
-
-        command
-            .result
-            .send(Ok(CommandReply::CommittedFailure {
-                cursor: RuntimeCursor {
-                    epoch: "test".into(),
-                    revision: 3,
-                },
-                failure: CommandFailure::Rejected("migration deferred".into()),
-            }))
-            .unwrap();
-        assert!(feed.drain_command_errors().is_empty());
-        assert!(feed.sandbox_status_line().is_some());
-        assert!(prepared.result.try_recv().is_err());
-        let mut committed = native_identity_snapshot(3);
-        Arc::make_mut(&mut committed).contents.sessions[0].profile = "moved".into();
-        feed.publish_for_test(SessionFeedResult::Snapshot(committed.clone()));
-        feed.mark_snapshot_applied(committed);
-        assert!(feed.drain_command_errors().is_empty());
-        assert!(!feed.has_pending("session"));
-        assert!(feed.can_submit("session"));
-        assert!(feed.sandbox_status_line().is_none());
-        assert!(prepared.result.try_recv().unwrap().is_err());
-
-        let _next = feed.ensure_agent("session".into(), None).unwrap();
-        let _next_command = requests.try_recv().unwrap();
-        assert!(feed.sandbox_status_line().is_some());
-        set_grant(&feed.native_grant, false);
-        assert!(feed.sandbox_status_line().is_none());
-    }
-
     fn native_identity_snapshot(revision: u64) -> Arc<RuntimeSnapshot> {
         let mut snapshot = snapshot("test", revision);
         Arc::make_mut(&mut snapshot).contents.sessions.push(serde_json::from_value(serde_json::json!({
             "id": "session", "profile": "test", "lifecycle_generation": 4,
             "created_at": "2026-01-01T00:00:00Z", "status": "Idle",
-            "agent_pane": {"state": "alive", "tmux_session": "native-owned", "physical": native_physical_fixture()},
-            "auxiliary": [{"target": {"kind": "host", "index": 0}, "state": "alive", "tmux_session": "native-owned", "physical": native_physical_fixture()}],
+            "agent_pane": {"state": "alive", "tmux_session": "native-owned"},
+            "auxiliary": [{"target": {"kind": "host", "index": 0}, "state": "alive", "tmux_session": "native-owned"}],
         })).unwrap());
         snapshot
-    }
-
-    fn feed_with_native_identity(
-        id: &str,
-    ) -> (SessionFeed, tokio::sync::mpsc::Receiver<SessionCommand>) {
-        let (mut feed, requests) = feed_with_native_lane();
-        let mut initial = native_identity_snapshot(1);
-        Arc::make_mut(&mut initial).contents.sessions[0].id = id.to_owned();
-        feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
-        feed.mark_snapshot_applied(initial);
-        (feed, requests)
     }
 
     #[test]
@@ -3974,17 +3599,22 @@ mod tests {
                 feed.submit("session".into(), engagement).unwrap();
                 let parent = requests.try_recv().unwrap();
                 let mut prepared = if agent {
-                    feed.ensure_agent("session".into(), Some((80, 24)))
+                    feed.ensure_agent("session".into(), Some((80, 24)), false)
                 } else {
                     feed.ensure_auxiliary(
                         "session".into(),
                         AuxiliaryTarget::Host { index: 0 },
                         Some((80, 24)),
                         None,
+                        false,
                     )
                 }
                 .unwrap();
-                assert!(feed.ensure_agent("session".into(), None).is_err());
+                assert!(feed.ensure_agent("session".into(), None, false).is_err());
+                assert!(feed.start_agent("session".into(), None).is_err());
+                assert!(feed
+                    .restart_agent("session".into(), Default::default())
+                    .is_err());
                 assert!(feed
                     .submit("session".into(), SessionMutation::Stop)
                     .is_err());
@@ -4045,9 +3675,12 @@ mod tests {
                             revision: 4,
                         },
                         outcome: TerminalTarget {
-                            physical: Some(native_physical_fixture()),
                             tmux_session: "native-owned".into(),
                             status: crate::daemon::TerminalTargetStatus::Exists,
+                            agent_process_confirmed: false,
+                            agent_pane_id: None,
+                            agent_pane_identity: None,
+                            input_pane: None,
                             lifecycle_generation: 4,
                             profile: "test".into(),
                         },
@@ -4059,10 +3692,8 @@ mod tests {
                 feed.publish_for_test(SessionFeedResult::Snapshot(ready.clone()));
                 feed.mark_snapshot_applied(ready);
                 assert!(feed.drain_command_errors().is_empty());
-                assert_eq!(
-                    prepared.result.try_recv().unwrap().unwrap().tmux_session,
-                    "native-owned"
-                );
+                let ready = prepared.result.try_recv().unwrap().unwrap();
+                assert_eq!(ready.tmux_name, "native-owned");
                 assert!(requests.try_recv().is_err());
                 assert!(feed.can_submit("session"));
             }
@@ -4098,6 +3729,7 @@ mod tests {
                     AuxiliaryTarget::Host { index: 0 },
                     None,
                     None,
+                    false,
                 )
                 .unwrap();
             let mut next = native_identity_snapshot(2);
@@ -4148,14 +3780,15 @@ mod tests {
             }
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             feed.mark_snapshot_applied(next);
-            feed.drain_command_errors();
+            let errors = feed.drain_command_errors();
             assert!(matches!(prepared.result.try_recv(), Ok(Err(_))), "{change}");
             assert!(
                 requests.try_recv().is_err(),
                 "{change}: no native request may be sent"
             );
             if matches!(change, "unknown" | "closed" | "epoch") {
-                assert!(feed.quarantined.contains("session"));
+                assert!(errors.is_empty(), "{change}: nobody asked for the stamp");
+                assert!(!feed.quarantined.contains("session"), "{change}");
             }
             feed.namespace_quarantined = false;
             let restored = native_identity_snapshot(3);
@@ -4181,22 +3814,18 @@ mod tests {
             feed.mark_snapshot_applied(current);
             feed.submit("session".into(), parent).unwrap();
             let _parent = requests.try_recv().unwrap();
-            assert!(feed.ensure_agent("session".into(), None).is_err());
+            assert!(feed.ensure_agent("session".into(), None, false).is_err());
             assert!(requests.try_recv().is_err());
         }
-        for parent in 0..2 {
+        for parent in 0..3 {
             let (mut feed, mut requests) = feed_with_native_lane();
             let current = native_identity_snapshot(1);
             feed.publish_for_test(SessionFeedResult::Snapshot(current.clone()));
             feed.mark_snapshot_applied(current);
             let _preparation = match parent {
-                0 => feed.ensure_agent("session".into(), None),
-                _ => feed.ensure_auxiliary(
-                    "session".into(),
-                    AuxiliaryTarget::Host { index: 0 },
-                    None,
-                    None,
-                ),
+                0 => feed.start_agent("session".into(), None),
+                1 => feed.restart_agent("session".into(), Default::default()),
+                _ => feed.ensure_agent("session".into(), None, false),
             }
             .unwrap();
             let _parent = requests.try_recv().unwrap();
@@ -4205,7 +3834,8 @@ mod tests {
                     "session".into(),
                     AuxiliaryTarget::Host { index: 0 },
                     None,
-                    None
+                    None,
+                    false
                 )
                 .is_err());
             assert!(requests.try_recv().is_err());
@@ -4221,110 +3851,8 @@ mod tests {
             "session".into(),
             SessionRequest::Mutation(SessionMutation::Stop),
         ));
-        assert!(feed.ensure_agent("session".into(), None).is_err());
+        assert!(feed.ensure_agent("session".into(), None, false).is_err());
         assert!(requests.try_recv().is_err());
-    }
-
-    #[test]
-    fn dropping_the_feed_rejects_its_deferred_native_child() {
-        let (mut feed, mut requests) = feed_with_native_lane();
-        let current = native_identity_snapshot(1);
-        feed.publish_for_test(SessionFeedResult::Snapshot(current.clone()));
-        feed.mark_snapshot_applied(current);
-        feed.submit("session".into(), SessionMutation::Access)
-            .unwrap();
-        let _parent = requests.try_recv().unwrap();
-        let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
-        drop(feed);
-        assert!(matches!(
-            prepared.result.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
-        assert!(requests.try_recv().is_err());
-    }
-
-    /// A native command carries a terminal, so its failure is reported to the
-    /// attachment. An unknown outcome is a second fact: the row is quarantined
-    /// until an operator resolves it, and the queued error is the only path to
-    /// that prompt. Answering the terminal must not swallow it, or the row
-    /// stays blocked with nothing to unblock it.
-    #[tokio::test]
-    async fn unknown_native_outcome_still_queues_the_resolution_error() {
-        use crate::daemon::DaemonClientError;
-        let (mut feed, mut requests) = feed_with_native_identity("native");
-        let mut preparation = feed
-            .ensure_agent("native".into(), None)
-            .expect("the native command is admitted");
-        requests
-            .try_recv()
-            .unwrap()
-            .result
-            .send(Err(CommandFailure::submitted(DaemonClientError::Timeout)))
-            .unwrap();
-
-        let errors = feed.drain_command_errors();
-
-        assert_eq!(errors.len(), 1, "the unknown outcome must reach the queue");
-        assert_eq!(
-            errors[0].id, "native",
-            "the resolution prompt names the row that is blocked"
-        );
-        assert!(
-            errors[0].outcome_unknown,
-            "the queued error is the one that opens the resolution prompt"
-        );
-        assert!(
-            !feed.can_submit("native"),
-            "the row stays blocked until the operator resolves it"
-        );
-        assert!(
-            preparation
-                .result
-                .try_recv()
-                .expect("the terminal waiter is answered too")
-                .is_err(),
-            "the attachment must not wait on a terminal that already failed"
-        );
-    }
-
-    /// The other side of the same branch: a definitive refusal has no unknown
-    /// outcome, so the terminal answer is the whole report. Queueing it too
-    /// would put a resolution prompt in front of an operator for a change the
-    /// runtime already rejected, and block a row nothing is waiting on.
-    #[tokio::test]
-    async fn a_refused_native_command_is_not_queued() {
-        use crate::daemon::DaemonClientError;
-        let (mut feed, mut requests) = feed_with_native_identity("native");
-        let mut preparation = feed
-            .ensure_agent("native".into(), None)
-            .expect("the native command is admitted");
-        requests
-            .try_recv()
-            .unwrap()
-            .result
-            .send(Err(CommandFailure::submitted(DaemonClientError::Status {
-                status: reqwest::StatusCode::CONFLICT,
-                code: None,
-                body: String::new(),
-                truncated: false,
-            })))
-            .unwrap();
-
-        let errors = feed.drain_command_errors();
-
-        assert!(errors.is_empty(), "a refusal is not an unknown outcome");
-        assert!(
-            feed.can_submit("native"),
-            "a refused change leaves the row usable"
-        );
-        assert!(
-            preparation
-                .result
-                .try_recv()
-                .expect("the terminal waiter is answered")
-                .is_err(),
-            "the attachment is told the command was refused"
-        );
     }
 
     fn snapshot(epoch: &str, revision: u64) -> Arc<RuntimeSnapshot> {
@@ -4404,276 +3932,16 @@ mod tests {
         assert_eq!(id, format!("row-{COMMAND_CAPACITY}"));
     }
 
-    #[tokio::test]
-    async fn cancelled_sandbox_preparation_does_not_block_another_sessions_stop() {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let started = entered.clone();
-        let gate = release.clone();
-        let app = axum::Router::new()
-            .route(
-                "/api/sessions/slow/ensure",
-                axum::routing::post(move || {
-                    let started = started.clone();
-                    let gate = gate.clone();
-                    async move {
-                        started.notify_one();
-                        gate.notified().await;
-                        (
-                            [
-                                (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
-                                (crate::daemon::RUNTIME_REVISION_HEADER, "3"),
-                            ],
-                            axum::Json(serde_json::json!({
-                                "tmux_session": "ready", "status": "alive",
-                                "profile": "work", "lifecycle_generation": 1,
-                            })),
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/api/sessions/other/stop",
-                axum::routing::post(|| async {
-                    [
-                        (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
-                        (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
-                    ]
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{address}"), None).unwrap();
-        let (requests, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-        let writer = tokio::spawn(run_command_writer(
-            client,
-            "test".into(),
-            Arc::new(AtomicU64::new(1)),
-            receiver,
-            None,
-        ));
-        let lease = NativeLease {
-            grant: Arc::new(AtomicU64::new(1)),
-            generation: 1,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            scope: Arc::new(std::sync::OnceLock::new()),
-            preparation: None,
-            latest: None,
-        };
-        let (slow_result, mut slow_reply) = tokio::sync::oneshot::channel();
-        requests
-            .send(SessionCommand {
-                request: CommandRequest::Session {
-                    id: "slow".into(),
-                    request: SessionRequest::EnsureAgent { size: None },
-                },
-                lease: 1,
-                native: Some(lease.clone()),
-                result: slow_result,
-            })
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
-            .await
-            .unwrap();
-        lease.cancel_continuation();
-        let (stop_result, stop_reply) = tokio::sync::oneshot::channel();
-        requests
-            .send(SessionCommand {
-                request: CommandRequest::Session {
-                    id: "other".into(),
-                    request: SessionRequest::Mutation(SessionMutation::Stop),
-                },
-                lease: 1,
-                native: None,
-                result: stop_result,
-            })
-            .await
-            .unwrap();
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(3), stop_reply)
-            .await
-            .expect("stop must not wait behind the held sandbox copy")
-            .unwrap()
-            .unwrap();
-        assert!(matches!(stopped, CommandReply::Mutation(cursor) if cursor.revision == 2));
-        assert!(matches!(
-            slow_reply.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        release.notify_one();
-        let prepared = slow_reply.await.unwrap().unwrap();
-        assert!(
-            matches!(prepared, CommandReply::Terminal(receipt) if receipt.cursor.revision == 3 && receipt.outcome.tmux_session == "ready")
-        );
-        drop(requests);
-        writer.await.unwrap();
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn creation_tasks_are_reaped_while_the_writer_is_idle() {
-        let app = axum::Router::new().route(
-            "/api/sessions",
-            axum::routing::post(|| async {
-                (
-                    [
-                        (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
-                        (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
-                    ],
-                    axum::Json(
-                        serde_json::json!({"id":"created", "status":"Idle", "view":"structured"}),
-                    ),
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{addr}"), None).unwrap();
-        let (requests, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-        let (count, mut observed) = tokio::sync::watch::channel(0);
-        let writer = tokio::spawn(run_command_writer(
-            client,
-            "test".into(),
-            Arc::new(AtomicU64::new(1)),
-            receiver,
-            Some(count),
-        ));
-        for index in 0..12 {
-            let (result, received) = tokio::sync::oneshot::channel();
-            let body = serde_json::from_value(serde_json::json!({"path":"/tmp", "tool":"claude"}))
-                .unwrap();
-            requests
-                .send(SessionCommand {
-                    request: CommandRequest::Create({
-                        let mut body: Box<crate::daemon::CreateSessionBody> = Box::new(body);
-                        body.idempotency_key = Some(format!("stub-{index}"));
-                        body
-                    }),
-                    lease: 1,
-                    native: None,
-                    result,
-                })
-                .await
-                .unwrap();
-            assert!(matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(3), received)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                Ok(CommandReply::Created(_))
-            ));
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                if *observed.borrow_and_update() == 0 {
-                    break;
-                }
-                observed.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("completed creates must be removed without another request");
-        assert!(
-            !requests.is_closed(),
-            "the writer remains idle and connected"
-        );
-        drop(requests);
-        writer.await.unwrap();
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn writer_shutdown_and_abort_cancel_owned_open_creation_tasks() {
-        for abort_writer in [false, true] {
-            let (entered, entered_rx) = tokio::sync::oneshot::channel();
-            let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
-            let release = Arc::new(tokio::sync::Notify::new());
-            let app = axum::Router::new().route(
-                "/api/sessions",
-                axum::routing::post({
-                    let release = release.clone();
-                    move || {
-                        let entered = entered.clone();
-                        let release = release.clone();
-                        async move {
-                            entered.lock().unwrap().take().unwrap().send(()).unwrap();
-                            release.notified().await;
-                            (axum::http::StatusCode::UNPROCESSABLE_ENTITY, "refused")
-                        }
-                    }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let client = crate::daemon::DaemonClient::new(&format!("http://{addr}"), None).unwrap();
-            let (requests, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-            let writer = tokio::spawn(run_command_writer(
-                client,
-                "test".into(),
-                Arc::new(AtomicU64::new(1)),
-                receiver,
-                None,
-            ));
-            let (result, mut received) = tokio::sync::oneshot::channel();
-            let body = serde_json::from_value(serde_json::json!({"path":"/tmp", "tool":"claude"}))
-                .unwrap();
-            requests
-                .send(SessionCommand {
-                    request: CommandRequest::Create({
-                        let mut body: Box<crate::daemon::CreateSessionBody> = Box::new(body);
-                        body.idempotency_key = Some("stub".into());
-                        body
-                    }),
-                    lease: 1,
-                    native: None,
-                    result,
-                })
-                .await
-                .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(3), entered_rx)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(
-                received.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
-            if abort_writer {
-                writer.abort();
-            } else {
-                drop(requests);
-            }
-            let stopped = tokio::time::timeout(std::time::Duration::from_secs(3), writer)
-                .await
-                .unwrap();
-            if abort_writer {
-                assert!(stopped.unwrap_err().is_cancelled());
-            } else {
-                stopped.unwrap();
-            }
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_secs(3), received)
-                    .await
-                    .unwrap()
-                    .is_err(),
-                "the owned HTTP task drops its reply sender before the handler is released"
-            );
-            release.notify_waiters();
-            server.abort();
-            let _ = server.await;
-        }
-    }
-
     #[test]
     fn local_cancellation_does_not_hide_an_unknown_native_outcome() {
         for close_reply in [false, true] {
-            let (mut feed, mut requests) = feed_with_native_identity("native");
-            let mut preparation = feed.ensure_agent("native".into(), None).unwrap();
+            let (mut feed, mut requests) = feed_with_native_lane();
+            let mut preparation = feed
+                .restart_agent(
+                    "native".into(),
+                    crate::daemon::RestartSessionBody::default(),
+                )
+                .unwrap();
             preparation.lease.cancel_continuation();
             let command = requests.try_recv().unwrap();
             if close_reply {
@@ -4736,185 +4004,6 @@ mod tests {
         assert!(feed.drain_creation_results().is_empty());
     }
 
-    #[test]
-    fn a_buffered_creation_receipt_does_not_restore_a_revoked_authority_generation() {
-        let (mut feed, mut requests) = feed_with_native_lane();
-        let body =
-            serde_json::from_value(serde_json::json!({"path":"/tmp", "tool":"claude"})).unwrap();
-        feed.create_session("stub".into(), body).unwrap();
-        let row = serde_json::from_value(
-            serde_json::json!({"id":"created", "status":"Idle", "view":"structured"}),
-        )
-        .unwrap();
-        requests
-            .try_recv()
-            .unwrap()
-            .result
-            .send(Ok(CommandReply::Created(Box::new(MutationReceipt {
-                cursor: RuntimeCursor {
-                    epoch: "test".into(),
-                    revision: 2,
-                },
-                outcome: row,
-            }))))
-            .unwrap();
-        assert!(feed.drain_creation_results().is_empty());
-        set_grant(&feed.grant, false);
-        set_grant(&feed.grant, true);
-        feed.mark_snapshot_applied(snapshot("test", 2));
-        let outcomes = feed.drain_creation_results();
-        assert_eq!(outcomes.len(), 1);
-        assert!(matches!(outcomes[0].1, Err(CommandFailure::Unknown(_))));
-        assert!(feed.drain_creation_results().is_empty());
-    }
-
-    #[test]
-    fn watch_replays_only_unapplied_snapshots_and_compares_both_cursor_fields() {
-        let mut feed =
-            SessionFeed::seeded_for_test(SessionFeedResult::Snapshot(snapshot("old", 2)));
-        let SessionFeedResult::Snapshot(first) = feed.try_recv().unwrap() else {
-            unreachable!()
-        };
-        assert!(matches!(
-            feed.try_recv(),
-            Ok(SessionFeedResult::Snapshot(_))
-        ));
-        feed.mark_snapshot_applied(first);
-        assert!(matches!(feed.try_recv(), Err(TryRecvError::Empty)));
-        feed.publish_for_test(SessionFeedResult::Snapshot(snapshot("new", 2)));
-        let SessionFeedResult::Snapshot(new) = feed.try_recv().unwrap() else {
-            unreachable!()
-        };
-        assert_eq!(new.cursor.epoch, "new");
-        assert!(matches!(
-            feed.try_recv(),
-            Ok(SessionFeedResult::Snapshot(_))
-        ));
-        feed.publish_for_test(SessionFeedResult::Unavailable("lost".into()));
-        assert!(matches!(
-            feed.try_recv(),
-            Ok(SessionFeedResult::Unavailable(_))
-        ));
-        assert!(matches!(feed.try_recv(), Err(TryRecvError::Empty)));
-    }
-
-    #[tokio::test]
-    async fn quit_cancellation_bypasses_a_blocked_writer_and_waits_for_ack() {
-        use std::sync::Mutex;
-        let (entered, blocked) = tokio::sync::oneshot::channel();
-        let entered = Arc::new(Mutex::new(Some(entered)));
-        let stop_release = Arc::new(tokio::sync::Notify::new());
-        let (cancel_seen, cancel_received) = tokio::sync::oneshot::channel();
-        let cancel_seen = Arc::new(Mutex::new(Some(cancel_seen)));
-        let ack = Arc::new(tokio::sync::Notify::new());
-        let app = axum::Router::new()
-            .route(
-                "/api/sessions/other/stop",
-                axum::routing::post({
-                    let entered = entered.clone();
-                    let release = stop_release.clone();
-                    move || {
-                        let entered = entered.clone();
-                        let release = release.clone();
-                        async move {
-                            entered.lock().unwrap().take().unwrap().send(()).unwrap();
-                            release.notified().await;
-                            axum::http::StatusCode::CONFLICT
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/api/sessions/creation/creation/cancel",
-                axum::routing::post({
-                    let seen = cancel_seen.clone();
-                    let ack = ack.clone();
-                    move || {
-                        let seen = seen.clone();
-                        let ack = ack.clone();
-                        async move {
-                            seen.lock().unwrap().take().unwrap().send(()).unwrap();
-                            ack.notified().await;
-                            (
-                                [
-                                    (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
-                                    (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
-                                ],
-                                "",
-                            )
-                        }
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = crate::daemon::DaemonClient::new(
-            &format!("http://{}", listener.local_addr().unwrap()),
-            None,
-        )
-        .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut feed =
-            SessionFeed::seeded_for_test(SessionFeedResult::Snapshot(snapshot("test", 1)));
-        feed.mark_snapshot_applied(snapshot("test", 1));
-        set_grant(&feed.grant, true);
-        set_grant(&feed.grant, false);
-        set_grant(&feed.grant, true);
-        feed.quit_control.send_replace(Some(QuitCancellationHandle {
-            client: client.clone(),
-            epoch: "test".into(),
-            grant: feed.grant.clone(),
-        }));
-        let (sender, requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-        feed.commands = Some(sender);
-        let writer = tokio::spawn(run_command_writer(
-            client,
-            "test".into(),
-            feed.grant.clone(),
-            requests,
-            None,
-        ));
-        feed.enqueue(
-            "other".into(),
-            SessionRequest::Mutation(SessionMutation::Stop),
-            None,
-            None,
-        )
-        .unwrap();
-        blocked.await.unwrap();
-        let mut cancellation =
-            Box::pin(feed.cancel_creation_at_quit("key", Some("creation"), "test"));
-        assert!(futures_util::poll!(&mut cancellation).is_pending());
-        tokio::select! {
-            result = &mut cancellation => panic!("quit cancellation answered before ACK: {result:?}"),
-            result = cancel_received => result.unwrap(),
-        }
-        assert!(
-            futures_util::poll!(&mut cancellation).is_pending(),
-            "request arrival is not ACK"
-        );
-        ack.notify_one();
-        assert_eq!(cancellation.await.unwrap().revision, 2);
-        assert!(matches!(
-            feed.cancel_creation_at_quit("key", Some("creation"), "old")
-                .await,
-            Err(CommandFailure::Rejected(_))
-        ));
-        let grant = feed.grant.clone();
-        let progress = feed.progress.clone();
-        let mut cancellation = Box::pin(feed.cancel_creation_at_quit("key", None, "test"));
-        assert!(futures_util::poll!(&mut cancellation).is_pending());
-        set_grant(&grant, false);
-        set_grant(&grant, true);
-        progress.send_replace(Some(vec![]));
-        assert!(matches!(
-            cancellation.await,
-            Err(CommandFailure::Rejected(_))
-        ));
-        stop_release.notify_one();
-        writer.abort();
-        server.abort();
-    }
-
     #[tokio::test]
     async fn quit_cancellation_resolves_only_its_exact_progress_key() {
         let (seen, received) = tokio::sync::oneshot::channel();
@@ -4972,22 +4061,6 @@ mod tests {
         assert_eq!(cancelling.await.unwrap().revision, 3);
         assert_eq!(received.await.unwrap(), "original");
         server.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn quit_cancellation_bounds_unresolved_creation_identity() {
-        let mut feed =
-            SessionFeed::seeded_for_test(SessionFeedResult::Snapshot(snapshot("test", 1)));
-        set_grant(&feed.grant, true);
-        feed.quit_control.send_replace(Some(QuitCancellationHandle {
-            client: crate::daemon::DaemonClient::new("http://127.0.0.1:1", None).unwrap(),
-            epoch: "test".into(),
-            grant: feed.grant.clone(),
-        }));
-        let mut cancelling = Box::pin(feed.cancel_creation_at_quit("missing-key", None, "test"));
-        assert!(futures_util::poll!(&mut cancelling).is_pending());
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        assert!(matches!(cancelling.await, Err(CommandFailure::Unknown(_))));
     }
 
     #[tokio::test]
@@ -5113,147 +4186,222 @@ mod tests {
         writer.await.unwrap();
         server.abort();
     }
+
     #[tokio::test]
-    async fn native_attach_ensures_agent_without_start_or_restart() {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let app = axum::Router::new().route(
-            "/api/sessions/id/ensure",
-            axum::routing::post({
-                let seen = seen.clone();
-                move || {
-                    seen.lock().unwrap().push("ensure");
-                    async {
-                        (
-                            [
-                                (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
-                                (crate::daemon::RUNTIME_REVISION_HEADER, "3"),
-                            ],
-                            axum::Json(
-                                serde_json::json!({"tmux_session": "pane", "status": "alive"}),
-                            ),
-                        )
+    async fn rename_of_another_session_completes_while_attachment_waits() -> anyhow::Result<()> {
+        use tokio::{
+            sync::oneshot,
+            time::{timeout, Duration},
+        };
+        let (entered, attach_seen) = oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_attach = release.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/sessions/attaching/projects",
+                axum::routing::post(move || {
+                    let release = release_attach.clone();
+                    let entered = entered.lock().unwrap().take().unwrap();
+                    async move {
+                        let _ = entered.send(());
+                        release.notified().await;
+                        axum::http::StatusCode::BAD_REQUEST
                     }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+                }),
+            )
+            .route(
+                "/api/sessions/other",
+                axum::routing::patch(|| async {
+                    (
+                        [
+                            (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
+                            (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
+                        ],
+                        axum::Json(serde_json::json!({"outcome": {"warnings": []}})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client =
+            crate::daemon::DaemonClient::new(&format!("http://{}", listener.local_addr()?), None)?;
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = crate::daemon::DaemonClient::new(&format!("http://{addr}"), None).unwrap();
-        let (tx, rx) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        let (requests, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
         let writer = tokio::spawn(run_command_writer(
             client,
             "test".into(),
             Arc::new(AtomicU64::new(1)),
-            rx,
+            receiver,
             None,
         ));
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        tx.send(SessionCommand {
-            request: CommandRequest::Session {
-                id: "id".into(),
-                request: SessionRequest::EnsureAgent { size: None },
-            },
-            lease: 1,
-            native: Some(NativeLease::valid_for_test()),
-            result: reply_tx,
-        })
-        .await
-        .unwrap();
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), reply_rx)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(reply, CommandReply::Terminal(receipt)
-            if receipt.outcome.tmux_session == "pane" && receipt.cursor.revision == 3));
-        assert_eq!(*seen.lock().unwrap(), ["ensure"]);
-        drop(tx);
-        writer.await.unwrap();
+        let send = |id: &str, request| {
+            let (result, reply) = oneshot::channel();
+            assert!(requests
+                .try_send(SessionCommand {
+                    request: CommandRequest::Session {
+                        id: id.into(),
+                        request
+                    },
+                    lease: 1,
+                    native: None,
+                    result,
+                })
+                .is_ok());
+            reply
+        };
+        let mut attach = send(
+            "attaching",
+            SessionRequest::AttachProject(crate::daemon::AttachProjectBody {
+                project: "frontend".into(),
+                attach_existing_branch: false,
+                expected_profile: None,
+            }),
+        );
+        let deadline = Duration::from_secs(3);
+        timeout(deadline, attach_seen).await??;
+        let rename = send(
+            "other",
+            SessionRequest::Rename(crate::daemon::RenameSessionBody {
+                title: Some("New title".into()),
+                group: None,
+                profile: None,
+                rename_branch: false,
+                cli: None,
+            }),
+        );
+        let renamed = timeout(deadline, rename).await;
+        let attach_pending = matches!(attach.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        release.notify_one();
+        let attach_refused = timeout(deadline, attach).await??;
+        drop(requests);
+        writer.await?;
         server.abort();
+        assert!(
+            matches!(renamed??, Ok(CommandReply::Rename(receipt)) if receipt.cursor.revision == 2)
+        );
+        assert!(attach_pending && attach_refused.is_err());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn agent_ensure_failures_preserve_refusal_quarantine_and_commit_fences() {
+    async fn committed_start_remains_fenced_when_pane_preparation_fails() {
         use axum::response::IntoResponse;
-        for (ensure_status, committed_revision, code) in [
+        for (start_refused, ensure_status, committed_revision, code) in [
             (
+                false,
                 axum::http::StatusCode::CONFLICT,
                 Some("3"),
                 "launch_indeterminate",
             ),
             (
+                false,
                 axum::http::StatusCode::FORBIDDEN,
                 None,
                 "managed_resume_refused",
             ),
             (
+                false,
                 axum::http::StatusCode::CONFLICT,
                 None,
                 "managed_resume_refused",
             ),
             (
+                false,
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 None,
                 "managed_resume_refused",
             ),
-            (axum::http::StatusCode::OK, None, "managed_resume_refused"),
             (
+                false,
+                axum::http::StatusCode::OK,
+                None,
+                "managed_resume_refused",
+            ),
+            (
+                true,
+                axum::http::StatusCode::FORBIDDEN,
+                None,
+                "managed_resume_refused",
+            ),
+            (
+                false,
                 axum::http::StatusCode::CONFLICT,
                 Some("1"),
                 "managed_resume_refused",
             ),
             (
-                axum::http::StatusCode::CONFLICT,
-                Some("2"),
-                "managed_resume_refused",
-            ),
-            (
+                false,
                 axum::http::StatusCode::CONFLICT,
                 Some("3"),
                 "managed_resume_refused",
             ),
             (
+                false,
                 axum::http::StatusCode::CONFLICT,
                 Some("3"),
                 "sandbox_migration_deferred",
             ),
             (
+                false,
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 Some("3"),
                 "sandbox_migration_failed",
             ),
         ] {
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let app = axum::Router::new().route(
-                "/api/sessions/id/ensure",
-                axum::routing::post({
-                    let seen = seen.clone();
-                    move || {
-                        seen.lock().unwrap().push("ensure");
-                        async move {
-                            if let Some(revision) = committed_revision {
-                                return (
-                                    ensure_status,
+            let app = axum::Router::new()
+                .route(
+                    "/api/sessions/id/start",
+                    axum::routing::post({
+                        let seen = seen.clone();
+                        move || {
+                            seen.lock().unwrap().push("start");
+                            async move {
+                                if start_refused {
+                                    return (axum::http::StatusCode::CONFLICT, "refused")
+                                        .into_response();
+                                }
+                                (
                                     [
-                                        (crate::daemon::ERROR_CODE_HEADER, code),
                                         (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
-                                        (crate::daemon::RUNTIME_REVISION_HEADER, revision),
+                                        (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
                                     ],
-                                    "private pane refusal detail",
+                                    "",
                                 )
-                                    .into_response();
+                                    .into_response()
                             }
-                            (
-                                ensure_status,
-                                [(crate::daemon::ERROR_CODE_HEADER, "resume_failed")],
-                                "pane preparation refused",
-                            )
-                                .into_response()
                         }
-                    }
-                }),
-            );
+                    }),
+                )
+                .route(
+                    "/api/sessions/id/ensure",
+                    axum::routing::post({
+                        let seen = seen.clone();
+                        move || {
+                            seen.lock().unwrap().push("ensure");
+                            async move {
+                                if let Some(revision) = committed_revision {
+                                    return (
+                                        ensure_status,
+                                        [
+                                            (crate::daemon::ERROR_CODE_HEADER, code),
+                                            (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
+                                            (crate::daemon::RUNTIME_REVISION_HEADER, revision),
+                                        ],
+                                        "private pane refusal detail",
+                                    )
+                                        .into_response();
+                                }
+                                (
+                                    ensure_status,
+                                    [(crate::daemon::ERROR_CODE_HEADER, "resume_failed")],
+                                    "pane preparation refused",
+                                )
+                                    .into_response()
+                            }
+                        }
+                    }),
+                );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let client = crate::daemon::DaemonClient::new(
                 &format!("http://{}", listener.local_addr().unwrap()),
@@ -5261,8 +4409,8 @@ mod tests {
             )
             .unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let (mut feed, mut requests) = feed_with_native_identity("id");
-            let mut preparation = feed.ensure_agent("id".into(), None).unwrap();
+            let (mut feed, mut requests) = feed_with_native_lane();
+            let mut preparation = feed.start_agent("id".into(), None).unwrap();
             let mut command = requests.recv().await.unwrap();
             let (completed, completion) = tokio::sync::oneshot::channel();
             let original = std::mem::replace(&mut command.result, completed);
@@ -5282,43 +4430,37 @@ mod tests {
             if let Some(revision) = committed_revision {
                 assert!(matches!(&reply,
                     Ok(CommandReply::CommittedFailure { cursor, failure: CommandFailure::Rejected(_) })
-                    if cursor.revision == revision.parse::<u64>().unwrap()));
-            } else {
-                assert!(
-                    matches!(
-                        &reply,
-                        Err(CommandFailure::Unknown(_))
-                            if ensure_status.is_server_error() || ensure_status.is_success()
-                    ) || matches!(
-                        &reply,
-                        Err(CommandFailure::Rejected(_)) if ensure_status.is_client_error()
-                    )
-                );
+                    if cursor.revision == revision.parse::<u64>().unwrap().max(2)));
             }
             original.send(reply).unwrap();
-            let mut errors = feed.drain_command_errors();
-            if let Some(revision) = committed_revision {
-                let revision = revision.parse::<u64>().unwrap();
-                if revision > 1 {
-                    assert!(errors.is_empty());
-                    assert!(matches!(
-                        preparation.result.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    ));
-                    assert!(!feed.can_submit("id"));
-                    feed.mark_snapshot_applied(snapshot("test", revision - 1));
+            assert!(feed.drain_command_errors().is_empty());
+            if start_refused {
+                assert!(preparation.result.try_recv().unwrap().is_err());
+                assert!(feed.can_submit("id"));
+                assert_eq!(*seen.lock().unwrap(), ["start"]);
+            } else {
+                assert!(matches!(
+                    preparation.result.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                assert!(!feed.can_submit("id"));
+                if committed_revision == Some("3") {
+                    feed.mark_snapshot_applied(snapshot("test", 2));
                     assert!(feed.drain_command_errors().is_empty());
                     assert!(!feed.can_submit("id"));
-                    feed.mark_snapshot_applied(snapshot("test", revision));
-                    errors = feed.drain_command_errors();
                 }
+                let revision = committed_revision
+                    .map(|value| value.parse::<u64>().unwrap().max(2))
+                    .unwrap_or(2);
+                feed.mark_snapshot_applied(snapshot("test", revision));
+                let errors = feed.drain_command_errors();
+                assert!(preparation.result.try_recv().unwrap().is_err());
+                let unknown = committed_revision.is_none()
+                    && (ensure_status.is_server_error() || ensure_status.is_success());
+                assert_eq!(feed.can_submit("id"), !unknown);
+                assert_eq!(errors.iter().any(|error| error.outcome_unknown), unknown);
+                assert_eq!(*seen.lock().unwrap(), ["start", "ensure"]);
             }
-            assert!(preparation.result.try_recv().unwrap().is_err());
-            let unknown = committed_revision.is_none()
-                && (ensure_status.is_server_error() || ensure_status.is_success());
-            assert_eq!(feed.can_submit("id"), !unknown);
-            assert_eq!(errors.iter().any(|error| error.outcome_unknown), unknown);
-            assert_eq!(*seen.lock().unwrap(), ["ensure"]);
             drop(commands);
             writer.await.unwrap();
             server.abort();
@@ -5471,243 +4613,118 @@ mod tests {
     }
 
     #[test]
-    fn ensure_agent_rejects_receipt_superseded_by_stop_or_restart() {
-        let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
-            "id": "session",
-            "profile": "test",
-            "created_at": "2026-01-01T00:00:00Z",
-            "lifecycle_generation": 4,
-            "status": "Running",
-            "agent_pane": {"state": "alive", "tmux_session": "agent-4", "physical": native_physical_fixture()}
-        }))
-        .unwrap();
-        let mut initial = snapshot("test", 1);
-        Arc::make_mut(&mut initial).contents.sessions.push(row);
-        let mut feed = SessionFeed::seeded_for_test(SessionFeedResult::Snapshot(initial.clone()));
-        feed.mark_snapshot_applied(initial.clone());
-        let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-        feed.commands = Some(commands);
-        set_grant(&feed.native_grant, true);
-        let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
-        let command = requests.try_recv().unwrap();
-        assert!(matches!(
-            command.request,
-            CommandRequest::Session {
-                request: SessionRequest::EnsureAgent { .. },
-                ..
-            }
-        ));
-        command
-            .result
-            .send(Ok(CommandReply::Terminal(MutationReceipt {
-                cursor: RuntimeCursor {
-                    epoch: "test".into(),
-
-                    revision: 2,
-                },
-                outcome: TerminalTarget {
-                    physical: Some(native_physical_fixture()),
-                    tmux_session: "agent-3".into(),
-                    status: crate::daemon::TerminalTargetStatus::Alive,
-                    lifecycle_generation: 3,
-                    profile: "test".into(),
-                },
-            })))
-            .unwrap();
-        let mut next = initial;
-        Arc::make_mut(&mut next).cursor.revision = 2;
-        feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
-        assert!(feed.drain_command_errors().is_empty());
-        feed.mark_snapshot_applied(next);
-        assert!(feed.drain_command_errors().is_empty());
-        assert!(matches!(prepared.result.try_recv(), Ok(Err(_))));
-    }
-
-    #[test]
-    fn ensure_agent_accepts_starting_snapshot_after_pane_observation() {
-        let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
-            "id": "session",
-            "profile": "test",
-            "created_at": "2026-01-01T00:00:00Z",
-            "lifecycle_generation": 4,
-            "status": "Starting"
-        }))
-        .unwrap();
-        let mut initial = snapshot("test", 1);
-        Arc::make_mut(&mut initial).contents.sessions.push(row);
-        let mut feed = SessionFeed::seeded_for_test(SessionFeedResult::Snapshot(initial.clone()));
-        feed.mark_snapshot_applied(initial.clone());
-        let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
-        feed.commands = Some(commands);
-        set_grant(&feed.native_grant, true);
-        let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
-        let command = requests.try_recv().unwrap();
-        assert!(matches!(
-            command.request,
-            CommandRequest::Session {
-                request: SessionRequest::EnsureAgent { .. },
-                ..
-            }
-        ));
-        command
-            .result
-            .send(Ok(CommandReply::Terminal(MutationReceipt {
-                cursor: RuntimeCursor {
-                    epoch: "test".into(),
-                    revision: 2,
-                },
-                outcome: TerminalTarget {
-                    physical: Some(native_physical_fixture()),
-                    tmux_session: "agent-4".into(),
-                    status: crate::daemon::TerminalTargetStatus::Alive,
-                    lifecycle_generation: 4,
-                    profile: "test".into(),
-                },
-            })))
-            .unwrap();
-        let mut next = initial;
-        Arc::make_mut(&mut next).cursor.revision = 2;
-        Arc::make_mut(&mut next).contents.sessions[0].agent_pane =
-            crate::session::PaneObservation {
-                state: crate::session::PanePresence::Alive,
-                tmux_session: Some("agent-4".into()),
-                physical: Some(native_physical_fixture()),
-                legacy_tool: None,
-            };
-        feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
-        assert!(feed.drain_command_errors().is_empty());
-        feed.mark_snapshot_applied(next);
-        assert!(feed.drain_command_errors().is_empty());
-        assert!(prepared.result.try_recv().unwrap().is_ok());
-    }
-    #[test]
-    fn queued_live_preparation_accepts_renamed_label_without_rebinding_physical_owner() {
-        let (mut feed, mut requests) = feed_with_native_identity("session");
-        let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
-        let command = requests.try_recv().unwrap();
-        let original = prepared.lease.target().unwrap().clone();
-        let mut renamed = native_identity_snapshot(2);
-        Arc::make_mut(&mut renamed).contents.sessions[0]
-            .agent_pane
-            .tmux_session = Some("renamed-native-label".into());
-        feed.publish_for_test(SessionFeedResult::Snapshot(renamed.clone()));
-        feed.mark_snapshot_applied(renamed);
-        assert!(
-            prepared.lease.can_dispatch(),
-            "name-only metadata refused queued work"
+    fn ensure_agent_accepts_a_matching_live_pane_after_a_request_error() {
+        use crate::daemon::TerminalTargetStatus::{Alive as Existing, Restarted};
+        use crate::session::PanePresence::{Absent, Alive, Dead};
+        let same = Some("agent-4");
+        let other = Some("another-agent");
+        let error = ("Error", "Error");
+        let cleared = ("Error", "Idle");
+        let unknown = ("Unknown", "Unknown");
+        let idle = ("Idle", "Idle");
+        let stopped = ("Error", "Stopped");
+        let deleting = ("Error", "Deleting");
+        let starting = ("Error", "Starting");
+        let confirmed = (true, Some("%4"));
+        let unconfirmed = (false, None);
+        let stale = Err("Prepared target no longer matches the applied snapshot");
+        let unconfirmed_process = Err(
+            "Could not confirm the agent process is running. Restart the session and try again.",
         );
-        command
-            .result
-            .send(Ok(CommandReply::Terminal(MutationReceipt {
-                cursor: RuntimeCursor {
-                    epoch: "test".into(),
-                    revision: 2,
-                },
-                outcome: TerminalTarget {
-                    tmux_session: "renamed-native-label".into(),
-                    physical: original.physical.clone(),
-                    lifecycle_generation: original.lifecycle_generation,
-                    profile: original.profile.clone(),
-                    status: crate::daemon::TerminalTargetStatus::Alive,
-                },
-            })))
-            .unwrap();
-        assert!(feed.drain_command_errors().is_empty());
-        let accepted = prepared.result.try_recv().unwrap().unwrap();
-        assert!(Arc::ptr_eq(&accepted, &original));
-    }
-    /// An agent whose screen the detector cannot classify keeps its pane alive
-    /// and alive-pane identity is what the receipt confirms, so the row must
-    /// attach instead of failing as a stale target. A stopped or failed row is
-    /// still refused.
-    #[test]
-    fn ensure_agent_accepts_an_unclassified_status_only_with_the_same_live_pane() {
-        use crate::session::PanePresence;
-        for (status, pane, tmux_session, generation, changed_physical, attach) in [
+        for (statuses, pane, tmux_session, generations, receipt, expected) in [
             (
-                "Unknown",
-                PanePresence::Alive,
-                Some("agent-4"),
-                4,
-                false,
-                true,
+                unknown,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, unconfirmed),
+                Ok(()),
             ),
-            ("Idle", PanePresence::Alive, Some("agent-4"), 4, false, true),
+            (idle, Alive, same, (4, 4), (Existing, unconfirmed), Ok(())),
+            (stopped, Alive, same, (4, 4), (Existing, confirmed), stale),
+            (stopped, Alive, same, (4, 4), (Existing, unconfirmed), stale),
+            (deleting, Alive, same, (4, 4), (Existing, confirmed), stale),
             (
-                "Stopped",
-                PanePresence::Alive,
-                Some("agent-4"),
-                4,
-                false,
-                false,
+                unknown,
+                Alive,
+                other,
+                (4, 4),
+                (Existing, unconfirmed),
+                stale,
+            ),
+            (unknown, Alive, same, (4, 5), (Existing, unconfirmed), stale),
+            (unknown, Dead, same, (4, 4), (Existing, unconfirmed), stale),
+            (
+                unknown,
+                Absent,
+                same,
+                (4, 4),
+                (Existing, unconfirmed),
+                stale,
+            ),
+            (error, Alive, same, (4, 4), (Existing, confirmed), Ok(())),
+            (
+                error,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, (false, Some("%4"))),
+                unconfirmed_process,
             ),
             (
-                "Error",
-                PanePresence::Alive,
-                Some("agent-4"),
-                4,
-                false,
-                false,
+                error,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, (true, None)),
+                unconfirmed_process,
             ),
             (
-                "Deleting",
-                PanePresence::Alive,
-                Some("agent-4"),
-                4,
-                false,
-                false,
+                starting,
+                Absent,
+                None,
+                (5, 5),
+                (Restarted, unconfirmed),
+                Ok(()),
             ),
             (
-                "Unknown",
-                PanePresence::Alive,
-                Some("renamed-agent"),
-                4,
-                false,
-                true,
+                cleared,
+                Alive,
+                same,
+                (5, 5),
+                (Restarted, unconfirmed),
+                Ok(()),
             ),
+            (error, Alive, same, (5, 5), (Restarted, confirmed), stale),
+            (error, Dead, same, (4, 4), (Existing, confirmed), stale),
+            (error, Alive, other, (4, 4), (Existing, confirmed), stale),
+            (error, Alive, other, (4, 4), (Existing, unconfirmed), stale),
+            (error, Alive, same, (4, 5), (Existing, confirmed), stale),
+            (error, Alive, same, (4, 5), (Existing, unconfirmed), stale),
+            (error, Alive, same, (5, 5), (Existing, confirmed), stale),
+            (error, Alive, same, (5, 5), (Existing, unconfirmed), stale),
+            (cleared, Alive, same, (4, 4), (Existing, confirmed), Ok(())),
             (
-                "Unknown",
-                PanePresence::Alive,
-                Some("agent-4"),
-                4,
-                true,
-                false,
+                cleared,
+                Alive,
+                same,
+                (4, 4),
+                (Existing, unconfirmed),
+                unconfirmed_process,
             ),
-            (
-                "Unknown",
-                PanePresence::Alive,
-                Some("agent-4"),
-                5,
-                false,
-                false,
-            ),
-            (
-                "Unknown",
-                PanePresence::Dead,
-                Some("agent-4"),
-                4,
-                false,
-                false,
-            ),
-            (
-                "Unknown",
-                PanePresence::Absent,
-                Some("agent-4"),
-                4,
-                false,
-                false,
-            ),
+            (cleared, Alive, same, (5, 5), (Existing, confirmed), stale),
         ] {
-            let row: crate::daemon::SessionResponse =
-                serde_json::from_value(serde_json::json!({
-                    "id": "session",
-                    "profile": "test",
-                    "created_at": "2026-01-01T00:00:00Z",
-                    "lifecycle_generation": 4,
-                    "status": "Running",
-                    "agent_pane": {"physical": native_physical_fixture(), "state": "alive", "tmux_session": "agent-4"},
-                }))
-                .unwrap();
+            let (selected_status, applied_status) = statuses;
+            let (receipt_generation, generation) = generations;
+            let (receipt_status, (agent_process_confirmed, agent_pane_id)) = receipt;
+            let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
+                "id": "session",
+                "profile": "test",
+                "lifecycle_generation": 4,
+                "status": selected_status,
+                "agent_pane": {"state": "alive", "tmux_session": "agent-4"},
+            }))
+            .unwrap();
             let mut initial = snapshot("test", 1);
             Arc::make_mut(&mut initial).contents.sessions.push(row);
             let mut feed =
@@ -5716,7 +4733,7 @@ mod tests {
             let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
             feed.commands = Some(commands);
             set_grant(&feed.native_grant, true);
-            let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
+            let mut prepared = feed.ensure_agent("session".into(), None, false).unwrap();
             let command = requests.try_recv().unwrap();
             command
                 .result
@@ -5727,34 +4744,38 @@ mod tests {
                     },
                     outcome: TerminalTarget {
                         tmux_session: "agent-4".into(),
-                        physical: Some(native_physical_fixture()),
-                        status: crate::daemon::TerminalTargetStatus::Alive,
-                        lifecycle_generation: 4,
+                        status: receipt_status,
+                        agent_process_confirmed,
+                        agent_pane_id: agent_pane_id.map(str::to_owned),
+                        input_pane: None,
+                        agent_pane_identity: agent_pane_id
+                            .filter(|_| agent_process_confirmed)
+                            .map(crate::tmux::test_helpers::test_agent_identity),
+                        lifecycle_generation: receipt_generation,
                         profile: "test".into(),
                     },
                 })))
                 .unwrap();
             let mut next = initial;
-            let committed = Arc::make_mut(&mut next);
-            committed.cursor.revision = 2;
-            let row = &mut committed.contents.sessions[0];
+            Arc::make_mut(&mut next).cursor.revision = 2;
+            let row = &mut Arc::make_mut(&mut next).contents.sessions[0];
             row.lifecycle_generation = generation;
-            row.status = status.into();
+            row.status = applied_status.into();
             row.agent_pane.state = pane;
             row.agent_pane.tmux_session = tmux_session.map(str::to_owned);
-            if changed_physical {
-                Arc::make_mut(row.agent_pane.physical.as_mut().unwrap())
-                    .identity
-                    .pane_id = "%99".into();
-            }
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
             assert!(feed.drain_command_errors().is_empty());
+            assert!(matches!(
+                prepared.result.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
             feed.mark_snapshot_applied(next);
             assert!(feed.drain_command_errors().is_empty());
+            let settled = prepared.result.try_recv().unwrap();
             assert_eq!(
-                prepared.result.try_recv().unwrap().is_ok(),
-                attach,
-                "{status} {pane:?} {tmux_session:?} generation={generation} changed_physical={changed_physical}"
+                settled.as_ref().map(|_| ()).map_err(String::as_str),
+                expected,
+                "{statuses:?} {pane:?} {tmux_session:?} generations={generations:?}, confirmed={agent_process_confirmed}"
             );
         }
     }
@@ -5770,7 +4791,6 @@ mod tests {
             Deleted,
             Profile,
             Generation,
-            Physical,
             Presence(PanePresence),
             TargetName(Option<&'static str>),
         }
@@ -5781,12 +4801,10 @@ mod tests {
             Invalidation::Deleted,
             Invalidation::Profile,
             Invalidation::Generation,
-            Invalidation::Physical,
             Invalidation::Presence(PanePresence::Absent),
             Invalidation::Presence(PanePresence::Dead),
             Invalidation::Presence(PanePresence::Unknown),
             Invalidation::TargetName(None),
-            Invalidation::TargetName(Some("")),
             Invalidation::TargetName(Some("another-owned-target")),
         ] {
             let target = AuxiliaryTarget::Tool {
@@ -5795,10 +4813,9 @@ mod tests {
             let mut initial = snapshot("test", 1);
             let row: crate::daemon::SessionResponse = serde_json::from_value(serde_json::json!({
                 "id": "session", "profile": "test", "lifecycle_generation": 4,
-                "created_at": "2026-01-01T00:00:00Z",
                 "auxiliary": [{
                     "target": target, "state": "alive",
-                    "tmux_session": "daemon-owned-target", "physical": native_physical_fixture()
+                    "tmux_session": "daemon-owned-target"
                 }]
             }))
             .unwrap();
@@ -5809,12 +4826,12 @@ mod tests {
             let mut respond = feed.terminal_driver_for_test();
             set_grant(&feed.native_grant, false);
             assert!(feed
-                .ensure_auxiliary("session".into(), target.clone(), None, None)
+                .ensure_auxiliary("session".into(), target.clone(), None, None, false)
                 .is_err());
             assert!(feed.can_submit("session"));
             set_grant(&feed.native_grant, true);
             let mut prepared = feed
-                .ensure_auxiliary("session".into(), target, None, None)
+                .ensure_auxiliary("session".into(), target, None, None, false)
                 .unwrap();
             let mut next = initial;
             Arc::make_mut(&mut next).cursor.revision = 2;
@@ -5831,13 +4848,6 @@ mod tests {
                 }
                 Invalidation::Generation => {
                     Arc::make_mut(&mut next).contents.sessions[0].lifecycle_generation += 1;
-                }
-                Invalidation::Physical => {
-                    let row = &mut Arc::make_mut(&mut next).contents.sessions[0];
-                    let mut value = serde_json::to_value(&*row).unwrap();
-                    value["auxiliary"][0]["physical"]["identity"]["pane_id"] =
-                        serde_json::json!("%99");
-                    *row = serde_json::from_value(value).unwrap();
                 }
                 Invalidation::TargetName(name) => {
                     let row = &mut Arc::make_mut(&mut next).contents.sessions[0];
@@ -5862,9 +4872,12 @@ mod tests {
                     revision: 2,
                 },
                 outcome: TerminalTarget {
-                    physical: Some(native_physical_fixture()),
                     tmux_session: "daemon-owned-target".into(),
                     status: crate::daemon::TerminalTargetStatus::Exists,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
+                    agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },
@@ -5891,11 +4904,7 @@ mod tests {
             let ready = prepared.result.try_recv().unwrap();
             assert_eq!(
                 ready.is_ok(),
-                matches!(invalidation, Invalidation::None)
-                    || matches!(
-                        invalidation,
-                        Invalidation::TargetName(Some(name)) if !name.is_empty()
-                    ),
+                matches!(invalidation, Invalidation::None),
                 "{invalidation:?}"
             );
             assert!(feed.can_submit("session"));

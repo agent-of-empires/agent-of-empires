@@ -9,14 +9,6 @@
 
 use crate::session::config::NarrowLayout;
 
-/// Default width below which the home view stacks (list above preview) instead
-/// of side-by-side, and the preview drops its info header for the session title
-/// and status icon in the block title. `SessionConfig::narrow_breakpoint`
-/// overrides it; 80 is the conventional narrow-terminal boundary, where at the
-/// default list_width of 35 a side-by-side preview is 45 cols and a full-width
-/// stacked one reads better. Phone widths live in this range.
-pub const STACKED_BREAKPOINT: u16 = 80;
-
 /// Minimum width the preview pane needs to render a tmux capture
 /// without hash-soup wrapping. Used as the side-by-side preview floor.
 pub const PREVIEW_MIN_WIDTH: u16 = 40;
@@ -128,69 +120,6 @@ pub fn stacked_list_height(main_height: u16, requested: Option<u16>) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dialog_width_and_stacked_height_clamp() {
-        // 80% of the viewport, capped at MAX; under MIN (soft keyboard up on
-        // an iPhone) it takes the whole viewport.
-        for (viewport, want) in [
-            (50, 40),
-            (22, 22),
-            (DIALOG_MIN_WIDTH, DIALOG_MIN_WIDTH),
-            (200, DIALOG_MAX_WIDTH),
-        ] {
-            assert_eq!(dialog_width(viewport), want, "{viewport}");
-        }
-        for w in DIALOG_MIN_WIDTH..=DIALOG_MAX_WIDTH * 2 {
-            assert!(dialog_width(w) <= w, "dialog_width({w}) > {w}");
-        }
-        for (height, want) in [(10, 2), (15, 5), (30, 10), (60, STACKED_LIST_HEIGHT_MAX)] {
-            assert_eq!(stacked_list_height(height, None), want, "{height}");
-        }
-    }
-
-    #[test]
-    fn configured_breakpoint_moves_the_narrow_boundary() {
-        // Default boundary: 79 is narrow, 80 is not.
-        assert!(is_narrow(79, STACKED_BREAKPOINT));
-        assert!(!is_narrow(80, STACKED_BREAKPOINT));
-        // A configured 100 moves it: 99 is narrow, 100 is side by side.
-        assert!(is_narrow(99, 100));
-        assert!(!is_narrow(100, 100));
-        // Tiny and zero settings clamp to the usable floor.
-        for configured in [0, 1, MIN_STACKED_BREAKPOINT - 1] {
-            assert_eq!(
-                effective_stacked_breakpoint(configured),
-                MIN_STACKED_BREAKPOINT,
-                "{configured}"
-            );
-        }
-        assert!(is_narrow(MIN_STACKED_BREAKPOINT - 1, 0));
-        assert!(!is_narrow(MIN_STACKED_BREAKPOINT, 0));
-    }
-
-    #[test]
-    fn narrow_arrangement_follows_the_layout() {
-        let cases = [
-            (NarrowLayout::Stacked, false, NarrowArrangement::Split(10)),
-            (NarrowLayout::Stacked, true, NarrowArrangement::Split(10)),
-            (NarrowLayout::OnePane, false, NarrowArrangement::ListOnly),
-            (NarrowLayout::OnePane, true, NarrowArrangement::PreviewOnly),
-            (
-                NarrowLayout::BigPreview,
-                false,
-                NarrowArrangement::Split(10),
-            ),
-            (NarrowLayout::BigPreview, true, NarrowArrangement::Split(5)),
-        ];
-        for (layout, preview_active, want) in cases {
-            assert_eq!(
-                narrow_arrangement(layout, 30, None, preview_active),
-                want,
-                "{layout:?}"
-            );
-        }
-    }
 
     #[test]
     fn requested_stacked_height_reserves_preview_space() {

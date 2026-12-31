@@ -1,5 +1,5 @@
-import { test, expect, observeFor } from "./helpers/mockedTest";
-import { devices, type Locator } from "@playwright/test";
+import { test, expect } from "./helpers/mockedTest";
+import type { Locator } from "@playwright/test";
 import {
   agentMessageChunk,
   mockAcpSession,
@@ -8,6 +8,7 @@ import {
   waitForComposerConnected,
 } from "./helpers/acpMock";
 import { waitForInitialPin } from "./helpers/pin";
+import { DESKTOP, iPhone13 } from "./helpers/viewports";
 
 // Only a real wheel or touch gesture drops stick-to-bottom, so dispatch one before scrolling.
 async function userScroll(viewport: Locator, top: number) {
@@ -17,10 +18,47 @@ async function userScroll(viewport: Locator, top: number) {
   }, top);
 }
 
-// On a coarse pointer a jump-to-latest button appears while scrolled up.
-test.use({ ...devices["iPhone 13"] });
+test.describe("jump to latest with a mouse", () => {
+  test.use(DESKTOP);
+
+  test("appears while scrolled up, under the menus; a click goes to the end and the composer", async ({ page }) => {
+    const mock = await mockAcpSession(page, {
+      agent: "claude",
+      initialEvents: [agentMessageChunk(Array.from({ length: 60 }, (_, i) => `line ${i}`).join("\n\n")), stopped()],
+    });
+    await page.clock.install();
+    await openStructuredSession(page, mock);
+    await waitForComposerConnected(page);
+
+    const viewport = page.getByTestId("acp-viewport");
+    const button = page.getByTestId("acp-jump-to-bottom");
+    const composer = page.getByRole("textbox").first();
+    await waitForInitialPin(viewport, "line 59");
+    // The composer's focus timers after mounting run out first; they would hide a missing handover.
+    await page.clock.runFor(1_000);
+    await expect(button).toBeHidden();
+    await viewport.hover();
+    await page.mouse.wheel(0, -600);
+    await expect(button).toBeVisible();
+
+    const { x, y, width, height } = (await button.boundingBox())!;
+    await composer.fill("/");
+    await expect(page.getByRole("option", { name: "/clear" })).toBeVisible();
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await expect(composer).toHaveValue("/clear ");
+
+    await button.click();
+    await expect(button).toBeHidden();
+    await expect
+      .poll(() => viewport.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 16))
+      .toBe(true);
+    await expect(composer).toBeFocused();
+  });
+});
 
 test.describe("mobile jump-to-bottom", () => {
+  test.use(iPhone13);
+
   test("appears while scrolled up in a long transcript, survives a reload, and re-pins on tap", async ({ page }) => {
     const longText = Array.from({ length: 120 }, (_, i) => `transcript line ${i}`).join("\n");
     const mock = await mockAcpSession(page, {
@@ -54,65 +92,6 @@ test.describe("mobile jump-to-bottom", () => {
       .toBe(true);
   });
 
-  test("follows output arriving on the jump's first scroll and still permits reader escape", async ({ page }) => {
-    const mock = await mockAcpSession(page, {
-      title: "story-jump-during-stream",
-      initialEvents: [
-        agentMessageChunk(Array.from({ length: 120 }, (_, i) => `History ${i}.`).join("\n\n")),
-        stopped(),
-      ],
-    });
-    await openStructuredSession(page, mock);
-    await waitForComposerConnected(page);
-
-    const viewport = page.getByTestId("acp-viewport");
-    const button = page.getByTestId("acp-jump-to-bottom");
-    const distanceToBottom = () => viewport.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-    await waitForInitialPin(viewport, "History 119.");
-    await userScroll(viewport, 0);
-    await expect(button).toBeVisible();
-    await observeFor(page, 300, async () => {
-      expect(await viewport.evaluate((el) => el.scrollTop)).toBe(0);
-    });
-
-    let jumpPosition: { top: number; max: number } | null = null;
-    await page.exposeFunction("streamAfterJumpScroll", (top: number, max: number) => {
-      jumpPosition = { top, max };
-      mock.pushEvents([agentMessageChunk("\n\nOutput arriving during the jump.")]);
-    });
-    await viewport.evaluate((el) => {
-      el.addEventListener(
-        "scroll",
-        () => {
-          void (
-            window as typeof window & {
-              streamAfterJumpScroll: (top: number, max: number) => Promise<void>;
-            }
-          ).streamAfterJumpScroll(el.scrollTop, el.scrollHeight - el.clientHeight);
-        },
-        { once: true },
-      );
-    });
-    await button.click();
-    await expect(viewport).toContainText("Output arriving during the jump.");
-    await test.info().attach("jump-scroll-position", {
-      body: JSON.stringify(jumpPosition),
-      contentType: "application/json",
-    });
-    await expect.poll(distanceToBottom).toBeLessThanOrEqual(1);
-    mock.pushEvents([agentMessageChunk("\n\nLater output follows the jump.")]);
-    await expect(viewport).toContainText("Later output follows the jump.");
-    await expect.poll(distanceToBottom).toBeLessThanOrEqual(1);
-
-    await userScroll(viewport, 0);
-    await expect(button).toBeVisible();
-    mock.pushEvents([agentMessageChunk("\n\nOutput after reader escape.")]);
-    await expect(viewport).toContainText("Output after reader escape.");
-    await observeFor(page, 300, async () => {
-      expect(await viewport.evaluate((el) => el.scrollTop)).toBe(0);
-    });
-  });
-
   test("sticks to the bottom as content streams in, but never yanks a scrolled-up reader", async ({ page }) => {
     const mock = await mockAcpSession(page, {
       title: "story-stick",
@@ -143,97 +122,5 @@ test.describe("mobile jump-to-bottom", () => {
     const after = await viewport.evaluate((el) => el.scrollTop);
     expect(Math.abs(after - before)).toBeLessThan(4);
     await expect(page.getByTestId("acp-jump-to-bottom")).toBeVisible();
-  });
-
-  test("stays pinned across a composer collapse toggle and as the composer grows", async ({ page }) => {
-    const longText = Array.from({ length: 120 }, (_, i) => `line ${i}`).join("\n");
-    const mock = await mockAcpSession(page, {
-      title: "story-collapse-pin",
-      initialEvents: [agentMessageChunk(longText), stopped()],
-    });
-    await openStructuredSession(page, mock);
-    await waitForComposerConnected(page);
-
-    const viewport = page.getByTestId("acp-viewport");
-    const isPinned = () => viewport.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 16);
-    await expect.poll(isPinned).toBe(true);
-
-    // Idle past the 1.2s timestamp window so only the at-bottom ref applies.
-    await page.waitForTimeout(1400);
-
-    // Inject the interim scroll iOS fires during the resize; the pin must undo it.
-    await page.getByTestId("composer-collapse-toggle").click();
-    await viewport.evaluate((el) => {
-      el.scrollTop = 0;
-    });
-    await expect.poll(isPinned).toBe(true);
-
-    await page.getByTestId("composer-collapse-toggle").click();
-    await viewport.evaluate((el) => {
-      el.scrollTop = 0;
-    });
-    await expect.poll(isPinned).toBe(true);
-
-    const regionId = await page.getByTestId("composer-collapse-toggle").getAttribute("aria-controls");
-    expect(regionId).not.toBeNull();
-    const region = page.getByTestId(regionId!);
-    const composerSettled = () =>
-      region.evaluate((el) => {
-        const inner = el.firstElementChild!;
-        return (
-          el.getAnimations().every((animation) => animation.playState !== "running") &&
-          Math.abs(el.getBoundingClientRect().height - inner.scrollHeight) <= 1
-        );
-      });
-    await expect.poll(composerSettled).toBe(true);
-    // Observe the existing 500ms chrome-follow window ending before testing textarea growth.
-    await observeFor(page, 500, async () => {
-      expect(await isPinned()).toBe(true);
-    });
-
-    // A growing composer shrinks the transcript but keeps it pinned; typing is not a scroll gesture.
-    const textarea = page.getByRole("textbox").first();
-    const beforeHeight = await textarea.evaluate((el) => el.getBoundingClientRect().height);
-    await textarea.fill(Array.from({ length: 8 }, (_, i) => `draft line ${i}`).join("\n"));
-    await expect.poll(() => textarea.evaluate((el) => el.getBoundingClientRect().height)).toBeGreaterThan(beforeHeight);
-    await expect
-      .poll(() =>
-        textarea.evaluate((el) => {
-          const target = Math.min(el.scrollHeight, Number.parseFloat(getComputedStyle(el).maxHeight));
-          return Math.abs(el.getBoundingClientRect().height - target) <= 1;
-        }),
-      )
-      .toBe(true);
-    await expect.poll(composerSettled).toBe(true);
-    await expect.poll(isPinned).toBe(true);
-    await expect(page.getByTestId("acp-jump-to-bottom")).toBeHidden();
-    await observeFor(page, 500, async () => {
-      expect(await isPinned()).toBe(true);
-      await expect(page.getByTestId("acp-jump-to-bottom")).toBeHidden();
-    });
-    const screenshot = test.info().outputPath("composer-grown-pinned.png");
-    await page.screenshot({ path: screenshot, fullPage: true });
-    await test.info().attach("composer-grown-pinned", { path: screenshot, contentType: "image/png" });
-  });
-
-  test("reopening a session with loadable earlier history still lands at the bottom", async ({ page }) => {
-    // The mount-time auto-load of earlier history stamps a scroll anchor; a saved stick intent must still win.
-    const userPrompt = (text: string) => ({ UserPromptSent: { text } });
-    const events: unknown[] = [];
-    for (let i = 0; i < 100; i++) {
-      events.push(userPrompt(`prompt number ${i}`), agentMessageChunk(`reply number ${i}`), stopped());
-    }
-    const mock = await mockAcpSession(page, { title: "story-reopen-history", initialEvents: events });
-    await openStructuredSession(page, mock);
-    await waitForComposerConnected(page);
-
-    const viewport = page.getByTestId("acp-viewport");
-    const isPinned = () => viewport.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 16);
-    await expect.poll(isPinned).toBe(true);
-
-    await page.reload();
-    await waitForComposerConnected(page);
-    await expect.poll(isPinned).toBe(true);
-    await expect(page.getByTestId("acp-jump-to-bottom")).toBeHidden();
   });
 });

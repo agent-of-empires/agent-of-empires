@@ -4,8 +4,10 @@ use anyhow::{bail, Result};
 use clap::Args;
 
 use crate::acp::client::http::PromptDispositionWire;
-use crate::acp::client::{require_daemon, HttpClient, HttpError};
-use crate::session::{StartBlocked, View};
+use crate::acp::client::{HttpClient, HttpError};
+use crate::cli::daemon_start::require_daemon;
+use crate::server::session_service::TerminalPromptBlocker;
+use crate::session::StartBlocked;
 
 #[derive(Args)]
 pub struct SendArgs {
@@ -34,11 +36,15 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
     sessions.retain(|s| s.profile == profile);
     let session = super::resolve_session(&args.identifier, &sessions)?;
 
-    let result = if session.view == View::Structured {
+    // A prompt reaches the structured surface only where the Daemon carries one; every other
+    // Session takes its message as terminal input.
+    let surfaces = client.session_surfaces(&session.id).await?;
+    let result = if surfaces.structured.prompt != "none" {
         client
             .prompt(
                 &session.id,
                 &args.message,
+                None,
                 args.no_revive,
                 crate::daemon::PromptOrigin::Cli,
             )
@@ -47,6 +53,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
                 PromptDispositionWire::Sent => "Sent",
                 PromptDispositionWire::Steered => "Steered into",
                 PromptDispositionWire::Queued => "Queued",
+                PromptDispositionWire::Replayed => "Already accepted",
             })
     } else {
         client
@@ -54,7 +61,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
             .await
             .map(|()| "Sent")
     };
-    let verb = result.map_err(|e| refusal(e, &args.identifier))?;
+    let verb = result.map_err(|e| refusal(e, &session.id))?;
     println!("{verb} message to '{}'", session.title);
     Ok(())
 }
@@ -90,8 +97,20 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
             "Someone has typed text into {identifier}'s input box and not sent it. Send or clear \
              it in the terminal, then retry."
         ),
+        "agent_blocked" => anyhow::anyhow!(
+            "{identifier}'s agent is showing a dialog of its own. Answer it in the terminal, then \
+             retry."
+        ),
+        "agent_folder_not_trusted" => anyhow::anyhow!(TerminalPromptBlocker::FolderNotTrusted),
+        "agent_folder_trust_refused" => anyhow::anyhow!(TerminalPromptBlocker::FolderTrustRefused),
+        "agent_bypass_not_accepted" => anyhow::anyhow!(TerminalPromptBlocker::BypassNotAccepted),
         "session_archived" => anyhow::anyhow!(StartBlocked::Archived),
         "session_trashed" => anyhow::anyhow!(StartBlocked::Trashed),
+        "surface_unavailable" => anyhow::anyhow!(
+            "{identifier} runs in Structured view only and has no terminal. Open it in the Web \
+             dashboard, or run `aoe acp attach -- {}`. Nothing was sent.",
+            shell_words::quote(identifier)
+        ),
         _ => error.into(),
     }
 }
@@ -118,6 +137,15 @@ mod tests {
                         "Terminal session is not running",
                     ),
                     "drafted" => api_error_with_code_header(ApiErrorCode::InputLineBusy, "busy"),
+                    "blocked" => {
+                        api_error_with_code_header(ApiErrorCode::AgentBlocked, "agent blocked")
+                    }
+                    "untrusted" => {
+                        api_error_with_code_header(ApiErrorCode::AgentFolderNotTrusted, "trust?")
+                    }
+                    "structured" => {
+                        api_error_with_code_header(ApiErrorCode::SurfaceUnavailable, "no terminal")
+                    }
                     _ => api_error_with_code_header(ApiErrorCode::StartFailed, "boom"),
                 }
             }),
@@ -142,8 +170,22 @@ mod tests {
                 "Someone has typed text into drafted's input box and not sent it. Send or clear \
                  it in the terminal, then retry.",
             ),
+            (
+                "blocked",
+                "blocked's agent is showing a dialog of its own. Answer it in the terminal, then \
+                 retry.",
+            ),
+            (
+                "untrusted",
+                &TerminalPromptBlocker::FolderNotTrusted.to_string(),
+            ),
             ("archived", "session is archived; unarchive it first"),
             ("trashed", "session is in trash; restore it first"),
+            (
+                "structured",
+                "structured runs in Structured view only and has no terminal. Open it in the Web \
+                 dashboard, or run `aoe acp attach -- structured`. Nothing was sent.",
+            ),
         ] {
             let error = client.send_message(id, "hi", true).await.unwrap_err();
             assert_eq!(refusal(error, id).to_string(), expected);

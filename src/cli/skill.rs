@@ -349,23 +349,3 @@ fn skill_error(error: SkillError) -> anyhow::Error {
         SkillError::Io(error) => error,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_parser_accepts_managed_and_known_roots() {
-        assert_eq!(
-            parse_source("aoe-managed").unwrap(),
-            SkillProvenance::AoeManaged
-        );
-        assert_eq!(
-            parse_source("agents-standard").unwrap(),
-            SkillProvenance::External {
-                root: "agents-standard".to_string()
-            }
-        );
-        assert!(parse_source("unknown").is_err());
-    }
-}

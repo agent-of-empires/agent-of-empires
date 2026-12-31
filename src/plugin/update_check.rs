@@ -3,10 +3,11 @@
 use serde::Serialize;
 
 use super::fetch::FetchedPlugin;
-use super::install::ReservedNamespaceRefusal;
+use super::install::{
+    FallbackVersionMismatch, FeaturedReleaseResolution, ReservedNamespaceRefusal,
+};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
-use crate::update::is_newer_version;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateStatus {
@@ -122,21 +123,46 @@ async fn github_available(
     };
     // The manifest version is authoritative, so a release tag only serves as
     // the ref to fetch; never decode it as a version.
-    let target_ref = match reference {
-        Some(reference) => reference.clone(),
-        None => match super::fetch::latest_release_tag(owner, repo)
+    let (target_ref, resolved_remote, expected_version) = match reference {
+        Some(reference) => (reference.clone(), None, None),
+        None => {
+            let Some(latest_tag) = super::fetch::latest_release_tag(owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+            else {
+                return Ok(None);
+            };
+            match super::install::resolve_featured_update_tag(
+                &target.id,
+                source,
+                &latest_tag,
+                Some(&locked.version),
+                false,
+                None,
+            )
             .await
             .map_err(|e| format!("{e:#}"))?
-        {
-            Some(tag) => tag,
-            None => return Ok(None),
-        },
+            {
+                FeaturedReleaseResolution::NoNewerPinned => return Ok(None),
+                FeaturedReleaseResolution::UseTag {
+                    tag,
+                    resolved_commit,
+                    expected_version,
+                    ..
+                } => (tag, resolved_commit, expected_version),
+            }
+        }
     };
-    let probe = target_ref.clone();
-    let remote = tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
-        .await
-        .map_err(|e| format!("ls-remote task failed: {e}"))?
-        .map_err(|e| format!("{e:#}"))?;
+    let remote = match resolved_remote {
+        Some(remote) => remote,
+        None => {
+            let probe = target_ref.clone();
+            tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
+                .await
+                .map_err(|e| format!("ls-remote task failed: {e}"))?
+                .map_err(|e| format!("{e:#}"))?
+        }
+    };
     if remote.eq_ignore_ascii_case(&current_commit) {
         return Ok(None);
     }
@@ -155,7 +181,7 @@ async fn github_available(
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
     let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
-    let version = candidate_version(target, &fetched);
+    let version = candidate_version(target, &fetched, expected_version.as_deref());
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
         return Ok(None);
@@ -173,47 +199,34 @@ async fn github_available(
 }
 
 /// Whether the fetched release is an update of the locked one. A manifest may
-/// declare a partial version semver cannot order (`1.0`, `1.1`), which installs
-/// and updates fine, so those compare numerically. A side with no numeric
-/// reading falls back to the commit, which must have moved to be an update.
+/// declare a partial version (`1.0`), which installs and updates fine, so it is
+/// padded to semver first. A pair semver still cannot order compares
+/// numerically, or falls back to the commit, which must have moved.
 fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> bool {
-    if crate::update::versions_are_orderable(version, locked_version) {
-        return is_newer_version(version, locked_version);
-    }
-    match (numeric_version(version), numeric_version(locked_version)) {
-        (Some(new), Some(locked)) => new > locked,
-        _ => commit_moved,
-    }
-}
-
-/// Dotted numeric components of a partial version (`1.0`, `1`), or `None` when
-/// any component is not a number. Trailing zeros are dropped so `1.0` and
-/// `1.0.0` compare equal.
-fn numeric_version(version: &str) -> Option<Vec<u64>> {
-    let mut parts: Vec<u64> = version
-        .trim()
-        .trim_start_matches('v')
-        .split('.')
-        .map(|part| part.parse().ok())
-        .collect::<Option<_>>()?;
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
-    }
-    Some(parts)
+    super::featured::version_ordering(version, locked_version)
+        .map_or(commit_moved, |ord| ord.is_gt())
 }
 
 /// The fetched candidate's version, or `None` when the update path would refuse
 /// it: an uninstallable candidate is not an update, and not a check error.
-fn candidate_version(target: &Target, fetched: &FetchedPlugin) -> anyhow::Result<Option<String>> {
+fn candidate_version(
+    target: &Target,
+    fetched: &FetchedPlugin,
+    expected_version: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     anyhow::ensure!(
         fetched.manifest.id.as_str() == target.id,
         "source now resolves to plugin {:?}, not {}",
         fetched.manifest.id.as_str(),
         target.id
     );
-    match super::install::review_update_candidate(fetched, false) {
+    match super::install::review_update_candidate(fetched, false, expected_version) {
         Ok(_) => Ok(Some(fetched.manifest.version.clone())),
-        Err(error) if error.is::<ReservedNamespaceRefusal>() => Ok(None),
+        Err(error)
+            if error.is::<ReservedNamespaceRefusal>() || error.is::<FallbackVersionMismatch>() =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
@@ -244,33 +257,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_partial_version_is_compared_numerically() {
-        assert!(
-            release_is_newer("1.1", "1.0", true),
-            "a newer partial version is an update"
-        );
-        assert!(release_is_newer("1.1", "1.0", false));
-        assert!(
-            !release_is_newer("1.0", "1.0", true),
-            "an equal partial version stays current however the commit moved"
-        );
-        assert!(
-            !release_is_newer("1.0", "1.1", true),
-            "an older partial version is never an update"
-        );
-        assert!(
-            !release_is_newer("1.0.0", "1.0", true),
-            "a padded equal version stays current"
-        );
-        assert!(release_is_newer("1.1.0", "1.0.0", false));
-        assert!(
-            !release_is_newer("1.0.0", "1.0.0", true),
-            "an ordered pair the comparator rejects stays current"
-        );
-        assert!(
-            release_is_newer("nightly", "nightly", true),
-            "versions with no numeric reading fall back to the moved commit"
-        );
+    fn a_partial_version_is_ordered_against_full_semver() {
+        for (version, locked, newer) in [
+            ("1.9.0+build.42", "2.0", false),
+            ("2.0.0+build.42", "2.0", false),
+            ("2.0.0-rc.1", "2.0", false),
+            ("2.1.0+build.42", "2.0", true),
+            ("2.0", "1.9.0+build.42", true),
+            ("2.0", "2.0.0-rc.1", true),
+            ("2", "2.0.1-rc.1", false),
+            ("1.2.2+build.1", "1.2.3.0", false),
+            ("1.2.4+build.1", "1.2.3.0", true),
+        ] {
+            for commit_moved in [true, false] {
+                assert_eq!(
+                    release_is_newer(version, locked, commit_moved),
+                    newer,
+                    "{version} over {locked}, commit moved: {commit_moved}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

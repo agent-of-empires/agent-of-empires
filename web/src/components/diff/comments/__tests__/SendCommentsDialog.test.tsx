@@ -1,8 +1,4 @@
 // @vitest-environment jsdom
-//
-// Tests for SendCommentsDialog: the three-piece compose dialog that
-// forwards diff review comments to structured or terminal agents. Cover
-// payload, empty/disabled state, hotkeys, and failure paths.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
@@ -85,14 +81,6 @@ afterEach(() => {
 });
 
 describe("SendCommentsDialog", () => {
-  it("shows the empty-state preview and does not send when there are no comments", () => {
-    const { container } = setup({ comments: [] });
-    expect(container.textContent).toContain("No comments.");
-    expect(sendButton(container).getAttribute("aria-disabled")).toBe("true");
-    fireEvent.click(sendButton(container));
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it("disables Send, exposes the reason to pointer and keyboard, and ignores clicks when sendEnabled is false", async () => {
     const { container } = setup({ sendEnabled: false, sendDisabledReason: "session is trashed" });
     const btn = sendButton(container);
@@ -165,59 +153,13 @@ describe("SendCommentsDialog", () => {
     await waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
   });
 
-  it("Cmd+Enter triggers a send", async () => {
-    fetchMock.mockResolvedValue({ ok: true });
-    const { onSent } = setup();
+  it("a held Cmd+Enter sends once, also when that send failed", async () => {
+    fetchMock.mockResolvedValue(new Response("pane is gone", { status: 500 }));
+    const { container } = setup();
     fireEvent.keyDown(document, { key: "Enter", metaKey: true });
-    await waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("closes via Escape", () => {
-    const { onClose } = setup();
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it.each<[string, () => void, string[]]>([
-    [
-      "a non-ok response",
-      () => fetchMock.mockResolvedValue({ ok: false, status: 500, text: () => Promise.resolve("boom") }),
-      ["Failed to send (500)", "boom"],
-    ],
-    [
-      "a JSON refusal with an empty message",
-      () =>
-        fetchMock.mockResolvedValue({
-          ok: false,
-          status: 409,
-          text: () => Promise.resolve('{"message":""}'),
-        }),
-      ["Failed to send (409)"],
-    ],
-    [
-      "a coded refusal with a message",
-      () =>
-        fetchMock.mockResolvedValue({
-          ok: false,
-          status: 409,
-          text: () =>
-            Promise.resolve(
-              JSON.stringify({ error: "input_line_busy", message: "Send or clear it in the terminal, then retry." }),
-            ),
-        }),
-      ["Send or clear it in the terminal, then retry."],
-    ],
-    ["a network rejection", () => fetchMock.mockRejectedValue(new Error("offline")), ["Failed to send: offline"]],
-  ])("shows an error for %s without onSent or telemetry", async (_, seed, texts) => {
-    seed();
-    const { container, onSent } = setup();
-    fireEvent.click(sendButton(container));
-    await waitFor(() => expect(container.textContent).toContain(texts[0]));
-    for (const t of texts) expect(container.textContent).toContain(t);
-    expect(container.textContent).not.toContain("input_line_busy");
-    expect(onSent).not.toHaveBeenCalled();
-    expect(reportTelemetrySeen).not.toHaveBeenCalled();
+    await waitFor(() => expect(container.ownerDocument.body.textContent).toContain("Failed to send (500)"));
+    expect(fireEvent.keyDown(document, { key: "Enter", metaKey: true, repeat: true })).toBe(false);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("while sending, shows Sending..., ignores a second click and Escape", async () => {

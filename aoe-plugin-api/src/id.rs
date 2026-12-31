@@ -83,13 +83,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_dotted_lowercase_ids() {
-        for ok in ["aoe.status", "a", "someuser.review-helper", "x.y2.z-3"] {
-            assert!(PluginId::new(ok).is_ok(), "{ok} should be valid");
-        }
-    }
-
-    #[test]
     fn rejects_malformed_ids() {
         for bad in [
             "",

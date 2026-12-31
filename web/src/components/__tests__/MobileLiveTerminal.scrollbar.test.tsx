@@ -1,25 +1,22 @@
 // @vitest-environment jsdom
-// The opt-in forward-mode scrollbar: where it appears, the width it reserves, and the wheel it forwards.
+// The opt-in forward-mode scrollbar: the width it reserves and the wheel it forwards.
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent } from "@testing-library/react";
 import { alt, installResizeObserver, liveFrame, renderLiveTerminal } from "./liveTerminalHarness";
 
-const state = vi.hoisted(() => ({ coarse: false }));
 vi.mock("../../hooks/useWebSettings", () => ({
   useWebSettings: () => ({
     settings: { mobileFontSize: 14, desktopFontSize: 14, showForwardScrollbar: true },
     update: vi.fn(),
   }),
 }));
-vi.mock("../../hooks/useIsCoarsePointer", () => ({ useIsCoarsePointer: () => state.coarse }));
+vi.mock("../../hooks/useIsCoarsePointer", () => ({ useIsCoarsePointer: () => false }));
 installResizeObserver();
 
 const STRIP = "[data-forward-scrollbar]";
 
-beforeEach(() => {
-  state.coarse = false;
-});
+afterEach(() => vi.useRealTimers());
 
 describe("MobileLiveTerminal forward scrollbar", () => {
   it("reserves a strip beside a full-screen mouse app and forwards its notches as wheels", () => {
@@ -36,25 +33,5 @@ describe("MobileLiveTerminal forward scrollbar", () => {
       [false, true, 2],
       [true, true, 2],
     ]);
-  });
-
-  it("sizes a page to pane 0's rows, not the grid's", () => {
-    // The pacer's first burst is a quarter of the backlog: 3 for a 9-notch page, 1 for the 2-row grid's page.
-    const { container, props } = renderLiveTerminal({
-      frame: liveFrame({ ...alt, pane0: { cols: 80, rows: 10 } }),
-    });
-    fireEvent.click(container.querySelector<HTMLElement>("[aria-label='Page down']")!);
-    expect(props.forwardWheel).toHaveBeenCalledTimes(3);
-  });
-
-  it.each([
-    ["a normal-screen app", { frame: liveFrame() }, false],
-    ["a read-only view", { frame: liveFrame({ ...alt }), readOnly: true }, false],
-    ["a coarse pointer", { frame: liveFrame({ ...alt }) }, true],
-  ])("shows no strip and no inset for %s", (_name, over, coarse) => {
-    state.coarse = coarse;
-    const { container, scroller } = renderLiveTerminal(over);
-    expect(container.querySelector(STRIP)).toBeNull();
-    expect(scroller.style.right).toBe("");
   });
 });

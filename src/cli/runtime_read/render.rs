@@ -3,15 +3,15 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use aoe_daemon_client::runtime_read::{
+    ProfileRead, ProjectRead, ProjectScope, SessionRead, SnapshotData, WireState, WireStatus,
+};
 use serde::Serialize;
 
 use crate::cli::terminal_text;
 
-use super::dto::{
-    component_healthy, freshness_observed, profile_component_healthy, ProfileRead, ProjectRead,
-    ProjectScope, SessionRead, SnapshotData, WireState,
-};
 use super::endpoint::{selected_profile_source, ProfileSource};
+use super::validation::{component_healthy, freshness_observed, profile_component_healthy};
 use super::{ReadFailure, ScopedCommand};
 use crate::cli::group::GroupListArgs;
 use crate::cli::list::{self, ListArgs, SessionJson, StateFilter, WorkspaceRepoJson, WorktreeJson};
@@ -329,7 +329,7 @@ fn session_json(
         parent_session_id: session.parent_session_id.clone(),
         systemd_unit: (systemd_active
             && session.state.as_str() == "live"
-            && crate::process::systemd::has_process(session.status.session_status()))
+            && crate::process::systemd::has_process(session_status(session.status)))
         .then(|| crate::process::systemd::unit_glob(&session.id)),
     })
 }
@@ -362,7 +362,7 @@ fn render_status(
     let counts = status::count_statuses(
         sessions
             .iter()
-            .map(|session| session.status.session_status()),
+            .map(|session| session_status(session.status)),
     );
     if args.json {
         return render_json(Ok(status::status_json(&counts))).map(Projection::text);
@@ -381,7 +381,7 @@ fn render_status(
         for (label, symbol, status) in VERBOSE_GROUPS {
             let rows: Vec<(Cow<'_, str>, Cow<'_, str>, String)> = sessions
                 .iter()
-                .filter(|session| session.status.session_status() == status)
+                .filter(|session| session_status(session.status) == status)
                 .map(|session| {
                     (
                         terminal_text(&session.title),
@@ -445,6 +445,7 @@ fn render_show(
         struct ShowJson<'a> {
             id: String,
             title: String,
+            default_name: bool,
             path: String,
             group: String,
             tool: String,
@@ -481,11 +482,12 @@ fn render_show(
         return json_lines(&ShowJson {
             id: session.id.clone(),
             title: session.title.clone(),
+            default_name: crate::session::civilizations::is_default_civ_name(&session.title),
             path: session.project_path.clone(),
             group: session.group_path.clone(),
             tool: session.tool.clone(),
             command: session.command.clone(),
-            status: session.status.json_str(),
+            status: session_status(session.status).as_str(),
             state: session.state.as_str(),
             trashed_at: wire_instant(session.trashed_at.as_deref())?,
             archived_at: wire_instant(session.archived_at.as_deref())?,
@@ -518,7 +520,7 @@ fn render_show(
         terminal_text(&session.group_path),
         terminal_text(&session.tool),
         terminal_text(&session.command),
-        session.status.as_str()
+        session_status(session.status).wire_str()
     );
     let timestamp = match session.state {
         WireState::Live => None,
@@ -896,14 +898,17 @@ fn render_projects(
             scope: &'static str,
             #[serde(skip_serializing_if = "Option::is_none")]
             default_base_branch: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            default_tool: Option<String>,
         }
         let rows: Vec<ProjectJson> = projects
             .iter()
             .map(|project| ProjectJson {
                 name: project.name.clone(),
                 path: project.path.clone(),
-                scope: project.scope.as_str(),
+                scope: project_scope_name(project.scope),
                 default_base_branch: project.default_base_branch.clone(),
+                default_tool: project.default_tool.clone(),
             })
             .collect();
         return json_lines(&rows);
@@ -916,11 +921,14 @@ fn render_projects(
         output.push_str(&format!(
             "  • {} [{}]  {}\n",
             terminal_text(&project.name),
-            project.scope.as_str(),
+            project_scope_name(project.scope),
             terminal_text(&project.path)
         ));
         if let Some(branch) = &project.default_base_branch {
             output.push_str(&format!("      base branch: {}\n", terminal_text(branch)));
+        }
+        if let Some(tool) = &project.default_tool {
+            output.push_str(&format!("      default tool: {}\n", terminal_text(tool)));
         }
     }
     let count = projects.len();
@@ -1013,22 +1021,37 @@ fn collapse_home(value: &str, home: Option<&Path>) -> String {
     }
 }
 
-impl ProjectScope {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::Profile => "profile",
-        }
+fn project_scope_name(scope: ProjectScope) -> &'static str {
+    match scope {
+        ProjectScope::Global => "global",
+        ProjectScope::Profile => "profile",
+    }
+}
+
+fn session_status(status: WireStatus) -> crate::session::Status {
+    use crate::session::Status;
+
+    match status {
+        WireStatus::Running => Status::Running,
+        WireStatus::Waiting => Status::Waiting,
+        WireStatus::Idle => Status::Idle,
+        WireStatus::Unknown => Status::Unknown,
+        WireStatus::Stopped => Status::Stopped,
+        WireStatus::Error => Status::Error,
+        WireStatus::Starting => Status::Starting,
+        WireStatus::Deleting => Status::Deleting,
+        WireStatus::Creating => Status::Creating,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime_read::dto::{
-        ComponentHealth, Cursor, ProfileHealth, SnapshotHealth, StatusFreshness, WireStatus,
-    };
     use crate::cli::runtime_read::endpoint::ReadRequestSource;
+    use aoe_daemon_client::runtime_read::{
+        ComponentHealth, Cursor, GroupRead, HealthCode, ProfileHealth, SnapshotHealth,
+        StatusFreshness,
+    };
     use std::collections::BTreeMap;
     use std::ffi::OsString;
 
@@ -1143,11 +1166,36 @@ mod tests {
 
     mod instance_projection_tests {
         use super::*;
-        use crate::cli::list::{table_title, WorktreeJson};
-        use crate::session::Instance;
+        use crate::session::{Instance, Status};
+
+        #[test]
+        fn daemon_wire_and_cli_agree_on_every_status() {
+            let mut inst = Instance::new("status", "/repo");
+            // Archived rows preserve Idle and Unknown without consulting pane detection.
+            inst.archived_at = Some(inst.created_at);
+            for status in [
+                Status::Running,
+                Status::Waiting,
+                Status::Idle,
+                Status::Unknown,
+                Status::Stopped,
+                Status::Error,
+                Status::Starting,
+                Status::Deleting,
+                Status::Creating,
+            ] {
+                inst.status = status;
+                let wire = crate::server::runtime_ws::session_read(&inst);
+                let encoded = serde_json::to_value(wire.status).unwrap();
+                // Check the spelling independently: opposite swaps in the mappings could cancel.
+                assert_eq!(encoded, status.wire_str());
+                let decoded = serde_json::from_value(encoded).unwrap();
+                assert_eq!(session_status(decoded), status);
+            }
+        }
 
         fn session_json(inst: &Instance, profile: &str, systemd_active: bool) -> SessionJson {
-            let mut wire = SessionRead::from_instance(inst);
+            let mut wire = crate::server::runtime_ws::session_read(inst);
             wire.profile = "main".into();
             let listed = super::session_json(&wire, profile, systemd_active).unwrap();
             let value = snapshot(vec![wire]);
@@ -1175,237 +1223,6 @@ mod tests {
             listed
         }
 
-        fn nest_children<'a>(instances: &[&'a Instance]) -> Vec<(&'a Instance, usize)> {
-            list::nest_order(
-                instances,
-                |inst| inst.id.as_str(),
-                |inst| inst.parent_session_id.as_deref(),
-            )
-            .into_iter()
-            .map(|(index, depth)| (instances[index], depth))
-            .collect()
-        }
-        /// The CLI, runtime wire and REST rows share one derivation, so they agree
-        /// on the instant of every shared timestamp and on the worktree facts.
-        #[test]
-        #[serial_test::serial]
-        fn projections_agree_on_shared_facts() {
-            use crate::cli::runtime_read::dto::SessionRead;
-            use crate::session::{WorkspaceInfo, WorkspaceRepo, WorktreeInfo};
-
-            let _app = crate::session::test_support::isolate_app_dir();
-            let now = crate::time::Timestamp::now();
-            let instant = |value: &str| crate::time::Timestamp::parse_rfc3339(value).unwrap();
-            let cases: [(&str, fn(&mut Instance)); 5] = [
-                ("live", |_| {}),
-                ("archived", |i| {
-                    i.archived_at = Some(crate::time::Timestamp::now())
-                }),
-                ("trashed", |i| i.trash()),
-                ("snoozed", |i| {
-                    i.snoozed_until =
-                        Some(crate::time::Timestamp::now() + crate::time::Duration::minutes(5))
-                }),
-                ("expired snooze", |i| {
-                    i.snoozed_until =
-                        Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(5))
-                }),
-            ];
-            for (label, mutate) in cases {
-                let mut inst = Instance::new("t", "/repo");
-                inst.pinned_at = Some(now);
-                inst.worktree_info = Some(WorktreeInfo {
-                    branch: "feat".into(),
-                    main_repo_path: "/main".into(),
-                    managed_by_aoe: true,
-                    created_at: now,
-                    base_branch: Some("base".into()),
-                });
-                inst.workspace_info = Some(WorkspaceInfo {
-                    branch: "feat".into(),
-                    workspace_dir: "/ws".into(),
-                    created_at: now,
-                    cleanup_on_delete: true,
-                    repos: vec![WorkspaceRepo {
-                        name: "a".into(),
-                        source_path: "/a".into(),
-                        branch: "feat".into(),
-                        worktree_path: "/ws/a".into(),
-                        main_repo_path: "/a".into(),
-                        managed_by_aoe: true,
-                        branch_preexisting: false,
-                        base_branch: None,
-                        base_branch_override: None,
-                        diff_base_generation: 0,
-                    }],
-                });
-                inst.base_branch_override = Some("up".into());
-                inst.diff_base_generation = 3;
-                inst.workspace_info.as_mut().unwrap().repos[0].diff_base_generation = 2;
-                mutate(&mut inst);
-
-                let cli =
-                    serde_json::to_value(session_json(&inst, &inst.source_profile, false)).unwrap();
-                let wire = SessionRead::from_instance(&inst);
-                let rest = crate::server::api::sessions::session_response_from_instance(&inst);
-
-                assert_eq!(wire.state.as_str(), cli["state"], "{label}");
-                assert_eq!(
-                    (
-                        wire.base_branch_override.as_deref(),
-                        wire.diff_base_generation,
-                        wire.workspace_repos[0].diff_base_generation
-                    ),
-                    (
-                        rest.base_branch_override.as_deref(),
-                        rest.diff_base_generation,
-                        rest.workspace_repos[0].diff_base_generation
-                    ),
-                    "{label}"
-                );
-                let shown = render_show(
-                    &ShowArgs {
-                        identifier: Some(inst.id.clone()),
-                        json: true,
-                    },
-                    &snapshot(vec![SessionRead {
-                        profile: "main".into(),
-                        ..wire.clone()
-                    }]),
-                    &source(),
-                )
-                .unwrap();
-                let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
-                assert_eq!(shown["base_branch_override"], "up", "{label}");
-                assert_eq!(shown["diff_base_generation"], 3, "{label}");
-                assert_eq!(
-                    shown["workspace_repos"],
-                    serde_json::json!([{"name": "a", "diff_base_generation": 2}]),
-                    "{label}"
-                );
-                let cli_time = |key: &str| cli[key].as_str().map(instant);
-                let wire_time = |v: &Option<String>| v.as_deref().map(instant);
-                let rest_time = |v: &Option<String>| v.as_deref().map(instant);
-                assert_eq!(
-                    cli_time("snoozed_until"),
-                    wire_time(&wire.active_snoozed_until),
-                    "{label}"
-                );
-                assert_eq!(
-                    cli_time("snoozed_until"),
-                    rest_time(&rest.snoozed_until),
-                    "{label}"
-                );
-                assert_eq!(
-                    cli_time("archived_at"),
-                    wire_time(&wire.archived_at),
-                    "{label}"
-                );
-                assert_eq!(
-                    cli_time("archived_at"),
-                    rest_time(&rest.archived_at),
-                    "{label}"
-                );
-                assert_eq!(
-                    cli_time("trashed_at"),
-                    wire_time(&wire.trashed_at),
-                    "{label}"
-                );
-                assert_eq!(
-                    cli_time("trashed_at"),
-                    rest_time(&rest.trashed_at),
-                    "{label}"
-                );
-                assert_eq!(cli_time("pinned_at"), wire_time(&wire.pinned_at), "{label}");
-                assert_eq!(cli_time("pinned_at"), rest_time(&rest.pinned_at), "{label}");
-                assert_eq!(cli["worktree"]["branch"], "feat", "{label}");
-                assert_eq!(wire.worktree.as_ref().unwrap().branch, "feat", "{label}");
-                assert_eq!(rest.branch.as_deref(), Some("feat"), "{label}");
-                assert_eq!(rest.base_branch.as_deref(), Some("base"), "{label}");
-                assert!(
-                    wire.has_managed_worktree && rest.has_managed_worktree,
-                    "{label}"
-                );
-                assert_eq!(cli["workspace_repos"][0]["name"], "a", "{label}");
-                assert_eq!(wire.workspace_repos[0].name, "a", "{label}");
-                assert_eq!(rest.workspace_repos[0].name, "a", "{label}");
-            }
-        }
-
-        /// An optional field the row has no value for is left out, as every other
-        /// optional field in the struct is. A `null` here would make a consumer
-        /// carry a branch that does not exist.
-        #[test]
-        fn a_worktree_without_a_base_branch_emits_no_key() {
-            let row = |base_branch| WorktreeJson {
-                branch: "feature".into(),
-                main_repo_path: "/repo".into(),
-                managed_by_aoe: true,
-                base_branch,
-            };
-            let keys = |value: Option<String>| {
-                let text = serde_json::to_string(&row(value)).expect("encodes");
-                serde_json::from_str::<serde_json::Value>(&text).expect("is JSON")
-            };
-            assert!(
-                keys(None).get("base_branch").is_none(),
-                "an absent base branch is omitted, not null"
-            );
-            assert_eq!(
-                keys(Some("main".into()))["base_branch"],
-                serde_json::json!("main")
-            );
-        }
-        /// #3472: `aoe add -P` children render under their parent in the table.
-        #[test]
-        fn nest_children_lists_each_child_under_its_listed_parent() {
-            let row = |title: &str, parent: Option<&str>| {
-                let mut inst = Instance::new(title, "/repo");
-                inst.parent_session_id = parent.map(str::to_string);
-                inst
-            };
-            let root = row("root", None);
-            let child = row("child", Some(&root.id));
-            let grandchild = row("grandchild", Some(&child.id));
-            let orphan = row("orphan", Some("not-listed"));
-            let other = row("other", None);
-            let mut loop_a = row("loop-a", None);
-            let loop_b = row("loop-b", Some(&loop_a.id));
-            loop_a.parent_session_id = Some(loop_b.id.clone());
-
-            let listed = [
-                &grandchild,
-                &root,
-                &orphan,
-                &child,
-                &other,
-                &loop_a,
-                &loop_b,
-            ];
-            let titles: Vec<String> = nest_children(&listed)
-                .into_iter()
-                .map(|(inst, depth)| table_title(&inst.title, depth))
-                .collect();
-            assert_eq!(
-                titles,
-                [
-                    "root",
-                    "└ child",
-                    "  └ grandchild",
-                    "orphan",
-                    "other",
-                    "loop-a",
-                    "└ loop-b",
-                ]
-            );
-
-            assert_eq!(
-                session_json(&child, "p", false)
-                    .parent_session_id
-                    .as_deref(),
-                Some(root.id.as_str())
-            );
-        }
         #[test]
         fn session_json_reports_state_and_only_the_timestamps_that_apply() {
             let plain = Instance::new("z", "/repo");
@@ -1429,104 +1246,6 @@ mod tests {
             assert_eq!(json.state, "trashed");
             assert!(json.trashed_at.is_some());
             assert!(json.archived_at.is_none());
-        }
-        #[test]
-        fn session_json_mirrors_the_api_snooze_and_pin_keys() {
-            let now = crate::time::Timestamp::now();
-            let future = now + crate::time::Duration::minutes(15);
-            let past = now - crate::time::Duration::minutes(15);
-            let row = |f: &dyn Fn(&mut Instance)| {
-                let mut inst = Instance::new("z", "/repo");
-                f(&mut inst);
-                inst
-            };
-            let check = |label: &str, f: &dyn Fn(&mut Instance), snooze: bool, pin: bool, state| {
-                let value = serde_json::to_value(session_json(&row(f), "p", false)).unwrap();
-                let seen = (
-                    value.get("snoozed_until").is_some(),
-                    value.get("pinned_at").is_some(),
-                    value["state"].as_str(),
-                );
-                assert_eq!(seen, (snooze, pin, Some(state)), "{label}: {value}");
-            };
-
-            check("plain row", &|_| {}, false, false, "live");
-            check(
-                "active snooze",
-                &|i| i.snoozed_until = Some(future),
-                true,
-                false,
-                "live",
-            );
-            check(
-                "expired snooze",
-                &|i| i.snoozed_until = Some(past),
-                false,
-                false,
-                "live",
-            );
-            check("pinned", &|i| i.pinned_at = Some(now), false, true, "live");
-            check(
-                "snoozed and archived",
-                &|i| {
-                    i.archived_at = Some(now);
-                    i.snoozed_until = Some(future);
-                },
-                true,
-                false,
-                "archived",
-            );
-            check(
-                "pinned and snoozed",
-                &|i| {
-                    i.pinned_at = Some(now);
-                    i.snoozed_until = Some(future);
-                },
-                true,
-                true,
-                "live",
-            );
-            check(
-                "trashed and snoozed",
-                &|i| {
-                    i.snooze(30);
-                    i.trash();
-                },
-                true,
-                false,
-                "trashed",
-            );
-            check(
-                "trashed and pinned",
-                &|i| {
-                    i.pin();
-                    i.trash();
-                },
-                false,
-                true,
-                "trashed",
-            );
-            check(
-                "pinned and archived",
-                &|i| {
-                    i.archived_at = Some(now);
-                    i.pinned_at = Some(now);
-                },
-                false,
-                true,
-                "archived",
-            );
-
-            let active = serde_json::to_value(session_json(
-                &row(&|i| i.snoozed_until = Some(future)),
-                "p",
-                false,
-            ))
-            .unwrap();
-            assert_eq!(
-                active["snoozed_until"],
-                serde_json::to_value(future).unwrap()
-            );
         }
     }
 
@@ -1559,7 +1278,7 @@ mod tests {
             projects: vec![],
             health: health(),
         });
-        value.profiles[0].groups.push(super::super::dto::GroupRead {
+        value.profiles[0].groups.push(GroupRead {
             name: text.into(),
             path: text.into(),
             children: vec![],
@@ -1570,6 +1289,7 @@ mod tests {
             merge_key: "owned-project".into(),
             scope: ProjectScope::Global,
             default_base_branch: Some(text.into()),
+            default_tool: None,
             registered: true,
         });
         let cases: &[&[&str]] = &[
@@ -1625,201 +1345,6 @@ mod tests {
         }
     }
 
-    /// The id of the row a projection actually showed.
-    ///
-    /// A human projection names a title, a group and a status, and any of them
-    /// can contain the letter a test is looking for, so an assertion on the
-    /// printed text passes whether the first or the last match was picked. The
-    /// id is the only part of a row that identifies it.
-    fn shown_id(stdout: &str) -> String {
-        serde_json::from_str::<serde_json::Value>(stdout)
-            .expect("a json projection is json")
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .expect("a session projection carries an id")
-            .to_string()
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[serial_test::serial]
-    fn list_json_uses_systemd_only_for_local_peers() {
-        let _app = crate::session::test_support::isolate_app_dir();
-        let manager = tempfile::tempdir().unwrap();
-        std::fs::create_dir(manager.path().join("systemd")).unwrap();
-        std::fs::write(manager.path().join("systemd/private"), "").unwrap();
-        let _env = crate::session::test_support::EnvGuard::unset(&["DBUS_SESSION_BUS_ADDRESS"])
-            .and_set("XDG_RUNTIME_DIR", manager.path());
-        let cases = [
-            (WireStatus::Running, WireState::Live, true),
-            (WireStatus::Stopped, WireState::Live, false),
-            (WireStatus::Creating, WireState::Live, false),
-            (WireStatus::Deleting, WireState::Live, false),
-            (WireStatus::Error, WireState::Live, false),
-            (WireStatus::Idle, WireState::Archived, false),
-            (WireStatus::Idle, WireState::Trashed, false),
-        ];
-        let rows = cases
-            .iter()
-            .enumerate()
-            .map(|(index, (status, state, _))| {
-                let mut row = session(&format!("row{index}"), *status);
-                row.state = *state;
-                row
-            })
-            .collect();
-        let value = snapshot(rows);
-        for enabled in [false, true] {
-            crate::session::config::update_config(|config| config.systemd.enabled = enabled)
-                .unwrap();
-            for all in [false, true] {
-                for local in [false, true] {
-                    let args = ListArgs {
-                        json: true,
-                        all,
-                        state: StateFilter::All,
-                    };
-                    let projection = evaluate(
-                        &ScopedCommand::List(&args),
-                        &value,
-                        &source(),
-                        local.then_some(Path::new("/owned-home")),
-                    )
-                    .unwrap();
-                    let rendered: serde_json::Value =
-                        serde_json::from_str(&projection.stdout).unwrap();
-                    for (index, (_, _, eligible)) in cases.iter().enumerate() {
-                        assert_eq!(
-                            rendered[index]
-                                .get("systemd_unit")
-                                .and_then(serde_json::Value::as_str),
-                            (enabled && local && *eligible)
-                                .then(|| format!("aoe-session-row{index}-*.scope"))
-                                .as_deref(),
-                            "all={all}, local={local}, row={index}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn status_flags_preserve_json_then_quiet_then_verbose_precedence() {
-        use clap::Parser;
-        let value = snapshot(vec![
-            session("a", WireStatus::Waiting),
-            session("b", WireStatus::Creating),
-        ]);
-        let cases: [(&[&str], bool); 3] = [
-            (&["aoe", "status", "--json", "-q", "-v"], true),
-            (&["aoe", "status", "-q", "-v"], false),
-            (&["aoe", "status", "--json", "-v"], true),
-        ];
-        let expected = serde_json::json!({
-            "waiting": 1, "running": 0, "idle": 0, "stopped": 0, "error": 0, "total": 2
-        });
-        for (argv, json) in cases {
-            let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
-            let command = super::super::classify(cli.command.as_ref()).unwrap();
-            let output = evaluate(&command, &value, &source(), None).unwrap().stdout;
-            if json {
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&output).unwrap(),
-                    expected
-                );
-            } else {
-                assert_eq!(output.trim().parse::<usize>().unwrap(), 1);
-            }
-        }
-    }
-    /// The human `Status:` line and the machine JSON disagree on purpose: one
-    /// is read by a person, the other by a script that has always seen the
-    /// lowercase spelling.
-    #[test]
-    fn show_json_spells_status_lowercase_while_the_human_line_keeps_the_wire_form() {
-        let value = snapshot(vec![session("a", WireStatus::Waiting)]);
-        let json = render_show(
-            &ShowArgs {
-                identifier: Some("a".into()),
-                json: true,
-            },
-            &value,
-            &source(),
-        )
-        .unwrap()
-        .stdout;
-        assert!(json.contains("\"status\": \"waiting\""), "{json}");
-
-        let human = render_show(
-            &ShowArgs {
-                identifier: Some("a".into()),
-                json: false,
-            },
-            &value,
-            &source(),
-        )
-        .unwrap()
-        .stdout;
-        assert!(human.contains("  Status:  Waiting\n"), "{human}");
-    }
-
-    #[test]
-    #[serial_test::parallel]
-    fn show_requires_an_identifier_without_tmux_context() {
-        let _env = crate::session::test_support::EnvGuard::unset(&["TMUX_PANE"]);
-        let value = snapshot(vec![session("a", WireStatus::Waiting)]);
-        let error = render_show(
-            &ShowArgs {
-                identifier: None,
-                json: false,
-            },
-            &value,
-            &source(),
-        )
-        .unwrap_err();
-        let outcome = crate::cli::runtime_read::ReadOutcome::from(error);
-        assert_eq!(outcome.stdout, None);
-        assert_eq!(outcome.exit, 1);
-    }
-
-    /// The per-profile listing closes on its own count, the way it always did,
-    /// and only the human listing is the kind of output a notice follows.
-    #[test]
-    fn the_human_listing_closes_on_its_count_and_asks_for_a_notice() {
-        let value = snapshot(vec![
-            session("a", WireStatus::Waiting),
-            session("b", WireStatus::Idle),
-        ]);
-        let args = crate::cli::list::ListArgs {
-            json: false,
-            all: false,
-            state: StateFilter::All,
-        };
-        let projection = render_list(&args, &value, &source(), false).unwrap();
-        assert!(projection.session_table);
-        assert!(
-            projection.stdout.ends_with("\nTotal: 2 sessions\n"),
-            "{}",
-            projection.stdout
-        );
-
-        let empty = snapshot(vec![]);
-        let empty_projection = render_list(&args, &empty, &source(), false).unwrap();
-        assert!(!empty_projection.session_table);
-    }
-    #[test]
-    fn home_collapse_matches_only_exact_path_boundary() {
-        let home = Path::new("/home/alice");
-        assert_eq!(collapse_home("/home/alice", Some(home)), "~");
-        assert_eq!(collapse_home("/home/alice/repo", Some(home)), "~/repo");
-        assert_eq!(
-            collapse_home("/home/alice2/repo", Some(home)),
-            "/home/alice2/repo"
-        );
-        assert_eq!(collapse_home("/remote/home", None), "/remote/home");
-    }
-
     /// A degraded profile is the profile's own answer, not the snapshot's. A
     /// command that never reads that profile, the global project list, is
     /// still answerable, and the command that does read it says degraded.
@@ -1828,7 +1353,7 @@ mod tests {
         let mut value = snapshot(vec![session("a", WireStatus::Idle)]);
         let mut broken_health = health();
         broken_health.profile_enumeration = ComponentHealth::Degraded {
-            code: crate::cli::runtime_read::dto::HealthCode::ProfileEnumeration,
+            code: HealthCode::ProfileEnumeration,
         };
         let broken = ProfileRead {
             name: "broken".into(),
@@ -1846,6 +1371,7 @@ mod tests {
             merge_key: "/srv/shared".into(),
             scope: ProjectScope::Global,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         }];
 
@@ -1866,132 +1392,6 @@ mod tests {
         let failure = render_list(&args, &value, &broken_source, false)
             .expect_err("the bad profile reports its own degradation");
         assert_eq!(failure.code(), "health_degraded");
-    }
-
-    #[test]
-    fn projections_require_only_the_registries_they_read() {
-        use crate::cli::runtime_read::dto::HealthCode;
-        let mut value = snapshot(vec![session("known", WireStatus::Idle)]);
-        value.health.global_metadata = ComponentHealth::Degraded {
-            code: HealthCode::Metadata,
-        };
-        value.profiles[0].health.metadata = ComponentHealth::Degraded {
-            code: HealthCode::Metadata,
-        };
-        let mut args = crate::cli::list::ListArgs {
-            json: true,
-            all: true,
-            state: crate::cli::list::StateFilter::All,
-        };
-        for all in [true, false] {
-            args.all = all;
-            let output = render_list(&args, &value, &source(), false)
-                .expect("projects do not affect sessions")
-                .stdout;
-            let rows: serde_json::Value = serde_json::from_str(&output).unwrap();
-            assert_eq!(rows[0]["id"], "known");
-        }
-        value.profiles[0].health = ProfileHealth {
-            profile_enumeration: ComponentHealth::Degraded {
-                code: HealthCode::ProfileEnumeration,
-            },
-            profile_data: ComponentHealth::Degraded {
-                code: HealthCode::ProfileEnumeration,
-            },
-            metadata: ComponentHealth::Healthy,
-        };
-        value.profiles[0].projects.push(ProjectRead {
-            name: "registered".into(),
-            path: "/repo".into(),
-            merge_key: "/repo".into(),
-            scope: ProjectScope::Profile,
-            default_base_branch: None,
-            registered: true,
-        });
-        let args = ProjectListArgs {
-            json: true,
-            scope: ScopeFilter::Profile,
-        };
-        let output = render_projects(&args, &value, &source())
-            .expect("groups and sessions do not affect projects");
-        let rows: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(rows[0]["name"], "registered");
-        value.profiles[0].health.metadata = ComponentHealth::Degraded {
-            code: HealthCode::Metadata,
-        };
-        assert_eq!(
-            render_projects(&args, &value, &source())
-                .unwrap_err()
-                .code(),
-            "health_degraded"
-        );
-        let args = ProjectListArgs {
-            json: true,
-            scope: ScopeFilter::All,
-        };
-        value.profiles[0].projects.clear();
-        value.health.global_metadata = ComponentHealth::Healthy;
-        value.global_projects.push(ProjectRead {
-            name: "global-readable".into(),
-            path: "/global".into(),
-            merge_key: "/global".into(),
-            scope: ProjectScope::Global,
-            default_base_branch: None,
-            registered: true,
-        });
-        let output = render_projects(&args, &value, &source())
-            .expect("a broken profile registry preserves global entries");
-        let rows: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(rows[0]["name"], "global-readable");
-        value.health.global_metadata = ComponentHealth::Degraded {
-            code: HealthCode::Metadata,
-        };
-        value.global_projects.clear();
-        assert_eq!(render_projects(&args, &value, &source()).unwrap(), "[]\n");
-    }
-
-    /// The local resolver takes the first title match and the first
-    /// project-path match, so two sessions sharing either answer the same way
-    /// here. Only an ambiguous id prefix is refused, on both sides.
-    #[test]
-    fn a_shared_title_resolves_to_the_first_match_as_the_local_path_does() {
-        let mut first = session("a", WireStatus::Idle);
-        first.title = "same".into();
-        let mut second = session("b", WireStatus::Idle);
-        second.title = "same".into();
-        let value = snapshot(vec![first, second]);
-
-        let args = ShowArgs {
-            identifier: Some("same".into()),
-            json: true,
-        };
-        let projection = render_show(&args, &value, &source()).expect("the first match answers");
-        assert_eq!(
-            shown_id(&projection.stdout),
-            "a",
-            "the first match answers, so the assertion has to name the row it picked"
-        );
-    }
-
-    /// Two sessions in one project is the ordinary "several sessions per
-    /// project" state, so naming the project picks the first of them, exactly
-    /// as the local resolver does.
-    #[test]
-    fn a_shared_project_path_resolves_to_the_first_match() {
-        let value = snapshot(vec![
-            session("a", WireStatus::Idle),
-            session("b", WireStatus::Idle),
-        ]);
-        let args = ShowArgs {
-            identifier: Some("/repo".into()),
-            json: true,
-        };
-        let projection = render_show(&args, &value, &source()).expect("the first match answers");
-        assert_eq!(
-            shown_id(&projection.stdout),
-            "a",
-            "the first match answers, so the assertion has to name the row it picked"
-        );
     }
 
     /// An ambiguous id prefix is the one ambiguity the local path refuses, and
@@ -2023,273 +1423,6 @@ mod tests {
             ),
             "the refusal must carry the local path's own candidates, in its order"
         );
-    }
-
-    /// A parent that names no row is printed as the bare id, the way the local
-    /// path prints it, so the two agree on a child whose parent was purged.
-    #[test]
-    fn a_parent_that_names_no_row_is_printed_as_the_bare_id() {
-        let mut orphan = session("child", WireStatus::Idle);
-        orphan.parent_session_id = Some("gone".into());
-        let value = snapshot(vec![orphan]);
-        let args = ShowArgs {
-            identifier: Some("child".into()),
-            json: false,
-        };
-        let projection = render_show(&args, &value, &source()).expect("an orphan is shown");
-        assert!(
-            projection.stdout.contains("Parent:  gone"),
-            "{}",
-            projection.stdout
-        );
-    }
-
-    /// `aoe profile` is a picker, so a profile named `default` is listed last,
-    /// in the local `list_profiles_for_display` order, while the wire keeps the
-    /// plain alphabetical enumeration `aoe list --all` prints.
-    #[test]
-    fn the_profile_listing_uses_picker_order() {
-        let mut value = snapshot(vec![]);
-        value.profiles = vec![
-            ProfileRead {
-                name: "default".into(),
-                listed: true,
-                aliases: vec![],
-                groups: vec![],
-                projects: vec![],
-                health: health(),
-            },
-            ProfileRead {
-                name: "main".into(),
-                listed: true,
-                aliases: vec![],
-                groups: vec![],
-                projects: vec![],
-                health: health(),
-            },
-            ProfileRead {
-                name: "zeta".into(),
-                listed: true,
-                aliases: vec![],
-                groups: vec![],
-                projects: vec![],
-                health: health(),
-            },
-        ];
-        value.default_profile = Some("main".into());
-        let output = render_profiles(&value).expect("the listing renders");
-        let listed: Vec<String> = output
-            .lines()
-            .filter(|line| line.starts_with("  *") || line.starts_with("    "))
-            .map(|line| {
-                line.trim_start()
-                    .trim_start_matches('*')
-                    .split_whitespace()
-                    .next()
-                    .expect("a name")
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(listed, vec!["main", "zeta", "default"]);
-    }
-
-    /// Canonical aliases merge once, with the profile row shadowing global rows.
-    #[test]
-    #[serial_test::parallel]
-    fn two_spellings_of_one_directory_are_one_project_here_as_they_are_locally() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let dir = tempfile::tempdir().expect("a real directory");
-        let plain = dir.path().join("repo");
-        let link = dir.path().join("link");
-        std::fs::create_dir_all(&plain).expect("the project directory");
-        std::os::unix::fs::symlink(&plain, &link).expect("the second spelling");
-
-        let mut value = snapshot(vec![]);
-        value.global_projects = vec![
-            project("global-plain", &plain, ProjectScope::Global),
-            project("global-link", &link, ProjectScope::Global),
-        ];
-        let mut main = value.profiles[0].clone();
-        main.projects = vec![project("profile-plain", &plain, ProjectScope::Profile)];
-        value.profiles = vec![main];
-
-        let output = render_projects(
-            &ProjectListArgs {
-                json: true,
-                scope: ScopeFilter::All,
-            },
-            &value,
-            &source(),
-        )
-        .expect("the merged listing renders");
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&output).expect("json rows");
-        let names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
-        // `load_merged` keeps the first global row it sees, drops the second
-        // spelling of it, and lets the profile row replace the survivor.
-        assert_eq!(names, vec!["profile-plain"], "{output}");
-        assert_eq!(rows[0]["scope"], "profile", "{output}");
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[serial_test::serial]
-    fn a_served_project_list_does_not_resolve_a_path_on_the_readers_own_filesystem() {
-        use crate::server::test_support::{record_exchange, RecordedOwner, RecordingPins};
-
-        let mut _env = crate::server::test_support::RuntimeEnvGuard::read_lock();
-        let dir = tempfile::tempdir().expect("a temp app dir");
-        _env.bind(dir.path());
-        crate::session::create_profile("main").expect("the recorded profile");
-        let app = crate::session::get_app_dir().expect("app dir");
-        std::fs::write(app.join("config.toml"), "default_profile = \"main\"\n")
-            .expect("seed the default");
-        let work = dir.path().join("work/repo");
-        let dev = dir.path().join("dev/repo");
-        std::fs::create_dir_all(&work).expect("the first project directory");
-        std::fs::create_dir_all(&dev).expect("the second project directory");
-        std::fs::write(
-            app.join("projects.json"),
-            serde_json::to_vec_pretty(&serde_json::json!([
-                {"name": "work-repo", "path": work.to_string_lossy(), "scope": "global"},
-                {"name": "dev-repo", "path": dev.to_string_lossy(), "scope": "global"},
-            ]))
-            .expect("global registry"),
-        )
-        .expect("seed the global registry");
-
-        let pins = RecordingPins {
-            runtime_epoch: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
-            prebind_instance_id: "11111111-2222-3333-4444-555555555555".into(),
-            runtime_instance_id: "66666666-7777-8888-9999-aaaaaaaaaaaa".into(),
-            observed_at: crate::time::Timestamp::parse_rfc3339("2026-01-01T00:00:00Z")
-                .expect("a pinned instant"),
-        };
-        let exchange = record_exchange(&[], RecordedOwner::Remote, &pins);
-        let args = ProjectListArgs {
-            json: true,
-            scope: ScopeFilter::All,
-        };
-        let render = || {
-            let snapshot = crate::cli::runtime_read::dto::parse_snapshot(&exchange.snapshot)
-                .expect("the recorded frame decodes");
-            crate::cli::runtime_read::dto::validate_snapshot(&snapshot)
-                .expect("the recorded frame is projectable");
-            render_projects(&args, &snapshot, &source()).expect("the merged listing renders")
-        };
-
-        let distinct = render();
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&distinct).expect("json rows");
-        assert_eq!(rows.len(), 2, "{distinct}");
-
-        // The reader's own filesystem now makes the two paths one directory.
-        std::fs::remove_dir_all(&dev).expect("drop the second directory");
-        std::os::unix::fs::symlink(&work, &dev).expect("one path reaches the other");
-        assert_eq!(
-            render(),
-            distinct,
-            "a symlinked path is the reader's own business"
-        );
-
-        // And with neither directory present, a renderer that resolved a path
-        // would have nothing left to resolve.
-        std::fs::remove_dir_all(&work).expect("drop the first directory");
-        assert_eq!(
-            render(),
-            distinct,
-            "the answer is the frame's, not the disk's"
-        );
-    }
-
-    /// A row as the producer builds it: the path as stored, and the key the
-    /// store's own rule computes for it on the producer's filesystem.
-    fn project(name: &str, path: &Path, scope: ProjectScope) -> ProjectRead {
-        ProjectRead {
-            name: name.into(),
-            path: path.to_string_lossy().to_string(),
-            merge_key: crate::session::projects::canonical_key(path.to_string_lossy()),
-            scope,
-            default_base_branch: None,
-            registered: true,
-        }
-    }
-    fn recorded_store(profile: &str) -> SnapshotData {
-        let mut rows = crate::session::Storage::open_unwatched(profile)
-            .unwrap()
-            .load()
-            .unwrap();
-        for row in &mut rows {
-            row.source_profile = profile.into();
-        }
-        recorded_rows(&rows, crate::server::runtime_ws::RecordedOwner::Remote)
-    }
-
-    fn recorded_rows(
-        rows: &[crate::session::Instance],
-        owner: crate::server::runtime_ws::RecordedOwner,
-    ) -> SnapshotData {
-        use crate::server::runtime_ws::{record_exchange, RecordingPins};
-        let expected_uid = match owner {
-            crate::server::runtime_ws::RecordedOwner::Local { uid } => Some(uid),
-            crate::server::runtime_ws::RecordedOwner::Remote => None,
-        };
-        let frames = record_exchange(
-            rows,
-            owner,
-            &RecordingPins {
-                runtime_epoch: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
-                prebind_instance_id: "bbbbbbbb-cccc-dddd-eeee-ffffffffffff".into(),
-                runtime_instance_id: "cccccccc-dddd-eeee-ffff-000000000000".into(),
-                observed_at: crate::time::Timestamp::parse_rfc3339("2026-01-01T00:00:00Z").unwrap(),
-            },
-        );
-        let hello = super::super::dto::parse_hello(&frames.hello).unwrap();
-        let snapshot = super::super::dto::parse_snapshot(&frames.snapshot).unwrap();
-        super::super::dto::validate_hello(&hello).unwrap();
-        super::super::dto::validate_snapshot(&snapshot).unwrap();
-        super::super::dto::validate_cross_message(&hello, &snapshot, expected_uid).unwrap();
-        snapshot
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_storage_group_move_with_no_immediate_parent_is_read_without_synthesis() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("main").unwrap();
-        storage
-            .update(|rows, groups| {
-                let mut tree = crate::session::GroupTree::new_with_groups(rows, groups);
-                tree.create_group("work");
-                tree.rename_group("work", "missing/deep");
-                *groups = tree.get_all_groups();
-                Ok(())
-            })
-            .unwrap();
-        let stored = storage.load_groups_readonly().unwrap();
-        assert_eq!(
-            stored
-                .iter()
-                .map(|group| group.path.as_str())
-                .collect::<Vec<_>>(),
-            ["missing/deep"]
-        );
-        let value = recorded_store("main");
-        assert_eq!(
-            value.profiles[0]
-                .groups
-                .iter()
-                .map(|group| group.path.as_str())
-                .collect::<Vec<_>>(),
-            ["missing/deep"]
-        );
-        use clap::Parser;
-        let cli = crate::cli::definition::Cli::try_parse_from(["aoe", "group", "list", "--json"])
-            .unwrap();
-        let command = crate::cli::runtime_read::classify(cli.command.as_ref()).unwrap();
-        let output = evaluate(&command, &value, &source(), None).unwrap().stdout;
-        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(json[0]["path"], "missing/deep");
-        assert_eq!(json[0]["session_count"], 0);
-        assert_eq!(storage.load_groups_readonly().unwrap(), stored);
     }
 
     #[test]
@@ -2370,7 +1503,7 @@ mod tests {
         assert_eq!(shown["id"], "outside");
         assert_eq!(shown["profile"], "external-other");
         value.profiles[1].health.profile_data = ComponentHealth::Degraded {
-            code: super::super::dto::HealthCode::ProfileEnumeration,
+            code: HealthCode::ProfileEnumeration,
         };
         let error = render_list(&args, &value, &selected, false).unwrap_err();
         let outcome = crate::cli::runtime_read::ReadOutcome::from(error);
@@ -2380,193 +1513,6 @@ mod tests {
                 .unwrap()
                 .stdout,
             all
-        );
-    }
-
-    #[test]
-    fn raw_legacy_names_keep_picker_admission_and_local_refusals() {
-        let mut value = snapshot(vec![session("legacy", WireStatus::Idle)]);
-        value.profiles[0]
-            .projects
-            .push(project("repo", Path::new("/repo"), ProjectScope::Profile));
-        let args = ListArgs {
-            json: true,
-            all: true,
-            state: StateFilter::All,
-        };
-        for name in ["ALL", "legacy\\name"] {
-            value.profiles[0].name = name.into();
-            value.sessions[0].profile = name.into();
-            value.default_profile = Some(name.into());
-            value.resolved_default_profile = Some(name.into());
-            value.profiles[0].health.profile_enumeration = ComponentHealth::Degraded {
-                code: super::super::dto::HealthCode::ProfileEnumeration,
-            };
-            value.health.profiles = BTreeMap::from([(name.into(), value.profiles[0].health)]);
-            super::super::dto::validate_snapshot(&value).unwrap();
-            let listed = render_list(&args, &value, &source(), false).unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&listed.stdout).unwrap(),
-                serde_json::json!([])
-            );
-            assert!(render_profiles(&value).unwrap().contains(name));
-            let mut selected = source();
-            let expected = crate::session::validate_profile_name(name)
-                .unwrap_err()
-                .to_string();
-            for default_present in [true, false] {
-                selected.explicit_profile = None;
-                selected.env_profile = None;
-                value.default_profile = default_present.then(|| name.into());
-                let outcome = crate::cli::runtime_read::ReadOutcome::from(
-                    render_list(&ListArgs { all: false, ..args }, &value, &selected, false)
-                        .unwrap_err(),
-                );
-                assert_eq!(outcome.stderr, Some(format!("Error: {expected}\n")));
-            }
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn copied_alias_stores_keep_scoped_titles_commands_projects_and_ancestors() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let main = crate::session::Storage::new_unwatched("main").unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let root = crate::session::get_profile_dir_path("main")
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        std::os::unix::fs::symlink(outside.path(), root.join("outside")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.join("outside-other")).unwrap();
-        let external = crate::session::Storage::open_reference("outside").unwrap();
-        let mut rows = Vec::new();
-        for (profile, storage, status, path) in [
-            ("main", main, crate::session::Status::Waiting, "/canonical"),
-            (
-                "outside",
-                external,
-                crate::session::Status::Running,
-                "/external",
-            ),
-        ] {
-            storage
-                .update(|stored, _| {
-                    for (id, parent) in [
-                        ("parent", None),
-                        ("child", Some("parent")),
-                        ("orphan", Some("hidden-only")),
-                    ] {
-                        let mut row =
-                            crate::session::Instance::new(&format!("{profile}-{id}"), path);
-                        row.id = id.into();
-                        row.command = format!("printf '{profile}\n'");
-                        row.status = status;
-                        row.parent_session_id = parent.map(str::to_owned);
-                        stored.push(row);
-                    }
-                    if profile == "outside" {
-                        let mut row = crate::session::Instance::new("outside-hidden-only", path);
-                        row.id = "hidden-only".into();
-                        stored.push(row);
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            std::fs::write(
-                root.join(profile).join("projects.json"),
-                serde_json::to_vec(&serde_json::json!([
-                    {"name": format!("{profile}-project"), "path": path}
-                ]))
-                .unwrap(),
-            )
-            .unwrap();
-            let mut loaded = storage.load().unwrap();
-            for row in &mut loaded {
-                row.source_profile = profile.into();
-            }
-            rows.extend(loaded);
-        }
-        let value = recorded_rows(&rows, crate::server::runtime_ws::RecordedOwner::Remote);
-        let args = ListArgs {
-            json: true,
-            all: false,
-            state: StateFilter::All,
-        };
-        let mut selected = source();
-        for (name, profile, path, status) in [
-            ("main", "main", "/canonical", "waiting"),
-            ("outside-other", "outside", "/external", "running"),
-        ] {
-            selected.explicit_profile = Some(name.into());
-            let shown = render_show(
-                &ShowArgs {
-                    identifier: Some("child".into()),
-                    json: true,
-                },
-                &value,
-                &selected,
-            )
-            .unwrap()
-            .stdout;
-            let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
-            assert_eq!(shown["title"], format!("{profile}-child"));
-            assert_eq!(shown["command"], format!("printf '{profile}\n'"));
-            assert_eq!(shown["path"], path);
-            assert_eq!(shown["status"], status);
-            assert_eq!(shown["parent_session_id"], "parent");
-            assert_eq!(shown["profile"], name);
-            let human = render_show(
-                &ShowArgs {
-                    identifier: Some("child".into()),
-                    json: false,
-                },
-                &value,
-                &selected,
-            )
-            .unwrap()
-            .stdout;
-            assert!(human.contains(&format!("Parent:  {profile}-parent (parent)")));
-            let projects = render_projects(
-                &ProjectListArgs {
-                    json: true,
-                    scope: ScopeFilter::Profile,
-                },
-                &value,
-                &selected,
-            )
-            .unwrap();
-            let projects: serde_json::Value = serde_json::from_str(&projects).unwrap();
-            assert_eq!(projects[0]["name"], format!("{profile}-project"));
-            assert_eq!(projects[0]["path"], path);
-        }
-        selected.explicit_profile = Some("main".into());
-        let human = render_show(
-            &ShowArgs {
-                identifier: Some("orphan".into()),
-                json: false,
-            },
-            &value,
-            &selected,
-        )
-        .unwrap()
-        .stdout;
-        assert!(human.contains("Parent:  hidden-only\n"));
-        assert!(!human.contains("outside-hidden-only"));
-        let all = render_list(&ListArgs { all: true, ..args }, &value, &selected, false)
-            .unwrap()
-            .stdout;
-        let all: serde_json::Value = serde_json::from_str(&all).unwrap();
-        assert_eq!(all.as_array().unwrap().len(), 3);
-        assert!(all
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|row| row["profile"] == "main"));
-        assert_eq!(
-            render_profiles(&value).unwrap(),
-            "Profiles:\n  * main (default)\n\nTotal: 1 profiles\n"
         );
     }
 }

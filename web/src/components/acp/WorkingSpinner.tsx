@@ -126,7 +126,7 @@ export function WorkingSpinner({
           onClick={() => {
             void onForceEndTurn();
           }}
-          className="self-start h-8 text-xs not-italic px-2 py-1 rounded-md border border-surface-700 bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer"
+          className="self-start h-8 text-xs md:text-meta not-italic px-2 py-1 rounded-md border border-surface-700 bg-surface-800 text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer"
           title={forceButton.title}
         >
           {forceButton.text}

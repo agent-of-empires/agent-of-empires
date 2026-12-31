@@ -3,7 +3,7 @@
 
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 import { usePluginUiState } from "../hooks/usePluginUiState";
-import type { PluginPage, PluginUiEntry } from "./api";
+import { fetchPluginUiState, type PluginPage, type PluginUiEntry, type PluginUiState } from "./api";
 import { pluginAttentionSessionIds } from "./pluginUi";
 
 // Separate contexts so poll-driven flag and revision changes don't re-render every entry consumer.
@@ -12,10 +12,13 @@ const PluginUiAttentionContext = createContext<ReadonlySet<string>>(new Set());
 const PluginUiRefreshingContext = createContext(false);
 const PluginUiRevisionsContext = createContext<Record<string, Record<string, number>>>({});
 const PluginUiGenerationContext = createContext(0);
+const PluginUiRegistryRevisionContext = createContext(0);
+const PluginUiConfigRevisionContext = createContext(0);
 const PluginUiPokeContext = createContext<() => void>(() => {});
+const PluginUiReadContext = createContext<() => Promise<PluginUiState | null>>(() => fetchPluginUiState());
 const PluginUiPagesContext = createContext<PluginPage[] | null>(null);
 
-/** Every poll delivers fresh entries, so keep the previous set while its members are unchanged to spare dependents the recompute. */
+/** A change to any entry delivers fresh entries, so keep the previous set while its members are unchanged to spare dependents the recompute. */
 function useStableAttention(entries: PluginUiEntry[]): ReadonlySet<string> {
   const next = useMemo(() => pluginAttentionSessionIds(entries), [entries]);
   const [stable, setStable] = useState(next);
@@ -25,18 +28,25 @@ function useStableAttention(entries: PluginUiEntry[]): ReadonlySet<string> {
 }
 
 export function PluginUiProvider({ children }: { children: ReactNode }) {
-  const { entries, revisions, generation, pages, isRefreshing, poke } = usePluginUiState();
+  const { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke, read } =
+    usePluginUiState();
   const attention = useStableAttention(entries);
   return (
     <PluginUiEntriesContext.Provider value={entries}>
       <PluginUiAttentionContext.Provider value={attention}>
         <PluginUiRevisionsContext.Provider value={revisions}>
           <PluginUiGenerationContext.Provider value={generation}>
-            <PluginUiPokeContext.Provider value={poke}>
-              <PluginUiRefreshingContext.Provider value={isRefreshing}>
-                <PluginUiPagesContext.Provider value={pages}>{children}</PluginUiPagesContext.Provider>
-              </PluginUiRefreshingContext.Provider>
-            </PluginUiPokeContext.Provider>
+            <PluginUiRegistryRevisionContext.Provider value={registryRevision ?? 0}>
+              <PluginUiConfigRevisionContext.Provider value={configRevision ?? 0}>
+                <PluginUiPokeContext.Provider value={poke}>
+                  <PluginUiReadContext.Provider value={read}>
+                    <PluginUiRefreshingContext.Provider value={isRefreshing}>
+                      <PluginUiPagesContext.Provider value={pages}>{children}</PluginUiPagesContext.Provider>
+                    </PluginUiRefreshingContext.Provider>
+                  </PluginUiReadContext.Provider>
+                </PluginUiPokeContext.Provider>
+              </PluginUiConfigRevisionContext.Provider>
+            </PluginUiRegistryRevisionContext.Provider>
           </PluginUiGenerationContext.Provider>
         </PluginUiRevisionsContext.Provider>
       </PluginUiAttentionContext.Provider>
@@ -69,9 +79,24 @@ export function usePluginUiGeneration(): number {
   return useContext(PluginUiGenerationContext);
 }
 
+/** Changes when the active plugin registry changes, even when no UI entries change. */
+export function usePluginUiRegistryRevision(): number {
+  return useContext(PluginUiRegistryRevisionContext);
+}
+
+/** Changes when the effective configuration changes, even when no UI entries change. */
+export function usePluginUiConfigRevision(): number {
+  return useContext(PluginUiConfigRevisionContext);
+}
+
 /** Poll now and briefly boost the cadence so an action's result shows promptly. */
 export function usePluginUiPoke(): () => void {
   return useContext(PluginUiPokeContext);
+}
+
+/** Read the state for a plugin page and show it here too, so a count in the sidebar changes with the page. */
+export function usePluginUiRead(): () => Promise<PluginUiState | null> {
+  return useContext(PluginUiReadContext);
 }
 
 /** Pages active plugins declare, `null` before the first poll; keeps its identity across polls while unchanged. */

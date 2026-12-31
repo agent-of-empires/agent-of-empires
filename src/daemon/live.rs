@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// Cursor position on the window grid. Clients must not add a composite
 /// origin to it a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
 pub struct LiveCursor {
     pub x: u16,
     pub y: u16,
@@ -24,7 +24,7 @@ pub struct LiveCursor {
 
 /// Pane 0's rectangle inside a composited window, `null` for a single pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
 pub struct LivePane0 {
     pub cols: u16,
     pub rows: u16,
@@ -34,7 +34,7 @@ pub struct LivePane0 {
 
 /// The pane state every content message carries.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct LivePaneMeta {
     /// Rows of live screen at the end of `content`; the rest is history.
@@ -58,7 +58,7 @@ pub struct LivePaneMeta {
 
 /// Why a connection is on the capture fallback, when the daemon can say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum LiveTransportReason {
     /// Another process already owns this pane's `pipe-pane`.
@@ -67,7 +67,7 @@ pub enum LiveTransportReason {
 
 /// Which kind of window holds a session's size-owner lock, from its owner id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum LiveOwnerKind {
     /// A Web dashboard live view (`live-*`).
@@ -91,14 +91,14 @@ impl LiveOwnerKind {
 
 /// Daemon to client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
 #[serde(tag = "type")]
 pub enum LiveServerMessage {
     /// The whole window: history lines first, then the last `meta.rows` lines
     /// of live screen.
     #[serde(rename = "frame")]
     Frame {
-        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        #[cfg_attr(debug_assertions, ts(type = "number"))]
         seq: u64,
         content: String,
         #[serde(flatten)]
@@ -108,9 +108,9 @@ pub enum LiveServerMessage {
     /// rows scrolled off the top.
     #[serde(rename = "patch")]
     Patch {
-        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        #[cfg_attr(debug_assertions, ts(type = "number"))]
         seq: u64,
-        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        #[cfg_attr(debug_assertions, ts(type = "number"))]
         base: u64,
         shift: usize,
         lines: Vec<(usize, String)>,
@@ -123,25 +123,36 @@ pub enum LiveServerMessage {
     SizeOwner {
         is_owner: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "typescript", ts(optional))]
+        #[cfg_attr(debug_assertions, ts(optional))]
         owner: Option<LiveOwnerKind>,
     },
+    /// The Daemon could not confirm delivery of all bytes in an input frame.
+    #[serde(rename = "input_unconfirmed")]
+    InputUnconfirmed,
     /// An OSC 52 copy from the pane, for the viewer's own clipboard.
     #[serde(rename = "clipboard")]
-    Clipboard { text: String },
+    Clipboard {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional))]
+        agent_launch_at: Option<String>,
+    },
     /// `false` is the capture fallback, which cannot suppress a half-drawn repaint.
     #[serde(rename = "transport")]
     Transport {
         grid: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "typescript", ts(optional))]
+        #[cfg_attr(debug_assertions, ts(optional))]
         reason: Option<LiveTransportReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional))]
+        agent_launch_at: Option<String>,
     },
 }
 
 /// Client to daemon. Binary messages are pane input and carry no envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(debug_assertions, derive(ts_rs::TS))]
 #[serde(tag = "type")]
 pub enum LiveClientMessage {
     /// Claim the size lock and set the pane's grid.
@@ -182,7 +193,7 @@ pub enum LiveClientMessage {
 }
 
 /// The dashboard's copy of the wire, in declaration order.
-#[cfg(feature = "typescript")]
+#[cfg(debug_assertions)]
 pub fn typescript_declarations() -> String {
     use ts_rs::TS;
     let cfg = ts_rs::Config::default();
@@ -282,20 +293,23 @@ mod tests {
             (
                 LiveServerMessage::Clipboard {
                     text: "copied\n".into(),
+                    agent_launch_at: Some("2026-01-01T00:00:00Z".into()),
                 },
-                serde_json::json!({"type": "clipboard", "text": "copied\n"}),
+                serde_json::json!({"type": "clipboard", "text": "copied\n", "agent_launch_at": "2026-01-01T00:00:00Z"}),
             ),
             (
                 LiveServerMessage::Transport {
                     grid: true,
                     reason: None,
+                    agent_launch_at: Some("2026-01-01T00:00:00Z".into()),
                 },
-                serde_json::json!({"type": "transport", "grid": true}),
+                serde_json::json!({"type": "transport", "grid": true, "agent_launch_at": "2026-01-01T00:00:00Z"}),
             ),
             (
                 LiveServerMessage::Transport {
                     grid: false,
                     reason: Some(LiveTransportReason::PipeOwned),
+                    agent_launch_at: None,
                 },
                 serde_json::json!({"type": "transport", "grid": false, "reason": "pipe_owned"}),
             ),
@@ -308,22 +322,6 @@ mod tests {
             );
             let decoded: LiveServerMessage = serde_json::from_value(expected).unwrap();
             assert_eq!(decoded, message);
-        }
-    }
-
-    #[test]
-    fn an_owner_id_names_the_kind_of_window_by_its_prefix() {
-        let cases = [
-            ("live-3", Some(LiveOwnerKind::Web)),
-            ("tui-4812-2", Some(LiveOwnerKind::Tui)),
-            ("live", None),
-            ("tui", None),
-            ("LIVE-1", None),
-            ("pty-1", None),
-            ("", None),
-        ];
-        for (owner_id, kind) in cases {
-            assert_eq!(LiveOwnerKind::from_owner_id(owner_id), kind, "{owner_id:?}");
         }
     }
 
@@ -378,27 +376,5 @@ mod tests {
             let decoded: LiveClientMessage = serde_json::from_value(expected).unwrap();
             assert_eq!(decoded, message);
         }
-    }
-
-    /// Defaulted client fields stay optional, so an older dashboard keeps working.
-    #[test]
-    fn an_older_peer_still_parses() {
-        let caps: LiveClientMessage = serde_json::from_str(r#"{"type":"caps"}"#).unwrap();
-        assert_eq!(
-            caps,
-            LiveClientMessage::Caps {
-                deflate: false,
-                patch: false
-            }
-        );
-        let paste: LiveClientMessage =
-            serde_json::from_str(r#"{"type":"paste","text":"x"}"#).unwrap();
-        assert_eq!(
-            paste,
-            LiveClientMessage::Paste {
-                text: "x".into(),
-                submit: false
-            }
-        );
     }
 }

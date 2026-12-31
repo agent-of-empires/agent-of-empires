@@ -1,0 +1,121 @@
+// @vitest-environment jsdom
+// Settings › New Sessions › Worktrees: the worktree path with its live preview.
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { SettingsView } from "../SettingsView";
+import * as api from "../../lib/api";
+import { resetSettingsStore } from "../../lib/settingsStore";
+
+const PROFILES = [{ name: "main", is_default: true }];
+
+const row = (section: string, field: string, label: string, widget: Record<string, unknown>, extra = {}) => ({
+  section,
+  field,
+  label,
+  widget,
+  category: section,
+  description: "",
+  web_write: { policy: "allow" },
+  profile_overridable: true,
+  validation: { rule: "none" },
+  advanced: false,
+  ...extra,
+});
+const here = { web_tab: "worktrees" };
+const advanced = { advanced: true };
+const toggle = { kind: "toggle" };
+
+// The real shapes, as GET /api/settings/schema serves them.
+const SCHEMA = [
+  row("worktree", "enabled", "Use a worktree for new Sessions", toggle),
+  row(
+    "worktree",
+    "path_template",
+    "Where worktrees go",
+    { kind: "text" },
+    {
+      summary: "{repo-name} and {branch} are filled in. Relative paths start from the repository.",
+    },
+  ),
+  row("worktree", "bare_repo_path_template", "Where worktrees go for a bare repository", { kind: "text" }, advanced),
+  row("worktree", "auto_cleanup", "Remove the worktree with the Session", toggle),
+  row("worktree", "delete_branch_on_cleanup", "Delete the branch too", toggle, advanced),
+  row("worktree", "workspace_path_template", "Where multi-repo workspaces go", { kind: "text" }, advanced),
+  row("worktree", "workspace_by_default", "Always use a workspace folder", toggle, advanced),
+  row("worktree", "init_submodules", "Set up submodules", toggle, advanced),
+  row("worktree", "default_base_branch", "Base branch for new worktrees", { kind: "optional_text" }, advanced),
+  row("session", "smart_rename", "Smart Session Rename", toggle),
+  row("session", "pre_trust_agent_folders", 'Skip the Agent\'s "trust this folder?" prompt', toggle, here),
+  row("session", "tie_workdir_to_name", "Name the worktree folder after the Session title", toggle, here),
+];
+
+vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
+  fetchSuggestions: vi.fn(() => Promise.resolve(null)),
+  fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
+  fetchPlugins: vi.fn(() => Promise.resolve(null)),
+  fetchSettings: vi.fn(),
+  getSettingsSchema: vi.fn(() => Promise.resolve(SCHEMA)),
+  updateSettings: vi.fn(() => Promise.resolve("committed" as const)),
+  updateProfileSettings: vi.fn(() => Promise.resolve("committed" as const)),
+  setDefaultProfile: vi.fn(() => Promise.resolve(true)),
+  fetchAgents: vi.fn(() => Promise.resolve([])),
+  fetchAcpOptionCatalog: vi.fn(() => Promise.resolve({ version: 1, agents: {} })),
+}));
+
+beforeEach(() => {
+  resetSettingsStore();
+  vi.clearAllMocks();
+  vi.mocked(api.fetchSettings).mockResolvedValue({
+    worktree: {
+      enabled: true,
+      path_template: "../{repo-name}-worktrees/{branch}",
+      auto_cleanup: true,
+      bare_repo_path_template: "./{branch}",
+      delete_branch_on_cleanup: false,
+      workspace_path_template: "../{repo-name}-workspaces/{branch}",
+      workspace_by_default: false,
+      init_submodules: true,
+      default_base_branch: null,
+    },
+    session: { smart_rename: true, pre_trust_agent_folders: false, tie_workdir_to_name: true },
+  } as never);
+});
+
+function renderTab(tab: string) {
+  return render(<SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
+}
+const pathInput = () => screen.getByRole("textbox", { name: "Where worktrees go" }) as HTMLInputElement;
+// Found from the row, not from the input, so the check below proves the input points at it.
+const preview = () => document.querySelector('[data-settings-field="worktree.path_template"] [id$="-note"]')!;
+
+describe("Worktrees", () => {
+  it("previews where a worktree lands, follows typing before a save, and describes the field", async () => {
+    renderTab("worktrees");
+    await screen.findByText("Where worktrees go");
+    const input = pathInput();
+    expect(preview().textContent).toBe("For my-app on fix-login → ../my-app-worktrees/fix-login");
+    expect(input.getAttribute("aria-describedby")!.split(" ")).toContain(preview().id);
+
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "~/wt/{branch}" } });
+    expect(preview().textContent).toBe("For my-app on fix-login → ~/wt/fix-login");
+    fireEvent.change(input, { target: { value: "~/wt/{repo-name}/{branch}-{session-id}/$HOME" } });
+    expect(preview().textContent).toBe(
+      "For my-app on fix-login in Session 1a2b3c4d → ~/wt/my-app/fix-login-1a2b3c4d/$HOME",
+    );
+
+    fireEvent.blur(input);
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith(
+        { worktree: { path_template: "~/wt/{repo-name}/{branch}-{session-id}/$HOME" } },
+        "main",
+      ),
+    );
+    // Saves go out in order, so one made while typing would have been sent before this one.
+    expect(api.updateSettings).toHaveBeenCalledTimes(1);
+  });
+});

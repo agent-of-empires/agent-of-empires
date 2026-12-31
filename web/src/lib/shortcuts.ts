@@ -1,4 +1,4 @@
-// Single source of truth for keyboard shortcuts (keydown handler, help overlay, tour hints). `chord` is display; `trigger` is matching, which differs for layout quirks.
+// Single source of truth for keyboard shortcuts (keydown handler, help overlay). `chord` is display; `trigger` is matching, which differs for layout quirks.
 
 export const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
 
@@ -6,8 +6,6 @@ export interface ShortcutActions {
   onNew: () => void;
   /** Focus the active session row in the sidebar. */
   onFocusSidebar: () => void;
-  /** Select the next session that needs attention, in sidebar order. */
-  onJumpToAttention: () => void;
   /** Opens the wizard on the Review step for a scratch session. */
   onNewScratch: () => void;
   onDiff: () => void;
@@ -30,7 +28,6 @@ export type ShortcutId =
   | "terminalSwitcher"
   | "new"
   | "newScratch"
-  | "jumpAttention"
   | "diff"
   | "settings"
   | "escape"
@@ -199,18 +196,6 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     },
   },
   {
-    id: "jumpAttention",
-    action: "onJumpToAttention",
-    description: "Jump to next session needing attention",
-    chord: { base: "a" },
-    trigger: {
-      scope: "textless",
-      key: "a",
-      preventDefault: true,
-      stopPropagation: false,
-    },
-  },
-  {
     id: "diff",
     action: "onDiff",
     description: "Toggle diff pane",
@@ -285,13 +270,6 @@ export function formatShortcut(
 
 export function formatHelpShortcut(chord: ShortcutChord, mac: boolean): string {
   return formatShortcut(chord, { mac, separator: "" });
-}
-
-/** Both platforms, e.g. "⌘K / Ctrl+K"; modifier-less chords render once. */
-export function formatTourShortcut(chord: ShortcutChord): string {
-  const macForm = formatShortcut(chord, { mac: true });
-  const otherForm = formatShortcut(chord, { mac: false, separator: "+" });
-  return macForm === otherForm ? macForm : `${macForm} / ${otherForm}`;
 }
 
 export type ShortcutKeyEvent = Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;

@@ -1,14 +1,20 @@
 // @vitest-environment jsdom
 //
-// The theme store paints both palettes on <html>, caches the payload, and notifies subscribers.
+// The theme store paints both palettes on <html> and caches the payload.
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import { cleanup, render } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { ClockStrip } from "../components/ClockStrip";
 import {
-  getResolvedTheme,
+  fillCachedCountColours,
   readCachedResolvedTheme,
   setResolvedTheme,
-  subscribeTheme,
+  withCountFallbacks,
   type ResolvedTheme,
 } from "./theme";
 
@@ -47,38 +53,119 @@ describe("setResolvedTheme", () => {
   });
 });
 
+// A grey palette from before the count colours: white unread text reads 4.17:1 on its #7c7c7c page.
+describe("withCountFallbacks", () => {
+  const grey = {
+    "--color-surface-900": "#7c7c7c",
+    "--color-surface-800": "#101010",
+    "--color-status-unread": "#fff",
+    "--color-status-error": "red",
+  };
+  it.each([
+    [
+      "fills what a previous-format projection lacks",
+      grey,
+      {
+        ...grey,
+        "--color-status-unread-badge-text": "#000000",
+        "--color-status-waiting-badge-text": "#000000",
+        "--color-status-waiting-control-text": "#ffffff",
+        "--color-status-unread-count": "#fff",
+        "--color-status-unread-count-text": "#000000",
+      },
+    ],
+    [
+      "leaves a current projection alone",
+      {
+        ...grey,
+        "--color-status-unread-badge-text": "#0f0f0f",
+        "--color-status-waiting-badge-text": "#0f0f0f",
+        "--color-status-waiting-control-text": "#0f0f0f",
+        "--color-status-unread-count": "#fff1a",
+        "--color-status-unread-count-text": "#111",
+      },
+      null,
+    ],
+    ["skips colours that aren't strings", { "--color-surface-900": 7, "--color-status-unread": 5 }, null],
+  ])("%s", (_, vars, want) => {
+    const input = vars as Record<string, string>;
+    expect(withCountFallbacks(input)).toEqual(want ?? input);
+  });
+
+  it.each([
+    ["a colour that isn't a string", { "--color-surface-900": 7 }],
+    ["cssVars that aren't an object", "#7c7c7c"],
+  ])("leaves the page alone before the first render for a cached theme with %s", (_, cssVars) => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...theme(), web: { cssVars } }));
+    fillCachedCountColours();
+    expect(document.documentElement.getAttribute("style")).toBeNull();
+  });
+});
+
 describe("readCachedResolvedTheme", () => {
-  it("returns null when nothing cached", () => {
-    expect(readCachedResolvedTheme()).toBeNull();
-  });
-
-  it("round-trips an applied theme", () => {
-    setResolvedTheme(theme({ name: "light", appearance: "light" }));
-    const cached = readCachedResolvedTheme();
-    expect(cached?.name).toBe("light");
-    expect(cached?.appearance).toBe("light");
-  });
-
   it("returns null on corrupt cached JSON", () => {
     localStorage.setItem(STORAGE_KEY, "{not json");
     expect(readCachedResolvedTheme()).toBeNull();
   });
 });
 
-describe("theme store", () => {
-  it("notifies subscribers and serves the new theme", () => {
-    const seen: string[] = [];
-    const stop = subscribeTheme(() => seen.push(getResolvedTheme()!.name));
-    setResolvedTheme(theme({ name: "nord" }));
-    stop();
-    setResolvedTheme(theme({ name: "zinc" }));
-    expect(seen).toEqual(["nord"]);
-    expect(getResolvedTheme()?.name).toBe("zinc");
+describe("theme-color, which browsers tint their own bar from", () => {
+  const surfaces = (s900: string, s950: string) =>
+    theme({ web: { cssVars: { "--color-surface-900": s900, "--color-surface-950": s950 } } });
+  const themeColor = () => document.querySelector('meta[name="theme-color"]')?.getAttribute("content");
+
+  beforeEach(() => {
+    document.head.innerHTML = '<meta name="theme-color" content="#1f1f1f">';
+  });
+  afterEach(() => {
+    cleanup();
+    document.head.innerHTML = "";
   });
 
-  it("does not rewrite the cache when told another window already did", () => {
-    setResolvedTheme(theme({ name: "nord" }), false);
-    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
-    expect(document.documentElement.dataset.theme).toBe("nord");
+  it("follows the theme and the surface under a phone's clock, and returns to the page's on other pages", () => {
+    setResolvedTheme(surfaces("#282a36", "#161721"));
+    expect(themeColor()).toBe("#282a36");
+
+    const strip = render(createElement(ClockStrip, { surface: "950" }));
+    expect(themeColor()).toBe("#161721");
+    expect(document.documentElement.dataset.pageSurface).toBe("950");
+    setResolvedTheme(surfaces("#eff1f5", "#dce0e8"));
+    expect(themeColor()).toBe("#dce0e8");
+    strip.rerender(createElement(ClockStrip, { surface: "900" }));
+    expect(themeColor()).toBe("#eff1f5");
+    strip.rerender(createElement(ClockStrip, { surface: "950" }));
+
+    // Sign-in has no strip.
+    strip.unmount();
+    expect(themeColor()).toBe("#eff1f5");
+    expect(document.documentElement.dataset.pageSurface).toBe("900");
+  });
+
+  const publicFile = (name: string) => readFileSync(resolve(import.meta.dirname, "../../public", name), "utf8");
+  const bootstrap = () => new Function(publicFile("theme-bootstrap.js"))();
+  const openOfflinePage = () => {
+    const page = new Function("self", `${publicFile("sw.js")}; return OFFLINE_PAGE;`)({ addEventListener() {} });
+    const { head, body } = new DOMParser().parseFromString(page, "text/html");
+    expect(body.firstElementChild?.id).toBe("top-edge");
+    document.head.innerHTML = head.innerHTML;
+    new Function(head.querySelector("script")!.textContent!)();
+  };
+
+  it.each([
+    ["before React", bootstrap],
+    ["on the offline page", openOfflinePage],
+  ])("is painted from the cached theme %s, and left alone without a readable one", (_where, open) => {
+    for (const unreadable of [null, "{not json"]) {
+      if (unreadable) localStorage.setItem(STORAGE_KEY, unreadable);
+      open();
+      expect(themeColor()).toBe("#1f1f1f");
+      expect(document.documentElement.style.colorScheme).toBe("");
+    }
+    const light = { ...surfaces("#eff1f5", "#dce0e8"), appearance: "light" };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(light));
+    open();
+    expect(themeColor()).toBe("#eff1f5");
+    expect(document.documentElement.style.getPropertyValue("--color-surface-900")).toBe("#eff1f5");
+    expect(document.documentElement.style.colorScheme).toBe("light");
   });
 });

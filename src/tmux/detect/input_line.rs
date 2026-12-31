@@ -17,6 +17,19 @@ pub enum InputLine {
     Unknown,
 }
 
+/// What waiting for the input line to clear ended as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputLineWait<B> {
+    /// The box is clear, or the agent has no input-line rule to read it with.
+    Cleared,
+    /// A person's draft stayed in the box for the whole budget.
+    Busy,
+    /// The caller recognized this blocker on the same read that would have cleared the box.
+    Blocked(B),
+    /// The pane could not be read, so a caller looking for a blocker saw nothing at all.
+    Unreadable,
+}
+
 impl InputLine {
     pub const BUSY_MESSAGE: &'static str =
         "The agent's input box holds text someone typed and has not sent, so nothing was typed. \
@@ -29,12 +42,14 @@ enum Cell {
     Faint,
     Typed,
     Coloured,
+    Reverse,
 }
 
 #[derive(Default)]
 struct Style {
     faint: bool,
     coloured: bool,
+    reverse: bool,
 }
 
 impl Style {
@@ -45,7 +60,9 @@ impl Style {
             match code.parse::<u16>().unwrap_or(0) {
                 0 => *self = Self::default(),
                 2 => self.faint = true,
+                7 => self.reverse = true,
                 22 => self.faint = false,
+                27 => self.reverse = false,
                 39 => self.coloured = false,
                 30..=37 | 90..=97 => self.coloured = true,
                 extended @ (38 | 48 | 58) => {
@@ -74,6 +91,8 @@ impl Style {
             Cell::Faint
         } else if self.coloured {
             Cell::Coloured
+        } else if self.reverse {
+            Cell::Reverse
         } else {
             Cell::Typed
         }
@@ -145,16 +164,21 @@ pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
         return InputLine::Unknown;
     };
     let glyph = text[..glyph.end()].chars().count();
-    let cells = cells[glyph..]
+    let mut cells = cells[glyph..]
         .iter()
-        .chain(lines[top + 2..bottom].iter().flat_map(|(_, c)| c));
+        .chain(lines[top + 2..bottom].iter().flat_map(|(_, c)| c))
+        .filter(|cell| **cell != Cell::Blank)
+        .peekable();
     let mut coloured = false;
-    for cell in cells {
+    let mut first = true;
+    while let Some(cell) = cells.next() {
         match cell {
-            Cell::Typed => return InputLine::Draft,
+            Cell::Reverse if first && matches!(cells.peek(), Some(Cell::Faint)) => {}
+            Cell::Typed | Cell::Reverse => return InputLine::Draft,
             Cell::Coloured => coloured = true,
             Cell::Blank | Cell::Faint => {}
         }
+        first = false;
     }
     if coloured {
         InputLine::Unknown
@@ -167,7 +191,7 @@ pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
 mod tests {
     use super::*;
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/input-line");
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/input-line");
 
     #[test]
     fn claude_input_line_reads_typed_text_and_skips_its_ghost() {
@@ -217,6 +241,34 @@ mod tests {
                 format!("{RULE}\n❯\u{a0}keep this\n  ❯\u{a0}\n{RULE}"),
                 InputLine::Draft,
             ),
+            (
+                format!("{RULE}\n\x1b[39m❯\u{a0}\x1b[7mL\x1b[0;2mist files\x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n\x1b[39m❯\u{a0}\x1b[7mL\x1b[27;2mist files\x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[2;7mL\x1b[27mist files\x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[7m \x1b[0m\n{RULE}"),
+                InputLine::Empty,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[7mL\x1b[0mist\n{RULE}"),
+                InputLine::Draft,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[7mL\x1b[0m\n{RULE}"),
+                InputLine::Draft,
+            ),
+            (
+                format!("{RULE}\n❯\u{a0}\x1b[2mgho\x1b[22;7mst\x1b[0m\n{RULE}"),
+                InputLine::Draft,
+            ),
             // Not the layout the rules expect: fail open.
             (
                 format!("{RULE}\n❯ typed, no bottom rule"),
@@ -239,6 +291,26 @@ mod tests {
             crate::tmux::detect::input_line("codex", &format!("{RULE}\n❯ typed\n{RULE}")),
             InputLine::Unknown,
             "an agent without an input_line table"
+        );
+    }
+
+    #[test]
+    fn antigravity_input_line_reads_empty_and_draft_composers() {
+        let agy = |capture: &str| crate::tmux::detect::input_line("antigravity", capture);
+        let top = "\x1b[90m────────";
+        let bottom =
+            "\x1b[90m────────\x1b[2m\x1b[39m ctx \x1b[0m\x1b[33m73%\x1b[2m\x1b[39m \x1b[0m\x1b[90m──";
+        for (body, want) in [
+            ("\x1b[94m>\x1b[39m", InputLine::Empty),
+            ("\x1b[94m>\x1b[39m ", InputLine::Empty),
+            ("\x1b[94m>\x1b[39m fix status", InputLine::Draft),
+        ] {
+            let capture = format!("{top}\n{body}\n{bottom}\n? for shortcuts");
+            assert_eq!(agy(&capture), want, "{body:?}");
+        }
+        assert_eq!(
+            agy("Do you trust the contents?\n\x1b[94m> Yes, I trust this folder\x1b[39m"),
+            InputLine::Unknown
         );
     }
 }

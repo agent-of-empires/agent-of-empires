@@ -1,5 +1,5 @@
 import { Spinner } from "./SandboxImageBanner";
-import { useSandboxImage } from "../hooks/useSandboxImage";
+import { sandboxNoticeRef, useSandboxImage } from "../hooks/useSandboxImage";
 
 /**
  * The running sandbox image pull while its banner is off screen: hidden with ×, or covered by a higher
@@ -15,12 +15,13 @@ export function SandboxPullChip() {
   const what = counted ? `Downloading sandbox image, ${done} of ${known} layers` : "Downloading sandbox image";
   return (
     <button
+      ref={sandboxNoticeRef}
       type="button"
       onClick={canShow ? running.onShow : undefined}
       aria-disabled={!canShow}
       aria-label={canShow ? `${what}. Show details` : what}
       data-testid="sandbox-pull-chip"
-      className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-surface-700 font-mono text-xs text-text-secondary ${
+      className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-surface-700 font-mono text-xs md:text-meta text-text-secondary ${
         canShow ? "cursor-pointer hover:text-text-primary hover:bg-surface-700/50" : "cursor-default"
       }`}
     >

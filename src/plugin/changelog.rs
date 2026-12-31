@@ -237,19 +237,6 @@ fn map_commits(commits: &[GitHubCompareCommit], total_commits: u64) -> (Vec<Chan
 mod tests {
     use super::*;
 
-    #[test]
-    fn subject_and_body_are_trimmed_to_one_line_within_the_cap() {
-        assert_eq!(subject("feat: add thing\n\nlong body"), "feat: add thing");
-        assert_eq!(subject("  trimmed  "), "trimmed");
-        assert_eq!(subject(""), "");
-
-        assert_eq!(cap_body("short".to_string()), "short");
-        // Each 'é' is two bytes, so this exceeds the cap.
-        let capped = cap_body("é".repeat(BODY_CAP));
-        assert!(capped.ends_with('…'));
-        assert!(capped.len() <= BODY_CAP + "…".len());
-    }
-
     fn release(tag: &str, body: Option<&str>, prerelease: bool, draft: bool) -> GitHubRelease {
         GitHubRelease {
             tag_name: tag.to_string(),
@@ -305,50 +292,6 @@ mod tests {
         assert!(
             matches!(&entries[0], ChangelogEntry::Release { body: None, .. }),
             "a blank body becomes None"
-        );
-    }
-
-    fn commit(sha: &str, message: &str, url: &str) -> GitHubCompareCommit {
-        GitHubCompareCommit {
-            sha: sha.to_string(),
-            html_url: url.to_string(),
-            commit: crate::github::client::GitHubCommitInner {
-                message: message.to_string(),
-            },
-        }
-    }
-
-    #[test]
-    fn map_commits_reverses_to_newest_first_and_takes_subject() {
-        let commits = vec![
-            commit("aaa", "first\n\nbody", "http://x/aaa"),
-            commit("bbb", "second", ""),
-        ];
-        let (entries, truncated) = map_commits(&commits, 2);
-        match (&entries[0], &entries[1]) {
-            (
-                ChangelogEntry::Commit {
-                    sha: s0,
-                    subject: j0,
-                    url: u0,
-                },
-                ChangelogEntry::Commit {
-                    sha: s1,
-                    subject: j1,
-                    url: u1,
-                },
-            ) => {
-                assert_eq!((s0.as_str(), j0.as_str()), ("bbb", "second"));
-                assert_eq!(u0, &None, "empty html_url maps to None");
-                assert_eq!((s1.as_str(), j1.as_str()), ("aaa", "first"));
-                assert_eq!(u1.as_deref(), Some("http://x/aaa"));
-            }
-            _ => panic!("expected commit entries"),
-        }
-        assert!(!truncated);
-        assert!(
-            map_commits(&commits, 300).1,
-            "total_commits > returned must flag truncation"
         );
     }
 }

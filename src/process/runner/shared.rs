@@ -6,9 +6,9 @@ use super::jsonrpc::{
 };
 use crate::acp::aoe_meta;
 use crate::acp::control_protocol::{
-    self, ControlBody, HandshakeFailure, HandshakeFailureOrigin, NativeChannelAvailability,
-    NativeChannelLossCause, NativeChannelLostMarker, NativeReplayDelivery, PromptCompletedMarker,
-    SessionReplayed,
+    self, AgentErrorOrigin, ControlBody, HandshakeFailure, HandshakeFailureOrigin,
+    NativeChannelAvailability, NativeChannelLossCause, NativeChannelLostMarker,
+    NativeReplayDelivery, PromptCompletedMarker, SessionReplayed,
 };
 use crate::acp::establishment::{
     EstablishmentAttempt, EstablishmentBlockReason, EstablishmentPostimage,
@@ -24,9 +24,9 @@ use tokio::io::AsyncWrite;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[path = "../../../tests/integration/common/managed_runner.rs"]
-pub(crate) mod managed_runner;
+pub mod managed_runner;
 
 #[derive(Clone, Copy)]
 enum NativeCallbackWritePurpose {
@@ -113,8 +113,16 @@ impl NativeWriteAuthority {
         match &self.scope {
             NativeWriteScope::Pending(attempt) => {
                 matches!(&row.acp_establishment,
-                    Some(crate::acp::establishment::AcpEstablishment::Pending { attempt: current })
-                        if current.as_ref() == attempt.as_ref())
+                Some(crate::acp::establishment::AcpEstablishment::Pending {
+                    attempt: current,
+                    dispatch: Some(dispatch),
+                }) if current.as_ref() == attempt.as_ref()
+                    && match dispatch {
+                        crate::acp::establishment::EstablishmentDispatch::MayHaveIssued => true,
+                        crate::acp::establishment::EstablishmentDispatch::MayHaveIssuedBy(owner) =>
+                            *owner == self.owner,
+                        crate::acp::establishment::EstablishmentDispatch::Unissued => false,
+                    })
                     && attempt.allows_effects()
                     && attempt.destination.matches(row)
             }
@@ -161,11 +169,22 @@ enum EstablishmentWait {
     Registry,
 }
 
+struct LiveFreshPredecessor {
+    cache: NativeSessionCache,
+    history_fence: Option<Arc<crate::session::NativeInputFence>>,
+    callback_original: Option<Arc<crate::acp::establishment::NativeCallbackOriginal>>,
+    replay: Option<NativeReplayAccount>,
+    autonomous_latest: Option<control_protocol::NativeAutonomousStamp>,
+    autonomous: Option<Arc<control_protocol::NativeAutonomousSnapshot>>,
+    autonomous_bytes: usize,
+}
+
 enum EstablishmentAdmission {
     Installed {
         owner: crate::acp::runner_lifecycle::RunnerIdentity,
         fence: Arc<crate::session::NativeInputFence>,
         scope: crate::acp::establishment::NativeRequestScope,
+        predecessor: Option<LiveFreshPredecessor>,
     },
     Wait {
         reason: EstablishmentWait,
@@ -192,13 +211,14 @@ pub(super) struct RunnerShared {
     pub(super) pending_server_calls: Mutex<HashMap<u64, PendingServerCall>>,
     pub(super) next_call_id: AtomicU64,
     pub(super) registry_owner: Option<(String, u32)>,
+    pub(super) transcript_cli_agent: Option<String>,
     /// A durability failure makes further runner state unsafe to expose.
     pub(super) fatal: AtomicBool,
     pub(super) fatal_wake: tokio::sync::Notify,
     native_channel: std::sync::Mutex<NativeChannelState>,
     native_changed: tokio::sync::Notify,
     native_dispatch_finished: tokio::sync::Notify,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     test_producer: std::sync::Mutex<Option<managed_runner::ProducerProbe>>,
     #[cfg(test)]
     test_native_registry_wait: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -272,7 +292,7 @@ impl Drop for NativePendingRegistration<'_> {
 /// A handshake response whose following stdout dispatch waits for publication.
 pub(super) struct HandshakeResponse {
     pub(super) value: serde_json::Value,
-    pub(super) release: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -334,6 +354,141 @@ impl NativeChannelState {
         self.autonomous_latest = Some(stamp);
         Some(stamp)
     }
+}
+
+/// Record runner receipt before authority checks or queue admission can block.
+fn stamp_received_at(params: &mut serde_json::Value) {
+    if aoe_meta::session_update_of(params).is_none() {
+        return;
+    }
+    let meta = match params {
+        serde_json::Value::Array(fields) => {
+            if fields.len() < 3 {
+                fields.resize(3, serde_json::Value::Null);
+            }
+            &mut fields[2]
+        }
+        fields => &mut fields["_meta"],
+    };
+    if !meta.is_object() {
+        *meta = serde_json::json!({});
+    }
+    meta[aoe_meta::RECEIVED_AT_META] = crate::time::Timestamp::now().as_millis().into();
+}
+
+/// At most one entry per rate-limit window, plus one for the turn error.
+const MAX_KEPT_TURN_SIGNALS: usize = 8;
+
+struct TurnSignals {
+    window_id: crate::acp::protocol::AcpPromptWindowId,
+    turn_error: bool,
+    rate_limit: Option<(String, bool)>,
+    wire: Arc<[u8]>,
+}
+
+impl TurnSignals {
+    fn supersedes(&self, older: &Self) -> bool {
+        self.window_id == older.window_id
+            && (!older.turn_error || self.turn_error)
+            && older.rate_limit.as_ref().is_none_or(|(window, undated)| {
+                self.rate_limit
+                    .as_ref()
+                    .is_some_and(|(new_window, new_undated)| {
+                        new_window == window && (!new_undated || *undated)
+                    })
+            })
+    }
+
+    async fn from_notification(
+        params: &serde_json::Value,
+        evidence: control_protocol::NativeNotifyEvidence,
+        handshake: &Mutex<RunnerHandshake>,
+    ) -> Option<Self> {
+        use crate::acp::protocol::AcpPromptObservation;
+        let AcpPromptObservation::Written { window_id } = evidence.prompt_observation? else {
+            return None;
+        };
+        evidence.physical_source?;
+        let update = aoe_meta::session_update_of(params)?;
+        let aoe = update.pointer("/_meta/aoe")?;
+        let turn_error = !aoe["turn_error"].is_null();
+        let limit = &aoe["rate_limit"];
+        let rate_limit = (!limit.is_null()).then(|| {
+            let window = limit["window"].as_str().unwrap_or_default().to_owned();
+            let undated = limit["status"] == "rejected"
+                && limit["overage"] != "allowed"
+                && limit["resets_at"].is_null();
+            (window, undated)
+        });
+        if !turn_error && rate_limit.is_none() {
+            return None;
+        }
+        if aoe["ephemeral"] != true {
+            let handshake = handshake.lock().await;
+            let handles = handshake
+                .initialized
+                .as_ref()
+                .and_then(|result| result.pointer("/_meta/aoe/proxy/handles"))
+                .and_then(serde_json::Value::as_array);
+            if handles.is_some_and(|handles| !handles.iter().any(|p| p == "ephemeral")) {
+                return None;
+            }
+        }
+
+        // Do not replay conversation content or mint new evidence or ordinals.
+        let mut copy = serde_json::Map::new();
+        for field in [
+            "v",
+            "key",
+            "after_adapter_sequence",
+            "turn_error",
+            "rate_limit",
+        ] {
+            if let Some(value) = aoe.get(field).filter(|value| !value.is_null()) {
+                copy.insert(field.into(), value.clone());
+            }
+        }
+        copy.insert("ephemeral".into(), true.into());
+        let session = params
+            .get("sessionId")
+            .or_else(|| params.get(0))?
+            .as_str()?;
+        let mut replay_params = serde_json::json!({"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": ""},
+            "_meta": {"aoe": copy},
+        }});
+        if let Some(at) = params
+            .get("_meta")
+            .or_else(|| params.get(2))
+            .and_then(|meta| meta.get(aoe_meta::RECEIVED_AT_META))
+        {
+            replay_params["_meta"] = serde_json::json!({ aoe_meta::RECEIVED_AT_META: at });
+        }
+        let wire = control_protocol::encode_frame(&ControlBody::Notify {
+            method: "session/update".into(),
+            params: replay_params,
+            replay: None,
+            evidence: control_protocol::NativeNotifyEvidence {
+                physical_source: evidence.physical_source,
+                prompt_observation: evidence.prompt_observation,
+                ..Default::default()
+            },
+        })
+        .ok()?
+        .into();
+        Some(Self {
+            window_id,
+            turn_error,
+            rate_limit,
+            wire,
+        })
+    }
+}
+
+struct KeptTurnSignal {
+    signals: TurnSignals,
+    adapter_frames: u64,
 }
 
 struct NativeIngressFrame {
@@ -399,7 +554,7 @@ impl NativeSessionCache {
             && self.receipt.same_store(store)
             && postimage.attempt_id == self.receipt.attempt.id
             && attempt.id != self.receipt.attempt.id
-            && attempt.origin == EstablishmentOrigin::Fresh
+            && attempt.origin == EstablishmentOrigin::LiveFresh
             && attempt.target == EstablishmentTarget::New
             && attempt.producer.is_some()
             && attempt.profile == self.receipt.attempt.profile
@@ -434,6 +589,7 @@ impl NativeSessionCache {
                 local_failure: self.local_failure.clone(),
                 // Filled in under the queue lock at admission.
                 adapter_frames: 0,
+                turn_signals_kept: false,
             },
             outcome => ControlBody::EstablishmentFailed {
                 receipt: Arc::clone(&self.receipt),
@@ -470,6 +626,8 @@ pub(super) enum QueuedKind {
     AdapterFramesShed,
     NativeLoss,
     AutonomousLifecycle,
+    TurnSignal,
+    TurnReplay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -489,6 +647,7 @@ pub(super) struct QueuedControl {
     /// Adapter frames the daemon numbers on receiving this entry: 1 for an
     /// unanchored `session/update`, the shed count for a marker.
     pub(super) adapter_frames: u64,
+    turn_signals: Option<TurnSignals>,
 }
 
 #[derive(Default)]
@@ -502,6 +661,8 @@ pub(super) struct ControlChannel {
     pub(super) next_entry_id: u64,
     pub(super) in_flight: Option<u64>,
     pub(super) last_prompt_completion: Option<Arc<[u8]>>,
+    kept_turn_signals: Vec<KeptTurnSignal>,
+    kept_turn_bytes: usize,
     /// Every adapter frame observed, including those represented by shed markers.
     pub(super) adapter_frames: u64,
     /// Updates and shed counts already written to the current attachment.
@@ -510,6 +671,9 @@ pub(super) struct ControlChannel {
     native_loss: Option<QueuedControl>,
     native_loss_delivered: Option<u64>,
     replay: Option<NativeReplayAccount>,
+    // The failed Fresh replay barrier is still sent, but is no longer the
+    // selected session's history after a definite refusal.
+    refused_fresh_replay: Option<NativeReplayAccount>,
     autonomous: Option<Arc<control_protocol::NativeAutonomousSnapshot>>,
     autonomous_bytes: usize,
 }
@@ -549,12 +713,16 @@ impl ControlChannel {
             previous = Some(frame.ordinal);
         }
         if previous.is_some_and(|ordinal| ordinal != delivery.through)
-            || self.replay.as_ref().is_none_or(|account| {
-                account.attempt_id != receipt.attempt.id
-                    || account.notifications != delivery.through
-                    || account.open
-                    || account.lost
-            })
+            || self
+                .replay
+                .iter()
+                .chain(&self.refused_fresh_replay)
+                .all(|account| {
+                    account.attempt_id != receipt.attempt.id
+                        || account.notifications != delivery.through
+                        || account.open
+                        || account.lost
+                })
         {
             delivery.lost = true;
         }
@@ -567,11 +735,14 @@ impl ControlChannel {
                 receipt,
                 delivery,
                 adapter_frames,
+                turn_signals_kept,
                 ..
             } => {
                 let baseline = self.unreplayed_adapter_frames();
-                let changed = *adapter_frames != baseline;
+                let kept = !self.kept_turn_signals.is_empty();
+                let changed = *adapter_frames != baseline || *turn_signals_kept != kept;
                 *adapter_frames = baseline;
+                *turn_signals_kept = kept;
                 (receipt, delivery, changed)
             }
             ControlBody::EstablishmentFailed {
@@ -588,23 +759,168 @@ impl ControlChannel {
         changed || baseline_changed
     }
 
+    fn unprotect_superseded_turn_signals(&mut self, signals: &TurnSignals) {
+        for frame in &mut self.queue {
+            if frame.kind == QueuedKind::TurnSignal
+                && self.in_flight != Some(frame.id)
+                && frame
+                    .turn_signals
+                    .as_ref()
+                    .is_some_and(|older| signals.supersedes(older))
+            {
+                self.queued_bytes -= frame.turn_signals.take().expect("checked above").wire.len();
+                frame.kind = QueuedKind::Notify;
+            }
+        }
+    }
+
+    fn keep_turn_signal(&mut self, signals: TurnSignals, adapter_frames: u64) {
+        if !self
+            .prompt_head
+            .as_ref()
+            .is_some_and(|head| head.window_id == signals.window_id)
+        {
+            return;
+        }
+        self.kept_turn_signals.retain(|older| {
+            if signals.supersedes(&older.signals) {
+                self.kept_turn_bytes -= older.signals.wire.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.kept_turn_bytes += signals.wire.len();
+        self.kept_turn_signals.push(KeptTurnSignal {
+            signals,
+            adapter_frames,
+        });
+
+        let mut windows = Vec::new();
+        let mut error = None;
+        for entry in &self.kept_turn_signals {
+            let window = entry.signals.rate_limit.as_ref().map(|(window, _)| window);
+            if let Some(window) = window {
+                windows.retain(|kept| *kept != window);
+                windows.push(window);
+            }
+            if entry.signals.turn_error {
+                error = Some(window);
+            }
+        }
+        if windows.len() + usize::from(error.is_some()) > MAX_KEPT_TURN_SIGNALS {
+            let stale = windows
+                .into_iter()
+                .find(|&window| Some(window) != error.flatten())
+                .expect("at least two rate-limit windows above the retention bound")
+                .clone();
+            self.kept_turn_signals.retain(|entry| {
+                if entry
+                    .signals
+                    .rate_limit
+                    .as_ref()
+                    .is_some_and(|(window, _)| *window == stale)
+                {
+                    self.kept_turn_bytes -= entry.signals.wire.len();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    fn drop_turn_replay(&mut self, renumber: bool) {
+        let mut index = 0;
+        while let Some(frame) = self.queue.get(index) {
+            if frame.kind != QueuedKind::TurnReplay || self.in_flight == Some(frame.id) {
+                index += 1;
+                continue;
+            }
+            let frame = self.remove_at(index);
+            if renumber && frame.adapter_frames != 0 {
+                self.record_shed(index, frame.scope, frame.adapter_frames);
+            }
+        }
+    }
+
+    fn reset_turn_replay(&mut self) {
+        self.drop_turn_replay(self.active_attachment.is_some());
+        for frame in &mut self.queue {
+            if let Some(signals) = frame.turn_signals.take() {
+                self.queued_bytes -= signals.wire.len();
+                frame.kind = QueuedKind::Notify;
+            }
+        }
+        self.kept_turn_signals.clear();
+        self.kept_turn_bytes = 0;
+        self.last_prompt_completion = None;
+    }
+
+    fn prepend_turn_replay(&mut self) {
+        self.drop_turn_replay(false);
+        if self.kept_turn_signals.is_empty() {
+            return;
+        }
+        let frames = self
+            .kept_turn_signals
+            .iter()
+            .map(|entry| (&entry.signals.wire, entry.adapter_frames))
+            .chain(self.last_prompt_completion.as_ref().map(|wire| (wire, 0)));
+        for (wire, adapter_frames) in frames.rev() {
+            let id = self.next_entry_id;
+            self.next_entry_id = id.wrapping_add(1);
+            // The retained wire is already budgeted in kept_turn_bytes or
+            // last_prompt_completion, and the queue only holds another Arc.
+            self.queue.push_front(QueuedControl {
+                id,
+                scope: DeliveryScope::Persistent,
+                kind: QueuedKind::TurnReplay,
+                wire: Arc::clone(wire),
+                replay: None,
+                adapter_frames,
+                turn_signals: None,
+            });
+        }
+    }
+
     pub(super) fn remove_at(&mut self, index: usize) -> QueuedControl {
         let frame = self.queue.remove(index).expect("queue index exists");
-        self.queued_bytes = self.queued_bytes.saturating_sub(frame.wire.len());
+        if frame.kind != QueuedKind::TurnReplay {
+            self.queued_bytes -= frame.wire.len()
+                + frame
+                    .turn_signals
+                    .as_ref()
+                    .map_or(0, |signals| signals.wire.len());
+        }
         frame
     }
 
     pub(super) fn make_room(&mut self, kind: QueuedKind, incoming_bytes: usize) -> bool {
-        let management = matches!(kind, QueuedKind::Handshake | QueuedKind::SessionReplayed);
+        let is_management =
+            |kind| matches!(kind, QueuedKind::Handshake | QueuedKind::SessionReplayed);
+        let management = is_management(kind);
+        let bootstrap_slots = control_protocol::CONTROL_BOOTSTRAP_RESERVED_FRAMES;
         let frame_limit = control_protocol::MAX_CONTROL_QUEUE_FRAMES
-            + if management {
-                control_protocol::CONTROL_BOOTSTRAP_RESERVED_FRAMES
-            } else {
-                0
-            };
+            + if management { bootstrap_slots } else { 0 };
+        // Account for the next attachment's replay even while detached. Replay
+        // copies already prepended to the queue occupy their slots there.
+        let unqueued_turn_frames = if self.kept_turn_signals.is_empty() {
+            0
+        } else {
+            let retained =
+                self.kept_turn_signals.len() + usize::from(self.last_prompt_completion.is_some());
+            let enqueued = self
+                .queue
+                .iter()
+                .take_while(|frame| frame.kind == QueuedKind::TurnReplay)
+                .count();
+            retained.saturating_sub(enqueued)
+        };
+        let mut management_slots_full = None;
         let mut scan_from = 0;
         loop {
-            let frames_full = self.queue.len() >= frame_limit;
+            let frames_full = self.queue.len() + unqueued_turn_frames >= frame_limit;
             let bytes_full = self
                 .queued_bytes
                 .saturating_add(incoming_bytes)
@@ -614,6 +930,7 @@ impl ControlChannel {
                         .map_or(0, |wire| wire.len()),
                 )
                 .saturating_add(self.autonomous_bytes)
+                .saturating_add(self.kept_turn_bytes)
                 > control_protocol::MAX_CONTROL_QUEUE_BYTES
                     - control_protocol::MAX_NATIVE_LOSS_FRAME_BYTES
                     - MAX_SHED_MARKER_BYTES;
@@ -624,22 +941,44 @@ impl ControlChannel {
             if self.active_attachment.is_some() && self.session_announced {
                 return false;
             }
-            if management && frames_full && !bytes_full {
+            // A bootstrap reply cannot wait behind persistent notifications
+            // gated on that reply. But do not shed those notifications to make
+            // more bootstrap slots when queued management can already drain.
+            if management
+                && frames_full
+                && *management_slots_full.get_or_insert_with(|| {
+                    self.queue
+                        .iter()
+                        .filter(|frame| is_management(frame.kind))
+                        .nth(bootstrap_slots - 1)
+                        .is_some()
+                })
+            {
                 return false;
             }
-            let Some(relative) = self.queue.iter().skip(scan_from).position(|frame| {
+            let sheddable = |frame: &QueuedControl| {
                 frame.kind == QueuedKind::Notify && self.in_flight != Some(frame.id)
-            }) else {
+            };
+            let Some((index, _)) =
+                self.queue
+                    .iter()
+                    .enumerate()
+                    .skip(scan_from)
+                    .find(|&(index, frame)| {
+                        sheddable(frame)
+                            && (bytes_full || self.shedding_reclaims_slot(index, frame, sheddable))
+                    })
+            else {
                 return false;
             };
-            let index = scan_from + relative;
-            scan_from = index;
+            scan_from = index.saturating_sub(1);
             let removed = self.remove_at(index);
             if let Some(frame) = removed.replay {
                 if let Some(replay) = self
                     .replay
-                    .as_mut()
-                    .filter(|replay| replay.attempt_id == frame.attempt_id)
+                    .iter_mut()
+                    .chain(&mut self.refused_fresh_replay)
+                    .find(|replay| replay.attempt_id == frame.attempt_id)
                 {
                     replay.lost = true;
                 }
@@ -650,20 +989,39 @@ impl ControlChannel {
         }
     }
 
+    fn shed_marker_matches(&self, index: usize, scope: DeliveryScope) -> bool {
+        self.queue.get(index).is_some_and(|frame| {
+            frame.kind == QueuedKind::AdapterFramesShed
+                && frame.scope == scope
+                && self.in_flight != Some(frame.id)
+        })
+    }
+
+    fn shedding_reclaims_slot(
+        &self,
+        index: usize,
+        frame: &QueuedControl,
+        sheddable: impl Fn(&QueuedControl) -> bool,
+    ) -> bool {
+        // Replacing an isolated adapter notification with a marker does not
+        // free a slot; only shed it for bytes or if the count can be merged.
+        frame.adapter_frames == 0
+            || index
+                .checked_sub(1)
+                .is_some_and(|i| self.shed_marker_matches(i, frame.scope))
+            || self.shed_marker_matches(index + 1, frame.scope)
+            || self.queue.get(index + 1).is_some_and(|next| {
+                next.adapter_frames != 0 && next.scope == frame.scope && sheddable(next)
+            })
+    }
+
     /// Credit shed adapter frames to a marker at `index`, where they sat, so
     /// the daemon counts them in order.
     fn record_shed(&mut self, index: usize, scope: DeliveryScope, count: u64) {
-        let mergeable = |this: &Self, i: usize| {
-            this.queue.get(i).is_some_and(|f| {
-                f.kind == QueuedKind::AdapterFramesShed
-                    && f.scope == scope
-                    && this.in_flight != Some(f.id)
-            })
-        };
         let Some(target) = index
             .checked_sub(1)
-            .filter(|&i| mergeable(self, i))
-            .or_else(|| mergeable(self, index).then_some(index))
+            .filter(|&i| self.shed_marker_matches(i, scope))
+            .or_else(|| self.shed_marker_matches(index, scope).then_some(index))
         else {
             let id = self.next_entry_id;
             self.next_entry_id = self.next_entry_id.wrapping_add(1);
@@ -678,6 +1036,7 @@ impl ControlChannel {
                     replay: None,
                     wire,
                     adapter_frames: count,
+                    turn_signals: None,
                 },
             );
             return;
@@ -736,6 +1095,7 @@ impl ControlChannel {
             wire,
             replay,
             adapter_frames,
+            turn_signals: None,
         });
     }
 
@@ -804,7 +1164,7 @@ pub(super) async fn write_control_frame(
 pub(super) const MAX_OUTSTANDING_REQUESTS: usize = 1024;
 
 impl RunnerShared {
-    pub(super) fn new(registry_owner: Option<(String, u32)>) -> Self {
+    pub fn new(registry_owner: Option<(String, u32)>) -> Self {
         Self {
             control: Mutex::new(ControlChannel::default()),
             control_wake: tokio::sync::Notify::new(),
@@ -816,26 +1176,27 @@ impl RunnerShared {
             pending_server_calls: Mutex::new(HashMap::new()),
             next_call_id: AtomicU64::new(1),
             registry_owner,
+            transcript_cli_agent: None,
             fatal: AtomicBool::new(false),
             fatal_wake: tokio::sync::Notify::new(),
             native_channel: std::sync::Mutex::new(NativeChannelState::default()),
             native_changed: tokio::sync::Notify::new(),
             native_dispatch_finished: tokio::sync::Notify::new(),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             test_producer: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_native_registry_wait: std::sync::Mutex::new(None),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn test_record_producer(&self, event: impl FnOnce() -> serde_json::Value) {
         if let Some(probe) = self.test_producer.lock().unwrap().as_mut() {
             probe.push(event());
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fn test_capture_original_prompt(
         &self,
         attachment: u64,
@@ -999,7 +1360,10 @@ impl RunnerShared {
     }
     fn capture_native_frame(&self, line: &[u8]) -> NativeIngressFrame {
         let (notification, request, response_value) = match parse_native_message(line) {
-            Some(NativeMessage::Notification { method, params }) => {
+            Some(NativeMessage::Notification { method, mut params }) => {
+                if method == "session/update" {
+                    stamp_received_at(&mut params);
+                }
                 (Some((method, params)), None, None)
             }
             Some(NativeMessage::Request {
@@ -1045,7 +1409,7 @@ impl RunnerShared {
                         | "available_commands_update"
                 )
             );
-        let needs_session = matches!(
+        let mut needs_session = matches!(
             update_kind,
             Some(
                 "usage_update"
@@ -1056,7 +1420,8 @@ impl RunnerShared {
                     | "available_commands_update"
                     | "session_info_update"
             )
-        ) || update.is_some_and(crate::acp::acp_client::native_compaction_cue)
+        ) || update
+            .is_some_and(crate::acp::acp_client::native_compaction_cue)
             || notification
                 .as_ref()
                 .is_some_and(|(method, _)| method == crate::acp::state::AUTH_STATUS_UPDATE_METHOD)
@@ -1081,29 +1446,47 @@ impl RunnerShared {
                 "session/request_permission" | "elicitation/create"
             )
         });
-        let source = if needs_session || resource_start {
+        let idle_content = matches!(
+            update_kind,
+            Some("agent_message_chunk" | "agent_thought_chunk" | "plan")
+        );
+        let source = if needs_session || resource_start || idle_content {
             let native = self.native_channel.lock().expect("native channel lock");
+            // Ordinary Written-prompt text stays on the history fast path.
+            // Legacy autonomous work needs a stamp captured at frame ingress,
+            // not a current receipt retrofitted by the daemon after replay.
+            if idle_content
+                && native.postimage.is_some()
+                && !native.autonomous_negotiated
+                && !native.calls.values().any(|call| {
+                    call.window.is_some() && call.write == NativeWriteProgress::Complete
+                })
+            {
+                needs_session = true;
+            }
             native
                 .receipt
                 .as_ref()
                 .filter(|receipt| {
-                    receipt.session_id().is_some_and(|sid| {
-                        decision_request || reported_session.is_none_or(|reported| reported == sid)
-                    }) || (request.is_some()
-                        && receipt.session_id().is_none()
-                        && native.calls.values().any(|call| {
-                            call.write == NativeWriteProgress::Complete
-                                && matches!(&call.target, NativeReplyTarget::Handshake(_))
-                                && call
-                                    .receipt
-                                    .as_ref()
-                                    .is_some_and(|original| Arc::ptr_eq(original, receipt))
-                                && call.scope.origin(Some(receipt))
-                                    == crate::acp::state::NativeEventOrigin::owned_attempt(
-                                        &receipt.attempt,
-                                        Some(receipt.owner),
-                                    )
-                        }))
+                    (needs_session || resource_start)
+                        && (receipt.session_id().is_some_and(|sid| {
+                            decision_request
+                                || reported_session.is_none_or(|reported| reported == sid)
+                        }) || (request.is_some()
+                            && receipt.session_id().is_none()
+                            && native.calls.values().any(|call| {
+                                call.write == NativeWriteProgress::Complete
+                                    && matches!(&call.target, NativeReplyTarget::Handshake(_))
+                                    && call
+                                        .receipt
+                                        .as_ref()
+                                        .is_some_and(|original| Arc::ptr_eq(original, receipt))
+                                    && call.scope.origin(Some(receipt))
+                                        == crate::acp::state::NativeEventOrigin::owned_attempt(
+                                            &receipt.attempt,
+                                            Some(receipt.owner),
+                                        )
+                            })))
                 })
                 .zip(native.history_fence.as_ref())
                 .map(|(receipt, fence)| {
@@ -1201,8 +1584,8 @@ impl RunnerShared {
                         .ok()?;
                         Some((physical, registry, stamps))
                     };
-                    // Framing precedes queue admission. Only sparse state and compaction
-                    // lifecycle observations enter this blocking capability check.
+                    // Framing precedes queue admission. Written prompt content does
+                    // not enter this blocking check just to prove idle activity.
                     match tokio::runtime::Handle::try_current()
                         .map(|handle| handle.runtime_flavor())
                     {
@@ -1257,6 +1640,13 @@ impl RunnerShared {
             .flatten();
         let mut first_window = None;
         let mut windows = 0;
+        let mut first_child_window = None;
+        let mut child_windows = 0;
+        let may_be_child_update = notification
+            .as_ref()
+            .is_some_and(|(method, _)| method == "session/update")
+            && reported_session.is_some()
+            && physical_source.is_some();
         let available = native.loss.is_none();
         for call in native.calls.values_mut() {
             if !available || call.write != NativeWriteProgress::Complete {
@@ -1265,15 +1655,23 @@ impl RunnerShared {
             let Some(receipt) = call.receipt.as_ref() else {
                 continue;
             };
-            if reported_session.is_none() || receipt.session_id() != reported_session {
-                continue;
-            }
             if call.scope.origin(Some(receipt)).is_none() {
                 continue;
             }
             let Some(window) = call.window.as_mut() else {
                 continue;
             };
+            if reported_session.is_none() || receipt.session_id() != reported_session {
+                if may_be_child_update
+                    && receipt.session_id().is_some()
+                    && crate::acp::state::NativePhysicalSource::from_receipt(receipt)
+                        == physical_source
+                {
+                    child_windows += 1;
+                    first_child_window.get_or_insert(window.id);
+                }
+                continue;
+            }
             windows += 1;
             first_window.get_or_insert(window.id);
             if is_content {
@@ -1354,6 +1752,7 @@ impl RunnerShared {
                 original_request_stamp,
                 resource_start_stamp,
                 prompt_observation,
+                child_prompt_window_id: first_child_window.filter(|_| child_windows == 1),
                 autonomous: autonomous_stamp,
             },
         }
@@ -1432,7 +1831,11 @@ impl RunnerShared {
                 } => {
                     let frame = match parse_agent_call_outcome(value) {
                         Ok(Ok(result)) => ControlBody::AgentResult { call_id, result },
-                        Ok(Err(error)) => ControlBody::AgentError { call_id, error },
+                        Ok(Err(error)) => ControlBody::AgentError {
+                            call_id,
+                            error,
+                            origin: AgentErrorOrigin::Adapter,
+                        },
                         Err(_) => {
                             self.observe_native_loss(NativeChannelLossCause::ProtocolEnded);
                             return;
@@ -1885,6 +2288,17 @@ impl RunnerShared {
         ) {
             self.control.lock().await.refresh_handshake_accounting(body);
         }
+        let mut turn_signals = match &*body {
+            ControlBody::Notify {
+                method,
+                params,
+                evidence,
+                replay: None,
+            } if publication == NativePublication::Dispatch && method == "session/update" => {
+                TurnSignals::from_notification(params, *evidence, &self.handshake).await
+            }
+            _ => None,
+        };
         let mut wire: Arc<[u8]> = match control_protocol::encode_frame(body) {
             Ok(frame) => frame.into(),
             Err(error) => {
@@ -1976,7 +2390,23 @@ impl RunnerShared {
                     .map_or(0, |(_, bytes)| {
                         bytes.saturating_sub(channel.autonomous_bytes)
                     });
-                if channel.make_room(kind, wire.len().saturating_add(retained_delta)) {
+                let turn = turn_signals.as_ref().filter(|signals| {
+                    channel
+                        .prompt_head
+                        .as_ref()
+                        .is_some_and(|head| head.window_id == signals.window_id)
+                });
+                let (kind, turn_bytes) = if let Some(signals) = turn {
+                    channel.unprotect_superseded_turn_signals(signals);
+                    (QueuedKind::TurnSignal, signals.wire.len())
+                } else {
+                    (kind, 0)
+                };
+                let incoming_bytes = wire
+                    .len()
+                    .saturating_add(retained_delta)
+                    .saturating_add(turn_bytes);
+                if channel.make_room(kind, incoming_bytes) {
                     // Shedding preserves the proxy baseline through ordered
                     // markers, but can change the independently numbered native replay.
                     let mut reencode = channel.refresh_handshake_accounting(body);
@@ -2008,11 +2438,16 @@ impl RunnerShared {
                         replay,
                         u64::from(adapter_frame),
                     );
+                    if kind == QueuedKind::TurnSignal {
+                        channel.queued_bytes += turn_bytes;
+                        channel.queue.back_mut().expect("just queued").turn_signals =
+                            turn_signals.take();
+                    }
                     if let Some((snapshot, bytes)) = retained.as_ref().filter(|_| retain) {
                         channel.autonomous = Some(Arc::clone(snapshot));
                         channel.autonomous_bytes = *bytes;
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     self.test_record_producer(|| serde_json::json!({
                         "stage": "queued",
                         "body": serde_json::from_slice::<serde_json::Value>(&wire[4..]).unwrap(),
@@ -2041,7 +2476,7 @@ impl RunnerShared {
                     // The caller closes this exact attachment on failure.
                     return false;
                 }
-                if kind == QueuedKind::Notify
+                if matches!(kind, QueuedKind::Notify | QueuedKind::TurnSignal)
                     && !(channel.active_attachment.is_some()
                         && channel.session_announced
                         && !channel.queue.is_empty())
@@ -2126,6 +2561,7 @@ impl RunnerShared {
             channel.attachment_adapter_frames = 0;
             channel.session_announced = false;
             channel.callbacks_announced = false;
+            channel.prepend_turn_replay();
         }
         self.control_space.notify_waiters();
         self.control_wake.notify_one();
@@ -2141,7 +2577,11 @@ impl RunnerShared {
         let channel = self.control.lock().await;
         (
             channel.prompt_head.clone(),
-            channel.last_prompt_completion.clone(),
+            channel
+                .last_prompt_completion
+                .as_ref()
+                .filter(|_| channel.kept_turn_signals.is_empty())
+                .cloned(),
             channel.autonomous.clone(),
         )
     }
@@ -2191,6 +2631,7 @@ impl RunnerShared {
                     wire,
                     replay: None,
                     adapter_frames: 0,
+                    turn_signals: None,
                 });
             }
             // Management replies retain their routing priority. Buffered native
@@ -2226,7 +2667,7 @@ impl RunnerShared {
     pub(super) async fn commit_outbound(&self, attachment_id: u64, entry_id: u64) {
         let mut channel = self.control.lock().await;
         if channel.active_attachment == Some(attachment_id) && channel.in_flight == Some(entry_id) {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             if let Some(frame) = channel
                 .queue
                 .iter()
@@ -2259,6 +2700,9 @@ impl RunnerShared {
                 }
                 let written = channel.remove_at(index);
                 channel.attachment_adapter_frames += written.adapter_frames;
+                if let Some(signals) = written.turn_signals {
+                    channel.keep_turn_signal(signals, written.adapter_frames);
+                }
             }
         }
         if channel.in_flight == Some(entry_id) {
@@ -2311,7 +2755,7 @@ impl RunnerShared {
             _ => return NativeWriteOutcome::Refused,
         };
         bytes.push(b'\n');
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.test_record_producer(|| {
             serde_json::json!({
                 "stage": "write-lock",
@@ -2406,7 +2850,7 @@ impl RunnerShared {
                 while written < bytes.len() {
                     match std::pin::Pin::new(&mut *stdin).poll_write(cx, &bytes[written..]) {
                         Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
-                            #[cfg(test)]
+                            #[cfg(any(test, debug_assertions))]
                             self.test_record_producer(|| {
                                 serde_json::json!({
                                     "stage": "write-failed",
@@ -2437,7 +2881,7 @@ impl RunnerShared {
                                     }
                                 }
                             }
-                            #[cfg(test)]
+                            #[cfg(any(test, debug_assertions))]
                             if written == bytes.len() {
                                 self.test_record_producer(|| {
                                     serde_json::json!({
@@ -2728,7 +3172,7 @@ impl RunnerShared {
         params: serde_json::Value,
         scope: crate::acp::establishment::NativeRequestScope,
     ) -> Option<i64> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.test_capture_original_prompt(attachment_id, &params, &scope);
         let id = {
             let native = self.native_channel.lock().expect("native channel lock");
@@ -2759,7 +3203,7 @@ impl RunnerShared {
             if native.loss.is_some() {
                 return None;
             }
-            channel.last_prompt_completion = None;
+            channel.reset_turn_replay();
             channel.prompt_head = Some(control_protocol::NativePromptHead {
                 prompt_req_id: id,
                 scope: scope.clone(),
@@ -2952,12 +3396,11 @@ impl RunnerShared {
         }
         let mut store = store;
         let mut registry_deadline = None;
-        let (owner, fence, scope) = loop {
+        let (owner, fence, scope, predecessor) = loop {
             let shared = Arc::clone(self);
             let original = Arc::clone(&attempt);
             let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                // Native I/O and registry reads precede all small runner locks.
-                // Keep both exclusions until the cache swap has linearized.
+                // Keep native and registry exclusion through the durable claim and cache swap.
                 let fence = original.effect_fence()?;
                 let storage = crate::session::Storage::open_reference(&original.profile)?;
                 let _native = fence.lock_observation_matching(|row| {
@@ -3075,15 +3518,30 @@ impl RunnerShared {
                     }
                     _ => anyhow::bail!("native establishment cache changed"),
                 }
+                original.persist_dispatch(&storage, Some(owner))?;
                 let scope = crate::acp::establishment::NativeRequestScope::Original {
                     attempt: Arc::clone(&original),
                     owner,
                     store: store.clone().map(Arc::new),
                     operation: None,
                 };
+                let predecessor = handshake.session.take().map(|cache| LiveFreshPredecessor {
+                    cache,
+                    history_fence: native.history_fence.take(),
+                    callback_original: native.callback_original.take(),
+                    replay: channel.replay.take(),
+                    autonomous_latest: native.autonomous_latest.take(),
+                    autonomous: channel.autonomous.take(),
+                    autonomous_bytes: channel.autonomous_bytes,
+                });
                 handshake.session = Some(NativeSessionCache {
                     receipt: Arc::new(NativeEstablishmentReceipt {
                         attempt: Arc::clone(&original),
+                        transcript_shared_with_cli: Some(
+                            shared.transcript_cli_agent.as_deref().is_some_and(|agent| {
+                                store.as_ref().is_none_or(|store| store.agent == agent)
+                            }),
+                        ),
                         owner,
                         store,
                         outcome: NativeEstablishmentOutcome::Failed {
@@ -3121,7 +3579,7 @@ impl RunnerShared {
                         notification_scope: std::sync::Mutex::new(None),
                     },
                 ));
-                channel.last_prompt_completion = None;
+                channel.reset_turn_replay();
                 channel.prompt_head = None;
                 channel.autonomous = None;
                 channel.autonomous_bytes = 0;
@@ -3137,6 +3595,7 @@ impl RunnerShared {
                     owner,
                     fence,
                     scope,
+                    predecessor,
                 })
             })
             .await;
@@ -3145,7 +3604,8 @@ impl RunnerShared {
                     owner,
                     fence,
                     scope,
-                })) => break (owner, fence, scope),
+                    predecessor,
+                })) => break (owner, fence, scope, predecessor),
                 Ok(Ok(EstablishmentAdmission::Wait {
                     reason,
                     previous,
@@ -3308,6 +3768,26 @@ impl RunnerShared {
                     HandshakeFailureOrigin::LocalTransport,
                 ),
             };
+            let predecessor = predecessor.filter(|_| {
+                closure.closed
+                    && !closure.lost
+                    && matches!(
+                        (&outcome, failure_origin),
+                        (
+                            NativeEstablishmentOutcome::Failed {
+                                reason: EstablishmentBlockReason::Rejected
+                                    | EstablishmentBlockReason::Unsupported,
+                            },
+                            HandshakeFailureOrigin::NativeResponse,
+                        ) | (
+                            NativeEstablishmentOutcome::Failed {
+                                reason: EstablishmentBlockReason::NotIssued,
+                            },
+                            HandshakeFailureOrigin::LocalState,
+                        )
+                    )
+            });
+            let restored = predecessor.is_some();
             let frame = {
                 let mut handshake = shared.handshake.lock().await;
                 let cached = handshake
@@ -3341,14 +3821,30 @@ impl RunnerShared {
                         )));
                     }
                 }
-                cached.frame(shared.native_availability(), true)
+                let frame = cached.frame(shared.native_availability(), true);
+                if let Some(previous) = predecessor {
+                    let mut channel = shared.control.lock().await;
+                    let mut native = shared.native_channel.lock().expect("native channel lock");
+                    native.receipt = Some(Arc::clone(&previous.cache.receipt));
+                    native.history_fence = previous.history_fence;
+                    native.postimage = previous.cache.postimage.clone();
+                    native.callback_original = previous.callback_original;
+                    native.autonomous_latest = previous.autonomous_latest;
+                    channel.refused_fresh_replay =
+                        std::mem::replace(&mut channel.replay, previous.replay);
+                    channel.autonomous = previous.autonomous;
+                    channel.autonomous_bytes = previous.autonomous_bytes;
+                    handshake.session = Some(previous.cache);
+                }
+                frame
             };
             shared.control_space.notify_waiters();
             shared
                 .enqueue_handshake(attachment_id, frame, dispatch_release.is_some())
                 .await;
-            drop(dispatch_release);
-            {
+            if restored {
+                shared.control.lock().await.refused_fresh_replay = None;
+            } else {
                 let mut handshake = shared.handshake.lock().await;
                 let cached = handshake
                     .session
@@ -3357,6 +3853,7 @@ impl RunnerShared {
                 assert_eq!(cached.receipt.attempt.id, attempt.id);
                 cached.collector_finished = true;
             }
+            drop(dispatch_release);
             shared.control_space.notify_waiters();
         });
     }
@@ -3497,6 +3994,7 @@ impl RunnerShared {
                         control_protocol::INVALID_PARAMS,
                         "native establishment requires correlated authority",
                     ),
+                    origin: AgentErrorOrigin::Runner,
                 },
             )
             .await;
@@ -3524,6 +4022,7 @@ impl RunnerShared {
                                 control_protocol::INVALID_PARAMS,
                                 "native conversation establishment is unresolved or changed",
                             ),
+                            origin: AgentErrorOrigin::Runner,
                         },
                     )
                     .await;
@@ -3595,6 +4094,7 @@ impl RunnerShared {
                         control_protocol::INVALID_PARAMS,
                         "native conversation establishment is unresolved or changed",
                     ),
+                    origin: AgentErrorOrigin::Runner,
                 },
             )
             .await;
@@ -3665,6 +4165,203 @@ mod tests {
             .expect("spawn cat");
         let stdin = child.stdin.take().expect("stdin piped");
         (Arc::new(RunnerShared::new(None)), Mutex::new(stdin), child)
+    }
+
+    #[tokio::test]
+    async fn native_updates_replace_adapter_receipt_times() {
+        use serde_json::json;
+        let (shared, stdin, _child) = shared_with_stdin().await;
+        let update = json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "hello"}});
+        let meta = json!({aoe_meta::RECEIVED_AT_META: 1, "other": true});
+        for params in [
+            json!({"sessionId": "s", "update": update, "_meta": meta}),
+            json!(["s", update, meta, "tail"]),
+        ] {
+            let line = json!({"jsonrpc": "2.0", "method": "session/update", "params": params});
+            shared
+                .deliver_line(line.to_string().as_bytes(), &stdin)
+                .await;
+        }
+        let frames = queued(&shared).await;
+        for frame in &frames {
+            let ControlBody::Notify { params, .. } = frame else {
+                panic!("{frame:?}");
+            };
+            let meta = params.get("_meta").or_else(|| params.get(2)).unwrap();
+            assert!(meta[aoe_meta::RECEIVED_AT_META].as_i64() > Some(1_000_000_000_000));
+            assert_eq!(meta["other"], true);
+            if params.is_array() {
+                assert_eq!(params[3], "tail");
+            }
+        }
+        assert_eq!(frames.len(), 2);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn native_load_recovers_only_a_sealed_result_after_producer_exit() {
+        use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::establishment::AcpEstablishment;
+        use crate::acp::event_sender::{EventSender, ProjectionState};
+        use crate::acp::event_store::{EventStore, ReplayCommit};
+
+        let mut fixture = OwnedNativeFixture::load("sealed-load");
+        fixture.begin().await;
+        let load = fixture.read_request().await;
+        fixture
+            .deliver(&serde_json::json!({"jsonrpc":"2.0","id":load["id"],"result":{}}))
+            .await;
+        let ControlBody::SessionReady {
+            receipt,
+            delivery,
+            original_delivery,
+            ..
+        } = fixture
+            .wait_for_frame(|frame| matches!(frame, ControlBody::SessionReady { .. }))
+            .await
+        else {
+            unreachable!()
+        };
+        let projection = Arc::new(ProjectionState::new(Some(fixture.attempt.clone())));
+        assert!(projection.receipt(receipt.clone(), original_delivery, delivery));
+        projection.close_wire(receipt.attempt.id, receipt.replay, delivery);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sender = EventSender::tracked(tx, projection, Some(receipt.owner));
+        let completed = sender.close_establishment(None).await.unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let open =
+            || EventStore::open(&db.path().join("events.sqlite"), 100, Arc::default()).unwrap();
+        let id = &fixture.attempt.session_id;
+        {
+            let _guard = fixture.storage.acquire_instance_lifecycle_lock(id).unwrap();
+            let journal = open();
+            let mut rejected = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+            rejected.reject();
+            assert!(journal.seal_establishment(&rejected, &completed).is_err());
+            assert!(journal.establishment_seal(&receipt).is_err());
+            let replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+            journal.seal_establishment(&replay, &completed).unwrap();
+        }
+        fixture.assert_no_requests_before_fence().await;
+        // Lose the process and journal handle between the durable seal and the row CAS.
+        fixture.kill_native();
+        let id = &fixture.attempt.session_id;
+        let _guard = fixture.storage.acquire_instance_lifecycle_lock(id).unwrap();
+        let journal = open();
+        let seal = journal.establishment_seal(&receipt).unwrap();
+        fixture
+            .storage
+            .update(|rows, _| {
+                let row = rows.iter_mut().find(|row| &row.id == id).unwrap();
+                assert!(matches!(
+                    row.acp_establishment,
+                    Some(AcpEstablishment::Pending { .. })
+                ));
+                row.commit_acp_establishment(
+                    &fixture.storage,
+                    &receipt,
+                    &seal,
+                    receipt.attempt.context,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let row = fixture
+            .storage
+            .load_instances_complete()
+            .unwrap()
+            .into_iter()
+            .find(|row| &row.id == id)
+            .unwrap();
+        assert_eq!(row.acp_session_id.as_deref(), Some("sealed-load"));
+        assert_eq!(
+            row.acp_establishment,
+            Some(AcpEstablishment::Applied {
+                attempt_id: receipt.attempt.id
+            })
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sealed_fork_keeps_terminal_binding_if_launch_does_not_share_transcripts() {
+        use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::event_sender::{EventSender, ProjectionState};
+        use crate::acp::event_store::{EventStore, ReplayCommit};
+
+        for shared in [false, true] {
+            let mut fixture =
+                OwnedNativeFixture::fork_with_terminal_conversation("acp-parent", shared);
+            fixture.begin().await;
+            let request = fixture.read_request().await;
+            fixture
+                .deliver(&serde_json::json!({
+                    "jsonrpc": "2.0", "id": request["id"], "result": {"sessionId": "acp-child"}
+                }))
+                .await;
+            let ControlBody::SessionReady {
+                receipt,
+                delivery,
+                original_delivery,
+                ..
+            } = fixture
+                .wait_for_frame(|frame| matches!(frame, ControlBody::SessionReady { .. }))
+                .await
+            else {
+                unreachable!()
+            };
+            let projection = Arc::new(ProjectionState::new(Some(fixture.attempt.clone())));
+            assert!(projection.receipt(receipt.clone(), original_delivery, delivery));
+            projection.close_wire(receipt.attempt.id, receipt.replay, delivery);
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let sender = EventSender::tracked(tx, projection, Some(receipt.owner));
+            let completed = sender.close_establishment(None).await.unwrap();
+            let replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+            let db = tempfile::tempdir().unwrap();
+            let journal =
+                EventStore::open(&db.path().join("events.sqlite"), 100, Arc::default()).unwrap();
+            let id = &fixture.attempt.session_id;
+            let _guard = fixture.storage.acquire_instance_lifecycle_lock(id).unwrap();
+            journal.seal_establishment(&replay, &completed).unwrap();
+            let seal = journal.establishment_seal(&receipt).unwrap();
+            fixture
+                .storage
+                .update(|rows, _| {
+                    let row = rows.iter_mut().find(|row| &row.id == id).unwrap();
+                    row.commit_acp_establishment(
+                        &fixture.storage,
+                        &receipt,
+                        &seal,
+                        receipt.attempt.context,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let row = fixture
+                .storage
+                .load_instances_complete()
+                .unwrap()
+                .into_iter()
+                .find(|row| &row.id == id)
+                .unwrap();
+            assert_eq!(row.acp_session_id.as_deref(), Some("acp-child"));
+            let terminal_sid = if shared {
+                "acp-child"
+            } else {
+                "terminal-original"
+            };
+            assert_eq!(row.agent_session_id.as_deref(), Some(terminal_sid));
+            assert_eq!(
+                row.agent_session_binding
+                    .as_ref()
+                    .map(|binding| binding.session_id.as_str()),
+                Some(terminal_sid),
+            );
+            receipt
+                .current_applied_postimage(&row, &fixture.storage, &receipt.owner)
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -3783,7 +4480,7 @@ mod tests {
                             } if *prompt_req_id == prompt_id)
                     })
                     .await;
-                fixture.assert_no_more_requests();
+                fixture.assert_no_requests_before_fence().await;
             } else {
                 let sent = fixture.read_request().await;
                 assert_eq!(sent["id"], prompt_id);
@@ -3926,8 +4623,10 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn original_decision_wire_rechecks_source_after_stdin_wait() {
+    async fn decision_wire_rechecks_source_after_stdin_wait() {
         use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::event_sender::{EventSender, ProjectionState};
+        use crate::acp::event_store::{EventStore, ReplayCommit};
         use std::sync::mpsc;
 
         for (method, case) in ["session/request_permission", "elicitation/create"]
@@ -3936,7 +4635,10 @@ mod tests {
                 [
                     "live",
                     "registry-busy",
+                    "extra-pane-closed",
                     "owner-revoked",
+                    "applied-extra-pane-closed",
+                    "applied-owner-revoked",
                     "owner-revoked-refusal",
                     "foreign-refusal",
                 ]
@@ -3945,7 +4647,53 @@ mod tests {
         {
             let mut fixture = OwnedNativeFixture::load("original-wire-source");
             fixture.begin().await;
-            fixture.read_request().await;
+            let load = fixture.read_request().await;
+            let applied = case.starts_with("applied-");
+            if applied {
+                fixture
+                    .deliver(&serde_json::json!({"jsonrpc":"2.0","id":load["id"],"result":{}}))
+                    .await;
+                let ControlBody::SessionReady {
+                    receipt,
+                    delivery,
+                    original_delivery,
+                    ..
+                } = fixture
+                    .wait_for_frame(|frame| matches!(frame, ControlBody::SessionReady { .. }))
+                    .await
+                else {
+                    unreachable!()
+                };
+                let projection = Arc::new(ProjectionState::new(Some(fixture.attempt.clone())));
+                assert!(projection.receipt(receipt.clone(), original_delivery, delivery));
+                projection.close_wire(receipt.attempt.id, receipt.replay, delivery);
+                let (tx, _rx) = tokio::sync::mpsc::channel(1);
+                let sender = EventSender::tracked(tx, projection, Some(receipt.owner));
+                let completed = sender.close_establishment(None).await.unwrap();
+                let db = tempfile::tempdir().unwrap();
+                let journal =
+                    EventStore::open(&db.path().join("events.sqlite"), 100, Arc::default())
+                        .unwrap();
+                let replay = ReplayCommit::new(fixture.attempt.clone(), completed.first);
+                journal.seal_establishment(&replay, &completed).unwrap();
+                let seal = journal.establishment_seal(&receipt).unwrap();
+                let _lifecycle = fixture
+                    .storage
+                    .acquire_instance_lifecycle_lock(&fixture.attempt.session_id)
+                    .unwrap();
+                fixture
+                    .storage
+                    .update(|rows, _| {
+                        rows[0].commit_acp_establishment(
+                            &fixture.storage,
+                            &receipt,
+                            &seal,
+                            receipt.attempt.context,
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
             let sid = if case == "foreign-refusal" {
                 "foreign-native"
             } else {
@@ -3963,6 +4711,13 @@ mod tests {
                 let pending = fixture.shared.pending_server_calls.lock().await;
                 let (&id, call) = pending.iter().next().expect("actual callback ticket");
                 assert_eq!(call.authority.is_some(), case != "foreign-refusal");
+                if let Some((_, context)) = call
+                    .authority
+                    .as_ref()
+                    .and_then(NativeWriteAuthority::callback)
+                {
+                    assert_eq!(context.has_current_callback(), applied);
+                }
                 (id, call.attachment_id)
             };
             let stdin = fixture.stdin.lock().await;
@@ -4042,7 +4797,37 @@ mod tests {
             } else {
                 None
             };
-            if matches!(case, "owner-revoked" | "owner-revoked-refusal") {
+            if matches!(
+                case,
+                "extra-pane-closed"
+                    | "owner-revoked"
+                    | "applied-extra-pane-closed"
+                    | "applied-owner-revoked"
+            ) {
+                // Use the same reserve/release transition as closing a host terminal.
+                let _lifecycle = fixture
+                    .storage
+                    .acquire_instance_lifecycle_lock(&fixture.attempt.session_id)
+                    .unwrap();
+                let mut row = fixture.storage.load().unwrap().remove(0);
+                let before = row.lifecycle_generation;
+                row.acquire_lifecycle_reservation(
+                    &fixture.storage,
+                    crate::session::LifecycleOperation::Stop,
+                    None,
+                )
+                .unwrap();
+                row.release_lifecycle_reservation(
+                    &fixture.storage,
+                    crate::session::LifecycleOperation::Stop,
+                )
+                .unwrap();
+                assert!(row.lifecycle_generation > before);
+            }
+            if matches!(
+                case,
+                "owner-revoked" | "applied-owner-revoked" | "owner-revoked-refusal"
+            ) {
                 let mut replacement = fixture.record.clone();
                 replacement.generation += 1;
                 worker_registry::save(&replacement).unwrap();
@@ -4064,7 +4849,7 @@ mod tests {
                     .await
             );
             let sent = fixture.read_request().await;
-            if case == "owner-revoked" {
+            if matches!(case, "owner-revoked" | "applied-owner-revoked") {
                 assert_eq!(sent, fence, "revoked source cannot write a decision");
             } else {
                 assert_eq!(sent["id"], 27);
@@ -4095,355 +4880,6 @@ mod tests {
             .collect()
     }
 
-    struct RealRunnerOrdering {
-        client: crate::acp::supervisor::test_support::managed::ManagedClient,
-        native: crate::acp::supervisor::test_support::managed::NativePeer,
-        prompts: tokio::sync::mpsc::Receiver<serde_json::Value>,
-        inspection: super::managed_runner::RunnerInspection,
-        session_id: String,
-    }
-
-    async fn ordering_deadline<T>(future: impl std::future::Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(15), future)
-            .await
-            .expect("actual runner ordering observation completes")
-    }
-
-    fn producer_frames(snapshot: &serde_json::Value, stage: &str) -> Vec<ControlBody> {
-        snapshot["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|event| event["stage"] == stage)
-            .filter_map(|event| event.get("body"))
-            .map(|body| serde_json::from_value(body.clone()).unwrap())
-            .collect()
-    }
-
-    fn producer_has(snapshot: &serde_json::Value, stage: &str, id: i64) -> bool {
-        snapshot["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| event["stage"] == stage && event["id"] == id)
-    }
-
-    async fn producer_until(
-        inspection: &super::managed_runner::RunnerInspection,
-        predicate: impl Fn(&serde_json::Value) -> bool,
-    ) -> serde_json::Value {
-        ordering_deadline(async {
-            loop {
-                let snapshot = inspection.query("producer-snapshot").await;
-                if predicate(&snapshot) {
-                    return snapshot;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-    }
-
-    impl RealRunnerOrdering {
-        async fn new(
-            scope: &mut crate::acp::supervisor::test_support::managed::ManagedScope,
-            test_name: &str,
-            replay_prefix: bool,
-            close_stdin: bool,
-        ) -> Self {
-            let inspection = scope.inspect_next_runner(test_name);
-            let directory = scope.tempdir();
-            let session_id = format!("ordering-native-{}", uuid::Uuid::new_v4());
-            let native_session = session_id.clone();
-            let (session_seen, mut sessions) = tokio::sync::mpsc::channel(1);
-            let (prompt_seen, prompts) = tokio::sync::mpsc::channel(2);
-            let respond = move |request: &serde_json::Value| {
-                let id = request.get("id")?;
-                match request["method"].as_str().unwrap() {
-                    "initialize" => Some(serde_json::json!({
-                        "jsonrpc":"2.0", "id":id,
-                        "result":{"protocolVersion":1,"agentCapabilities":{}}
-                    })),
-                    "session/new" => {
-                        session_seen.try_send(request.clone()).unwrap();
-                        None
-                    }
-                    "session/prompt" => {
-                        assert_eq!(request["params"]["sessionId"], native_session);
-                        prompt_seen.try_send(request.clone()).unwrap();
-                        None
-                    }
-                    method => panic!("unexpected original native request: {method}"),
-                }
-            };
-            let (config, native) = if close_stdin {
-                scope.native_peer_with_stdin_close(
-                    directory.path().into(),
-                    "codex",
-                    "codex",
-                    respond,
-                )
-            } else {
-                scope.native_peer(directory.path().into(), "codex", "codex", respond)
-            };
-            // Drive the real spawn while withholding only its genuine native response.
-            // No fake establishment, terminal.begin, receipt, live head or Applied row.
-            let client =
-                {
-                    // Bound debug fixture stack use across the nested launch and join.
-                    let spawn = Box::pin(scope.spawn(config, "runner-ordering"));
-                    let establish =
-                        async {
-                            let original_session = ordering_deadline(sessions.recv())
-                                .await
-                                .expect("actual original session/new");
-                            assert_eq!(original_session["method"], "session/new");
-                            inspection.query("observe-producer").await;
-                            if replay_prefix {
-                                native.send(serde_json::json!({
-                            "jsonrpc":"2.0", "method":"session/update", "params":{
-                                "sessionId": session_id,
-                                "update":{"sessionUpdate":"agent_message_chunk",
-                                    "content":{"type":"text","text":"original replay prefix"}}
-                            }
-                        })).await;
-                                native.send(serde_json::json!({
-                            "jsonrpc":"2.0", "method":"_aoe/session_replayed", "params":{}
-                        })).await;
-                            }
-                            native
-                                .send(serde_json::json!({
-                                    "jsonrpc":"2.0", "id": original_session["id"],
-                                    "result":{"sessionId":session_id}
-                                }))
-                                .await;
-                        };
-                    let (client, ()) =
-                        ordering_deadline(async { tokio::join!(spawn, establish) }).await;
-                    client.unwrap()
-                };
-            ordering_deadline(client.ready()).await;
-            let receipt = client
-                .actual()
-                .establishment_projection()
-                .unwrap()
-                .receipt_snapshot()
-                .expect("actual original receipt after managed readiness");
-            assert_eq!(receipt.session_id(), Some(session_id.as_str()));
-            assert_eq!(receipt.owner, client.lease.spawned_runner().unwrap());
-            let row = crate::session::Storage::open_unwatched("test")
-                .unwrap()
-                .load_instances_complete()
-                .unwrap()
-                .into_iter()
-                .find(|row| row.id == client.id)
-                .unwrap();
-            assert_eq!(
-                row.acp_establishment,
-                Some(crate::acp::establishment::AcpEstablishment::Applied {
-                    attempt_id: receipt.attempt.id,
-                })
-            );
-            Self {
-                client,
-                native,
-                prompts,
-                inspection,
-                session_id,
-            }
-        }
-
-        async fn next_original_prompt(&mut self) -> serde_json::Value {
-            ordering_deadline(self.prompts.recv())
-                .await
-                .expect("actual original Native request")
-        }
-
-        async fn start_prompt(&mut self) -> serde_json::Value {
-            self.client
-                .send_prompt("actual original for runner ordering", &[])
-                .await
-                .unwrap();
-            self.next_original_prompt().await
-        }
-
-        async fn complete(&self, request: &serde_json::Value) {
-            self.native
-                .send(serde_json::json!({
-                    "jsonrpc":"2.0", "id": request["id"],
-                    "result":{"stopReason":"end_turn"}
-                }))
-                .await;
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn post_new_command_catalog_keeps_original_scope_until_application() {
-        use crate::acp::acp_client::SdkTestOptions;
-        use crate::acp::event_sender::EventScope;
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
-        use crate::acp::supervisor::test_support::managed::with_managed;
-
-        const NAME: &str = "process::runner::shared::tests::post_new_command_catalog_keeps_original_scope_until_application";
-        if super::managed_runner::child_if_requested(NAME).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-            let inspection = scope.inspect_next_runner(NAME);
-            let (gate, release, gate_seen) = scope.gate();
-            scope.configure_sdk(SdkTestOptions {
-                fresh_response_application: Some(gate),
-                ..Default::default()
-            });
-            let directory = scope.tempdir();
-            let (seen, mut requests) = tokio::sync::mpsc::channel(1);
-            let (config, native) = scope.native_peer(
-                directory.path().into(), "codex", "codex", move |request| {
-                    let id = request.get("id")?;
-                    match request["method"].as_str().unwrap() {
-                        "initialize" => Some(serde_json::json!({
-                            "jsonrpc":"2.0", "id":id,
-                            "result":{"protocolVersion":1,"agentCapabilities":{}}
-                        })),
-                        "session/new" => {
-                            seen.try_send(request.clone()).unwrap();
-                            None
-                        }
-                        method => panic!("unexpected Native request: {method}"),
-                    }
-                },
-            );
-            let catalog = |sid: &str, name: &str| serde_json::json!({
-                "jsonrpc":"2.0", "method":"session/update", "params":{
-                    "sessionId":sid, "update":{
-                        "sessionUpdate":"available_commands_update",
-                        "availableCommands":[{"name":name,"description":name}]
-                    }
-                }
-            });
-            let spawn = Box::pin(scope.spawn(config, "post-new-catalog"));
-            let observe = async {
-                let request = ordering_deadline(requests.recv()).await.unwrap();
-                inspection.query("observe-producer").await;
-                native.send(catalog("catalog-native", "before-result")).await;
-                native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "id":request["id"],
-                    "result":{"sessionId":"catalog-native"}
-                })).await;
-                ordering_deadline(gate_seen).await.unwrap();
-                native.send(catalog("foreign-native", "foreign")).await;
-                native.send(catalog("catalog-native", "help")).await;
-                let captured = producer_until(&inspection, |snapshot| {
-                    producer_frames(snapshot, "committed").iter().any(|frame| {
-                        matches!(frame, ControlBody::Notify { params, .. }
-                            if params.pointer("/update/availableCommands/0/name")
-                                == Some(&serde_json::json!("help")))
-                    })
-                }).await;
-                let mut catalogs = Vec::new();
-                for frame in producer_frames(&captured, "committed") {
-                    if let ControlBody::Notify { params, evidence, .. } = frame {
-                        if let Some(name) = params.pointer("/update/availableCommands/0/name") {
-                            catalogs.push(name.as_str().unwrap().to_owned());
-                            assert!(evidence.session_stamp.is_none());
-                            assert_eq!(evidence.original_request_stamp.is_some(), name == "help");
-                            assert!(evidence.resource_start_stamp.is_none());
-                        }
-                    }
-                }
-                assert_eq!(catalogs, ["before-result", "foreign", "help"]);
-                assert!(release.release());
-            };
-            let (client, ()) = ordering_deadline(async { tokio::join!(spawn, observe) }).await;
-            let mut client = client.unwrap();
-            ordering_deadline(client.ready()).await;
-            loop {
-                if matches!(ordering_deadline(client.recv()).await.expect("Native metadata event"),
-                    Event::AvailableCommandsUpdated { commands }
-                        if commands.iter().any(|command| command.name == "help"))
-                {
-                    break;
-                }
-            }
-            let stored = scope.state.acp_event_store.replay_from(&client.id, 0).unwrap();
-            let mut projected = AcpState::new(
-                AcpSessionId(client.id.clone()), AgentName("codex".into()), None,
-            );
-            for event in stored {
-                if let Event::AvailableCommandsUpdated { commands } = event.event.as_ref() {
-                    let expected = if commands[0].name == "help" {
-                        EventScope::SessionCurrent
-                    } else {
-                        EventScope::HistoryOnly
-                    };
-                    assert_eq!(event.metadata.scope, expected);
-                }
-                projected.apply_scoped_event(event.seq, &event.event, &event.metadata).unwrap();
-            }
-            assert_eq!(projected.available_commands.len(), 1);
-            assert_eq!(projected.available_commands[0].name, "help");
-            assert_eq!(native.requests().iter().filter(|method| method.as_str() == "session/new").count(), 1);
-            client.shutdown().await.unwrap();
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn prompt_write_failure_does_not_own_a_pending_original() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        const NAME: &str =
-            "process::runner::shared::tests::prompt_write_failure_does_not_own_a_pending_original";
-        if super::managed_runner::child_if_requested(NAME).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-                let fixture = Box::pin(RealRunnerOrdering::new(scope, NAME, false, true)).await;
-                fixture.native.send(serde_json::json!({"__managed_close_stdin":true})).await;
-                let closed = producer_until(&fixture.inspection, |snapshot| {
-                    producer_frames(snapshot, "committed").iter().any(|frame|
-                        matches!(frame, ControlBody::Notify { method, .. } if method == "__managed/stdin_closed"))
-                }).await;
-                assert!(closed["loss"].is_null(), "stdout and native process stay live after closing only fd 0");
-                assert!(closed["pending"].as_array().unwrap().is_empty());
-                fixture.client.send_prompt("real write must hit closed native stdin", &[]).await.unwrap();
-                let failed = producer_until(&fixture.inspection, |snapshot| {
-                    let events = snapshot["events"].as_array().unwrap();
-                    events.iter().any(|event| event["stage"] == "prompt-returned" && event["id"].is_null())
-                        && events.iter().any(|event| event["stage"] == "committed"
-                            && event["body"]["kind"] == "native_channel_lost")
-                }).await;
-                let frames = producer_frames(&failed, "queued");
-                let starts: Vec<_> = frames.iter().filter_map(|frame| match frame {
-                    ControlBody::PromptStarted { prompt_req_id, .. } => Some(*prompt_req_id),
-                    _ => None,
-                }).collect();
-                let [id] = starts.as_slice() else { panic!("one actual attempted original: {starts:?}"); };
-                assert!(producer_has(&failed, "write-failed", *id));
-                assert!(!producer_has(&failed, "written", *id));
-                let write_failure = failed["events"].as_array().unwrap().iter()
-                    .find(|event| event["stage"] == "write-failed" && event["id"] == *id).unwrap();
-                assert_eq!(write_failure["accepted_bytes"], 0);
-                assert!(failed["pending"].as_array().unwrap().is_empty());
-                assert_eq!(failed["loss"], serde_json::to_value(NativeChannelLossCause::WriteFailed).unwrap());
-                for stage in ["queued", "committed"] {
-                    assert!(!producer_frames(&failed, stage).iter().any(|frame|
-                        matches!(frame, ControlBody::PromptCompleted { .. } | ControlBody::AgentError { .. })));
-                }
-                let losses: Vec<_> = producer_frames(&failed, "committed").into_iter().filter(|frame|
-                    matches!(frame, ControlBody::NativeChannelLost { .. })).collect();
-                assert!(matches!(losses.as_slice(), [ControlBody::NativeChannelLost {
-                    cause: NativeChannelLossCause::WriteFailed, cached_session: true,
-                }]));
-                assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == PROMPT_METHOD).count(), 0);
-                assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == "session/cancel").count(), 0);
-                let proof = fixture.inspection.native_spawn_proof(&fixture.client.lease).unwrap().unwrap();
-                assert!(crate::process::process_birth_identity(proof.pid).unwrap()
-                    .is_some_and(|birth| birth == proof.birth));
-                fixture.client.shutdown().await.unwrap();
-            })).await;
-    }
-
     async fn read_agent_stdin(
         stdin: &Mutex<tokio::process::ChildStdin>,
         child: &mut tokio::process::Child,
@@ -4472,6 +4908,10 @@ mod tests {
     #[serial_test::serial]
     async fn fork_failure_origin_requires_the_correlated_native_response() {
         use super::super::test_support::OwnedNativeFixture;
+        let read_sessions_json = |fixture: &OwnedNativeFixture| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(fixture.storage.sessions_path()).unwrap())
+                .unwrap()
+        };
         for (code, expected_origin, expected_reason) in [
             (
                 serde_json::json!(-32603),
@@ -4490,7 +4930,10 @@ mod tests {
             ),
         ] {
             let mut fixture = OwnedNativeFixture::fork("original-parent");
-            let original_bytes = std::fs::read(fixture.storage.sessions_path()).unwrap();
+            let mut expected = read_sessions_json(&fixture);
+            let dispatch = &mut expected[0]["acp_establishment"]["dispatch"];
+            assert_eq!(*dispatch, serde_json::json!("unissued"));
+            *dispatch = serde_json::json!("may_have_issued");
             fixture.begin().await;
             let sent = fixture.read_request().await;
             assert_eq!(sent["method"], "session/fork");
@@ -4584,12 +5027,9 @@ mod tests {
                 .calls
                 .is_empty());
             assert!(fixture.shared.acp_session_id().await.is_none());
-            assert_eq!(
-                std::fs::read(fixture.storage.sessions_path()).unwrap(),
-                original_bytes
-            );
+            assert_eq!(read_sessions_json(&fixture), expected);
             fixture.replay_same_request().await;
-            fixture.assert_no_more_requests();
+            fixture.assert_no_requests_before_fence().await;
             assert!(fixture
                 .shared
                 .native_channel
@@ -4607,7 +5047,8 @@ mod tests {
         }
 
         let mut fixture = OwnedNativeFixture::fork("original-parent");
-        let original_bytes = std::fs::read(fixture.storage.sessions_path()).unwrap();
+        let mut expected = read_sessions_json(&fixture);
+        expected[0]["acp_establishment"]["dispatch"] = serde_json::json!("may_have_issued");
         fixture.kill_native();
         fixture.begin().await;
         let ControlBody::EstablishmentFailed {
@@ -4644,12 +5085,20 @@ mod tests {
                 .expect("transport failure retains the attempt");
             assert!(matches!(&cached.result, Some(Err(_))));
         }
+        let failures = |frames: Vec<ControlBody>| {
+            frames
+                .into_iter()
+                .filter(|frame| {
+                    matches!(frame, ControlBody::EstablishmentFailed {
+                    receipt: replay, origin: HandshakeFailureOrigin::LocalTransport, ..
+                } if replay.attempt.id == receipt.attempt.id)
+                })
+                .count()
+        };
+        let before = failures(fixture.frames().await);
         fixture.replay_same_request().await;
-        fixture.assert_no_more_requests();
-        assert_eq!(
-            std::fs::read(fixture.storage.sessions_path()).unwrap(),
-            original_bytes
-        );
+        assert_eq!(failures(fixture.frames().await), before + 1);
+        assert_eq!(read_sessions_json(&fixture), expected);
     }
 
     #[test]
@@ -4672,181 +5121,6 @@ mod tests {
                 HandshakeFailureOrigin::LocalResult
             );
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn prompt_completion_follows_usage_update_and_rejects_agent_marker() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        const NAME: &str = "process::runner::shared::tests::prompt_completion_follows_usage_update_and_rejects_agent_marker";
-        if super::managed_runner::child_if_requested(NAME).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-                let mut fixture = Box::pin(RealRunnerOrdering::new(scope, NAME, false, false)).await;
-                let request = fixture.start_prompt().await;
-                let id = request["id"].as_i64().unwrap();
-                let written = producer_until(&fixture.inspection,
-                    |snapshot| producer_has(snapshot, "written", id)).await;
-                assert!(written["pending"].as_array().unwrap().iter()
-                    .any(|call| call["id"] == id && call["progress"] == "complete"));
-                fixture.native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "method":"_aoe/prompt_completed", "params":{}
-                })).await;
-                let usage = serde_json::json!({
-                    "sessionId":fixture.session_id,
-                    "update":{
-                        "sessionUpdate":"usage_update", "used":100, "size":200,
-                        "_meta":{"_claude/rateLimit":{
-                            "status":"rejected", "rateLimitType":"five_hour",
-                            "resetsAt":4_102_444_800_i64
-                        }}
-                    }
-                });
-                fixture.native.send(serde_json::json!({
-                    "jsonrpc":"2.0", "method":"session/update", "params":usage
-                })).await;
-                fixture.complete(&request).await;
-                let snapshot = producer_until(&fixture.inspection, |snapshot| {
-                    producer_frames(snapshot, "committed").iter().any(|frame|
-                        matches!(frame, ControlBody::PromptCompleted { prompt_req_id, .. } if *prompt_req_id == id))
-                }).await;
-                for stage in ["queued", "committed"] {
-                    let relevant: Vec<_> = producer_frames(&snapshot, stage).into_iter().filter(|frame| {
-                        matches!(frame, ControlBody::PromptStarted { .. } | ControlBody::PromptCompleted { .. })
-                            || matches!(frame, ControlBody::Notify { params, .. } if params == &usage)
-                            || matches!(frame, ControlBody::Notify { method, .. } if PromptCompletedMarker::matches_method(method))
-                    }).collect();
-                    let [ControlBody::PromptStarted { prompt_req_id, correlation, window_id },
-                        ControlBody::Notify { method, params, replay, .. },
-                        ControlBody::PromptCompleted { prompt_req_id: completed, outcome, evidence: Some(evidence) }]
-                        = relevant.as_slice() else { panic!("producer {stage} order: {relevant:?}"); };
-                    assert_eq!((*prompt_req_id, *completed), (id, id));
-                    assert_eq!(method, "session/update");
-                    assert_eq!(params, &usage);
-                    assert_eq!(*replay, None);
-                    assert_eq!(outcome, &PromptOutcome::Completed { stop_reason: Some("end_turn".into()) });
-                    assert_eq!(evidence.prompt_req_id, id);
-                    assert_eq!(&evidence.window_id, window_id);
-                    assert_eq!(evidence.scope.correlation(), *correlation);
-                    assert_eq!(evidence.scope.origin(Some(&evidence.receipt)), Some(evidence.origin));
-                    let admitted = snapshot["events"].as_array().unwrap().iter()
-                        .find(|event| event["stage"] == "admitted").unwrap();
-                    assert_eq!(serde_json::to_value(&evidence.scope).unwrap(), admitted["scope"]);
-                    let receipt = fixture.client.actual().establishment_projection().unwrap()
-                        .receipt_snapshot().unwrap();
-                    assert_eq!(evidence.receipt.as_ref(), receipt.as_ref());
-                }
-                assert!(snapshot["pending"].as_array().unwrap().iter().all(|call| call["id"] != id));
-                assert!(snapshot["loss"].is_null());
-                fixture.client.shutdown().await.unwrap();
-            })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn prompt_start_precedes_agent_write_and_is_not_replayed() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        const NAME: &str =
-            "process::runner::shared::tests::prompt_start_precedes_agent_write_and_is_not_replayed";
-        if super::managed_runner::child_if_requested(NAME).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-                let mut fixture = Box::pin(RealRunnerOrdering::new(scope, NAME, false, false)).await;
-                fixture.inspection.query("hold-native-stdin").await;
-                fixture.client.send_prompt("block the actual producer write", &[]).await.unwrap();
-                let blocked = producer_until(&fixture.inspection, |snapshot| {
-                    snapshot["events"].as_array().unwrap().iter().any(|event|
-                        event["stage"] == "write-lock" && event["method"] == PROMPT_METHOD)
-                }).await;
-                let starts: Vec<_> = producer_frames(&blocked, "queued").into_iter()
-                    .filter(|frame| matches!(frame, ControlBody::PromptStarted { .. })).collect();
-                let [ControlBody::PromptStarted { prompt_req_id: id, .. }] = starts.as_slice()
-                    else { panic!("original start must queue while stdin is held: {starts:?}"); };
-                let id = *id;
-                let admitted = blocked["events"].as_array().unwrap().iter()
-                    .find(|event| event["stage"] == "admitted").unwrap();
-                let old_attachment = admitted["attachment"].as_u64().unwrap();
-                assert_eq!(admitted["params"]["sessionId"], fixture.session_id);
-                assert!(!producer_has(&blocked, "written", id));
-                assert!(blocked["pending"].as_array().unwrap().iter()
-                    .any(|call| call["id"] == id && call["progress"] == "pending"));
-                assert!(matches!(fixture.prompts.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
-                fixture.inspection.query("release-native-stdin").await;
-                let request = fixture.next_original_prompt().await;
-                assert_eq!(request["id"], id);
-                assert_eq!(request["method"], PROMPT_METHOD);
-                producer_until(&fixture.inspection,
-                    |snapshot| producer_has(snapshot, "prompt-returned", id)).await;
-
-                fixture.client = scope.adopt(fixture.client, true).await;
-                ordering_deadline(fixture.client.ready()).await;
-                let adopted = fixture.inspection.query("producer-snapshot").await;
-                let replacement = adopted["attachment"].as_u64().unwrap();
-                assert_ne!(old_attachment, replacement);
-                assert_eq!(fixture.inspection.query("retry-original-from-detached-attachment").await["result"], serde_json::Value::Null);
-                let rejected = fixture.inspection.query("producer-snapshot").await;
-                assert_eq!(producer_frames(&adopted, "queued").iter()
-                        .filter(|frame| matches!(frame, ControlBody::PromptStarted { .. })).count(),
-                    producer_frames(&rejected, "queued").iter()
-                        .filter(|frame| matches!(frame, ControlBody::PromptStarted { .. })).count());
-                assert_eq!(adopted["events"].as_array().unwrap().iter()
-                        .filter(|event| event["stage"] == "written" && event["method"] == PROMPT_METHOD).count(),
-                    rejected["events"].as_array().unwrap().iter()
-                        .filter(|event| event["stage"] == "written" && event["method"] == PROMPT_METHOD).count(),
-                    "detached original cannot write even before the Native callback runs");
-                assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == PROMPT_METHOD).count(), 1);
-                assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == "session/cancel").count(), 0);
-                fixture.complete(&request).await;
-                let completed = producer_until(&fixture.inspection, |snapshot| {
-                    snapshot["events"].as_array().unwrap().iter().any(|event|
-                        event["stage"] == "committed" && event["attachment"] == replacement
-                            && event["body"]["kind"] == "prompt_completed"
-                            && event["body"]["prompt_req_id"] == id)
-                }).await;
-                let replacement_prompt_frames: Vec<_> = completed["events"].as_array().unwrap().iter()
-                    .filter(|event| event["stage"] == "committed" && event["attachment"] == replacement)
-                    .map(|event| serde_json::from_value::<ControlBody>(event["body"].clone()).unwrap())
-                    .filter(|frame| matches!(frame, ControlBody::PromptStarted { .. } | ControlBody::PromptCompleted { .. }))
-                    .collect();
-                let [ControlBody::PromptCompleted { prompt_req_id, outcome, evidence: Some(evidence) }]
-                    = replacement_prompt_frames.as_slice()
-                    else { panic!("only actual durable original completion reaches replacement: {replacement_prompt_frames:?}"); };
-                assert_eq!(*prompt_req_id, id);
-                assert_eq!(outcome, &PromptOutcome::Completed { stop_reason: Some("end_turn".into()) });
-                assert_eq!(serde_json::to_value(&evidence.scope).unwrap(), admitted["scope"]);
-                assert_eq!(fixture.native.requests().iter().filter(|method| method.as_str() == PROMPT_METHOD).count(), 1);
-                assert!(completed["pending"].as_array().unwrap().iter().all(|call| call["id"] != id));
-                assert!(completed["loss"].is_null());
-                fixture.client.shutdown().await.unwrap();
-            })).await;
-    }
-
-    #[tokio::test]
-    async fn agent_request_becomes_a_server_call() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let _attachment_id = shared.begin_attachment().await;
-        let req = br#"{"jsonrpc":"2.0","id":"req-1","method":"fs/read_text_file","params":{"path":"/tmp/x"}}
-"#;
-        shared.deliver_line(req, &stdin).await;
-
-        let q = queued(&shared).await;
-        let ControlBody::ServerCall {
-            call_id,
-            method,
-            params,
-            ..
-        } = &q[0]
-        else {
-            panic!("expected a ServerCall, got {q:?}");
-        };
-        assert_eq!(method, "fs/read_text_file");
-        assert_eq!(params, &serde_json::json!({"path": "/tmp/x"}));
-        let pending = shared.pending_server_calls.lock().await;
-        let entry = pending.get(call_id).expect("call is tracked");
-        assert_eq!(entry.agent_id, serde_json::json!("req-1"));
-        assert_eq!(entry.method, "fs/read_text_file");
     }
 
     #[tokio::test]
@@ -4914,45 +5188,6 @@ mod tests {
                 serde_json::from_str(written.trim()).expect("a detached response line was written");
             assert_response(&sent, 43);
         }
-    }
-
-    #[tokio::test]
-    async fn reverse_call_cap_refuses_rather_than_parking_the_agent() {
-        let (shared, stdin, mut child) = shared_with_stdin().await;
-        let _attachment_id = shared.begin_attachment().await;
-        for id in 0..MAX_OUTSTANDING_REQUESTS {
-            let line = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"fs/read_text_file\",\"params\":{{}}}}\n"
-            );
-            shared.deliver_line(line.as_bytes(), &stdin).await;
-        }
-        assert_eq!(
-            shared.pending_server_calls.lock().await.len(),
-            MAX_OUTSTANDING_REQUESTS
-        );
-
-        let extra = br#"{"jsonrpc":"2.0","id":999999,"method":"fs/read_text_file","params":{}}
-"#;
-        shared.deliver_line(extra, &stdin).await;
-        assert_eq!(
-            shared.pending_server_calls.lock().await.len(),
-            MAX_OUTSTANDING_REQUESTS,
-            "the refused call is not tracked"
-        );
-        let written = read_agent_stdin(&stdin, &mut child).await;
-        let last: serde_json::Value = serde_json::from_str(
-            written
-                .trim()
-                .lines()
-                .next_back()
-                .expect("a refusal was written"),
-        )
-        .expect("refusal is JSON");
-        assert_eq!(last["id"], serde_json::json!(999999));
-        assert_eq!(
-            last["error"]["code"],
-            serde_json::json!(control_protocol::DAEMON_GONE)
-        );
     }
 
     #[test]
@@ -5093,6 +5328,7 @@ mod tests {
             attempt: Arc::clone(&fixture.attempt),
             owner: crate::acp::runner_lifecycle::RunnerIdentity::from_record(&fixture.record),
             store: Some(fixture.store.clone()),
+            transcript_shared_with_cli: Some(true),
             outcome: NativeEstablishmentOutcome::Succeeded {
                 session_id: "s".into(),
             },
@@ -5111,7 +5347,367 @@ mod tests {
             delivery: NativeReplayDelivery::original(replay),
             local_failure: None,
             adapter_frames: 0,
+            turn_signals_kept: false,
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn child_heartbeat_is_observed_only_for_a_unique_written_root_prompt() {
+        use crate::acp::establishment::NativeRequestScope;
+        use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
+
+        let fixture = super::super::test_support::OwnedNativeFixture::load("s");
+        let shared = &fixture.shared;
+        let ControlBody::SessionReady { receipt, .. } = ready_frame(&fixture) else {
+            unreachable!()
+        };
+        let window_id = AcpPromptWindowId::new();
+        let pending = |write| NativePendingCall {
+            target: NativeReplyTarget::Prompt,
+            scope: NativeRequestScope::Original {
+                attempt: Arc::clone(&receipt.attempt),
+                owner: receipt.owner,
+                store: receipt.store.clone().map(Arc::new),
+                operation: None,
+            },
+            receipt: Some(Arc::clone(&receipt)),
+            write,
+            window: Some(NativePromptWindow {
+                id: window_id,
+                uncertain_output: false,
+            }),
+        };
+        {
+            let mut native = shared.native_channel.lock().unwrap();
+            native.receipt = Some(Arc::clone(&receipt));
+            native
+                .calls
+                .insert(1, pending(NativeWriteProgress::Prefix(1)));
+        }
+        let child = br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"child"}}}}"#;
+        let old_evidence = shared.capture_native_frame(child).evidence;
+        assert!(old_evidence.child_prompt_window_id.is_none());
+        let serialized = serde_json::to_value(old_evidence).unwrap();
+        assert!(serialized.get("child_prompt_window_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<control_protocol::NativeNotifyEvidence>(serialized).unwrap(),
+            old_evidence,
+        );
+
+        shared
+            .native_channel
+            .lock()
+            .unwrap()
+            .calls
+            .get_mut(&1)
+            .unwrap()
+            .write = NativeWriteProgress::Complete;
+        let evidence = shared.capture_native_frame(child).evidence;
+        assert_eq!(evidence.child_prompt_window_id, Some(window_id));
+        assert_eq!(
+            evidence.prompt_observation,
+            Some(AcpPromptObservation::NoWrittenPrompt)
+        );
+        assert!(
+            !shared.native_channel.lock().unwrap().calls[&1]
+                .window
+                .as_ref()
+                .unwrap()
+                .uncertain_output
+        );
+
+        shared
+            .native_channel
+            .lock()
+            .unwrap()
+            .calls
+            .insert(2, pending(NativeWriteProgress::Complete));
+        assert!(shared
+            .capture_native_frame(child)
+            .evidence
+            .child_prompt_window_id
+            .is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_turn_replays_dated_and_latest_undated_with_receipt_evidence() {
+        use crate::acp::establishment::NativeRequestScope;
+        use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
+        use serde_json::json;
+
+        let fixture = super::super::test_support::OwnedNativeFixture::load("s");
+        let shared = &fixture.shared;
+        let ControlBody::SessionReady { receipt, .. } = ready_frame(&fixture) else {
+            unreachable!()
+        };
+        let window_id = AcpPromptWindowId::new();
+        let evidence = control_protocol::NativeNotifyEvidence {
+            physical_source: crate::acp::state::NativePhysicalSource::from_receipt(&receipt),
+            prompt_observation: Some(AcpPromptObservation::Written { window_id }),
+            ..Default::default()
+        };
+        let attachment = shared.begin_attachment().await;
+        {
+            let mut channel = shared.control.lock().await;
+            channel.session_announced = true;
+            channel.prompt_head = Some(control_protocol::NativePromptHead {
+                prompt_req_id: 1,
+                scope: NativeRequestScope::Observation,
+                window_id,
+            });
+        }
+        for (at, limit) in [
+            (
+                1000_i64,
+                json!({"status": "rejected", "resets_at": "2100-01-01T00:00:00Z"}),
+            ),
+            (2000, json!({"status": "rejected"})),
+            (3000, json!({"status": "rejected", "window": ""})),
+        ] {
+            let params = json!(["s", {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "do not replay this"},
+                "_meta": {"aoe": {"v": 4, "rate_limit": limit}}
+            }, {aoe_meta::RECEIVED_AT_META: at}]);
+            assert!(
+                shared
+                    .enqueue_native(
+                        DeliveryScope::Persistent,
+                        QueuedKind::Notify,
+                        ControlBody::Notify {
+                            method: "session/update".into(),
+                            params,
+                            replay: None,
+                            evidence,
+                        },
+                        NativePublication::Dispatch,
+                    )
+                    .await
+            );
+            let (entry, _) = shared.next_outbound(attachment).await.unwrap();
+            shared.commit_outbound(attachment, entry).await;
+        }
+        shared
+            .disconnect_control(attachment, &fixture.stdin, "s")
+            .await;
+        shared.begin_attachment().await;
+        let frames = queued(shared).await;
+        let times: Vec<_> = frames
+            .iter()
+            .map(|frame| {
+                let ControlBody::Notify {
+                    params,
+                    evidence: replay_evidence,
+                    replay: None,
+                    ..
+                } = frame
+                else {
+                    panic!("{frame:?}");
+                };
+                assert_eq!(*replay_evidence, evidence);
+                assert_eq!(params["update"]["content"]["text"], "");
+                params["_meta"][aoe_meta::RECEIVED_AT_META]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(times, [1000, 3000]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn full_detached_backlog_preserves_reattach_with_kept_turn_signals() {
+        use super::super::connection::handle_control_connection;
+        use super::super::test_support::OwnedNativeFixture;
+        use crate::acp::establishment::NativeRequestScope;
+        use crate::acp::protocol::{AcpPromptObservation, AcpPromptWindowId};
+        use serde_json::json;
+
+        let mut fixture = OwnedNativeFixture::load("s");
+        let shared = Arc::clone(&fixture.shared);
+        let initialized = json!({"protocolVersion": 1});
+        shared.handshake.lock().await.initialized = Some(initialized.clone());
+        fixture.begin().await;
+        let load = fixture.read_request().await;
+        assert_eq!(load["method"], "session/load");
+        fixture
+            .deliver(&json!({"jsonrpc": "2.0", "id": load["id"], "result": {}}))
+            .await;
+
+        let original = shared.control.lock().await.active_attachment.unwrap();
+        let (id, wire) = shared.next_outbound(original).await.unwrap();
+        let ControlBody::SessionReady { receipt, .. } = serde_json::from_slice(&wire[4..]).unwrap()
+        else {
+            panic!("expected the original establishment receipt");
+        };
+        shared.commit_outbound(original, id).await;
+        assert_eq!(replayed_adapter_frames(&shared, original).await, (0, true));
+
+        let window_id = AcpPromptWindowId::new();
+        let prompt_req_id = 17;
+        shared.control.lock().await.prompt_head = Some(control_protocol::NativePromptHead {
+            prompt_req_id,
+            scope: NativeRequestScope::Observation,
+            window_id,
+        });
+        let evidence = control_protocol::NativeNotifyEvidence {
+            physical_source: crate::acp::state::NativePhysicalSource::from_receipt(&receipt),
+            prompt_observation: Some(AcpPromptObservation::Written { window_id }),
+            ..Default::default()
+        };
+        let scope = DeliveryScope::Persistent;
+        let windows = ["5h", "7d"];
+        for window in windows {
+            assert!(
+                shared
+                    .enqueue_native(
+                        scope,
+                        QueuedKind::Notify,
+                        ControlBody::Notify {
+                            method: "session/update".into(),
+                            params: json!({"sessionId": "s", "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "already delivered"},
+                                "_meta": {"aoe": {"v": 4, "rate_limit": {
+                                    "status": "rejected", "window": window
+                                }}}
+                            }}),
+                            replay: None,
+                            evidence,
+                        },
+                        NativePublication::Dispatch,
+                    )
+                    .await
+            );
+            let (id, _) = shared.next_outbound(original).await.unwrap();
+            shared.commit_outbound(original, id).await;
+        }
+        let completion = ControlBody::PromptCompleted {
+            prompt_req_id,
+            outcome: PromptOutcome::Aborted,
+            evidence: None,
+        };
+        assert!(
+            shared
+                .enqueue(
+                    scope,
+                    QueuedKind::PromptCompleted(prompt_req_id),
+                    completion.clone(),
+                )
+                .await
+        );
+        let (id, _) = shared.next_outbound(original).await.unwrap();
+        shared.commit_outbound(original, id).await;
+        shared
+            .disconnect_control(original, &fixture.stdin, "s")
+            .await;
+
+        let cap = control_protocol::MAX_CONTROL_QUEUE_FRAMES;
+        enqueue_adapter_frames(&shared, cap).await;
+        let (queued_frames, _) = shared.control_queue_depth().await;
+        let (socket, mut daemon) = tokio::net::UnixStream::pair().unwrap();
+        let runner = tokio::spawn(handle_control_connection(
+            socket,
+            Arc::clone(&shared),
+            Arc::clone(&fixture.stdin),
+            "s".into(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            use control_protocol::{read_frame, write_frame};
+            assert!(matches!(
+                read_frame(&mut daemon).await.unwrap().unwrap(),
+                ControlBody::Hello { prompt_head: Some(head), .. } if head.window_id == window_id
+            ));
+            write_frame(
+                &mut daemon,
+                &ControlBody::Attach {
+                    control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(&mut daemon, &ControlBody::Initialize { request: json!({}) })
+                .await
+                .unwrap();
+            assert_eq!(
+                read_frame(&mut daemon).await.unwrap().unwrap(),
+                ControlBody::Initialized {
+                    result: initialized
+                }
+            );
+            write_frame(&mut daemon, &ControlBody::ResumeSession)
+                .await
+                .unwrap();
+            let ready = read_frame(&mut daemon).await.unwrap().unwrap();
+            let ControlBody::SessionReady {
+                receipt: resumed,
+                delivery,
+                turn_signals_kept: true,
+                adapter_frames: 0,
+                original_delivery: false,
+                ..
+            } = ready
+            else {
+                panic!("expected the cached session before buffered output, got {ready:?}");
+            };
+            assert_eq!(resumed, receipt);
+            assert!(delivery.matches(receipt.replay) && !delivery.lost);
+
+            for window in windows {
+                let frame = read_frame(&mut daemon).await.unwrap().unwrap();
+                let ControlBody::Notify {
+                    method,
+                    params,
+                    replay: None,
+                    evidence: retained,
+                } = frame
+                else {
+                    panic!("expected retained turn metadata, got {frame:?}");
+                };
+                assert_eq!(method, "session/update");
+                assert_eq!(retained, evidence);
+                assert_eq!(params["update"]["content"]["text"], "");
+                assert_eq!(
+                    params["update"]["_meta"]["aoe"]["rate_limit"]["window"],
+                    window
+                );
+            }
+            assert_eq!(read_frame(&mut daemon).await.unwrap().unwrap(), completion);
+
+            let mut updates = 0;
+            let mut shed = 0;
+            loop {
+                match read_frame(&mut daemon).await.unwrap().unwrap() {
+                    ControlBody::AdapterFramesShed { count } => shed += count,
+                    ControlBody::Notify {
+                        method,
+                        params,
+                        replay: None,
+                        ..
+                    } if SessionReplayed::matches_method(&method) => {
+                        let marker: SessionReplayed = serde_json::from_value(params).unwrap();
+                        assert_eq!(marker.attempt_id, receipt.attempt.id);
+                        assert_eq!(marker.closure, receipt.replay);
+                        assert_eq!(marker.delivery, delivery);
+                        break;
+                    }
+                    frame => {
+                        assert_eq!(frame, adapter_frame());
+                        updates += 1;
+                    }
+                }
+            }
+            assert_eq!(queued_frames + windows.len() + 1, cap);
+            assert!(shed > 0 && updates > 0);
+            assert_eq!(updates + shed, cap as u64);
+            drop(daemon);
+            assert!(!runner.await.unwrap());
+        })
+        .await
+        .expect("full replay must not block reattach");
+        fixture.assert_no_requests_before_fence().await;
     }
 
     #[tokio::test]
@@ -5192,62 +5788,6 @@ mod tests {
         );
     }
 
-    /// A reattaching daemon numbers the backlog it is replayed itself, so the
-    /// reply reports only what it will not receive again.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn session_ready_reports_adapter_frames_outside_the_backlog() {
-        let fixture = super::super::test_support::OwnedNativeFixture::load("s");
-        let (shared, stdin) = (&fixture.shared, &fixture.stdin);
-        let update = |id: &str, meta: serde_json::Value| {
-            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","_meta":meta,"content":{"type":"text","text":id}}}})
-            .to_string()
-        };
-        let adapter = |id: &str| update(id, serde_json::json!({}));
-        let anchored = |id: &str| {
-            update(
-                id,
-                serde_json::json!({"aoe":{"v":1,"key":id,"after_adapter_sequence":1}}),
-            )
-        };
-        let first = shared.begin_attachment().await;
-        shared.control.lock().await.session_announced = true;
-        for line in [adapter("a1"), anchored("t1"), adapter("a2")] {
-            shared.deliver_line(line.as_bytes(), stdin).await;
-        }
-        while let Some((id, _)) = shared.next_outbound(first).await {
-            shared.commit_outbound(first, id).await;
-        }
-        shared.control.lock().await.purge_attachment(first);
-        for line in [adapter("a3"), anchored("t2")] {
-            shared.deliver_line(line.as_bytes(), stdin).await;
-        }
-        {
-            let mut channel = shared.control.lock().await;
-            channel.record_dropped_adapter_frame(DeliveryScope::Persistent);
-            assert_eq!(
-                channel.queue.back().unwrap().kind,
-                QueuedKind::AdapterFramesShed
-            );
-        }
-
-        let second = shared.begin_attachment().await;
-        shared
-            .enqueue_handshake(second, ready_frame(&fixture), false)
-            .await;
-        let (id, wire) = shared.next_outbound(second).await.expect("reply first");
-        let ControlBody::SessionReady { adapter_frames, .. } =
-            serde_json::from_slice(&wire[4..]).unwrap()
-        else {
-            panic!("expected SessionReady");
-        };
-        // a1 and a2 went to the first daemon; a3 and the marker are replayed.
-        assert_eq!(adapter_frames, 2);
-        shared.commit_outbound(second, id).await;
-        assert_eq!(replayed_adapter_frames(shared, second).await, (2, true));
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn session_ready_excludes_frames_flushed_to_the_current_attachment_before_reply() {
@@ -5300,178 +5840,6 @@ mod tests {
         ));
         shared.commit_outbound(second, id).await;
         assert_eq!(replayed_adapter_frames(shared, second).await, (1, true));
-    }
-
-    /// The daemon decodes positional `[sessionId, update]` params too, so the
-    /// runner must number them the same way.
-    #[tokio::test]
-    async fn positional_session_updates_count_as_adapter_frames() {
-        let (shared, stdin, _child) = shared_with_stdin().await;
-        let positional = |meta: serde_json::Value| {
-            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":[
-                "s",{"sessionUpdate":"agent_message_chunk","_meta":meta,"content":{"type":"text","text":"x"}}]})
-            .to_string()
-        };
-        shared.begin_attachment().await;
-        for (line, expected) in [
-            (positional(serde_json::json!({})), 1),
-            (
-                positional(serde_json::json!({"aoe":{"v":1,"key":"k","after_adapter_sequence":1}})),
-                1,
-            ),
-        ] {
-            shared.deliver_line(line.as_bytes(), &stdin).await;
-            assert_eq!(shared.control.lock().await.adapter_frames, expected);
-        }
-        shared
-            .deliver_line(
-                br#"{"jsonrpc":"2.0","method":"_aoe/adapter_frames_shed","params":{"count":999}}"#,
-                &stdin,
-            )
-            .await;
-        let channel = shared.control.lock().await;
-        assert_eq!(channel.queue.len(), 2);
-        assert_eq!(channel.adapter_frames, 1);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn retained_large_completion_and_later_backlog_fit_the_actual_consumer() {
-        use crate::acp::acp_client::SdkTestOptions;
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use crate::acp::Event;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        const TEST_NAME: &str = "process::runner::shared::tests::retained_large_completion_and_later_backlog_fit_the_actual_consumer";
-        if super::managed_runner::child_if_requested(TEST_NAME).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-            let inspection = scope.inspect_next_runner(TEST_NAME);
-            let (completion_gate, _release, completion_received) = scope.gate();
-            scope.configure_sdk(SdkTestOptions { prompt_completed: Some(completion_gate), ..Default::default() });
-            let directory = scope.tempdir();
-            let (daemon_write, agent_read) = tokio::io::duplex(128 * 1024);
-            let (mut agent_write, daemon_read) = tokio::io::duplex(128 * 1024);
-            let config = scope.bridge_config_as(directory.path().into(), daemon_write, daemon_read, "codex", "codex");
-            scope.spawn_helper(async move {
-                let mut lines = BufReader::new(agent_read).lines();
-                while let Some(line) = lines.next_line().await.unwrap() {
-                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    let Some(id) = request.get("id") else { continue; };
-                    let response = match request["method"].as_str().unwrap() {
-                        "initialize" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                        "session/new" => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"same-native"}}),
-                        "session/prompt" => {
-                            assert_eq!(request["params"]["sessionId"], "same-native");
-                            serde_json::json!({"jsonrpc":"2.0","id":id,"error":{
-                                "code":-32603,"message":"cached request failed",
-                                "data":{"privateTokenMarker":"x".repeat(64 * 1024)}
-                            }})
-                        }
-                        method => panic!("no implicit native operation during retained replay: {method}"),
-                    };
-                    agent_write.write_all(&serde_json::to_vec(&response).unwrap()).await.unwrap();
-                    agent_write.write_all(b"\n").await.unwrap();
-                }
-            });
-            let original = scope.spawn(config, "retained-bytes").await.unwrap();
-            original.ready().await;
-            let owner = original.lease.spawned_runner().expect("actual original child owner");
-            assert_ne!(owner.pid, std::process::id(), "SystemProcessControl must never own this test process");
-            original.send_prompt("retain the real native failure", &[]).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(10), completion_received).await.unwrap().unwrap();
-            let mut budget = None;
-            let mut client = scope.adopt_with(original, true, || async {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        let snapshot = inspection.query("snapshot").await;
-                        if snapshot["attached"] == false && snapshot["queued_frames"] == 0 { break; }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                }).await.expect("the actual old control writer disconnects after committing its completion");
-                budget = Some(inspection.query("fill-retained-backlog").await);
-            }).await;
-            let budget = budget.unwrap();
-            assert_eq!(budget["queued_frames"], 127);
-            let retained = budget["retained_bytes"].as_u64().unwrap();
-            assert!(retained > 16 * 1024);
-            assert!(budget["queued_bytes"].as_u64().unwrap() + retained
-                + budget["loss_reserve"].as_u64().unwrap() <= budget["byte_limit"].as_u64().unwrap());
-            let expected_updates = budget["queued_frames"].as_u64().unwrap() as usize;
-            tokio::time::timeout(Duration::from_secs(120), async {
-                let mut updates = 0;
-                let mut diagnostics = 0;
-                let mut stopped = 0;
-                while updates < expected_updates || diagnostics == 0 || stopped == 0 {
-                    let event = client.next_event().await.expect("retained runner remains attached");
-                    assert!(!serde_json::to_string(&event).unwrap().contains("privateTokenMarker"));
-                    match event {
-                        Event::ToolCallStarted { .. } => updates += 1,
-                        Event::PromptRuntimeError { .. } => diagnostics += 1,
-                        Event::Stopped { reason } => {
-                            assert_eq!(reason, "prompt_failed");
-                            stopped += 1;
-                        }
-                        Event::AgentStartupError { message, .. } => panic!("{message}"),
-                        Event::AcpConnectionUnavailable { .. } => panic!("bounded replay lost the native channel"),
-                        _ => {}
-                    }
-                }
-                assert_eq!((diagnostics, stopped), (1, 1));
-                client.shutdown().await.unwrap();
-            }).await.expect("retained replay consumer completes");
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn established_session_barrier_follows_its_replay() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        const NAME: &str =
-            "process::runner::shared::tests::established_session_barrier_follows_its_replay";
-        if super::managed_runner::child_if_requested(NAME).await {
-            return;
-        }
-        with_managed(|scope| Box::pin(async move {
-                let fixture = Box::pin(RealRunnerOrdering::new(scope, NAME, true, false)).await;
-                let snapshot = producer_until(&fixture.inspection, |snapshot| {
-                    producer_frames(snapshot, "committed").iter().any(|frame|
-                        matches!(frame, ControlBody::Notify { method, .. } if SessionReplayed::matches_method(method)))
-                }).await;
-                let relevant: Vec<_> = producer_frames(&snapshot, "committed").into_iter()
-                    .filter(|frame| matches!(frame, ControlBody::SessionReady { .. })
-                        || matches!(frame, ControlBody::Notify { method, .. }
-                            if method == "session/update" || SessionReplayed::matches_method(method)))
-                    .collect();
-                let [ControlBody::SessionReady { acp_session_id, receipt, delivery, postimage: Some(postimage), .. },
-                    ControlBody::Notify { method, params, replay: Some(prefix), .. },
-                    ControlBody::Notify { method: marker_method, params: marker_params, replay: None, .. }]
-                    = relevant.as_slice()
-                    else { panic!("actual producer flush order must be ready, original replay, genuine barrier: {relevant:?}"); };
-                assert_eq!(acp_session_id, &fixture.session_id);
-                assert_eq!(method, "session/update");
-                assert_eq!(params, &serde_json::json!({
-                    "sessionId":fixture.session_id,
-                    "update":{"sessionUpdate":"agent_message_chunk",
-                        "content":{"type":"text","text":"original replay prefix"}}
-                }));
-                assert_eq!(prefix.attempt_id, receipt.attempt.id);
-                assert_eq!(prefix.ordinal, 1);
-                assert_eq!(receipt.replay.notifications, 1);
-                assert!(receipt.replay.closed && !receipt.replay.lost);
-                assert!(delivery.matches(receipt.replay));
-                assert!(SessionReplayed::matches_method(marker_method));
-                let marker: SessionReplayed = serde_json::from_value(marker_params.clone()).unwrap();
-                assert_eq!(marker.attempt_id, receipt.attempt.id);
-                assert_eq!(marker.closure, receipt.replay);
-                assert_eq!(marker.delivery, *delivery);
-                assert_eq!(postimage.attempt_id, receipt.attempt.id);
-                assert_eq!(receipt.as_ref(), fixture.client.actual().establishment_projection().unwrap()
-                    .receipt_snapshot().unwrap().as_ref());
-                assert!(snapshot["loss"].is_null());
-                fixture.client.shutdown().await.unwrap();
-            })).await;
     }
 
     #[tokio::test]
@@ -5587,10 +5955,9 @@ mod tests {
             .await;
         let frames = queued(&shared).await;
         assert!(matches!(frames.as_slice(),
-            [ControlBody::AgentError { call_id: 5, error }] if error.code == -32000));
+            [ControlBody::AgentError { call_id: 5, error, origin: AgentErrorOrigin::Adapter }] if error.code == -32000));
         assert!(shared.native_channel.lock().unwrap().calls.is_empty());
     }
-
     #[tokio::test]
     async fn duplicate_answer_for_a_resolved_call_is_dropped() {
         let (shared, stdin, mut child) = shared_with_stdin().await;

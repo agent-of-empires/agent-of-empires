@@ -13,6 +13,8 @@ import { Duplex, Readable, Writable } from "node:stream";
 
 // One shim process serves one ACP connection, so module state is per connection.
 const sessions = new Map();
+// Resolves a parked prompt when session/cancel arrives.
+let parkedPromptResolve = null;
 // Current value of the SHIM_THOUGHT_LEVEL config option.
 let thoughtLevel = "medium";
 
@@ -57,6 +59,13 @@ await record(
   ) + "\n",
 );
 
+function park() {
+  return new Promise((resolve) => {
+    parkedPromptResolve = resolve;
+  }).then(() => ({ stopReason: "cancelled" }));
+}
+
+const textContent = (text) => [{ type: "content", content: { type: "text", text } }];
 const usage = (used, cost) => ({
   sessionUpdate: "usage_update",
   used,
@@ -249,6 +258,31 @@ async function handleNewSession(params) {
   return withConfigOptions({ sessionId });
 }
 
+/** Scenarios whose turn parks until session/cancel. */
+const PARKED_SCENARIOS = {
+  // Goes silent with no cost marker: the watchdog orphans the turn.
+  SILENCE_NO_COST: [
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "wedged mid-response" } },
+    usage(120, false),
+  ],
+  // A Claude async agent launch: the watchdog stays suppressed.
+  ASYNC_AGENT_ORPHAN: [
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-async-agent-1",
+      title: "Research async target",
+      kind: "other",
+      status: "pending",
+      rawInput: { description: "Research target", prompt: "..." },
+    },
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-async-agent-1",
+      status: "completed",
+      content: textContent("Async agent launched successfully.\nagentId: async-test-1 (internal ID)"),
+    },
+  ],
+};
 
 async function handlePrompt(params, client) {
   if (!sessions.has(params.sessionId)) {
@@ -263,6 +297,13 @@ async function handlePrompt(params, client) {
   const chunk = (text) =>
     notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 
+  // Checked in this order, as the scenarios' keywords are distinct.
+  for (const keyword of ["SILENCE_NO_COST", "ASYNC_AGENT_ORPHAN"]) {
+    if (userText.includes(keyword)) {
+      for (const update of PARKED_SCENARIOS[keyword]) await notify(update);
+      return park();
+    }
+  }
 
   // SLOW spaces the events so a test can observe mid-turn UI.
   const pause = () => (userText.includes("SLOW") ? sleep(800) : undefined);
@@ -324,20 +365,23 @@ async function handlePrompt(params, client) {
   }
 
   if (userText.includes("TERMINAL_RUN")) {
+    let terminalMethod = "terminal/create";
     try {
-      const { terminalId } = await client.request("terminal/create", {
+      const { terminalId } = await client.request(terminalMethod, {
         sessionId: params.sessionId,
         command: "echo",
         args: ["terminal-roundtrip-ok"],
       });
       const terminal = { sessionId: params.sessionId, terminalId };
-      const exit = await client.request("terminal/wait_for_exit", terminal);
-      const out = await client.request("terminal/output", terminal);
+      terminalMethod = "terminal/wait_for_exit";
+      const exit = await client.request(terminalMethod, terminal);
+      terminalMethod = "terminal/output";
+      const out = await client.request(terminalMethod, terminal);
       const code = exit.exitCode ?? exit.exit_code ?? exit.exitStatus?.exitCode ?? "?";
       await chunk(`terminal_output=${out.output.trim()};exit=${code}`);
       await client.request("terminal/release", terminal).catch(() => {});
     } catch (err) {
-      await chunk(`terminal_error=${err.message ?? err}`);
+      await chunk(`terminal_error=${terminalMethod}: ${err.message ?? err}`);
     }
   }
 
@@ -394,6 +438,13 @@ async function handlePrompt(params, client) {
   };
 }
 
+function handleCancel() {
+  if (parkedPromptResolve) {
+    const resolve = parkedPromptResolve;
+    parkedPromptResolve = null;
+    resolve();
+  }
+}
 
 async function bootstrap() {
   let inputWeb;
@@ -421,6 +472,7 @@ async function bootstrap() {
     .onRequest("session/set_mode", () => ({}))
     .onRequest("session/set_config_option", ({ params }) => handleSetConfigOption(params))
     .onRequest("session/prompt", ({ params, client }) => handlePrompt(params, client))
+    .onNotification("session/cancel", () => handleCancel())
     .onConnect((connection) => emitUnsolicitedNotifIfRequested(connection.client));
   if (process.env.SHIM_DELETE_CAPABILITY === "1") {
     app.onRequest("session/delete", ({ params }) => handleDeleteSession(params));

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 
 import { SystemNotices } from "./SystemNotices";
 import {
@@ -35,7 +35,6 @@ function noticeProps(overrides?: Partial<NoticeProps>): NoticeProps {
     reconnecting: false,
     retryCount: 0,
     maxRetries: 7,
-    manualReconnect: vi.fn(),
     ...overrides,
   };
 }
@@ -43,6 +42,11 @@ function noticeProps(overrides?: Partial<NoticeProps>): NoticeProps {
 const mount = (overrides?: Partial<NoticeProps>) => render(<SystemNotices {...noticeProps(overrides)} />);
 
 describe("SystemNotices", () => {
+  afterEach(() => {
+    act(() => setServerDown(false));
+    vi.useRealTimers();
+  });
+
   it("keeps quota advice canonical across foreign history, hydration, and later current snapshots", () => {
     const id = "canonical-quota-notices";
     const snapshot = (state: AcpState, seq: number, rateLimitPark: "none" | "armed" | "exhausted" | null) => {
@@ -136,15 +140,9 @@ describe("SystemNotices", () => {
     expectNoQuotaAdvice();
   });
 
-  afterEach(() => {
-    act(() => setServerDown(false));
-    vi.useRealTimers();
-  });
-
   // (label, props, what shows at once, what shows once a drop outlasts the grace)
   it.each<[string, Partial<NoticeProps>, string, string]>([
     ["first connect while starting", { status: "connecting", hasEverOpened: false, newSessionStarting: true }, "", ""],
-    ["first connect error while starting", { status: "error", hasEverOpened: false, newSessionStarting: true }, "", ""],
     [
       "a first-connection retry while starting",
       { status: "error", reconnecting: true, retryCount: 1, hasEverOpened: false, newSessionStarting: true },
@@ -196,13 +194,35 @@ describe("SystemNotices", () => {
     expect(stopped.container.textContent).toBe("");
   });
 
-  it.each([false, true])("offers recovery after retry exhaustion (previously connected: %s)", (hasEverOpened) => {
-    const props = noticeProps({ status: "closed", hasEverOpened, retryCount: 7 });
-    const starting = isNewSessionStarting(emptyAcpState(), props, "resuming", false);
-    const { getByRole, queryByText } = render(<SystemNotices {...props} newSessionStarting={starting} />);
-    expect(starting).toBe(false);
-    expect(queryByText(hasEverOpened ? "Connection lost." : "Could not connect.")).not.toBeNull();
-    fireEvent.click(getByRole("button", { name: "Reconnect" }));
-    expect(props.manualReconnect).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    [true, false, "Connection lost."],
+    [false, false, "Could not connect."],
+    [true, true, ""],
+    [false, true, ""],
+  ])(
+    "once retries are spent, says so only while the offline card is off screen, leaving Reconnect to it (previously connected: %s, card on screen: %s)",
+    (hasEverOpened, offlineCardInView, line) => {
+      vi.useFakeTimers();
+      const props = noticeProps({ status: "closed", hasEverOpened, retryCount: 7 });
+      expect(isNewSessionStarting(emptyAcpState(), props, "resuming", false)).toBe(false);
+      const view = render(<SystemNotices {...props} offlineCardInView={offlineCardInView} />);
+      act(() => vi.advanceTimersByTime(2000));
+      expect(view.container.textContent).toBe(line);
+      expect(view.queryByRole("button", { name: "Reconnect" })).toBeNull();
+    },
+  );
+
+  it.each([
+    [true, "Connection lost."],
+    [false, "Could not connect."],
+  ])(
+    "keeps Reconnect here while a card that outranks the offline card hides it (previously connected: %s)",
+    (hasEverOpened, line) => {
+      const reconnect = vi.fn();
+      const view = mount({ status: "closed", hasEverOpened, retryCount: 7, reconnectHere: reconnect });
+      expect(view.container.textContent).toBe(`${line}Reconnect`);
+      act(() => view.getByRole("button", { name: "Reconnect" }).click());
+      expect(reconnect).toHaveBeenCalledTimes(1);
+    },
+  );
 });

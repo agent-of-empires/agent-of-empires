@@ -7,19 +7,36 @@ import {
   type ExternalStoreAdapter,
   type ThreadMessageLike,
 } from "@assistant-ui/react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 
-import { useAcpSession } from "../../hooks/useAcpSession";
+import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import { useLatestRef } from "../../hooks/useLatestRef";
 import {
+  attachmentWritesSettled,
+  clearSentAttachments as clearStoredSentAttachments,
   clearDraft,
+  clearSentDraft,
   exclusiveRestore,
   getDraftAttachments,
+  getScheduleAttempt,
+  setDraft,
+  subscribeDrafts,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
 } from "../../lib/acpDrafts";
+import { nextRevision, type Revision } from "../../lib/attachmentStore";
 import { MAX_ATTACHMENTS } from "./composerInput";
+import { claimComposer, type ComposerField, composerAcceptingRestore } from "./composerField";
 import { isVisiblyBusy, nativeInputAvailable } from "../../lib/acpTypes";
 import type {
   AcpState,
@@ -28,9 +45,12 @@ import type {
   PromptAttachmentInput,
   RejectedPrompt,
 } from "../../lib/acpTypes";
+import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
+import { reportInfo } from "../../lib/toastBus";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
+import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
 import type { ComposerCompositionControl, CompositionSendResult } from "./useComposerHooks";
 
@@ -56,6 +76,8 @@ export interface AcpContext {
   hasEverOpened: boolean;
   /** A replay delivered events while the socket was down. */
   replayedWhileDown: boolean;
+  /** The current connection has delivered its first authoritative state snapshot. */
+  snapshotSeen: boolean;
   /** The auto-reconnect backoff is armed between a close and the next dial. */
   reconnecting: boolean;
   retryCount: number;
@@ -63,8 +85,15 @@ export interface AcpContext {
   manualReconnect: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
-  /** Consumed hands composition to the existing send flow; it does not prove Native delivery. */
-  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<CompositionSendResult>;
+  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
+  submitComposition: (
+    text: string,
+    attachments?: PromptAttachmentInput[],
+  ) => Promise<PromptSendOutcome | CompositionSendResult>;
+  /** This Session's composer field, so a send that comes back unsent refills only its own Session's field. */
+  composerFieldRef: RefObject<ComposerField | null>;
+  queueClearState: Session["queueClearState"];
+  resumeAfterClear: () => void;
   beginOperationRetry: () => boolean;
   operationRetryActive: boolean;
   cancelOperationRetry: () => void;
@@ -77,23 +106,33 @@ export interface AcpContext {
   /** Staged for the next send; owned here so assistant-ui's `onNew` can send them. */
   pendingAttachments: PromptAttachmentInput[];
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
+  clearSentAttachments: () => void;
   forceEndTurn: () => Promise<void>;
   cancelSubagent: (childId: string) => Promise<void>;
   lastActivityRef: Session["lastActivityRef"];
   dismissError: () => void;
   dismissPrimer: () => void;
   /** After this dashboard's restart of a start in progress succeeds. */
-  markRestartStarted: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
+  markRestartStarted: (epoch: number, retriedError?: string) => void;
   /** After this dashboard's restart fails once it has stopped the Worker. */
-  markRestartFailed: (epoch: number, message: string, stoppedSent: boolean) => void;
+  markRestartFailed: (epoch: number, message: string, code?: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
-  editQueuedPrompt: (id: string, text: string) => void;
-  clearQueue: () => void;
+  editQueuedPrompt: Session["editQueuedPrompt"];
+  clearQueue: Session["clearQueue"];
   sendQueuedNow: Session["sendQueuedNow"];
   canSendQueuedNow: boolean;
   sendNowInterruptsTurn: boolean;
   dismissRejectedPrompt: (id: string) => void;
+  /** Removes a Not sent or Not confirmed row and its stored copy. */
+  dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => void;
+  /** Moves a Not sent row back into an empty composer; "busy" leaves the composer and the row as they are. */
+  putBackLabelledPrompt: (
+    id: string,
+    attempt: number | undefined,
+    browserLabel?: number | null,
+    onFree?: () => void,
+  ) => "put" | "busy";
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;
@@ -125,14 +164,20 @@ function usePendingAttachments(sessionId: string) {
   const hydratedRef = useRef(false);
   const restoreGeneration = useRef(0);
   const setPendingAttachments = useCallback(
-    (action: SetStateAction<PromptAttachmentInput[]>) => {
+    (action: SetStateAction<PromptAttachmentInput[]>, sentAt?: Revision) => {
       const next = typeof action === "function" ? action(pendingAttachmentsRef.current) : action;
       pendingAttachmentsRef.current = next;
       setState(next);
-      if (hydratedRef.current) void setDraftAttachments(sessionId, next);
+      return hydratedRef.current ? setDraftAttachments(sessionId, next, sentAt) : Promise.resolve(false);
     },
     [sessionId],
   );
+  // Resets this tab's box; storage only loses the files if they are still this tab's.
+  const clearSentAttachments = useCallback(() => {
+    pendingAttachmentsRef.current = [];
+    setState([]);
+    if (hydratedRef.current) void clearStoredSentAttachments(sessionId);
+  }, [sessionId]);
   const resetPendingAttachments = useCallback(() => {
     restoreGeneration.current += 1;
     hydratedRef.current = true;
@@ -174,6 +219,8 @@ function usePendingAttachments(sessionId: string) {
     pendingAttachments,
     setPendingAttachments,
     pendingAttachmentsRef,
+    clearSentAttachments,
+    hydratedRef,
     resetPendingAttachments,
     attachmentReadGenerationRef: restoreGeneration,
   };
@@ -194,6 +241,8 @@ export function AcpRuntime({
     pendingAttachments,
     setPendingAttachments,
     pendingAttachmentsRef,
+    clearSentAttachments,
+    hydratedRef,
     resetPendingAttachments,
     attachmentReadGenerationRef,
   } = usePendingAttachments(sessionId);
@@ -226,7 +275,7 @@ export function AcpRuntime({
     clearDraft(sessionId);
     setOperationRetryActive(false);
   }, [resetPendingAttachments, sessionId]);
-  const sendPrompt = useCallback(
+  const sendComposition = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]): Promise<CompositionSendResult> => {
       const retry = operationRetry.current;
       if (retry) {
@@ -237,8 +286,7 @@ export function AcpRuntime({
         setOperationRetryActive(false);
         return "consumed";
       }
-      await acpRef.current.sendPrompt(text, attachments);
-      return "consumed";
+      return "retained";
     },
     [acpRef, sessionId],
   );
@@ -269,19 +317,148 @@ export function AcpRuntime({
     else if (action === "fetch") void loadOlder();
   }, [canLoadEarlier, hasMoreOlder, loadEarlier, loadOlder]);
 
-  // Optimistic rows append until their server row (by id, in the full activity) lands.
-  const displayActivity = useMemo(() => {
-    const optimistic = acp.state.optimisticRows;
-    if (optimistic.length === 0) return windowedActivity;
-    const serverIds = new Set(acp.state.activity.map((r) => r.id));
-    const pending = optimistic.filter((o) => !serverIds.has(o.id));
-    return pending.length > 0 ? windowedActivity.concat(pending) : windowedActivity;
-  }, [windowedActivity, acp.state.optimisticRows, acp.state.activity]);
+  const displayActivity = useMemo(
+    () =>
+      withoutPutBack(
+        withOptimisticRows(
+          acp.state.activity,
+          withoutDismissedLabels(windowedActivity, acp.state.dismissedLabels),
+          acp.state.optimisticRows,
+          hasMoreOlder,
+        ),
+        acp.state.dismissedLabels,
+      ),
+    [windowedActivity, acp.state.dismissedLabels, acp.state.optimisticRows, acp.state.activity, hasMoreOlder],
+  );
+
+  // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
+  // runtime's) if that holds nothing; a Daemon-stored row stays, with the Daemon's label. Otherwise it stays in the
+  // transcript, labelled Not sent: over newer text (here, or saved by another tab), a recalled message or staged files
+  // (or files not loaded yet), and with no composer mounted, where only a stored draft could take it and nothing
+  // confirms that write.
+  const {
+    sendPrompt: send,
+    restoreUnsentPrompt,
+    markPromptNotSent,
+    keepNotSent,
+    showSendFailure,
+    dismissLabelledPrompt,
+    removeLabelledPrompt,
+  } = acp;
+  const composerFieldRef = useRef<ComposerField | null>(null);
+  useEffect(
+    () =>
+      claimComposer(sessionId, {
+        field: composerFieldRef,
+        attachments: pendingAttachmentsRef,
+        attachmentsLoaded: hydratedRef,
+        setAttachments: setPendingAttachments,
+      }),
+    [sessionId, pendingAttachmentsRef, hydratedRef, setPendingAttachments],
+  );
+  const sendPrompt = useCallback(
+    async (text: string, attachments?: PromptAttachmentInput[]) => {
+      const settle = composerFieldRef.current?.sending?.(text);
+      const sentAt = nextRevision();
+      const outcome = await send(text, attachments);
+      if (outcome.kind === "unsent" && outcome.attachments?.length) await attachmentWritesSettled(sessionId);
+      // Not before the text is back in the field, so nothing may wait between here and `load`.
+      queueMicrotask(() => settle?.(outcome.kind === "accepted" ? (outcome.edited ?? text) : null));
+      if (outcome.kind !== "unsent") return outcome;
+      const owner = operationRetry.current ? null : composerAcceptingRestore(sessionId, outcome.text);
+      if (owner) {
+        if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
+        else if (outcome.message) showSendFailure(outcome.message);
+        owner.field.current!.load(outcome.text);
+        if (outcome.attachments?.length) void owner.setAttachments(outcome.attachments, sentAt);
+        return outcome;
+      }
+      if (outcome.rowId) markPromptNotSent(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
+      else keepNotSent(outcome.text, outcome.attachments, outcome.reason);
+      return outcome;
+    },
+    [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
+  );
+  const submitComposition = useCallback(
+    (text: string, attachments?: PromptAttachmentInput[]) =>
+      operationRetry.current ? sendComposition(text, attachments) : sendPrompt(text, attachments),
+    [sendComposition, sendPrompt],
+  );
+  // One per message: a later press replaces it.
+  const freeWatches = useRef(new Map<string, { check: () => void; stop: () => void }>());
+  useEffect(() => {
+    const watches = freeWatches.current;
+    return () => {
+      for (const { stop } of watches.values()) stop();
+      watches.clear();
+    };
+  }, [sessionId]);
+  // Loading the stored files can free the box without a draft change.
+  useEffect(() => {
+    for (const { check } of [...freeWatches.current.values()]) check();
+  }, [pendingAttachments]);
+  const putBackLabelledPrompt = useCallback(
+    (id: string, attempt: number | undefined, browserLabel?: number | null, onFree?: () => void) => {
+      freeWatches.current.get(id)?.stop();
+      freeWatches.current.delete(id);
+      const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
+      const owner = row && composerAcceptingRestore(sessionId, row.text);
+      if (!row || !owner) {
+        // The box counts as emptied once its draft is saved empty.
+        if (onFree) {
+          const check = () => {
+            if (!composerAcceptingRestore(sessionId, "")) return;
+            stop();
+            freeWatches.current.delete(id);
+            onFree();
+          };
+          const stop = subscribeDrafts(check, new Set([sessionId]));
+          freeWatches.current.set(id, { check, stop });
+        }
+        return "busy" as const;
+      }
+      // A landed server row the Daemon didn't label shows this browser's attempt, which may still hold the bytes. A
+      // file is in memory as a data URL; one read back after a reload, or from the Daemon, isn't.
+      const browser = acp.state.optimisticRows.find((r) => r.id === id && r.notSent);
+      const from = browser?.attachments?.length ? browser : row;
+      const files = (from.attachments ?? []).flatMap((a) => {
+        const data = /^data:[^;,]+;base64,(.*)$/.exec(a.url)?.[1];
+        return data === undefined ? [] : [{ kind: a.kind, mimeType: a.mimeType, name: a.name, dataB64: data }];
+      });
+      const notKept = (from.attachments?.length ?? 0) - files.length + (from.attachmentsNotKept ?? 0);
+      owner.field.current!.load(row.text);
+      const filesStored = files.length > 0 ? owner.setAttachments(files) : Promise.resolve(true);
+      // The row stays as the copy to retry from until the text and files are stored. A Send meanwhile takes them, so
+      // only this write's own result counts. Storing the text now also makes another tab's Put back find the box taken.
+      const textStored = setDraft(sessionId, row.text);
+      void filesStored.then((stored) => {
+        if (stored && textStored) removeLabelledPrompt(id, attempt, browserLabel);
+      });
+      // Timed: on a phone a toast sits over Send, and the text just put back is ready to send.
+      if (notKept > 0)
+        reportInfo(
+          notKept === 1
+            ? "Put back without its attachment, which wasn't kept; add it again."
+            : `Put back without its ${notKept} attachments, which weren't kept; add them again.`,
+        );
+      return "put" as const;
+    },
+    [displayActivity, acp.state.optimisticRows, sessionId, removeLabelledPrompt],
+  );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
+  const { showMessageTimes } = useAcpPrefs();
   const messages = useMemo(
-    () => activityToThreadMessages(displayActivity, visiblyBusy, showClearedTurns, agentProfile.todos, agentProfile),
-    [displayActivity, visiblyBusy, showClearedTurns, agentProfile],
+    () =>
+      activityToThreadMessages(
+        displayActivity,
+        visiblyBusy,
+        showClearedTurns,
+        agentProfile.todos,
+        agentProfile,
+        showMessageTimes,
+      ),
+    [displayActivity, visiblyBusy, showClearedTurns, agentProfile, showMessageTimes],
   );
   const foldGeneration = useMemo(
     () => clearFoldGeneration(displayActivity, showClearedTurns),
@@ -305,26 +482,31 @@ export function AcpRuntime({
       const attachmentSnapshot = pendingAttachmentsRef.current;
       const attachments = [...attachmentSnapshot];
       if (!text && attachments.length === 0) return;
+      const scheduled = getScheduleAttempt(sessionId);
+      if (scheduled?.text.trim() === text) {
+        composerFieldRef.current?.load(scheduled.text);
+        return;
+      }
       if (operationRetry.current) {
         const composition = compositionControlRef.current;
         if (!composition) return;
         composition.restoreText(draftText);
         const ownsComposition = composition.captureOwnership();
         if (
-          (await sendPrompt(text, attachments)) === "retained" ||
+          (await sendComposition(text, attachments)) === "retained" ||
           pendingAttachmentsRef.current !== attachmentSnapshot ||
           !ownsComposition()
         ) {
           return;
         }
         composition.reset();
-        clearDraft(sessionId);
-        resetPendingAttachments();
+        clearSentDraft(sessionId);
+        clearSentAttachments();
         return;
       }
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
-      clearDraft(sessionId);
-      setPendingAttachments([]);
+      clearSentDraft(sessionId);
+      clearSentAttachments();
       await sendPrompt(text, attachments);
     },
     onCancel,
@@ -337,6 +519,7 @@ export function AcpRuntime({
         status: acp.status,
         hasEverOpened: acp.hasEverOpened,
         replayedWhileDown: acp.replayedWhileDown,
+        snapshotSeen: acp.snapshotSeen,
         reconnecting: acp.reconnecting,
         retryCount: acp.retryCount,
         maxRetries: acp.maxRetries,
@@ -344,6 +527,10 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt,
+        submitComposition,
+        composerFieldRef,
+        queueClearState: acp.queueClearState,
+        resumeAfterClear: acp.resumeAfterClear,
         beginOperationRetry,
         operationRetryActive,
         cancelOperationRetry,
@@ -354,6 +541,7 @@ export function AcpRuntime({
         canForceEndTurn,
         pendingAttachments,
         setPendingAttachments,
+        clearSentAttachments,
         forceEndTurn: acp.forceEndTurn,
         cancelSubagent: acp.cancelSubagent,
         lastActivityRef: acp.lastActivityRef,
@@ -369,6 +557,8 @@ export function AcpRuntime({
         canSendQueuedNow: acp.canSendQueuedNow,
         sendNowInterruptsTurn: acp.sendNowInterruptsTurn,
         dismissRejectedPrompt: acp.dismissRejectedPrompt,
+        dismissLabelledPrompt,
+        putBackLabelledPrompt,
         dismissModeSwitchFailed: acp.dismissModeSwitchFailed,
         dismissSessionNotice: acp.dismissSessionNotice,
         setConfigOption: acp.setConfigOption,

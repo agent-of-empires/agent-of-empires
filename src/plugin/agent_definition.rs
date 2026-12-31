@@ -3,14 +3,15 @@
 use aoe_plugin_api::agent_integration::{
     AgentCaptureBackend, AgentCaptureContext, AgentHookEventDeclaration, AgentHookFormat,
     AgentHookIdentityField, AgentHookStatus, AgentIntegrationContribution, AgentKeyDeclaration,
-    AgentResumeDeclaration, AgentYoloDeclaration,
+    AgentResumeDeclaration, AgentStartupTurnsDeclaration, AgentYoloDeclaration,
+    ManagedArgvDeclaration,
 };
 
 use crate::agents::{
     AgentDef, AgentHookConfig, AgentLifecycle, DetectionMethod, ForkStrategy, HookEvent,
-    HookFormat, HookIdentityField, HookStatus, KeyToken, PermissionResponse, ResumeStrategy,
-    SessionCaptureBackend, SessionCaptureContext, SessionCaptureSpec, SessionSupport, ToolNames,
-    YoloMode,
+    HookFormat, HookIdentityField, HookStatus, KeyToken, ManagedArgv, PermissionResponse,
+    ResumeStrategy, SessionCaptureBackend, SessionCaptureContext, SessionCaptureSpec,
+    SessionSupport, StartupTurns, ToolNames, YoloMode,
 };
 
 /// Reference arrays owned separately from the declaration, without leaking a registry snapshot.
@@ -18,10 +19,31 @@ pub(super) struct DefinitionData<'a> {
     aliases: Vec<&'a str>,
     ready_markers: Vec<&'a str>,
     environment: Vec<(&'a str, &'a str)>,
+    launch_env: Vec<(&'a str, &'a str)>,
     allow: Vec<KeyToken<'a>>,
     always: Option<Vec<KeyToken<'a>>>,
     deny: Vec<KeyToken<'a>>,
     hook_events: Vec<HookEvent<'a>>,
+    value_options: Vec<&'a str>,
+    switches: Vec<&'a str>,
+    startup_turns: bool,
+    turn_value_options: Vec<&'a str>,
+    turn_optional_value_options: Vec<&'a str>,
+    turn_switches: Vec<&'a str>,
+    forbidden_subcommands: Vec<&'a str>,
+    selector_flags: Vec<&'a str>,
+    hook_disabling: Vec<&'a str>,
+    hook_disabling_unless: Vec<(&'a str, &'a str)>,
+    either_yolo: Option<(YoloMode<'a>, YoloMode<'a>)>,
+}
+
+fn single_yolo_mode(yolo: &AgentYoloDeclaration) -> YoloMode<'_> {
+    match yolo {
+        AgentYoloDeclaration::Flag { flag } => YoloMode::CliFlag(flag),
+        AgentYoloDeclaration::Always => YoloMode::AlwaysYolo,
+        AgentYoloDeclaration::Env { key, value } => YoloMode::EnvVar(key, value),
+        AgentYoloDeclaration::EitherGeneration { .. } => YoloMode::AlwaysYolo,
+    }
 }
 
 fn hook_event(event: &AgentHookEventDeclaration) -> HookEvent<'_> {
@@ -39,6 +61,7 @@ fn hook_event(event: &AgentHookEventDeclaration) -> HookEvent<'_> {
             AgentHookIdentityField::ConversationIdOrSessionId => {
                 HookIdentityField::ConversationIdOrSessionId
             }
+            AgentHookIdentityField::RootConversationId => HookIdentityField::RootConversationId,
         }),
         waiting_tools: ToolNames::Declared(&event.waiting_tools),
     }
@@ -52,7 +75,49 @@ impl<'a> DefinitionData<'a> {
                 AgentKeyDeclaration::Named { value } => KeyToken::Named(value),
             }
         }
+        let argv = entry
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.managed_argv.as_ref());
+        let words = |list: fn(&ManagedArgvDeclaration) -> &Vec<String>| {
+            argv.map_or_else(Vec::new, |argv| {
+                list(argv).iter().map(String::as_str).collect()
+            })
+        };
+        let turns = entry
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.startup_turns.as_ref());
+        let turn_words = |list: fn(&AgentStartupTurnsDeclaration) -> &Vec<String>| {
+            turns.map_or_else(Vec::new, |turns| {
+                list(turns).iter().map(String::as_str).collect()
+            })
+        };
         Self {
+            value_options: words(|argv| &argv.value_options),
+            switches: words(|argv| &argv.switches),
+            startup_turns: turns.is_some(),
+            turn_value_options: turn_words(|turns| &turns.value_options),
+            turn_optional_value_options: turn_words(|turns| &turns.optional_value_options),
+            turn_switches: turn_words(|turns| &turns.switches),
+            forbidden_subcommands: words(|argv| &argv.forbidden_subcommands),
+            selector_flags: words(|argv| &argv.selector_flags),
+            hook_disabling: words(|argv| &argv.hook_disabling),
+            hook_disabling_unless: argv.map_or_else(Vec::new, |argv| {
+                argv.hook_disabling_unless
+                    .iter()
+                    .map(|rule| (rule.option.as_str(), rule.contains.as_str()))
+                    .collect()
+            }),
+            either_yolo: entry
+                .launch
+                .as_ref()
+                .and_then(|launch| match launch.yolo.as_ref() {
+                    Some(AgentYoloDeclaration::EitherGeneration {
+                        legacy, current, ..
+                    }) => Some((single_yolo_mode(legacy), single_yolo_mode(current))),
+                    _ => None,
+                }),
             aliases: entry
                 .launch
                 .iter()
@@ -69,6 +134,16 @@ impl<'a> DefinitionData<'a> {
                 .flat_map(|launch| {
                     launch
                         .container_env
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                })
+                .collect(),
+            launch_env: entry
+                .launch
+                .iter()
+                .flat_map(|launch| {
+                    launch
+                        .env
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str()))
                 })
@@ -107,11 +182,19 @@ impl<'a> DefinitionData<'a> {
             aoe_plugin_api::agent_integration::AgentLaunchDeclaration,
         > = std::sync::LazyLock::new(Default::default);
         let launch = entry.launch.as_ref().unwrap_or(&DEFAULT_LAUNCH);
-        let yolo = launch.yolo.as_ref().map(|yolo| match yolo {
-            AgentYoloDeclaration::Flag { flag } => YoloMode::CliFlag(flag),
-            AgentYoloDeclaration::Always => YoloMode::AlwaysYolo,
-            AgentYoloDeclaration::Env { key, value } => YoloMode::EnvVar(key, value),
-        });
+        let yolo = match launch.yolo.as_ref() {
+            Some(AgentYoloDeclaration::EitherGeneration { .. }) => self
+                .either_yolo
+                .as_ref()
+                .map(|(legacy, current)| YoloMode::EitherGeneration { legacy, current }),
+            Some(yolo) => Some(single_yolo_mode(yolo)),
+            None => None,
+        };
+        let spans_agent_generations = matches!(yolo, Some(YoloMode::EitherGeneration { .. }));
+        let legacy_help_flag = launch
+            .yolo
+            .as_ref()
+            .and_then(AgentYoloDeclaration::legacy_help_flag);
         let support = launch.resume.as_ref().map(|resume| {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => ResumeStrategy::Flag(flag),
@@ -143,6 +226,7 @@ impl<'a> DefinitionData<'a> {
                     backend,
                     host: context(capture.host)?,
                     sandbox: context(capture.sandbox)?,
+                    preassign: capture.preassign,
                 })
             });
             SessionSupport { resume, capture }
@@ -153,19 +237,45 @@ impl<'a> DefinitionData<'a> {
             binary,
             launch_subcommand: None,
             aliases: &self.aliases,
+            retired_binaries: &[],
             detection: DetectionMethod::Which(binary),
             yolo,
-            spans_agent_generations: false,
+            spans_agent_generations,
+            legacy_help_flag,
             instruction_flag: launch.instruction_flag.as_deref(),
             oneshot_flag: launch.oneshot_flag.as_deref(),
+            oneshot_flag_takes_prompt: launch.oneshot_flag_takes_prompt,
             model_flag: launch.model_flag.as_deref(),
+            session_name_flag: launch.session_name_flag.as_deref(),
+            oneshot_cheap_model: launch.oneshot_cheap_model.as_deref(),
+            resume_command: launch.resume_command.as_deref(),
+            managed_argv: launch.managed_argv.as_ref().map(|_| ManagedArgv {
+                value_options: &self.value_options,
+                switches: &self.switches,
+                forbidden_subcommands: &self.forbidden_subcommands,
+                selector_flags: &self.selector_flags,
+                hook_disabling: &self.hook_disabling,
+                hook_disabling_unless: &self.hook_disabling_unless,
+            }),
+            startup_turns: self.startup_turns.then(|| StartupTurns {
+                value_options: &self.turn_value_options,
+                optional_value_options: &self.turn_optional_value_options,
+                switches: &self.turn_switches,
+            }),
+            argv_grammar: None,
             set_default_command: false,
             detect_status: if status || entry.detection.is_some() {
                 crate::tmux::status_detection::detect_native_only_status
             } else {
                 crate::tmux::status_detection::detect_hook_only_status
             },
+            pane_detection: if status || entry.detection.is_some() {
+                crate::agents::PaneDetection::NativeOnly
+            } else {
+                crate::agents::PaneDetection::HookOnly
+            },
             container_env: &self.environment,
+            launch_env: &self.launch_env,
             hook_config: entry.hooks.as_ref().map(|hooks| AgentHookConfig {
                 settings_rel_path: &hooks.settings_rel_path,
                 config_dir_env_var: hooks.config_dir_env_var.as_deref(),
@@ -173,14 +283,24 @@ impl<'a> DefinitionData<'a> {
                 strict: true,
                 format: match hooks.format {
                     AgentHookFormat::JsonSettings => HookFormat::JsonSettings,
+                    AgentHookFormat::JsonNamedGroups => HookFormat::JsonNamedGroups,
                 },
             }),
             trust: entry.trust.as_ref(),
+            native_store: entry.store.as_ref(),
             sidecar_hooks: None,
             session_support: support,
-            fork_strategy: ForkStrategy::Unsupported,
-            fork_host_only: false,
+            fork_strategy: launch
+                .fork
+                .as_ref()
+                .map_or(ForkStrategy::Unsupported, |fork| {
+                    ForkStrategy::Template(&fork.args)
+                }),
+            // A fork runs on the host and AoE copies no declared agent's conversation there.
+            fork_host_only: launch.fork.is_some(),
+            structured_fork: false,
             host_only: launch.host_only,
+            mounts_hook_dir: false,
             send_keys_enter_delay_ms: launch.send_keys_enter_delay_ms.unwrap_or(0),
             ready_markers: &self.ready_markers,
             install_hint: launch.install_hint.as_deref().unwrap_or(&entry.tool),
@@ -198,7 +318,6 @@ impl<'a> DefinitionData<'a> {
 mod tests {
     use super::*;
 
-    /// Mirrors the built-in Claude table in `src/agents.rs`.
     const CLAUDE_SHAPED_HOOKS: &str = r#"
 [agent_integrations.hooks]
 settings_rel_path = ".claude/settings.json"

@@ -20,7 +20,7 @@ export function containerGoneRemedy(canRestart: boolean, block: RecreateContaine
   }
 }
 
-/** The banner's line after "This Session's sandbox container is gone.". */
+/** The card's line after "This Session's sandbox container is gone.". */
 export const REMEDY_LINE: Record<Exclude<ContainerGoneRemedy, "none">, string> = {
   recreate: "Recreate it to use this Session again.",
   owner: "Ask the owner to recreate the container.",

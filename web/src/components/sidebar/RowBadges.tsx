@@ -1,36 +1,22 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Archive, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
-import type {
-  ContextResumeAvailability,
-  ContextResumeUnavailableReason,
-  SessionResponse,
-  Workspace,
-} from "../../lib/types";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Archive, ExternalLink, Hourglass, Moon, Pencil, Sparkles, WrenchOff } from "lucide-react";
+import type { SessionResponse, SubagentSummary, Workspace } from "../../lib/types";
 import { useHasDraftForSessions } from "../../lib/acpDrafts";
 import { useQueuedCounts } from "../../hooks/useAcpQueueCount";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
+import { sessionRecordLinks } from "../../lib/pluginUi";
+import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { summarizeRateLimits } from "../../lib/rateLimitSummary";
 import { computeSessionRowTag, useSessionRowTagMode } from "../../lib/sessionRowTag";
 import { FoldChevron } from "../icons";
 import { PluginRowLine } from "../plugin/PluginSlots";
 import { workspaceQueuedReason } from "./sessionQueuedReason";
-import { formatDurationSecondsShort, formatSnoozeRemainingShort } from "./format";
-import type { RowModel } from "./rowModel";
+import { formatDurationSecondsShort, formatSnoozeRemainingShort, subagentSummaryId } from "./format";
+import type { RowModel, SubagentGroup } from "./rowModel";
 
-const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 text-[10px] max-md:text-[12px]";
+const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 md:text-meta max-md:text-[12px]";
 const MUTED = "border-surface-700/40 bg-surface-800/40 font-mono font-medium text-text-dim";
 const AMBER = "border-amber-700/40 bg-amber-950/30 font-medium text-amber-300";
-
-const CONTEXT_RESUME_UNAVAILABLE_DETAIL: Record<ContextResumeUnavailableReason, string> = {
-  agent_unsupported: "this agent has no verified native resume path",
-  sandbox_unsupported: "the sandbox has no authoritative resume target",
-  command_unsupported: "the launch command hides the agent behind a launcher",
-  forced_fresh: "the next launch was explicitly reset",
-  invalid_target: "the saved resume target is invalid",
-  fork_pending: "the requested fork has not completed",
-  previous_failure: "the previous resume attempt failed",
-  no_target: "no resume target has been captured",
-};
 
 function Chip({
   title,
@@ -51,19 +37,6 @@ function Chip({
 }
 
 const Pulse = () => <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400/80" />;
-
-function ContextResumeBadge({ availability }: { availability: ContextResumeAvailability | undefined }) {
-  if (availability?.state !== "unavailable") return null;
-  const detail = CONTEXT_RESUME_UNAVAILABLE_DETAIL[availability.reason];
-  return (
-    <span
-      title={detail ? `Context resume unavailable: ${detail}` : "Context resume unavailable"}
-      className={`${CHIP} border-status-warning/40 bg-status-warning/10 font-mono font-medium text-text-primary`}
-    >
-      ctx:no
-    </span>
-  );
-}
 
 /** Ticks once a second until the wake time, then reads "waking…" until the next poll clears it. */
 function WakeupCountdown({ wakeAt, reason }: { wakeAt: string; reason: string | null | undefined }) {
@@ -131,6 +104,11 @@ function QueuedChip({ sessions, counts, total }: { sessions: SessionResponse[]; 
 /** Badges after the row label; hidden in the compact rail. */
 export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; model: RowModel }) {
   const { firstSession: first, effectiveArchived, effectiveSnoozedUntil } = model;
+  const pluginEntries = usePluginUiEntries();
+  const sourceLink =
+    model.sourceLink && !sessionRecordLinks(pluginEntries, first?.id).some((link) => link.url === model.sourceLink?.url)
+      ? model.sourceLink
+      : null;
   const rowTag = computeSessionRowTag(workspace, useSessionRowTagMode(), model.label);
   const baseBranch = first?.base_branch ?? null;
   const sessionIds = useMemo(() => workspace.sessions.map((s) => s.id), [workspace.sessions]);
@@ -138,6 +116,8 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
   const queuedCounts = useQueuedCounts(workspace.sessions);
   const queuedCount = queuedCounts.reduce((total, n) => total + n, 0);
   const worker = first?.view === "structured" ? first.acp_worker_state : undefined;
+  // The Daemon reports a session's first worker start as `resuming` too.
+  const starting = first?.acp_worker_start?.kind === "first_start";
   return (
     <>
       {rowTag && (
@@ -152,6 +132,21 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
         >
           [{rowTag.content}]
         </span>
+      )}
+      {sourceLink && (
+        <a
+          href={sourceLink.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid="sidebar-session-source-link"
+          title={`Open in ${sourceLink.provider}`}
+          aria-label={`Open in ${sourceLink.provider}`}
+          onClick={(e) => e.stopPropagation()}
+          className={`${CHIP} gap-0.5 border-sky-700/40 bg-sky-950/30 font-medium text-sky-300 hover:bg-sky-900/50 max-md:hidden`}
+        >
+          <ExternalLink aria-hidden="true" className="h-3 w-3" />
+          <span className="hidden sm:inline">{sourceLink.provider}</span>
+        </a>
       )}
       {hasDraft && (
         <span title="Unsent draft" aria-label="Unsent draft" className="inline-flex shrink-0">
@@ -183,11 +178,20 @@ export function RowTrailingBadges({ workspace, model }: { workspace: Workspace; 
           <span>{formatSnoozeRemainingShort(effectiveSnoozedUntil)}</span>
         </Chip>
       )}
-      <ContextResumeBadge availability={model.navigationSession?.context_resume} />
+      {model.unusedDays != null && (
+        // A phone's row says so on its second line.
+        <span title={`Unused for ${model.unusedDays} days`} className={`${CHIP} ${MUTED} max-md:hidden`}>
+          unused
+        </span>
+      )}
       {worker === "resuming" && (
-        <Chip title="Structured view worker is resuming" label="Resuming" className={`${CHIP} gap-0.5 ${AMBER}`}>
+        <Chip
+          title={starting ? "Structured view worker is starting" : "Structured view worker is resuming"}
+          label={starting ? "Starting" : "Resuming"}
+          className={`${CHIP} gap-0.5 ${AMBER}`}
+        >
           <Pulse />
-          Resuming
+          {starting ? "Starting" : "Resuming"}
         </Chip>
       )}
       {worker === "stopping" && (
@@ -278,15 +282,66 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
       >
         <div className="h-full bg-brand-400 transition-all" style={{ width: `${pct}%` }} />
       </div>
-      <span className="text-[10px] font-mono tabular-nums text-text-dim shrink-0">
+      <span className="text-[10px] md:text-meta font-mono tabular-nums text-text-dim shrink-0">
         {summary.completed}/{summary.total}
       </span>
     </div>
   );
 }
 
-/** Plugin line, plan progress, and multi-repo chips below the label; hidden in the compact rail. */
-export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
+/** The newest working subagents as display-only rows; the Session row stays the only control.
+ *  The rows are hidden from the accessibility tree so they stay out of the link's name; a hidden
+ *  summary describes the link instead. */
+function SubagentRows({ summaryId, groups }: { summaryId: string; groups: SubagentGroup[] }) {
+  const hidden = groups.reduce((sum, g) => sum + g.hidden, 0);
+  const state = (c: SubagentSummary) => `${c.title}, ${c.state === "requires_action" ? "needs input" : "working"}`;
+  const summary = [
+    ...groups.flatMap((g) => g.shown.map((c) => (g.label ? `${g.label}: ${state(c)}` : state(c)))),
+    ...(hidden > 0 ? [`${hidden} more`] : []),
+  ].join("; ");
+  return (
+    <div
+      aria-hidden="true"
+      className="mt-0.5 ml-3 border-l border-surface-700/50 pl-2 text-meta text-text-secondary"
+      data-testid="sidebar-subagent-rows"
+    >
+      <span id={summaryId} hidden>
+        {summary}
+      </span>
+      {groups.map((g) => (
+        <Fragment key={g.sessionId}>
+          {g.label && g.shown.length > 0 && (
+            <span data-testid="sidebar-subagent-group" className="block truncate text-text-muted" title={g.label}>
+              {g.label}
+            </span>
+          )}
+          {g.shown.map((child) => (
+            <span
+              key={`${g.sessionId}:${child.id}`}
+              data-testid="sidebar-subagent-row"
+              className="flex items-center gap-1.5"
+            >
+              <span className="shrink-0 font-mono">{child.state === "requires_action" ? "!" : "●"}</span>
+              <span className="truncate" title={child.title}>
+                {child.title}
+              </span>
+            </span>
+          ))}
+        </Fragment>
+      ))}
+      {hidden > 0 && <span className="block">+{hidden} more</span>}
+    </div>
+  );
+}
+
+/** Plugin line, plan progress, subagents, and multi-repo chips below the label; hidden in the compact rail. */
+export function RowSubRows({
+  first,
+  subagentGroups,
+}: {
+  first: SessionResponse | undefined;
+  subagentGroups: SubagentGroup[];
+}) {
   if (!first) return null;
   const plan = first.plan_summary;
   // A finished plan on an idle session is static clutter; it returns with the next prompt.
@@ -295,9 +350,10 @@ export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
     <>
       <PluginRowLine sessionId={first.id} />
       {showPlan && <PlanProgressMini summary={plan} />}
+      {subagentGroups.length > 0 && <SubagentRows summaryId={subagentSummaryId(first.id)} groups={subagentGroups} />}
       {(first.workspace_repos?.length ?? 0) > 1 && (
         <span
-          className="mt-0.5 flex flex-wrap gap-1 text-[10px] font-mono text-text-dim"
+          className="mt-0.5 flex flex-wrap gap-1 text-[10px] md:text-meta font-mono text-text-secondary"
           title={first.workspace_repos.map((r) => r.source_path).join("\n")}
         >
           {first.workspace_repos.map((r) => (

@@ -1,13 +1,31 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { NavigationType } from "react-router-dom";
 import { SettingsView } from "../SettingsView";
-import * as api from "../../lib/api";
+import {
+  fetchDevices,
+  fetchPlugins,
+  fetchSettings,
+  fetchSpeech,
+  fetchThemes,
+  type DeviceSession,
+  type PluginView,
+  type ThemeChoice,
+} from "../../lib/api";
+
+const { SETTINGS } = vi.hoisted(() => ({
+  SETTINGS: { sandbox: {}, updates: {}, acp: {}, session: {}, systemd: {}, logging: {}, theme: { name: "zinc" } },
+}));
 
 const SCHEMA = [
   ["sandbox", "enabled_by_default", true],
   ["updates", "check_mode", false],
+  ["session", "delete_to_trash", true],
+  ["session", "smart_rename", true],
+  ["systemd", "enabled", false],
+  ["logging", "level", false],
 ].map(([section, field, profile_overridable]) => ({
   section,
   field,
@@ -20,28 +38,19 @@ const SCHEMA = [
   profile_overridable,
   validation: { rule: "none" },
 }));
-// The New Session wizard's "Change in Settings" link targets this advanced, elevation-gated field.
-SCHEMA.push({
-  section: "acp",
-  field: "allowed_agents",
-  label: "allowed_agents",
-  widget: { kind: "list" },
-  advanced: true,
-  category: "acp",
-  description: "",
-  web_write: { policy: "requires_elevation", reason: "restricts which coding agents a session may run" },
-  profile_overridable: false,
-  validation: { rule: "str_list" },
-} as (typeof SCHEMA)[number]);
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
+  fetchDockerStatus: vi.fn(() => Promise.resolve({ available: false, runtime: null, runtime_name: null })),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchAgents: vi.fn(() => Promise.resolve(null)),
+  fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchSuggestionPresets: vi.fn(() => Promise.resolve(null)),
   fetchSuggestionMappings: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   getSandboxLoginStatus: vi.fn(() => Promise.resolve(null)),
-  fetchSettings: vi.fn(() => Promise.resolve({ sandbox: {}, updates: {}, acp: {} })),
+  fetchSettings: vi.fn(() => Promise.resolve(SETTINGS)),
+  fetchThemes: vi.fn(() => Promise.resolve([{ name: "zinc", label: "Zinc" }])),
   getSettingsSchema: vi.fn(() => Promise.resolve(SCHEMA)),
   updateProfileSettings: vi.fn(() => Promise.resolve("committed" as const)),
   updateSettings: vi.fn(() => Promise.resolve("committed" as const)),
@@ -55,229 +64,257 @@ vi.mock("../../lib/api", () => ({
   signOutAllDevices: vi.fn(),
 }));
 
-// Search offers the Passkeys row only where the browser can add one.
-vi.mock("../../lib/passkeySupport", () => ({ passkeysSupported: () => true }));
+vi.mock("../settings/LogsSettings", () => ({ LogsSettings: () => <div data-testid="logs-viewer" /> }));
 
 afterEach(() => {
   cleanup();
   localStorage.clear();
 });
 
-function renderView(tab: string | null, field?: string, historyKey?: string) {
+function renderView(tab: string | null, field?: string, mode: { readOnly?: boolean; cityhall?: boolean } = {}) {
   const onSelectTab = vi.fn();
-  const onShowList = vi.fn();
-  let key = historyKey;
-  const view = (t: string | null) => (
+  render(
     <SettingsView
       onClose={() => {}}
-      tab={t}
+      tab={tab}
       onSelectTab={onSelectTab}
-      onShowList={onShowList}
       onServerAboutRefresh={() => {}}
       field={field}
-      historyKey={key}
-    />
+      readOnly={mode.readOnly}
+      cityhall={mode.cityhall}
+    />,
   );
-  const { rerender } = render(view(tab));
-  /** The route changing from outside, as browser Back does; `entry` is the history entry it lands on. */
-  const showTab = (t: string | null, entry = key) => {
-    key = entry;
-    rerender(view(t));
-  };
-  return { onSelectTab, onShowList, showTab };
+  return { onSelectTab };
 }
 
 import { resetSettingsStore } from "../../lib/settingsStore";
 
+const heading = () => screen.getByRole("heading", { level: 2 }).textContent;
+
 beforeEach(resetSettingsStore);
 
 describe("SettingsView navigation", () => {
-  it("keeps the Suggestions tab reachable when its snapshot fails to load", async () => {
-    renderView("suggestions");
-    expect(await screen.findByText("Could not load suggestions.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-  });
-
   it("without a tab lists grouped sections, remembering the pick for the next open", () => {
     const { onSelectTab } = renderView(null);
     const list = screen.getByTestId("settings-section-list");
-    expect(within(list).getByText("Dashboard")).toBeTruthy();
+    expect(within(list).getByText("Appearance")).toBeTruthy();
     fireEvent.click(within(list).getByRole("button", { name: /Notifications/ }));
     expect(onSelectTab).toHaveBeenCalledWith("notifications");
 
     cleanup();
     renderView(null);
-    expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Notifications");
+    expect(heading()).toBe("Notifications");
   });
 
-  it("a hand-written row hit opens its page and scrolls to and highlights the row", async () => {
+  it("starts with the phone app's own settings, only in an app that opens them", async () => {
+    const agent = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+    const openSettings = vi.fn();
+    const older = { serverName: "Studio", openServers: vi.fn(), hasSwitcher: vi.fn() };
+    window.aoeApp = { ...older, openSettings };
+    renderView(null, undefined, { readOnly: true, cityhall: true });
+    const list = screen.getByTestId("settings-section-list");
+    expect(within(list).getAllByRole("button")[0]!.textContent).toMatch(/^This app/);
+    expect(within(list).getByText("Studio")).toBeTruthy();
+    fireEvent.click(within(list).getByRole("button", { name: /^This app/ }));
+    const search = await screen.findByPlaceholderText("Search settings...");
+    fireEvent.change(search, { target: { value: "theme" } });
+    fireEvent.click(await screen.findByTestId("settings-search-hit-page-app"));
+    expect(openSettings).toHaveBeenCalledTimes(2);
+
+    cleanup();
+    window.aoeApp = older;
+    renderView(null);
+    expect(screen.queryByText("This app")).toBeNull();
+    expect(screen.queryByText("Studio")).toBeNull();
+    delete window.aoeApp;
+    agent.mockRestore();
+  });
+
+  it("clears phone-list labels while reloading and after a failed visit, then shows fresh values", async () => {
+    localStorage.setItem("aoe-settings-last-tab", "layout");
+    const device = {
+      session_id: "device",
+      user_agent: "Browser",
+      created_ip: "127.0.0.1",
+      created_at: "",
+      last_seen: "",
+      current: true,
+    } satisfies DeviceSession;
+    const pendingDevices = Promise.withResolvers<DeviceSession[] | null>();
+    const pendingThemes = Promise.withResolvers<ThemeChoice[]>();
+    const staleDevices = Promise.withResolvers<DeviceSession[] | null>();
+    const staleThemes = Promise.withResolvers<ThemeChoice[]>();
+    vi.mocked(fetchDevices)
+      .mockClear()
+      .mockResolvedValueOnce([device])
+      .mockReturnValueOnce(pendingDevices.promise)
+      .mockReturnValueOnce(staleDevices.promise)
+      .mockResolvedValueOnce([]);
+    vi.mocked(fetchThemes)
+      .mockClear()
+      .mockResolvedValueOnce([{ name: "zinc", label: "Zinc" }])
+      .mockReturnValueOnce(pendingThemes.promise)
+      .mockReturnValueOnce(staleThemes.promise)
+      .mockResolvedValueOnce([{ name: "zinc", label: "Fresh theme" }]);
+    const view = (tab: string | null) => (
+      <SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
+    );
+    const row = (label: RegExp) =>
+      within(screen.getByTestId("settings-section-list")).getByRole("button", { name: label });
+    const devices = () => row(/^Devices & passkeys/);
+    const theme = () => row(/^Theme/);
+    const { rerender } = render(view(null));
+    await within(devices()).findByText("1");
+    await within(theme()).findByText("Zinc");
+
+    rerender(view("layout"));
+    expect(screen.queryByTestId("settings-section-list")).toBeNull();
+    rerender(view(null));
+    expect(fetchDevices).toHaveBeenCalledTimes(2);
+    expect(fetchThemes).toHaveBeenCalledTimes(2);
+    expect(devices().textContent).toBe("Devices & passkeys");
+    expect(theme().textContent).toBe("Theme");
+    await act(async () => {
+      pendingDevices.resolve(null);
+      pendingThemes.resolve([]);
+    });
+    expect(devices().textContent).toBe("Devices & passkeys");
+    expect(theme().textContent).toBe("Theme");
+
+    rerender(view("layout"));
+    rerender(view(null));
+    expect(fetchDevices).toHaveBeenCalledTimes(3);
+    expect(fetchThemes).toHaveBeenCalledTimes(3);
+    rerender(view("layout"));
+    rerender(view(null));
+    await within(devices()).findByText("0");
+    await within(theme()).findByText("Fresh theme");
+    await act(async () => {
+      staleDevices.resolve([device]);
+      staleThemes.resolve([{ name: "zinc", label: "Stale theme" }]);
+    });
+    expect(within(devices()).getByText("0")).toBeTruthy();
+    expect(within(theme()).getByText("Fresh theme")).toBeTruthy();
+  });
+
+  it.each([
+    ["layout", "tree file", "diff-tree"],
+    ["devices", "sign out", "connected-devices"],
+  ])("a hand-written row hit opens %s and scrolls to and highlights the row", async (tab, query, id) => {
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-    const { onSelectTab } = renderView("diff");
+    const { onSelectTab } = renderView(tab);
     // The box is disabled until the schema loads.
-    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "tree file" } });
-    fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-tree"));
-    expect(onSelectTab).toHaveBeenCalledWith("diff");
-    const row = document.querySelector('[data-settings-anchor="diff-tree"]')!;
+    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: query } });
+    fireEvent.click(await screen.findByTestId(`settings-search-hit-row-${id}`));
+    expect(onSelectTab).toHaveBeenCalledWith(tab);
+    const row = await waitFor(() => {
+      const el = document.querySelector(`[data-settings-anchor="${id}"]`);
+      expect(el).not.toBeNull();
+      return el!;
+    });
     await waitFor(() => expect(scroll.mock.contexts).toContain(row));
     expect(row.classList.contains("animate-settings-highlight")).toBe(true);
     scroll.mockRestore();
   });
 
-  describe("a row hit whose page is not open yet", () => {
-    // Passkeys stays loading throughout: its section must already carry the anchor.
-    beforeEach(() => {
-      vi.mocked(api.fetchPasskeys).mockImplementation(() => new Promise(() => {}));
+  it("says at Speech how many suggested words wait, and finds their switch", async () => {
+    const suggestions = { on: true, waiting: 3, phrases: [] };
+    vi.mocked(fetchSpeech).mockResolvedValueOnce({
+      connection: null,
+      local_server: null,
+      cloud_providers: [],
+      suggestions,
     });
-    afterEach(() => {
-      vi.mocked(api.fetchPasskeys).mockImplementation(() => Promise.resolve([]));
-      vi.restoreAllMocks();
-    });
-    const search = async (query: string, hit: string) => {
-      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: query } });
-      fireEvent.click(await screen.findByTestId(`settings-search-hit-${hit}`));
-    };
-    // Two frames: the observer reveals on insertion, and the scroll waits one frame.
-    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    renderView("theme");
+    expect(await screen.findByRole("button", { name: /^Speech, suggested words: ?3$/ })).toBeTruthy();
+    const find = async () =>
+      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "fix twice" } });
+    await find();
+    expect(await screen.findByTestId("settings-search-hit-row-suggest-words")).toBeTruthy();
 
-    it("is revealed when its page arrives, on the loading section's heading", async () => {
-      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-      const { onSelectTab, showTab } = renderView("diff");
-      await search("passkey", "row-passkeys");
-      expect(onSelectTab).toHaveBeenCalledWith("devices");
-      expect(document.querySelector('[data-settings-anchor="passkeys"]')).toBeNull();
-      showTab("devices");
-      const heading = await screen.findByRole("heading", { name: "Passkeys" });
-      await waitFor(() => expect(scroll.mock.contexts).toContain(heading));
-      expect(heading.classList.contains("animate-settings-highlight")).toBe(true);
-    });
-
-    it("waits under the phone's section list for its page to show, though its anchor is already mounted", async () => {
-      // The list renders the last tab, hidden, under it: here Devices, with the Passkeys heading in it.
-      localStorage.setItem("aoe-settings-last-tab", "devices");
-      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-      const { onSelectTab, showTab } = renderView(null);
-      await search("passkey", "row-passkeys");
-      expect(onSelectTab).toHaveBeenCalledWith("devices");
-      const heading = document.querySelector('[data-settings-anchor="passkeys"]')!;
-      expect(heading).not.toBeNull();
-      await frames();
-      expect(scroll.mock.contexts).not.toContain(heading);
-      expect(heading.classList.contains("animate-settings-highlight")).toBe(false);
-      // The jump's route arrives late.
-      showTab("devices");
-      await waitFor(() => expect(scroll.mock.contexts).toContain(heading));
-      expect(heading.classList.contains("animate-settings-highlight")).toBe(true);
-    });
-
-    it.each([
-      ["a newer search hit", () => search("devices", "page-devices")],
-      ["another tab opening from outside", (showTab: (t: string) => void) => showTab("theme")],
-    ] as const)("is dropped after %s", async (_, supersede) => {
-      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-      const { showTab } = renderView("diff");
-      await search("passkey", "row-passkeys");
-      await supersede(showTab);
-      showTab("devices");
-      const heading = await screen.findByRole("heading", { name: "Passkeys" });
-      await frames();
-      expect(scroll.mock.contexts).not.toContain(heading);
-      expect(heading.classList.contains("animate-settings-highlight")).toBe(false);
-    });
+    // Without an own server there is no such switch.
+    cleanup();
+    renderView("theme");
+    await find();
+    expect(screen.queryByTestId("settings-search-hit-row-suggest-words")).toBeNull();
   });
 
-  describe("a row hit chosen from the phone's section list while settings load", () => {
-    let resolveSettings: (settings: Awaited<ReturnType<typeof api.fetchSettings>>) => void = () => {};
-    beforeEach(() => {
-      vi.mocked(api.fetchSettings).mockImplementation(
-        () =>
-          new Promise((resolve) => {
-            resolveSettings = resolve;
-          }),
-      );
-      // The list keeps rendering the last tab, hidden, under it.
-      localStorage.setItem("aoe-settings-last-tab", "diff");
+  it("reads the installed plugins again on return to their page, and not for another page", async () => {
+    const plugin = { id: "acme.kit", name: "Acme Kit", version: "1.0.0", enabled: true, granted: true };
+    vi.mocked(fetchPlugins).mockClear();
+    vi.mocked(fetchPlugins).mockResolvedValueOnce({
+      plugins: [{ ...plugin, capabilities: [], ui_contributions: [] } as unknown as PluginView],
+      load_errors: [],
     });
-    afterEach(() => {
-      vi.mocked(api.fetchSettings).mockImplementation(() => Promise.resolve({ sandbox: {}, updates: {} }));
-      vi.restoreAllMocks();
-    });
-    const anchor = () => document.querySelector('[data-settings-anchor="diff-split"]');
-    const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    const pickFromList = async (showTab: (t: string | null) => void) => {
-      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "side-by-side" } });
-      fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-split"));
-      // The jump's route arrives; Diff still waits on settings.
-      showTab("diff");
-      expect(anchor()).toBeNull();
-    };
-
-    it("is revealed when its page renders, having moved there from the list", async () => {
-      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-      const { showTab } = renderView(null);
-      await pickFromList(showTab);
-      resolveSettings({ sandbox: {}, updates: {} } as Awaited<ReturnType<typeof api.fetchSettings>>);
-      await waitFor(() => expect(scroll.mock.contexts).toContain(anchor()));
-      expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(true);
-    });
-
-    it.each([
-      [
-        "its back button",
-        (showTab: (t: string | null) => void, onShowList: () => void) => {
-          fireEvent.click(screen.getByRole("button", { name: "All settings" }));
-          expect(onShowList).toHaveBeenCalled();
-          // The host routes back to the list.
-          showTab(null);
-        },
-      ],
-      ["a route change from outside", (showTab: (t: string | null) => void) => showTab(null)],
-    ] as const)("is dropped on returning to the list by %s, though Diff renders under it", async (_, back) => {
-      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-      const { showTab, onShowList } = renderView(null);
-      await pickFromList(showTab);
-      back(showTab, onShowList);
-      resolveSettings({ sandbox: {}, updates: {} } as Awaited<ReturnType<typeof api.fetchSettings>>);
-      await waitFor(() => expect(anchor()).not.toBeNull());
-      await frames();
-      expect(scroll.mock.contexts).not.toContain(anchor());
-      expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(false);
-    });
-  });
-
-  it("a row hit is dropped on Back to an earlier entry of the same tab, its row still loading", async () => {
-    let resolveSettings: (settings: Awaited<ReturnType<typeof api.fetchSettings>>) => void = () => {};
-    vi.mocked(api.fetchSettings).mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveSettings = resolve;
-        }),
+    const view = (tab: string) => (
+      <SettingsView onClose={() => {}} tab={tab} onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
     );
-    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-    try {
-      const { onSelectTab, showTab } = renderView("diff", undefined, "entry-1");
-      fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "side-by-side" } });
-      fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-split"));
-      expect(onSelectTab).toHaveBeenCalledWith("diff");
-      // The jump pushes a second Diff entry, then Back returns to the first: the tab never changes.
-      showTab("diff", "entry-2");
-      showTab("diff", "entry-1");
-      resolveSettings({ sandbox: {}, updates: {} } as Awaited<ReturnType<typeof api.fetchSettings>>);
-      const anchor = () => document.querySelector('[data-settings-anchor="diff-split"]');
-      await waitFor(() => expect(anchor()).not.toBeNull());
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      expect(scroll.mock.contexts).not.toContain(anchor());
-      expect(anchor()!.classList.contains("animate-settings-highlight")).toBe(false);
-    } finally {
-      vi.mocked(api.fetchSettings).mockImplementation(() => Promise.resolve({ sandbox: {}, updates: {} }));
-      scroll.mockRestore();
-    }
+    const { rerender } = render(view("plugins"));
+    await screen.findByText("Acme Kit");
+    expect(fetchPlugins).toHaveBeenCalledTimes(1);
+
+    vi.mocked(fetchPlugins).mockResolvedValueOnce({ plugins: [], load_errors: [] });
+    rerender(view("layout"));
+    await act(() => new Promise((resolve) => setTimeout(resolve)));
+    expect(fetchPlugins).toHaveBeenCalledTimes(1);
+    rerender(view("plugins"));
+    await waitFor(() => expect(screen.queryByText("Acme Kit")).toBeNull());
+    expect(fetchPlugins).toHaveBeenCalledTimes(2);
   });
 
-  it("on a tab page, the header returns to the section list", () => {
-    const { onShowList } = renderView("sandbox");
-    expect(screen.queryByTestId("settings-section-list")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /All settings/ }));
-    expect(onShowList).toHaveBeenCalled();
+  // #6408: a reveal waiting on its row belongs to the jump's entry; Back to an earlier one drops it.
+  it("Back to an earlier entry of the same page drops a row hit whose row is still loading", async () => {
+    const settings = Promise.withResolvers<typeof SETTINGS>();
+    vi.mocked(fetchSettings).mockReturnValueOnce(settings.promise as never);
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    const view = (historyKey: string, navigationType: NavigationType) => (
+      <SettingsView
+        onClose={() => {}}
+        tab="layout"
+        onSelectTab={() => {}}
+        onServerAboutRefresh={() => {}}
+        historyKey={historyKey}
+        navigationType={navigationType}
+      />
+    );
+    const { rerender } = render(view("first", NavigationType.Push));
+    await screen.findByText("Loading settings...");
+    fireEvent.change(await screen.findByPlaceholderText("Search settings..."), { target: { value: "side-by-side" } });
+    fireEvent.click(await screen.findByTestId("settings-search-hit-row-diff-split"));
+    // The jump opens its own Layout entry, then Back returns to the first one.
+    rerender(view("jump", NavigationType.Push));
+    rerender(view("first", NavigationType.Pop));
+    await act(async () => settings.resolve(SETTINGS));
+    const row = await waitFor(() => document.querySelector('[data-settings-anchor="diff-split"]')!);
+    await act(() => new Promise((r) => requestAnimationFrame(r)));
+    expect(row.classList.contains("animate-settings-highlight")).toBe(false);
+    expect(scroll.mock.contexts).not.toContain(row);
+    scroll.mockRestore();
+  });
+
+  describe("the settings shell", () => {
+    it.each([
+      [false, true],
+      [true, false],
+    ])("read-only %s keeps Logs and its log level, showing the viewer: %s", async (readOnly, viewer) => {
+      renderView("logs", undefined, { readOnly });
+      await screen.findByText("level");
+      expect(heading()).toBe("Logs");
+      expect(screen.getByRole("switch", { name: "Terminal debug overlay" })).toBeTruthy();
+      expect(!!screen.queryByTestId("logs-viewer")).toBe(viewer);
+    });
+
+    it("gives CityHall its short nav", () => {
+      renderView("theme", undefined, { cityhall: true });
+      const nav = screen.getByRole("button", { name: "Theme" }).closest("nav")!;
+      expect(
+        within(nav)
+          .getAllByRole("button")
+          .map((b) => b.textContent),
+      ).toEqual(["Theme", "Trash", "MCP servers", "Usage data", "Plugins"]);
+    });
   });
 
   it.each([
@@ -288,46 +325,5 @@ describe("SettingsView navigation", () => {
     // The field renders from the same schema, so the picker has had its chance.
     await screen.findByText(field);
     expect(!!screen.queryByTestId("settings-profile-picker")).toBe(shown);
-  });
-
-  describe("?field= deep link", () => {
-    const highlighted = () => document.querySelector(".animate-settings-highlight");
-
-    it.each([
-      ["sandbox", "sandbox.enabled_by_default"],
-      // Advanced: a closed fold renders no rows, so the highlight proves it opened.
-      ["structured-view", "acp.allowed_agents"],
-    ])("highlights and scrolls to the row on the open tab: %s", async (tab, field) => {
-      const scrollIntoView = vi.fn();
-      Element.prototype.scrollIntoView = scrollIntoView;
-      renderView(tab, field);
-      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
-      expect(highlighted()?.getAttribute("data-settings-field")).toBe(field);
-    });
-
-    it("refocuses when the same field returns after it was dropped (browser Back)", async () => {
-      const scrollIntoView = vi.fn();
-      Element.prototype.scrollIntoView = scrollIntoView;
-      const view = (field?: string) => (
-        <SettingsView
-          onClose={() => {}}
-          tab="sandbox"
-          onSelectTab={() => {}}
-          onServerAboutRefresh={() => {}}
-          field={field}
-        />
-      );
-      const { rerender } = render(view("sandbox.enabled_by_default"));
-      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(1));
-      rerender(view(undefined));
-      rerender(view("sandbox.enabled_by_default"));
-      await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(2));
-    });
-
-    it.each([["sandbox.nope"], ["updates.check_mode"]])("opens the tab without error for %s", async (field) => {
-      renderView("sandbox", field);
-      await screen.findByText("enabled_by_default");
-      expect(highlighted()).toBeNull();
-    });
   });
 });

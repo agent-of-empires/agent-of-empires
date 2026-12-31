@@ -2,6 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import { sessionState } from "../sessionState";
+import { StoppedCard } from "../StateCard";
+import { pickWorkerStoppedVariant } from "../workerStoppedBanner";
+import { SessionBanners, StartupWaitLine, TrashedWorkerStoppedBanner, WorkerRestartingBanner } from "../SessionBanners";
 import { applyEvent, applyReducedState, emptyAcpState, nativeInputAvailable } from "../../../lib/acpTypes";
 import type {
   AcpEvent,
@@ -28,19 +32,25 @@ import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 import { useReducer } from "react";
 import { isNewSessionStarting } from "../startupWait";
 
-import {
-  SessionBanners,
-  ScheduledWakeupBanner,
-  SnoozedWorkerStoppedBanner,
-  StartupWaitLine,
-  TrashedWorkerStoppedBanner,
-  WorkerRestartingBanner,
-} from "../SessionBanners";
-
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
 });
+
+function pendingApproval(nonce: string): Approval {
+  return {
+    nonce,
+    destructive: false,
+    requested_at: "2026-01-01T00:00:00Z",
+    tool_call: {
+      id: "pending-tool",
+      name: "Bash",
+      kind: "execute",
+      args_preview: "{}",
+      started_at: "2026-01-01T00:00:00Z",
+    },
+  };
+}
 
 describe("operation and interaction error banners", () => {
   it.each([
@@ -53,7 +63,11 @@ describe("operation and interaction error banners", () => {
       observed_at_ms: 100,
     },
   ] as const)("reveals the retained operation failure after an interaction retry succeeds (%j)", (evidence) => {
-    let state = applyEvent(emptyAcpState(), {
+    const snapshot = currentControlSnapshot(
+      { ...emptyAcpState(), pendingApprovals: [pendingApproval("pending-card")] },
+      { ready: true },
+    );
+    let state = applyEvent(applyReducedState(emptyAcpState(), snapshot.state, snapshot.unchanged, snapshot.seq), {
       session_id: "s",
       seq: 1,
       event: { PromptRuntimeError: { message: "canonical operation failure", evidence } },
@@ -65,6 +79,7 @@ describe("operation and interaction error banners", () => {
     });
     const props = {
       sessionId: "s",
+      canRestart: false,
       acpWorkerState: "running" as const,
       startingAgent: null,
       trashedAt: null,
@@ -126,29 +141,31 @@ describe("interaction card retries through the session hook", () => {
                   sessionId={sessionId}
                   state={acp.state}
                   acpWorkerState="running"
+                  canRestart={false}
                   startingAgent={null}
                   trashedAt={null}
                   archivedAt={null}
                   snoozedUntil={null}
-                  recreateContainer={{ block: "not_sandboxed", title: "" }}
                   dismissError={acp.dismissError}
                 />
                 {acp.state.pendingApprovals.map((approval) => (
                   <ApprovalCard
                     key={approval.nonce}
                     approval={approval}
-                    canDecide={acp.status === "open" && nativeInputAvailable(acp.state)}
+                    canDecide={nativeInputAvailable(acp.state)}
                     onResolve={(decision, optionId) => acp.resolveApproval(approval.nonce, decision, optionId)}
                   />
                 ))}
-                {acp.state.pendingElicitations.map((elicitation) => (
-                  <AskUserQuestionCard
-                    key={elicitation.nonce}
-                    elicitation={elicitation}
-                    canDecide={acp.status === "open" && nativeInputAvailable(acp.state)}
-                    onResolve={(resolution) => acp.resolveElicitation(elicitation.nonce, resolution)}
-                  />
-                ))}
+                {acp.state.pendingElicitations
+                  .filter((e) => e.mode === "form")
+                  .map((elicitation) => (
+                    <AskUserQuestionCard
+                      key={elicitation.nonce}
+                      elicitation={elicitation}
+                      canDecide={nativeInputAvailable(acp.state)}
+                      onResolve={(resolution) => acp.resolveElicitation(elicitation.nonce, resolution)}
+                    />
+                  ))}
               </>
             );
           }
@@ -156,20 +173,9 @@ describe("interaction card retries through the session hook", () => {
           await flushAsync();
           lastSocket().open();
           await flushAsync();
-          lastSocket().message(currentControlSnapshot(latest, { ready: true }));
-          const approval: Approval = {
-            nonce,
-            destructive: false,
-            requested_at: "2026-01-01T00:00:00Z",
-            tool_call: {
-              id: "pending-tool",
-              name: "Bash",
-              kind: "execute",
-              args_preview: "{}",
-              started_at: "2026-01-01T00:00:00Z",
-            },
-          };
+          const approval = pendingApproval(nonce);
           const elicitation: Elicitation = {
+            mode: "form",
             nonce,
             message: "Answer the question",
             tool_call_id: null,
@@ -195,6 +201,7 @@ describe("interaction card retries through the session hook", () => {
             observed_at_ms: 100,
           } as const;
           const requested: ReducedState = {
+            connection_ready: true,
             agent: "claude",
             model: null,
             mode: "Default",
@@ -211,7 +218,6 @@ describe("interaction card retries through the session hook", () => {
             cancelling: false,
             compacting: false,
             operation_error: null,
-            connection_ready: true,
           };
           const buttonName = kind === "approval" ? "Allow" : "Submit";
           lastSocket().message({ session_id: sessionId, seq: 1, event: { UserPromptSent: { text: "request A" } } });
@@ -288,28 +294,7 @@ describe("interaction card retries through the session hook", () => {
   }
 });
 
-describe("SnoozedWorkerStoppedBanner", () => {
-  it.each([
-    ["2099-01-01T00:00:00Z", /2099|2098/],
-    // Unparseable timestamps render raw instead of "Invalid Date".
-    ["not-a-date", /not-a-date/],
-  ])("renders the wake time for %s", (snoozedUntil, wake) => {
-    render(<SnoozedWorkerStoppedBanner sessionId="abc-123" snoozedUntil={snoozedUntil} />);
-    const text = screen.getByTestId("acp-snoozed-banner-abc-123").textContent;
-    expect(text).toMatch(wake);
-    expect(text).not.toContain("Invalid Date");
-  });
-});
-
 describe("TrashedWorkerStoppedBanner", () => {
-  it("renders the read-only trash notice without Restore when onRestore is omitted", () => {
-    render(<TrashedWorkerStoppedBanner sessionId="sess-9" />);
-    expect(screen.getByTestId("acp-trashed-banner-sess-9")).toBeTruthy();
-    expect(screen.getByText("Session in trash")).toBeTruthy();
-    expect(screen.getByText(/read-only/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Restore" })).toBeNull();
-  });
-
   it("disables Restore while pending so a double-click cannot fire twice", () => {
     const onRestore = vi.fn(() => new Promise<boolean>(() => {}));
     render(<TrashedWorkerStoppedBanner sessionId="sess-9" onRestore={onRestore} />);
@@ -376,7 +361,6 @@ describe("SessionBanners login-required startup error", () => {
         archivedAt={null}
         snoozedUntil={null}
         startingAgent={null}
-        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={() => {}}
       />,
     );
@@ -404,6 +388,7 @@ describe("SessionBanners login-required startup error command and profile", () =
       <SessionBanners
         sessionId="s-1"
         tool="personal"
+        canRestart
         state={{
           ...emptyAcpState(),
           startupError: "sandbox login required for personal: run `aoe sandbox login --tool personal --command claude`",
@@ -414,7 +399,6 @@ describe("SessionBanners login-required startup error command and profile", () =
         archivedAt={null}
         snoozedUntil={null}
         startingAgent={null}
-        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={() => {}}
       />,
     );
@@ -432,33 +416,7 @@ describe("SessionBanners login-required startup error command and profile", () =
   });
 });
 
-describe("ScheduledWakeupBanner", () => {
-  it("shows Waking… once fired, then self-dismisses after the grace window", () => {
-    vi.useFakeTimers();
-    const { container } = render(
-      <ScheduledWakeupBanner wakeAt={new Date(Date.now() - 1_000).toISOString()} reason="fallback" />,
-    );
-    expect(container.textContent).toContain("Waking…");
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
-    expect(container.textContent).toBe("");
-  });
-
-  it("keeps the countdown while the wake is still in the future", () => {
-    vi.useFakeTimers();
-    const { container } = render(
-      <ScheduledWakeupBanner wakeAt={new Date(Date.now() + 120_000).toISOString()} reason="fallback" />,
-    );
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
-    expect(container.textContent).toContain("Asleep until");
-  });
-});
-
 describe("StartupWaitLine", () => {
-  const line = () => screen.getByTestId("startup-wait-line");
   const reducedMotion = (reduce: boolean) =>
     vi.stubGlobal(
       "matchMedia",
@@ -475,10 +433,49 @@ describe("StartupWaitLine", () => {
       queuedPending={false}
       canRestart
       restartEpoch={0}
-      sentStopped={false}
       establishmentRevision={revision}
     />
   );
+
+  it.each([
+    { name: "Retry", kind: "prepared" },
+    { name: "Retry", kind: "same" },
+    { name: "Start fresh", kind: "fresh" },
+  ])("$name ($kind) shows a changed-session refusal without reporting success", async ({ name, kind }) => {
+    reducedMotion(true);
+    const message = "The session changed before the agent restart finished. Check the session before trying again.";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 409,
+        text: async () => JSON.stringify({ error: "restart_recovery_refused", message }),
+      }),
+    );
+    const onRestarted = vi.fn();
+    render(
+      <StartupWaitLine
+        sessionId="s1"
+        agent="Claude Code"
+        queuedPending={false}
+        canRestart
+        unresolved
+        preparedRetry={kind === "prepared"}
+        retrySame={kind === "same"}
+        restartEpoch={0}
+        establishmentRevision={startupRevision()}
+        onRestarted={onRestarted}
+      />,
+    );
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name, exact: true })));
+    if (kind === "fresh") {
+      await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));
+    }
+
+    expect(screen.getByTestId("startup-wait-restart-error").textContent).toBe(message);
+    expect(onRestarted).not.toHaveBeenCalled();
+  });
 
   it("refuses Start fresh without a current recovery comparison", () => {
     vi.useFakeTimers();
@@ -545,60 +542,13 @@ describe("StartupWaitLine", () => {
     });
   });
 
-  it("names the Agent and counts up, then says it's still starting, with no duration", () => {
-    vi.useFakeTimers();
-    reducedMotion(false);
-    render(<StartupWaitLine sessionId="s1" agent="Claude Code" sentPending={false} queuedPending={false} canRestart />);
-    expect(line().textContent).toContain("Starting Claude Code… You can type now.");
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
-    act(() => vi.advanceTimersByTime(6_000));
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:06");
-    act(() => vi.advanceTimersByTime(9_000));
-    expect(line().textContent).toContain("Still starting Claude Code…");
-    expect(line().textContent).not.toContain("You can type now");
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:15");
-    act(() => vi.advanceTimersByTime(60_000));
-    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("1:15");
-    for (const promise of [/few seconds/, /minute/, /30 seconds/, /will send/]) {
-      expect(line().textContent).not.toMatch(promise);
-    }
-    // The count isn't announced: nothing in the line is a live region.
-    expect(line().querySelector("[aria-live], [role=status], [role=alert]")).toBeNull();
-    expect(line().getAttribute("aria-live")).toBeNull();
-  });
-
-  it.each([
-    ["animates the breathe frames", false],
-    ["holds one visible frame under reduced motion", true],
-  ])("%s", (_label, reduce) => {
-    vi.useFakeTimers();
-    reducedMotion(reduce);
-    const { unmount } = render(
-      <StartupWaitLine sessionId="s1" agent="Codex" sentPending={false} queuedPending={false} canRestart />,
-    );
-    const glyph = () => line().firstElementChild!.textContent;
-    const first = glyph();
-    act(() => vi.advanceTimersByTime(180 * 4));
-    if (reduce) {
-      expect(first).toBe("⣿");
-      expect(glyph()).toBe("⣿");
-      // Only the elapsed tick runs.
-      expect(vi.getTimerCount()).toBe(1);
-    } else {
-      expect(glyph()).not.toBe(first);
-      expect(vi.getTimerCount()).toBe(2);
-    }
-    unmount();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
   it.each([
     ["a successful restart starts the count again", 200, "0:01", null],
     [
       "a failed restart keeps Restart and says why",
       409,
       "0:31",
-      "Restart failed: Server returned 409. worker_not_stopped",
+      "The previous agent has not finished stopping. Try again shortly.",
     ],
   ])("offers Restart once the handshake bound has passed: %s", async (_label, status, elapsedAfter, failure) => {
     vi.useFakeTimers();
@@ -614,11 +564,9 @@ describe("StartupWaitLine", () => {
       <StartupWaitLine
         sessionId="s1"
         agent="Claude Code"
-        sentPending={false}
         queuedPending={false}
         canRestart
         restartEpoch={3}
-        sentStopped={false}
         establishmentRevision={startupRevision()}
         onRestarted={onRestarted}
       />,
@@ -641,7 +589,7 @@ describe("StartupWaitLine", () => {
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe(elapsedAfter);
     expect(restart() === null).toBe(failure === null);
     expect(screen.queryByTestId("startup-wait-restart-error")?.textContent ?? null).toBe(failure);
-    expect(onRestarted.mock.calls).toEqual(failure === null ? [[3, false]] : []);
+    expect(onRestarted.mock.calls).toEqual(failure === null ? [[3]] : []);
   });
 
   it("acknowledges a restart with the epoch it was requested in", async () => {
@@ -661,7 +609,6 @@ describe("StartupWaitLine", () => {
         queuedPending={false}
         canRestart
         restartEpoch={restartEpoch}
-        sentStopped={false}
         establishmentRevision={startupRevision()}
         onRestarted={onRestarted}
       />
@@ -673,15 +620,16 @@ describe("StartupWaitLine", () => {
     // The replacement is assigned before the restart request answers.
     rerender(line(1));
     await act(async () => respond({ ok: true, status: 200, text: () => Promise.resolve("") }));
-    expect(onRestarted.mock.calls).toEqual([[0, false]]);
+    expect(onRestarted.mock.calls).toEqual([[0]]);
   });
 
   const frame = (seq: number, event: AcpEvent): Action => ({
     kind: "frame",
     frame: { session_id: "s1", seq, event },
   });
-  /** The owner StructuredView gives SessionBanners, with a sent prompt waiting on the start and the restart held. */
-  function renderOwner() {
+  /** What StructuredView gives SessionBanners and the Stopped card, with a sent prompt waiting on the start and the
+   *  restart held. */
+  function renderOwner(initiallyStopped = false) {
     vi.useFakeTimers();
     reducedMotion(true);
     let respond!: (res: unknown) => void;
@@ -700,7 +648,15 @@ describe("StartupWaitLine", () => {
     const snapshot = currentControlSnapshot(sent, { ready: false, wakeEligible: true }, 1);
     snapshot.state.establishment_revision = startupRevision();
     const initialState = reducer(sent, snapshot);
-    function Owner() {
+    function Owner({
+      worker,
+      sessionStopped,
+      agent,
+    }: {
+      worker: "absent" | "stopping" | "running" | "resuming";
+      sessionStopped: boolean;
+      agent: string;
+    }) {
       const [state, send] = useReducer(reducer, initialState);
       dispatch = send;
       const connection = {
@@ -710,111 +666,218 @@ describe("StartupWaitLine", () => {
         retryCount: 0,
         maxRetries: 7,
       } as const;
+      const startingAgent = isNewSessionStarting(state, connection, worker, false) ? agent : null;
+      const { card } = sessionState({
+        agent,
+        incompatible: null,
+        containerGone: null,
+        readOnly: false,
+        conversationUnresolved: false,
+        serverDown: false,
+        offline: false,
+        waitingFor: startingAgent,
+        workerStarting: state.workerRestarting,
+        workerDown: state.workerStopped,
+        stopped:
+          pickWorkerStoppedVariant({
+            workerStopped: state.workerStopped,
+            startupError: state.startupError,
+            trashedAt: null,
+            archivedAt: null,
+            snoozedUntil: null,
+          }) === "generic",
+      });
       return (
-        <SessionBanners
-          sessionId="s1"
-          state={state}
-          startingAgent={isNewSessionStarting(state, connection, "resuming", false) ? "Claude Code" : null}
-          canRestart
-          onStartupRestarted={(epoch, stoppedSent) => send({ kind: "restart_started", epoch, stoppedSent })}
-          onRestartFailed={(epoch, message, stoppedSent) =>
-            send({ kind: "restart_failed", epoch, message, stoppedSent })
-          }
-          acpWorkerState="resuming"
-          trashedAt={null}
-          archivedAt={null}
-          snoozedUntil={null}
-          recreateContainer={{ block: "not_sandboxed", title: "" }}
-          dismissError={vi.fn()}
-        />
+        <>
+          <SessionBanners
+            sessionId="s1"
+            state={state}
+            startingAgent={startingAgent}
+            canRestart
+            onRestarted={(epoch) => send({ kind: "restart_started", epoch })}
+            onRestartFailed={(epoch, message, code) => send({ kind: "restart_failed", epoch, message, code })}
+            acpWorkerState={worker}
+            sessionStopped={sessionStopped}
+            trashedAt={null}
+            archivedAt={null}
+            snoozedUntil={null}
+            dismissError={vi.fn()}
+          />
+          {card === "stopped" && (
+            <StoppedCard
+              start={{ state: "idle", respawn: async () => true }}
+              agent={agent}
+              restartFailure={state.restartFailure}
+              canRestart
+              canSend
+            />
+          )}
+        </>
       );
     }
-    render(<Owner />);
-    act(() => vi.advanceTimersByTime(30_000));
-    fireEvent.click(screen.getByRole("button", { name: "Start fresh Claude Code" }));
-    fireEvent.click(screen.getByTestId("startup-fresh-confirm"));
+    const { rerender } = render(<Owner worker="resuming" sessionStopped={initiallyStopped} agent="Claude Code" />);
     return {
+      poll: (worker: "absent" | "stopping" | "running" | "resuming", sessionStopped = false, agent = "Claude Code") =>
+        rerender(<Owner worker={worker} sessionStopped={sessionStopped} agent={agent} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
-        act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
+        act(async () =>
+          respond({
+            ok: status < 400,
+            status,
+            text: () => Promise.resolve(body),
+          }),
+        ),
     };
   }
-  const cost = () => screen.queryByTestId("startup-wait-restart-cost")?.textContent;
   const restartFailure = () => screen.queryByTestId("worker-stopped-restart-failure")?.textContent ?? null;
+  const startFresh = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Start fresh Claude Code" }));
+    fireEvent.click(screen.getByTestId("startup-fresh-confirm"));
+  };
 
-  it("keeps saying the sent message was stopped when the restart's stop lands first and the replacement stalls", async () => {
+  it("shows a replacement capacity refusal on the stopped card", async () => {
     const owner = renderOwner();
-    // The Daemon answers the restart only after the old Worker stopped, so its stop arrives first.
-    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-    await owner.respond(200, "");
-    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
-    // The replacement stalls too.
     act(() => vi.advanceTimersByTime(30_000));
-    expect(cost()).toBe("The message you sent was stopped. Send it again once Claude Code is ready.");
-    owner.dispatch(frame(3, { UserPromptSent: { text: "hi" } }));
-    expect(cost()).toBe("Restarting stops the message you sent. Send it again once Claude Code is ready.");
-  });
-
-  it.each([
-    [500, "restart spawn failed: boom"],
-    // A 4xx can follow the stop too; the unmounted line is what says so.
-    [409, "session changed during restart preflight; retry the restart"],
-  ])("names a restart that failed with %i after its stop on the stopped banner", async (status, body) => {
-    const owner = renderOwner();
+    startFresh();
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    await owner.respond(status, body);
-    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
-    expect(restartFailure()).toBe(
-      `Restart failed: Server returned ${status}. ${body} The message you sent was stopped. Send it again once you reconnect.`,
-    );
+    const message = "Too many agents are running. Stop another session, then try again.";
+    await owner.respond(503, JSON.stringify({ error: "worker_capacity_full", message }));
+    expect(restartFailure()).toContain(`Restart failed: ${message}`);
   });
 
-  it("tells the startup error banner the sent message was stopped when the replacement fails before the restart answers", async () => {
+  it("keeps the restarted startup clock through stale stopping and absent list rows", async () => {
+    const owner = renderOwner(true);
+    act(() => vi.advanceTimersByTime(15_000));
+    owner.poll("absent", true);
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    expect(screen.queryByTestId("conversation-recovery-line")).toBeNull();
+    act(() => vi.advanceTimersByTime(15_000));
+    owner.poll("running");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    startFresh();
+    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+    await owner.respond(200, "");
+    owner.poll("running");
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:20");
+    owner.poll("stopping");
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    act(() => vi.advanceTimersByTime(5_000));
+    owner.poll("absent");
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    act(() => vi.advanceTimersByTime(5_000));
+    owner.poll("running");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    expect(screen.getByRole("button", { name: "Start fresh Claude Code" })).not.toBeNull();
+    owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
+    owner.poll("absent", true);
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+    act(() => vi.advanceTimersByTime(20_000));
+    owner.poll("resuming");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
+    owner.dispatch(frame(4, { AcpSessionAssigned: { acp_session_id: "acp-2" } }));
+    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
+    owner.dispatch(currentControlSnapshot(emptyAcpState(), { ready: true }, 4));
+    owner.poll("running");
+    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
+  });
+
+  it.each([false, true])("keeps the startup clock after force end turn (replacement: %s)", async (replacement) => {
     const owner = renderOwner();
+    if (replacement) {
+      act(() => vi.advanceTimersByTime(30_000));
+      startFresh();
+      owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+      await owner.respond(200, "");
+      owner.poll("running");
+    }
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    owner.dispatch(frame(replacement ? 3 : 2, { Stopped: { reason: "user_forced" } }));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    expect(screen.getByRole("button", { name: "Start fresh Claude Code" })).not.toBeNull();
+  });
+
+  it("starts a fresh clock when the Agent switches during a replacement start", async () => {
+    const owner = renderOwner();
+    act(() => vi.advanceTimersByTime(30_000));
+    startFresh();
+    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
+    await owner.respond(200, "");
+    owner.poll("running");
+    act(() => vi.advanceTimersByTime(40_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:40");
+    owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
+    owner.dispatch(frame(4, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }));
+    owner.poll("running", false, "Codex");
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
+    expect(screen.queryByRole("button", { name: "Start fresh Codex" })).toBeNull();
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByRole("button", { name: "Start fresh Codex" })).not.toBeNull();
+  });
+
+  it("tells the startup error banner to send again when the replacement fails before the restart answers", async () => {
+    const owner = renderOwner();
+    act(() => vi.advanceTimersByTime(30_000));
+    startFresh();
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
     owner.dispatch(
-      frame(3, { AgentStartupError: { message: 'Failed to start structured view agent "claude": boom' } }),
+      frame(3, {
+        AgentStartupError: {
+          message: 'Failed to start structured view agent "claude": boom',
+        },
+      }),
     );
     await owner.respond(500, "restart spawn failed: boom");
     expect(screen.getByTestId("startup-error-banner-sent-stopped").textContent).toContain(
-      "The message you sent was stopped.",
+      "Send it again once claude is ready.",
     );
     expect(restartFailure()).toBeNull();
+  });
+
+  it("does not attribute a late refusal to the agent chosen after the request", async () => {
+    const owner = renderOwner();
+    act(() => vi.advanceTimersByTime(30_000));
+    startFresh();
+    owner.dispatch(frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }));
+    owner.poll("running", false, "Codex");
+    owner.dispatch(frame(3, { AgentStartupError: { message: 'Failed to start structured view agent "codex": boom' } }));
+    await owner.respond(500, "restart spawn failed: old agent");
+    expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
+    expect(screen.queryByTestId("startup-error-banner-sent-stopped")).toBeNull();
   });
 
   it("leaves a refusal before the stop on the line, not on a later stop's banner", async () => {
     const owner = renderOwner();
+    act(() => vi.advanceTimersByTime(30_000));
+    startFresh();
     await owner.respond(409, "worker_not_stopped: the previous worker has not finished stopping");
-    expect(screen.getByTestId("startup-wait-restart-error").textContent).toContain("worker_not_stopped");
+    expect(screen.getByTestId("startup-wait-restart-error").textContent).toBe(
+      "The previous agent has not finished stopping. Try again shortly.",
+    );
     // The user then stops the start themselves.
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
     expect(restartFailure()).toBeNull();
   });
 
   it.each([
     [
-      "warns that a sent prompt will be stopped",
+      "keeps a sent message that has not reached the agent",
       true,
       false,
-      "Restarting stops the message you sent. Send it again once Claude Code is ready.",
+      "Unsent messages stay queued. Messages already delivered are not sent again.",
     ],
+    ["keeps queued messages", false, true, "Unsent messages stay queued."],
     [
-      "says queued messages still go to the replacement",
-      false,
+      "distinguishes delivery when both kinds of message are pending",
       true,
-      "Queued messages are sent once Claude Code is ready.",
+      true,
+      "Unsent messages stay queued. Messages already delivered are not sent again.",
     ],
-    [
-      "says both when a sent and a queued prompt wait",
-      true,
-      true,
-      "Restarting stops the message you sent. Send it again once Claude Code is ready. Queued messages are sent once Claude Code is ready.",
-    ],
-    ["has no caption with nothing pending", false, false, ""],
-  ])("Restart %s", (_label, sentPending, queuedPending, description) => {
+    ["does not mention messages when none are pending", false, false, ""],
+  ])("Start fresh %s", (_label, sentPending, queuedPending, description) => {
     vi.useFakeTimers();
     reducedMotion(true);
     render(
@@ -825,15 +888,24 @@ describe("StartupWaitLine", () => {
         queuedPending={queuedPending}
         canRestart
         restartEpoch={0}
-        sentStopped={false}
+        establishmentRevision={startupRevision()}
       />,
     );
     act(() => vi.advanceTimersByTime(30_000));
-    const describedBy = screen
-      .getByRole("button", { name: "Start fresh Claude Code" })
-      .getAttribute("aria-describedby");
+    const fresh = screen.getByRole("button", { name: "Start fresh Claude Code" });
+    expect(screen.queryByRole("button", { name: "Retry", exact: true })).toBeNull();
+    const describedBy = fresh.getAttribute("aria-describedby");
     expect(describedBy ? document.getElementById(describedBy)?.textContent : "").toBe(description);
     expect(screen.queryByTestId("startup-wait-restart-cost")?.textContent ?? "").toBe(description);
+    fireEvent.click(fresh);
+    expect(screen.getByRole("dialog").querySelector("p")?.textContent?.trim()).toBe(
+      [
+        "Start a fresh Claude Code conversation? This stops the current start. Any saved messages stay visible, but the new conversation starts without the old context.",
+        description,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    );
   });
 });
 
@@ -845,7 +917,7 @@ describe("SessionBanners Retry", () => {
   const line = () => screen.queryByTestId("startup-wait-line");
 
   /** A Session that ran before and failed to start, owned as StructuredView owns it. */
-  function renderFailed() {
+  function renderFailed(previouslyAssigned = false) {
     vi.useFakeTimers();
     let respond!: (res: unknown) => void;
     vi.stubGlobal(
@@ -853,15 +925,20 @@ describe("SessionBanners Retry", () => {
       vi.fn(
         (url: string) =>
           new Promise((resolve) => {
-            if (url.endsWith("/acp/restart")) respond = resolve;
+            if (url.endsWith("/acp/restart") || url.endsWith("/acp/spawn")) respond = resolve;
           }),
       ),
     );
     let dispatch!: (action: Action) => void;
-    function Owner() {
+    function Owner({ sessionStopped, worker }: { sessionStopped: boolean; worker: "running" | "absent" }) {
+      const history = previouslyAssigned
+        ? reducer(emptyAcpState(), currentControlSnapshot(emptyAcpState(), { ready: true }, 1))
+        : emptyAcpState();
+      // The old receipt was real, but cannot authorize writes to this replacement.
+      const disconnected = previouslyAssigned ? reducer(history, { kind: "native_authority_pending" }) : history;
       const [state, send] = useReducer(
         reducer,
-        reducer(emptyAcpState(), frame(1, { AgentStartupError: { message: FIRST } })),
+        reducer(disconnected, frame(previouslyAssigned ? 2 : 1, { AgentStartupError: { message: FIRST } })),
       );
       dispatch = send;
       const connection = {
@@ -875,30 +952,66 @@ describe("SessionBanners Retry", () => {
         <SessionBanners
           sessionId="s1"
           state={state}
-          startingAgent={isNewSessionStarting(state, connection, "running", true) ? "Claude Code" : null}
+          startingAgent={isNewSessionStarting(state, connection, worker, true) ? "Claude Code" : null}
           canRestart
-          onStartupRestarted={(epoch, stoppedSent, retriedError) =>
-            send({ kind: "restart_started", epoch, stoppedSent, retriedError })
-          }
-          onRestartFailed={(epoch, message, stoppedSent) =>
-            send({ kind: "restart_failed", epoch, message, stoppedSent })
-          }
-          acpWorkerState="running"
+          onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
+          onRestartFailed={(epoch, message, code) => send({ kind: "restart_failed", epoch, message, code })}
+          acpWorkerState={worker}
+          sessionStopped={sessionStopped}
           trashedAt={null}
           archivedAt={null}
           snoozedUntil={null}
-          recreateContainer={{ block: "not_sandboxed", title: "" }}
           dismissError={vi.fn()}
         />
       );
     }
-    render(<Owner />);
+    const { rerender } = render(<Owner sessionStopped={false} worker="running" />);
     return {
+      poll: (sessionStopped: boolean, worker: "running" | "absent" = sessionStopped ? "absent" : "running") =>
+        rerender(<Owner sessionStopped={sessionStopped} worker={worker} />),
       dispatch: (action: Action) => act(() => dispatch(action)),
       respond: (status: number, body: string) =>
         act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
     };
   }
+
+  it("keeps a previously assigned Session's Retry clock after force end turn", async () => {
+    const owner = renderFailed(true);
+    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+    await owner.respond(200, "");
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    owner.dispatch(frame(3, { Stopped: { reason: "user_forced" } }));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    expect(screen.getByRole("button", { name: "Start fresh Claude Code" })).not.toBeNull();
+  });
+
+  it.each([false, true])("retires a Retry clock after durable Stop (new Retry: %s)", async (newRetry) => {
+    const owner = renderFailed(true);
+    owner.poll(true, "running");
+    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+    owner.dispatch(frame(3, { Stopped: { reason: "user_stopped" } }));
+    await owner.respond(200, "");
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:15");
+    owner.poll(false);
+    act(() => vi.advanceTimersByTime(15_000));
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:30");
+    owner.dispatch(frame(4, { Stopped: { reason: "user_stopped" } }));
+    owner.poll(true);
+    expect(line()).toBeNull();
+    act(() => vi.advanceTimersByTime(30_000));
+    owner.poll(true);
+    expect(line()).toBeNull();
+    if (newRetry) {
+      owner.dispatch(frame(5, { AgentStartupError: { message: FIRST } }));
+      fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+      await owner.respond(200, "");
+    } else {
+      owner.poll(false);
+    }
+    expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
+  });
 
   it.each<[string, (owner: ReturnType<typeof renderFailed>) => Promise<void>, string | null]>([
     [
@@ -953,6 +1066,20 @@ describe("SessionBanners Retry", () => {
     expect(screen.getByRole("heading").textContent).toMatch(/still couldn't start$/);
     expect(screen.getByTestId("startup-error-banner-changed").textContent).toBe(changed);
   });
+
+  it.each([
+    [503, "worker_capacity_full", "Too many agents are running. Stop another session, then try again."],
+    [409, "sandbox_required", "This server only runs agents in a sandbox. Create a session with the sandbox enabled."],
+    [403, "agent_not_allowed", 'This server does not allow the agent "claude". Switch to another agent.'],
+  ])("shows %s %s without install advice", async (status, error, message) => {
+    const owner = renderFailed();
+    fireEvent.click(screen.getByTestId("startup-error-banner-retry"));
+    await owner.respond(status, JSON.stringify({ error, message }));
+    expect(line()).toBeNull();
+    expect(banner()?.textContent).toContain(message);
+    expect(banner()?.textContent).not.toContain("connector");
+    expect(screen.queryByTestId("startup-error-banner-install")).toBeNull();
+  });
 });
 
 describe("SessionBanners startup line", () => {
@@ -971,7 +1098,6 @@ describe("SessionBanners startup line", () => {
         trashedAt={null}
         archivedAt={null}
         snoozedUntil={null}
-        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={vi.fn()}
       />,
     );
@@ -1015,7 +1141,6 @@ describe("SessionBanners startup line", () => {
         trashedAt={null}
         archivedAt={null}
         snoozedUntil={null}
-        recreateContainer={{ block: "not_sandboxed", title: "" }}
         dismissError={vi.fn()}
       />,
     );
@@ -1026,7 +1151,8 @@ describe("SessionBanners startup line", () => {
 });
 
 describe("accepted integration-loss snapshot diagnostics", () => {
-  const message = /The integration held back too many messages/;
+  const diagnostic = "Agent plugin disconnected";
+  const message = "The plugin held back too many messages. Messages accepted by the Daemon stay queued.";
   const banners = (state: AcpState) => (
     <SessionBanners
       sessionId="snapshot-diagnostic"
@@ -1037,7 +1163,6 @@ describe("accepted integration-loss snapshot diagnostics", () => {
       trashedAt={null}
       archivedAt={null}
       snoozedUntil={null}
-      recreateContainer={{ block: "not_sandboxed", title: "" }}
       dismissError={vi.fn()}
     />
   );
@@ -1055,15 +1180,18 @@ describe("accepted integration-loss snapshot diagnostics", () => {
   beforeEach(() => setServerDown(false));
 
   it.each<[IntegrationLostReason, string]>([
-    [{ kind: "contract_violation", detail: "invalid primitive epoch" }, "invalid primitive epoch"],
-    [{ kind: "hold_overflow" }, "held back too many messages"],
-    [{ kind: "lease_overflow" }, "left too many requests open"],
-    [{ kind: "proxy_exited" }, "process exited"],
+    [
+      { kind: "contract_violation", detail: "invalid primitive epoch" },
+      "The plugin sent an unexpected response: invalid primitive epoch.",
+    ],
+    [{ kind: "hold_overflow" }, "The plugin held back too many messages."],
+    [{ kind: "lease_overflow" }, "The plugin left too many requests open."],
+    [{ kind: "proxy_exited" }, "The plugin connection closed."],
   ])("renders snapshot-only reason %j without a raw frame or native authority (%s)", (reason, detail) => {
     const state = snapshot(emptyAcpState(), reason, 20);
     render(banners(state));
-    expect(screen.getAllByTestId("integration-lost-banner")).toHaveLength(1);
-    expect(screen.getByTestId("integration-lost-line").textContent).toContain(detail);
+    expect(screen.getByRole("alert").textContent).toContain(detail);
+    expect(screen.queryByText("Agent connection problem")).toBeNull();
     expect(screen.queryByTestId("startup-error-banner")).toBeNull();
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
     expect(state).toMatchObject({
@@ -1111,7 +1239,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     const view = render(banners(state));
     const expectDiagnostic = () => {
       if (reason) expect(screen.getByText(message)).toBeTruthy();
-      else expect(screen.queryByTestId("integration-lost-banner")).toBeNull();
+      else expect(screen.queryByRole("heading", { name: diagnostic })).toBeNull();
       expect(nativeInputAvailable(state)).toBe(false);
     };
     expectDiagnostic();
@@ -1148,7 +1276,7 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     }
     state = snapshot(state, null, 24);
     view.rerender(banners(state));
-    expect(screen.queryByTestId("integration-lost-banner")).toBeNull();
+    expect(screen.queryByRole("heading", { name: diagnostic })).toBeNull();
     expect(state.integrationLost).toBeNull();
     expect(nativeInputAvailable(state)).toBe(false);
   });
@@ -1183,22 +1311,23 @@ describe("accepted integration-loss snapshot diagnostics", () => {
     const view = render(banners(lost));
     expect(screen.getByText(message)).toBeTruthy();
     fireEvent.click(screen.getByTestId("startup-error-banner-details"));
-    expect(screen.getByText("Unrelated startup diagnostic")).toBeTruthy();
+    expect(screen.getByTestId("startup-error-banner-cause").textContent).toBe("Unrelated startup diagnostic");
     expect(screen.getByText("Retained callback failure")).toBeTruthy();
     expect(screen.getByText(message)).toBeTruthy();
     const cleared = snapshot(lost, null, 21);
     view.rerender(banners(cleared));
-    expect(screen.queryByTestId("integration-lost-banner")).toBeNull();
+    expect(screen.queryByRole("heading", { name: diagnostic })).toBeNull();
     expect(cleared.startupError).toBe("Unrelated startup diagnostic");
     expect(cleared.lastError).toBe("Retained operation diagnostic");
     expect(cleared.interactionError).toEqual(initial.interactionError);
-    expect(screen.getByText("Unrelated startup diagnostic")).toBeTruthy();
+    expect(screen.getByTestId("startup-error-banner-cause").textContent).toBe("Unrelated startup diagnostic");
     expect(screen.getByText("Retained callback failure")).toBeTruthy();
     expect(nativeInputAvailable(cleared)).toBe(false);
   });
 });
 
 describe("host-only Stop while the same Native constructor is pending", () => {
+  afterEach(() => vi.unstubAllGlobals());
   const connection = {
     status: "open" as const,
     hasEverOpened: true,
@@ -1263,6 +1392,128 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     },
   );
 
+  it("offers plain Retry only for the daemon's current prepared selection", async () => {
+    const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+    vi.stubGlobal("fetch", post);
+    const snapshot = currentControlSnapshot(emptyAcpState(), { ready: false }, 2);
+    snapshot.state.establishment_revision = revision;
+    const recovery = (state: AcpState) => (
+      <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" />
+    );
+    const unresolved = reducer(emptyAcpState(), snapshot);
+    const view = render(recovery(unresolved));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+
+    const prepared = currentControlSnapshot(unresolved, { ready: false }, 2);
+    prepared.unchanged.push("establishment_revision");
+    delete prepared.state.establishment_revision;
+    prepared.state.prepared_retry = true;
+    const eligible = reducer(unresolved, prepared);
+    view.rerender(recovery(eligible));
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]![0]).toBe(`/api/sessions/${props.sessionId}/acp/restart`);
+    expect(JSON.parse(post.mock.calls[0]![1].body)).toEqual({});
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    prepared.state.prepared_retry = false;
+    view.rerender(recovery(reducer(eligible, prepared)));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+  });
+
+  it("shows a saved conversation opening without offering recovery", () => {
+    const snapshot = currentControlSnapshot(emptyAcpState(), { ready: false }, 2);
+    snapshot.state.establishment_revision = revision;
+    const state = reducer(emptyAcpState(), snapshot);
+    render(
+      <SessionBanners
+        {...props}
+        state={state}
+        acpWorkerState="running"
+        startingAgent={isNewSessionStarting(state, connection, "running", true) ? "Claude Code" : null}
+      />,
+    );
+
+    expect(screen.getByTestId("startup-wait-line").textContent).not.toContain("You can type now.");
+    expect(screen.queryByTestId("conversation-recovery-line")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^(Retry|Start fresh)/ })).toBeNull();
+  });
+
+  it("keeps a failed replacement's Retry after a previously usable worker", async () => {
+    const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+      init?.method === "POST" ? post(url, init) : Promise.resolve(json(null)),
+    );
+    const assigned = reducer(emptyAcpState(), {
+      kind: "frame",
+      frame: {
+        session_id: props.sessionId,
+        seq: 1,
+        event: { AcpSessionAssigned: { acp_session_id: "previous" } },
+      },
+    });
+    const ready = reducer(assigned, currentControlSnapshot(assigned, { ready: true }, 1));
+    expect(nativeInputAvailable(ready)).toBe(true);
+    const initial = currentControlSnapshot(ready, { ready: false }, 2);
+    initial.state.establishment_revision = revision;
+    initial.state.retry_same = true;
+    const recovery = (state: AcpState) => (
+      <SessionBanners
+        {...props}
+        state={{ ...state, startupError: "Saved Load refused" }}
+        startingAgent={null}
+        acpWorkerState="absent"
+        onSwitchToTerminal={vi.fn()}
+      />
+    );
+    const eligible = reducer(ready, initial);
+    const view = render(recovery(eligible));
+    const banner = screen.getByRole("region", { name: "Structured view startup error" });
+    expect(banner.textContent).toContain("Saved Load refused");
+    expect(banner.textContent).not.toMatch(/retry/i);
+    expect(screen.queryByRole("button", { name: "Use Terminal view" })).toBeNull();
+    expect(screen.getByText(/start fresh without the earlier context/)).toBeTruthy();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry", exact: true })));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]![0]).toBe(`/api/sessions/${props.sessionId}/acp/restart`);
+    expect(JSON.parse(post.mock.calls[0]![1].body)).toEqual({ recovery: { revision, action: "same" } });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    const blocked = currentControlSnapshot(eligible, { ready: false }, 3);
+    blocked.state.establishment_revision = Array<number>(32).fill(2);
+    blocked.state.retry_same = false;
+    view.rerender(recovery(reducer(eligible, blocked)));
+    expect(screen.queryByRole("button", { name: /^Retry/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start fresh" })).toBeTruthy();
+  });
+
+  it("offers explicit recovery with a current revision even after the agent stops responding", async () => {
+    const post = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+    vi.stubGlobal("fetch", post);
+    const snapshot = currentControlSnapshot(
+      emptyAcpState(),
+      { ready: false, unavailable: { source: "native", cause: "stdout_eof", phase: "established" } },
+      2,
+    );
+    snapshot.state.establishment_revision = revision;
+    const state = reducer(emptyAcpState(), snapshot);
+    const recovery = (canRestart: boolean) => (
+      <SessionBanners {...props} state={state} startingAgent={null} acpWorkerState="absent" canRestart={canRestart} />
+    );
+    const view = render(recovery(false));
+    expect(screen.queryByRole("button", { name: "Start fresh" })).toBeNull();
+    view.rerender(recovery(true));
+    fireEvent.click(screen.getByRole("button", { name: "Start fresh" }));
+    expect(post).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByTestId("startup-fresh-confirm")));
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0]![0]).toBe(`/api/sessions/${props.sessionId}/acp/restart`);
+    expect(JSON.parse(post.mock.calls[0]![1].body)).toEqual({ recovery: { revision, action: "fresh" } });
+  });
+
   it("retains the real worker-stop explanation when the live constructor is gone", () => {
     const initial = currentControlSnapshot(emptyAcpState(), { ready: false, wakeEligible: true }, 2);
     initial.state.host_prompt_intent = intent;
@@ -1288,6 +1539,6 @@ describe("host-only Stop while the same Native constructor is pending", () => {
     expect(state.hostPromptIntent).toBeNull();
     expect(state.establishmentRevision).toBeNull();
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-    expect(screen.getByText("Structured view worker stopped")).toBeTruthy();
+    expect(state.workerStopped).toBe(true);
   });
 });

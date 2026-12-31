@@ -1,20 +1,21 @@
 //! Handlers for ACP `terminal/*` requests.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::time::{sleep_until, Instant};
 use tracing::info;
 
 use crate::acp::establishment::NativeRequestContext;
 use crate::containers::container_interface::{
     docker_env_args, EnvEntry, RuntimeEnvArgs, TargetEnvFile,
 };
-use crate::process::worker_registry::RegistryBusy;
+use crate::process::worker_registry::{RegistryBusy, RegistryGuard};
+use crate::session::StorageFlock;
 
 /// Routing target for a terminal command.
 #[derive(Debug, Clone)]
@@ -30,10 +31,32 @@ pub enum TerminalError {
     Io(#[from] std::io::Error),
     #[error("terminal {0} does not exist")]
     UnknownTerminal(String),
-    #[error("terminal cwd outside session roots: {0}")]
-    CwdOutsideRoots(crate::acp::fs_handler::FsError),
     #[error("terminal authority refused: {0}")]
     Authority(String),
+}
+
+/// Wait for lifecycle/registry contention before starting a terminal effect.
+/// Each attempt checks the same captured source; a refusal is never retried.
+pub(super) async fn terminal_authority<'a>(
+    source: Option<&'a NativeRequestContext>,
+    acquire: impl Fn(&'a NativeRequestContext) -> anyhow::Result<(StorageFlock, RegistryGuard<'a>)>,
+) -> Result<Option<(StorageFlock, RegistryGuard<'a>)>, TerminalError> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match acquire(source) {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(error) if error.is::<RegistryBusy>() => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(error) => return Err(TerminalError::Authority(error.to_string())),
+            }
+        }
+    })
+    .await
+    .map_err(|_| TerminalError::Authority(RegistryBusy.to_string()))?
 }
 
 /// Identifier returned to the agent on `terminal/create`.
@@ -65,30 +88,6 @@ struct TerminalEntry {
     source: Option<Arc<NativeRequestContext>>,
 }
 
-/// Retry only lock contention before an effect. The callback owns cancellation,
-/// and no lifecycle or registry guard survives a sleep or child wait.
-async fn with_terminal_authority<T, G>(
-    try_guard: impl Fn() -> anyhow::Result<G>,
-    effect: impl FnOnce() -> T,
-) -> Result<T, TerminalError> {
-    let mut deadline = None;
-    loop {
-        let error = match try_guard() {
-            Ok(_guard) => return Ok(effect()),
-            Err(error) => error,
-        };
-        if !error.is::<RegistryBusy>() {
-            return Err(TerminalError::Authority(error.to_string()));
-        }
-        let now = Instant::now();
-        let until = *deadline.get_or_insert_with(|| now + Duration::from_secs(3));
-        sleep_until((now + Duration::from_millis(10)).min(until)).await;
-        if Instant::now() >= until {
-            return Err(TerminalError::Authority(error.to_string()));
-        }
-    }
-}
-
 /// Pins the actual allocation, not a terminal ID to look up after waiting.
 #[derive(Debug, Clone)]
 pub(crate) struct CapturedTerminal {
@@ -96,25 +95,16 @@ pub(crate) struct CapturedTerminal {
 }
 
 impl CapturedTerminal {
-    async fn with_authority<T>(&self, effect: impl FnOnce() -> T) -> Result<T, TerminalError> {
-        with_terminal_authority(
-            || {
-                self.entry
-                    .source
-                    .as_deref()
-                    .map(NativeRequestContext::try_owned_resource_guard)
-                    .transpose()
-            },
-            effect,
-        )
-        .await
-    }
-
     pub(crate) async fn with_output<T>(
         &self,
         read: impl FnOnce(&TerminalOutput) -> T,
     ) -> Result<T, TerminalError> {
-        self.with_authority(|| read(&self.entry.output)).await
+        let _source = terminal_authority(
+            self.entry.source.as_deref(),
+            NativeRequestContext::try_owned_resource_guard,
+        )
+        .await?;
+        Ok(read(&self.entry.output))
     }
 }
 
@@ -154,67 +144,84 @@ impl TerminalManager {
         session_id: &str,
         command: (&str, Vec<String>),
         cwd: PathBuf,
+        sandbox: Option<&TerminalSandbox>,
         source: Option<Arc<NativeRequestContext>>,
-        prepare_sandbox: impl FnOnce(&Path) -> Result<Option<TerminalSandbox>, TerminalError>,
         spawn: impl FnOnce(&mut Command) -> Result<tokio::process::Child, TerminalError>,
     ) -> Result<TerminalId, TerminalError> {
         let (command, args) = command;
         let id: TerminalId = format!("term-{}", uuid::Uuid::new_v4().simple()).into();
-        let child = with_terminal_authority(
-            || {
-                source
-                    .as_deref()
-                    .map(NativeRequestContext::try_original_io_guard)
-                    .transpose()
-            },
-            || {
-                let sandbox = prepare_sandbox(&cwd)?;
-                info!(
-                    target: "acp.terminal",
-                    session = %session_id,
-                    terminal = %id,
-                    command = %command,
-                    cwd = %cwd.display(),
-                    sandboxed = sandbox.is_some(),
-                    "terminal/create"
-                );
-                let mut command = match sandbox.as_ref() {
-                    Some(s) => {
-                        let runtime = crate::containers::get_container_runtime();
-                        let env = build_sandbox_exec_args(s, &cwd, command, &args);
-                        let mut command = Command::new(runtime.base.binary);
-                        command.args(&env.argv);
-                        for (key, value) in &env.inherit {
-                            command.env(key, value);
-                        }
-                        if let Some(file) = TargetEnvFile::create(&env.target_env)? {
-                            file.attach(command.as_std_mut())?;
-                        }
-                        command
-                    }
-                    None => {
-                        let mut command = Command::new(command);
-                        command.args(args).current_dir(cwd);
-                        command
-                    }
-                };
-                command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                // Original I/O and connection admission cover spawn, never the output await.
-                spawn(&mut command)
-            },
-        )
-        .await??;
+        info!(
+            target: "acp.terminal",
+            session = %session_id,
+            terminal = %id,
+            command = %command,
+            cwd = %cwd.display(),
+            sandboxed = sandbox.is_some(),
+            "terminal/create"
+        );
 
-        // Drain stdout, stderr, and wait() concurrently; sequential reads deadlock on a full pipe.
-        let raw = child.wait_with_output().await?;
+        let mut child = {
+            let mut command = match sandbox {
+                Some(s) => {
+                    let runtime = crate::containers::get_container_runtime();
+                    let env = build_sandbox_exec_args(s, &cwd, command, &args);
+                    let mut command = Command::new(runtime.base.binary);
+                    command.args(&env.argv);
+                    for (key, value) in &env.inherit {
+                        command.env(key, value);
+                    }
+                    if let Some(file) = TargetEnvFile::create(&env.target_env)? {
+                        file.attach(command.as_std_mut())?;
+                    }
+                    command
+                }
+                None => {
+                    let mut command = Command::new(command);
+                    command.args(args).current_dir(cwd);
+                    command
+                }
+            };
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            command.process_group(0);
+            crate::process::close_descriptors_on_exec(command.as_std_mut());
+            // Original I/O and connection admission cover spawn, never the output await.
+            spawn(&mut command)?
+        };
+
+        // A dropped future (force-stop / cancel-escalation) must take the
+        // child's descendants down too; `kill_on_drop` only reaches the child.
+        let mut group = GroupKillGuard(child.id());
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (mut out_pipe, mut err_pipe) = (child.stdout.take(), child.stderr.take());
+        // Drain both pipes concurrently; sequential reads deadlock on a full pipe.
+        tokio::try_join!(
+            async {
+                match out_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stdout).await.map(drop),
+                    None => Ok(()),
+                }
+            },
+            async {
+                match err_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stderr).await.map(drop),
+                    None => Ok(()),
+                }
+            },
+        )?;
+        // An unreaped leader keeps its pgid reserved, so the guard stays safe until wait() returns.
+        let status = child.wait().await;
+        // Reaped: the pid may be recycled, so do not killpg it.
+        group.disarm();
+        let status = status?;
         let output = TerminalOutput {
-            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
-            exit_code: raw.status.code(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit_code: status.code(),
         };
 
         let entry = Arc::new(TerminalEntry {
@@ -259,18 +266,37 @@ impl TerminalManager {
 
     /// Remove only the captured allocation. Repeated cleanup stays idempotent.
     pub(crate) async fn release(&self, terminal: &CapturedTerminal) -> Result<(), TerminalError> {
-        terminal
-            .with_authority(|| {
-                let mut inner = self.inner.lock().expect("terminal manager lock");
-                if inner
-                    .outputs
-                    .get(terminal.entry.id.as_ref())
-                    .is_some_and(|entry| Arc::ptr_eq(entry, &terminal.entry))
-                {
-                    inner.outputs.remove(terminal.entry.id.as_ref());
-                }
-            })
-            .await
+        let _source = terminal_authority(
+            terminal.entry.source.as_deref(),
+            NativeRequestContext::try_owned_resource_guard,
+        )
+        .await?;
+        let mut inner = self.inner.lock().expect("terminal manager lock");
+        if inner
+            .outputs
+            .get(terminal.entry.id.as_ref())
+            .is_some_and(|entry| Arc::ptr_eq(entry, &terminal.entry))
+        {
+            inner.outputs.remove(terminal.entry.id.as_ref());
+        }
+        Ok(())
+    }
+}
+
+/// SIGKILLs the child's process group on drop unless disarmed.
+struct GroupKillGuard(Option<u32>);
+
+impl GroupKillGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            crate::process::worker::kill_process_group(pgid);
+        }
     }
 }
 
@@ -278,124 +304,100 @@ impl TerminalManager {
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn terminal_authority_waits_only_before_the_effect() {
-        use std::cell::Cell;
-
-        let lock = tokio::sync::Mutex::new(());
-        let held = lock.try_lock().unwrap();
-        let attempts = Cell::new(0);
-        let effects = Cell::new(0);
-        let (_, result) = tokio::join!(
-            async {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                assert_eq!(attempts.get(), 1);
-                assert_eq!(effects.get(), 0);
-                drop(held);
-            },
-            with_terminal_authority(
-                || {
-                    attempts.set(attempts.get() + 1);
-                    lock.try_lock().map_err(|_| RegistryBusy.into())
-                },
-                || {
-                    effects.set(effects.get() + 1);
-                    Err::<(), _>(TerminalError::Io(std::io::Error::other("spawn failed")))
-                },
-            ),
-        );
-        assert!(matches!(result, Ok(Err(TerminalError::Io(_)))));
-        assert_eq!(attempts.get(), 2);
-        assert_eq!(effects.get(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn terminal_authority_times_out_but_does_not_retry_refusal() {
-        use std::cell::Cell;
-
-        let effects = Cell::new(0);
-        let start = Instant::now();
-        let result = with_terminal_authority(
-            || Err::<(), _>(RegistryBusy.into()),
-            || effects.set(effects.get() + 1),
-        )
-        .await;
-        assert!(matches!(result, Err(TerminalError::Authority(_))));
-        let elapsed = start.elapsed();
-        assert!((Duration::from_secs(3)..Duration::from_millis(3010)).contains(&elapsed));
-
-        let attempts = Cell::new(0);
-        let result = with_terminal_authority(
-            || {
-                attempts.set(attempts.get() + 1);
-                Err::<(), _>(crate::acp::establishment::EstablishmentRefusal::Superseded.into())
-            },
-            || effects.set(effects.get() + 1),
-        )
-        .await;
-        assert!(matches!(result, Err(TerminalError::Authority(_))));
-        assert_eq!(attempts.get(), 1);
-        assert_eq!(effects.get(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dropping_busy_terminal_authority_does_not_run_the_effect() {
-        use std::cell::Cell;
-
-        let busy = Cell::new(true);
-        let effects = Cell::new(0);
-        let attempt = with_terminal_authority(
-            || {
-                if busy.get() {
-                    Err(RegistryBusy.into())
-                } else {
-                    Ok(())
-                }
-            },
-            || effects.set(effects.get() + 1),
-        );
-        let result = tokio::time::timeout(Duration::from_millis(5), attempt).await;
-        assert!(result.is_err());
-        busy.set(false);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(effects.get(), 0);
-    }
-
+    /// Dropping `create_and_run` must kill the command's descendants, not
+    /// only the command itself.
     #[tokio::test]
-    async fn create_captures_output_and_release_is_idempotent() {
+    async fn dropped_run_kills_descendants() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = r#"sleep 600 & echo $! > "$1"; wait"#.to_string();
         let mgr = TerminalManager::new();
-        let cwd = std::env::temp_dir();
-        let id = mgr
-            .create_and_run(
-                "s-1",
-                ("echo", vec!["hello".into()]),
+        let cwd = dir.path().to_path_buf();
+        let path = pidfile.display().to_string();
+        let task = tokio::spawn(async move {
+            mgr.create_and_run(
+                "s-orphan",
+                ("sh", vec!["-c".into(), script, "sh".into(), path]),
                 cwd,
                 None,
-                |_| Ok(None),
+                None,
                 |command| Ok(command.spawn()?),
             )
             .await
-            .unwrap();
-        let terminal = mgr.capture(&id, None).unwrap();
-        terminal
-            .with_output(|out| {
-                assert!(out.stdout.contains("hello"));
-                assert_eq!(out.exit_code, Some(0));
-            })
-            .await
-            .unwrap();
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no pid file");
+            tokio::task::yield_now().await;
+        };
+        task.abort();
+        let _ = task.await;
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while crate::process::process_executing(pid).unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+        assert!(gone, "descendant {pid} survived the dropped run");
+    }
 
-        mgr.release(&terminal).await.unwrap();
-        mgr.release(&terminal).await.unwrap();
-        assert!(matches!(
-            mgr.capture("never-existed", None),
-            Err(TerminalError::UnknownTerminal(_))
-        ));
-        assert!(matches!(
-            mgr.capture(&id, None),
-            Err(TerminalError::UnknownTerminal(_))
-        ));
+    /// A run that finishes normally must not signal the group: the leader is
+    /// reaped and a background job outside the pipes may outlive it.
+    #[tokio::test]
+    async fn completed_run_leaves_group_alone() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = r#"sleep 600 >/dev/null 2>&1 & echo $! > "$1""#.to_string();
+        let mgr = TerminalManager::new();
+        mgr.create_and_run(
+            "s-completed",
+            (
+                "sh",
+                vec![
+                    "-c".into(),
+                    script,
+                    "sh".into(),
+                    pidfile.display().to_string(),
+                ],
+            ),
+            dir.path().to_path_buf(),
+            None,
+            None,
+            |command| Ok(command.spawn()?),
+        )
+        .await
+        .unwrap();
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut alive = true;
+        let window = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+        while alive && tokio::time::Instant::now() < window {
+            alive = crate::process::process_executing(pid).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+        assert!(alive, "completed run killed the group");
     }
 
     /// Both pipes must be drained concurrently or a writer fills its buffer
@@ -427,7 +429,7 @@ mod tests {
                 ("sh", vec!["-c".into(), script.into()]),
                 std::env::temp_dir(),
                 None,
-                |_| Ok(None),
+                None,
                 |command| Ok(command.spawn()?),
             );
             let id = tokio::time::timeout(std::time::Duration::from_secs(5), run)

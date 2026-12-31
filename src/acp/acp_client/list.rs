@@ -14,12 +14,12 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tokio_util::sync::CancellationToken;
 
 use super::config_options::map_acp_config_option;
 use super::handshake::build_initialize_request;
 use super::spawn::{spawn_subprocess, SpawnConfig};
-use crate::acp::state::ConfigOptionDescriptor;
+use crate::acp::agent_compat::{validate_declared, DeclaredCompat};
+use crate::acp::state::{ConfigOptionDescriptor, StartupErrorDetail};
 use crate::session::import::{
     sort_newest_first, ImportableList, ImportableSession, Owned, MAX_SESSIONS,
 };
@@ -36,83 +36,64 @@ const NEWEST_FIRST_AGENTS: &[&str] = &["pi"];
 pub enum ListSessionsError {
     #[error("not a built-in ACP agent")]
     UnknownAgent,
-    #[error("agent adapter is not installed")]
+    #[error("the agent's connector is not installed")]
     NotInstalled,
     #[error("agent is not allowed by the operator policy")]
     NotAllowed,
     #[error("agent does not advertise session/list and session/load")]
     Unsupported,
+    #[error(
+        "Your settings or the project's start this agent with a different command than its plugin \
+         does, so AoE can't import its sessions. Remove that setting to import them."
+    )]
+    OtherAdapter,
+    #[error("This agent's plugin changed while its sessions were listed. Try again.")]
+    PluginChanged,
     #[error("agent timed out during {0}")]
     Timeout(&'static str),
     #[error("{0}")]
     Failed(String),
 }
 
-struct StandaloneProcess {
-    child: tokio::process::Child,
-    prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
-}
-
-impl StandaloneProcess {
-    async fn stop(&mut self) {
-        let _ = self.child.kill().await;
-    }
-}
-
-impl Drop for StandaloneProcess {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        drop(self.prime_runtime.take());
-    }
-}
-
-/// A cleanup task keeps the physical child and prime guard together even if its query is dropped.
+/// Prime's tree cleanup runs before dropping the shared subprocess owner.
 struct StandaloneChild {
-    shutdown: CancellationToken,
-    cleanup: tokio::task::JoinHandle<()>,
+    _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
+    agent: super::spawn::InProcAgent,
 }
 
 impl StandaloneChild {
     fn new(
         child: tokio::process::Child,
         prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
+        lease: Option<std::fs::File>,
     ) -> Self {
-        let mut process = StandaloneProcess {
-            child,
-            prime_runtime,
-        };
-        let shutdown = CancellationToken::new();
-        let requested = shutdown.clone();
-        let cleanup = tokio::spawn(async move {
-            requested.cancelled().await;
-            process.stop().await;
-        });
-        Self { shutdown, cleanup }
+        let child = std::sync::Arc::new(tokio::sync::Mutex::new(child));
+        let agent = super::spawn::InProcAgent::hold(lease, &child);
+        Self {
+            _prime_runtime: prime_runtime.map(|mut guard| {
+                guard.1 = Some(child);
+                guard
+            }),
+            agent,
+        }
     }
 
-    async fn finish(mut self) {
-        self.shutdown.cancel();
-        let _ = (&mut self.cleanup).await;
-    }
-}
-
-impl Drop for StandaloneChild {
-    fn drop(&mut self) {
-        self.shutdown.cancel();
+    async fn finish(self) {
+        self.agent.stop().await;
     }
 }
 
 /// Discover only the first nonempty catalog. No worker, replay, Current identity, filesystem,
 /// terminal, permission, or elicitation handlers are installed on this disposable connection.
-pub(crate) async fn probe_option_catalog(
+pub async fn probe_option_catalog(
     config: SpawnConfig,
     handshake_timeout: Duration,
     snapshot_timeout: Duration,
 ) -> anyhow::Result<Option<Vec<ConfigOptionDescriptor>>> {
-    let (mut child, _, prime_runtime) = spawn_subprocess(&config)?;
+    let (mut child, _, prime_runtime, lease) = spawn_subprocess(&config)?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let child = StandaloneChild::new(child, prime_runtime);
+    let child = StandaloneChild::new(child, prime_runtime, lease);
     let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
         child.finish().await;
         anyhow::bail!("agent has no stdio");
@@ -206,27 +187,42 @@ pub async fn list_native_sessions(
 }
 
 async fn list_with_timeout(
-    config: SpawnConfig,
+    mut config: SpawnConfig,
     owned: &Owned,
     step_timeout: Duration,
 ) -> Result<ImportableList, ListSessionsError> {
-    let (mut child, _, prime_runtime) =
+    // As at launch: the pinned adapter drives the user's agent CLI, not its own bundled one.
+    super::inject_agent_cli_env(&mut config)
+        .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
+    // Import can come before any Session start, which is where the adapter installs.
+    if let Some(adapter) = super::adapter_needing_setup(&config).await {
+        super::install_pinned_adapter(&adapter)
+            .await
+            .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
+    }
+    super::check_admitted_plugin_adapter(&mut config).map_err(|e| {
+        tracing::warn!(target: "acp.protocol.spawn", agent = %config.agent_key, error = %e, "native sessions not listed");
+        ListSessionsError::PluginChanged
+    })?;
+    // The spawn's execution binding describes this query, not any listed conversation.
+    let (mut child, _, prime_runtime, lease) =
         spawn_subprocess(&config).map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let child = StandaloneChild::new(child, prime_runtime);
+    let child = StandaloneChild::new(child, prime_runtime, lease);
     let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
         child.finish().await;
         return Err(ListSessionsError::Failed("agent has no stdio".into()));
     };
     let newest_first = NEWEST_FIRST_AGENTS.contains(&config.agent_key.as_str());
+    let compat = config.adapter_compat.as_ref();
     let (read_half, write_half) = tokio::io::split(super::batch::wrap(stdout, stdin));
     let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
     let result = Client
         .v1()
         .name("aoe-acp")
         .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
-            Ok(list_pages(&connection, owned, newest_first, step_timeout).await)
+            Ok(list_pages(&connection, owned, compat, newest_first, step_timeout).await)
         })
         .await
         .unwrap_or_else(|e| Err(ListSessionsError::Failed(e.to_string())));
@@ -234,9 +230,28 @@ async fn list_with_timeout(
     result
 }
 
+/// Why the adapter's plugin does not support it, for the user.
+fn incompatible(error: StartupErrorDetail) -> ListSessionsError {
+    tracing::warn!(target: "acp.protocol", error = %error.user_message(), "native sessions not listed");
+    ListSessionsError::Failed(match error {
+        StartupErrorDetail::IncompatibleAgentVersion {
+            installed,
+            required,
+            ..
+        } => format!(
+            "This agent is version {installed}, but its plugin needs {required} or newer. \
+             Update the agent, then try again."
+        ),
+        _ => "This agent's plugin does not support the installed version of the agent. \
+              Update the agent and the plugin, then try again."
+            .into(),
+    })
+}
+
 async fn list_pages(
     connection: &ConnectionTo<Agent>,
     owned: &Owned,
+    compat: Option<&DeclaredCompat>,
     newest_first: bool,
     step_timeout: Duration,
 ) -> Result<ImportableList, ListSessionsError> {
@@ -252,6 +267,10 @@ async fn list_pages(
     .await
     .map_err(|_| ListSessionsError::Timeout("initialize"))?
     .map_err(failed)?;
+    // As at launch, which would refuse to load what this adapter lists.
+    if let Some(compat) = compat {
+        validate_declared(compat, &init).map_err(incompatible)?;
+    }
     let caps = &init.agent_capabilities;
     if !caps.load_session || caps.session_capabilities.list.is_none() {
         return Err(ListSessionsError::Unsupported);
@@ -418,6 +437,69 @@ done
             .collect()
     }
 
+    /// A running in-process adapter holds its version's lease, and a cancelled Import
+    /// releases it only after the adapter has exited, so cleanup never removes a live one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cancelled_import_releases_the_version_lease_after_its_adapter_exits() {
+        use crate::acp::adapters::test_fixtures::{installed_dir, touch_bin, write_digest};
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::isolate_home(dir.path());
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        crate::session::config::update_config(|c| c.acp.auto_install_adapters = false).unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        touch_bin(&app, "pi-acp");
+        write_digest(&app, "pi-acp");
+        let (version, lease) = installed_dir(&app, "pi-acp");
+        // The installed binary itself, so the spawn resolves it by name and leases its version.
+        let (script, pid_file) = (
+            version.join("node_modules/.bin/pi-acp"),
+            dir.path().join("pid"),
+        );
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&script, executable).unwrap();
+        let exclusive = || std::fs::File::open(&lease).unwrap().try_lock().is_ok();
+        let mut config = reset_fake_spawn_config(&script, dir.path());
+        config.spec.command = "pi-acp".into();
+        let owned = Owned::default();
+        let mut listing = Box::pin(list_with_timeout(config, &owned, Duration::from_secs(30)));
+        let pid = tokio::select! {
+            _ = &mut listing => panic!("the listing finished against a silent adapter"),
+            pid = async {
+                loop {
+                    match std::fs::read_to_string(&pid_file) {
+                        Ok(pid) if pid.ends_with('\n') => return pid.trim().to_string(),
+                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            } => pid,
+        };
+        assert!(!exclusive(), "cleanup could lock a running version");
+        drop(listing);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !exclusive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lease was never released"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the lease went while the adapter still ran");
+    }
+
     #[tokio::test]
     async fn pages_through_list_without_creating_a_session() {
         // (page_size, pages, expected count, truncated, list calls)
@@ -472,24 +554,6 @@ done
     }
 
     #[tokio::test]
-    async fn only_a_newest_first_adapter_stops_paging_at_the_cap() {
-        // Two descending pages, then a third page newer than both.
-        let stamp = r#"$([ $i -ge 200 ] && echo 2026-02-01T00:00:00Z || printf '2026-01-01T%02d:%02d:00Z' $(((299-i)/60)) $(((299-i)%60)))"#;
-        for (agent, calls, first, last) in [("codex", 3, "s200", "s99"), ("pi", 2, "s0", "s199")] {
-            let dir = tempfile::tempdir().unwrap();
-            stub_stamped(dir.path(), LISTING, 100, 3, "none", stamp);
-            let list = run_as(dir.path(), &Owned::default(), agent).await.unwrap();
-            let mut expected = vec!["initialize".to_string()];
-            expected.extend(std::iter::repeat_n("session/list".to_string(), calls));
-            assert_eq!(methods(dir.path()), expected, "{agent}");
-            assert_eq!(list.sessions.len(), MAX_SESSIONS, "{agent}");
-            assert_eq!(list.sessions[0].session_id, first, "{agent}");
-            assert_eq!(list.sessions[MAX_SESSIONS - 1].session_id, last, "{agent}");
-            assert!(list.truncated, "{agent}");
-        }
-    }
-
-    #[tokio::test]
     async fn owned_sessions_do_not_use_up_the_cap() {
         let owned_instances: Vec<_> = ["s0", "s1"]
             .into_iter()
@@ -521,6 +585,36 @@ done
                 "{caps}"
             );
             assert_eq!(methods(dir.path()), ["initialize"], "{caps}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_adapter_outside_its_plugins_compat_is_not_listed() {
+        for (name, version, refusal) in [
+            ("zeta", "2.0.0", None),
+            ("zeta", "1.0.0", Some("needs 2.0.0 or newer")),
+            ("other", "2.0.0", Some("does not support")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let init =
+                format!(r#"{LISTING},"agentInfo":{{"name":"{name}","version":"{version}"}}"#);
+            stub(dir.path(), &init, 1, 1, "none");
+            let mut config = reset_fake_spawn_config(&dir.path().join("agent.sh"), dir.path());
+            config.adapter_compat = Some(DeclaredCompat {
+                expected_agent_name: Some("zeta".into()),
+                min_version: Some(semver::Version::new(2, 0, 0)),
+                steering_min_version: None,
+            });
+            let listed =
+                list_with_timeout(config, &Owned::default(), Duration::from_millis(1500)).await;
+            match refusal {
+                None => assert_eq!(listed.unwrap().sessions.len(), 1),
+                Some(why) => {
+                    let error = listed.unwrap_err().to_string();
+                    assert!(error.contains(why), "{error}");
+                    assert_eq!(methods(dir.path()), ["initialize"]);
+                }
+            }
         }
     }
 

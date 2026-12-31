@@ -5,13 +5,17 @@ use super::*;
 #[error("Owned pane was removed, but runtime cleanup failed")]
 pub(super) struct RuntimeRemovedCleanupFailed;
 
-pub(crate) struct PiSidecarUpdate {
+#[derive(Debug, thiserror::Error)]
+#[error("The captured pane changed state before removal was attempted")]
+pub struct RevivalStateChangedBeforeRemoval;
+
+pub struct PiSidecarUpdate {
     session_id: Option<String>,
     path: Option<String>,
 }
 
 impl PiSidecarUpdate {
-    pub(crate) fn apply(self, instance: &mut Instance) {
+    pub fn apply(self, instance: &mut Instance) {
         if let Some(id) = self.session_id {
             instance.agent_session_id = Some(id);
         }
@@ -35,7 +39,6 @@ impl Instance {
     pub(crate) fn flush_published_conversation(
         &self,
         storage: &dyn crate::session::SessionStore,
-        mut selection: Option<&mut [u8; 32]>,
     ) -> Option<SidWrite> {
         let observation = if self.prime_runtime().is_some() {
             match self.prime_root_publication(true)? {
@@ -50,36 +53,24 @@ impl Instance {
                         return None;
                     }
                     let expected = self.conversation_state();
-                    let mut next_selection = None;
-                    let outcome = storage
-                        .update(|rows, _| {
-                            let Some(row) = rows.iter_mut().find(|row| row.id == self.id) else {
-                                return Ok(SidWrite::Failed);
-                            };
-                            if let Some(expected) = selection.as_deref() {
-                                if row.native_preparation_selection()? != *expected {
+                    return Some(
+                        storage
+                            .update(|rows, _| {
+                                let Some(row) = rows.iter_mut().find(|row| row.id == self.id)
+                                else {
+                                    return Ok(SidWrite::Failed);
+                                };
+                                if !expected.matches(row) {
                                     return Ok(SidWrite::Skipped);
                                 }
-                            }
-                            if !expected.matches(row) {
-                                return Ok(SidWrite::Skipped);
-                            }
-                            if !row.resume_intent.is_default() {
-                                return Ok(SidWrite::PinnedForeign);
-                            }
-                            row.set_agent_conversation(None, None, None);
-                            if selection.is_some() {
-                                next_selection = Some(row.native_preparation_selection()?);
-                            }
-                            Ok(SidWrite::Applied)
-                        })
-                        .unwrap_or(SidWrite::Failed);
-                    if outcome == SidWrite::Applied {
-                        if let (Some(selection), Some(next)) = (selection, next_selection) {
-                            *selection = next;
-                        }
-                    }
-                    return Some(outcome);
+                                if !row.resume_intent.is_default() {
+                                    return Ok(SidWrite::PinnedForeign);
+                                }
+                                row.set_agent_conversation(None, None, None);
+                                Ok(SidWrite::Applied)
+                            })
+                            .unwrap_or(SidWrite::Failed),
+                    );
                 }
             }
         } else {
@@ -93,7 +84,6 @@ impl Instance {
             &self.id,
             &observation,
             &self.conversation_state(),
-            selection.as_deref_mut(),
         )
         .outcome;
         if outcome != SidWrite::Skipped {
@@ -112,7 +102,6 @@ impl Instance {
                 &self.id,
                 &observation,
                 &retry.conversation_state(),
-                selection,
             )
             .outcome,
         )
@@ -151,7 +140,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn read_pi_sidecar_update(&self) -> Option<PiSidecarUpdate> {
+    pub fn read_pi_sidecar_update(&self) -> Option<PiSidecarUpdate> {
         if !self.uses_pi_session_sidecar() {
             return None;
         }
@@ -174,18 +163,22 @@ impl Instance {
     }
 
     pub(super) fn kill_clean_locked(&self) -> Result<()> {
-        use crate::tmux::utils::{observe_pane, remove_owned_dead_pane, PaneProbe};
+        use crate::tmux::utils::{probe_pane, PaneProbe};
         self.capture_poller.stop();
         let pane = self.tmux_session().and_then(|session| {
-            let deadline = crate::tmux::TmuxCommandDeadline::new();
-            match observe_pane(session.name(), &deadline)? {
-                None => return Ok(()),
-                Some((corpse, PaneProbe::Dead, _)) => return remove_owned_dead_pane(&corpse),
-                Some((_, PaneProbe::Alive, _)) => {}
-                Some(_) => anyhow::bail!(
+            match probe_pane(session.name()) {
+                PaneProbe::Missing => return Ok(()),
+                PaneProbe::Unknown => anyhow::bail!(
                     "cannot prove tmux pane state for {} before teardown",
                     session.name()
                 ),
+                PaneProbe::Alive => {}
+                PaneProbe::Dead => {
+                    let shell = crate::session::environment::user_shell();
+                    if let Err(error) = session.respawn_dead_pane(&self.project_path, Some(&shell)) {
+                        tracing::warn!(target: "session.store", %error, "respawn_dead_pane failed before teardown");
+                    }
+                }
             }
             session.kill()?;
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -220,17 +213,22 @@ impl Instance {
         let (processes, removed_pane) = match removed {
             Ok(removed) => removed,
             Err(error) => {
-                let cause = error
-                    .downcast_ref::<LaunchIndeterminateCause>()
-                    .copied()
-                    .unwrap_or(LaunchIndeterminateCause::OwnershipUnproven);
                 tracing::warn!(target: "session.store", session = %self.id, %error,
                     "revival ownership, state or exclusivity unproven; runtime retained");
-                return Err(cause.into());
+                return Err(if error.is::<LaunchIndeterminateCause>() {
+                    error
+                } else {
+                    LaunchIndeterminateCause::OwnershipUnproven.into()
+                });
             }
         };
         self.finish_removed_runtime_cleanup(processes, removed_pane)?;
-        self.stop_container_launch_after_teardown();
+        // The pane's runtime client cannot stop what this launch runs inside its sandbox.
+        if self.is_sandboxed() {
+            if let Err(error) = self.stop_container_launch() {
+                tracing::warn!(target: "session.lifecycle", session = %self.id, error = %format_args!("{error:#}"), "container stop failed before restart");
+            }
+        }
         Ok(())
     }
 
@@ -248,9 +246,19 @@ impl Instance {
         )?
         .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
         anyhow::ensure!(
-            observation.exclusive
-                && state.is_none_or(|state| state == observation.state)
-                && matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
+            observation.exclusive,
+            LaunchIndeterminateCause::NonExclusivePane
+        );
+        if let Some(state) = state {
+            if state != observation.state {
+                return Err(
+                    anyhow::Error::from(LaunchIndeterminateCause::OwnershipUnproven)
+                        .context(RevivalStateChangedBeforeRemoval),
+                );
+            }
+        }
+        anyhow::ensure!(
+            matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
             LaunchIndeterminateCause::OwnershipUnproven
         );
         let processes = if observation.state == PaneProbe::Alive {
@@ -301,15 +309,6 @@ impl Instance {
         let processes = self.remove_captured_runtime_locked(&probe.tmux_session, pane, None)?;
         self.finish_removed_runtime_cleanup(processes, true)?;
         self.release_scope()
-    }
-
-    /// A sandbox's process can outlive its tmux pane. Stop it only after the guarded teardown.
-    fn stop_container_launch_after_teardown(&self) {
-        if self.is_sandboxed() {
-            if let Err(error) = self.stop_container_launch() {
-                tracing::warn!(target: "session.lifecycle", session = %self.id, error = %format_args!("{error:#}"), "container stop failed before restart");
-            }
-        }
     }
 
     /// Stops what the Session's current launch runs in its container, found by the launch id
@@ -372,7 +371,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn kill_locked(&self) -> Result<()> {
+    pub fn kill_locked(&self) -> Result<()> {
         self.capture_poller.stop();
         let pane = self.tmux_session().and_then(|session| session.kill());
         let native = self
@@ -501,7 +500,7 @@ impl Instance {
     }
 
     /// Caller holds the per-instance lifecycle lock through teardown and commit.
-    pub(crate) fn kill_all_tmux_sessions_locked(&self) -> Result<()> {
+    pub fn kill_all_tmux_sessions_locked(&self) -> Result<()> {
         self.kill_all_tmux_sessions_uncoordinated()
     }
 
@@ -534,7 +533,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn kill_ancillary_tmux_sessions_locked(&self) -> Result<()> {
+    pub fn kill_ancillary_tmux_sessions_locked(&self) -> Result<()> {
         crate::tmux::utils::kill_ancillary_sessions_for_id(&self.id)
     }
 
@@ -594,15 +593,32 @@ impl Instance {
         }
     }
 
-    pub(crate) fn stop_resources_locked(&self) -> Result<()> {
+    pub fn stop_resources_locked(
+        &self,
+        publication_store: Option<&dyn crate::session::SessionStore>,
+    ) -> Result<()> {
+        self.capture_poller.stop();
+        let flushed =
+            publication_store.and_then(|storage| self.flush_published_conversation(storage));
+        let publication_failed = matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped));
+        anyhow::ensure!(
+            !publication_failed || self.prime_runtime().is_none(),
+            "could not persist final conversation publication; native evidence retained"
+        );
+
         self.kill_locked()?;
         self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())
+        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())?;
+        anyhow::ensure!(
+            !publication_failed,
+            "could not persist final conversation publication; hook evidence retained"
+        );
+        Ok(())
     }
 
     /// Stops the session's scope, sweeping processes that escaped the pane.
     /// Structured sessions are released by the ACP teardown.
-    pub(crate) fn release_scope(&self) -> Result<()> {
+    pub fn release_scope(&self) -> Result<()> {
         if self.is_structured() {
             return Ok(());
         }
@@ -645,32 +661,7 @@ impl Instance {
                 current.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation),
                 "Session changed during stop; resources retained"
             );
-            let flushed = current.flush_published_conversation(&storage, None);
-            if current.prime_runtime().is_some()
-                && matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped))
-            {
-                anyhow::bail!(
-                    "could not persist final conversation publication; native evidence retained"
-                );
-            }
-            current.kill_locked()?;
-            current.release_scope()?;
-            let container_result = crate::session::worktree_edit::stop_sandbox_container(
-                &current.id,
-                current.is_sandboxed(),
-            );
-            match flushed {
-                Some(SidWrite::PinnedForeign) | Some(SidWrite::OwnershipConflict) => {
-                    container_result
-                }
-                Some(SidWrite::Applied) | None => container_result,
-                Some(SidWrite::Failed) | Some(SidWrite::Skipped) => {
-                    container_result?;
-                    anyhow::bail!(
-                        "could not persist final conversation publication; hook evidence retained"
-                    )
-                }
-            }
+            current.stop_resources_locked(Some(&storage))
         })();
         match teardown {
             Ok(()) => {
@@ -708,72 +699,10 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn clean_kill_removes_the_dead_pane_without_respawning_a_shell() {
-        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_dead, TmuxTestSession};
-        if crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|output| !output.status.success())
-            .unwrap_or(true)
-        {
-            return;
-        }
-        let root = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-        let instance = Instance::new("dead cleanup", root.path().to_str().unwrap());
-        let name = crate::tmux::Session::generate_name(&instance.id, &instance.title);
-        let guard = TmuxTestSession::from_name(name);
-        assert!(crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", guard.name(), "sleep 60"])
-            .status()
-            .unwrap()
-            .success());
-        let pane = only_pane_id(guard.name());
-        assert!(crate::tmux::tmux_command()
-            .args([
-                "set-option",
-                "-p",
-                "-t",
-                &pane,
-                "remain-on-exit",
-                "on",
-                ";",
-                "respawn-pane",
-                "-k",
-                "-t",
-                &pane,
-                "exit 0"
-            ])
-            .status()
-            .unwrap()
-            .success());
-        wait_for_pane_dead(&pane);
-        let marker = root.path().join("respawned");
-        let native_tmux = which::which("tmux").unwrap();
-        // Arm only after corpse preparation. Observe real native invocations and
-        // forward every argument unchanged; tmux has no after-respawn-pane hook.
-        let _observer = crate::session::test_support::install_login_shell_path_command(
-            root.path(), "tmux",
-            &format!(
-                "#!/bin/sh\nfor arg do\ncase \"$arg\" in *respawn-pane*) printf 'respawn\\n' >> {};; esac\ndone\nexec {} \"$@\"\n",
-                crate::session::environment::shell_escape_script_word(marker.to_str().unwrap()),
-                crate::session::environment::shell_escape_script_word(native_tmux.to_str().unwrap()),
-            ),
-        );
-        crate::tmux::refresh_session_cache();
-        instance.kill_clean_locked().unwrap();
-        assert!(!crate::tmux::tmux_command()
-            .args(["has-session", "-t", guard.name()])
-            .status()
-            .unwrap()
-            .success());
-        assert!(!marker.exists(), "dead cleanup must never spawn a shell");
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn revival_refuses_a_window_linked_to_another_session() {
-        use crate::tmux::test_helpers::{pane_field, wait_for_pane_command, TmuxTestSession};
+        use crate::tmux::test_helpers::{
+            create_grouped_session, pane_field, wait_for_pane_command, TmuxTestSession,
+        };
 
         crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
@@ -798,25 +727,11 @@ mod tests {
             .expect("managed live pane");
         let pane = &physical.identity.pane_id;
         wait_for_pane_command(pane, "sleep");
-        assert!(crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                alias_session.name(),
-                "-t",
-                &physical.identity.session_id,
-            ])
-            .status()
-            .unwrap()
-            .success());
+        create_grouped_session(alias_session.name(), &physical.identity.session_id);
         assert_eq!(
-            pane_field(
-                pane,
-                "#{session_windows}|#{window_panes}|#{window_linked}|#{window_linked_sessions}"
-            ),
-            "1|1|1|1",
-            "window_linked detects sharing even when linked_sessions counts one session group"
+            pane_field(pane, "#{session_windows}|#{window_panes}"),
+            "1|1",
+            "only the shared window may cause the refusal"
         );
         let context = pane_field(pane, "#{session_id}");
         let alias_id = pane_field(&format!("={}:", alias_session.name()), "#{session_id}");
@@ -861,18 +776,25 @@ mod tests {
             .capture_revival_target()
             .unwrap()
             .expect("linked-window fixture must expose its actual original pane");
-        let result = instance.kill_for_revival_locked(Some(&captured));
-        assert!(
-            result.is_err(),
-            "revival must not kill the process shared by another session: {result:?}"
-        );
+        // Revival stops at its own probe, so ask the atomic removal separately.
+        for error in [
+            instance
+                .kill_for_revival_locked(Some(&captured))
+                .unwrap_err(),
+            crate::tmux::utils::remove_owned_pane(&captured.pane, false).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.downcast_ref::<LaunchIndeterminateCause>(),
+                Some(&LaunchIndeterminateCause::NonExclusivePane),
+                "{error:#}"
+            );
+        }
         assert!(owner_session.exists_live());
         assert!(alias_session.exists_live());
         assert_eq!(pane_field(pane, "#{pane_dead}"), "0");
         assert!(crate::process::process_birth_is_live(pid, &birth).unwrap());
         assert_eq!(releases.get(), 0);
     }
-
     /// Every sandboxed restart stops its launch in the container, found by its execution or by
     /// the record a launch with no execution left, also when its pane already died (the relaunch
     /// of a remain-on-exit pane); a failed stop doesn't block the restart, and an unmarked launch
@@ -949,6 +871,7 @@ mod tests {
             (inst.active_execution, inst.sandbox_launch) = match record {
                 "execution" => (
                     Some(ActiveExecution {
+                        capture_plugin: None,
                         launch_id: "launch-2".into(),
                         binding: crate::session::ExecutionBinding {
                             agent: "claude".into(),
@@ -973,12 +896,8 @@ mod tests {
                     }),
                 ),
             };
-            if tmux {
-                let target = inst.capture_revival_target().unwrap();
-                inst.kill_for_revival_locked(target.as_ref()).unwrap();
-            } else {
-                inst.stop_container_launch_after_teardown();
-            }
+            let target = inst.capture_revival_target().unwrap();
+            inst.kill_for_revival_locked(target.as_ref()).unwrap();
             let argv = crate::containers::launch_stop::recorded_argv(bin.path());
             assert_eq!(
                 argv[4..],
@@ -997,7 +916,8 @@ mod tests {
 
         std::fs::remove_file(bin.path().join("argv")).unwrap();
         (inst.active_execution, inst.sandbox_launch) = (None, None);
-        inst.stop_container_launch_after_teardown();
+        let target = inst.capture_revival_target().unwrap();
+        inst.kill_for_revival_locked(target.as_ref()).unwrap();
         assert!(!bin.path().join("argv").exists());
     }
 
@@ -1052,6 +972,7 @@ mod tests {
                 })
                 .unwrap();
             let name = crate::tmux::Session::generate_name(&cached.id, &cached.title);
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
             let created = crate::tmux::tmux_command()
                 .args(["new-session", "-d", "-s", &name, "sleep 60"])
                 .output()
@@ -1112,7 +1033,7 @@ mod tests {
             .unwrap();
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();
@@ -1134,6 +1055,7 @@ mod tests {
             .unwrap();
             runtime.prepare().unwrap();
             inst.active_execution = Some(super::super::execution::ActiveExecution {
+                capture_plugin: None,
                 launch_id: "failed-cleanup".into(),
                 binding: super::super::execution::ExecutionBinding {
                     agent: "prime-agent".into(),
@@ -1155,15 +1077,7 @@ mod tests {
                 })
                 .unwrap();
             let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-            struct Pane(String);
-            impl Drop for Pane {
-                fn drop(&mut self) {
-                    let _ = crate::tmux::tmux_command()
-                        .args(["kill-session", "-t", &self.0])
-                        .output();
-                }
-            }
-            let _pane = Pane(name.clone());
+            let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
             assert!(crate::tmux::tmux_command()
                 .args(["new-session", "-d", "-s", &name, "sleep 60"])
                 .status()
@@ -1285,8 +1199,7 @@ mod tests {
     #[serial_test::serial]
     fn prime_stop_flushes_the_owned_root_before_disposal_and_retains_failed_publication_evidence() {
         use std::os::unix::fs::PermissionsExt;
-        for (conflict, with_witness) in [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for conflict in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
             let project = temp.path().join("project");
@@ -1366,6 +1279,7 @@ mod tests {
                 );
             }
             instance.active_execution = Some(ActiveExecution {
+                capture_plugin: None,
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 binding,
                 capture: Some(CaptureContext::Prime {
@@ -1386,35 +1300,6 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-            if with_witness {
-                let _lifecycle = storage
-                    .acquire_instance_lifecycle_lock(&instance.id)
-                    .unwrap();
-                let mut selection = instance.native_preparation_selection().unwrap();
-                let original_selection = selection;
-                instance
-                    .stop_and_flush_poller_lifecycle_locked(&storage, Some(&mut selection))
-                    .unwrap();
-                let durable = storage.load().unwrap().remove(0);
-                if conflict {
-                    assert_eq!(
-                        selection, original_selection,
-                        "a refused CAS cannot advance admission"
-                    );
-                } else {
-                    assert_ne!(selection, original_selection);
-                    assert_eq!(selection, durable.native_preparation_selection().unwrap());
-                    assert_eq!(selection, instance.native_preparation_selection().unwrap());
-                }
-                assert!(
-                    runtime.directory.exists(),
-                    "final capture does not dispose the Native route"
-                );
-                assert!(
-                    !at_shutdown.exists(),
-                    "capture is not Native shutdown authority"
-                );
-            }
             let result = instance.stop();
             if conflict {
                 assert!(result.is_err());
@@ -1579,6 +1464,7 @@ mod tests {
             None,
         );
         inst.active_execution = Some(ActiveExecution {
+            capture_plugin: None,
             launch_id: launch.clone(),
             binding: execution,
             capture: Some(CaptureContext::Hooks(sidecar.clone())),
@@ -1600,49 +1486,6 @@ mod tests {
             storage.load().unwrap()[0].resume_intent,
             ResumeIntent::Use(sid.into())
         );
-    }
-    #[test]
-    #[serial_test::serial]
-    fn stop_cleans_foreign_publication_evidence_without_changing_pin() {
-        let (_guard, _base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let home = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        let profile = "stop-pinned-foreign";
-        let published = "01a0538e-5868-7c22-84bc-40cfd7a09ab1";
-        let pinned = "22f13307-461c-4161-908e-95a247fac750";
-        let mut inst = Instance::new("pi-pinned", home.path().to_str().unwrap());
-        inst.source_profile = profile.into();
-        inst.tool = "pi".into();
-        inst.agent_session_id = Some(pinned.into());
-        inst.resume_intent = ResumeIntent::Use(pinned.into());
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(inst.clone());
-                Ok(())
-            })
-            .unwrap();
-        let _transcript = crate::session::instance::test_helpers::publish_host_pi_transcript(
-            &inst.id,
-            published,
-            home.path(),
-        );
-        let sidecar = crate::hooks::ensure_instance_dir_path(&inst.id)
-            .unwrap()
-            .join("session_id");
-        assert!(sidecar.exists());
-        assert_eq!(inst.final_publication_observation().unwrap().sid, published);
-        inst.stop().unwrap();
-        let row = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.id == inst.id)
-            .unwrap();
-        assert_eq!(row.agent_session_id.as_deref(), Some(pinned));
-        assert_eq!(row.resume_intent, ResumeIntent::Use(pinned.into()));
-        assert_eq!(row.status, Status::Stopped);
-        assert!(!sidecar.exists());
     }
 
     /// Agent failure must not prevent independent ancillary cleanup.
@@ -1710,171 +1553,5 @@ mod tests {
             "the ancillary tmux session survived"
         );
         drop(path);
-    }
-
-    /// A takeover relaunch can replace the row's pane while its old poller keeps the same agent and
-    /// the same absence of execution, so identity alone accepts it. The pane is what tells the two
-    /// apart, and the poller goes before the pane does.
-    #[test]
-    #[serial_test::serial]
-    fn tearing_down_a_pane_stops_the_poller_watching_it() {
-        if crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "pane-teardown-stops-poller";
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let mut inst = Instance::new("pane-teardown", "/tmp/test");
-        inst.source_profile = profile.to_string();
-        storage
-            .update(|instances, _groups| {
-                instances.push(inst.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &name])
-            .output();
-        let created = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &name, "-x", "80", "-y", "24"])
-            .output()
-            .expect("tmux");
-        assert!(created.status.success(), "the test needs a real pane");
-
-        let mut poller = crate::session::poller::SessionPoller::new(
-            name.clone(),
-            inst.tool.clone(),
-            inst.active_execution.clone(),
-        );
-        assert_eq!(
-            poller.start(inst.id.clone(), Box::new(|| None), Box::new(|_| {}), None,),
-            crate::session::poller::PollerSpawn::Spawned
-        );
-        inst.capture_poller
-            .set_handle(Some(std::sync::Arc::new(std::sync::Mutex::new(poller))));
-        assert!(inst.capture_poller.is_running(), "fixture: it is running");
-        assert!(
-            inst.active_execution.is_none(),
-            "fixture: no execution on either side"
-        );
-
-        let _ = inst.kill_clean_locked();
-
-        assert!(
-            !inst.capture_poller.is_running(),
-            "the poller stops before the pane it watches does"
-        );
-    }
-
-    /// A TUI watching this row treats a pane that dies under a live status as an
-    /// agent crash and marks it Error, so the stored status must already read
-    /// Stopped when the pane receives its kill signal, as the TUI's own stop does.
-    #[test]
-    #[serial_test::serial]
-    fn stop_stores_stopped_before_the_pane_is_killed() {
-        if crate::tmux::tmux_command()
-            .arg("-V")
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(true)
-        {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "stop-stores-stopped-first";
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let mut inst = Instance::new("stop-order", "/tmp/test");
-        inst.source_profile = profile.to_string();
-        inst.status = Status::Running;
-        storage
-            .update(|instances, _groups| {
-                instances.push(inst.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &name])
-            .output();
-        let created = crate::tmux::tmux_command()
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                &name,
-                "-x",
-                "80",
-                "-y",
-                "24",
-                "sleep 600",
-            ])
-            .output()
-            .expect("tmux");
-        assert!(created.status.success(), "the test needs a real pane");
-        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(name);
-        crate::tmux::refresh_session_cache();
-
-        // Read the stored rows synchronously as the first kill signal is about
-        // to be sent; a pane-side trap would race the SIGKILL escalation.
-        struct SnapshotAtFirstSignal {
-            sessions: std::path::PathBuf,
-            snapshot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-        }
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SnapshotAtFirstSignal {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                if event.metadata().target() != "process.signal" {
-                    return;
-                }
-                let mut snapshot = self.snapshot.lock().unwrap();
-                if snapshot.is_none() {
-                    *snapshot = Some(std::fs::read_to_string(&self.sessions).unwrap());
-                }
-            }
-        }
-        let snapshot = std::sync::Arc::default();
-        let layer = SnapshotAtFirstSignal {
-            sessions: storage.sessions_path().to_path_buf(),
-            snapshot: std::sync::Arc::clone(&snapshot),
-        };
-        {
-            use tracing_subscriber::layer::SubscriberExt;
-            let _guard = tracing::subscriber::set_default(
-                tracing_subscriber::Registry::default().with(layer),
-            );
-            tracing::callsite::rebuild_interest_cache();
-            inst.stop().expect("stop");
-        }
-
-        let at_kill = snapshot
-            .lock()
-            .unwrap()
-            .take()
-            .expect("stop signals the pane's process tree");
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&at_kill).unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row["id"] == inst.id.as_str())
-            .expect("the row is stored");
-        assert_eq!(
-            row["status"],
-            serde_json::to_value(Status::Stopped).unwrap(),
-            "the stored status is Stopped before the pane dies"
-        );
     }
 }

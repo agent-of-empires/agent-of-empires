@@ -4,15 +4,31 @@ Live mode is a "feels attached" alternative to a full tmux attach: the home view
 
 ## Entering and leaving
 
-Press `Tab` on a runnable session, or set live mode as your default so `Enter` and a click drop straight into it. **Open a new Session with** makes new sessions open in live mode without changing what `Enter` does. `Ctrl+Q` always leaves, in a single press, independent of the leader below. The status bar shows a `● LIVE → <session>` banner with the exit chord while you are relayed.
+`Enter` or a click on a runnable session drops straight into live mode, and so does creating one. `Tab` attaches its tmux pane instead. To swap the two keys, set both under [`[keybinds]`](configuration.md#keybinds):
+
+```toml
+[keybinds]
+activate = ["Tab"]
+activate-alt = ["Enter"]
+```
+
+Leave with `Ctrl+Q`, in a single press, independent of the leader below, or by clicking anywhere outside the live preview. A click on another session moves live mode there, and a click on the live session's own row leaves it. Drags and links inside the preview keep you live, and so does dragging the divider. The status bar shows a `● LIVE → <session>` banner with the exit chord while you are relayed.
+
+A left click in a running terminal gives that pane the keys: the agent, a tool, a plugin page, or either half of the paired terminal split, in or out of live mode. That click is not sent to the program, and what you type while the pane gets ready is held for it, unless you click another pane first. A click never starts anything: in a stopped or read-only pane it does nothing, and if the program ended just before the click, AoE says so and drops what you typed. Dragging selects text without going live; in a split, only in the half that isn't dimmed, so click the dimmed half first.
+
+Outside live mode, resting the pointer on a session's row shows its preview without selecting the session, marking it read, or starting or resizing its pane. A structured session shows a note instead of its transcript. Leaving the list or pressing a key brings the selected session back.
+
+**Terminal** in the command palette is the [home terminal](web/terminal.md#home-terminal): a shell on this computer that belongs to no session. It starts the shell, or finds the one that runs, and goes live. Its row is the last one in the session list and leaves with the selection; **Terminal row** in Settings keeps it there. `Enter` or a click on the row goes live, `Tab` attaches it full screen. It is the shell the dashboard shows first under **This computer**. Both are missing while the Daemon is read-only or in CityHall mode.
 
 Control chords reach the agent: `Ctrl+C` interrupts it rather than quitting AoE, and the banner flashes a brief reminder on each press. To quit AoE, leave live mode first.
 
-Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach. Turning on **Live-send when switching view** (Interaction settings, off by default) starts the relay as soon as you switch views.
+Live send works for the Terminal and Tool views too, not just the agent pane: whichever pane is on screen is what your keystrokes reach.
 
-A structured session has no agent pane to relay into, so its live form is the native structured view: `Tab` opens that view instead of relaying keystrokes, and so does `Enter` when live mode is your default. Its Terminal and Tool views are still relayed, since those panes are real tmux targets. A single click only selects such a row while Structured view is on screen, where there is no pane to relay into; every other row or view starts the relay as usual.
+A structured session has no agent pane to relay into, so its live form is the native structured view: `Enter` and `Tab` open that view instead of relaying keystrokes. Its Terminal and Tool views are still relayed, since those panes are real tmux targets. A single click only selects such a row while Structured view is on screen, where there is no pane to relay into. Archived and trashed rows are only selected too.
 
-If another window takes live control of the session, from the Web dashboard or another TUI, AoE leaves live mode and the shortcut bar names who took it, followed by the key that takes it back (`Tab`, or `Enter` when live mode is your default). A structured session's agent pane has no live mode, so there the line names no key. With the shortcut bar hidden, a one-time status flash says the same.
+If another window takes live control of the session, from the Web dashboard or another TUI, AoE leaves live mode and the shortcut bar names who took it, followed by the key that takes it back (`Enter`). A structured session's agent pane has no live mode, so there the line names no key. With the shortcut bar hidden, a one-time status flash says the same.
+
+If a shell replaces the agent in its pane, AoE leaves live mode within a few seconds, so what you type until then still reaches that shell. It does not notice a shell inside a container, or one that replaced the agent before live mode had seen it running.
 
 A foreground pane preparation may wait behind that session's accepted access
 stamp or unread clearing. It is submitted once after the write is acknowledged
@@ -20,7 +36,21 @@ and current canonical state is applied. Changing context or authority cancels
 the continuation. Other pending lifecycle changes still refuse preparation;
 failed or unknown writes are not retried.
 
-Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks, drags, and the wheel reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
+If an agent reports a request error but is still running, Live Send can reopen
+that same agent without restarting it. The status bar shows **Pinned**:
+the preview and input stay on that one pane, even in a split window.
+Agent clipboard writes are not forwarded until you leave pinned Live Send.
+
+If tmux restores a shell in place of the agent, **Open**, **Start**, and
+**Send** can recover automatically on tmux 3.4 or later. When the shell owns
+the foreground of the only pane and no client is attached, AoE can rename
+the tmux session and resume the agent. Background helpers keep running.
+[Sandboxed sessions are excluded](../api.md#restored-shells-on-start-ensure-agent-and-send).
+Find the preserved shell with `tmux list-sessions` on the
+same socket under `restored-shell-<server-pid>-<shell-pid>`. If AoE refuses,
+inspect the pane before choosing **Restart**. Restart can discard work in it.
+
+Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks and drags in the pane that has the keys reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. The wheel reaches them outside live mode too; in a split it goes to the half that isn't dimmed. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
 
 Links in the preview are underlined, and a plain click opens one in your browser, ahead of that forwarding, whenever the preview is on screen. Both a marked-up hyperlink and a bare URL count. Only web links open unless you allow more with [`preview_link_prefixes`](configuration.md#session): with `vscode://file/` allowed, a marked-up hyperlink to `vscode://file/<absolute path>` (optionally `:line` or `:line:column`) opens that file in VS Code. Resting the pointer on one shows its target in the status bar, which is worth a glance: a link's visible text is chosen by whatever is running in the pane. AoE also passes the link to your terminal, so hovering highlights it and your terminal's own gesture still works (and emulators that claim shifted clicks, such as WezTerm and iTerm2, take those before AoE sees them).
 
@@ -55,59 +85,13 @@ until the preview target changes.
 
 `Shift+Enter` inserts a newline into the agent's input box on kitty-protocol-capable terminals (Ghostty, Kitty, WezTerm, foot, Konsole 24+, Alacritty 0.13+, recent xterm). Elsewhere it submits like bare `Enter`, so use `Alt+Enter` (`Option+Enter` on macOS), which sends `ESC+CR` natively on many terminals, or configure your terminal to send `ESC+CR` for `Shift+Enter`.
 
-## Captured input scope
-
-An error banner is not evidence that a native agent died. Opening or sending to an already-live pane preserves that runtime; an uncertain pane observation refuses the operation rather than choosing Restart. Confirmed missing or dead panes use the governed launch path. Dead-pane cleanup removes the exact owned corpse directly, without briefly respawning a shell or traversing a defunct process tree.
-
-A dead observation can legitimately report an empty PID after a live birth. Cleanup carries that freshly validated dead snapshot forward, correlated to the birth's server incarnation, session and pane; the native removal command still checks the exact current PID/dead state. It never treats an arbitrary missing PID as permission to remove a pane.
-
-Live input is bound when it enters the queue: the native instance's creation and generation, physical profile, original tmux server and pane, and captured transport. Each input batch checks current native authority under lifecycle exclusion. Body, paste and a delayed Enter keep that same target and are checked separately. A failed socket write is not replayed through another channel or a freshly looked-up name. Native effect acknowledgement means transport acceptance, not that the application has read or acted on the bytes.
-
-Preparation also retains its original row and physical profile before it waits. An already-live Agent keeps that physical owner; a missing/dead Agent can use only the selected context captured for that preparation, checked again after launch hooks. The returned target is that operation's own result, never a replacement found by looking up the row after the wait. Unknown or changed preconditions refuse the old action; a new explicit action can capture the current scope. These equality checks do not grant fresh-conversation or retry permission.
-
-The original selected-context digest and physical profile are captured before a send waits for admission. A title or tmux-name change alone does not revoke an otherwise unchanged live physical owner: captured input and Agent readiness query the original server/session/pane IDs, not a newly resolved name. A transport that actually closes still refuses delivery without replay.
-
-An applied live target must still publish a non-empty tmux label together with its physical observation. A renamed label can retain the same physical owner; an absent or empty label is an unqualified target and refuses the waiting preparation, even when an older snapshot carried the physical observation.
-
-After launch exclusions are reacquired, the internal Created receipt retains its own physical observation and is checked against durable creation/generation, never a replacement seen through a stale daemon cache. Created is not a public `/ensure` status: HTTP returns `restarted` after launch and `alive` when reusing the captured runtime.
-
-If required conversation publication is known to have been refused after a new native birth, cleanup is limited to that owned birth under its current reservation and creation/generation fences; peer conversation pins are preserved. An uncertain commit is different: the exact bound store must be reconciled, and a possibly applied or unreadable publication does not authorize destroying the native runtime or replaying the request.
-
-Successful input bookkeeping only updates recency for the captured creation, generation and physical profile. It is not the explicit Access gesture: it does not clear archive, snooze, dormancy, a newer error, or a newer lifecycle state. Restart completion likewise does not merge an old lifecycle snapshot over a peer's newer state.
-
-A native generation can change while the Agent PTY survives, for example when another session-owned terminal is launched or stopped. A stale view therefore stops accepting input even if its output remains live; a freshly captured action can use the surviving runtime. Already accepted bytes are not retracted. The raw `pipe-pane -I` transport and its native mode behavior remain unchanged; fallback sends retain their original physical target.
-
-These fences cover AoE-managed replacement and queued actions. They do not promise protection against arbitrary external `respawn-pane`, external hooks that redirect input, or every externally linked window surviving `kill-session`.
-
-## Captured input scope
-
-An error banner is not evidence that a native agent died. Opening or sending to an already-live pane preserves that runtime; an uncertain pane observation refuses the operation rather than choosing Restart. Confirmed missing or dead panes use the governed launch path. Dead-pane cleanup removes the exact owned corpse directly, without briefly respawning a shell or traversing a defunct process tree.
-
-A dead observation can legitimately report an empty PID after a live birth. Cleanup carries that freshly validated dead snapshot forward, correlated to the birth's server incarnation, session and pane; the native removal command still checks the exact current PID/dead state. It never treats an arbitrary missing PID as permission to remove a pane.
-
-Live input is bound when it enters the queue: the native instance's creation and generation, physical profile, original tmux server and pane, and captured transport. Each input batch checks current native authority under lifecycle exclusion. Body, paste and a delayed Enter keep that same target and are checked separately. A failed socket write is not replayed through another channel or a freshly looked-up name. Native effect acknowledgement means transport acceptance, not that the application has read or acted on the bytes.
-
-Preparation also retains its original row and physical profile before it waits. An already-live Agent keeps that physical owner; a missing/dead Agent can use only the selected context captured for that preparation, checked again after launch hooks. The returned target is that operation's own result, never a replacement found by looking up the row after the wait. Unknown or changed preconditions refuse the old action; a new explicit action can capture the current scope. These equality checks do not grant fresh-conversation or retry permission.
-
-The original selected-context digest and physical profile are captured before a send waits for admission. A title or tmux-name change alone does not revoke an otherwise unchanged live physical owner: captured input and Agent readiness query the original server/session/pane IDs, not a newly resolved name. A transport that actually closes still refuses delivery without replay.
-
-After launch exclusions are reacquired, the internal Created receipt retains its own physical observation and is checked against durable creation/generation, never a replacement seen through a stale daemon cache. Created is not a public `/ensure` status: HTTP returns `restarted` after launch and `alive` when reusing the captured runtime.
-
-If required conversation publication is known to have been refused after a new native birth, cleanup is limited to that owned birth under its current reservation and creation/generation fences; peer conversation pins are preserved. An uncertain commit is different: the exact bound store must be reconciled, and a possibly applied or unreadable publication does not authorize destroying the native runtime or replaying the request.
-
-Successful input bookkeeping only updates recency for the captured creation, generation and physical profile. It is not the explicit Access gesture: it does not clear archive, snooze, dormancy, a newer error, or a newer lifecycle state. Restart completion likewise does not merge an old lifecycle snapshot over a peer's newer state.
-
-A native generation can change while the Agent PTY survives, for example when another session-owned terminal is launched or stopped. A stale view therefore stops accepting input even if its output remains live; a freshly captured action can use the surviving runtime. Already accepted bytes are not retracted. The raw `pipe-pane -I` transport and its native mode behavior remain unchanged; fallback sends retain their original physical target.
-
-These fences cover AoE-managed replacement and queued actions. They do not promise protection against arbitrary external `respawn-pane`, external hooks that redirect input, or every externally linked window surviving `kill-session`.
-
 ## Split windows
 
 If the session's tmux window is split, by hand or by an agent that spawns a pane per teammate, the preview composites every pane onto the window grid with borders in the gaps, so nothing is hidden. Two things change while it is split: scrolling history is unavailable, because panes keep independent scrollbacks with no coherent way to stack them, and input still goes to the first pane, so a click or wheel aimed at a neighbouring pane does nothing. Attach to the session to interact with the other panes.
 
 ## The VT live transport
 
-The TUI's agent preview and the dashboard's agent terminal render through a persistent VT channel by default: `tmux pipe-pane` streams the agent's raw output into an in-process terminal grid, and on tmux 3.8 or newer your keystrokes travel back over the same socket (on older tmux that socket can crash the server when the agent has just exited, so keystrokes stay on `send-keys`). Compared to the polling path (`capture-pane` scrapes plus a `send-keys` fork per keystroke), echo and streaming output land with near-attach latency, agent clipboard writes (OSC 52) reach your clipboard, and a full-screen agent that brackets its repaints in synchronized output is shown only between brackets, never mid-redraw.
+The TUI's agent preview and the dashboard's agent terminal render through a persistent VT channel by default. `tmux pipe-pane` streams the agent's raw output into an in-process terminal grid instead of polling `capture-pane`. Agent clipboard writes (OSC 52) reach your clipboard, and synchronized output keeps partial repaints off screen. Managed terminal input uses separate tmux commands that check the original pane identity before delivering keys or paste.
 
 The channel needs tmux 3.4 or newer. A pane that cannot arm one, a grid that could not be seeded or is catching up with a resize, an older tmux, or a non-Unix host falls back to polling automatically: everything still works, with more latency and no synchronized-output hold. A split window is composited from `capture-pane` snapshots, with the TUI preview keeping pane 0 on its VT grid. The paired host and container shells always render from `capture-pane` snapshots, which avoids prompt-paint races. On Unix they arm a raw `pipe-pane` observer that wakes the capture loop on pane output and forwards OSC 52, so an idle shell is not captured repeatedly. If the observer cannot arm, dies, or the pane already has a `pipe-pane` of your own, or the window is split into several panes, they poll on a timer instead.
 
@@ -119,9 +103,17 @@ tmux 3.4 through 3.7. After a disconnect, press `r` to reconnect. If the Daemon
 grants native access again, the TUI can arm a fresh channel. It never resumes
 a pending arm from the old connection.
 
+This restriction applies to Live Send and new native attaches. If you already
+attached with `Tab`, the native tmux client stays attached and can still send
+input when the Daemon stops or loses its connection to the TUI. A read-only
+Daemon can refuse a new attach, but it does not revoke an existing one.
+To return to the TUI, use the tmux prefix followed by `L` if you switched
+sessions inside tmux, or the prefix followed by `d` if you attached from
+outside tmux. Reconnect in the TUI with `r`.
+
 ## Configuration
 
-Both chords are editable under Settings (Interaction) and in `config.toml`:
+Both chords are editable under Settings > Global > Defaults and in `config.toml`:
 
 ```toml
 [session]

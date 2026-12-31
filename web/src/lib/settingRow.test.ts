@@ -1,32 +1,53 @@
 import { describe, expect, it } from "vitest";
 
 import { descriptor } from "../components/settings/__tests__/fixtures";
-import { settingTags } from "./settingRow";
+import { restartForAll, settingTags, sharedForAll, type RowContext } from "./settingRow";
+
+describe("restartForAll", () => {
+  const f = (field: string, extra = {}) => descriptor({ section: "s", field, label: field, ...extra });
+  it.each([
+    ["half the open rows need it", [f("a", { restart: true }), f("b")], false],
+    ["most open rows need it", [f("a", { restart: true }), f("b", { restart: true }), f("c")], true],
+    ["no open rows", [], false],
+  ])("%s", (_, fields, want) => {
+    expect(restartForAll(fields)).toBe(want);
+  });
+});
+
+describe("sharedForAll", () => {
+  const f = (field: string, extra = {}) =>
+    descriptor({ section: "s", field, label: field, profile_overridable: false, ...extra });
+  it.each([
+    ["every open row is the same for every Profile", [f("a"), f("b")], true],
+    ["one open row can differ by Profile", [f("a"), f("b", { profile_overridable: true })], false],
+  ])("%s", (_, fields, want) => {
+    expect(sharedForAll(fields)).toBe(want);
+  });
+});
 
 describe("settingTags", () => {
-  it.each([
-    ["a plain row", descriptor({ section: "session", field: "f", label: "L" }), []],
-    ["restart", descriptor({ section: "logging", field: "output", label: "L", restart: true }), ["Needs restart"]],
+  const shared = { profile_overridable: false };
+  const acp = { section: "acp" };
+  it.each<[string, object, RowContext, string[]]>([
+    ["a row that applies at once, under a Needs restart heading", {}, { restartAbove: true }, ["Applies now"]],
+    ["a row a Profile can't change, on a Profile page", shared, { profilePage: true }, ["Same for every Profile"]],
+    ["the same row on a page without the picker", shared, {}, []],
+    ["a row a Profile can change, on a Profile page", {}, { profilePage: true }, []],
     [
-      "web_only",
-      descriptor({ section: "web", field: "auto_open_diff_pane", label: "L", web_only: true }),
-      ["Web dashboard only"],
-    ],
-    ["tui_only", descriptor({ section: "session", field: "f", label: "L", tui_only: true }), ["Terminal app only"]],
-    ["section acp", descriptor({ section: "acp", field: "f", label: "L" }), ["Structured view only"]],
-    ["section systemd", descriptor({ section: "systemd", field: "f", label: "L" }), ["Linux only"]],
-    ["a section only named like acp", descriptor({ section: "plugin:acp", field: "f", label: "L" }), []],
-    [
-      "several, in display order",
-      descriptor({ section: "systemd", field: "f", label: "L", restart: true, tui_only: true }),
-      ["Needs restart", "Terminal app only", "Linux only"],
-    ],
-    [
-      "false flags",
-      descriptor({ section: "session", field: "f", label: "L", restart: false, web_only: false, tui_only: false }),
+      "a row a Profile can't change, under a heading that says so",
+      shared,
+      { profilePage: true, sharedAbove: true },
       [],
     ],
-  ])("%s", (_, d, tags) => {
-    expect(settingTags(d)).toEqual(tags);
+    ["a Structured view row under another heading", acp, { heading: "Idle" }, ["Structured view only"]],
+    ["a Structured view row under a Structured view heading", acp, { heading: "Structured view" }, []],
+    ["a dashboard row on a page with other rows", { web_only: true }, {}, ["Web dashboard only"]],
+    ["a dashboard row on an all-dashboard page", { web_only: true }, { allWeb: true }, []],
+    ["a terminal app row in the Terminal app section", { tui_only: true }, { heading: "Terminal app" }, []],
+    ["a row for two platforms", { platforms: ["macos", "linux"] }, {}, ["macOS and Linux"]],
+    ["a row for one platform", { platforms: ["linux"] }, {}, ["Linux only"]],
+  ])("%s", (_, extra, ctx, want) => {
+    const d = descriptor({ section: "web", field: "f", label: "L", ...extra });
+    expect(settingTags(d, ctx)).toEqual(want);
   });
 });

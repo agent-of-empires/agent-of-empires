@@ -4,7 +4,11 @@ mod connection;
 mod jsonrpc;
 mod shared;
 #[cfg(test)]
-pub(crate) mod test_support;
+pub mod test_support;
+#[cfg(all(debug_assertions, not(test)))]
+pub mod test_support {
+    pub use super::shared::managed_runner;
+}
 
 use self::connection::{fanout_agent_stdout, handle_control_connection};
 use self::shared::RunnerShared;
@@ -87,7 +91,7 @@ pub struct AcpRunnerArgs {
     /// Comma-separated keys of provider_env passed through at spawn.
     /// Recorded in the registry so `aoe acp ps` can show what
     /// auth-shape the session uses without re-reading the daemon.
-    #[arg(long, value_delimiter = ',', default_value = "")]
+    #[arg(long, value_delimiter = ',')]
     pub provider_env_keys: Vec<String>,
     /// ACP session id supplied when the runner starts. The runner durably
     /// replaces this registry field before exposing a newly established id.
@@ -112,6 +116,9 @@ pub struct AcpRunnerArgs {
     pub establishment_attempt: crate::acp::establishment::AttemptId,
     #[arg(long)]
     pub establishment_producer: uuid::Uuid,
+    /// Native identity the launching daemon authorized this runner to share.
+    #[arg(long)]
+    pub transcript_cli_agent: Option<String>,
     /// Exact transient unit created by this launch, absent for an unscoped runner.
     #[arg(long)]
     pub systemd_scope: Option<String>,
@@ -123,9 +130,18 @@ pub struct AcpRunnerArgs {
     /// Display name of the proxy a `neutral_boot` fallback dropped.
     #[arg(long)]
     pub degraded: Option<String>,
+    /// JSON `DeclaredCompat` the adapter is judged by.
+    #[arg(long)]
+    pub adapter_compat: Option<String>,
+    /// JSON `Execution` the daemon pinned for this runner.
+    #[arg(long)]
+    pub execution: Option<String>,
     /// Launch config the daemon wrote for the proxy; the runner removes it at exit.
     #[arg(long)]
     pub proxy_launch_config: Option<PathBuf>,
+    /// Version dir of aoe's adapter install the agent runs from; leased for the run.
+    #[arg(long)]
+    pub adapter_version_dir: Option<PathBuf>,
     /// Agent program + args after `--`.
     #[arg(last = true, required = true)]
     pub agent_argv: Vec<String>,
@@ -149,7 +165,7 @@ fn native_registration_guard(
         .find(|row| row.id == args.session_id)
         .ok_or(crate::session::SessionGone)?;
     row.ensure_startable()?;
-    let Some(crate::acp::establishment::AcpEstablishment::Pending { attempt }) =
+    let Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. }) =
         &row.acp_establishment
     else {
         anyhow::bail!(crate::acp::establishment::EstablishmentRefusal::Unresolved);
@@ -177,6 +193,19 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
     init_runner_logging(&args.session_id)?;
+    // A runner started by an older Daemon has no flag; its argv names the version.
+    let adapter_version_dir = args.adapter_version_dir.clone().or_else(|| {
+        let app_dir = crate::session::get_app_dir().ok()?;
+        crate::acp::adapters::explicit_version_dir(
+            &app_dir,
+            args.agent_argv.iter().map(String::as_str),
+        )
+    });
+    let _adapter_lease = adapter_version_dir
+        .as_deref()
+        .map(crate::acp::adapters::hold_version_lease)
+        .transpose()
+        .context("lease the adapter version")?;
 
     if let Ok(dir) = crate::session::get_app_dir() {
         let mut poll =
@@ -243,6 +272,18 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         .transpose()
         .context("parsing proxy spec")?;
     record.degraded = args.degraded.clone();
+    record.adapter_compat = args
+        .adapter_compat
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parsing adapter compat")?;
+    record.execution = args
+        .execution
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parsing execution")?;
     let shutdown_signal = wait_for_shutdown();
     tokio::pin!(shutdown_signal);
     let spawned = register_and_spawn_agent(&args, &record, shutdown_signal.as_mut()).await;
@@ -271,11 +312,13 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         });
     }
 
-    let shared = Arc::new(RunnerShared::new(Some((args.session_id.clone(), our_pid))));
+    let mut shared = RunnerShared::new(Some((args.session_id.clone(), our_pid)));
+    shared.transcript_cli_agent = args.transcript_cli_agent.clone();
+    let shared = Arc::new(shared);
 
-    // Shared, never split: closing stdin makes aoe-agent exit.
+    // Shared, never split: closing stdin makes an ACP adapter exit.
     let agent_stdin = Arc::new(Mutex::new(agent_stdin));
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let _ = test_support::managed_runner::OBSERVE_RUNNER
         .try_with(|observer| observer.send((Arc::clone(&shared), Arc::clone(&agent_stdin))));
 
@@ -490,7 +533,6 @@ async fn run_watchdog(
                 return;
             }
             RunnerRecordState::Missing => {
-                // `aoe acp restart` deletes the record right before it SIGTERMs us.
                 if crate::process::worker::read_restart_marker(&restart_marker)
                     == Some(own_generation)
                 {
@@ -600,9 +642,9 @@ async fn register_and_spawn_agent(
         };
         match spawn_agent(args) {
             Ok((child, stdin, stdout, stderr)) => {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 let mut child = child;
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if let Err(error) =
                     test_support::managed_runner::observe_native_spawn(args, record, &child)
                 {
@@ -753,6 +795,7 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
     );
     if let Some(c) = init.controller {
         crate::logging::install_controller(c);
+        crate::logging::log_started();
     }
     if let Some(w) = resolution.warning {
         tracing::warn!(target: "log.runtime", "{}", w);
@@ -812,12 +855,17 @@ mod tests {
         let marker = project.path().join("agent-born");
         let mut row = Instance::new("native registration", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Running;
         row.lifecycle_generation = 5;
         row.acp_session_id = Some("registration-native".into());
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let storage = Storage::open_unwatched("default").unwrap();
+        let storage = Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })
+            .unwrap();
         let producer = uuid::Uuid::new_v4();
         let attempt = super::test_support::arm_selected(&storage, &row.id, producer, None);
         let mut args = AcpRunnerArgs {
@@ -835,11 +883,15 @@ mod tests {
             lifecycle_generation: Some(5),
             establishment_attempt: attempt.id,
             establishment_producer: producer,
+            transcript_cli_agent: None,
             systemd_scope: None,
             prime_runtime: None,
             proxy: None,
             degraded: None,
+            adapter_compat: None,
+            execution: None,
             proxy_launch_config: None,
+            adapter_version_dir: None,
             agent_argv: vec![
                 "sh".into(),
                 "-c".into(),

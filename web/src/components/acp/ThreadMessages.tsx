@@ -1,26 +1,138 @@
-import { createContext, useContext, useMemo } from "react";
+import { createContext, Fragment, useContext, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
+import { FileText } from "lucide-react";
 
-import { isElicitationAnswersPayload, type ActivityRow, type ToolCall, type ToolOutputBlock } from "../../lib/acpTypes";
+import {
+  isElicitationAnswersPayload,
+  type AcpState,
+  type ActivityRow,
+  type ToolCall,
+  type ToolOutputBlock,
+} from "../../lib/acpTypes";
 import { parseJsonObject } from "../../lib/acpArgs";
 import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
+import { pickToolPresentation } from "../../lib/toolPresentation";
 import { openInNewTab } from "../../lib/openInNewTab";
+import { attachmentCaption } from "./attachmentCaption";
 import { ArtifactImage } from "./artifactMedia";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
-import { SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
+import {
+  type GroupReasoning,
+  OUTCOME_UNKNOWN,
+  SUBAGENT_TASK_NAME,
+  TODO_GROUP_NAME,
+  TOOL_GROUP_NAME,
+  UNCONFIRMED_SEND,
+} from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
+import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
+import { MessageTime } from "./MessageTime";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
 import { ToolCard } from "./ToolCards";
+import { WithheldReply } from "./ToolCardChrome";
 
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
+
+const NO_ROWS: readonly ActivityRow[] = [];
+
+const LABEL_NEWS = {
+  notSent: "Your message was not sent.",
+  unconfirmed: "Your message may not have been sent.",
+  outcomeUnknown: "The outcome of your message is unknown.",
+};
+
+/** Says politely when a message is marked; rows already marked when it mounts (after a reload) or when older history
+ *  loads are not news. The transcript stays outside it. */
+export function SendResultStatus({
+  rows,
+  serverRows = NO_ROWS,
+  error = null,
+}: {
+  rows: readonly ActivityRow[];
+  serverRows?: readonly ActivityRow[];
+  /** The error strip, which says why a refused message went back to the composer. */
+  error?: AcpState["interactionError"];
+}) {
+  const [seen, setSeen] = useState(() => {
+    const labels = labelsOf(rows, serverRows);
+    // What was said about each message sent here, label null for nothing yet. It outlives the row, whose server row may
+    // come back late, after a refusal or a reconnect.
+    const said = new Map(rows.map((r): [string, Said] => [r.id, labels.get(r.id) ?? { label: null }]));
+    return { rows, serverRows, error, labels, said };
+  });
+  const [notice, setNotice] = useState({ text: "", count: 0 });
+  // A refusal can change only the error, when the server row already took the place of this one.
+  if (seen.rows !== rows || seen.serverRows !== serverRows || seen.error !== error) {
+    const labels = labelsOf(rows, serverRows);
+    const said = new Map(seen.said);
+    let next: string | null = null;
+    const refused = error?.promptId;
+    if (refused && said.get(refused)?.label === null && !labels.get(refused)?.label) {
+      said.set(refused, { label: "notSent", seq: labels.get(refused)?.seq ?? said.get(refused)?.seq });
+      next = error.message;
+    }
+    for (const [id, { label, seq }] of labels) {
+      const row = rows.find((r) => r.id === id);
+      const known = said.get(id) ?? seen.labels.get(id);
+      // A later attempt under the same id is another send, as is the message put in again here.
+      const again = (known?.seq !== undefined && seq !== undefined && seq > known.seq) || (row && label === null);
+      const before = again ? null : known?.label;
+      const mine = row !== undefined || said.has(id);
+      const news = label !== null && before !== label && (mine || before !== undefined);
+      if (mine) {
+        // A send here makes the message the newest one kept.
+        if (row) said.delete(id);
+        said.set(id, { label: news || again ? label : (before ?? null), seq: seq ?? known?.seq });
+      }
+      if (!news) continue;
+      const reason = (row ?? serverRows.find((r) => r.id === id))?.sendFailure;
+      next = LABEL_NEWS[label];
+      if (reason) next = `${next} ${reason}`;
+    }
+    for (const id of said.keys()) {
+      if (said.size <= SAID_KEPT) break;
+      said.delete(id);
+    }
+    setSeen({ rows, serverRows, error, labels, said });
+    if (next !== null) setNotice({ text: next, count: notice.count + 1 });
+  }
+  // A new node per notice, so a repeated one is announced again; the region itself stays mounted.
+  return (
+    <div role="status" aria-live="polite" className="sr-only" data-testid="send-result-status">
+      {notice.count > 0 && <span key={notice.count}>{notice.text}</span>}
+    </div>
+  );
+}
+
+/** A message's label, and the attempt it is about where a server row says. */
+type Said = { label: keyof typeof LABEL_NEWS | null; seq?: number };
+/** How many of the messages sent here the status still answers for, oldest dropped first. */
+const SAID_KEPT = 100;
+
+function labelsOf(...lists: (readonly ActivityRow[])[]): Map<string, Said> {
+  const prompts = lists.flat().filter((r) => r.kind === "user_prompt");
+  return new Map(
+    prompts.map((r) => [
+      r.id,
+      {
+        label: r.notSent ? "notSent" : r.unconfirmed ? "unconfirmed" : r.outcomeUnknown ? "outcomeUnknown" : null,
+        seq: r.promptSeq,
+      },
+    ]),
+  );
+}
+
+const LABEL_DISMISS =
+  "shrink-0 cursor-pointer text-text-secondary underline-offset-2 hover:text-text-primary hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2";
 
 export function UserMessage() {
   const originPlugin = useAuiState(
@@ -29,6 +141,32 @@ export function UserMessage() {
   const originSession = useAuiState(
     (s) => (s.message.metadata?.custom as { originSession?: unknown } | undefined)?.originSession,
   );
+  const notSent = useAuiState((s) => (s.message.metadata?.custom as { notSent?: unknown } | undefined)?.notSent);
+  const unconfirmed = useAuiState(
+    (s) => (s.message.metadata?.custom as { unconfirmed?: unknown } | undefined)?.unconfirmed,
+  );
+  const outcomeUnknown = useAuiState(
+    (s) => (s.message.metadata?.custom as { outcomeUnknown?: unknown } | undefined)?.outcomeUnknown,
+  );
+  const labelled = notSent === true || unconfirmed === true || outcomeUnknown === true;
+  const attachmentsNotKept = useAuiState(
+    (s) => (s.message.metadata?.custom as { attachmentsNotKept?: unknown } | undefined)?.attachmentsNotKept,
+  );
+  const sendFailure = useAuiState(
+    (s) => (s.message.metadata?.custom as { sendFailure?: unknown } | undefined)?.sendFailure,
+  );
+  const messageId = useAuiState((s) => s.message.id);
+  const attempt = useAuiState((s) => {
+    const seq = (s.message.metadata?.custom as { promptSeq?: unknown } | undefined)?.promptSeq;
+    return typeof seq === "number" ? seq : undefined;
+  });
+  const browserLabel = useAuiState((s) => {
+    const label = (s.message.metadata?.custom as { browserLabel?: unknown } | undefined)?.browserLabel;
+    return typeof label === "number" || label === null ? label : undefined;
+  });
+  const dismissLabelled = useContext(DismissLabelledPromptContext);
+  const putBack = useContext(PutBackLabelledPromptContext);
+  const [putBackBusy, setPutBackBusy] = useState(false);
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -45,14 +183,85 @@ export function UserMessage() {
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
+      <MessageTime />
+      {labelled && (
+        // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
+        // its line wraps Dismiss under it, still at the right.
+        <div className="flex max-w-full flex-row-reverse flex-wrap items-baseline gap-x-2 gap-y-1 text-meta">
+          {notSent === true ? (
+            <div data-testid="user-message-not-sent" className="text-status-error-text">
+              Not sent
+            </div>
+          ) : (
+            <div
+              data-testid={unconfirmed === true ? "user-message-unconfirmed" : "user-message-outcome-unknown"}
+              className="min-w-0 text-status-warning-text text-right"
+            >
+              {unconfirmed === true ? UNCONFIRMED_SEND : OUTCOME_UNKNOWN}
+            </div>
+          )}
+          {notSent === true && putBack && (
+            <button
+              type="button"
+              onClick={() =>
+                setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy")
+              }
+              aria-label="Put this unsent message back in the message box"
+              className={LABEL_DISMISS}
+            >
+              Put back
+            </button>
+          )}
+          {dismissLabelled && (
+            <button
+              type="button"
+              onClick={() => dismissLabelled(messageId, attempt, browserLabel)}
+              aria-label={
+                notSent === true
+                  ? "Dismiss this unsent message"
+                  : unconfirmed === true
+                    ? "Dismiss this unconfirmed message"
+                    : "Dismiss this unknown outcome"
+              }
+              className={LABEL_DISMISS}
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+      {labelled && notSent === true && putBack && (
+        // Mounted with the row, so the reason is announced when a press finds the message box in use.
+        <div
+          data-testid="user-message-put-back-status"
+          role="status"
+          className="text-meta text-text-secondary text-right"
+        >
+          {putBackBusy && "Empty the message box to put this back"}
+        </div>
+      )}
+      {labelled && typeof sendFailure === "string" && (
+        <div
+          data-testid="user-message-send-failure"
+          title={sendFailure}
+          className="line-clamp-3 max-w-full text-right text-meta text-text-secondary break-words"
+        >
+          {sendFailure}
+        </div>
+      )}
+      {typeof attachmentsNotKept === "number" && attachmentsNotKept > 0 && (
+        <div data-testid="user-message-attachments-not-kept" className="text-meta text-text-secondary text-right">
+          {attachmentsNotKept === 1 ? "1 attachment wasn't kept" : `${attachmentsNotKept} attachments weren't kept`}
+        </div>
+      )}
       {typeof originPlugin === "string" ? (
-        <div data-testid="user-message-origin" className="text-xs text-text-dim">
+        <div data-testid="user-message-origin" className="text-meta text-text-secondary">
           Sent by plugin {originPlugin}
         </div>
       ) : (
         typeof originSession === "string" && (
-          <div data-testid="user-message-origin" className="text-xs text-text-dim">
-            Sent by session {originSession.slice(0, 8)}
+          <div data-testid="user-message-origin" className="text-meta text-text-secondary">
+            Sent by session <SessionLink sessionId={originSession} testId="user-message-origin-link" />
           </div>
         )
       )}
@@ -60,7 +269,7 @@ export function UserMessage() {
         <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
           <div
             data-testid="user-message-bubble"
-            className="flex min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
+            className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 p-1.5 text-sm"
           >
             <SharedBubbleContext.Provider value>{parts}</SharedBubbleContext.Provider>
           </div>
@@ -80,8 +289,35 @@ export function UserMessage() {
 // A bare <img src> can't carry the auth headers the attachment route requires
 // (e.g. the passphrase device-binding header), so route it through the same
 // authenticated-fetch-to-blob-URL path artifacts already use.
-function UserImage({ image }: { image: string }) {
-  return <ArtifactImage url={image} alt="attachment" expandable />;
+function UserImage({ image, filename }: { image: string; filename?: string }) {
+  const size = useAttachmentSize(image);
+  const [pixels, setPixels] = useState<{ width: number; height: number }>();
+  const caption = attachmentCaption(pixels, size);
+  return (
+    <figure data-testid="user-image" className="m-0 flex w-[150px] max-w-full flex-col items-end gap-1 self-end">
+      <ArtifactImage
+        url={image}
+        alt={filename ?? "attachment"}
+        expandable
+        caption={filename}
+        onLoad={(img) => setPixels({ width: img.naturalWidth, height: img.naturalHeight })}
+      />
+      {(filename || caption) && (
+        <figcaption className="flex max-w-full min-w-0 flex-col items-end text-meta leading-tight">
+          {filename && <span className="max-w-full truncate text-text-primary">{filename}</span>}
+          {caption && <span className="text-text-secondary tabular-nums">{caption}</span>}
+        </figcaption>
+      )}
+    </figure>
+  );
+}
+
+/** A sent image's byte size, which its message part doesn't hold. */
+function useAttachmentSize(url: string) {
+  return useAuiState(
+    (s) =>
+      (s.message.metadata?.custom as { attachmentSizes?: Record<string, number> } | undefined)?.attachmentSizes?.[url],
+  );
 }
 
 // Documents are not rendered; they open in a new tab through the authenticated fetch.
@@ -90,10 +326,10 @@ function UserFile({ data, filename, mimeType }: { data: string; filename?: strin
     <button
       type="button"
       title={`Open ${mimeType}`}
-      className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs text-text-secondary hover:text-text-primary"
+      className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs md:text-meta text-text-secondary hover:text-text-primary"
       onClick={() => void openInNewTab(data, filename)}
     >
-      <span aria-hidden>📎</span>
+      <FileText aria-hidden className="h-3.5 w-3.5 shrink-0" />
       <span className="min-w-0 truncate">{filename ?? "attachment"}</span>
     </button>
   );
@@ -128,7 +364,10 @@ function UserText({ text }: { text: string }) {
   }
   return (
     <div className="acp-copy-host flex max-w-[80%] min-w-0 flex-col items-end">
-      <div className="min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm">
+      <div
+        data-testid="user-message-bubble"
+        className="max-w-full min-w-0 rounded-2xl rounded-br-sm border border-surface-700 bg-surface-800/70 px-3 py-1.5 text-sm"
+      >
         <Markdown text={text} smooth={false} breaks />
       </div>
       <div className="acp-copy-reveal">
@@ -141,6 +380,7 @@ function UserText({ text }: { text: string }) {
 export function AssistantMessage() {
   return (
     <MessagePrimitive.Root className="acp-copy-host group mt-4 mr-auto w-full">
+      <MessageTime />
       <div className="text-sm text-text-primary leading-relaxed">
         <MessagePrimitive.Parts
           components={{ Text: AssistantText, Reasoning: AssistantReasoning, tools: { Override: AssistantToolCall } }}
@@ -165,7 +405,7 @@ function AssistantText({ text }: { text: string }) {
   if (compactionSummary) {
     return (
       <details className="rounded border border-surface-800 bg-surface-900/40">
-        <summary className="cursor-pointer select-none px-3 py-1 text-text-dim hover:text-text-secondary">
+        <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
           📝 Compaction summary
         </summary>
         <div className="px-3 pb-2">
@@ -191,10 +431,10 @@ function AssistantReasoning({ text }: { text: string }) {
   if (!text.trim()) return null;
   return (
     <details className="my-1 rounded border border-surface-800 bg-surface-900/40">
-      <summary className="cursor-pointer select-none px-3 py-1 text-text-dim hover:text-text-secondary">
+      <summary className="cursor-pointer select-none px-3 py-1 text-text-secondary hover:text-text-primary">
         Thinking
       </summary>
-      <div className="max-h-80 overflow-y-auto whitespace-pre-wrap px-3 pb-2 text-text-dim italic">{text}</div>
+      <div className="max-h-80 overflow-y-auto whitespace-pre-wrap px-3 pb-2 text-text-secondary italic">{text}</div>
     </details>
   );
 }
@@ -256,7 +496,7 @@ function safeStringify(v: unknown): string {
 function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kind: string } {
   const fallbackAt = toolCallTimestamp(part.toolCallId);
   const res = part.result as
-    | { content?: unknown; endedAt?: unknown; stopped?: unknown; output?: ToolOutputBlock[] }
+    | { content?: unknown; endedAt?: unknown; stopped?: unknown; output?: ToolOutputBlock[]; outputRedacted?: boolean }
     | null
     | undefined;
   const tool: ToolCall = {
@@ -266,6 +506,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
     args_preview: part.argsText ?? safeStringify(part.args ?? null),
     started_at: pickStartedAt(part.args, part.argsText) ?? fallbackAt,
     memory_recall: pickMemoryRecall(part.args, part.argsText),
+    tool_presentation: pickToolPresentation(part.args, part.argsText),
     diffs: pickDiffs(part.args, part.argsText),
     prompt: pickPrompt(part.args, part.argsText),
   };
@@ -282,6 +523,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
           toolCallId: part.toolCallId,
           at: typeof res?.endedAt === "string" ? res.endedAt : fallbackAt,
           output: res?.output,
+          outputRedacted: res?.outputRedacted,
         }
       : undefined;
   return { tool, result, kind: part.toolName };
@@ -291,7 +533,13 @@ interface GroupChild {
   toolCallId: string;
   toolName: string;
   argsText: string;
-  result?: { content: string; endedAt?: string; stopped?: boolean; output?: ToolOutputBlock[] };
+  result?: {
+    content: string;
+    endedAt?: string;
+    stopped?: boolean;
+    output?: ToolOutputBlock[];
+    outputRedacted?: boolean;
+  };
   isError?: boolean;
 }
 
@@ -309,7 +557,24 @@ function useGroupPayload(argsText?: string) {
 }
 
 function AssistantToolGroup({ argsText }: ToolPart) {
-  return <ToolGroupCard items={useGroupPayload(argsText).children ?? []} />;
+  const { payload, children } = useGroupPayload(argsText);
+  const thinkingBefore = useMemo(() => {
+    const byIndex = new Map<number, string[]>();
+    for (const r of Array.isArray(payload?.reasoning) ? (payload.reasoning as GroupReasoning[]) : []) {
+      byIndex.set(r.before, [...(byIndex.get(r.before) ?? []), r.text]);
+    }
+    return new Map(
+      [...byIndex].map(([i, texts]) => [
+        i,
+        <Fragment key={i}>
+          {texts.map((text, n) => (
+            <AssistantReasoning key={n} text={text} />
+          ))}
+        </Fragment>,
+      ]),
+    );
+  }, [payload]);
+  return <ToolGroupCard items={children ?? []} thinkingBefore={thinkingBefore} />;
 }
 
 function AssistantTodoGroup({ argsText }: ToolPart) {
@@ -320,7 +585,14 @@ function AssistantSubagent({ argsText }: ToolPart) {
   const { payload, children, parent } = useGroupPayload(argsText);
   if (!parent || !children) return null;
   // An async launch has no inline children; it links to the Background agents panel.
-  if (payload?.async) return <AsyncSubagentCard tool={parent.tool} />;
+  if (payload?.async) {
+    return (
+      <>
+        <AsyncSubagentCard tool={parent.tool} />
+        <WithheldReply result={parent.result} />
+      </>
+    );
+  }
   return <SubagentCard tool={parent.tool} result={parent.result} children={children} />;
 }
 

@@ -25,7 +25,6 @@ export function appEscape() {
   const actions: ShortcutActions = {
     onNew: noop,
     onFocusSidebar: noop,
-    onJumpToAttention: noop,
     onNewScratch: noop,
     onDiff: noop,
     onEscape,
@@ -66,7 +65,6 @@ export function makeSession(over: Partial<SessionResponse> = {}): SessionRespons
     notify_on_waiting: null,
     notify_on_idle: null,
     notify_on_error: null,
-    claude_fullscreen: false,
     workspace_repos: [],
     ...over,
   } as SessionResponse;
@@ -93,14 +91,26 @@ export function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-/** Stubs `fetch` with a spy answering `{ id: "s1" }`; call from `beforeEach` and unstub globals after. */
+/** A pane that serves no structured surface; the menu reads this on open. */
+export const PANE_SURFACES = {
+  runtime: "pane",
+  terminal: { keys: true, live_send: "single", attachment: "many" },
+  structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+};
+
+/** Stubs `fetch` with a spy answering `{ id: "s1" }`; call from `beforeEach` and unstub globals after.
+ *  An on-open surfaces read answers directly and is kept out of the spy, which tracks writes. */
 export function stubFetch() {
   const spy = vi.fn<typeof fetch>(async (url, init) => {
     const session = makeSession(init?.body ? JSON.parse(init.body as string) : {});
     const typedEdit = /\/api\/sessions\/[^/]+(?:\/worktree-name)?$/.test(String(url));
     return jsonResponse(typedEdit ? { ...session, outcome: { warnings: [] } } : session);
   });
-  vi.stubGlobal("fetch", spy);
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+    /\/api\/sessions\/[^/]+\/surfaces$/.test(String(input))
+      ? Promise.resolve(jsonResponse(PANE_SURFACES))
+      : spy(input, init),
+  );
   return spy;
 }
 
@@ -128,10 +138,11 @@ interface RowOptions {
   idleDecayWindowMs?: number;
   onStop?: (sessionId: string) => void;
   onStart?: (sessionId: string) => void;
-  onSwitchView?: (sessionId: string, toStructured: boolean) => void;
+  onSwitchView?: (sessionId: string, toStructured: boolean, deviceLocal?: boolean) => void;
   onActivate?: RowActivate;
   activeSessionId?: string | null;
   bulkApi?: RowBulkApi;
+  canToggleMcp?: boolean;
 }
 
 /** A single unselected SessionRow wired to the real triage hook, as the sidebar wires it. */
@@ -146,6 +157,7 @@ function Row({
   onActivate = () => {},
   activeSessionId = null,
   bulkApi = SINGLE_BULK_API,
+  canToggleMcp = true,
 }: RowOptions & { ws: Workspace }) {
   const triage = useSidebarTriage(useMemo(() => [ws, ...sessionWorkspaces([ws])], [ws]));
   const [canonical, setCanonical] = useState({
@@ -192,8 +204,10 @@ function Row({
         onSnooze={triage.snooze}
         onUnreadToggle={triage.unreadToggle}
         onIgnoreToggle={triage.ignoreToggle}
+        onHideToggle={triage.hideToggle}
         onReclaimOwnership={triage.reclaimOwnership}
         bulkApi={bulkApi}
+        canToggleMcp={canToggleMcp}
       />
     </SessionActionProvider>
   );
@@ -257,6 +271,7 @@ export function sidebarProps(workspaces: Workspace[], over: Partial<SidebarProps
       isCollapsed: () => false,
     }),
     nestedGroups: [],
+    hiddenGroups: {},
     onToggleRepo: noop,
     onToggleSubgroup: noop,
     onMoveWorkspace: noop,

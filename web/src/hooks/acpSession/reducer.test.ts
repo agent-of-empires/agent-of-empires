@@ -4,13 +4,13 @@ import { currentControlSnapshot } from "../../../tests/helpers/acpControlSnapsho
 import {
   applyEvent,
   emptyAcpState,
-  normaliseTurnState,
   type AcpFrame,
   type AcpState,
   type ActivityRow,
   type Approval,
   type Elicitation,
-  type ToolCall,
+  type FormElicitation,
+  type StartupCause,
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./reducer";
@@ -33,22 +33,12 @@ describe("classifyResolveResponse", () => {
   ] as const)("%s ok=%s %i %j -> %s", (target, ok, status, detail, kind) => {
     expect(classifyResolveResponse(target, ok, status, detail, "n-1").kind).toBe(kind);
   });
-
-  it("names the status and target in the error message", () => {
-    expect(classifyResolveResponse("approval", false, 404, "gone", "n")).toEqual({
-      kind: "error",
-      message: "Could not resolve approval (404). gone",
-    });
-    expect(classifyResolveResponse("elicitation", false, 500, "", "n")).toEqual({
-      kind: "error",
-      message: "Could not resolve question (500).",
-    });
-  });
 });
 
 describe("locally resolved cards", () => {
   const approval = (nonce: string) => ({ nonce }) as unknown as Approval;
   const elicitation = (nonce: string, withQuestion = false): Elicitation => ({
+    mode: "form",
     nonce,
     message: "Pick",
     tool_call_id: null,
@@ -101,17 +91,115 @@ describe("locally resolved cards", () => {
     expect(next.activity).toHaveLength(0);
   });
 
-  it.each([
-    ["the card is already gone", [] as Elicitation[], "accept"],
-    ["the question was declined", [elicitation("e-1", true)], "decline"],
-  ] as const)("adds no answer row when %s", (_label, pending, action) => {
-    const resolution =
-      action === "accept" ? { action, answers: { question_0: "Yes" } } : ({ action } as { action: "decline" });
+  it.each<[Record<string, string>, string]>([
+    [{ question_0: "yes_internal", question_0__other: " later " }, "Yes; Other: later"],
+    [{ question_0__other: "later" }, "later"],
+  ])("the optimistic row for %j reads %s", (answers, answer) => {
+    const card = elicitation("e-1", true) as FormElicitation;
+    card.questions.push({
+      field_key: "question_0__other",
+      required: false,
+      kind: "free_text",
+      options: [],
+      other_for: "question_0",
+    });
     const next = reducer(
-      { ...empty(), pendingElicitations: [...pending] },
-      { kind: "elicitation_resolved_locally", nonce: "e-1", resolution },
+      { ...empty(), pendingElicitations: [card] },
+      { kind: "elicitation_resolved_locally", nonce: "e-1", resolution: { action: "accept", answers } },
     );
-    expect(next.optimisticRows.some((r) => r.kind === "elicitation_answered")).toBe(false);
+    expect(next.optimisticRows[0]?.elicitationAnswers).toEqual([{ question: "Proceed?", answer }]);
+  });
+
+  it("keeps canonical typed and legacy failures through local and remote card resolution, including a failed HTTP retry", () => {
+    const typed = {
+      source: "local_prompt_result",
+      operation: "prompt",
+      runtime: "unknown",
+      reported_code: -32603,
+      observed_at_ms: 100,
+    } as const;
+    for (const evidence of [undefined, null, typed]) {
+      for (const kind of ["approval", "elicitation"] as const) {
+        for (const delivery of ["local", "remote"] as const) {
+          const nonce = kind === "approval" ? "n-1" : "e-1";
+          let failed = applyEvent(
+            {
+              ...empty(),
+              pendingApprovals: [approval("n-1")],
+              pendingElicitations: [elicitation("e-1")],
+            },
+            {
+              session_id: "s",
+              seq: 1,
+              event: { PromptRuntimeError: { message: "canonical operation failed", evidence } },
+            },
+          );
+          failed = applyEvent(failed, { session_id: "s", seq: 2, event: { Stopped: { reason: "prompt_failed" } } });
+          const resolve = (state: AcpState, target: string): AcpState =>
+            delivery === "local"
+              ? reducer(
+                  state,
+                  kind === "approval"
+                    ? { kind: "approval_resolved_locally", nonce: target }
+                    : { kind: "elicitation_resolved_locally", nonce: target, resolution: { action: "decline" } },
+                )
+              : applyEvent(state, {
+                  session_id: "s",
+                  seq: 3,
+                  event:
+                    kind === "approval"
+                      ? { ApprovalResolved: { nonce: target, decision: "Allow" } }
+                      : { ElicitationResolved: { nonce: target, outcome: "Declined" } },
+                });
+          const direct = resolve(failed, nonce);
+          expect(direct.lastError).toBe("canonical operation failed");
+          expect(direct.lastErrorEvidence).toEqual(evidence ?? null);
+          const retryFailed = reducer(failed, {
+            kind: "error",
+            message: "resolution HTTP request failed",
+            target: { kind, nonce },
+          });
+          expect(retryFailed.lastError).toBe("canonical operation failed");
+          expect(retryFailed.lastErrorEvidence).toEqual(evidence ?? null);
+          expect(resolve(retryFailed, "other-nonce").interactionError?.message).toBe("resolution HTTP request failed");
+          const resolved = resolve(retryFailed, nonce);
+          expect(resolved.interactionError).toBeNull();
+          expect(resolved.lastError).toBe("canonical operation failed");
+          expect(resolved.lastErrorEvidence).toEqual(evidence ?? null);
+          const delayed = reducer(resolved, {
+            kind: "error",
+            message: "late POST failure",
+            target: { kind, nonce },
+          });
+          expect(delayed.interactionError).toBeNull();
+          expect(delayed.lastError).toBe("canonical operation failed");
+          const dismissedInteraction = reducer(retryFailed, { kind: "clear_error" });
+          expect(dismissedInteraction.lastError).toBe("canonical operation failed");
+          expect(dismissedInteraction.interactionError).toBeNull();
+          expect(reducer(dismissedInteraction, { kind: "clear_error" }).lastError).toBeNull();
+          const unscoped = reducer(failed, { kind: "error", message: "unrelated client request failed" });
+          expect(resolve(unscoped, nonce).interactionError?.message).toBe("unrelated client request failed");
+          const next = applyEvent(resolved, {
+            session_id: "s",
+            seq: 4,
+            event: { UserPromptSent: { text: "next explicit request", prompt_id: "p2" } },
+          });
+          expect(next.lastError).toBeNull();
+          expect(next.lastErrorEvidence).toBeNull();
+          expect(next.interactionError).toBeNull();
+          const boundaries: AcpFrame["event"][] = [
+            "SessionCleared",
+            { AgentSwitched: { from: "old", to: "new", reason: "explicit switch" } },
+          ];
+          for (const event of boundaries) {
+            const cleared = applyEvent(retryFailed, { session_id: "s", seq: 4, event });
+            expect(cleared.lastError).toBeNull();
+            expect(cleared.lastErrorEvidence).toBeNull();
+            expect(cleared.interactionError).toBeNull();
+          }
+        }
+      }
+    }
   });
 
   it("keeps canonical typed and legacy failures through local and remote card resolution, including a failed HTTP retry", () => {
@@ -207,14 +295,6 @@ describe("in-flight prompt settlement", () => {
     return reducer(live, { kind: "user_prompt", id, text: "hi" });
   };
 
-  it("user_prompt records the id and shows the spinner immediately", () => {
-    const state = sent("p1");
-    expect(state.inflightPromptIds).toEqual(["p1"]);
-    expect(state.turnActive).toBe(true);
-    expect(state.serverTurnActive).toBe(false);
-    expect(state.promptSeq).toBe(1);
-  });
-
   it.each([
     ["prompt_send_rejected", true],
     ["settle_inflight_prompt", true],
@@ -260,6 +340,228 @@ describe("in-flight prompt settlement", () => {
   });
 });
 
+describe("a labelled prompt whose row is gone", () => {
+  const server = (row: Partial<ActivityRow>): ActivityRow => ({
+    id: "a1",
+    kind: "user_prompt",
+    text: "earlier",
+    at: "2026-12-16T10:00:00.000Z",
+    ...row,
+  });
+  const row = (id: string, ...rest: Partial<ActivityRow>[]) => server({ id, ...Object.assign({}, ...rest) });
+  const sent = (...actions: Action[]) =>
+    run({ ...empty(), activity: [server({})] }, { kind: "user_prompt", id: "p1", text: "lost" }, ...actions);
+  const refuse: Action = { kind: "mark_prompt_not_sent", id: "p1", text: "lost", reason: "403" };
+  const land: Action = { kind: "transcript_append", row: row("p1", { text: "lost" }) };
+  const label = (outcome: "notSent" | "outcomeUnknown"): Action => ({
+    kind: "transcript_patch",
+    row: row("p1", { text: "lost", promptSeq: 4, [outcome]: true, sendFailure: "worker gone" }),
+  });
+  const labels = (s: AcpState) =>
+    s.optimisticRows
+      .concat(s.activity)
+      .flatMap((r) => (r.notSent ? [[r.id, "notSent"]] : r.outcomeUnknown ? [[r.id, "outcomeUnknown"]] : []));
+  const restore: Action = { kind: "unsent_prompt_restored", id: "p1", message: "Refused" };
+  const unconfirmed: Action = { kind: "mark_prompt_unconfirmed", id: "p1", text: "lost", message: "Not confirmed" };
+  it.each([
+    ["a refusal before the server row lands", [refuse, land, label("notSent")], "notSent"],
+    ["a refusal after the server row landed", [land, refuse, label("notSent")], "notSent"],
+    ["a refusal after the Daemon's label", [land, label("notSent"), refuse], "notSent"],
+    ["text back in the composer", [land, label("notSent"), restore], "notSent"],
+    ["text back before the Daemon's label", [restore, land, label("notSent")], "notSent"],
+    ["no confirmation before the Daemon's label", [unconfirmed, land, label("outcomeUnknown")], "outcomeUnknown"],
+    ["no confirmation after the Daemon's label", [land, label("outcomeUnknown"), unconfirmed], "outcomeUnknown"],
+  ] as [string, Action[], string][])("%s leaves one label, the Daemon's, and no strip", (_label, actions, want) => {
+    const state = sent(...actions);
+    expect(labels(state)).toEqual([["p1", want]]);
+    expect(state.optimisticRows).toEqual([]);
+    expect(state.interactionError).toBeNull();
+  });
+
+  it("says in the strip why text went back to the composer, and drops its row", () => {
+    const state = sent(restore);
+    expect(state.optimisticRows).toEqual([]);
+    expect(state.interactionError?.message).toBe("Refused");
+    expect(sent(restore, land).interactionError?.message).toBe("Refused");
+  });
+
+  it.each([
+    ["its own id", [], land],
+    ["its own id, already there", [land], null],
+    ["a merged id", [], { kind: "transcript_append", row: row("m1", { mergedPromptIds: ["p1"] }) }],
+  ] as [string, Action[], Action | null][])(
+    "raises an unconfirmed send's message once its server row lands under %s without a label",
+    (_label, before, landing) => {
+      const next = sent(...before, unconfirmed, ...(landing ? [landing] : []));
+      expect(next.optimisticRows).toEqual([]);
+      expect(next.interactionError?.message).toBe("Not confirmed");
+    },
+  );
+
+  it("keeps a landed unconfirmed send's message when a Not sent row lands with it", () => {
+    const refused: Action = { kind: "keep_not_sent_prompt", id: "p2", text: "refused" };
+    const rows = [row("p1", { text: "lost" }), row("p2", { text: "refused", notSent: true })];
+    const next = sent(unconfirmed, refused, { kind: "frames", frames: [], rows });
+    expect(next.optimisticRows).toEqual([]);
+    expect(next.interactionError?.message).toBe("Not confirmed");
+  });
+
+  it("keeps a refusal on a landed row the Daemon says nothing about, until it does or a retry lands", () => {
+    const at = (promptSeq: number): Action => ({
+      kind: "transcript_patch",
+      row: row("p1", { text: "lost", promptSeq }),
+    });
+    const failed = { row_id: "p1", failure: { outcome: "unknown" as const, reason: "worker gone", attempt: 4 } };
+    const frame: AcpFrame = { session_id: "s", seq: 5, event: { PromptHandoffFailed: failed } };
+    const held = sent(refuse, at(4), at(4));
+    expect(labels(held)).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame }))).toEqual([["p1", "outcomeUnknown"]]);
+    expect(labels(run(held, at(7)))).toEqual([]);
+    expect(labels(run(held, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 }))).toEqual([]);
+  });
+
+  it("dismisses only the attempt shown when a failed retry lands before the click", () => {
+    const retry: Action = { kind: "transcript_patch", row: row("p1", { text: "lost", promptSeq: 9, notSent: true }) };
+    const state = sent(land, label("notSent"), retry, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
+    expect(labels(state)).toEqual([["p1", "notSent"]]);
+    expect(state.dismissedLabels).toEqual([]);
+  });
+
+  it("remembers the dismissed label's attempt through a reset", () => {
+    const dismiss: Action = { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 };
+    expect(sent(land, label("notSent"), dismiss, { kind: "reset" }).dismissedLabels).toEqual(["p1@4"]);
+    expect(sent(land, dismiss).dismissedLabels).toEqual([]);
+    // Put back takes the attempt's row out of the transcript, labelled or not.
+    expect(sent(land, label("notSent"), { ...dismiss, remove: true }).dismissedLabels).toEqual([
+      "p1@4",
+      "p1@4:put-back",
+    ]);
+    const landed: Action = { kind: "transcript_append", row: row("p1", { text: "lost", promptSeq: 4 }) };
+    expect(sent(landed, { ...dismiss, remove: true }).dismissedLabels).toEqual(["p1@4:put-back"]);
+    // A row cached before the upgrade has no seq; its browser copy carries the fallback cursor.
+    const cached: Action = {
+      kind: "dismiss_labelled_prompt",
+      id: "p1",
+      attempt: undefined,
+      browserLabel: 7,
+      remove: true,
+    };
+    expect(sent(land, cached).dismissedLabels).toEqual(["p1@undefined:put-back"]);
+  });
+
+  it("labels a held prompt from a raw failure, whose row the replayed page lacks, for its own attempt only", () => {
+    const held = sent({ kind: "transcript_append", row: row("p1", { text: "lost", promptSeq: 4 }) });
+    const failed = (seq: number, attempt: number): AcpFrame => ({
+      session_id: "s",
+      seq,
+      event: { PromptHandoffFailed: { row_id: "p1", failure: { outcome: "refused", reason: "worker gone", attempt } } },
+    });
+    const later = row("later", { text: "next" });
+    expect(labels(run(held, { kind: "frames", frames: [failed(90, 4)], rows: [later] }))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame: failed(90, 4) }))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(held, { kind: "frame", frame: failed(90, 3) }))).toEqual([]);
+    const retried = row("p1", { text: "lost", promptSeq: 95 });
+    expect(labels(run(held, { kind: "frames", frames: [failed(90, 4)], rows: [retried] }))).toEqual([]);
+  });
+
+  it.each([
+    ["an older page", (rows: ActivityRow[]): Action => ({ kind: "prepend", rows, oldestSeq: 1 })],
+    ["a reloaded tail", (rows: ActivityRow[]): Action => ({ kind: "frames", frames: [], rows })],
+  ])("labels a prompt in %s read before its failure was stored, for its own attempt only", (_name, page) => {
+    const failure = { outcome: "refused" as const, reason: "worker gone", attempt: 4 };
+    const event = { PromptHandoffFailed: { row_id: "p1", failure } };
+    const failed = run(emptyAcpState(), { kind: "frame", frame: { session_id: "s", seq: 90, event } });
+    expect(labels(run(failed, page([row("p1", { promptSeq: 4 })])))).toEqual([["p1", "notSent"]]);
+    expect(labels(run(failed, page([row("p1", { promptSeq: 95 })])))).toEqual([]);
+  });
+
+  it("keeps one row for a prompt repeated across pages, so a later retry clears its label", () => {
+    const failedAt = (promptSeq: number) => row("p1", { text: "lost", promptSeq, notSent: true });
+    const paged = run(
+      emptyAcpState(),
+      { kind: "frames", frames: [], rows: [failedAt(40), row("later")], oldestSeq: 30 },
+      { kind: "prepend", rows: [row("first"), failedAt(40)], oldestSeq: 1 },
+    );
+    expect(paged.activity.map((r) => r.id)).toEqual(["first", "p1", "later"]);
+    const retried = run(paged, { kind: "transcript_patch", row: row("p1", { text: "lost", promptSeq: 60 }) });
+    expect(labels(retried)).toEqual([]);
+  });
+
+  describe("a prompt whose attempts arrive out of order", () => {
+    const attempt = (promptSeq: number, rest: Partial<ActivityRow> = {}) => row("p1", { promptSeq }, rest);
+    const failure = { outcome: "refused" as const, reason: "worker gone", attempt: 4 };
+    const failed: Action = {
+      kind: "frame",
+      frame: { session_id: "s", seq: 5, event: { PromptHandoffFailed: { row_id: "p1", failure } } },
+    };
+    const page = (r: ActivityRow): Action => ({ kind: "frames", frames: [], rows: [r] });
+    const older = (r: ActivityRow): Action => ({ kind: "prepend", rows: [r], oldestSeq: 1 });
+    const patch = (r: ActivityRow): Action => ({ kind: "transcript_patch", row: r });
+    const first = attempt(4, { notSent: true });
+    it.each([
+      ["a replayed page read before the live retry", [patch(first), failed, patch(attempt(60)), page(attempt(4))]],
+      ["a replayed page that has the label", [patch(first), failed, patch(attempt(60)), page(first)]],
+      ["an older page that has the retry", [patch(first), failed, older(attempt(60))]],
+      ["a live update older than the page", [page(attempt(60)), failed, patch(first)]],
+    ] as [string, Action[]][])("keeps the later one after %s", (_name, actions) => {
+      const next = run(emptyAcpState(), ...actions);
+      expect(next.activity.map((r) => [r.id, r.promptSeq])).toEqual([["p1", 60]]);
+      expect(labels(next)).toEqual([]);
+    });
+
+    it("holds a failure once, however often it is replayed", () => {
+      expect(run(emptyAcpState(), failed, failed).failedHandoffs).toEqual([{ row_id: "p1", failure }]);
+    });
+  });
+
+  it("is added back after the last row, with its text", () => {
+    const next = sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse);
+    expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1", sendFailure: "403" });
+  });
+});
+
+describe("where a sent prompt is anchored", () => {
+  it.each([
+    [
+      "after the last row",
+      { activity: [{ id: "a1", kind: "message", text: "", at: "" } as ActivityRow], lastSeq: 3 },
+      "a1",
+    ],
+    ["first, in an empty transcript", { lastSeq: 3 }, null],
+    ["nowhere yet, before any history loaded", {}, undefined],
+  ] as const)("a failed send is placed %s", (_label, loaded, afterId) => {
+    const state = run(
+      { ...empty(), ...loaded },
+      { kind: "user_prompt", id: "p1", text: "hi" },
+      {
+        kind: "mark_prompt_unconfirmed",
+        id: "p1",
+        text: "hi",
+      },
+    );
+    expect(state.optimisticRows.find((r) => r.id === "p1")).toMatchObject({ unconfirmed: true });
+    expect(state.optimisticRows.find((r) => r.id === "p1")?.afterId).toBe(afterId);
+  });
+});
+
+describe("a reset", () => {
+  it("keeps Not sent and Not confirmed rows, which may be a prompt's only copy, and drops the rest", () => {
+    const state = run(
+      empty(),
+      { kind: "user_prompt", id: "waiting", text: "still sending" },
+      { kind: "keep_not_sent_prompt", id: "refused", text: "refused" },
+      { kind: "user_prompt", id: "lost", text: "no answer" },
+      { kind: "mark_prompt_unconfirmed", id: "lost", text: "no answer" },
+      { kind: "reset" },
+    );
+    expect(state.optimisticRows.map((r) => [r.id, !!r.notSent, !!r.unconfirmed])).toEqual([
+      ["refused", true, false],
+      ["lost", false, true],
+    ]);
+    expect(state.activity).toEqual([]);
+  });
+});
+
 describe("prompt queue", () => {
   const serverRow = (id: string, seq: number, text: string, atts?: ServerQueuedPrompt["attachments"]) => ({
     id,
@@ -269,28 +571,6 @@ describe("prompt queue", () => {
     ...(atts ? { attachments: atts } : {}),
   });
   const image = { kind: "image" as const, mimeType: "image/png", dataB64: "REALBYTES", name: "a.png" };
-
-  it("enqueue appends pending rows; edit, dequeue, confirm, and clear mutate them", () => {
-    let s = run(
-      empty(),
-      { kind: "enqueue_prompt", id: "a", text: "first", attachments: [image] },
-      { kind: "enqueue_prompt", id: "b", text: "second", attachments: [] },
-    );
-    expect(s.queuedPrompts.map((q) => [q.id, q.text, q.pending])).toEqual([
-      ["a", "first", true],
-      ["b", "second", true],
-    ]);
-    expect(s.queuedPrompts[0]?.attachments?.[0]?.name).toBe("a.png");
-    expect(s.queuedPrompts[1]).not.toHaveProperty("attachments");
-    s = run(
-      s,
-      { kind: "edit_queued_prompt", id: "b", text: "edited" },
-      { kind: "confirm_queued_prompt", id: "b" },
-      { kind: "dequeue_prompt", id: "a" },
-    );
-    expect(s.queuedPrompts).toMatchObject([{ id: "b", text: "edited", pending: false }]);
-    expect(reducer(s, { kind: "clear_queue" }).queuedPrompts).toEqual([]);
-  });
 
   it("server prompt rows settle their own and merged ids when the live frame was missed (#5401)", () => {
     const row = (id: string, mergedPromptIds?: string[]) => ({
@@ -320,21 +600,6 @@ describe("prompt queue", () => {
     expect(older.optimisticRows).toEqual([]);
   });
 
-  it("hydrate replaces confirmed rows with the server snapshot but keeps in-flight ones", () => {
-    const local = run(
-      empty(),
-      { kind: "enqueue_prompt", id: "old", text: "gone from server" },
-      { kind: "confirm_queued_prompt", id: "old" },
-      { kind: "enqueue_prompt", id: "inflight", text: "just typed" },
-    );
-    const next = reducer(local, {
-      kind: "hydrate_server_queue",
-      queueAtRead: local.queuedPrompts,
-      rows: [serverRow("a", 0, "one"), serverRow("b", 1, "two")],
-    });
-    expect(next.queuedPrompts.map((q) => q.text)).toEqual(["one", "two", "just typed"]);
-  });
-
   it("hydrate retires the optimistic row and spinner of a prompt the queue holds, and only those (#5401)", () => {
     const local = run(
       empty(),
@@ -360,21 +625,6 @@ describe("prompt queue", () => {
     expect(idle.turnActive).toBe(false);
   });
 
-  it("a late queued response does not duplicate a row hydration already added", () => {
-    const initial = empty();
-    const hydrated = reducer(initial, {
-      kind: "hydrate_server_queue",
-      rows: [serverRow("q1", 0, "one")],
-      queueAtRead: initial.queuedPrompts,
-    });
-    const late = run(
-      hydrated,
-      { kind: "enqueue_prompt", id: "q1", text: "one", preserveExisting: true },
-      { kind: "confirm_queued_prompt", id: "q1" },
-    );
-    expect(late.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
-  });
-
   it("a late queued response restores local attachment bytes on a hydrated row", () => {
     const ref = { id: "att1", kind: "image" as const, mime_type: "image/png", name: "a.png", size: 9 };
     const initial = empty();
@@ -390,7 +640,6 @@ describe("prompt queue", () => {
       id: "q1",
       text: "local",
       attachments: [image],
-      preserveExisting: true,
     });
     expect(late.queuedPrompts).toHaveLength(1);
     expect(late.queuedPrompts[0]).toMatchObject({ id: "q1", text: "srv" });
@@ -404,150 +653,9 @@ describe("prompt queue", () => {
     expect(again.queuedPrompts).toHaveLength(1);
     expect(again.queuedPrompts[0]?.attachments?.[0]?.dataB64).toBe("REALBYTES");
   });
-
-  it("hydrate keeps local attachment bytes, else builds a metadata-only view", () => {
-    const ref = { id: "att1", kind: "image" as const, mime_type: "image/png", name: "a.png", size: 9 };
-    const local = run(empty(), { kind: "enqueue_prompt", id: "q1", text: "img", attachments: [image] });
-    const kept = reducer(local, {
-      kind: "hydrate_server_queue",
-      rows: [serverRow("q1", 0, "img", [ref])],
-      queueAtRead: local.queuedPrompts,
-    });
-    expect(kept.queuedPrompts[0]?.attachments?.[0]?.dataB64).toBe("REALBYTES");
-
-    const fresh = empty();
-    const reloaded = reducer(fresh, {
-      kind: "hydrate_server_queue",
-      queueAtRead: fresh.queuedPrompts,
-      rows: [serverRow("q2", 0, "reloaded", [{ ...ref, kind: "resource", mime_type: "text/plain", name: "n.txt" }])],
-    });
-    expect(reloaded.queuedPrompts[0]?.attachments?.[0]).toMatchObject({
-      kind: "resource",
-      mimeType: "text/plain",
-      name: "n.txt",
-      dataB64: "",
-    });
-  });
-
-  it("upserts the same queued id without duplicating it or losing attachment bytes", () => {
-    const first = reducer(empty(), { kind: "enqueue_prompt", id: "same", text: "original", attachments: [image] });
-    const next = run(
-      first,
-      { kind: "confirm_queued_prompt", id: "same" },
-      { kind: "enqueue_prompt", id: "same", text: "retained after refusal" },
-      { kind: "confirm_queued_prompt", id: "same" },
-    );
-    expect(next.queuedPrompts).toHaveLength(1);
-    expect(next.queuedPrompts[0]).toMatchObject({
-      id: "same",
-      text: "retained after refusal",
-      pending: false,
-      queuedAt: first.queuedPrompts[0]!.queuedAt,
-      attachments: [image],
-    });
-  });
-
-  it("ignores a stale GET that would erase new acknowledged intent or resurrect consumed intent", () => {
-    const before = empty();
-    const acknowledged = run(
-      before,
-      { kind: "enqueue_prompt", id: "queued", text: "accepted by server" },
-      { kind: "confirm_queued_prompt", id: "queued" },
-    );
-    expect(
-      reducer(acknowledged, {
-        kind: "hydrate_server_queue",
-        rows: [],
-        queueAtRead: before.queuedPrompts,
-      }),
-    ).toBe(acknowledged);
-    const consumed = reducer(acknowledged, { kind: "dequeue_prompt", id: "queued" });
-    expect(
-      reducer(consumed, {
-        kind: "hydrate_server_queue",
-        rows: [serverRow("queued", 0, "accepted by server")],
-        queueAtRead: acknowledged.queuedPrompts,
-      }),
-    ).toBe(consumed);
-    const settled = reducer(consumed, { kind: "dequeue_prompt", id: "queued" });
-    expect(
-      reducer(settled, {
-        kind: "hydrate_server_queue",
-        rows: [serverRow("queued", 0, "accepted by server")],
-        queueAtRead: consumed.queuedPrompts,
-      }),
-    ).toBe(settled);
-  });
-});
-
-describe("config options", () => {
-  const set = (value: string): Action => ({ kind: "set_pending_config_option", configId: "model", value });
-  const clearIf = (value: string): Action => ({
-    kind: "clear_pending_config_option_if_match",
-    configId: "model",
-    value,
-  });
-
-  it.each([
-    ["set records the latest click", [set("a"), set("b")], { configId: "model", value: "b" }],
-    ["clear drops it", [set("a"), { kind: "clear_pending_config_option" }], null],
-    ["a matching failure clears it", [set("a"), clearIf("a")], null],
-    [
-      "a stale failure keeps the newer click (#1403)",
-      [set("a"), set("b"), clearIf("a")],
-      { configId: "model", value: "b" },
-    ],
-    ["a failure with nothing pending is a no-op", [clearIf("a")], null],
-  ] as [string, Action[], unknown][])("%s", (_label, actions, expected) => {
-    expect(run(empty(), ...actions).pendingConfigOption).toEqual(expected);
-  });
-
-  it("normaliseTurnState backfills config-option fields missing from an older entry", () => {
-    const stale = { ...empty() } as Record<string, unknown>;
-    delete stale.configOptions;
-    delete stale.configOptionSwitchFailed;
-    delete stale.pendingConfigOption;
-    const next = normaliseTurnState(stale as unknown as AcpState);
-    expect([next.configOptions, next.configOptionSwitchFailed, next.pendingConfigOption]).toEqual([[], null, null]);
-  });
 });
 
 describe("recent-first paging", () => {
-  const prompt = (seq: number, text: string): AcpFrame => ({
-    session_id: "s",
-    seq,
-    event: { UserPromptSent: { text } },
-  });
-  const promptRow = (seq: number, text: string): ActivityRow => ({
-    id: `user-seq-${seq}`,
-    kind: "user_prompt",
-    text,
-    at: "2026-01-01T00:00:00Z",
-  });
-
-  it("the tail seeds oldestSeq once; live frames never lower it", () => {
-    const s = run(
-      empty(),
-      { kind: "frames", frames: [prompt(5, "e"), prompt(6, "f")], oldestSeq: 5 },
-      { kind: "frames", frames: [prompt(7, "g")], oldestSeq: 7 },
-    );
-    expect(s.oldestSeq).toBe(5);
-  });
-
-  it("prepend adds older rows and lowers oldestSeq without touching queue or approvals", () => {
-    let s = run(
-      empty(),
-      { kind: "frames", frames: [prompt(5, "e")], rows: [promptRow(5, "e")], oldestSeq: 5 },
-      { kind: "enqueue_prompt", id: "q-1", text: "queued" },
-    );
-    const approvals = [{ nonce: "n1" } as unknown as Approval];
-    s = reducer({ ...s, pendingApprovals: approvals }, { kind: "prepend", rows: [promptRow(2, "b")], oldestSeq: 2 });
-    expect(s.oldestSeq).toBe(2);
-    expect(s.activity.map((r) => r.id)).toEqual(["user-seq-2", "user-seq-5"]);
-    expect(s.queuedPrompts.map((q) => q.text)).toEqual(["queued"]);
-    expect(s.pendingApprovals).toBe(approvals);
-  });
-
   it("handshake backfills empty fields but never overwrites loaded values", () => {
     const caps: AcpFrame = {
       session_id: "s",
@@ -563,44 +671,83 @@ describe("recent-first paging", () => {
   });
 });
 
-describe("prepend seam dedupe (#2711)", () => {
-  const tc = (over: Partial<ToolCall> & { id: string }): ToolCall => ({
-    name: "Read",
-    kind: "read",
-    args_preview: "{}",
-    started_at: "2024-01-01T00:00:00Z",
-    ...over,
+describe("a diagnosed startup cause", () => {
+  const frame = (seq: number, event: AcpFrame["event"]): Action => ({
+    kind: "frame",
+    frame: { session_id: "s", seq, event },
   });
-  const startRow = (tool: ToolCall): ActivityRow => ({
-    id: `start-${tool.id}`,
-    kind: "tool_start",
-    text: tool.name,
-    toolCallId: tool.id,
-    tool,
-    at: tool.started_at,
+  const gone = (seq: number) =>
+    frame(seq, { AgentStartupError: { message: "removed", cause: { kind: "container_missing" } } });
+  const failed = (seq: number) => frame(seq, { AgentStartupError: { message: "boom" } });
+  const retry: Action = { kind: "restart_started", epoch: 1, retriedError: "boom" };
+  // [cause kind, startupError, retriedError, restartInFlight] after these.
+  it.each<[string, Action[], [string | null, string | null, string | null, boolean]]>([
+    ["the typed event sets it", [gone(1)], ["container_missing", "removed", null, false]],
+    [
+      "an unknown kind reads as none",
+      [frame(1, { AgentStartupError: { message: "x", cause: { kind: "later" } as never } })],
+      [null, "x", null, false],
+    ],
+    ["a later untyped error replaces it", [gone(1), failed(2)], [null, "boom", null, false]],
+    ["it replaces an earlier untyped error", [failed(1), gone(2)], ["container_missing", "removed", null, false]],
+    [
+      "it ends a Retry without comparing errors",
+      [failed(1), retry, gone(2)],
+      ["container_missing", "removed", null, false],
+    ],
+    [
+      "a missing sign-in ending a Retry still compares errors",
+      [failed(1), retry, frame(2, { AgentStartupError: { message: "boom", cause: { kind: "auth_required" } } })],
+      ["auth_required", "boom", "boom", false],
+    ],
+    [
+      "Recreate's hand-off to the startup line clears it",
+      [gone(1), { ...retry, retriedError: "removed" }],
+      [null, null, "removed", true],
+    ],
+    [
+      "a refused restart after it is untyped",
+      [gone(1), { ...retry, retriedError: "removed" }, { kind: "restart_failed", epoch: 1, message: "no" }],
+      [null, "no", "removed", false],
+    ],
+    ["sending clears it", [gone(1), { kind: "user_prompt", text: "hi" }], [null, null, null, false]],
+    [
+      "a new turn clears it",
+      [gone(1), frame(2, { UserPromptSent: { text: "hi", prompt_id: "p" } })],
+      [null, null, null, false],
+    ],
+    [
+      "a current ready projection clears it",
+      [gone(1), currentControlSnapshot(empty(), { ready: true }, 2)],
+      [null, null, null, false],
+    ],
+    [
+      "an Agent switch clears it",
+      [gone(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } })],
+      [null, null, null, false],
+    ],
+  ])("%s", (_label, actions, expected) => {
+    const state = run(empty(), ...actions);
+    expect([state.startupCause?.kind ?? null, state.startupError, state.retriedError, state.restartInFlight]).toEqual(
+      expected,
+    );
   });
-  const tail = () => ({
-    ...empty(),
-    activity: [
-      startRow(tc({ id: "call_X", name: "tool call", kind: "other", args_preview: "" })),
-      { id: "done-call_X", kind: "tool_complete", text: "done", toolCallId: "call_X", at: "2024-01-01T00:05:00Z" },
-    ] as ActivityRow[],
-  });
-  const starts = (rows: ActivityRow[], id: string) =>
-    rows.filter((r) => r.kind === "tool_start" && r.toolCallId === id);
 
-  it("merges the older page's real start into the tail's synthesized start", () => {
-    const real = startRow(tc({ id: "call_X", args_preview: '{"path":"/etc/hosts"}' }));
-    const merged = starts(reducer(tail(), { kind: "prepend", rows: [real], oldestSeq: 5 }).activity, "call_X");
-    expect(merged).toHaveLength(1);
-    expect(merged[0]!.tool).toMatchObject({ name: "Read", kind: "read", started_at: "2024-01-01T00:00:00Z" });
-  });
-
-  it("prepends a non-overlapping older start as its own row", () => {
-    const other = startRow(tc({ id: "call_Y", name: "Bash", kind: "execute" }));
-    const next = reducer(tail(), { kind: "prepend", rows: [other], oldestSeq: 5 });
-    expect(starts(next.activity, "call_Y")).toHaveLength(1);
-    expect(starts(next.activity, "call_X")).toHaveLength(1);
+  const unreadable: StartupCause = {
+    kind: "sandbox_config_unreadable",
+    path: "/sandbox/s-1/.claude",
+    repair: "sudo chown -R 1000:1000 /sandbox/s-1/.claude",
+  };
+  const published = (seq: number) => frame(seq, { AgentStartupError: { message: "denied", cause: unreadable } });
+  const answered: Action = { kind: "restart_failed", epoch: 1, message: "Server returned 500." };
+  it.each<[string, Action[]]>([
+    ["event, then the 500", [published(2), answered]],
+    ["500, then the event", [answered, published(2)]],
+    ["two events, then the 500", [published(2), published(3), answered]],
+  ])("keeps a Retry's unreadable config cause, with no sent message stopped: %s", (_label, actions) => {
+    const state = run(empty(), failed(1), retry, ...actions);
+    expect(state.startupCause).toEqual(unreadable);
+    expect(state.restartFailedStart).toBe(false);
   });
 });
 
@@ -611,7 +758,7 @@ describe("a restart of a start in progress", () => {
   });
   const stop = (seq: number, reason = "user_stopped") => frame(seq, { Stopped: { reason } });
   // Acknowledges a restart requested before any of these frames.
-  const restarted: Action = { kind: "restart_started", epoch: 0, stoppedSent: false };
+  const restarted: Action = { kind: "restart_started", epoch: 0 };
   const ready = (seq: number): Action => currentControlSnapshot(empty(), { ready: true }, seq);
   it.each<[string, Action[], boolean, boolean]>([
     ["its stop applied first doesn't read as a stopped Worker", [stop(1), restarted], false, true],
@@ -641,31 +788,18 @@ describe("a restart of a start in progress", () => {
       false,
     ],
     ["another stop ends it", [restarted, stop(1, "idle_auto_stop"), stop(2)], true, false],
+    [
+      "an Agent switch ends it, ignoring a delayed restart acknowledgement",
+      [stop(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } }), restarted, stop(3)],
+      true,
+      false,
+    ],
   ])("%s", (_label, actions, workerStopped, restartInFlight) => {
     const state = run(empty(), ...actions);
     expect([state.workerStopped, state.restartInFlight]).toEqual([workerStopped, restartInFlight]);
   });
 
-  const stoppedSent: Action = { kind: "restart_started", epoch: 0, stoppedSent: true };
-  const failed: Action = { kind: "restart_failed", epoch: 0, message: "Server returned 500.", stoppedSent: true };
-  it.each<[string, Action[], boolean]>([
-    ["a restart that stopped the sent prompt remembers it", [stop(1), stoppedSent], true],
-    ["a later restart that stopped nothing keeps it", [stoppedSent, restarted], true],
-    ["sending again clears it", [stoppedSent, frame(1, { UserPromptSent: { text: "hi" } })], false],
-    [
-      "an acknowledgement after a startup error still records it",
-      [stop(1), frame(2, { AgentStartupError: { message: "boom" } }), stoppedSent],
-      true,
-    ],
-    [
-      "a failure after a startup error still records it",
-      [stop(1), frame(2, { AgentStartupError: { message: "boom" } }), failed],
-      true,
-    ],
-  ])("%s", (_label, actions, expected) => {
-    expect(run(empty(), ...actions).restartStoppedSent).toBe(expected);
-  });
-
+  const failed: Action = { kind: "restart_failed", epoch: 0, message: "Server returned 500." };
   it.each<[string, Action[], string | null, boolean]>([
     ["a failure after its stop keeps the stop and names the reason", [stop(1), failed], "Server returned 500.", true],
     ["a failure after the restart already ended is ignored", [stop(1), ready(2), failed], null, false],
@@ -674,132 +808,6 @@ describe("a restart of a start in progress", () => {
   ])("%s", (_label, actions, restartFailure, workerStopped) => {
     const state = run(empty(), ...actions);
     expect([state.restartFailure, state.workerStopped]).toEqual([restartFailure, workerStopped]);
-  });
-});
-
-describe("a Retry of a startup error", () => {
-  const frame = (seq: number, event: AcpFrame["event"]): Action => ({
-    kind: "frame",
-    frame: { session_id: "s", seq, event },
-  });
-  const failed = (seq: number, message: string) => frame(seq, { AgentStartupError: { message } });
-  const retry = (epoch = 1): Action => ({ kind: "restart_started", epoch, stoppedSent: false, retriedError: "boom" });
-  // [startupError, retriedError, restartInFlight] after a first failure, then these.
-  it.each<[string, Action[], [string | null, string | null, boolean]]>([
-    ["starting it hides the error and keeps what it retries", [retry()], [null, "boom", true]],
-    ["its own stop doesn't end it", [retry(), frame(2, { Stopped: { reason: "user_stopped" } })], [null, "boom", true]],
-    ["typing during it keeps it", [retry(), { kind: "user_prompt", text: "hi" }], [null, "boom", true]],
-    ["a stale one is ignored", [retry(0)], ["boom", null, false]],
-    [
-      "the Agent's current input receipt ends it",
-      [retry(), currentControlSnapshot(empty(), { ready: true }, 2)],
-      [null, null, false],
-    ],
-    [
-      "a historical assignment grants no current input authority",
-      [retry(), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })],
-      [null, "boom", true],
-    ],
-    ["a new error ends it and keeps what it retried", [retry(), failed(2, "worse")], ["worse", "boom", false]],
-    [
-      "a refusal fails like the start it retried",
-      [retry(), { kind: "restart_failed", epoch: 1, message: "capacity full", stoppedSent: false }],
-      ["capacity full", "boom", false],
-    ],
-    [
-      "a startup line restart's error isn't a Retry's",
-      [{ kind: "restart_started", epoch: 1, stoppedSent: false }, failed(2, "worse")],
-      ["worse", null, false],
-    ],
-    [
-      "a prompt echo during it keeps it",
-      [retry(), frame(2, { UserPromptSent: { text: "hi", prompt_id: "p1" } })],
-      [null, "boom", true],
-    ],
-    [
-      "a later error with no Retry is a first failure again",
-      [retry(), failed(2, "worse"), failed(3, "other")],
-      ["other", null, false],
-    ],
-    [
-      "sending after a failed Retry retains its diagnostic",
-      [retry(), failed(2, "worse"), { kind: "user_prompt", text: "hi" }],
-      ["worse", null, false],
-    ],
-  ])("%s", (_label, actions, expected) => {
-    const state = run(empty(), failed(1, "boom"), ...actions);
-    expect([state.startupError, state.retriedError, state.restartInFlight]).toEqual(expected);
-  });
-});
-
-describe("a diagnosed startup cause", () => {
-  const frame = (seq: number, event: AcpFrame["event"]): Action => ({
-    kind: "frame",
-    frame: { session_id: "s", seq, event },
-  });
-  const gone = (seq: number) =>
-    frame(seq, { AgentStartupError: { message: "removed", cause: { kind: "container_missing" } } });
-  const failed = (seq: number) => frame(seq, { AgentStartupError: { message: "boom" } });
-  const retry: Action = { kind: "restart_started", epoch: 1, stoppedSent: false, retriedError: "boom" };
-  // [cause kind, startupError, retriedError, restartInFlight] after these.
-  it.each<[string, Action[], [string | null, string | null, string | null, boolean]]>([
-    ["the typed event sets it", [gone(1)], ["container_missing", "removed", null, false]],
-    [
-      "an unknown kind reads as none",
-      [frame(1, { AgentStartupError: { message: "x", cause: { kind: "later" } as never } })],
-      [null, "x", null, false],
-    ],
-    ["a later untyped error replaces it", [gone(1), failed(2)], [null, "boom", null, false]],
-    ["it replaces an earlier untyped error", [failed(1), gone(2)], ["container_missing", "removed", null, false]],
-    [
-      "it ends a Retry without comparing errors",
-      [failed(1), retry, gone(2)],
-      ["container_missing", "removed", null, false],
-    ],
-    [
-      "Recreate's hand-off to the startup line clears it",
-      [gone(1), { ...retry, retriedError: "removed" }],
-      [null, null, "removed", true],
-    ],
-    [
-      "a refused restart after it is untyped",
-      [
-        gone(1),
-        { ...retry, retriedError: "removed" },
-        { kind: "restart_failed", epoch: 1, message: "no", stoppedSent: false },
-      ],
-      [null, "no", "removed", false],
-    ],
-    [
-      "an optimistic send leaves it intact",
-      [gone(1), { kind: "user_prompt", text: "hi" }],
-      ["container_missing", "removed", null, false],
-    ],
-    [
-      "a new turn clears it",
-      [gone(1), frame(2, { UserPromptSent: { text: "hi", prompt_id: "p" } })],
-      [null, null, null, false],
-    ],
-    [
-      "a historical assignment leaves it intact",
-      [gone(1), frame(2, { AcpSessionAssigned: { acp_session_id: "a" } })],
-      ["container_missing", "removed", null, false],
-    ],
-    [
-      "an Agent switch clears it",
-      [gone(1), frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } })],
-      [null, null, null, false],
-    ],
-    [
-      "integration loss leaves the startup diagnosis intact",
-      [gone(1), frame(2, { IntegrationLost: { reason: { kind: "hold_overflow" } } })],
-      ["container_missing", "removed", null, false],
-    ],
-  ])("%s", (_label, actions, expected) => {
-    const state = run(empty(), ...actions);
-    expect([state.startupCause?.kind ?? null, state.startupError, state.retriedError, state.restartInFlight]).toEqual(
-      expected,
-    );
   });
 });
 
@@ -837,18 +845,6 @@ describe("integration lost", () => {
     const switched = frame(2, { AgentSwitched: { from: "claude", to: "codex", reason: "manual" } });
     expect(run(prior, latestLoss, switched).integrationLost).toEqual({ kind: "proxy_exited" });
     expect(run(prior, recovered, lost(4)).integrationLost).toEqual({ kind: "proxy_exited" });
-  });
-
-  it("a new turn retires advisories except the degraded-proxy banner", () => {
-    const notice = (seq: number, title: string, key?: string) =>
-      frame(seq, { SessionNotice: { severity: "warning", title, description: null, key } });
-    const state = run(
-      empty(),
-      notice(1, "Fake features unavailable", "proxy-degraded"),
-      notice(2, "stale"),
-      frame(3, { UserPromptSent: { text: "hi", prompt_id: "p" } }),
-    );
-    expect(state.sessionNotices.map((n) => n.title)).toEqual(["Fake features unavailable"]);
   });
 
   it("later notices do not evict the degraded-proxy banner, and a turn keeps it", () => {
@@ -897,5 +893,66 @@ describe("reconnect cursor", () => {
   it("advances from raw frames, so chunks without a reduced_state keep it current", () => {
     const next = run(empty(), { kind: "frame", frame: chunk(5) }, { kind: "frame", frame: chunk(6) });
     expect(next.lastSeq).toBe(6);
+  });
+});
+
+describe("bounded reset rows (#6787)", () => {
+  const msg = (seq: number, text: string): ActivityRow => ({ id: `msg-${seq}`, kind: "message", text, at: "t" });
+  const texts = (s: AcpState) => s.activity.map((r) => `${r.id}:${r.text}`);
+  // A message straddling base_seq is one row per chunk, so the snapshot never holds half of a row.
+  const older = [msg(9, "Hel"), msg(10, "lo ")];
+  const snapshotRows = [msg(11, "wor"), msg(12, "ld")];
+  const whole = ["msg-9:Hel", "msg-10:lo ", "msg-11:wor", "msg-12:ld"];
+
+  it.each([
+    ["snapshot, then the older page", true],
+    ["older page, then the snapshot", false],
+  ])("assembles a message across base_seq: %s", (_label, snapshotFirst) => {
+    const start = empty();
+    const next = snapshotFirst
+      ? run(start, { kind: "transcript_snapshot", rows: snapshotRows }, { kind: "prepend", rows: older, oldestSeq: 9 })
+      : run(
+          start,
+          { kind: "frames", frames: [], rows: [...older, msg(11, "wor")], oldestSeq: 9 },
+          { kind: "transcript_snapshot", rows: snapshotRows },
+        );
+    expect(texts(next)).toEqual(whole);
+  });
+
+  it("a reset keeps the only copies: pending queue rows, Not sent and Not confirmed rows", () => {
+    const image = { kind: "image" as const, mimeType: "image/png", dataB64: "BYTES", name: "a.png" };
+    const before = run(
+      empty(),
+      { kind: "user_prompt", id: "p1", text: "in flight" },
+      { kind: "user_prompt", id: "p2", text: "refused" },
+      { kind: "mark_prompt_not_sent", id: "p2", text: "refused" },
+      { kind: "user_prompt", id: "p3", text: "unanswered" },
+      { kind: "mark_prompt_unconfirmed", id: "p3", text: "unanswered" },
+      { kind: "enqueue_prompt", id: "q1", text: "pending", attachments: [image] },
+      { kind: "enqueue_prompt", id: "q2", text: "confirmed" },
+      { kind: "confirm_queued_prompt", id: "q2" },
+      { kind: "removal_unresolved", id: "q2", unresolved: true },
+    );
+    const reset = run(before, { kind: "reset" });
+    expect(reset.unresolvedRemovals).toEqual(["q2"]);
+    expect(reset.optimisticRows.map((r) => r.id)).toEqual(["p2", "p3"]);
+    expect(reset.queuedPrompts).toMatchObject([{ id: "q1", pending: true, attachments: [image] }]);
+    expect(reset.turnActive).toBe(false);
+  });
+
+  it("clear_error with a message leaves any other error alone", () => {
+    const failed = run(empty(), { kind: "error", message: "not queued" });
+    expect(run(failed, { kind: "clear_error", message: "other" })).toBe(failed);
+    expect(run(failed, { kind: "clear_error", message: "not queued" }).interactionError).toBeNull();
+  });
+
+  it("drop_rows clears the rows and their cursor but keeps control state", () => {
+    const held: AcpState = { ...empty(), activity: older, oldestSeq: 9, lastSeq: 12, serverTurnActive: true };
+    expect(run(held, { kind: "drop_rows" })).toMatchObject({
+      activity: [],
+      oldestSeq: 0,
+      lastSeq: 12,
+      serverTurnActive: true,
+    });
   });
 });

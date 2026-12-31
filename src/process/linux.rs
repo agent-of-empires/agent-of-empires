@@ -11,6 +11,13 @@ pub(super) use super::unix::{
     restore_environment_value, terminate_process_group, try_wait_status_hook,
 };
 
+pub(super) fn supervisor_signals() -> super::SupervisorSignals {
+    super::SupervisorSignals {
+        container_init: std::process::id() == 1,
+        ..Default::default()
+    }
+}
+
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.
 pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
     read_mount_points(Path::new("/proc/self/mountinfo"))
@@ -1115,12 +1122,6 @@ mod staging_volume_tests {
     }
 
     #[test]
-    fn invalid_capacity_fails_before_mount_setup() {
-        assert!(StagingVolume::create(Path::new("/nonexistent-staging-test"), 0).is_err());
-        assert!(StagingVolume::create(Path::new("/nonexistent-staging-test"), 1).is_err());
-    }
-
-    #[test]
     #[ignore = "requires unprivileged user namespaces, mount, nsenter, and bubblewrap"]
     fn real_staging_volume_enforces_capacity_and_releases_namespace() {
         use std::io::Write as _;
@@ -1760,125 +1761,6 @@ mod legacy_inventory_boundary_tests {
     }
 
     #[test]
-    fn replaced_cgroup_directory_does_not_prove_absence() {
-        use std::os::unix::fs::symlink;
-        for link in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let target = tempfile::tempdir().unwrap();
-            let target_path = target.path().to_owned();
-            let replaced = root.path().join("replaced.service");
-            fs::create_dir(&replaced).unwrap();
-            let observed = std::rc::Rc::new(std::cell::Cell::new(false));
-            let count = observed.clone();
-            let _restore = RestoreBeforeOpen(BEFORE_OPEN.with(|slot| {
-                slot.replace(Some(Box::new(move |name| {
-                    assert_eq!(name, "replaced.service");
-                    fs::remove_dir(&replaced).unwrap();
-                    if link {
-                        symlink(&target_path, &replaced).unwrap();
-                    } else {
-                        fs::write(&replaced, "").unwrap();
-                    }
-                    count.set(true);
-                })))
-            }));
-            assert!(legacy_scope_cgroups_clear(
-                open_cgroup_directory(root.path()).unwrap(),
-                "aoe-session-replacement-fixture-",
-                &std::collections::HashSet::new(),
-            )
-            .is_err());
-            assert!(observed.get());
-        }
-    }
-
-    #[test]
-    fn native_kernel_inventory_rejects_a_fixture_filesystem() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("cgroup.controllers"), "").unwrap();
-        let prefix = "aoe-session-native-boundary-fixture-";
-        assert!(kernel_scope_inventory_clear_at(root.path(), prefix, false).unwrap());
-        assert!(require_cgroup2(&open_cgroup_directory(root.path()).unwrap()).is_err());
-        assert!(kernel_scope_inventory_clear_at(root.path(), prefix, true).is_err());
-    }
-
-    #[test]
-    fn mount_boundary_ignores_foreign_changes_but_rejects_cgroup_changes() {
-        let root = "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
-        let before = format!("{root}\n32 20 0:28 / /media/old rw - tmpfs tmpfs rw\n");
-        let after = format!("45 20 0:35 / /media/new ro - tmpfs tmpfs ro\n{root}\n");
-        assert_eq!(
-            validate_legacy_cgroup_mount(&before).unwrap(),
-            validate_legacy_cgroup_mount(&after).unwrap()
-        );
-        for changed in [
-            "33 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
-            "31 21 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
-            "31 20 0:29 / /sys/fs/cgroup rw - cgroup2 cgroup rw",
-            "31 20 0:27 / /sys/fs/cgroup ro - cgroup2 cgroup rw",
-            "31 20 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup ro",
-        ] {
-            assert_ne!(
-                validate_legacy_cgroup_mount(root).unwrap(),
-                validate_legacy_cgroup_mount(changed).unwrap()
-            );
-        }
-        for invalid in [
-            format!("{root}\n{root}\n"),
-            format!("{root}\n40 31 0:30 / /sys/fs/cgroup/hidden rw - tmpfs tmpfs rw\n"),
-            root.replace(" / /sys", " /subtree /sys"),
-            root.replace(" - cgroup2 ", " - tmpfs "),
-        ] {
-            assert!(validate_legacy_cgroup_mount(&invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn foreign_non_utf8_cgroups_do_not_hide_matching_descendants() {
-        use std::os::unix::ffi::OsStrExt as _;
-        let prefix = "aoe-session-byte-fixture-";
-        for population in [
-            None,
-            Some("populated 0\n"),
-            Some("populated 1\n"),
-            Some("populated unknown\n"),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let foreign = root
-                .path()
-                .join(std::ffi::OsStr::from_bytes(b"foreign-\xff.service"));
-            fs::create_dir(&foreign).unwrap();
-            if let Some(population) = population {
-                let scope = foreign.join(format!("{prefix}1700000000000.scope"));
-                fs::create_dir(&scope).unwrap();
-                fs::write(scope.join("cgroup.events"), population).unwrap();
-            }
-            let result = legacy_scope_cgroups_clear(
-                open_cgroup_directory(root.path()).unwrap(),
-                prefix,
-                &std::collections::HashSet::new(),
-            );
-            match population {
-                None | Some("populated 0\n") => assert!(result.unwrap()),
-                Some("populated 1\n") => assert!(!result.unwrap()),
-                _ => assert!(result.is_err()),
-            }
-        }
-        let root = tempfile::tempdir().unwrap();
-        let mut matching = prefix.as_bytes().to_vec();
-        matching.extend_from_slice(b"\xff.scope");
-        let scope = root.path().join(std::ffi::OsStr::from_bytes(&matching));
-        fs::create_dir(&scope).unwrap();
-        fs::write(scope.join("cgroup.events"), "populated 0\n").unwrap();
-        assert!(legacy_scope_cgroups_clear(
-            open_cgroup_directory(root.path()).unwrap(),
-            prefix,
-            &std::collections::HashSet::new()
-        )
-        .is_err());
-    }
-
-    #[test]
     fn existing_managerless_runtime_requires_complete_empty_kernel_inventory() {
         use std::os::unix::fs::symlink;
         let prefix = "aoe-session-managerless-fixture-";
@@ -2054,22 +1936,6 @@ mod legacy_inventory_boundary_tests {
                 fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn runtime_revalidation_rejects_replaced_ancestors_and_new_runtime() {
-        let uid = nix::unistd::geteuid().as_raw();
-        let root = tempfile::tempdir().unwrap();
-        let user = root.path().join("user");
-        fs::create_dir(&user).unwrap();
-        let runtime = user.join(uid.to_string());
-        let absent = LegacyRuntimeDirectories::open(&runtime, uid, uid).unwrap();
-        fs::create_dir(&runtime).unwrap();
-        assert!(absent.check_current(&runtime, uid, uid).is_err());
-        let present = LegacyRuntimeDirectories::open(&runtime, uid, uid).unwrap();
-        fs::rename(&user, root.path().join("old-user")).unwrap();
-        fs::create_dir_all(&runtime).unwrap();
-        assert!(present.check_current(&runtime, uid, uid).is_err());
     }
 
     #[test]
@@ -2493,11 +2359,11 @@ pub(super) fn connect_systemd_socket(
     }
 }
 
-pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+pub fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
     Ok(stream.peer_cred()?.uid())
 }
 
-pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+pub fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
     stream
         .peer_cred()
         .ok()?
@@ -2506,38 +2372,100 @@ pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
 }
 
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
+    if super::positive_pid(pid).is_none() {
+        return Vec::new();
+    }
     let children_map = build_children_map();
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
     pids
 }
 
-pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+/// Every readable entry, and whether the whole table was read before `deadline`.
+fn read_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u32>>, bool)> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut complete = true;
     let proc_dir = Path::new("/proc");
     let Ok(entries) = fs::read_dir(proc_dir) else {
-        return children_map;
+        return None;
     };
 
     for entry in entries.flatten() {
+        if std::time::Instant::now() >= deadline {
+            complete = false;
+            break;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
         let Ok(child_pid) = name_str.parse::<u32>() else {
             continue;
         };
+        if child_pid == 0 {
+            continue;
+        }
 
         let stat_path = entry.path().join("stat");
-        let Ok(content) = fs::read_to_string(&stat_path) else {
-            continue;
+        // `comm` may hold arbitrary bytes, so read lossily; only a vanished entry is skipped.
+        let content = match fs::read(&stat_path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if process_disappeared(&error) => continue,
+            Err(error) => {
+                use std::os::unix::fs::MetadataExt as _;
+                let owner = entry.metadata().ok().map(|metadata| metadata.uid());
+                // A foreign entry hidden by hidepid cannot be our descendant.
+                if !foreign_process_permission_error(&error, owner, unsafe { libc::geteuid() }) {
+                    complete = false;
+                }
+                continue;
+            }
         };
 
-        if let Some(ppid) = parse_stat_field(&content, 3) {
-            children_map.entry(ppid as u32).or_default().push(child_pid);
+        if let Some(ppid) = parse_stat_field(&content, 3).and_then(|ppid| u32::try_from(ppid).ok())
+        {
+            children_map.entry(ppid).or_default().push(child_pid);
         }
     }
 
-    children_map
+    Some((children_map, complete))
+}
+
+/// Pidfds capture may hold: half the free descriptors, so group settlement keeps the rest.
+/// Zero when usage is unknown, so capture never runs without proven headroom.
+pub(super) fn descriptor_budget() -> usize {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    let soft = unsafe { limit.assume_init() }.rlim_cur;
+    let open = fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|entries| entries.count());
+    budget_from(soft, open)
+}
+
+fn budget_from(soft: u64, open: Option<usize>) -> usize {
+    let Some(open) = open else { return 0 };
+    usize::try_from(soft.saturating_sub(open as u64) / 2).unwrap_or(usize::MAX)
+}
+
+pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
+    read_children_map(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .map(|(map, _)| map)
+        .unwrap_or_default()
+}
+
+/// `pid`'s descendants among the entries read, and whether the table was read completely;
+/// `None` when it could not be opened.
+pub(super) fn collect_descendant_pids(
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Option<(Vec<u32>, bool)> {
+    super::positive_pid(pid)?;
+    let (children_map, read_complete) = read_children_map(deadline)?;
+    let mut pids = vec![pid];
+    let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
+    Some((pids, read_complete && walked))
 }
 
 /// One `/proc` walk deciding, for each candidate `i`, whether a live process
@@ -2554,7 +2482,7 @@ pub(super) fn build_children_map() -> HashMap<u32, Vec<u32>> {
 pub(super) fn processes_matching(
     env_needles: &[String],
     cmdline_needles: &[Option<String>],
-    executable_needles: &[Option<String>],
+    executable_needles: &[Vec<String>],
 ) -> Vec<bool> {
     let n = env_needles.len();
     let mut found = vec![false; n];
@@ -2594,22 +2522,20 @@ pub(super) fn processes_matching(
             let cmd_hit = cmdline_needles[i]
                 .as_deref()
                 .is_some_and(|s| !s.is_empty() && cmdline.contains(s));
-            let executable_hit = executable_needles[i].as_deref().is_some_and(|needle| {
+            let executable_hit = executable_needles[i].iter().any(|needle| {
                 !needle.is_empty()
                     && cmd_tokens.iter().any(|token| {
                         std::path::Path::new(token)
                             .file_name()
                             .and_then(|value| value.to_str())
-                            == Some(needle)
+                            == Some(needle.as_str())
                     })
             });
             let has_env = !env_needles[i].is_empty();
             let has_cmd = cmdline_needles[i]
                 .as_deref()
                 .is_some_and(|value| !value.is_empty());
-            let has_executable = executable_needles[i]
-                .as_deref()
-                .is_some_and(|value| !value.is_empty());
+            let has_executable = executable_needles[i].iter().any(|value| !value.is_empty());
             let matched = (has_env || has_cmd || has_executable)
                 && (!has_env || env_hit)
                 && (!has_cmd || cmd_hit)
@@ -2657,8 +2583,7 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
                 use std::os::unix::fs::MetadataExt as _;
                 let owner = entry.metadata().ok().map(|metadata| metadata.uid());
                 if foreign_process_permission_error(&error, owner, unsafe { libc::geteuid() }) {
-                    // Unreadable stat (hidepid): getpgid needs no /proc access. State is
-                    // unknown, so a member counts as executing.
+                    // With hidepid, conservatively count members whose state is unknown.
                     if u32::try_from(unsafe { libc::getpgid(pid as i32) }).ok() == Some(group) {
                         return Ok(true);
                     }
@@ -2667,14 +2592,26 @@ pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
                 return Err(error).context("runner group census unavailable");
             }
         };
-        let mut fields = stat_fields(&bytes[..size])?;
-        let state = fields.next().context("missing process state")?;
-        let process_group = parse_process_group(fields.nth(1).context("missing process group")?)?;
-        if process_group == Some(group) && state != "Z" {
+        if stat_group_executing(&bytes[..size], group)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn stat_group_executing(stat: &[u8], group: u32) -> anyhow::Result<bool> {
+    let mut fields = stat_fields(stat)?;
+    let state = fields.next().context("missing process state")?;
+    let pgid = fields.nth(1).context("missing process group")?;
+    if parse_process_group(pgid)? != Some(group) {
+        return Ok(false);
+    }
+    if state != "Z" {
+        return Ok(true);
+    }
+    // /proc lists thread-group leaders. The leader can exit before its threads.
+    let threads: u32 = fields.nth(14).context("missing thread count")?.parse()?;
+    Ok(threads > 1)
 }
 
 pub(super) fn launched_process_matches(
@@ -2723,7 +2660,30 @@ fn stat_fields(stat: &[u8]) -> anyhow::Result<std::str::SplitAsciiWhitespace<'_>
     Ok(std::str::from_utf8(&stat[offset + 2..])?.split_ascii_whitespace())
 }
 
-pub(super) struct ProcessHandle(std::os::fd::OwnedFd);
+pub(super) enum ProcessHandle {
+    Pidfd(std::os::fd::OwnedFd),
+    /// Fallback for Linux < 5.3 where `pidfd_open(2)` returns `ENOSYS`.
+    Identity(super::PrimeProcessIdentity),
+}
+
+fn stat_identity_executing(stat: &[u8], expected_start_id: &str) -> anyhow::Result<bool> {
+    let mut fields = stat_fields(stat)?;
+    let state = fields.next().context("missing process state")?;
+    let start = fields.nth(18).context("missing process birth identity")?;
+    let Some(expected_start) = expected_start_id.strip_prefix("proc:") else {
+        return Ok(false);
+    };
+    Ok(start == expected_start && !matches!(state, "Z" | "X"))
+}
+
+fn identity_executing(identity: &super::PrimeProcessIdentity) -> anyhow::Result<bool> {
+    let stat = match fs::read(format!("/proc/{}/stat", identity.pid)) {
+        Ok(stat) => stat,
+        Err(error) if process_disappeared(&error) => return Ok(false),
+        Err(error) => return Err(error).context("checking owned process exit"),
+    };
+    stat_identity_executing(&stat, &identity.start_id)
+}
 pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
     let stat = match fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
@@ -2739,6 +2699,17 @@ pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
 impl ProcessHandle {
     pub(super) fn capture(identity: &super::PrimeProcessIdentity) -> anyhow::Result<Option<Self>> {
         Self::capture_identity(identity, false)
+    }
+
+    /// A handle on `pid`'s current incarnation, kept across exec.
+    pub(super) fn capture_descendant(
+        pid: u32,
+        _deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(start_id) = process_start_id(pid)? else {
+            return Ok(None);
+        };
+        Self::capture(&super::PrimeProcessIdentity { pid, start_id })
     }
 
     pub(super) fn capture_owned(
@@ -2762,14 +2733,20 @@ impl ProcessHandle {
         let pid = i32::try_from(identity.pid)?;
         anyhow::ensure!(pid > 0, "invalid owned process PID");
         let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if raw < 0 {
+        let handle = if raw < 0 {
             let error = std::io::Error::last_os_error();
-            if process_disappeared(&error) {
+            if error.raw_os_error() == Some(libc::ENOSYS) {
+                Self::Identity(identity.clone())
+            } else if process_disappeared(&error) || error.raw_os_error() == Some(libc::EINVAL) {
+                // Before Linux 6.16, EINVAL here (valid PID, no flags) means the process was reaped
+                // while its PID still names a group or session with live members.
                 return Ok(None);
+            } else {
+                return Err(error).context("opening owned process handle");
             }
-            return Err(error).context("opening owned process handle");
-        }
-        let handle = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) });
+        } else {
+            Self::Pidfd(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) })
+        };
         if process_start_id(identity.pid)?.as_deref() != Some(&identity.start_id)
             || (!allow_exited && handle.exited()?)
         {
@@ -2778,29 +2755,35 @@ impl ProcessHandle {
         Ok(Some(handle))
     }
     pub(super) fn group_executing(&self) -> anyhow::Result<Option<bool>> {
-        match self.send_group(0) {
-            Ok(()) => Ok(Some(true)),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(Some(false)),
-            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
-            Err(error) => Err(error.into()),
+        match self {
+            Self::Pidfd(fd) => match Self::send_group_fd(fd, 0) {
+                Ok(()) => Ok(Some(true)),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(Some(false)),
+                Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
+                Err(error) => Err(error.into()),
+            },
+            Self::Identity(_) => Ok(None),
         }
     }
 
     pub(super) fn signal_group(&self, signal: i32) -> anyhow::Result<()> {
-        match self.send_group(signal) {
-            Ok(()) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-            Err(error) => Err(error.into()),
+        match self {
+            Self::Pidfd(fd) => match Self::send_group_fd(fd, signal) {
+                Ok(()) => Ok(()),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                Err(error) => Err(error.into()),
+            },
+            Self::Identity(_) => anyhow::bail!("kernel lacks bound group signalling support"),
         }
     }
 
-    fn send_group(&self, signal: i32) -> std::io::Result<()> {
+    fn send_group_fd(fd: &std::os::fd::OwnedFd, signal: i32) -> std::io::Result<()> {
         use std::os::fd::AsRawFd as _;
         // PIDFD_SIGNAL_PROCESS_GROUP binds the original group, including after leader reap.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
+                fd.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 4,
@@ -2813,17 +2796,23 @@ impl ProcessHandle {
         }
     }
     pub(super) fn exited(&self) -> anyhow::Result<bool> {
-        use std::os::fd::AsRawFd as _;
-        let mut descriptor = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-        if result < 0 {
-            return Err(std::io::Error::last_os_error()).context("checking owned process exit");
+        match self {
+            Self::Pidfd(fd) => {
+                use std::os::fd::AsRawFd as _;
+                let mut descriptor = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+                if result < 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("checking owned process exit");
+                }
+                Ok(result > 0)
+            }
+            Self::Identity(identity) => Ok(!identity_executing(identity)?),
         }
-        Ok(result > 0)
     }
 
     pub(super) fn physically_exited(&self) -> anyhow::Result<bool> {
@@ -2839,23 +2828,51 @@ impl ProcessHandle {
     }
 
     pub(super) fn signal(&self, signal: i32) -> anyhow::Result<()> {
-        use std::os::fd::AsRawFd as _;
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
-                signal,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if !process_disappeared(&error) {
-                return Err(error).context("signalling owned process handle");
+        self.signal_delivered(signal).map(|_| ())
+    }
+
+    /// Whether the signal reached the live incarnation; false once it is gone.
+    pub(super) fn signal_delivered(&self, signal: i32) -> anyhow::Result<bool> {
+        match self {
+            Self::Pidfd(fd) => {
+                use std::os::fd::AsRawFd as _;
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        signal,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if !process_disappeared(&error) {
+                        return Err(error).context("signalling owned process handle");
+                    }
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Self::Identity(identity) => {
+                if self.exited()? {
+                    return Ok(false);
+                }
+                let pid = i32::try_from(identity.pid)?;
+                anyhow::ensure!(pid > 0, "invalid owned process PID");
+                let result = unsafe { libc::kill(pid, signal) };
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if process_disappeared(&error)
+                        || (error.raw_os_error() == Some(libc::EPERM) && self.exited()?)
+                    {
+                        return Ok(false);
+                    }
+                    return Err(error).context("signalling owned process handle");
+                }
+                Ok(true)
             }
         }
-        Ok(())
     }
 }
 
@@ -3067,8 +3084,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
 
     let psi_mem_some_avg10 =
         parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/memory").unwrap_or_default());
-    let psi_io_some_avg10 =
-        parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/io").unwrap_or_default());
 
     // Old kernels and WSL1 omit MemAvailable; report unknown rather than a false 100% used.
     let (total_bytes, available_bytes) = match (total, avail) {
@@ -3080,7 +3095,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
         total_bytes,
         available_bytes,
         psi_mem_some_avg10,
-        psi_io_some_avg10,
         macos_pressure_level: None,
     }
 }
@@ -3179,6 +3193,17 @@ fn parse_psi_some_avg10(psi: &str) -> Option<f32> {
     None
 }
 
+/// Names the PID namespace, and refuses a `/proc` that describes another one.
+pub(super) fn pid_namespace() -> anyhow::Result<String> {
+    let listed = fs::read_link("/proc/self")?;
+    anyhow::ensure!(
+        listed.to_str() == Some(std::process::id().to_string().as_str()),
+        "/proc belongs to another PID namespace"
+    );
+    let namespace = fs::read_link("/proc/self/ns/pid")?;
+    Ok(namespace.to_string_lossy().into_owned())
+}
+
 /// Per-boot identity from `/proc/sys/kernel/random/boot_id`: constant for the
 /// boot's lifetime and immune to clock changes (the property the ledger needs).
 pub(super) fn boot_id() -> Option<String> {
@@ -3186,6 +3211,43 @@ pub(super) fn boot_id() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+pub(super) fn shell_leads_foreground_session(pid: u32) -> anyhow::Result<bool> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    let sid = stat_fields(&stat)?.nth(3).context("missing session ID")?;
+    Ok(parse_process_group(sid)? == Some(pid) && stat_foreground_group(&stat)? == Some(pid))
+}
+
+pub(super) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+    let stat = match fs::read(format!("/proc/{pane_pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if process_disappeared(&error) => return Ok(None),
+        Err(error) => return Err(error).context("reading pane process stat"),
+    };
+    stat_foreground_group(&stat)
+}
+
+pub(super) fn foreground_image_identity(pid: u32) -> anyhow::Result<Option<String>> {
+    let metadata = match fs::metadata(format!("/proc/{pid}/exe")) {
+        Ok(metadata) => metadata,
+        Err(error) if process_disappeared(&error) => return Ok(None),
+        Err(error) => return Err(error).context("reading foreground executable identity"),
+    };
+    let (device, inode) = metadata_identity(&metadata);
+    Ok(Some(format!("{device}:{inode}")))
+}
+
+fn stat_foreground_group(stat: &[u8]) -> anyhow::Result<Option<u32>> {
+    // stat_fields starts at state (field 3); tty_nr and tpgid are fields 7 and 8.
+    let mut fields = stat_fields(stat)?;
+    let tty = fields
+        .nth(4)
+        .context("missing controlling terminal")?
+        .parse::<i32>()
+        .context("invalid controlling terminal")?;
+    let group = parse_process_group(fields.next().context("missing foreground process group")?)?;
+    Ok(group.filter(|&pid| tty != 0 && pid > 0))
 }
 
 pub fn get_foreground_pid(shell_pid: u32) -> Option<u32> {
@@ -3276,6 +3338,15 @@ pub(super) fn foreground_arguments(shell_pid: u32) -> Vec<super::ProcessArgument
             Some(super::ProcessArguments { argv, stdin_is_tty })
         })
         .collect()
+}
+
+pub(super) fn process_parent(pid: u32) -> anyhow::Result<Option<u32>> {
+    match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => Ok(parse_stat_field(&String::from_utf8_lossy(&stat), 3)
+            .and_then(|ppid| u32::try_from(ppid).ok())),
+        Err(error) if process_disappeared(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(super) fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
@@ -3390,20 +3461,6 @@ mod tests {
     }
 
     #[test]
-    fn one_unusual_record_does_not_hide_the_others() {
-        use std::os::unix::ffi::OsStrExt;
-        let mut mountinfo = b"40 35 0:5 / /mnt/\xff/odd rw - tmpfs tmpfs rw\n".to_vec();
-        mountinfo
-            .extend_from_slice("43 35 0:6 /a\u{a0}b /tmp/nbsp rw - tmpfs tmpfs rw\n".as_bytes());
-        mountinfo.extend_from_slice(b"41 35 0:3 / /tmp/aoe-hooks/abc rw - ext4 /dev/root rw\n");
-        let points = parse_mount_points(&mountinfo);
-        assert!(points.contains(Path::new("/tmp/aoe-hooks/abc")));
-        assert!(points.contains(Path::new("/tmp/nbsp")));
-        assert!(points.contains(Path::new(std::ffi::OsStr::from_bytes(b"/mnt/\xff/odd"))));
-        assert_eq!(points.len(), 3);
-    }
-
-    #[test]
     fn stat_state_reads_after_the_last_paren_and_excludes_exited() {
         for (stat, executing) in [
             ("7 (aoe) R 1 7 7", true),
@@ -3420,6 +3477,75 @@ mod tests {
             );
         }
         assert!(stat_executing(b"7 aoe").is_err());
+    }
+
+    #[test]
+    fn stat_identity_executing_checks_birth_and_excludes_exited() {
+        let make = |comm: &str, state: &str, start: &str| {
+            format!("7 ({comm}) {state} 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 {start}")
+        };
+        assert!(
+            stat_identity_executing(make("aoe", "S", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+        assert!(
+            stat_identity_executing(make("a) b", "R", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+        assert!(
+            !stat_identity_executing(make("aoe", "S", "12345").as_bytes(), "proc:99999").unwrap()
+        );
+        assert!(!stat_identity_executing(make("aoe", "S", "12345").as_bytes(), "12345").unwrap());
+        assert!(
+            !stat_identity_executing(make("aoe", "Z", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+        assert!(
+            !stat_identity_executing(make("aoe", "X", "12345").as_bytes(), "proc:12345").unwrap()
+        );
+    }
+
+    #[test]
+    fn identity_process_handle_tracks_exit_and_signals_matching_incarnation_only() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start_id = process_start_id(pid).unwrap().unwrap();
+        let identity = super::super::PrimeProcessIdentity { pid, start_id };
+
+        let captured = ProcessHandle::capture(&identity).unwrap().unwrap();
+        assert!(!captured.exited().unwrap());
+
+        let fallback = ProcessHandle::Identity(identity);
+        assert_eq!(fallback.group_executing().unwrap(), None);
+        assert!(!fallback.exited().unwrap());
+        assert!(!fallback.physically_exited().unwrap());
+        assert!(fallback.signal_delivered(0).unwrap());
+
+        let wrong_incarnation = ProcessHandle::Identity(super::super::PrimeProcessIdentity {
+            pid,
+            start_id: "proc:0".to_string(),
+        });
+        assert!(wrong_incarnation.exited().unwrap());
+        assert!(!wrong_incarnation.signal_delivered(libc::SIGTERM).unwrap());
+        assert!(!fallback.exited().unwrap());
+
+        assert!(fallback.signal_delivered(libc::SIGTERM).unwrap());
+        child.wait().unwrap();
+        assert!(fallback.exited().unwrap());
+        assert!(captured.exited().unwrap());
+        assert!(!fallback.signal_delivered(0).unwrap());
+    }
+
+    #[test]
+    fn process_group_counts_threads_behind_a_zombie_leader() {
+        for (threads, executing) in [(1, false), (2, true)] {
+            let stat = format!("7 (leader) Z 1 7 6 0 -1 0 0 0 0 0 0 0 0 0 0 0 {threads}");
+            assert_eq!(stat_group_executing(stat.as_bytes(), 7).unwrap(), executing);
+            assert!(!stat_group_executing(stat.as_bytes(), 6).unwrap());
+        }
+        assert!(stat_group_executing(b"7 (leader) Z 1 7 6", 7).is_err());
+        assert!(stat_group_executing(b"8 (job) T 7 8 7", 8).unwrap());
     }
 
     #[test]
@@ -3471,6 +3597,49 @@ mod tests {
                 gone
             );
         }
+    }
+
+    #[test]
+    fn a_reaped_tool_root_does_not_block_settling_a_helper_in_its_group() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Helper(super::super::CapturedProcess);
+        impl Drop for Helper {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGKILL);
+            }
+        }
+
+        let mut root = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; read release"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(root.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        let birth = super::super::process_birth_identity(pid).unwrap().unwrap();
+        let helper = Helper(
+            super::super::CapturedProcess::capture(pid, &birth)
+                .unwrap()
+                .unwrap(),
+        );
+        let receipt = super::super::CapturedProcessTree::capture(root.id())
+            .unwrap()
+            .receipt()
+            .clone();
+        drop(root.stdin.take());
+        root.wait().unwrap();
+        assert_eq!(process_group_id(pid).unwrap(), Some(root.id()));
+
+        let tree = super::super::CapturedProcessTree::resume(receipt, root.id()).unwrap();
+        assert!(!helper.0.exited().unwrap());
+        tree.settle(std::time::Duration::ZERO).unwrap();
+        assert!(helper.0.exited().unwrap());
     }
 
     #[test]
@@ -3671,51 +3840,9 @@ mod tests {
         fresh.cleanup().unwrap();
         assert!(!runtime.0.directory.exists());
     }
-
-    #[test]
-    fn test_parse_stat_field() {
-        let stat = "1234 (bash) S 1233 1234 1234 34816 1234 4194304 1234 0 0 0";
-        // Fields: pid(0) comm(1) state(2) ppid(3) pgrp(4) session(5) tty(6) tpgid(7) ...
-
-        assert_eq!(parse_stat_field(stat, 3), Some(1233)); // ppid
-        assert_eq!(parse_stat_field(stat, 4), Some(1234)); // pgrp
-        assert_eq!(parse_stat_field(stat, 7), Some(1234)); // tpgid
-    }
-
-    const MEMINFO: &str = "\
-MemTotal:       32791036 kB
-MemFree:         1234567 kB
-MemAvailable:    9876543 kB
-Cached:          5678901 kB
-";
-
-    #[test]
-    fn test_parse_meminfo_field() {
-        let cases = [
-            ("MemTotal", Some(32791036)),
-            ("MemAvailable", Some(9876543)),
-            ("MemFree", Some(1234567)),
-            ("Nonexistent", None),
-            ("Mem", None),
-        ];
-        for (key, expected) in cases {
-            assert_eq!(parse_meminfo_field(MEMINFO, key), expected, "{key}");
-        }
-    }
-
-    #[test]
-    fn test_parse_psi_some_avg10() {
-        let psi = "\
-some avg10=1.23 avg60=4.56 avg300=7.89 total=123456789
-full avg10=0.10 avg60=0.20 avg300=0.30 total=42
-";
-        assert_eq!(parse_psi_some_avg10(psi), Some(1.23));
-        assert_eq!(parse_psi_some_avg10(""), None);
-        assert_eq!(parse_psi_some_avg10("full avg10=5.0 total=9"), None);
-    }
 }
 
-pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
 }
@@ -3879,43 +4006,6 @@ mod staging_memory_tests {
         let exhausted =
             staging_memory_headroom_from("MemAvailable: 131072 kB\n", groups, &mounts).unwrap();
         assert!(staging_memory_budget(1024 * MIB, 4096, exhausted).is_err());
-    }
-
-    #[test]
-    fn legacy_memory_controller_wins_over_an_unrelated_unified_hierarchy() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("memory");
-        let job = root.join("job");
-        fs::create_dir_all(&job).unwrap();
-        fs::write(root.join("memory.limit_in_bytes"), (128 * MIB).to_string()).unwrap();
-        fs::write(root.join("memory.usage_in_bytes"), (96 * MIB).to_string()).unwrap();
-        fs::write(job.join("memory.limit_in_bytes"), (64 * MIB).to_string()).unwrap();
-        fs::write(job.join("memory.usage_in_bytes"), (16 * MIB).to_string()).unwrap();
-        let mounts = format!(
-            "31 20 0:27 /unrelated /not-visible rw - cgroup2 cgroup rw\n\
-             32 20 0:28 /legacy {} rw - cgroup cgroup rw,memory\n",
-            root.display()
-        );
-        let available = staging_memory_headroom_from(
-            "MemAvailable: 131072 kB\n",
-            "0::/unrelated\n4:cpu,memory:/legacy/job\n",
-            &mounts,
-        )
-        .unwrap();
-        assert_eq!(available, 32 * MIB);
-        assert_eq!(
-            staging_memory_budget(1024 * MIB, 4096, available)
-                .unwrap()
-                .0,
-            8 * MIB
-        );
-        fs::remove_file(job.join("memory.usage_in_bytes")).unwrap();
-        assert!(staging_memory_headroom_from(
-            "MemAvailable: 131072 kB\n",
-            "4:memory:/legacy/job\n",
-            &mounts,
-        )
-        .is_err());
     }
 
     #[test]

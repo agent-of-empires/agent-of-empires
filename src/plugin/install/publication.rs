@@ -29,7 +29,7 @@ pub(super) struct Identity {
 }
 
 impl Identity {
-    pub(super) fn capture(fd: BorrowedFd<'_>) -> Result<Self> {
+    pub fn capture(fd: BorrowedFd<'_>) -> Result<Self> {
         let metadata = std::fs::File::from(fd.try_clone_to_owned()?).metadata()?;
         ensure!(
             metadata.is_dir() && metadata.uid() == nix::unistd::geteuid().as_raw(),

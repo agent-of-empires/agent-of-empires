@@ -1,5 +1,8 @@
 //! Retained native outcomes keep their request identity and native stop reason.
 
+#[path = "acp_runner_control.rs"]
+mod acp_runner_control;
+
 use std::future::Future;
 use std::time::Duration;
 
@@ -9,7 +12,7 @@ use tokio::sync::mpsc;
 use crate::acp::protocol::{AcpOriginalRequestResult, AcpPromptObservation};
 use crate::acp::state::Event;
 
-use super::managed::{with_managed, ManagedClient};
+use crate::server::managed::{with_managed, ManagedClient};
 
 async fn bounded<F: Future>(future: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(15), future)
@@ -17,7 +20,7 @@ async fn bounded<F: Future>(future: F) -> F::Output {
         .expect("managed cached-outcome operation completes before deadline")
 }
 
-fn assert_healthy(event: &Event) {
+pub(super) fn assert_healthy(event: &Event) {
     assert!(
         !matches!(
             event,
@@ -37,7 +40,7 @@ async fn stopped(client: &mut ManagedClient, expected: &str) {
                 .next_event()
                 .await
                 .expect("managed observer remains open");
-            if let Event::Stopped { reason } = &event {
+            if let Event::Stopped { reason, .. } = &event {
                 assert_eq!(reason, expected);
                 break;
             }
@@ -62,7 +65,7 @@ fn assert_native_stop(client: &ManagedClient, after: u64, request: &Value, expec
         1,
         "one terminal for the actual native response"
     );
-    assert!(matches!(stops[0].event.as_ref(), Event::Stopped { reason } if reason == expected));
+    assert!(matches!(stops[0].event.as_ref(), Event::Stopped { reason, .. } if reason == expected));
     let metadata = &stops[0].metadata;
     assert_eq!(metadata.native_prompt_id, request["id"].as_i64());
     assert!(metadata.native_origin.is_some());

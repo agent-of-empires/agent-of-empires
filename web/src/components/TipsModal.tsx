@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { TipDto } from "../lib/api";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY } from "../lib/surfaces";
 import { Dialog } from "./Dialog";
+import { useDialogFocus } from "./dialogHooks";
 
 interface Props {
   tips: TipDto[];
@@ -27,18 +28,7 @@ export function TipsModal({ tips, startIndex, enabled, onMarkSeen, onSetEnabled,
   const [index, setIndex] = useState(clampedStart);
   const closeRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    closeRef.current?.focus();
-  }, []);
-
-  // Esc closes, matching the other dashboard modals.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useDialogFocus(closeRef);
 
   // The initially shown tip is marked seen by the opener (App); navigation
   // marks the rest, so mark-on-view never runs from an effect.
@@ -99,7 +89,7 @@ export function TipsModal({ tips, startIndex, enabled, onMarkSeen, onSetEnabled,
           <p className="text-[15px] md:text-sm text-text-secondary">{current.body}</p>
         </>
       ) : (
-        <p className="text-[15px] md:text-sm text-text-dim">No tips right now. Check back after a new release.</p>
+        <p className="text-[15px] md:text-sm text-text-secondary">No tips right now. Check back after a new release.</p>
       )}
     </Dialog>
   );

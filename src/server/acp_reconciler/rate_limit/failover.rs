@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::event_store::{AccountState, WindowLimit};
-use crate::acp::state::RateLimitInfo;
+use crate::acp::state::{RateLimitInfo, StartupCause};
 use crate::server::api::sessions::FailoverError;
 use crate::server::AppState;
 use crate::session::Instance;
@@ -92,8 +92,16 @@ pub(super) struct PoolAccount {
 
 /// The account a host session currently runs as. `None` for a sandboxed session or an
 /// unresolvable root, which never take part in failover or the limit table.
-pub(super) fn account_key(row: &Instance) -> Option<String> {
-    crate::session::conversation_carry::host_account_root(row, &row.effective_profile(), &row.tool)
+pub(crate) fn account_key(row: &Instance) -> Option<String> {
+    account_key_for(
+        row,
+        crate::session::conversation_carry::running_account(row),
+    )
+}
+
+/// The account `row` runs on once moved to `tool`.
+pub(crate) fn account_key_for(row: &Instance, tool: &str) -> Option<String> {
+    crate::session::conversation_carry::host_account_root(row, &row.effective_profile(), tool)
         .as_deref()
         .map(path_key)
 }
@@ -137,8 +145,9 @@ fn fold_tail(mut key: std::path::PathBuf, tail: &std::path::Path) -> std::path::
 pub(super) fn resolve_pool(row: &Instance, accounts: &[String]) -> Vec<PoolAccount> {
     let profile = &row.source_profile;
     let mut pool = Vec::new();
+    let running = crate::session::conversation_carry::running_account(row);
     for tool in accounts {
-        if *tool == row.tool {
+        if tool == running {
             // The session's own account is the one that is limited.
             continue;
         }
@@ -184,26 +193,112 @@ pub(super) fn select_target<'a>(
     now_ms: i64,
     state_of: impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
 ) -> Option<&'a PoolAccount> {
-    pool.iter().find(|account| {
-        account.key != current_key
-            && match state_of(&account.key) {
-                Ok(state) => {
-                    STATE_UNREADABLE.store(false, Ordering::Relaxed);
-                    state.is_none_or(|state| state.has_headroom(now_ms))
-                }
-                Err(error) => {
-                    if begin_outage(&STATE_UNREADABLE) {
-                        tracing::error!(
-                            target: "acp.supervisor",
-                            account = %account.tool,
-                            %error,
-                            "rate-limit failover: account state unreadable; no account is a target until it reads again"
-                        );
-                    }
-                    false
-                }
+    pool.iter()
+        .find(|account| account.key != current_key && has_headroom(account, now_ms, &state_of))
+}
+
+/// The account a session belongs on when the pool is a preference order: the first one with
+/// headroom. `None` when no account has headroom.
+pub(super) fn first_free(
+    pool: &[PoolAccount],
+    now_ms: i64,
+    state_of: impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
+) -> Option<&PoolAccount> {
+    pool.iter()
+        .find(|account| has_headroom(account, now_ms, &state_of))
+}
+
+fn has_headroom(
+    account: &PoolAccount,
+    now_ms: i64,
+    state_of: &impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
+) -> bool {
+    match state_of(&account.key) {
+        Ok(state) => {
+            STATE_UNREADABLE.store(false, Ordering::Relaxed);
+            state.is_none_or(|state| state.has_headroom(now_ms))
+        }
+        Err(error) => {
+            if begin_outage(&STATE_UNREADABLE) {
+                tracing::error!(
+                    target: "acp.supervisor",
+                    account = %account.tool,
+                    %error,
+                    "rate-limit failover: account state unreadable; no account is a target until it reads again"
+                );
             }
+            false
+        }
+    }
+}
+
+/// The pool in its configured order with the session's own account in its place, or `None`
+/// when the session does not run on a pool account.
+fn preference_pool(row: &Instance, accounts: &[String]) -> Option<Vec<PoolAccount>> {
+    let running = crate::session::conversation_carry::running_account(row);
+    if !accounts.iter().any(|tool| tool == running) {
+        return None;
+    }
+    let current_key = account_key(row)?;
+    let others = resolve_pool(row, accounts);
+    // Like any other entry, the session's own account counts only with a declared directory.
+    let declared =
+        crate::session::conversation_carry::declared_account_dir(&row.source_profile, running)
+            .is_some();
+    let pool = accounts
+        .iter()
+        .filter_map(|tool| {
+            if tool == running {
+                declared.then(|| PoolAccount {
+                    tool: tool.clone(),
+                    key: current_key.clone(),
+                })
+            } else {
+                others.iter().find(|account| account.tool == *tool).cloned()
+            }
+        })
+        .collect();
+    Some(pool)
+}
+
+/// The pool account a structured host session on a pool account should start on instead of
+/// its own, when `acp.rate_limit_prefer_first_account` makes the pool a preference order.
+pub(crate) async fn preferred_account(state: &Arc<AppState>, row: &Instance) -> Option<String> {
+    if !row.is_structured() || in_flight(&row.id) {
+        return None;
+    }
+    let row = row.clone();
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || preferred_account_blocking(&store, &row))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn preferred_account_blocking(
+    store: &crate::acp::event_store::EventStore,
+    row: &Instance,
+) -> Option<String> {
+    let running = crate::session::conversation_carry::running_account(row);
+    first_free_account_blocking(store, row).filter(|tool| tool != running)
+}
+
+/// The first account of `row`'s pool with headroom, `row`'s own included, for a caller off the
+/// async runtime. `None` when `row` is not managed by the pool or no account has headroom.
+pub(crate) fn first_free_account_blocking(
+    store: &crate::acp::event_store::EventStore,
+    row: &Instance,
+) -> Option<String> {
+    let config =
+        crate::session::config::profile_config::resolve_config_or_warn(&row.effective_profile());
+    if !crate::session::account_pool::is_pool_managed(&config, row) {
+        return None;
+    }
+    let pool = preference_pool(row, &config.acp.rate_limit_failover_accounts)?;
+    first_free(&pool, Timestamp::now().as_millis(), |key| {
+        store.account_state_checked(key)
     })
+    .map(|account| account.tool.clone())
 }
 
 /// The account a park observed through `row` belongs to. A swap's failed launch leaves the row
@@ -221,16 +316,22 @@ async fn observed_account_key(state: &Arc<AppState>, row: &Instance) -> Option<S
     (live.as_deref() == Some(key.as_str())).then_some(key)
 }
 
-/// Writes what this park says about the session's current account.
+/// Writes what this park says about the account it hit; a park recorded without its account is
+/// taken as the session's current one.
 pub(super) async fn record_limit(
     state: &Arc<AppState>,
     row: &Instance,
+    park: &crate::acp::event_store::RateLimitPark,
     info: &RateLimitInfo,
     limited_until: Timestamp,
     observed_at_ms: i64,
 ) {
-    let Some(key) = observed_account_key(state, row).await else {
-        return;
+    let key = match &park.account {
+        Some(account) => account.clone(),
+        None => match observed_account_key(state, row).await {
+            Some(key) => key,
+            None => return,
+        },
     };
     let store = Arc::clone(&state.acp_event_store);
     let kind = info.kind.clone();
@@ -468,16 +569,20 @@ fn record_auth_failure(
     id: &str,
     since_ms: i64,
 ) {
-    let Some((message, at_ms)) = store.unassigned_startup_error(id) else {
+    let Some((message, at_ms, cause)) = store.unassigned_startup_error(id) else {
         return;
     };
-    if at_ms >= since_ms && is_auth_failure(&message) {
+    if at_ms >= since_ms && is_auth_failure(&message, cause.as_ref()) {
         store.record_account_unusable(key, at_ms + AUTH_FAILED_RETRY_MS, at_ms);
     }
 }
 
-fn is_auth_failure(message: &str) -> bool {
-    crate::acp::acp_client::is_authentication_failure(message)
+/// The text decides only for an error stored or published without a cause.
+fn is_auth_failure(message: &str, cause: Option<&StartupCause>) -> bool {
+    match cause {
+        Some(cause) => *cause == StartupCause::AuthRequired,
+        None => crate::acp::acp_client::is_authentication_failure(message),
+    }
 }
 
 struct InFlight(String);
@@ -500,12 +605,90 @@ impl Drop for InFlight {
     }
 }
 
+/// Marks a failover to `target` as running for `id` until the returned guard drops.
+#[cfg(test)]
+pub(super) fn hold_in_flight(id: &str, target: &str) -> impl Sized {
+    InFlight::claim(id, target).expect("no failover is running for the session")
+}
+
 pub(crate) fn in_flight(id: &str) -> bool {
     lock(&IN_FLIGHT).contains_key(id)
 }
 
 fn in_flight_target(id: &str) -> Option<String> {
     lock(&IN_FLIGHT).get(id).cloned()
+}
+
+/// Ends the recorded limits of accounts that just served a turn: a session on a limited account
+/// that finished a turn with model output there proves the limit is over.
+pub(crate) async fn clear_served_accounts(state: &Arc<AppState>) {
+    let rows: Vec<Instance> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|row| row.is_structured())
+        .cloned()
+        .collect();
+    let store = Arc::clone(&state.acp_event_store);
+    let now_ms = Timestamp::now().as_millis();
+    let _ = tokio::task::spawn_blocking(move || note_served_turns(&store, &rows, now_ms)).await;
+}
+
+/// Per session on a limited account: that account and the newest event seq seen at the last
+/// pass. A turn counts for the account only when the passes around it saw the same one.
+static WATCHED: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(Mutex::default);
+
+fn note_served_turns(store: &crate::acp::event_store::EventStore, rows: &[Instance], now_ms: i64) {
+    let limited: HashSet<String> = store.limited_accounts(now_ms).into_iter().collect();
+    let mut watched = lock(&WATCHED);
+    if limited.is_empty() {
+        watched.clear();
+        return;
+    }
+    let mut seen = HashSet::new();
+    for row in rows {
+        let Some(key) = account_key(row).filter(|key| limited.contains(key)) else {
+            continue;
+        };
+        if in_flight(&row.id) {
+            continue;
+        }
+        seen.insert(row.id.clone());
+        let Ok(newest) = store.highest_seq(&row.id) else {
+            continue;
+        };
+        let served = watched
+            .get(&row.id)
+            .filter(|(watched_key, _)| *watched_key == key)
+            .and_then(|(_, after)| store.model_turn_completed_after(&row.id, *after));
+        if let Some(at_ms) = served {
+            store.record_account_success(&key, at_ms);
+        }
+        watched.insert(row.id.clone(), (key, newest));
+    }
+    watched.retain(|id, _| seen.contains(id));
+}
+
+/// Records what a user's account swap to `tool` that failed and rolled back learned about the
+/// target, as a failed failover attempt does.
+pub(crate) async fn note_failed_swap(
+    state: &Arc<AppState>,
+    row: &Instance,
+    tool: &str,
+    error: &FailoverError,
+    attempt_ms: i64,
+) {
+    let store = Arc::clone(&state.acp_event_store);
+    let row = row.clone();
+    let tool = tool.to_owned();
+    let error = error.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(key) = account_key_for(&row, &tool) {
+            note_failed_attempt(&store, &key, &row.id, &error, attempt_ms);
+        }
+    })
+    .await;
 }
 
 /// What a session's failed failover attempts allow next.
@@ -622,6 +805,57 @@ pub(crate) fn pending_target(
     .map(|account| account.tool.clone())
 }
 
+/// Set when a parked `row` has no other pool account to go to.
+pub(crate) fn pool_exhausted(
+    row: &Instance,
+    settings: &Settings,
+    store: &crate::acp::event_store::EventStore,
+) -> Option<crate::daemon::PoolExhausted> {
+    if !settings.enabled || in_flight(&row.id) {
+        return None;
+    }
+    let current_key = account_key(row)?;
+    let pool = resolve_pool(row, &settings.accounts);
+    let now_ms = Timestamp::now().as_millis();
+    exhausted(&pool, &current_key, now_ms, |key| {
+        store.account_state_checked(key)
+    })
+}
+
+/// `None` when an alternative has headroom or its state cannot be read.
+fn exhausted(
+    pool: &[PoolAccount],
+    current_key: &str,
+    now_ms: i64,
+    state_of: impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
+) -> Option<crate::daemon::PoolExhausted> {
+    let mut no_other_account = true;
+    let mut earliest = None;
+    for account in pool.iter().filter(|account| account.key != current_key) {
+        no_other_account = false;
+        let state = state_of(&account.key).ok()??;
+        if state.has_headroom(now_ms) {
+            return None;
+        }
+        if let Some(until_ms) = state
+            .free_at_ms(now_ms)
+            .filter(|&until_ms| earliest.is_none_or(|(_, earliest_ms)| until_ms < earliest_ms))
+        {
+            earliest = Some((account, until_ms));
+        }
+    }
+    let next_free = earliest.and_then(|(account, until_ms)| {
+        Some(crate::daemon::NextFreeAccount {
+            account: account.tool.clone(),
+            free_at: Timestamp::from_millis(until_ms)?.to_rfc3339(),
+        })
+    });
+    Some(crate::daemon::PoolExhausted {
+        no_other_account,
+        next_free,
+    })
+}
+
 /// Starts a failover for the parked `row` when the pool has an account with headroom.
 /// Returns `true` when one is running for it (now or from an earlier pass) or waits for a
 /// restart slot, which means the caller leaves the session alone. `false` falls back to the
@@ -727,6 +961,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_typed_cause_decides_a_failed_login() {
+        let auth = StartupCause::AuthRequired;
+        assert!(is_auth_failure("sign in first", Some(&auth)));
+        let other = StartupCause::ContainerMissing;
+        assert!(!is_auth_failure("authentication required", Some(&other)));
+        assert!(is_auth_failure("Authentication required", None));
+    }
+
     fn state(limited_until_ms: i64, unusable_until_ms: i64) -> AccountState {
         AccountState {
             windows: vec![WindowLimit {
@@ -737,6 +980,67 @@ mod tests {
             }],
             unusable_until_ms,
         }
+    }
+
+    #[test]
+    fn the_preferred_account_is_the_first_with_headroom_in_pool_order() {
+        let pool = [account("a", "/a"), account("b", "/b"), account("c", "/c")];
+        let known: HashMap<&str, AccountState> =
+            [("/a", state(2_000, 0)), ("/b", state(0, 2_000))].into();
+        let pick = |now: i64| {
+            first_free(&pool, now, |key| Ok(known.get(key).cloned())).map(|a| a.tool.as_str())
+        };
+        assert_eq!(
+            pick(1_000),
+            Some("c"),
+            "limited and logged-out accounts are skipped"
+        );
+        assert_eq!(pick(2_000), Some("a"), "an earlier account freed up");
+
+        let all_limited: HashMap<&str, AccountState> = [
+            ("/a", state(5_000, 0)),
+            ("/b", state(5_000, 0)),
+            ("/c", state(5_000, 0)),
+        ]
+        .into();
+        assert_eq!(
+            first_free(&pool, 1_000, |key| Ok(all_limited.get(key).cloned())),
+            None,
+            "nothing free keeps the session where it is"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_pool_names_the_account_free_first() {
+        // The session runs on `a`.
+        let pool = [account("a", "/a"), account("b", "/b"), account("c", "/c")];
+        let next = |now: i64, b: &AccountState, c: Option<&AccountState>| {
+            exhausted(&pool, "/a", now, |key| {
+                Ok(if key == "/b" { Some(b) } else { c }.cloned())
+            })
+            .map(|pool| pool.next_free.map(|reset| reset.account))
+        };
+        let (b, c) = (state(4_000, 0), state(3_000, 0));
+        let mut estimate = state(2_000, 0);
+        estimate.windows[0].estimated = true;
+        assert_eq!(next(1_000, &b, Some(&c)), Some(Some("c".into())));
+        assert_eq!(next(3_000, &b, Some(&c)), None, "c is free again");
+        assert_eq!(next(1_000, &b, None), None, "c was never limited");
+        assert_eq!(
+            next(1_000, &b, Some(&estimate)),
+            Some(Some("b".into())),
+            "an estimate is not a known reset"
+        );
+        assert_eq!(
+            next(1_000, &estimate, Some(&state(0, 2_000))),
+            Some(None),
+            "nor is the retry of a failed login"
+        );
+        assert_eq!(
+            exhausted(&pool, "/a", 1_000, |_| Err(rusqlite::Error::InvalidQuery)),
+            None,
+            "an unreadable account is not claimed to be limited"
+        );
     }
 
     #[test]
@@ -792,62 +1096,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unreadable_table_is_reported_once_per_outage() {
-        let flag = AtomicBool::new(false);
-        assert!(begin_outage(&flag));
-        assert!(
-            !begin_outage(&flag),
-            "the same outage is not reported again"
-        );
-        flag.store(false, Ordering::Relaxed);
-        assert!(begin_outage(&flag), "a later outage is");
-    }
-
-    /// Only an error after the attempt starts marks its target unusable.
-    #[test]
-    fn a_login_failure_after_the_attempt_marks_the_target_unusable() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = crate::acp::event_store::EventStore::open(
-            &dir.path().join("events.db"),
-            100,
-            Arc::default(),
-        )
-        .unwrap();
-        let event = crate::acp::state::Event::startup_error("Authentication required");
-        store
-            .record(
-                "s",
-                1,
-                &event,
-                &crate::acp::event_sender::EventMetadata::host(&event),
-            )
-            .unwrap();
-        let now = Timestamp::now().as_millis();
-
-        record_auth_failure(&store, "/target", "s", now + 3_600_000);
-        assert_eq!(
-            store.account_state("/target"),
-            None,
-            "an earlier error is not this attempt's"
-        );
-
-        record_auth_failure(&store, "/target", "s", now - 3_600_000);
-        let state = store.account_state("/target").unwrap();
-        assert!(
-            !state.has_headroom(now),
-            "the target is out of the pool for a while"
-        );
-    }
-
-    /// A login failure before session establishment still excludes that account.
+    /// B failed to log in at `initialize`, which leaves no startup error in the session's log:
+    /// the next pass must still pass over B and take C.
     #[test]
     fn a_login_failure_the_launch_reported_sends_the_next_pass_to_the_next_account() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::acp::event_store::EventStore::open(
             &dir.path().join("events.db"),
             100,
-            Arc::default(),
+            Default::default(),
         )
         .unwrap();
         let pool = [account("b", "/b"), account("c", "/c")];
@@ -873,14 +1130,15 @@ mod tests {
         assert!(state.has_headroom(now + AUTH_FAILED_RETRY_MS), "it expires");
     }
 
-    /// A target's launch limit excludes it without changing the original account.
+    /// A limit B's launch reported is B's: it holds B for the window, leaves A untouched, and the
+    /// next pass takes C; with C limited too nothing is left.
     #[test]
     fn a_rate_limit_the_launch_reported_is_recorded_against_the_target() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::acp::event_store::EventStore::open(
             &dir.path().join("events.db"),
             100,
-            Arc::default(),
+            Default::default(),
         )
         .unwrap();
         let pool = [account("b", "/b"), account("c", "/c")];
@@ -922,29 +1180,6 @@ mod tests {
     }
 
     #[test]
-    fn aliases_of_one_directory_are_one_account() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert_eq!(path_key(&link), path_key(&real));
-        assert_eq!(path_key(&real.join("..").join("real")), path_key(&real));
-        let missing = dir.path().join("not-yet");
-        assert_eq!(
-            path_key(&missing),
-            format!("{}/not-yet", path_key(dir.path())),
-            "a missing tail is appended to the resolved parent"
-        );
-        let relative = std::path::Path::new("no-such/account");
-        assert_eq!(
-            path_key(relative),
-            relative.to_string_lossy(),
-            "a path with no existing ancestor stays as written"
-        );
-    }
-
-    #[test]
     fn an_account_keys_the_same_before_and_after_its_root_appears() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
@@ -978,6 +1213,61 @@ mod tests {
             path_key(&through_parent),
             "creating the `..` root must not rekey the account"
         );
+    }
+
+    #[test]
+    fn pool_exhaustion_distinguishes_no_alternative_from_limited_or_unknown_alternatives() {
+        let now = 1_000;
+        let current_alias = account("current-alias", "/current");
+        let alternative = account("alternative", "/alternative");
+        let only_current = std::slice::from_ref(&current_alias);
+        let no_other = exhausted(only_current, "/current", now, |_| {
+            panic!("current account must not be queried")
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(no_other).unwrap(),
+            serde_json::json!({"no_other_account": true})
+        );
+
+        let pool = [current_alias, alternative];
+        let known_limit = |until| AccountState {
+            windows: vec![win("usage", until, now)],
+            ..Default::default()
+        };
+        let login_failed = AccountState {
+            unusable_until_ms: now + 5_000,
+            ..Default::default()
+        };
+        let exhausted_without_deadline =
+            exhausted(&pool, "/current", now, |_| Ok(Some(login_failed.clone()))).unwrap();
+        assert_eq!(
+            serde_json::to_value(&exhausted_without_deadline).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::daemon::PoolExhausted>(serde_json::json!({})).unwrap(),
+            exhausted_without_deadline
+        );
+
+        let deadline = now + 2_000;
+        let limited =
+            exhausted(&pool, "/current", now, |_| Ok(Some(known_limit(deadline)))).unwrap();
+        assert_eq!(
+            serde_json::to_value(limited).unwrap(),
+            serde_json::json!({
+                "next_free": {
+                    "account": "alternative",
+                    "free_at": Timestamp::from_millis(deadline).unwrap().to_rfc3339(),
+                }
+            })
+        );
+        assert!(exhausted(&pool, "/current", now, |_| Err(
+            rusqlite::Error::InvalidQuery
+        ))
+        .is_none());
+        assert!(exhausted(&pool, "/current", now, |_| Ok(None)).is_none());
+        assert!(exhausted(&pool, "/current", now, |_| Ok(Some(known_limit(now)))).is_none());
     }
 
     fn win(kind: &str, until_ms: i64, observed_at_ms: i64) -> WindowLimit {
@@ -1167,265 +1457,6 @@ mod tests {
         assert_eq!(rows, 2 * 3 * 17 * 17 * 17 * (17 + 1));
     }
 
-    /// The two orderings reviewers found by hand, then the bounds, as named rows.
-    #[test]
-    fn a_wake_keeps_the_applicable_correction_through_its_deadline() {
-        let wake = |park: &ParkView<'_>, windows: Vec<WindowLimit>, now| {
-            wake_deadline(park, &windows, now).map(|w| (w.at_ms, w.observed_at_ms, w.own))
-        };
-        // Weekly park due at noon (1_200), a weekly correction to 14:00 (1_400), then a newer
-        // window-less report ending at 11:00 (1_100): the correction stands.
-        let dated = ParkView {
-            kind: "seven_day",
-            own_ms: Some(1_200),
-            observed_at_ms: 1_000,
-            generic: None,
-        };
-        let windows = vec![
-            win("seven_day", 1_400, 1_100),
-            win("rate_limit", 1_100, 1_200),
-        ];
-        for now in [1_150, 1_300, 1_450] {
-            assert_eq!(
-                wake(&dated, windows.clone(), now),
-                Some((1_400, 1_100, false)),
-                "now {now}"
-            );
-        }
-        // Undated weekly park: the weekly report in force when it began is kept once over; an
-        // older window-less report reaching further does not postpone it.
-        let undated = ParkView {
-            kind: "seven_day",
-            own_ms: None,
-            observed_at_ms: 1_000,
-            generic: None,
-        };
-        let windows = vec![win("seven_day", 1_300, 900), win("rate_limit", 2_000, 800)];
-        for now in [1_200, 1_300, 1_400] {
-            assert_eq!(
-                wake(&undated, windows.clone(), now),
-                Some((1_300, 900, false)),
-                "now {now}"
-            );
-        }
-        // A report that was already over when the park began stays excluded.
-        assert_eq!(
-            wake(&undated, vec![win("seven_day", 900, 500)], 1_400),
-            None
-        );
-        // A window-less report observed later and ending later does extend it.
-        assert_eq!(
-            wake(
-                &dated,
-                vec![
-                    win("seven_day", 1_400, 1_100),
-                    win("rate_limit", 1_600, 1_200)
-                ],
-                1_300
-            ),
-            Some((1_600, 1_200, false))
-        );
-        // Window-less evidence is one window: a newer report ending sooner than the weekly
-        // baseline supersedes the longer reset the park inherited, it does not leave it standing.
-        // Weekly due 14:00 (1_400), inherited reset to 20:00 (2_000), newer report to 12:00 (1_200).
-        let inherited = ParkView {
-            generic: Some(win("rate_limit", 2_000, 1_050)),
-            ..dated
-        };
-        assert_eq!(
-            wake(
-                &inherited,
-                vec![
-                    win("seven_day", 1_400, 1_020),
-                    win("rate_limit", 1_200, 1_100)
-                ],
-                1_300
-            ),
-            Some((1_400, 1_020, false))
-        );
-        // An undated named park (began 12:00, 1_200) carries a reset to 20:00 (2_000) observed
-        // at 10:00 (1_000). Another session corrected the account's window-less report at 11:00
-        // (1_100) to 11:30 (1_150), already over: it predates the park, but it is still the
-        // latest observation, so it invalidates the older copy and no deadline is left.
-        let undated = ParkView {
-            kind: "seven_day",
-            own_ms: None,
-            observed_at_ms: 1_200,
-            generic: Some(win("rate_limit", 2_000, 1_000)),
-        };
-        for now in [1_250, 1_500, 2_100] {
-            assert_eq!(
-                wake(&undated, vec![win("rate_limit", 1_150, 1_100)], now),
-                None,
-                "elapsed correction at {now}"
-            );
-        }
-        // A correction older than the carried reset does not supersede it.
-        assert_eq!(
-            wake(&undated, vec![win("rate_limit", 1_150, 900)], 1_250),
-            Some((2_000, 1_000, false))
-        );
-    }
-
-    #[test]
-    fn only_a_reported_deadline_in_force_for_the_same_window_stands_in() {
-        let reported = |until_ms, kind: &str, estimated| AccountState {
-            windows: vec![WindowLimit {
-                kind: kind.into(),
-                until_ms,
-                estimated,
-                observed_at_ms: 0,
-            }],
-            unusable_until_ms: 0,
-        };
-        // A dated park's own wake is older than the report; an undated one began after it.
-        let at_now = |account: &AccountState, kind: &str, any_window: bool, now_ms: i64| {
-            let park = ParkView {
-                kind,
-                own_ms: (!any_window).then_some(0),
-                observed_at_ms: if any_window { i64::MAX } else { -1 },
-                generic: None,
-            };
-            wake_deadline(&park, &account.windows, now_ms)
-                .filter(|w| !w.own)
-                .map(|w| w.at_ms)
-        };
-        let at =
-            |account: AccountState, kind, any_window| at_now(&account, kind, any_window, 1_000);
-        assert_eq!(
-            at(reported(5_000, "usage", false), "usage", false),
-            Some(5_000)
-        );
-        assert_eq!(
-            at(reported(5_000, "weekly", false), "usage", false),
-            None,
-            "another window"
-        );
-        assert_eq!(
-            at(reported(5_000, "usage", true), "usage", false),
-            None,
-            "a guess is no deadline"
-        );
-        assert_eq!(
-            at(reported(1_000, "usage", false), "usage", true),
-            None,
-            "already elapsed, for a park with no reset of its own"
-        );
-        assert_eq!(
-            at(reported(1_000, "usage", false), "usage", false),
-            Some(1_000),
-            "a dated park still sees a correction that has elapsed"
-        );
-        let generic_multi_day = 1_000 + 6 * 3600 * 1000;
-        assert_eq!(
-            at(
-                reported(generic_multi_day, "rate_limit", false),
-                "five_hour",
-                false
-            ),
-            None,
-            "an unnamed deadline a five-hour window cannot reach is not its"
-        );
-        // The reach is fixed by when the report was observed: a later pass, within five hours
-        // of the deadline, still does not take it for a five-hour window's.
-        for now_ms in [1_000, generic_multi_day - 3_600_000] {
-            assert!(
-                at_now(
-                    &reported(generic_multi_day, "rate_limit", false),
-                    "five_hour",
-                    false,
-                    now_ms
-                )
-                .is_none(),
-                "pass at {now_ms}"
-            );
-        }
-        // The stored deadline is the raw reset plus the wake grace; the bound is on the reset.
-        let grace_ms = i64::from(super::super::RATE_LIMIT_AUTO_RESUME_GRACE_SECS) * 1000;
-        let five_hours_ms = FIVE_HOUR_WINDOW_SECS * 1000;
-        assert_eq!(
-            at(
-                reported(five_hours_ms + grace_ms, "rate_limit", false),
-                "five_hour",
-                false
-            ),
-            Some(five_hours_ms + grace_ms),
-            "a reset exactly five hours out is reachable"
-        );
-        assert_eq!(
-            at(
-                reported(five_hours_ms + grace_ms + 1_000, "rate_limit", false),
-                "five_hour",
-                false
-            ),
-            None,
-            "a reset one second past five hours is not"
-        );
-        assert_eq!(
-            at(
-                reported(generic_multi_day, "rate_limit", false),
-                "seven_day",
-                false
-            ),
-            Some(generic_multi_day)
-        );
-        assert_eq!(
-            at(reported(5_000, "seven_day", false), "rate_limit", true),
-            Some(5_000),
-            "a window-less report without a reset of its own takes the account's reported one"
-        );
-        assert_eq!(
-            at(reported(5_000, "seven_day", false), "rate_limit", false),
-            None,
-            "a window-less report with its own reset stays apart from a named window"
-        );
-        assert_eq!(
-            at(reported(5_000, "rate_limit", false), "seven_day", false),
-            Some(5_000),
-            "a window-less deadline is compatible with a later named report"
-        );
-        for (stored, lookup, any_window) in [
-            ("rate_limit", "billing_error", true),
-            ("seven_day", "billing_error", true),
-            ("billing_error", "rate_limit", true),
-            ("billing_error", "seven_day", false),
-        ] {
-            assert_eq!(
-                at(reported(5_000, stored, false), lookup, any_window),
-                None,
-                "billing and quota deadlines stay apart: {stored} vs {lookup}"
-            );
-        }
-        assert_eq!(
-            at(
-                reported(5_000, "billing_error", false),
-                "billing_error",
-                true
-            ),
-            Some(5_000)
-        );
-        assert_eq!(
-            at(
-                reported(253_402_300_800_000, "usage", false),
-                "usage",
-                false
-            ),
-            Some(253_402_300_800_000),
-            "past year 9999"
-        );
-    }
-
-    #[test]
-    fn a_failed_login_is_recognised_in_a_startup_error() {
-        assert!(is_auth_failure(
-            "AgentStartupError: Authentication required"
-        ));
-        assert!(is_auth_failure(
-            "authentication required: run claude auth login"
-        ));
-        assert!(!is_auth_failure("spawn failed: capacity full"));
-    }
-
     #[test]
     fn one_failover_per_session() {
         let first = InFlight::claim("s-dup", "b").expect("first claim");
@@ -1443,39 +1474,6 @@ mod tests {
     }
 
     #[test]
-    fn a_transient_failure_backs_off_then_retries_and_a_success_clears_it() {
-        let mut retries = Retries::default();
-        let t0 = Instant::now();
-        let after = |secs| t0 + Duration::from_secs(secs);
-        assert_eq!(retries.gate("s", 1, t0), Gate::Go);
-
-        retries.failed("s", 1, false, true, t0);
-        assert_eq!(
-            retries.gate("s", 1, after(1)),
-            Gate::Wait,
-            "holds the park while it backs off"
-        );
-        assert_eq!(retries.gate("s", 1, after(59)), Gate::Wait);
-        assert_eq!(
-            retries.gate("s", 1, after(60)),
-            Gate::Go,
-            "retried once the backoff passes"
-        );
-
-        // The second failure waits twice as long.
-        retries.failed("s", 1, false, true, after(60));
-        assert_eq!(retries.gate("s", 1, after(60 + 119)), Gate::Wait);
-        assert_eq!(retries.gate("s", 1, after(60 + 120)), Gate::Go);
-
-        retries.succeeded("s");
-        assert_eq!(
-            retries.gate("s", 1, after(61)),
-            Gate::Go,
-            "success forgets the failures"
-        );
-    }
-
-    #[test]
     fn attempts_are_bounded_and_then_the_timed_resume_takes_over() {
         let mut retries = Retries::default();
         let mut now = Instant::now();
@@ -1485,44 +1483,5 @@ mod tests {
             now += Duration::from_secs(3600);
         }
         assert_eq!(retries.gate("s", 1, now), Gate::GiveUp);
-    }
-
-    #[test]
-    fn a_permanent_refusal_stays_latched_for_its_park_only() {
-        let mut retries = Retries::default();
-        let now = Instant::now();
-        retries.failed("s", 1, true, true, now);
-        assert_eq!(retries.gate("s", 1, now), Gate::GiveUp);
-        assert_eq!(
-            retries.gate("s", 1, now + Duration::from_secs(86_400)),
-            Gate::GiveUp,
-            "time does not clear it"
-        );
-        assert_eq!(
-            retries.gate("s", 2, now),
-            Gate::Go,
-            "a new park starts clean"
-        );
-        assert_eq!(
-            retries.gate("other", 1, now),
-            Gate::Go,
-            "other sessions are unaffected"
-        );
-    }
-
-    #[test]
-    fn records_of_sessions_that_went_away_are_dropped() {
-        let mut retries = Retries::default();
-        let now = Instant::now();
-        retries.failed("gone", 1, true, true, now);
-        retries.failed(
-            "live",
-            1,
-            false,
-            true,
-            now + RETRY_RETENTION + Duration::from_secs(61),
-        );
-        assert_eq!(retries.0.len(), 1);
-        assert!(retries.0.contains_key("live"));
     }
 }

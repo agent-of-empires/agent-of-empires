@@ -13,15 +13,13 @@ interface KeyInfo {
   isComposing: boolean;
 }
 
-/** `send` routes Enter through our queue path, which the primitive blocks while
- *  a turn runs; `default` leaves the primitive's keymap alone. Touch-primary
- *  Enter is always a newline (`unstable_insertNewlineOnTouchEnter`). */
+/** Route Enter through our handler during a turn, a recalled edit, or an attachment-only send. Touch Enter inserts a newline. */
 export type EnterAction = "send" | "default";
 
-export function decideEnterAction(event: KeyInfo, ctx: { isMobile: boolean; turnActive: boolean }): EnterAction {
+export function decideEnterAction(event: KeyInfo, ctx: { isMobile: boolean; intercept: boolean }): EnterAction {
   if (event.key !== "Enter" || event.isComposing) return "default";
   if (event.shiftKey || event.ctrlKey || event.metaKey) return "default";
-  return !ctx.isMobile && ctx.turnActive ? "send" : "default";
+  return !ctx.isMobile && ctx.intercept ? "send" : "default";
 }
 
 export type ArrowRecallAction = "older" | "newer" | "default";
@@ -55,19 +53,20 @@ export function decideBeforeInputAction(
 /** iOS keyboard accessory bar height; on an installed PWA it floats over Send. */
 export const IOS_ACCESSORY_BAR_PX = 44;
 
-/** A sticky, solid box at the bottom edge, from which iOS 26 tints the home indicator area instead of blurring it. */
-const EDGE_BAR = "sticky bottom-0 border-t border-surface-800 bg-surface-900";
+/** A sticky, solid box at the bottom edge, from which iOS 26 tints the home indicator area instead of blurring it.
+ *  Its layer keeps the composer's menus over Jump to latest. */
+const EDGE_BAR = "sticky bottom-0 z-10 max-md:border-t max-md:border-surface-800 max-md:pt-3 bg-surface-900";
 
 export function composerWrapperLayout(opts: { keyboardOpen: boolean; accessoryBarPx?: number }): {
   className: string;
   style: React.CSSProperties | undefined;
 } {
   if (!opts.keyboardOpen) {
-    return { className: `${EDGE_BAR} px-4 pt-3 pb-3`, style: undefined };
+    return { className: `${EDGE_BAR} px-4 pb-3`, style: undefined };
   }
   const clearance = opts.accessoryBarPx ?? 0;
   return {
-    className: `${EDGE_BAR} px-4 pt-3 pb-0`,
+    className: `${EDGE_BAR} px-4 pb-0`,
     style: clearance > 0 ? { paddingBottom: clearance } : undefined,
   };
 }
@@ -89,10 +88,17 @@ export function fitTextareaFallback(el: HTMLTextAreaElement, supported = support
  *  patched one, the caret is set before dispatch because the primitive reads it in
  *  the same onChange, and the InputEvent carries the `inputType`/`data` the
  *  trigger popover keys off. */
-function writeComposerValue(ta: HTMLTextAreaElement, next: string, caret: number, inputType: string, data?: string) {
+function writeComposerValue(
+  ta: HTMLTextAreaElement,
+  next: string,
+  caret: number,
+  inputType: string,
+  data?: string,
+  focus = true,
+) {
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
   setter?.call(ta, next);
-  ta.focus();
+  if (focus) ta.focus();
   ta.setSelectionRange(caret, caret);
   ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType, ...(data === undefined ? {} : { data }) }));
 }
@@ -108,6 +114,14 @@ export function insertSlashCommand(ref: TextareaRef, item: Unstable_TriggerItem)
   const caret = ta.selectionStart ?? ta.value.length;
   const { text, cursor } = replaceSlashCommand(ta.value, caret, ta.selectionEnd ?? caret, item.id);
   writeComposerValue(ta, text, cursor, "insertText", `/${item.id}`);
+}
+
+/** Leaves the focus alone, so a phone's keyboard stays as it was. */
+export function writeDictatedText(ref: TextareaRef, text: string, caret: number) {
+  const ta = ref.current;
+  if (!ta) return;
+  writeComposerValue(ta, text, caret, "insertText", undefined, false);
+  ta.scrollTop = ta.scrollHeight;
 }
 
 export function insertNewlineAtCaret(ref: TextareaRef): void {

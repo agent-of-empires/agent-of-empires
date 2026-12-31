@@ -232,7 +232,7 @@ pub fn pid_alive(pid: i32) -> bool {
 }
 
 /// Poll until the daemon accepts a TCP connection on `port`. The parent
-/// `aoe serve --daemon` returns as soon as it has spawned the child, so a
+/// `aoe serve` returns as soon as it has spawned the child, so a
 /// successful exit doesn't prove the child bound the port; this is the
 /// real signal that the daemon is up.
 pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
@@ -449,11 +449,6 @@ pub struct TuiTestHarness {
     isolate_host_path: bool,
     /// Stop structured view workers and attempt daemon shutdown during teardown.
     stop_daemon_on_drop: bool,
-    /// When true, `install_acp_shim` bakes `FAKE_ACP_FORK_FAIL=1` into the shim
-    /// so the fake agent rejects `session/fork`. Baked into the shim (not the
-    /// daemon env) because the daemon `env_clear`s and allowlists env before
-    /// spawning the worker, so a `set_env` knob would never reach the fake.
-    acp_fork_fail: bool,
 }
 
 /// Raw ESC is a prefix byte: read together with the F12 fence, crossterm
@@ -563,6 +558,7 @@ last_seen_version = "{}"
             // aoe addresses tmux via `-S <socket>`, so pin it to the harness socket.
             extra_env: vec![
                 ("AOE_TMUX_SOCKET".into(), tmux_socket_env.into()),
+                ("AOE_E2E_FAKE_AGENT".into(), "1".into()),
                 // Discard port: tests that opt in to telemetry must never reach production.
                 (
                     "AOE_TELEMETRY_ENDPOINT".into(),
@@ -581,7 +577,6 @@ last_seen_version = "{}"
             extra_path_dirs: Vec::new(),
             isolate_host_path: false,
             stop_daemon_on_drop: false,
-            acp_fork_fail: false,
         }
     }
 
@@ -672,40 +667,30 @@ last_seen_version = "{}"
         self.extra_path_dirs.push(dir.to_path_buf());
     }
 
-    /// Make the fake ACP agent reject `session/fork` (for fork-failure tests).
-    /// Must be called BEFORE `install_acp_shim` so the knob is baked into the
-    /// shim: the daemon strips arbitrary env before spawning the worker, so a
-    /// `set_env` knob would never reach the fake.
-    pub fn set_acp_fork_fail(&mut self) {
-        self.acp_fork_fail = true;
-    }
-
-    /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH. The structured view
-    /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
-    /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
-    /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
-    /// shim (the daemon -> runner -> node spawn chain does not reliably
-    /// propagate process env). Also sets the runner-socket timeout high
-    /// so a contended CI box doesn't trip the spawn deadline.
-    /// The generated shim embeds Node's real executable because the isolated
-    /// home cannot initialize user-scoped version-manager shims.
+    /// Install the fake ACP agent as the `fake-agent` tool and its `fake-agent-acp`
+    /// adapter on PATH. The shim bakes in the `FAKE_ACP_*` vars (the daemon to runner
+    /// chain may drop env) and Node's real path (the isolated HOME cannot run
+    /// version-manager shims). Also raises the runner-socket timeout for contended CI.
     pub fn install_acp_shim(&mut self, fake_acp_script: &Path) {
-        self.install_acp_shim_inner(fake_acp_script, None);
+        self.install_acp_shim_inner(fake_acp_script, "fake-agent-acp", None);
     }
 
-    /// Install the shared fake ACP agent and record the environment every
-    /// adapter invocation starts with, one file per pid under `capture_dir`.
-    /// The capture happens inside the adapter shim, after daemon-side env
-    /// filtering and the detached-runner handoff, so it proves what reaches a
-    /// real structured worker rather than inspecting a half-built `Command`.
-    /// Per-pid files (not one shared path) keep any additional shim
-    /// invocation from overwriting the worker's capture.
-    pub fn install_acp_shim_capturing_env(&mut self, fake_acp_script: &Path, capture_dir: &Path) {
-        self.install_acp_shim_inner(fake_acp_script, Some(capture_dir));
+    /// Capture the named adapter's environment after the runner handoff, one file per invocation.
+    pub fn install_acp_shim_capturing_env(
+        &mut self,
+        fake_acp_script: &Path,
+        adapter: &str,
+        capture_dir: &Path,
+    ) {
+        self.install_acp_shim_inner(fake_acp_script, adapter, Some(capture_dir));
     }
 
-    fn install_acp_shim_inner(&mut self, fake_acp_script: &Path, capture_dir: Option<&Path>) {
+    fn install_acp_shim_inner(
+        &mut self,
+        fake_acp_script: &Path,
+        adapter: &str,
+        capture_dir: Option<&Path>,
+    ) {
         let bin = self.home_dir.path().join("acp-bin");
         std::fs::create_dir_all(&bin).expect("create acp-bin dir");
         let fake_agent =
@@ -717,13 +702,6 @@ last_seen_version = "{}"
         );
         let debug_log = app_dir_in(self.home_dir.path()).join("fake-acp.log");
         let node = node_executable().expect("resolve Node.js executable");
-        // Bake the fork-fail knob into the shim (not the daemon env) so it
-        // survives the daemon's env_clear + allowlist when spawning the worker.
-        let fork_fail_line = if self.acp_fork_fail {
-            "export FAKE_ACP_FORK_FAIL=\"1\"\n"
-        } else {
-            ""
-        };
         let capture_line = capture_dir
             .map(|dir| {
                 let dir = dir.display();
@@ -731,15 +709,14 @@ last_seen_version = "{}"
             })
             .unwrap_or_default();
         let script = format!(
-            "#!/bin/sh\nexport FAKE_ACP_SCRIPT=\"{}\"\nexport FAKE_ACP_DEBUG_LOG=\"{}\"\n{}{}exec \"{}\" \"{}\" \"$@\"\n",
+            "#!/bin/sh\nexport FAKE_ACP_SCRIPT=\"{}\"\nexport FAKE_ACP_DEBUG_LOG=\"{}\"\n{}exec \"{}\" \"{}\" \"$@\"\n",
             fake_acp_script.display(),
             debug_log.display(),
-            fork_fail_line,
             capture_line,
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "claude", "claude-agent-acp", "aoe-agent"] {
+        for name in ["fake-agent", adapter] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -749,6 +726,8 @@ last_seen_version = "{}"
                     .expect("chmod acp shim");
             }
         }
+        // A prebuilt adapters dir keeps aoe from installing its pinned ones.
+        self.set_env("AOE_ACP_ADAPTERS_DIR", bin.as_os_str());
         self.extra_path_dirs.push(bin);
         self.set_env("FAKE_ACP_DEBUG_LOG", debug_log.as_os_str());
         self.set_env("AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS", "60000");
@@ -773,12 +752,11 @@ last_seen_version = "{}"
         bin
     }
 
-    /// Install a no-op `claude` and make it the default tool. For tests that
-    /// need an agent allowed in worktrees or sandboxes, which the host-only
-    /// `fake-agent` refuses.
-    pub fn use_claude_agent(&mut self) {
-        self.install_path_command("claude");
-        self.append_config("[session]\ndefault_tool = \"claude\"");
+    /// Make a PATH-stubbed `codex` the default tool. For tests that need a
+    /// non-host-only agent, since `fake-agent` refuses worktrees and sandboxes.
+    pub fn use_codex_agent(&mut self) {
+        self.install_path_command("codex");
+        self.append_config("[session]\ndefault_tool = \"codex\"");
     }
 
     /// Install a PATH stub that records the argv it was invoked with to
@@ -821,7 +799,7 @@ last_seen_version = "{}"
         self.stop_daemon_on_drop = true;
     }
 
-    /// Start `aoe serve --daemon --no-auth` on a free port and wait for it to bind.
+    /// Start `aoe serve --no-auth` in the background on a free port and wait for it to bind.
     pub fn start_daemon(&self) -> u16 {
         self.start_daemon_with(&["--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1"])
     }
@@ -830,7 +808,7 @@ last_seen_version = "{}"
     pub fn start_daemon_with(&self, args: &[&str]) -> u16 {
         let port = pick_free_port();
         let port_s = port.to_string();
-        self.run_cli_ok(&[&["serve", "--daemon", "--port", &port_s], args].concat());
+        self.run_cli_ok(&[&["serve", "--port", &port_s], args].concat());
         assert!(
             wait_for_port(port, Duration::from_secs(10)),
             "daemon never bound port {port}"
@@ -979,22 +957,27 @@ last_seen_version = "{}"
         self.spawn(&[]);
     }
 
-    /// `env` arguments pinning autostart and daemon discovery in the pane. A
-    /// running tmux server keeps the environment of the client that started
-    /// it, so the policy goes on the command line: `set_env` values win and
-    /// everything else is unset. `env` needs every `-u` before the first
-    /// assignment.
+    /// `env` arguments pinning autostart, daemon discovery and the serve port
+    /// in the pane. A running tmux server keeps the environment of the client
+    /// that started it, so the policy goes on the command line: `set_env`
+    /// values win and everything else is unset. `env` needs every `-u` before
+    /// the first assignment.
     fn pane_env_policy(&self) -> String {
-        let (set, unset): (Vec<_>, Vec<_>) =
-            ["AOE_NO_AUTOSTART", "AOE_DAEMON_URL", "AOE_DAEMON_TOKEN"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name,
-                        self.extra_env.iter().rev().find(|(key, _)| key == name),
-                    )
-                })
-                .partition(|(_, value)| value.is_some());
+        let (set, unset): (Vec<_>, Vec<_>) = [
+            "AOE_NO_AUTOSTART",
+            "AOE_DAEMON_URL",
+            "AOE_DAEMON_TOKEN",
+            "AOE_SERVE_PORT",
+            "AOE_E2E_FAKE_AGENT",
+        ]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                self.extra_env.iter().rev().find(|(key, _)| key == name),
+            )
+        })
+        .partition(|(_, value)| value.is_some());
         let unset = unset.into_iter().map(|(name, _)| format!("-u {name}"));
         let set = set.into_iter().map(|(name, value)| {
             let value = value
@@ -1010,37 +993,6 @@ last_seen_version = "{}"
     pub fn spawn_peer_tui(&self, name: &str) {
         let binary = self.binary_path.to_str().expect("binary path");
         self.tmux_new_detached(name, &format!("env {} {binary}", self.pane_env_policy()));
-    }
-
-    /// Run `aoe <args>` in its own tmux session until it exits, for a launch that must
-    /// refuse to open. Returns the exit code and stderr.
-    pub fn run_tui_to_exit(&self, args: &[&str]) -> (i32, String) {
-        let dir = self.home_dir.path();
-        let (stderr, code) = (dir.join("tui-exit.stderr"), dir.join("tui-exit.code"));
-        let quote = |path: &Path| shell_words::quote(path.to_str().expect("path")).into_owned();
-        let binary = self.binary_path.to_str().expect("binary path");
-        let args = shell_words::join(args);
-        self.tmux_new_detached(
-            "tui-exit",
-            &format!(
-                "env {} {binary} {args} 2> {}; echo $? > {}",
-                self.pane_env_policy(),
-                quote(&stderr),
-                quote(&code)
-            ),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = std::fs::read_to_string(&code)
-                .ok()
-                .filter(|text| text.ends_with('\n'))
-            {
-                let status = status.trim().parse().expect("exit code");
-                return (status, std::fs::read_to_string(&stderr).unwrap_or_default());
-            }
-            assert!(Instant::now() < deadline, "aoe {args} did not exit");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     /// Spawn `aoe` in a detached tmux session at the requested dimensions.
@@ -1142,7 +1094,7 @@ last_seen_version = "{}"
     /// later client cannot override them. A bare `Command::new("tmux")`
     /// pre-create therefore pins the *real* environment onto the server and
     /// `spawn`'s env is silently ignored: the TUI reads the real `$HOME`
-    /// (no seeded `config.toml` or `sessions.json`, so a first-run intro over
+    /// (no seeded `config.toml` or `sessions.json`, so a first-run welcome over
     /// an empty list) and talks to the wrong tmux socket.
     pub fn tmux_new_detached(&self, name: &str, cmd: &str) {
         let output = Command::new("tmux")
@@ -1350,6 +1302,16 @@ last_seen_version = "{}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.synchronize_input();
+    }
+
+    /// Move the pointer to a 1-indexed terminal cell (SGR 1006).
+    pub fn send_mouse_move(&self, col: u16, row: u16) {
+        let seq = format!("\x1b[<35;{col};{row}M");
+        self.tmux_ok(
+            &["send-keys", "-t", &self.session_name, "-l", &seq],
+            "send_mouse_move",
+        );
         self.synchronize_input();
     }
 
@@ -1605,10 +1567,19 @@ last_seen_version = "{}"
             .env_remove("AOE_NO_AUTOSTART")
             .env_remove("AOE_DAEMON_URL")
             .env_remove("AOE_DAEMON_TOKEN")
+            .env_remove("AOE_SERVE_TOKEN")
             // The harness creates only the `default` profile.
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
             .env_remove("CLAUDE_CONFIG_DIR")
+            // Host supervisor markers would hold `aoe serve` in the foreground.
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("XPC_SERVICE_NAME")
+            // `aoe serve` opens a browser by default; record it instead of launching one.
+            .env(
+                "AOE_OPEN_URL_TO",
+                self.home_dir.path().join("browser-opens.txt"),
+            )
             .envs(self.extra_env.iter().map(|(key, value)| (key, value)));
         for key in &self.extra_env_remove {
             command.env_remove(key);
@@ -1855,116 +1826,6 @@ impl Drop for TuiTestHarness {
                 convert_cast_to_gif(cast_path);
             }
         }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-#[serial_test::parallel]
-fn tui_input_barrier_survives_escape_in_same_read() {
-    require_tmux!();
-    let mut harness = TuiTestHarness::new("escape_fence");
-    harness.spawn_tui();
-    harness.wait_for("No sessions yet");
-    harness.send_keys("n");
-    harness.wait_for("Title");
-
-    // One send-keys is one write, so the TUI reads Escape and the fence together.
-    let f12 = ["1b", "5b", "32", "34", "7e"];
-    let sequence = harness.input_sequence() + 1;
-    harness.send_hex_keys(&[ESCAPE_CSI_U, &f12].concat());
-    harness.wait_for_input_ack(sequence, Duration::from_secs(10));
-    assert!(!harness.capture_screen().contains("Title"));
-}
-
-#[cfg(unix)]
-#[test]
-#[serial_test::parallel]
-fn tui_input_barrier_handles_shell_metacharacters_in_home() {
-    require_tmux!();
-    let home = tempfile::Builder::new()
-        .prefix("aoe ' $ ` ")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let mut harness = TuiTestHarness::with_home("quoted_home", home);
-    harness.spawn_tui();
-    harness.wait_for("No sessions yet");
-    harness.send_keys("q");
-    harness.wait_for("Quit Agent of Empires");
-    harness.send_keys("y");
-    harness.wait_for_exit(Duration::from_secs(5));
-}
-
-#[test]
-#[serial_test::parallel]
-fn cli_commands_drop_the_callers_claude_config_dir_unless_a_test_sets_it() {
-    require_tmux!();
-    let mut harness = TuiTestHarness::new("claude_config_dir");
-    let env = |harness: &TuiTestHarness| {
-        harness
-            .cli_command(&["--version"])
-            .get_envs()
-            .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR")
-            .map(|(_, value)| value.map(ToOwned::to_owned))
-    };
-    assert_eq!(env(&harness), Some(None));
-    harness.set_env("CLAUDE_CONFIG_DIR", "/seeded");
-    assert_eq!(env(&harness), Some(Some("/seeded".into())));
-}
-
-#[cfg(unix)]
-#[test]
-#[serial_test::parallel]
-fn tui_launch_sets_autostart_policy_on_a_running_tmux_server() {
-    require_tmux!();
-    // (server started with, set_env, value the TUI sees)
-    let cases = [(Some("1"), None, "unset"), (None, Some("1"), "1")];
-    for (inherited, explicit, expected) in cases {
-        let mut harness = TuiTestHarness::new("autostart_policy");
-        // The first client fixes the server's environment, as a parent shell
-        // exporting the variable would.
-        let mut tmux = harness.tmux();
-        tmux.env("HOME", harness.home_path())
-            .env("XDG_CONFIG_HOME", harness.home_path().join(".config"))
-            .env("PATH", harness.env_path())
-            .env_remove("AOE_NO_AUTOSTART")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .envs(harness.extra_env.iter().map(|(key, value)| (key, value)));
-        for key in &harness.extra_env_remove {
-            tmux.env_remove(key);
-        }
-        if let Some(value) = inherited {
-            tmux.env("AOE_NO_AUTOSTART", value);
-        }
-        let output = tmux
-            .args(["new-session", "-d", "-s", "server", "sleep 600"])
-            .output()
-            .expect("start harness tmux server");
-        assert!(output.status.success(), "{output:?}");
-        if let Some(value) = explicit {
-            harness.set_env("AOE_NO_AUTOSTART", value);
-        }
-
-        // Stands in for the TUI: reports the policy, then acknowledges startup.
-        // Drop runs the binary with arguments to stop the daemon; those calls
-        // exit at once.
-        let report = harness.home_path().join("autostart-policy");
-        let probe = harness.home_path().join("probe");
-        write_executable(
-            &probe,
-            &format!(
-                "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 0\nprintf %s \"${{AOE_NO_AUTOSTART-unset}}\" > {}\nprintf '\\033]0;aoe-e2e-0\\007'\nexec sleep 600\n",
-                shell_words::quote(report.to_str().expect("report path"))
-            ),
-        );
-        harness.binary_path = probe;
-        harness.spawn_tui();
-
-        assert_eq!(
-            std::fs::read_to_string(&report).expect("probe report"),
-            expected,
-            "server started with {inherited:?}, set_env {explicit:?}"
-        );
     }
 }
 

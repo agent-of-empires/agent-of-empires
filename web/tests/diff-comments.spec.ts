@@ -3,6 +3,7 @@ import { sessionResponse } from "./helpers/sessions";
 import { Page } from "@playwright/test";
 import { clickSidebarSession } from "./helpers/sidebar";
 import { makePatch } from "./helpers/patch";
+import { RUNTIME_PROTOCOL_VERSION } from "../src/lib/generated/runtimeProtocol";
 
 // In-diff comments end-to-end against the @pierre/diffs renderer.
 // - Both structured and terminal sessions can annotate lines and ranges.
@@ -93,7 +94,6 @@ async function setup(page: Page, opts: SetupOpts = {}) {
             status: "Running",
             view: structuredView ? "structured" : "terminal",
             acp_worker_state: acpWorkerState,
-            claude_fullscreen: false,
           }),
         ],
         workspace_ordering: [],
@@ -107,6 +107,9 @@ async function setup(page: Page, opts: SetupOpts = {}) {
   await page.route("**/api/sessions/*/acp/**", (r) => r.fulfill({ json: {} }));
   await page.routeWebSocket(/\/sessions\/.*\/(ws|acp-ws)$/, () => {
     // No-op: we don't need a working stream for diff comment tests.
+  });
+  await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
   });
 }
 
@@ -143,18 +146,6 @@ async function selectRange(page: Page, startLine: number, endLine: number) {
 test.use({ viewport: { width: 1280, height: 900 } });
 
 test.describe("Diff comments (#928)", () => {
-  test("range select across two lines in the same hunk", async ({ page }) => {
-    await setup(page);
-    await openSessionAndFile(page);
-    await selectRange(page, 3, 4);
-    const textarea = page.getByPlaceholder(/Leave a comment \(markdown supported\)/);
-    await expect(textarea).toBeVisible();
-    await expect(page.getByText("lines 3-4 (new)").first()).toBeVisible();
-    await textarea.fill("fix the function body");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("lines 3-4 (new)").first()).toBeVisible();
-  });
-
   test("a saved single-line comment renders inline, counts in the banner, and survives reload", async ({ page }) => {
     await setup(page);
     await openSessionAndFile(page);

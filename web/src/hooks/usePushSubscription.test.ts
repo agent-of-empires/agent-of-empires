@@ -4,6 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setServerDown } from "../lib/connectionState";
+import { APP_ANSWER_MS } from "../lib/pushDevice";
 import { usePushSubscription, type PushState } from "./usePushSubscription";
 
 type Hook = ReturnType<typeof usePushSubscription>;
@@ -65,9 +66,10 @@ function installFetch(overrides: FetchOverrides = {}) {
   let unsubscribeIndex = 0;
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      calls.push(url);
+      const named = new Headers(init?.headers).get("X-Aoe-Push-Endpoint");
+      calls.push(named ? `${url} ${named}` : url);
       if (url.includes("/status")) {
         const responses = overrides.statusResponses;
         const response = typeof responses === "function" ? responses() : responses?.[statusIndex++];
@@ -201,22 +203,6 @@ describe("usePushSubscription initial refresh", () => {
     expect(called("/api/push/subscribe")).toBe(true);
   });
 
-  it.each<[string, FetchOverrides]>([
-    ["a non-OK response", { status: { ok: false, body: {} } }],
-    ["a network error", { statusError: new Error("status unavailable") }],
-  ])("keeps the local enabled state after %s during refresh", async (_label, overrides) => {
-    const { result } = await mountAndSettle();
-    expect(result.current.state).toEqual({ kind: "enabled" });
-    const health = result.current.health;
-
-    installFetch(overrides);
-    await act_(result, "refresh");
-
-    expect(result.current.state).toEqual({ kind: "enabled" });
-    expect(result.current.health).toBe(health);
-    expect(calls).toEqual(["/api/push/status?endpoint=https%3A%2F%2Fpush.example%2Fabc"]);
-  });
-
   it("retains existing subscription intent when the initial status request fails", async () => {
     installFetch({ statusError: new Error("status unavailable") });
     const { result } = await mountAndSettle();
@@ -232,20 +218,6 @@ describe("usePushSubscription initial refresh", () => {
     expect(result.current.health).toBe("revoked");
     expect(called("/api/push/subscribe")).toBe(false);
   });
-
-  it.each<[NotificationPermission, PushState]>([
-    ["granted", { kind: "off" }],
-    ["denied", { kind: "denied" }],
-  ])("retains %s permission without a subscription when status fails", async (permission, expected) => {
-    noSubscription();
-    setPermission(permission);
-    installFetch({ status: { ok: false, body: {} } });
-    const { result } = await mountAndSettle();
-    expect(result.current.state).toEqual(expected);
-    expect(result.current.health).toBe("unknown");
-    expect(localStorage.getItem("aoe.push.wanted")).toBeNull();
-    expect(calls).toEqual(["/api/push/status"]);
-  });
 });
 
 async function act_(result: { current: Hook }, action: keyof Omit<Hook, "state">) {
@@ -254,6 +226,183 @@ async function act_(result: { current: Hook }, action: keyof Omit<Hook, "state">
   });
   return result.current.state;
 }
+
+describe("usePushSubscription in the phone app", () => {
+  const subscription = { endpoint: "expo:example", keys: { p256dh: "key", auth: "auth" } };
+
+  function installApp(permission: NotificationPermission) {
+    let held: typeof subscription | null = null;
+    const app = {
+      status: vi.fn(async () => ({ permission, subscription: held })),
+      requestPermission: async () => permission,
+      subscribe: vi.fn(async () => (held = subscription)),
+      unsubscribe: vi.fn(async () => {
+        held = null;
+      }),
+    };
+    vi.stubGlobal("aoeAppPush", app);
+    removePushManager();
+    setUserAgent(IOS_UA);
+    setInsecureHost("192.168.1.5");
+    return app;
+  }
+
+  it("makes no keys when the phone refuses", async () => {
+    const app = installApp("denied");
+    const { result } = await mountAndSettle();
+    expect(await act_(result, "enable")).toEqual({ kind: "denied" });
+    expect(app.subscribe).not.toHaveBeenCalled();
+    expect(called("/api/push/subscribe")).toBe(false);
+  });
+
+  it("forgets the keys when the server rejects the phone", async () => {
+    const app = installApp("granted");
+    installFetch({ subscribe: 403 });
+    const { result } = await mountAndSettle();
+    expect(await act_(result, "enable")).toEqual(error("Server returned 403 on subscribe"));
+    expect(app.unsubscribe).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the keys when the server may still send after a failed enable", async () => {
+    const app = installApp("granted");
+    installFetch({ subscribe: 500, unsubscribe: 500 });
+    const { result } = await mountAndSettle();
+    expect(await act_(result, "enable")).toEqual(error("Server returned 500 on subscribe"));
+    expect(app.unsubscribe).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { answer: 500, registered: true, problem: "Server returned 500" },
+    { answer: new Error("offline"), registered: true, problem: "offline" },
+    { answer: new Error("offline"), registered: false, problem: null }, // only the answer was lost
+    { answer: 403, registered: true, problem: "Server returned 403" },
+    { answer: 403, registered: false, problem: null }, // already gone
+  ])("is off only when the server let go: $answer, registered $registered", async ({ answer, registered, problem }) => {
+    const app = installApp("granted");
+    installFetch({ unsubscribeResponses: () => answer, ...statusWith(serverSub({ registered })) });
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    const state = await act_(result, "disable");
+    expect(state).toEqual(problem ? { kind: "enabled", problem } : { kind: "off" });
+    expect(app.unsubscribe).toHaveBeenCalledTimes(problem ? 0 : 1);
+    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "t" : "0");
+  });
+
+  it("finishes turning off at a later refresh, and never signs up on the way", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    const offline = new Error("offline");
+    let answer: StubStatusResponse = offline;
+    installFetch({ unsubscribeResponses: () => offline, statusResponses: () => answer });
+    const failed = { kind: "enabled", problem: "offline" };
+    expect(await act_(result, "disable")).toEqual(failed);
+    expect(await act_(result, "refresh")).toEqual(failed);
+    app.status.mockRejectedValueOnce(offline);
+    expect(await act_(result, "refresh")).toEqual(failed);
+    answer = statusWith(serverSub()).status;
+    expect(await act_(result, "refresh")).toEqual(failed);
+    expect(result.current.health).toBe("not-wanted");
+
+    answer = statusWith(serverSub({ registered: false, owned: false, session_bound: false })).status;
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(app.unsubscribe).toHaveBeenCalledOnce();
+    expect(called("/api/push/subscribe")).toBe(false);
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+  });
+
+  it("wants notifications again when Enable follows a turn-off that failed", async () => {
+    installApp("granted");
+    installFetch({ unsubscribe: 500, ...statusWith(serverSub()) });
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    await act_(result, "disable");
+    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
+    expect(await act_(result, "refresh")).toEqual({ kind: "enabled" });
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
+  });
+
+  it("signs up again when the server encrypts with other keys", async () => {
+    installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    for (const [p256dh, again] of [
+      ["key", false],
+      ["older", true],
+    ] as const) {
+      installFetch(statusWith(serverSub({ p256dh })));
+      await act_(result, "refresh");
+      expect(called("/api/push/subscribe")).toBe(again);
+      expect(result.current.health).toBe("healthy");
+    }
+  });
+
+  it("keeps a working device when the server refuses to renew it", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    installFetch({ subscribe: 403, ...statusWith(serverSub()) });
+    expect((await act_(result, "enable")).kind).toBe("error");
+    expect(called("/api/push/unsubscribe")).toBe(false);
+    expect(app.unsubscribe).not.toHaveBeenCalled();
+    expect(await act_(result, "refresh")).toEqual({ kind: "enabled" });
+  });
+
+  it("stays off when the server let go but the app kept its keys", async () => {
+    const app = installApp("granted");
+    installFetch(statusWith(serverSub({ registered: false, owned: false, session_bound: false })));
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    app.unsubscribe.mockRejectedValue(new Error("keychain"));
+    expect(await act_(result, "disable")).toEqual({ kind: "off" });
+
+    calls = [];
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(called("/api/push/subscribe")).toBe(false);
+    installFetch({ statusError: new Error("offline") });
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+  });
+
+  it("leaves a phone that is gone to Re-subscribe, which makes new keys", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    const row = { registered: false, owned: false, session_bound: false };
+    installFetch(statusWith(serverSub({ ...row, last_failure: "gone", last_failure_at: "2026-09-01T10:00:00Z" })));
+    for (let i = 0; i < 2; i++) await act_(result, "refresh");
+    expect(called("/api/push/subscribe")).toBe(false);
+    expect(result.current.health).toBe("delivery-failed");
+
+    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
+    expect(app.unsubscribe).toHaveBeenCalledOnce();
+    expect(app.subscribe).toHaveBeenCalledTimes(2);
+  });
+
+  it("registers no keys the app is still about to forget", async () => {
+    const app = installApp("granted");
+    const { result } = await mountAndSettle();
+    await act_(result, "enable");
+    const forget = app.unsubscribe.getMockImplementation()!;
+    let finish = () => {};
+    app.unsubscribe.mockImplementation(() => new Promise<void>((done) => (finish = done)).then(forget));
+    vi.useFakeTimers();
+    try {
+      const disabled = act_(result, "disable");
+      await vi.advanceTimersByTimeAsync(APP_ANSWER_MS);
+      expect(await disabled).toEqual({ kind: "off" });
+
+      calls = [];
+      const enabled = act_(result, "enable");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(called("/api/push/subscribe")).toBe(false);
+      finish();
+      expect(await enabled).toEqual({ kind: "enabled" });
+      expect(app.subscribe).toHaveBeenCalledTimes(2); // new keys
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("usePushSubscription enable()", () => {
   it("requests permission, fetches the VAPID key, subscribes, and registers", async () => {
@@ -289,33 +438,6 @@ describe("usePushSubscription enable()", () => {
     expect(result.current.state).toEqual({ kind: "disabled-by-server" });
   });
 
-  it.each<[string, () => void, PushState]>([
-    ["permission is refused", () => setPermission("denied"), { kind: "denied" }],
-    [
-      "permission is refused on an iOS tab",
-      () => {
-        setPermission("denied");
-        setUserAgent(IOS_UA);
-      },
-      unsupported("ios-not-standalone"),
-    ],
-    ["the VAPID endpoint fails", () => installFetch({ vapid: 500 }), error("Server returned 500 for VAPID key")],
-    ["the context turns insecure", () => setInsecureHost("10.0.0.4"), unsupported("insecure-origin")],
-    [
-      "subscribe() throws",
-      () => {
-        subscribeImpl = async () => {
-          throw new Error("subscribe failed");
-        };
-      },
-      error("subscribe failed"),
-    ],
-  ])("lands in the right state when %s", async (_label, arrange, expected) => {
-    const { result } = await mountAndSettle();
-    arrange();
-    expect(await act_(result, "enable")).toEqual(expected);
-  });
-
   it.each<[string, FetchOverrides, PushState]>([
     ["the status request fails", { statusError: new Error("status unavailable") }, error("status unavailable")],
     ["the status response is not OK", { status: { ok: false, body: {} } }, error("Could not fetch push status (500)")],
@@ -342,34 +464,6 @@ describe("usePushSubscription enable()", () => {
   });
 });
 
-describe("usePushSubscription disable() and sendTest()", () => {
-  it("disable unsubscribes, tells the server, and lands off", async () => {
-    const sub = currentSub!;
-    const { result } = await mountAndSettle();
-    expect(await act_(result, "disable")).toEqual({ kind: "off" });
-    expect(sub.unsubscribe).toHaveBeenCalled();
-    expect(called("/api/push/unsubscribe")).toBe(true);
-  });
-
-  it.each<[string, keyof Omit<Hook, "state">, () => void, PushState]>([
-    ["disable with no subscription", "disable", noSubscription, { kind: "off" }],
-    ["disable with a rejected serviceWorker", "disable", () => rejectServiceWorker("no sw"), error("no sw")],
-    ["sendTest on success", "sendTest", () => {}, { kind: "enabled" }],
-    ["sendTest with no subscription", "sendTest", noSubscription, error("No active subscription")],
-    [
-      "sendTest when the server fails",
-      "sendTest",
-      () => installFetch({ test: 503 }),
-      error("Test failed: server returned 503"),
-    ],
-  ])("%s", async (_label, action, arrange, expected) => {
-    const { result } = await mountAndSettle();
-    arrange();
-    expect(await act_(result, action)).toEqual(expected);
-    if (action === "sendTest" && expected.kind === "enabled") expect(called("/api/push/test")).toBe(true);
-  });
-});
-
 describe("usePushSubscription enable() with an existing subscription", () => {
   it.each<[string, ArrayBuffer | null, boolean]>([
     ["keeps one bound to the server key", keyBytes("ABC"), false],
@@ -390,43 +484,6 @@ describe("usePushSubscription enable() with an existing subscription", () => {
     const { result } = await mountAndSettle();
     await act_(result, "enable");
     expect(Notification.requestPermission).not.toHaveBeenCalled();
-  });
-
-  it("renews an endpoint after a newer gone delivery failure", async () => {
-    const existing = makeSubscription("https://push.example/old", keyBytes("ABC"));
-    const replacement = makeSubscription("https://push.example/new", keyBytes("ABC"));
-    currentSub = existing;
-    subscribeImpl = async () => (currentSub = replacement);
-    installFetch(
-      statusWith(
-        serverSub({
-          registered: false,
-          owned: false,
-          last_failure: "gone",
-          last_failure_at: "2026-09-02T10:00:00Z",
-        }),
-      ),
-    );
-    const { result } = await mountAndSettle();
-    expect(result.current.health).toBe("delivery-failed");
-    calls.length = 0;
-
-    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
-    expect(existing.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(replacement.unsubscribe).not.toHaveBeenCalled();
-    expect(currentSub?.endpoint).toBe("https://push.example/new");
-    expect(called("/api/push/subscribe")).toBe(true);
-  });
-
-  it("keeps a healthy same-key endpoint", async () => {
-    const existing = makeSubscription("https://push.example/healthy", keyBytes("ABC"));
-    currentSub = existing;
-    installFetch(statusWith(serverSub()));
-    const { result } = await mountAndSettle();
-
-    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
-    expect(existing.unsubscribe).not.toHaveBeenCalled();
-    expect(currentSub).toBe(existing);
   });
 
   it.each<[string, boolean]>([
@@ -467,33 +524,6 @@ describe("usePushSubscription enable() with an existing subscription", () => {
     expect(serverRegistered).toBe(!removed);
   });
 
-  it("does not let a forbidden best-effort cleanup block renewal", async () => {
-    const existing = makeSubscription("https://push.example/expired", keyBytes("ABC"));
-    const replacement = makeSubscription("https://push.example/replacement", keyBytes("ABC"));
-    currentSub = existing;
-    subscribeImpl = vi.fn(async () => (currentSub = replacement));
-    const expiredStatus = statusWith(
-      serverSub({
-        last_failure: "gone",
-        last_failure_at: "2026-09-02T10:00:00Z",
-      }),
-    );
-    installFetch({
-      statusResponses: [expiredStatus.status, expiredStatus.status],
-      unsubscribeResponses: [403],
-    });
-    const { result } = await mountAndSettle();
-    calls.length = 0;
-
-    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
-    expect(existing.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(subscribeImpl).toHaveBeenCalledTimes(1);
-    expect(currentSub).toBe(replacement);
-    expect(calls.filter((url) => url.includes("/api/push/unsubscribe"))).toHaveLength(1);
-    expect(calls.filter((url) => url.includes("/api/push/status?endpoint="))).toHaveLength(1);
-    expect(calls.at(-1)).toContain("/api/push/subscribe");
-  });
-
   it("does not replace an endpoint when browser unsubscribe fails", async () => {
     const existing = makeSubscription("https://push.example/expired", keyBytes("ABC"));
     existing.unsubscribe.mockResolvedValue(false);
@@ -516,33 +546,6 @@ describe("usePushSubscription enable() with an existing subscription", () => {
       message: "Could not unsubscribe the expired notification subscription",
     });
     expect(subscribeImpl).not.toHaveBeenCalled();
-  });
-
-  it("replaces an endpoint when unsubscribe reports it was already inactive", async () => {
-    const existing = makeSubscription("https://push.example/expired", keyBytes("ABC"));
-    const replacement = makeSubscription("https://push.example/replacement", keyBytes("ABC"));
-    existing.unsubscribe.mockImplementation(async () => {
-      currentSub = null;
-      return false;
-    });
-    currentSub = existing;
-    subscribeImpl = vi.fn(async () => (currentSub = replacement));
-    installFetch(
-      statusWith(
-        serverSub({
-          registered: false,
-          owned: false,
-          last_failure: "gone",
-          last_failure_at: "2026-09-02T10:00:00Z",
-        }),
-      ),
-    );
-    const { result } = await mountAndSettle();
-
-    expect(await act_(result, "enable")).toEqual({ kind: "enabled" });
-    expect(existing.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(subscribeImpl).toHaveBeenCalledTimes(1);
-    expect(currentSub).toBe(replacement);
   });
 });
 
@@ -597,49 +600,233 @@ describe("usePushSubscription health", () => {
     const { result } = await mountAndSettle();
     expect(result.current.health).toBe(health);
     expect(called("/api/push/subscribe")).toBe(reposted);
-    expect(called(`/api/push/status?endpoint=${encodeURIComponent("https://push.example/abc")}`)).toBe(
+    expect(called("/api/push/status https://push.example/abc")).toBe(
       currentSub?.endpoint === "https://push.example/abc",
     );
+  });
+
+  it("re-registers a subscription stored before rows recorded their login session", async () => {
+    installFetch({
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    const { result } = await mountAndSettle();
+    // Only a bound row gets notification buttons on a passphrase daemon.
+    expect(result.current.health).toBe("healthy");
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
+  it.each<[string, () => void, number, string]>([
+    [
+      "keeps key-mismatch after an unbound rebind",
+      () => {
+        currentSub = makeSubscription(undefined, keyBytes("XYZ"));
+      },
+      200,
+      "key-mismatch",
+    ],
+    [
+      "keeps key-mismatch when an unbound rebind POST fails",
+      () => {
+        currentSub = makeSubscription(undefined, keyBytes("XYZ"));
+      },
+      500,
+      "key-mismatch",
+    ],
+    [
+      "keeps delivery-failed after an unbound rebind",
+      () => {
+        installFetch({
+          status: {
+            ok: true,
+            body: {
+              enabled: true,
+              public_key: SERVER_KEY,
+              login_required: true,
+              subscription: serverSub({
+                session_bound: false,
+                last_failure: "rejected",
+                last_failure_at: "2026-09-01T10:00:00Z",
+              }),
+            },
+          },
+        });
+      },
+      200,
+      "delivery-failed",
+    ],
+  ])("%s", async (_label, arrange, subscribe, health) => {
+    installFetch({
+      subscribe,
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    arrange();
+    const { result } = await mountAndSettle();
+    expect(result.current.health).toBe(health);
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
+  it("marks an unbound subscription incomplete when its rebind POST fails", async () => {
+    installFetch({
+      subscribe: 500,
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          login_required: true,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    const { result } = await mountAndSettle();
+    expect(result.current.health).toBe("server-forgot");
+    expect(called("/api/push/subscribe")).toBe(true);
+  });
+
+  it("keeps a failed save incomplete on a token-only daemon after a fresh status fetch", async () => {
+    installFetch({
+      subscribe: 500,
+      status: {
+        ok: true,
+        body: {
+          enabled: true,
+          public_key: SERVER_KEY,
+          subscription: serverSub({ session_bound: false }),
+        },
+      },
+    });
+    const { result } = await mountAndSettle();
+    expect(result.current.health).toBe("server-forgot");
+    expect(called("/api/push/subscribe")).toBe(true);
+
+    calls.length = 0;
+    await act_(result, "refresh");
+    expect(result.current.health).toBe("server-forgot");
+    expect(called("/api/push/subscribe")).toBe(true);
   });
 
   it("records intent on enable, clears it on disable, and treats an existing subscription as wanted", async () => {
     const { result } = await mountAndSettle();
     expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
     await act_(result, "disable");
-    expect(localStorage.getItem("aoe.push.wanted")).toBeNull();
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
     expect(result.current.health).toBe("not-wanted");
     await act_(result, "enable");
     expect(localStorage.getItem("aoe.push.wanted")).toBe("1");
     expect(result.current.health).toBe("healthy");
   });
 
-  it("re-checks when the app becomes visible", async () => {
-    localStorage.setItem("aoe.push.wanted", "1");
+  it.each([
+    { kept: true, server: 500, state: { kind: "enabled", problem: "Server returned 500" } },
+    { kept: true, server: 200, state: { kind: "off" } },
+    { kept: false, server: 500, state: { kind: "off" } },
+  ])("turning off fails only when browser and server both keep it: $kept, $server", async ({ kept, server, state }) => {
+    installFetch({ unsubscribeResponses: () => server });
     const { result } = await mountAndSettle();
-    expect(result.current.health).toBe("healthy");
-    noSubscription();
-    await act(async () => {
-      document.dispatchEvent(new Event("visibilitychange"));
-      for (let i = 0; i < 10; i++) await Promise.resolve();
-    });
-    expect(result.current.health).toBe("revoked");
+    calls = [];
+    if (kept) currentSub!.unsubscribe.mockRejectedValue(new Error("offline"));
+    expect(await act_(result, "disable")).toEqual(state);
+    // Neither is undone by a refresh, also when the browser still has its subscription.
+    expect(await act_(result, "refresh")).toEqual(state);
+    expect(called("/api/push/subscribe")).toBe(false);
   });
 
-  it("re-checks when the Daemon reconnects, which may have turned push off", async () => {
+  it("fails to turn off when the choice can't be saved, and asks nobody", async () => {
     const { result } = await mountAndSettle();
-    expect(result.current.state).toEqual({ kind: "enabled" });
-    installFetch({ status: { ok: true, body: { enabled: false } } });
-    await act(async () => {
-      setServerDown(true);
-      setServerDown(false);
-      for (let i = 0; i < 10; i++) await Promise.resolve();
+    calls = [];
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
     });
-    expect(result.current.state).toEqual({ kind: "disabled-by-server" });
+    expect(await act_(result, "disable")).toEqual({ kind: "enabled", problem: "" });
+    expect(currentSub!.unsubscribe).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    full.mockRestore();
+    expect(await act_(result, "disable")).toEqual({ kind: "off" });
+  });
+
+  it("turns off with a full storage, and a kept subscription stays off", async () => {
+    const { result } = await mountAndSettle();
+    currentSub!.unsubscribe.mockResolvedValue(false);
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (value.length > (this.getItem(key) ?? "").length) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+    expect(await act_(result, "disable")).toEqual({ kind: "off" });
+    calls = [];
+    installFetch(statusWith(serverSub({ registered: false })));
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(called("/api/push/subscribe")).toBe(false);
+  });
+
+  it("removes a row the server still has under a stored Off", async () => {
+    localStorage.setItem("aoe.push.wanted", "0");
+    currentSub!.unsubscribe.mockResolvedValue(false);
+    installFetch({ unsubscribe: 500, ...statusWith(serverSub()) });
+    const { result } = await mountAndSettle();
+    expect(result.current.state).toEqual({ kind: "enabled", problem: "Server returned 500" });
+    installFetch(statusWith(serverSub()));
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+    expect(called("/api/push/subscribe")).toBe(false);
+  });
+
+  it("leaves an Off from another tab when the answer to Enable comes after it", async () => {
+    noSubscription();
+    const { result } = await mountAndSettle();
+    const real = fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/subscribe")) localStorage.setItem("aoe.push.wanted", "0");
+      return real(input, init);
+    });
+    await act_(result, "enable");
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+  });
+
+  it.each([
+    { answer: 0, stored: "1", state: { kind: "enabled" } }, // the server took it, its answer was lost
+    { answer: 422, stored: "0", state: { kind: "off" } },
+  ])("keeps the choice of an Enable after Off, answer $answer", async ({ answer, stored, state }) => {
+    localStorage.setItem("aoe.push.wanted", "0");
+    noSubscription();
+    const { result } = await mountAndSettle();
+    installFetch({ subscribe: answer || 200 });
+    const real = fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await real(input, init);
+      if (!answer && String(input).endsWith("/subscribe")) throw new Error("offline");
+      return response;
+    });
+    expect((await act_(result, "enable")).kind).toBe("error");
+    expect(localStorage.getItem("aoe.push.wanted")).toBe(stored);
+    installFetch(statusWith(serverSub()));
+    expect(await act_(result, "refresh")).toEqual(state);
+    expect(called("/api/push/unsubscribe")).toBe(false);
   });
 
   it.each([
     ["key-mismatch", "The push service rejected this device's key. Enable notifications again."],
     ["gone", "This device's subscription has expired. Enable notifications again."],
+    [
+      "ineligible",
+      "This device is not registered for notifications with your current login. Enable notifications again.",
+    ],
     ["rejected", "The push service did not deliver the test (rejected)."],
   ])("sendTest surfaces an undelivered %s test", async (reason, message) => {
     const { result } = await mountAndSettle();
@@ -677,21 +864,6 @@ const flush = () =>
   });
 
 describe("usePushSubscription shared state and stale writes", () => {
-  it("drops a refresh that started before enable completed", async () => {
-    noSubscription();
-    const status = deferFirstStatus();
-    const { result } = renderHook(() => usePushSubscription());
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 0));
-      await status.request;
-    });
-    await act_(result, "enable");
-    status.release();
-    await flush();
-    expect(result.current.state).toEqual({ kind: "enabled" });
-    expect(result.current.health).toBe("healthy");
-  });
-
   it("does not re-register a subscription that disable removed during a refresh", async () => {
     installFetch(statusWith(serverSub({ registered: false })));
     const status = deferFirstStatus();
@@ -706,6 +878,38 @@ describe("usePushSubscription shared state and stale writes", () => {
     expect(called("/api/push/subscribe")).toBe(false);
     expect(result.current.health).toBe("not-wanted");
     expect(result.current.state).toEqual({ kind: "off" });
+  });
+
+  it("stays off when a status from before the removal arrives after it", async () => {
+    const { result } = await mountAndSettle();
+    currentSub!.unsubscribe.mockResolvedValue(false);
+    localStorage.setItem("aoe.push.wanted", "t");
+    installFetch(statusWith(serverSub()));
+    const real = fetch;
+    const held: Record<string, () => void> = {};
+    // Holds the first removal and the second status until the test lets them go.
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await real(input, init);
+      const name = String(input).split("/").at(-1)!;
+      const nth = calls.filter((u) => u.includes(`/${name}`)).length;
+      if (`${name} ${nth}` === "unsubscribe 1" || `${name} ${nth}` === "status 2")
+        await new Promise<void>((r) => (held[name] = r));
+      return response;
+    });
+    const removing = result.current.refresh();
+    await flush();
+    const late = result.current.refresh();
+    await flush();
+    held.unsubscribe!();
+    await act(() => removing);
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+    held.status!();
+    await act(() => late);
+    expect(result.current.state).toEqual({ kind: "off" });
+
+    installFetch(statusWith(serverSub({ registered: false })));
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(called("/api/push/subscribe")).toBe(false);
   });
 
   it("converges two mounted consumers and ignores a conflicting action in flight", async () => {
@@ -782,53 +986,6 @@ describe("usePushSubscription mutations that outlive their consumers", () => {
     expect(currentSub).not.toBeNull();
     expect(localStorage.getItem(WANTED)).toBe("1");
     expect([...serverEndpoints]).toEqual([currentSub!.endpoint]);
-  });
-
-  it("does not let a refresh registration land after disable removed the subscription", async () => {
-    installFetch(statusWith(serverSub({ registered: false })));
-    const real = fetch;
-    const serverEndpoints = new Set<string>();
-    let release!: () => void;
-    const released = new Promise<void>((r) => (release = r));
-    let postStarted!: () => void;
-    const started = new Promise<void>((r) => (postStarted = r));
-    let held = false;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const endpoint = init?.body ? (JSON.parse(String(init.body)) as { endpoint?: string }).endpoint : undefined;
-        if (url.endsWith("/api/push/subscribe") && !held) {
-          held = true;
-          postStarted();
-          await released;
-        }
-        const resp = await real(input, init);
-        if (endpoint && url.endsWith("/api/push/subscribe")) serverEndpoints.add(endpoint);
-        if (endpoint && url.endsWith("/api/push/unsubscribe")) serverEndpoints.delete(endpoint);
-        return resp;
-      }),
-    );
-    const { result } = renderHook(() => usePushSubscription());
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 0));
-      await started;
-    });
-
-    let disabling!: Promise<void>;
-    await act(async () => {
-      disabling = result.current.disable();
-    });
-    await act(async () => {
-      release();
-      await disabling;
-    });
-
-    expect(currentSub).toBeNull();
-    expect([...serverEndpoints]).toEqual([]);
-    expect(localStorage.getItem(WANTED)).toBeNull();
-    expect(result.current.state).toEqual({ kind: "off" });
-    expect(result.current.health).toBe("not-wanted");
   });
 
   it("waits for every overlapping refresh registration before disable unsubscribes", async () => {

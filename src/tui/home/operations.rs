@@ -1,7 +1,9 @@
 //! Session operations for HomeView (create, delete, rename)
 
 use crate::session::{Instance, Item, LifecycleOperation, StartBlocked, Status};
-use crate::tui::dialogs::{DeleteOptions, GroupDeleteAction, GroupDeleteOptions, InfoDialog};
+use crate::tui::dialogs::{
+    DeleteOptions, GroupDeleteAction, GroupDeleteOptions, HideTarget, InfoDialog,
+};
 
 use super::{HomeView, PendingArchiveCursor};
 
@@ -572,6 +574,7 @@ impl HomeView {
                 profile: profile.to_owned(),
                 path: path.to_owned(),
             },
+            expected_session_ids: None,
         };
         self.submit_namespace_intent(
             crate::daemon::NamespaceMutation::MoveGroup(body),
@@ -649,6 +652,7 @@ impl HomeView {
                 crate::daemon::AttachProjectBody {
                     project,
                     attach_existing_branch: false,
+                    expected_profile: None,
                 },
             ),
         )
@@ -672,6 +676,7 @@ impl HomeView {
                 group: new_group.map(str::to_owned),
                 profile: new_profile.map(str::to_owned),
                 rename_branch,
+                cli: None,
             }),
         )
     }
@@ -724,6 +729,73 @@ impl HomeView {
             id,
             crate::daemon::SessionMutation::Pin(crate::daemon::UpdatePinBody::Unscoped {
                 pinned: !pinned,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// The hide change the cursor's row offers: a session's own mark, else the group that
+    /// hides it; or the cursor's group.
+    pub(super) fn hide_target_at_cursor(&self) -> Option<HideTarget> {
+        let (group, hidden) = if let Some(id) = &self.selected_session {
+            let inst = self.instances.get(id)?;
+            let hiding_group = self
+                .group_trees
+                .get(&inst.source_profile)
+                .and_then(|tree| tree.hiding_group(&inst.group_path));
+            let (false, Some(path)) = (inst.is_hidden(), hiding_group) else {
+                return Some(HideTarget::Session {
+                    id: id.clone(),
+                    hidden: !inst.is_hidden(),
+                });
+            };
+            let group = crate::daemon::GroupLocation {
+                profile: inst.source_profile.clone(),
+                path: path.to_owned(),
+            };
+            (group, false)
+        } else {
+            let group = self
+                .canonical_group_location(self.selected_group.as_ref()?)
+                .ok()?;
+            let tree = self.group_trees.get(&group.profile)?;
+            let hidden = tree.group_hidden_at(&group.path).is_none();
+            (group, hidden)
+        };
+        Some(HideTarget::Group(crate::daemon::HideGroupBody {
+            group,
+            hidden,
+        }))
+    }
+
+    /// Queue the change `target` names; only canonical snapshots update the rows.
+    pub(super) fn change_hidden(&mut self, target: HideTarget) {
+        let queued = match target {
+            HideTarget::Session { id, hidden } => self.session_feed.submit(
+                id,
+                crate::daemon::SessionMutation::Hidden(crate::daemon::UpdateHiddenBody { hidden }),
+            ),
+            HideTarget::Group(body) => self.submit_namespace_intent(
+                crate::daemon::NamespaceMutation::HideGroup(body),
+                super::NamespaceIntent::Plain,
+            ),
+        };
+        if let Err(e) = queued {
+            self.info_dialog = Some(InfoDialog::new("Hide not changed", &e.to_string()));
+        }
+    }
+
+    /// Queue the level the menu row named for the session the menu was opened on; only
+    /// canonical snapshots update the row.
+    pub(super) fn set_mcp_access_for(
+        &mut self,
+        id: String,
+        level: aoe_daemon_client::McpAccess,
+    ) -> anyhow::Result<()> {
+        self.session_feed.submit(
+            id,
+            crate::daemon::SessionMutation::McpAccess(crate::daemon::UpdateMcpAccessBody {
+                mcp_access: level,
             }),
         )?;
         Ok(())
@@ -1047,11 +1119,8 @@ impl HomeView {
         }
     }
 
-    /// Collect the active (non-archived) session ids under the currently
-    /// selected group header, honoring the active group-by mode. Archived
-    /// sessions are excluded: they already live under the synthetic Archived
-    /// section, and re-archiving them is a no-op. Returns empty when no group
-    /// is selected.
+    /// The sessions the selected group header lists: live ones, without those the Hidden
+    /// section lists unless the header is in it. Empty when no group is selected.
     pub(super) fn active_sessions_in_selected_group(&self) -> Vec<String> {
         let Some(group_path) = self.selected_group.as_deref() else {
             return Vec::new();
@@ -1075,6 +1144,7 @@ impl HomeView {
                         let path = super::rows::project_view_path(i);
                         path == group_path || path.starts_with(&prefix)
                     })
+                    .filter(|i| !self.in_hidden_section(i))
                     .map(|i| i.id.clone())
                     .collect()
             }
@@ -1089,6 +1159,13 @@ impl HomeView {
                     .values()
                     .filter(|i| !i.is_archived() && !i.is_trashed())
                     .filter(|i| is_member(i))
+                    .filter(|i| {
+                        !self.in_hidden_section(i)
+                            || self
+                                .group_trees
+                                .get(&i.source_profile)
+                                .is_some_and(|tree| tree.hides_group(group_path))
+                    })
                     .map(|i| i.id.clone())
                     .collect()
             }

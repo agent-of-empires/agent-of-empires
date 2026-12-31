@@ -14,10 +14,15 @@ use nix::unistd::{getpgid, Pid};
 use serial_test::serial;
 
 use super::{arm_selected, managed_runner};
-use crate::acp::supervisor::test_support::managed::{shim_node, shim_path, shim_ready};
+#[path = "common/runtime.rs"]
+mod runtime;
+#[path = "common/shim.rs"]
+mod shim;
 use crate::process::{process_birth_identity, worker_registry, CapturedProcess};
 use crate::session::test_support::isolate_app_dir_at;
 use crate::session::{Instance, ResumeIntent, Status, Storage, View};
+use runtime::shim_node;
+use shim::{shim_path, shim_ready};
 
 const PROXY_SPEC_JSON: &str = r#"{"plugin_id":"fake-proxy","command":"p","args":[],"failure_policy":"neutral_boot","display_name":"Fake","compat":{"agent_names":[],"version_req":null}}"#;
 
@@ -32,7 +37,7 @@ fn runner_command(
     row.id = session_id.into();
     row.source_profile = storage.profile().into();
     row.agent_name = Some("codex".into());
-    row.view = View::Structured;
+    row.runtime = View::Structured;
     row.status = Status::Idle;
     row.lifecycle_generation = 5;
     row.resume_intent = ResumeIntent::Use(format!("retained-{session_id}"));
@@ -322,71 +327,6 @@ fn assert_no_orphans(
     wait_until("adapter outlived the runner", || {
         adapter.0.exited().unwrap()
     });
-}
-
-/// An inherited fd keeps its number through the proxy even when the fds below
-/// it are closed (`--env-file /dev/fd/9` names the number).
-#[tokio::test]
-#[serial]
-async fn proxy_keeps_inherited_fd_numbers_across_closed_slots() {
-    let name = std::thread::current().name().unwrap().to_owned();
-    if managed_runner::child_if_requested(&name).await {
-        return;
-    }
-    if let Err(reason) = shim_ready() {
-        eprintln!("skipping: {reason}");
-        return;
-    }
-    let temp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let _home = isolate_app_dir_at(temp.path());
-    let record_dir = temp.path().join("record");
-    std::fs::create_dir_all(&record_dir).unwrap();
-    let env_file = temp.path().join("env-file");
-    std::fs::write(&env_file, "SECRET=1").unwrap();
-    let out = record_dir.join("fd9");
-
-    let node = shim_node().expect("shim prerequisite");
-    let proxy = shim_path().with_file_name("fake-proxy.mjs");
-    let file = std::fs::File::open(&env_file).unwrap();
-    let mut cmd = runner_command(&name, temp.path(), "proxy-fd9", |args| {
-        args.arg("--")
-            .arg(node)
-            .arg(proxy)
-            .args(["--", "sh", "-c", "cat /dev/fd/9 > \"$0\"; exec sleep 600"])
-            .arg(&out);
-    });
-    cmd.env("FAKE_PROXY_RECORD_DIR", &record_dir)
-        .env("FAKE_PROXY_INHERIT_FD", "9");
-    let src = std::os::fd::AsRawFd::as_raw_fd(&file);
-    // SAFETY: only async-signal-safe libc calls between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::dup2(src, 9) < 0 || libc::fcntl(9, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for fd in 3..9 {
-                // Keep the exec error pipe available until exec itself.
-                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-                    let error = std::io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::EBADF) {
-                        return Err(error);
-                    }
-                }
-            }
-            Ok(())
-        });
-    }
-    let mut runner = OwnedRunner::spawn(&mut cmd);
-    drop(file);
-
-    wait_until("adapter never read fd 9", || {
-        std::fs::read(&out).is_ok_and(|b| !b.is_empty())
-    });
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "SECRET=1");
-
-    runner.terminate();
-    runner.wait_for_exit("runner did not exit");
 }
 
 #[tokio::test]

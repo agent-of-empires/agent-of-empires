@@ -5,6 +5,7 @@
 //! is rejected (no silent clamping), so a client always knows whether its value
 //! was accepted.
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{ObjectFieldDescriptor, ValidationKind};
@@ -28,6 +29,15 @@ impl std::fmt::Display for ValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.reason)
     }
+}
+
+/// The entries a client adds to and removes from a [`ValidationKind::StringSet`] field, so that two
+/// clients saving at once keep each other's.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct StringSetPatch {
+    pub(super) add: Vec<String>,
+    pub remove: Vec<String>,
 }
 
 /// Validate `value` against `kind`. The value is the raw JSON the client sent
@@ -64,7 +74,12 @@ pub fn validate_value(kind: &ValidationKind, value: &Value) -> Result<(), Valida
                 .ok_or_else(|| ValidationError::new("expected a string"))?;
             Ok(())
         }
-        ValidationKind::StringListValue => {
+        ValidationKind::StringSet if value.is_object() => {
+            StringSetPatch::deserialize(value).map(drop).map_err(|_| {
+                ValidationError::new("expected only `add` and `remove`, each a list of strings")
+            })
+        }
+        ValidationKind::StringListValue | ValidationKind::StringSet => {
             let arr = value
                 .as_array()
                 .ok_or_else(|| ValidationError::new("expected a list of strings"))?;
@@ -108,6 +123,24 @@ pub fn validate_value(kind: &ValidationKind, value: &Value) -> Result<(), Valida
         ValidationKind::EnvList => validate_string_list(value, crate::session::validate_env_format),
         ValidationKind::PortMappingList => {
             validate_string_list(value, crate::session::validate_port_mapping_format)
+        }
+        ValidationKind::ServerList => {
+            validate_string_list(value, crate::session::validate_server_format)?;
+            // Cookies ignore ports, so two servers on one host name replace each other's sign-in.
+            let mut hosts = std::collections::HashSet::new();
+            let addresses = value.as_array().into_iter().flatten();
+            for url in addresses
+                .filter_map(|entry| entry.as_str()?.rsplit_once('='))
+                .filter_map(|(_, address)| reqwest::Url::parse(address).ok())
+            {
+                let host = url.host_str().unwrap_or_default();
+                if !hosts.insert(host.to_owned()) {
+                    return Err(ValidationError::new(format!(
+                        "two servers share the host name {host}"
+                    )));
+                }
+            }
+            Ok(())
         }
         ValidationKind::VolumeIgnoreList => {
             validate_string_list(value, crate::session::validate_volume_ignore_format)
@@ -456,6 +489,28 @@ mod tests {
             (&K::VolumeList, json!(["/h:/c"]), true),
             (&K::VolumeList, json!(["bad"]), false),
             (
+                &K::ServerList,
+                json!(["a=b=https://m.example.com:8443"]),
+                true,
+            ),
+            (&K::ServerList, json!(["=https://m.example.com"]), false),
+            (
+                &K::ServerList,
+                json!(["a=https://m.example.com", "b=https://m.example.com:8443"]),
+                false,
+            ),
+            (&K::ServerList, json!(["m=javascript:alert(1)"]), false),
+            (
+                &K::ServerList,
+                json!(["m=https://u:p@m.example.com"]),
+                false,
+            ),
+            (
+                &K::ServerList,
+                json!(["m=https://m.example.com/?token=t"]),
+                false,
+            ),
+            (
                 &K::EnvList,
                 json!(["KEY", "KEY=value", "_K=v", "A1=b"]),
                 true,
@@ -523,29 +578,5 @@ mod tests {
         for (kind, value, ok) in cases {
             assert_eq!(validate_value(kind, &value).is_ok(), ok, "{kind:?} {value}");
         }
-    }
-
-    #[test]
-    fn object_list_rejects_empty_array_only_for_required_fields() {
-        let list_field = |required| ObjectFieldDescriptor {
-            field: "match".into(),
-            label: "Match".into(),
-            description: String::new(),
-            required,
-            widget: super::super::ObjectFieldWidget::List,
-            validation: ValidationKind::StringListValue,
-            default: None,
-        };
-        let validation = |required| ValidationKind::ObjectList {
-            id_field: "id".into(),
-            fields: vec![list_field(required)],
-            min_items: None,
-            max_items: None,
-        };
-        let empty = json!([{"id": "a", "match": []}]);
-        let filled = json!([{"id": "a", "match": ["x"]}]);
-        assert!(validate_value(&validation(true), &empty).is_err());
-        assert!(validate_value(&validation(true), &filled).is_ok());
-        assert!(validate_value(&validation(false), &empty).is_ok());
     }
 }

@@ -8,13 +8,51 @@ function epochOr(ts: string | null | undefined): number {
   return Number.isFinite(n) ? n : Number.NEGATIVE_INFINITY;
 }
 
+/** A session's latest use in epoch ms: accessed, went idle or created. */
+export function sessionActivityMs(s: SessionResponse): number {
+  return Math.max(
+    epochOr(s.last_accessed_at),
+    epochOr(s.last_idle_at),
+    epochOr(s.idle_entered_at),
+    epochOr(s.created_at),
+  );
+}
+
+/** The session used last; on a tie, the first one. */
+export function latestSession(sessions: readonly SessionResponse[]): SessionResponse | undefined {
+  let latest = sessions[0];
+  for (const s of sessions) if (latest && sessionActivityMs(s) > sessionActivityMs(latest)) latest = s;
+  return latest;
+}
+
+/** Added per tier to a session's time, so a higher tier outranks every lower one under Last activity. */
+const TIER_LIFT_MS = 1e14;
+
+/** Archived, ignored, snoozed or trashed: the session asked to be left alone. */
+export function isDismissed(s: SessionResponse): boolean {
+  return s.archived_at != null || s.ignored_at != null || s.snoozed_until != null || s.trashed_at != null;
+}
+
+/** The Last activity tier of a session: 2 waiting on a question, 1 running, 0 the rest and every dismissed one. */
+export function sessionTier(s: SessionResponse): number {
+  if (isDismissed(s)) return 0;
+  return s.status === "Waiting" ? 2 : s.status === "Running" ? 1 : 0;
+}
+
+/** The Last activity sort key of a session: its tier, then latest use. */
+export function sessionRankMs(s: SessionResponse): number {
+  return sessionActivityMs(s) + sessionTier(s) * TIER_LIFT_MS;
+}
+
+/** The best `sessionRankMs` among a workspace's live sessions, as its header would rank it. */
+export function workspaceRankMs(ws: Workspace): number {
+  return headerTimeMs(ws.sessions, "last_activity");
+}
+
 /** Latest activity in epoch ms; `Number.NEGATIVE_INFINITY` when no timestamp parses. */
 export function workspaceLastActivityMs(ws: Workspace): number {
   let best = Number.NEGATIVE_INFINITY;
-  for (const s of ws.sessions) {
-    const m = Math.max(epochOr(s.last_accessed_at), epochOr(s.idle_entered_at), epochOr(s.created_at));
-    if (m > best) best = m;
-  }
+  for (const s of ws.sessions) best = Math.max(best, sessionActivityMs(s));
   return best;
 }
 
@@ -44,18 +82,32 @@ export function workspacesNewestMs(workspaces: readonly Workspace[]): number {
   return best;
 }
 
-/** Newest creation among sessions neither archived nor trashed, which orders headers under Newest first as the
- *  TUI does; a header with none sorts last. */
-export function headerNewestMs(sessions: Iterable<SessionResponse>): number {
+/** The time a header sorts by under a time-based sort: creation under Newest first, latest use under Last activity, with waiting then running sessions first. */
+export type HeaderTimeSort = "newest" | "last_activity";
+
+/** Newest creation, or latest activity under Last activity, among sessions neither archived nor trashed, which
+ *  orders headers as the TUI does; a header with none sorts last. */
+export function headerTimeMs(sessions: Iterable<SessionResponse>, sort: HeaderTimeSort = "newest"): number {
   let best = Number.NEGATIVE_INFINITY;
   for (const s of sessions) {
-    if (s.archived_at == null && s.trashed_at == null) best = Math.max(best, epochOr(s.created_at));
+    if (s.archived_at == null && s.trashed_at == null) {
+      best = Math.max(best, sort === "last_activity" ? sessionRankMs(s) : epochOr(s.created_at));
+    }
   }
   return best;
 }
 
 /** Larger first; two missing values tie. */
 export const descending = (a: number, b: number) => (a === b ? 0 : a > b ? -1 : 1);
+
+/** Tier, then waiting before running before the rest, then the most recently used, then id. */
+export function compareWorkspacesByLastActivity(a: Workspace, b: Workspace): number {
+  return (
+    workspaceTriageTier(a) - workspaceTriageTier(b) ||
+    descending(workspaceRankMs(a), workspaceRankMs(b)) ||
+    a.id.localeCompare(b.id)
+  );
+}
 
 /** Tier, then newest session first, then id. */
 export function compareWorkspacesByNewest(a: Workspace, b: Workspace): number {
@@ -98,6 +150,18 @@ export function compareWorkspacesByCustomOrder(order: readonly string[]): (a: Wo
 export function workspaceIsSunk(ws: Workspace): boolean {
   if (ws.sessions.length === 0) return false;
   return ws.sessions.every((s) => s.archived_at != null || s.snoozed_until != null || s.trashed_at != null);
+}
+
+/** Not sunk, and every session that is not archived, snoozed or trashed is hidden: the row lists in the Hidden
+ *  section. A sidebar row never mixes hidden and visible Sessions: `buildSessionGroups` splits them. */
+export function workspaceIsHidden(ws: Workspace): boolean {
+  const live = ws.sessions.filter((s) => s.archived_at == null && s.snoozed_until == null && s.trashed_at == null);
+  return live.length > 0 && live.every((s) => s.hidden === true);
+}
+
+/** Neither sunk nor hidden: the row lists under its header. */
+export function workspaceIsListed(ws: Workspace): boolean {
+  return !workspaceIsSunk(ws) && !workspaceIsHidden(ws);
 }
 
 /** Every session trashed. */
@@ -207,6 +271,17 @@ export function triageMenuShape(state: TriageState): TriageMenuShape {
   }
 }
 
+/** Whether a Session's own row shows the unread dot while the indicator is on: a live status outranks it, and an
+ *  archived or snoozed row hides it. The open row hides it too, but opening a Session marks it read. */
+export function showsUnread(s: SessionResponse): boolean {
+  return (
+    s.unread === true &&
+    (s.status === "Idle" || s.status === "Unknown") &&
+    s.archived_at == null &&
+    s.snoozed_until == null
+  );
+}
+
 /** A live session that is Waiting, in Error, flagged urgent, carries a plugin danger/warn tone, or, with
  *  `unreadCounts` (the unread indicator on), finished unseen. Matches the TUI's `Instance::needs_you`. */
 export function sessionNeedsAttention(
@@ -214,7 +289,7 @@ export function sessionNeedsAttention(
   pluginAttention?: ReadonlySet<string>,
   unreadCounts = false,
 ): boolean {
-  if (s.archived_at != null || s.ignored_at != null || s.snoozed_until != null || s.trashed_at != null) {
+  if (isDismissed(s)) {
     return false;
   }
   return (
@@ -224,6 +299,15 @@ export function sessionNeedsAttention(
     pluginAttention?.has(s.id) === true ||
     (unreadCounts && s.unread === true)
   );
+}
+
+/** Needs you outside the Hidden section: what the needs-you badges and the Needs you filter count. */
+export function sessionNeedsYou(
+  s: SessionResponse,
+  pluginAttention?: ReadonlySet<string>,
+  unreadCounts = false,
+): boolean {
+  return s.hidden !== true && sessionNeedsAttention(s, pluginAttention, unreadCounts);
 }
 
 export function workspaceAttentionCount(
@@ -248,30 +332,16 @@ export function workspaceErrorCount(ws: Workspace): number {
   return ws.sessions.filter((s) => s.status === "Error" && sessionNeedsAttention(s)).length;
 }
 
-/** A Group attention badge's tooltip, naming errors apart from other attention. */
-export function attentionBadgeText(attention: number, errors: number): string {
-  const sessions = (n: number) => `${n} Session${n === 1 ? "" : "s"}`;
-  const haveErrors = (n: number) => (n === 1 ? "has an error" : "have errors");
-  if (errors > 0 && errors === attention) return `${sessions(errors)} ${haveErrors(errors)}`;
-  const needs = `${sessions(attention)} need${attention === 1 ? "s" : ""} attention`;
-  return errors > 0 ? `${needs} · ${errors} ${haveErrors(errors)}` : needs;
+/** A Group error pill's tooltip and name. */
+export function errorCountText(errors: number): string {
+  return errors === 1 ? "1 Session has an error" : `${errors} Sessions have errors`;
 }
 
-/** Next attention session after `activeId` in display order, wrapping; returns `activeId` when it is the only one. */
-export function nextAttentionSessionId(
-  orderedIds: readonly string[],
-  attention: ReadonlySet<string>,
-  activeId: string | null,
-): string | null {
-  if (attention.size === 0) return null;
-  const activeIdx = activeId == null ? -1 : orderedIds.indexOf(activeId);
-  const start = activeIdx < 0 ? 0 : activeIdx + 1;
-  const n = orderedIds.length;
-  for (let i = 0; i < n; i += 1) {
-    const id = orderedIds[(start + i) % n]!;
-    if (attention.has(id)) return id;
-  }
-  return null;
+/** A Group's count of the Sessions that need you, errors aside: waiting, urgent, plugin attention and unread. */
+export function needsYouCountText(count: number, waiting: number): string {
+  if (waiting === count) return `${count} waiting for you`;
+  const needs = `${count} need${count === 1 ? "s" : ""} you`;
+  return waiting > 0 ? `${needs} · ${waiting} waiting` : needs;
 }
 
 /** Plugin sort direction plus `session_id -> sort_value`, built at the component boundary. */
@@ -328,5 +398,7 @@ export function workspaceComparator(
 ): (a: Workspace, b: Workspace) => number {
   if (pluginSort) return compareWorkspacesByPluginSort(pluginSort);
   if (sort === "name") return compareWorkspacesByName;
-  return sort === "newest" ? compareWorkspacesByNewest : compareWorkspacesByCustomOrder(customOrder);
+  if (sort === "newest") return compareWorkspacesByNewest;
+  if (sort === "last_activity") return compareWorkspacesByLastActivity;
+  return compareWorkspacesByCustomOrder(customOrder);
 }

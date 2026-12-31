@@ -3,6 +3,7 @@ import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
 import { fetchAccountTargets } from "../../lib/api";
 import type { AuthStatus } from "../../lib/acpTypes";
+import type { PoolExhausted } from "../../lib/types";
 import { dispatchFocusTerminal } from "../../lib/terminalFocus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { CHOICE, CHOICE_SELECTED } from "../../lib/surfaces";
@@ -18,9 +19,29 @@ interface Props {
   targets?: readonly string[];
   /** The account an automatic failover is moving to; confirming is blocked meanwhile. */
   failoverTo?: string;
+  /** Set while no other failover account is free, so a switch to one would only hit the next limit. */
+  poolExhausted?: PoolExhausted;
   /** Starts the switch; the dialog closes at once and the caller shows progress and errors. */
   onSwitch: (tool: string) => void;
   onClose: () => void;
+}
+
+/** Says that no other failover account can take over, and which one is known to be free again first. */
+export function NoFreeAccount({ exhausted }: { exhausted: PoolExhausted }) {
+  if (exhausted.no_other_account) return <>No other account is configured for failover.</>;
+  const next = exhausted.next_free;
+  if (!next) return <>No other failover account is free right now.</>;
+  const at = new Date(next.free_at).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return (
+    <>
+      No other failover account is free right now. Next known to free up: {next.account}, {at}.
+    </>
+  );
 }
 
 /** Picks another account of the same agent to continue the conversation on. */
@@ -35,6 +56,7 @@ function SwitchAccountDialog({
   authStatus,
   targets: given,
   failoverTo,
+  poolExhausted,
   onSwitch,
   onClose,
 }: Omit<Props, "open">) {
@@ -131,9 +153,9 @@ function SwitchAccountDialog({
       </ul>
 
       {loading ? (
-        <div className="mt-4 text-xs text-text-muted">Loading accounts...</div>
+        <div className="mt-4 text-meta text-text-secondary">Loading accounts...</div>
       ) : !targets || targets.length === 0 ? (
-        <div className="mt-4 text-xs text-text-muted" data-testid="switch-account-empty">
+        <div className="mt-4 text-meta text-text-secondary" data-testid="switch-account-empty">
           {targets === null
             ? "Couldn't list the accounts. Reload to try again."
             : "No other account can take this conversation over. Declare another tool for the same agent with its own agent_config_dir in the aoe config."}
@@ -159,8 +181,14 @@ function SwitchAccountDialog({
         </ul>
       )}
 
+      {poolExhausted && !failoverTo && (
+        <div className="mt-3 text-xs md:text-meta text-text-secondary" data-testid="switch-account-none-free">
+          <NoFreeAccount exhausted={poolExhausted} />
+          {!poolExhausted.no_other_account && " Switching to one of them will most likely hit a limit again."}
+        </div>
+      )}
       {failoverTo && (
-        <div className="mt-3 text-xs text-text-muted" data-testid="switch-account-failover">
+        <div className="mt-3 text-xs md:text-meta text-text-muted" data-testid="switch-account-failover">
           Already switching to {failoverTo}. Wait for it to finish before choosing an account.
         </div>
       )}

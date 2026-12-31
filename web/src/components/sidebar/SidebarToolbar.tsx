@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { House } from "lucide-react";
-import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import type { SidebarGroupBy, SidebarSort } from "../../lib/sidebarView";
 import { SidebarViewMenu } from "./SidebarViewMenu";
 import type { PluginSortSpec } from "../../lib/pluginUi";
@@ -20,9 +19,9 @@ export function SidebarToolbar({
   onNewGroup,
   newGroupDisabled,
   newGroupLocked,
+  onAddProject,
   filterOpen,
   onToggleFilter,
-  headingAnchored = false,
   phoneMenu,
   onHome,
 }: {
@@ -39,10 +38,9 @@ export function SidebarToolbar({
   onNewGroup: () => void;
   newGroupDisabled: boolean;
   newGroupLocked: boolean;
+  onAddProject?: () => void;
   filterOpen: boolean;
   onToggleFilter: () => void;
-  /** The title carries the tour's sidebar step, for a list that fills the screen. */
-  headingAnchored?: boolean;
   /** The app's ⋯, which a phone's title row carries. */
   phoneMenu?: ReactNode;
   /** A phone's drawer titles itself with a Home button, back to the landing page. */
@@ -58,9 +56,8 @@ export function SidebarToolbar({
         <>
           {/* A phone titles the drawer large, as Claude's app does; wide screens keep a quiet label. */}
           <span
-            {...(headingAnchored ? tourAnchor(TOUR_ANCHORS.sidebar) : {})}
             data-testid="sidebar-axis-heading"
-            className={`text-[12px] font-medium text-text-dim max-md:text-[22px] max-md:font-semibold max-md:text-text-primary flex-1 ${
+            className={`md:text-meta font-medium text-text-secondary max-md:text-[22px] max-md:font-semibold max-md:text-text-primary flex-1 ${
               onHome ? "max-md:hidden" : ""
             }`}
           >
@@ -72,7 +69,7 @@ export function SidebarToolbar({
                 type="button"
                 onClick={onHome}
                 data-testid="sidebar-home"
-                className="h-10 pl-3 pr-4 -ml-1 flex items-center gap-2 rounded-full float-control text-[15px] font-semibold text-text-primary cursor-pointer active:scale-95 transition-transform"
+                className="relative tap-44 h-10 pl-3 pr-4 -ml-1 flex items-center gap-2 rounded-full float-control text-[15px] font-semibold text-text-primary cursor-pointer active:scale-95 transition-transform"
               >
                 <House className="size-[18px]" strokeWidth={1.75} aria-hidden />
                 Home
@@ -91,6 +88,7 @@ export function SidebarToolbar({
             onNewGroup={onNewGroup}
             newGroupDisabled={newGroupDisabled}
             newGroupLocked={newGroupLocked}
+            onAddProject={onAddProject}
             filterOpen={filterOpen}
             onToggleFilter={onToggleFilter}
           />

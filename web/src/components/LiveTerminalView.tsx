@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
+import { visibleToolbarKeys } from "../lib/terminalToolbarKeys";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
+import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 
@@ -15,43 +17,68 @@ function typingBarEdgeGap(): number {
 }
 import { ArrowJoystick } from "./ArrowJoystick";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { invalidateRetainedImeContext, resetHiddenInput } from "../lib/mobileKeyboardProxy";
+import {
+  invalidateRetainedImeContext,
+  invalidateRetainedImeContextWhenIdle,
+  resetHiddenInput,
+} from "../lib/mobileKeyboardProxy";
 import { isSecretPromptAt } from "../lib/secretPrompt";
+import { stripAnsi } from "../lib/ansi";
+import { usableAgentProfile } from "../lib/agentProfile";
+import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
-import { EMPTY_TYPED_LINE, typedLineEventForKeys, typedLineReducer } from "../lib/typedLine";
+import { useConnectionBanner, useTerminalConnectionBanner } from "../hooks/useConnectionBanner";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionRecoveryBanner } from "./acp/SessionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
 import { BUTTON_INLINE } from "../lib/surfaces";
-import { ensureSession, ensureTerminal, isStartRefusal, pasteImage } from "../lib/api";
+import {
+  ensureHomeTerminal,
+  ensureSession,
+  ensureTerminal,
+  isStartRefusal,
+  pasteImage,
+  PasteImageError,
+} from "../lib/api";
+import { homeShellPane } from "../lib/homeShells";
+import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
+import type { ShellOwner } from "../lib/pairedShells";
 import type { SessionResponse } from "../lib/types";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
+  cancelPendingSessionInputFocus,
   focusIntentMatches,
   setPendingTerminalFocus,
   type FocusTerminalDetail,
 } from "../lib/terminalFocus";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
 import { isSessionActive } from "../lib/session";
-import { publishLivePane } from "../lib/liveControl";
+import { publishLivePane, type LivePaneControl } from "../lib/liveControl";
+import { SEND_TERMINAL_KEYS_EVENT, type SendTerminalKeysDetail } from "../lib/terminalKeys";
 import { LiveControlStrip } from "./LiveControlStrip";
 import { PromptBlockedNote } from "./PromptBlockedNote";
 
-interface Props {
+type Props = {
   readOnly: boolean;
-  session: SessionResponse;
   active?: boolean;
   recoveryCurrent?: boolean;
-  /** Which tmux surface this view renders. */
-  surface?: "agent" | "paired-host" | "paired-container";
   /** Paired-terminal instance index for the tabbed terminal groups (#2437).
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
-}
+} & (
+  | { surface?: "agent"; session: SessionResponse }
+  | { surface: Exclude<LivePaneControl["surface"], "agent">; session: ShellOwner }
+);
+
+const UPLOAD_REFUSALS: Record<PasteImageError["reason"], string> = {
+  too_large: "images over 5 MiB are refused.",
+  unsupported: "only PNG, JPEG, GIF and WebP images are accepted.",
+  failed: "the upload failed.",
+};
 
 /** How long a blocked key's "Not sent" text holds; each further blocked key restarts it. */
 export const BLOCKED_HOLD_MS = 2000;
@@ -68,53 +95,72 @@ const SURFACES = {
     focusTarget: "paired" as const,
     dataTerm: "paired",
   },
+  home: { wsPath: "/api/home-terminal/live-ws", focusTarget: "paired" as const, dataTerm: "paired" },
 };
 
+function restartGeneration(
+  session: SessionResponse,
+  previous: SessionResponse,
+  pending: number | null,
+  attached?: string,
+) {
+  const { status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
+  if (reservation && reservation.op !== "launch" && reservation.op !== "capture") return null;
+  if (status === "Starting") {
+    if (reservation?.op === "launch") return generation;
+    return pending ?? previous.lifecycle_generation + 1;
+  }
+  if (session.agent_launch_at) {
+    if (session.agent_launch_at === attached) return null;
+    const advanced = generation > previous.lifecycle_generation || previous.lifecycle_reservation?.op === "launch";
+    if (advanced && session.agent_launch_at !== previous.agent_launch_at) return generation;
+  }
+  if (status === "Error") return pending ?? generation + 1;
+  if (reservation?.op === "capture" && pending !== null && pending > previous.lifecycle_generation) return null;
+  return pending;
+}
+
 /** Touch-device agent terminal: chrome around the capture-snapshot live pane (MobileLiveTerminal). */
-export function LiveTerminalView({
-  session,
-  readOnly,
-  active = true,
-  surface = "agent",
-  terminalIndex = 0,
-  recoveryCurrent = false,
-}: Props) {
+export function LiveTerminalView(props: Props) {
+  const { session, readOnly, active = true, surface = "agent", terminalIndex = 0, recoveryCurrent = false } = props;
+  const agent = props.surface === undefined || props.surface === "agent" ? props.session : null;
   const base = SURFACES[surface];
   const { focusTarget, dataTerm } = base;
   // Two docks can each show a paired terminal, so paired focus intents name the one they mean.
   const focusIndex = surface === "agent" ? undefined : terminalIndex;
-  const focusSession = surface === "agent" ? undefined : session.id;
+  const focusSession = session.id;
   // Paired terminals carry their instance index as a query param so the
   // server attaches the right tmux session; the agent surface ignores it.
-  const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}`;
+  const pane = surface === "home" ? `&pane=${encodeURIComponent(homeShellPane(terminalIndex) ?? "null")}` : "";
+  const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}${pane}`;
   // Touch-only chrome (the soft-keyboard toolbar and its toggle FAB) is pointless with a physical keyboard, so it
   // stays off fine-pointer devices now that this view also renders on desktop.
   const coarse = useIsCoarsePointer();
+  const projection = agent?.recovery;
   const [recoverySnapshot, setRecoverySnapshot] = useState({
     id: session.id,
-    projection: session.recovery,
+    projection,
     current: recoveryCurrent,
-    diagnostic: session.recovery ?? null,
+    diagnostic: projection ?? null,
   });
   if (
     recoverySnapshot.id !== session.id ||
-    recoverySnapshot.projection !== session.recovery ||
+    recoverySnapshot.projection !== projection ||
     recoverySnapshot.current !== recoveryCurrent
   ) {
     setRecoverySnapshot({
       id: session.id,
-      projection: session.recovery,
+      projection,
       current: recoveryCurrent,
       diagnostic:
-        recoverySnapshot.id === session.id &&
-        (session.recovery === undefined || (!recoveryCurrent && session.recovery === null))
+        recoverySnapshot.id === session.id && (projection === undefined || (!recoveryCurrent && projection === null))
           ? recoverySnapshot.diagnostic
-          : (session.recovery ?? null),
+          : (projection ?? null),
     });
   }
   const recovery =
     surface === "agent"
-      ? (session.recovery ?? (recoverySnapshot.id === session.id ? recoverySnapshot.diagnostic : null))
+      ? (projection ?? (recoverySnapshot.id === session.id ? recoverySnapshot.diagnostic : null))
       : null;
   const [ensureState, setEnsureState] = useState<"pending" | "ready" | "error">("pending");
   const [ensureWarning, setEnsureWarning] = useState<string | null>(null);
@@ -128,8 +174,13 @@ export function LiveTerminalView({
   const errored = surface === "agent" && session.status === "Error";
   // One deleted from the panel keeps it, without Restart.
   const [wasErrored, setWasErrored] = useState(errored);
-  if (errored !== wasErrored && (errored || session.status !== "Deleting")) setWasErrored(errored);
   const errorHeld = errored || (wasErrored && session.status === "Deleting");
+  const waitForLaunch =
+    wasErrored &&
+    (readOnly || ensureState === "ready") &&
+    (session.status === "Starting" || !!agent?.lifecycle_reservation);
+  if (wasErrored !== errorHeld && !waitForLaunch) setWasErrored(errorHeld);
+  const terminalHeld = errorHeld || waitForLaunch;
   const terminalReadOnly = readOnly || recovery !== null;
   const [observeTarget, setObserveTarget] = useState<{
     sessionId: string;
@@ -141,28 +192,39 @@ export function LiveTerminalView({
     observeTarget !== null &&
     observeTarget.sessionId === session.id &&
     recoveryCurrent &&
-    session.recovery?.actions.attach === true &&
-    observeTarget.expected === session.recovery.expected &&
-    observeTarget.observeExpected === session.recovery.observe_expected;
+    projection?.actions.attach === true &&
+    observeTarget.expected === projection.expected &&
+    observeTarget.observeExpected === projection.observe_expected;
+  if (observeTarget && !observing) setObserveTarget(null);
   const observationPath = observing
     ? `${base.wsPath}?observe=true&expected=${encodeURIComponent(observeTarget.expected)}&observe_expected=${encodeURIComponent(observeTarget.observeExpected)}`
     : wsPath;
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
-  const receiveAgentClipboard = useCallback((text: string) => {
-    const armed = clipboardArmRef.current;
-    clipboardArmRef.current = null;
-    if (!armed?.resolve(text)) void writeClipboard(text);
-  }, []);
+  const receiveAgentClipboard = useCallback(
+    (text: string) => {
+      const armed = clipboardArmRef.current;
+      clipboardArmRef.current = null;
+      // A retained terminal still receives socket frames while another Session is shown.
+      if (!active) {
+        armed?.cancel();
+        return;
+      }
+      if (!armed?.resolve(text)) void writeClipboard(text);
+    },
+    [active],
+  );
   const armAgentClipboard = useCallback(() => {
+    if (!active) return;
     clipboardArmRef.current?.cancel();
     clipboardArmRef.current = armClipboardWrite();
-  }, []);
+  }, [active]);
+  // Hiding a terminal, like unmounting one, revokes an outstanding copy gesture.
   useEffect(
     () => () => {
       clipboardArmRef.current?.cancel();
       clipboardArmRef.current = null;
     },
-    [],
+    [active],
   );
   // Each surface is its own pane, so a grid on one must not clear another's dismissal. Callers key this view by
   // session, surface and index, so the key is fixed for its lifetime.
@@ -187,13 +249,42 @@ export function LiveTerminalView({
     safeRemoveItem(stripCollapseKey);
     setStripCollapsed(false);
   }, [stripCollapseKey]);
+  const [blockedHold, setBlockedHold] = useState<{ text: string; allowWhileOwner: boolean } | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdNotice = useCallback((text: string, allowWhileOwner = false) => {
+    setBlockedHold({ text, allowWhileOwner });
+    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = setTimeout(() => {
+      holdTimerRef.current = null;
+      setBlockedHold(null);
+    }, BLOCKED_HOLD_MS);
+  }, []);
+  useEffect(
+    () => () => {
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+    },
+    [],
+  );
   // Read-only live routes observe existing panes; their backend fences forbid creation, claims and resizing.
   const live = useLiveTerminal(
-    observing ? session.id : !recovery && !errorHeld && (readOnly || ensureState === "ready") ? session.id : null,
+    observing || (!recovery && readOnly) || (!readOnly && ensureState === "ready") ? session.id : null,
     terminalReadOnly,
     observationPath,
     receiveAgentClipboard,
     clearPipeNoticeDismissal,
+    (reason) => {
+      if (reason === "unconfirmed") holdNotice("Terminal input was not confirmed.", true);
+      else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
+      else holdNotice("Not sent: terminal not connected.");
+    },
+    agent
+      ? {
+          errorHeld: !observing && terminalHeld,
+          recoveryOnly: recovery !== null && !observing,
+          starting: agent.status === "Starting",
+          launchAt: agent.agent_launch_at,
+        }
+      : undefined,
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).
@@ -210,10 +301,17 @@ export function LiveTerminalView({
   const [keyboardSeen, setKeyboardSeen] = useState(false);
   const seen = terminalFocused && (keyboardSeen || keyboardOpen);
   if (seen !== keyboardSeen) setKeyboardSeen(seen);
+  // iOS can drop the keyboard and keep the focus, as after an app switch.
+  const typingInTerminal = terminalFocused && (keyboardOpen || !keyboardSeen);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
-  // Mounted before the socket opens, like the typing bar, so the first resize counts it. With no keys the toolbar
-  // renders nothing, so the bar keeps the bottom edge.
-  const keyRowShown = !terminalReadOnly && coarse && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
+  // Mounted before the socket opens so the first resize counts it. Ctrl shows only while typing; with none
+  // left the toolbar renders nothing, so the bar keeps the bottom edge. Always mode keeps a saved Ctrl.
+  const toolbarKeys = visibleToolbarKeys(webSettings.mobileToolbarKeys, typingInTerminal, mobileKeyBar === "always");
+  // includes() here, not in the bar props: that call makes the compiler reject clearCtrl's memo.
+  const toolbarHasCompose = toolbarKeys.includes("compose");
+  const keyRowShown = !terminalReadOnly && coarse && showKeyBar && toolbarKeys.length > 0;
+  // A hidden toggle is never armed. Hide, OS dismiss, and blur all drop the latch when Ctrl unmounts.
+  const ctrlShown = keyRowShown && toolbarKeys.includes("ctrl");
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
   // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
   // Always the row is part of the layout and counts.
@@ -226,34 +324,29 @@ export function LiveTerminalView({
     return () => observer.disconnect();
   }, [keyRowEl]);
   const transientRowHeight = keyRowShown && keyRowEl && mobileKeyBar === "keyboard" ? keyRowSpace : 0;
-  const [typedLine, onTyped] = useReducer(typedLineReducer, EMPTY_TYPED_LINE);
   const notOwner = live.state.ownerKnown && !live.state.isOwner;
-  // A reconnect keeps the line, as tmux does; another Session, a view-only switch or another window taking
-  // control starts it over.
-  const typedScope = `${session.id}:${readOnly}:${notOwner}`;
-  const [typedFor, setTypedFor] = useState(typedScope);
-  if (typedScope !== typedFor) {
-    setTypedFor(typedScope);
-    onTyped({ type: "clear" });
-  }
-  // A password prompt ending at the cursor hides the bar's copy of the line. A frame without a reliable cursor keeps
-  // the last answer, so a prompt stays masked until a frame shows it gone.
+  // A password prompt ending at the cursor hides Compose. A frame without a reliable cursor keeps the last answer, so
+  // a prompt counts until a frame shows it gone.
   const frame = live.state.frame;
   const frameRows = frame?.cursor ? (frame.lines ?? frameLines(frame.content)) : null;
   const [secretPrompt, setSecretPrompt] = useState(false);
   const atSecretPrompt =
     frame?.cursor && frameRows
-      ? isSecretPromptAt(
-          frameRows,
-          frame.wrapped,
-          cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y),
-          typedLine,
-        )
+      ? isSecretPromptAt(frameRows, frame.wrapped, cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y))
       : secretPrompt;
-  if (atSecretPrompt !== secretPrompt) {
-    setSecretPrompt(atSecretPrompt);
-    onTyped({ type: "mask", on: atSecretPrompt });
-  }
+  if (atSecretPrompt !== secretPrompt) setSecretPrompt(atSecretPrompt);
+  // Only an Agent waiting on one of its option prompts; read inside Enter's tap, from the screen as drawn.
+  const freeText =
+    surface === "agent" && session.status === "Waiting"
+      ? usableAgentProfile(session.agent_profile).free_text_options
+      : null;
+  const enterOpensKeyboard = useCallback(() => {
+    if (!freeText || !frame) return false;
+    const rows = frame.lines ?? frameLines(frame.content);
+    const top = Math.max(0, rows.length - frame.rows);
+    const wrapped = frame.wrapped?.filter((row) => row >= top).map((row) => row - top);
+    return highlightsFreeTextOption(rows.slice(top).map(stripAnsi), freeText, wrapped);
+  }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly: terminalReadOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
@@ -274,6 +367,7 @@ export function LiveTerminalView({
   const [ctrlActive, setCtrlActive] = useState(false);
   const ctrlActiveRef = useRef(false);
   const clearCtrl = useCallback(() => setCtrlActive(false), []);
+  if (!ctrlShown && ctrlActive) setCtrlActive(false);
   useEffect(() => {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
@@ -284,11 +378,15 @@ export function LiveTerminalView({
   const retryComposeAllowed =
     retryCompose === null ||
     (recoveryCurrent &&
-      session.recovery?.actions.retry_operation === true &&
+      projection?.actions.retry_operation === true &&
       retryCompose.sessionId === session.id &&
-      retryCompose.expected === session.recovery.expected);
+      retryCompose.expected === projection.expected);
 
-  const viewOnly = !readOnly && live.state.connected && notOwner;
+  const retryWriter = !readOnly && active && !observing && live.canRetryExistingWriter;
+  const composeCanSend = retryCompose
+    ? retryComposeAllowed && retryWriter
+    : !terminalReadOnly && active && live.state.connected && live.state.ownerKnown && live.state.isOwner;
+  const viewOnly = !terminalReadOnly && live.state.connected && notOwner;
   // Take control hides the strip first, so the claim resizes the pane once, to the grid without it.
   const { claimAfterResize } = live;
   const [claiming, setClaiming] = useState(false);
@@ -317,39 +415,34 @@ export function LiveTerminalView({
     if (claimingTimerRef.current) clearTimeout(claimingTimerRef.current);
     claimingTimerRef.current = setTimeout(() => setClaiming(false), CLAIMING_TIMEOUT_MS);
   }, [claimAfterResize, coarse]);
-  const [blockedHold, setBlockedHold] = useState<string | null>(null);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    },
-    [],
-  );
+  const banner = useTerminalConnectionBanner(live.state, live.maxRetries);
+  const daemonBanner = useConnectionBanner();
+  const blockedReason = readOnly
+    ? "Not sent: this Daemon is read-only."
+    : notOwner
+      ? "Not sent. Take control to type."
+      : live.state.connected && !live.state.ownerKnown
+        ? "Not sent: still connecting."
+        : "Not sent: terminal not connected.";
   const noteBlocked = useCallback(() => {
-    setBlockedHold(
-      readOnly
-        ? "Not sent: this Daemon is read-only."
-        : notOwner
-          ? "Not sent. Take control to type."
-          : "Not sent: terminal not connected.",
-    );
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    holdTimerRef.current = setTimeout(() => {
-      holdTimerRef.current = null;
-      setBlockedHold(null);
-    }, BLOCKED_HOLD_MS);
-  }, [notOwner, readOnly]);
+    if (banner === null && daemonBanner === null) holdNotice(blockedReason);
+  }, [banner, daemonBanner, blockedReason, holdNotice]);
   // Holding control drops the hold at once: no notice may resize a terminal this tab sizes.
   const holdShown =
-    blockedHold !== null && !claiming && (readOnly || notOwner || !live.state.connected) ? blockedHold : null;
-  const { sendData, sendPaste, manualReconnect, reconnectAndClaim } = live;
+    blockedHold !== null &&
+    !claiming &&
+    banner === null &&
+    daemonBanner === null &&
+    (blockedHold.allowWhileOwner || readOnly || notOwner || !live.state.connected || !live.state.ownerKnown)
+      ? blockedHold.text
+      : null;
+  const { sendData, sendPaste, submitPaste, submitRecoveryPaste, sendKeysNow, manualReconnect, reconnectAndClaim } =
+    live;
   // Automatic redials keep the dismissal; only a reconnect the user asked for brings the notice back.
   const reconnect = useCallback(() => {
     clearPipeNoticeDismissal();
     manualReconnect();
   }, [clearPipeNoticeDismissal, manualReconnect]);
-  // Explicit sends (toolbar, paste, compose) always report a drop; typed keys only when another window has
-  // control or the Daemon is read-only, not while the connection banner already says why.
   const sendDataOrReport = useCallback(
     (data: string) => {
       const ok = sendData(data);
@@ -365,14 +458,6 @@ export function LiveTerminalView({
       return ok;
     },
     [sendPaste, noteBlocked],
-  );
-  const sendTyped = useCallback(
-    (data: string) => {
-      const ok = sendData(data);
-      if (!ok && (notOwner || readOnly)) noteBlocked();
-      return ok;
-    },
-    [sendData, noteBlocked, notOwner, readOnly],
   );
   // While view only the terminal sends no keys, so during a hold Tab can reach Take control.
   const escapeTabToTakeControl = useCallback(() => {
@@ -419,54 +504,46 @@ export function LiveTerminalView({
   const sendArrow = useCallback(
     (sequence: string) => {
       invalidateRetainedImeContext(inputRef.current);
-      if (sendDataOrReport(sequence)) onTyped({ type: "clear" });
+      sendDataOrReport(sequence);
     },
     [sendDataOrReport],
   );
+  // Keys a menu sends to this Session's agent, such as Cycle mode's Shift+Tab. Never queued: taps during a reconnect
+  // would replay together and step the mode several times unseen.
+  const socketOpen = live.state.connected;
+  useEffect(() => {
+    if (surface !== "agent" || terminalReadOnly) return;
+    const onKeys = (e: Event) => {
+      const detail = (e as CustomEvent<SendTerminalKeysDetail>).detail;
+      if (detail.sessionId !== session.id) return;
+      if (sendKeysNow(detail.data)) detail.result = true;
+      else if (!socketOpen) detail.result = "Not sent: the terminal isn't connected";
+      else if (notOwner) detail.result = "Not sent: another window has control";
+      else detail.result = "Not sent: the terminal is still connecting";
+    };
+    window.addEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
+    return () => window.removeEventListener(SEND_TERMINAL_KEYS_EVENT, onKeys);
+  }, [surface, terminalReadOnly, session.id, sendKeysNow, socketOpen, notOwner]);
+  // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
-    (text: string, submit: boolean) => {
-      if (!retryComposeAllowed) return false;
+    (text: string) => {
+      if (!composeCanSend || !(retryCompose ? submitRecoveryPaste(text) : submitPaste(text))) return false;
       invalidateRetainedImeContext(inputRef.current);
-      const ok = sendPasteOrReport(text, submit);
-      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
-      return ok;
+      return true;
     },
-    [sendPasteOrReport, retryComposeAllowed],
+    [composeCanSend, retryCompose, submitRecoveryPaste, submitPaste],
   );
-  const sendToolbarKeys = useCallback(
-    (data: string) => {
-      const ok = sendDataOrReport(data);
-      if (ok) onTyped(typedLineEventForKeys(data));
-      return ok;
-    },
-    [sendDataOrReport],
-  );
-  const sendToolbarPaste = useCallback(
-    (text: string, submit: boolean) => {
-      const ok = sendPasteOrReport(text, submit);
-      if (ok) onTyped(submit ? { type: "clear" } : { type: "paste", text });
-      return ok;
-    },
-    [sendPasteOrReport],
-  );
-  // The pane line may change while the keyboard is closed, so each open starts from an empty bar.
-  const onInputFocusChange = useCallback((focused: boolean) => {
-    setInputFocused(focused);
-    onTyped({ type: "clear" });
-  }, []);
-  const onProxyFocusChange = useCallback((focused: boolean) => {
-    setProxyFocused(focused);
-    onTyped({ type: "clear" });
-  }, []);
-  // What was typed at a password prompt also sits in the hidden inputs as IME context: drop it on entering and on
-  // leaving, so none of it stays in the page. Only the foreground terminal may reset App's proxy.
+  // Drop the hidden inputs' IME context on entering and leaving a password prompt, so none of it stays in the page.
+  // Only the foreground terminal may reset App's proxy.
   const maskedRef = useRef(false);
   useLayoutEffect(() => {
     if (maskedRef.current === secretPrompt) return;
     maskedRef.current = secretPrompt;
-    if (active) invalidateRetainedImeContext(inputRef.current);
+    if (active) invalidateRetainedImeContextWhenIdle(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
+  const draftKey = composeDraftKey(session.id, surface, terminalIndex);
+  const hasDraft = useComposeDraftSaved(draftKey);
   const openCompose = useCallback(() => {
     setRetryCompose(null);
     flushSync(() => setComposeOpen(true));
@@ -488,20 +565,35 @@ export function LiveTerminalView({
     setObservationError(null);
   }
   const lastEnsuredSessionIdRef = useRef<string | null>(null);
+  const { captureSocket } = live;
   const captureWriteAdmission = useCallback(() => {
     const policy = policyRef.current;
+    const sameSocket = captureSocket();
     return () =>
       policyRef.current === policy &&
+      sameSocket() &&
       !policy.readOnly &&
       policy.sessionId === session.id &&
       policy.surface === surface &&
       policy.terminalIndex === terminalIndex;
-  }, [session.id, surface, terminalIndex]);
+  }, [session.id, surface, terminalIndex, captureSocket]);
 
   const uploadPastedImage = useCallback(
-    (file: File, canWrite: () => boolean) =>
-      canWrite() ? pasteImage(session.id, file, canWrite) : Promise.resolve(null),
-    [session.id],
+    async (file: File, canWrite: () => boolean) => {
+      if (!canWrite()) return null;
+      if (surface === "home") {
+        reportError(`${file.name || "Image"} not attached: this terminal takes no images.`);
+        return null;
+      }
+      try {
+        return await pasteImage(session.id, file, surface, canWrite);
+      } catch (e) {
+        const reason = e instanceof PasteImageError ? e.reason : "failed";
+        reportError(`${file.name || "Image"} not attached: ${UPLOAD_REFUSALS[reason]}`);
+        return null;
+      }
+    },
+    [session.id, surface],
   );
 
   const focusSelf = useCallback(() => {
@@ -546,7 +638,9 @@ export function LiveTerminalView({
     const ensure =
       surface === "agent"
         ? ensureSession(session.id, controller.signal)
-        : ensureTerminal(session.id, terminalIndex, surface === "paired-container", controller.signal);
+        : surface === "home"
+          ? ensureHomeTerminal(terminalIndex)
+          : ensureTerminal(session.id, terminalIndex, surface === "paired-container", controller.signal);
     return ensure
       .then((res) => {
         if (controller.signal.aborted) return;
@@ -557,8 +651,11 @@ export function LiveTerminalView({
         } else if (res.error === "lifecycle_busy" && sentWhileStarting) {
           setEnsureAfterStart(true);
         } else {
+          if (surface === "agent") cancelPendingSessionInputFocus(session.id);
           setEnsureState("error");
-          setEnsureError(res.message ?? "Could not start session.");
+          setEnsureError(
+            res.message ?? (surface === "home" ? "Could not start the terminal." : "Could not start session."),
+          );
           setEnsureRetryable(!isStartRefusal(res.error));
         }
       })
@@ -572,34 +669,20 @@ export function LiveTerminalView({
   useEffect(() => {
     const policy = policyRef.current;
     if (policy.readOnly || policy.errorHeld || startRef.current.awaitingStart) return;
-    if (lastEnsuredSessionIdRef.current === policy.sessionId) {
-      if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-      return;
-    }
+    if (lastEnsuredSessionIdRef.current === policy.sessionId) return;
     void retryEnsure();
-  }, [
-    session.id,
-    shelved,
-    readOnly,
-    errorHeld,
-    ensureAfterStart,
-    awaitingStart,
-    focusSelf,
-    focusTarget,
-    focusIndex,
-    focusSession,
-    retryEnsure,
-  ]);
+  }, [session.id, shelved, readOnly, errorHeld, ensureAfterStart, awaitingStart, retryEnsure]);
 
-  // Drain a pending focus latch once the pane is mounted.
+  // Drain a pending focus latch once the pane is mounted and shown.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (readOnly || ensureState !== "ready") return;
+    if (readOnly || terminalHeld || !active || ensureState !== "ready") return;
     if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-  }, [ensureState, readOnly, focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [ensureState, readOnly, terminalHeld, active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  // Cmd+` shortcut focuses this terminal when it is the dispatched target.
+  // A focus request (Cmd+`, a sidebar select) for this terminal focuses it. A kept hidden view leaves the latch for its activation.
   useEffect(() => {
+    if (!active) return;
     const onFocusEvent = (e: Event) => {
       const detail = (e as CustomEvent<FocusTerminalDetail>).detail;
       if (policyRef.current.readOnly || !focusIntentMatches(detail, focusTarget, focusIndex, focusSession)) return;
@@ -610,35 +693,45 @@ export function LiveTerminalView({
     };
     window.addEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
     return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
-  }, [focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  // Stop then Start leaves a dead pane's closed socket behind. Latch the Start edge until the 4001 close
-  // arrives (either order), consume it once so a crash-looping agent cannot retrigger it, and drop it
-  // once a healthy replacement socket connects, so a later exit is not auto-restarted. The old socket may still be
-  // open when Start lands, so only a false to true edge clears it.
-  const prevStatusRef = useRef({ id: session.id, status: session.status });
+  const { paneDead, connected, agentLaunchAt, launchAtDial } = live.state;
+  const prevStatusRef = useRef({ agent, connected });
   const startedRef = useRef(false);
-  const wasConnectedRef = useRef(false);
-  const sessionActive = isSessionActive(session.status);
-  const { paneDead, connected } = live.state;
+  const restartAtRef = useRef<number | null>(agent?.status === "Starting" ? agent.lifecycle_generation : null);
   useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = { id: session.id, status: session.status };
-    if (readOnly || prev.id !== session.id) startedRef.current = false;
-    else if (prev.status === "Stopped" && sessionActive) startedRef.current = true;
-    if (connected && !wasConnectedRef.current) startedRef.current = false;
-    wasConnectedRef.current = connected;
+    const { agent: previous, connected: wasConnected } = prevStatusRef.current;
+    prevStatusRef.current = { agent, connected };
+    const reset = !agent || previous?.id !== agent.id || agent.status === "Stopped";
+    const opened = connected && !wasConnected;
+    if (reset || readOnly || opened) startedRef.current = false;
+    else if (previous.status === "Stopped" && isSessionActive(agent.status)) startedRef.current = true;
+    restartAtRef.current = reset
+      ? null
+      : restartGeneration(agent, previous, restartAtRef.current, agentLaunchAt ?? launchAtDial);
+    const restarted =
+      agent &&
+      restartAtRef.current !== null &&
+      agent.lifecycle_generation >= restartAtRef.current &&
+      !agent.lifecycle_reservation &&
+      (agent.status === "Running" || agent.status === "Waiting" || agent.status === "Idle");
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (surface === "agent" && !recovery && paneDead && startedRef.current) {
+    if (!recovery && paneDead && (startedRef.current || restarted)) {
+      const ensure = startedRef.current;
       startedRef.current = false;
-      void retryEnsure();
+      restartAtRef.current = null;
+      if (ensure) void retryEnsure();
+      else manualReconnect();
     }
-  }, [session.id, session.status, sessionActive, paneDead, connected, surface, retryEnsure, readOnly, recovery]);
+  }, [agent, paneDead, connected, retryEnsure, manualReconnect, readOnly, agentLaunchAt, launchAtDial, recovery]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
     if (policyRef.current.readOnly) return;
-    inputRef.current?.focus();
+    const input = inputRef.current;
+    // iOS raises no keyboard for an input that kept focus after dropping it, so refocus within the tap.
+    if (input && document.activeElement === input) input.blur();
+    input?.focus();
   }, []);
   const closeKeyboard = useCallback(() => {
     inputRef.current?.blur();
@@ -648,11 +741,13 @@ export function LiveTerminalView({
 
   if (errorHeld && !recovery) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
-  if (!readOnly && !recovery && ensureState === "pending") {
+  if (!recovery && (waitForLaunch || (!readOnly && ensureState === "pending"))) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />
-        <span className="text-xs">Starting session...</span>
+        <span className="text-meta text-text-secondary">
+          {surface === "home" ? "Starting terminal..." : "Starting session..."}
+        </span>
       </div>
     );
   }
@@ -660,7 +755,7 @@ export function LiveTerminalView({
   if (!readOnly && !recovery && ensureState === "error") {
     return (
       <div className="flex-1 flex flex-col items-center justify-center bg-surface-950 gap-2 px-4 text-center">
-        <span className="text-xs text-status-error max-w-md break-words">
+        <span className="text-xs md:text-meta text-status-error max-w-md break-words">
           {ensureError ?? "Could not start session."}
         </span>
         {ensureRetryable && (
@@ -698,10 +793,10 @@ export function LiveTerminalView({
           key={session.id}
           sessionId={session.id}
           recovery={recovery}
-          current={recoveryCurrent && session.recovery != null}
+          current={recoveryCurrent && projection != null}
           readOnly={readOnly}
           onAttach={() => {
-            const current = session.recovery;
+            const current = projection;
             if (!recoveryCurrent || !current?.actions.attach) {
               setObservationError("The current observation permission is unavailable.");
               return;
@@ -720,36 +815,41 @@ export function LiveTerminalView({
               });
           }}
           onRestarted={() => setObserveTarget(null)}
-          onRetryOperation={() => {
-            const current = session.recovery;
-            if (!recoveryCurrent || !current?.actions.retry_operation) return;
-            setRetryCompose((previous) => ({
-              version: (previous?.version ?? 0) + 1,
-              sessionId: session.id,
-              expected: current.expected,
-            }));
-            flushSync(() => setComposeOpen(true));
-          }}
+          onRetryOperation={
+            retryWriter
+              ? () => {
+                  const current = projection;
+                  if (!recoveryCurrent || !current?.actions.retry_operation) return;
+                  setRetryCompose((previous) => ({
+                    version: (previous?.version ?? 0) + 1,
+                    sessionId: session.id,
+                    expected: current.expected,
+                  }));
+                  flushSync(() => setComposeOpen(true));
+                }
+              : undefined
+          }
         />
       )}
       {observationError && <div role="alert">{observationError}</div>}
-      {observing && <div>Observing existing terminal. Use Compose retry for a new operation.</div>}
+      {observing && <div>Observing existing terminal read-only.</div>}
+      {recovery?.actions.retry_operation && !readOnly && !retryWriter && (
+        <p className="px-4 py-2 text-xs text-text-secondary">
+          Retry needs an existing terminal connection with control.
+        </p>
+      )}
       <TerminalConnectionBanners
-        connected={live.state.connected}
-        reconnecting={live.state.reconnecting}
-        retryCount={live.state.retryCount}
-        maxRetries={live.maxRetries}
+        banner={banner}
+        exitedText={surface !== "agent" ? "Shell ended" : recovery ? "Terminal stream closed" : "Agent exited"}
         onRetry={reconnect}
-        paneDead={live.state.paneDead}
-        onRestart={surface === "agent" || readOnly ? undefined : retryEnsure}
-        observeAllowed={!recovery || (recoveryCurrent && recovery.actions.attach)}
-        paneDeadLabel={surface === "agent" ? "Terminal stream closed" : undefined}
+        onRestart={terminalReadOnly ? undefined : retryEnsure}
+        observeAllowed={!recovery || observing}
       />
 
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">
           {ensureWarning && (
-            <span className="text-xs text-status-warning bg-surface-900/90 border border-surface-700/60 rounded-full px-4 py-2 max-w-md break-words text-center">
+            <span className="text-xs md:text-meta text-status-warning-text bg-surface-900/90 border border-surface-700/60 rounded-full px-4 py-2 max-w-md break-words text-center">
               {ensureWarning}
             </span>
           )}
@@ -784,6 +884,7 @@ export function LiveTerminalView({
           transport={live.state.transport}
           armAgentClipboard={armAgentClipboard}
           connected={live.state.connected}
+          isOwner={live.state.isOwner}
           active={active}
           reading={live.state.reading}
           sendResize={live.sendResize}
@@ -791,7 +892,7 @@ export function LiveTerminalView({
           setCadence={live.setCadence}
           enterReading={live.enterReading}
           returnToLive={live.returnToLive}
-          sendData={sendTyped}
+          sendData={sendDataOrReport}
           sendPaste={sendPasteOrReport}
           uploadPastedImage={uploadPastedImage}
           captureWriteAdmission={captureWriteAdmission}
@@ -801,17 +902,13 @@ export function LiveTerminalView({
           ctrlActiveRef={ctrlActiveRef}
           clearCtrl={clearCtrl}
           inputRef={inputRef}
-          onInputFocusChange={onInputFocusChange}
+          onInputFocusChange={setInputFocused}
           chatStyle={surface === "agent"}
           keyboardOpen={keyboardOpen}
           transientRowHeight={transientRowHeight}
-          onTyped={onTyped}
-          onProxyFocusChange={onProxyFocusChange}
+          onProxyFocusChange={setProxyFocused}
           inputDescription={coarse ? `Message ${session.title}` : undefined}
         />
-        {!terminalReadOnly && coarse && live.state.connected && webSettings.showArrowJoystick && (
-          <ArrowJoystick onArrow={sendArrow} />
-        )}
       </div>
 
       <LiveControlStrip
@@ -832,30 +929,40 @@ export function LiveTerminalView({
           title={session.title}
           disabled={!live.state.connected}
           waiting={surface === "agent" && session.status === "Waiting"}
-          keyboardOpen={inputFocused || proxyFocused}
-          typed={typedLine}
+          keyboardOpen={typingInTerminal}
+          secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
-          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          onCompose={keyRowShown && toolbarHasCompose ? undefined : openCompose}
+          joystick={
+            webSettings.showArrowJoystick ? (
+              // Same rule as the key row: a hidden terminal stays mounted, so going inactive ends a drag in progress.
+              <ArrowJoystick onArrow={sendArrow} disabled={!live.state.connected || !active} />
+            ) : undefined
+          }
+          hasDraft={hasDraft}
           bottomEdge={!keyRowShown}
         />
       )}
 
       {keyRowShown && (
         <MobileTerminalToolbar
-          keys={webSettings.mobileToolbarKeys}
-          disabled={!live.state.connected}
+          keys={toolbarKeys}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={!live.state.connected || !active}
           captureWriteAdmission={captureWriteAdmission}
-          sendData={sendToolbarKeys}
-          sendPaste={sendToolbarPaste}
+          sendData={sendDataOrReport}
+          sendPaste={sendPasteOrReport}
           onCompose={openCompose}
-          secretPrompt={typedLine.masked}
+          hasDraft={hasDraft}
+          secretPrompt={secretPrompt}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
           compact={!keyboardOpen && !inputFocused}
           ctrlActive={ctrlActive}
           onCtrlToggle={() => setCtrlActive((v) => !v)}
           onCtrlClear={clearCtrl}
+          enterOpensKeyboard={enterOpensKeyboard}
           rowRef={setKeyRowEl}
         />
       )}
@@ -863,11 +970,16 @@ export function LiveTerminalView({
       {composeOpen && (
         <TerminalComposeSheet
           key={retryCompose?.version ?? 0}
-          draftKey={`${session.id}:${surface}:${terminalIndex}`}
+          draftKey={draftKey}
+          title={session.title}
           freshDraft={retryCompose !== null}
           bottomInset={keyboardHeight}
-          readOnly={readOnly || !retryComposeAllowed}
+          readOnly={readOnly || !retryComposeAllowed || (retryCompose ? !retryWriter : terminalReadOnly)}
+          secretPrompt={secretPrompt}
+          active={active}
           onSubmit={submitCompose}
+          notSentReason={retryCompose ? "Not sent: existing terminal control is unavailable." : blockedReason}
+          canSend={composeCanSend}
           onClose={closeCompose}
         />
       )}

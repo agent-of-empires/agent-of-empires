@@ -95,7 +95,9 @@ export function seedSessionsInRepo(opts: {
     const projectDir = join(home, opts.subdir ?? "repo");
     initWorkingRepo(projectDir, env);
     for (const title of opts.titles) {
-      const res = spawnSync(resolveAoeBinary(), ["add", projectDir, "-t", title, "-c", opts.tool ?? "claude"], { env });
+      const res = spawnSync(resolveAoeBinary(), ["add", projectDir, "-t", title, "-c", opts.tool ?? "fake-agent"], {
+        env,
+      });
       if (res.status !== 0) {
         throw new Error(
           `aoe add failed for ${title}: status=${res.status} stderr=${res.stderr?.toString() ?? "<none>"}`,
@@ -103,4 +105,9 @@ export function seedSessionsInRepo(opts: {
       }
     }
   };
+}
+
+/** dnd-kit's own announcement of a drag, such as "Picked up draggable item" or "Dragging was cancelled". */
+export function dragStatus(page: Page, text: string) {
+  return page.locator("[id^='DndLiveRegion']").filter({ hasText: text });
 }

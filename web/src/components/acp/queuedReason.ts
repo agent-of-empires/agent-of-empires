@@ -34,7 +34,7 @@ export interface QueuedReasonInput {
   agent: string;
   /** This dashboard's connection to the Daemon is open. */
   online: boolean;
-  /** A row hasn't reached the Daemon yet. */
+  /** A row the Daemon still has to confirm, other than one waiting for an earlier message. */
   anyPending: boolean;
   /** A Session that has never started: the Agent it waits for. */
   waitingFor: string | null;

@@ -3,6 +3,7 @@ import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fakeAcpScriptPath, listSessions, seedSessionViaAoeAdd, type ServeHandle } from "./aoeServe";
 import type { ServeOptions } from "./liveTest";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 
 function debugLogPath(home: string): string | undefined {
   // Linux resolves the app dir under XDG_CONFIG_HOME; macOS/Windows under the legacy dot dir.
@@ -47,11 +48,15 @@ export async function waitForAcpReady(
   sessionId: string,
   timeoutMs = 30_000,
   home?: string,
+  afterSeq = 0,
 ): Promise<void> {
   let lastReducedState: unknown = null;
   try {
     const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const url = new URL(`/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=0`, baseUrl);
+    const url = new URL(
+      `/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${afterSeq}&protocol=${RUNTIME_PROTOCOL_VERSION}`,
+      baseUrl,
+    );
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(url, ["aoe-auth"]);
     let lastSeq = -1;
@@ -81,7 +86,7 @@ export async function waitForAcpReady(
         };
         if (frame.session_id !== sessionId) return;
         const startupError = findStartupError([frame]);
-        if (startupError) {
+        if (startupError && typeof frame.seq === "number" && frame.seq > afterSeq) {
           finish(new Error(`ACP startup failed: ${startupError}`));
           return;
         }
@@ -89,7 +94,7 @@ export async function waitForAcpReady(
           frame.kind !== "reduced_state" ||
           typeof frame.seq !== "number" ||
           !Number.isSafeInteger(frame.seq) ||
-          frame.seq < 0 ||
+          frame.seq < afterSeq ||
           frame.seq < lastSeq
         ) {
           return;
@@ -153,19 +158,6 @@ export async function waitForReplayContains(
     .toBe(true);
 }
 
-export async function enableStructuredViewAndWait(
-  baseUrl: string,
-  sessionId: string,
-  timeoutMs = 30_000,
-  home?: string,
-): Promise<void> {
-  const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/acp/enable`, { method: "POST" });
-  if (!res.ok) {
-    throw new Error(`structured view enable failed: status=${res.status} body=${await res.text()}`);
-  }
-  await waitForAcpReady(baseUrl, sessionId, timeoutMs, home);
-}
-
 export async function spawnAcpAgentAndWait(
   baseUrl: string,
   sessionId: string,
@@ -176,7 +168,7 @@ export async function spawnAcpAgentAndWait(
   await waitForAcpReady(baseUrl, sessionId, timeoutMs, home);
 }
 
-/** Explicitly spawn the agent so its ACP session is attached before a test drives it. */
+/** Spawn the Session's configured agent unless a test explicitly selects another one. */
 export async function spawnAcpAgent(baseUrl: string, sessionId: string, agent?: string): Promise<void> {
   const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/acp/spawn`, {
     method: "POST",
@@ -184,7 +176,7 @@ export async function spawnAcpAgent(baseUrl: string, sessionId: string, agent?: 
     body: JSON.stringify({ agent }),
   });
   if (![200, 202, 409].includes(res.status)) {
-    throw new Error(`structured view spawn failed: status=${res.status} body=${await res.text()}`);
+    throw new Error(`structured view spawn failed: ${res.status}: ${await res.text()}`);
   }
 }
 
@@ -199,9 +191,9 @@ export async function sessionIdByTitle(baseUrl: string, title: string): Promise<
 }
 
 type SpawnServe = (opts?: ServeOptions) => Promise<ServeHandle>;
-type AcpSessionOptions = Omit<ServeOptions, "seedFn"> & { title: string; tool?: string };
+type AcpSessionOptions = ServeOptions & { title: string; tool?: string };
 
-/** Create after daemon startup so seeding cannot interrupt Original establishment. */
+/** `seedFn` prepares the environment. Create the session once, after daemon startup. */
 export async function seedAcpSession(
   spawnServe: SpawnServe,
   { title, tool, ...opts }: AcpSessionOptions,
@@ -282,20 +274,8 @@ export async function openStructuredView(
   return box;
 }
 
-/** The `<select>` sibling of a FormFields label. */
-export function settingsSelectByLabel(page: Page, labelText: string): Locator {
-  return page.locator("label").filter({ hasText: labelText }).locator("xpath=..").locator("select").first();
-}
-
 export async function openSettingsTab(page: Page, label: string): Promise<void> {
   await page.getByRole("button", { name: label, exact: true }).click();
-}
-
-/** Wait until the Profile select resolves, so the profile-driven settings refetch cannot clobber an edit. */
-export async function waitForSettingsLoaded(page: Page): Promise<void> {
-  const profileSelect = settingsSelectByLabel(page, "Profile");
-  await expect(profileSelect).toBeVisible({ timeout: 10_000 });
-  await expect.poll(async () => (await profileSelect.inputValue()).length, { timeout: 10_000 }).toBeGreaterThan(0);
 }
 
 /** Attach the daemon debug.log tail and fake-acp.log; call before the server's HOME is deleted. */

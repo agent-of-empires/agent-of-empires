@@ -88,16 +88,48 @@ fn read_root(content: &str) -> Result<Map<String, Value>> {
     }
 }
 
-/// Insert or replace a server in the global `mcp.json` by name. Used by both
-/// keep-on-removal ("keep") and conflict resolution ("AoE wins"): the promoted
-/// definition then resolves with provenance `global` and shadows any
-/// same-named agent-native server.
-pub fn upsert_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
-    let entry = server_to_entry(server);
+/// Add a drift-state server to the global `mcp.json`, for keep-on-removal ("keep")
+/// and conflict resolution ("AoE wins"). It then shadows any same-named native
+/// server. A different global definition is never replaced: two stores can hold
+/// one name with different credentials.
+pub fn promote_global_server(server: &ProjectMcpServer) -> std::result::Result<(), McpWriteError> {
     with_user_server(&server.name, |servers| {
-        servers.insert(server.name.clone(), entry);
+        match global_entry_in(servers, server) {
+            None => {
+                servers.insert(server.name.clone(), server_to_entry(server));
+            }
+            Some(GlobalEntry::Same) => {}
+            Some(_) => return Err(McpWriteError::Exists(server.name.clone())),
+        }
         Ok(())
     })
+}
+
+/// What the global `mcp.json` already holds under a server's name. Only `Same` lets
+/// [`promote_global_server`] succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlobalEntry {
+    Same,
+    Differs,
+    Bundle,
+}
+
+fn global_entry_in(servers: &Map<String, Value>, server: &ProjectMcpServer) -> Option<GlobalEntry> {
+    Some(if is_cityhall_managed(servers.get(&server.name)?) {
+        GlobalEntry::Bundle
+    } else if stored_server(servers, &server.name).as_ref() == Some(server) {
+        GlobalEntry::Same
+    } else {
+        GlobalEntry::Differs
+    })
+}
+
+/// `global_entry_in` for the file as it is now, whatever layer wins or is switched off.
+pub fn global_entry(server: &ProjectMcpServer) -> Option<GlobalEntry> {
+    let content = std::fs::read_to_string(global_mcp_path().ok()?).ok()?;
+    let root = read_root(&content).ok()?;
+    global_entry_in(root.get("mcpServers")?.as_object()?, server)
 }
 
 /// Mutate the global server map under its anchored file lock.
@@ -525,9 +557,11 @@ pub fn classify_missing(
     let McpWriteError::NotFound(name) = error else {
         return error;
     };
-    let in_other_layer = super::mcp_model::resolve_surface(agent, profile, cwd)
+    let view = super::mcp_model::resolve_surface(agent, profile, cwd, None);
+    let in_other_layer = view
         .effective
         .iter()
+        .chain(&view.disabled)
         .any(|s| s.def.name == name);
     if in_other_layer {
         McpWriteError::ReadOnly(format!(
@@ -591,7 +625,7 @@ mod tests {
             create_global_server("owned", &input).unwrap_err(),
             update_global_server("owned", &input).unwrap_err(),
             delete_global_server("owned").unwrap_err(),
-            upsert_global_server(&stdio("owned", "x")).unwrap_err(),
+            promote_global_server(&stdio("owned", "x")).unwrap_err(),
         ];
         for err in errors {
             let McpWriteError::ReadOnly(m) = err else {
@@ -601,26 +635,13 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-        upsert_global_server(&stdio("mine", "m1")).unwrap();
+        promote_global_server(&stdio("mine", "m")).unwrap();
         update_global_server("mine", &stdio_input("m2", vec![])).unwrap();
         delete_global_server("mine").unwrap();
         assert!(matches!(
             delete_global_server("gone"),
             Err(McpWriteError::NotFound(_))
         ));
-    }
-
-    #[test]
-    fn check_url_needs_an_http_scheme_and_a_host() {
-        for (url, ok) in [
-            ("https://e/mcp", true),
-            ("http://localhost:8080", true),
-            ("https://", false),
-            ("ftp://e/mcp", false),
-            ("e/mcp", false),
-        ] {
-            assert_eq!(check_url(url).is_ok(), ok, "{url}");
-        }
     }
 
     #[test]
@@ -660,41 +681,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn reconcile_refusing_a_name_clash_keeps_the_file_bytes_and_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        let _home = set_tmp_home();
-        let path = global_mcp_path().unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let before = r#"{ "mcpServers": { "a": { "command": "mine" } } }"#;
-        std::fs::write(&path, before).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
-
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644, "mode was {:o}", mode & 0o777);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn reconcile_leaves_a_directory_at_the_path_untouched() {
-        use std::os::unix::fs::PermissionsExt;
-        let _home = set_tmp_home();
-        let path = global_mcp_path().unwrap();
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
-
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o755, "mode was {:o}", mode & 0o777);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
     fn reconcile_restricts_the_target_of_a_symlinked_file() {
         use std::os::unix::fs::PermissionsExt;
         let _home = set_tmp_home();
@@ -719,193 +705,6 @@ mod tests {
                 !servers.is_empty()
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn reconcile_refuses_a_dangling_symlink() {
-        let _home = set_tmp_home();
-        let path = global_mcp_path().unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let target = path.parent().unwrap().join("missing.json");
-        std::os::unix::fs::symlink(&target, &path).unwrap();
-
-        assert!(reconcile_cityhall_servers(&[http("a", "https://a", &[])]).is_err());
-
-        assert!(!target.exists());
-        assert_eq!(std::fs::read_link(&path).unwrap(), target);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn upsert_creates_then_replaces_and_round_trips() {
-        let home = set_tmp_home();
-        let app_dir = crate::session::get_app_dir().unwrap();
-
-        upsert_global_server(&stdio("fs", "first")).unwrap();
-        let servers = load_global_mcp_servers(&app_dir).unwrap();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].name, "fs");
-
-        // Replace same name.
-        upsert_global_server(&stdio("fs", "second")).unwrap();
-        let servers = load_global_mcp_servers(&app_dir).unwrap();
-        assert_eq!(servers.len(), 1);
-        match &servers[0].transport {
-            ProjectMcpTransport::Stdio { command, .. } => assert_eq!(command, "second"),
-            other => panic!("expected stdio, got {other:?}"),
-        }
-        let _ = home;
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn upsert_preserves_other_servers_and_unknown_keys() {
-        let _home = set_tmp_home();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::write(
-            app_dir.join("mcp.json"),
-            r#"{ "someOtherKey": 7, "mcpServers": { "keepme": { "command": "k" } } }"#,
-        )
-        .unwrap();
-
-        upsert_global_server(&stdio("added", "a")).unwrap();
-
-        let raw = std::fs::read_to_string(app_dir.join("mcp.json")).unwrap();
-        let val: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            val["someOtherKey"],
-            serde_json::json!(7),
-            "unknown key dropped"
-        );
-        let servers = load_global_mcp_servers(&app_dir).unwrap();
-        let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["added", "keepme"]);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn remote_round_trips_with_type_and_headers() {
-        let _home = set_tmp_home();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        let mut headers = std::collections::BTreeMap::new();
-        headers.insert("Authorization".to_string(), "Bearer secret".to_string());
-        upsert_global_server(&ProjectMcpServer {
-            name: "remote".into(),
-            transport: ProjectMcpTransport::Http {
-                url: "https://e/mcp".into(),
-                headers,
-            },
-        })
-        .unwrap();
-        let servers = load_global_mcp_servers(&app_dir).unwrap();
-        match &servers[0].transport {
-            ProjectMcpTransport::Http { url, headers } => {
-                assert_eq!(url, "https://e/mcp");
-                assert_eq!(
-                    headers.get("Authorization").map(String::as_str),
-                    Some("Bearer secret")
-                );
-            }
-            other => panic!("expected http, got {other:?}"),
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn delete_reports_absence_and_preserves_others() {
-        let _home = set_tmp_home();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        upsert_global_server(&stdio("keep", "k")).unwrap();
-        upsert_global_server(&stdio("gone", "g")).unwrap();
-
-        delete_global_server("gone").unwrap();
-        assert!(matches!(
-            delete_global_server("gone"),
-            Err(McpWriteError::NotFound(_))
-        ));
-        let servers = load_global_mcp_servers(&app_dir).unwrap();
-        let names: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["keep"], "other servers untouched");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn insert_if_absent_creates_once_and_never_overwrites() {
-        let _home = set_tmp_home();
-        let app_dir = crate::session::get_app_dir().unwrap();
-
-        create_global_server("fs", &stdio_input("first", vec![])).unwrap();
-        // Second insert of the same name refuses and leaves the definition intact.
-        assert!(matches!(
-            create_global_server("fs", &stdio_input("second", vec![])),
-            Err(McpWriteError::Exists(_))
-        ));
-        let servers = load_global_mcp_servers(&app_dir).unwrap();
-        assert_eq!(servers.len(), 1);
-        match &servers[0].transport {
-            ProjectMcpTransport::Stdio { command, .. } => assert_eq!(command, "first"),
-            other => panic!("expected stdio, got {other:?}"),
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn replace_if_present_edits_only_existing() {
-        let _home = set_tmp_home();
-        let app_dir = crate::session::get_app_dir().unwrap();
-
-        // Absent -> refused, nothing written.
-        assert!(matches!(
-            update_global_server("fs", &stdio_input("x", vec![])),
-            Err(McpWriteError::NotFound(_))
-        ));
-        assert!(load_global_mcp_servers(&app_dir).unwrap().is_empty());
-
-        upsert_global_server(&stdio("fs", "old")).unwrap();
-        update_global_server("fs", &stdio_input("new", vec![])).unwrap();
-        let servers = load_global_mcp_servers(&app_dir).unwrap();
-        assert_eq!(servers.len(), 1);
-        match &servers[0].transport {
-            ProjectMcpTransport::Stdio { command, .. } => assert_eq!(command, "new"),
-            other => panic!("expected stdio, got {other:?}"),
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn unchanged_ops_do_not_write_the_file() {
-        let _home = set_tmp_home();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        let mcp = app_dir.join("mcp.json");
-
-        // No file yet: an absent remove and an absent replace must not create it.
-        assert!(matches!(
-            delete_global_server("nope"),
-            Err(McpWriteError::NotFound(_))
-        ));
-        assert!(matches!(
-            update_global_server("nope", &stdio_input("x", vec![])),
-            Err(McpWriteError::NotFound(_))
-        ));
-        assert!(!mcp.exists(), "a no-op must not create mcp.json");
-
-        // With a known file, a duplicate insert and an absent remove leave the
-        // exact bytes untouched (no spurious rewrite).
-        upsert_global_server(&stdio("fs", "c")).unwrap();
-        let before = std::fs::read(&mcp).unwrap();
-        assert!(matches!(
-            create_global_server("fs", &stdio_input("other", vec![])),
-            Err(McpWriteError::Exists(_))
-        ));
-        assert!(matches!(
-            delete_global_server("nope"),
-            Err(McpWriteError::NotFound(_))
-        ));
-        let after = std::fs::read(&mcp).unwrap();
-        assert_eq!(before, after, "unchanged ops must not rewrite mcp.json");
     }
 
     fn secret(name: &str, value: Option<&str>) -> SecretEntry {

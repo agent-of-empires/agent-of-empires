@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 
 import { toastBus } from "../../lib/toastBus";
-import { jsonResponse, makeSession, makeWorkspace, openRowMenu } from "./fixtures";
+import { PANE_SURFACES, jsonResponse, makeSession, makeWorkspace, openRowMenu } from "./fixtures";
 
 afterEach(() => {
   cleanup();
@@ -13,11 +13,6 @@ afterEach(() => {
 });
 
 describe("Recreate container", () => {
-  it("is offered only for a sandboxed session", () => {
-    openRowMenu(makeWorkspace("w", [makeSession({ id: "s1" })]));
-    expect(screen.queryByTestId("sidebar-context-menu-recreate-container")).toBeNull();
-  });
-
   it.each([
     ["recreates and closes", jsonResponse({}, 200), null],
     [
@@ -26,8 +21,11 @@ describe("Recreate container", () => {
       "Session is busy",
     ],
   ])("%s", async (_label, response, refusal) => {
-    const fetchSpy = vi.fn<typeof fetch>(async () => response);
+    const fetchSpy = vi.fn<typeof fetch>(async (url) =>
+      String(url).endsWith("/surfaces") ? jsonResponse(PANE_SURFACES) : response,
+    );
     vi.stubGlobal("fetch", fetchSpy);
+    const writes = () => fetchSpy.mock.calls.filter(([url]) => !String(url).endsWith("/surfaces"));
     const info = vi.fn();
     toastBus.handler = { error: vi.fn(), info, push: vi.fn(), openLink: vi.fn() };
     openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", title: "boxed", is_sandboxed: true })]));
@@ -38,12 +36,12 @@ describe("Recreate container", () => {
       "Files outside the Working directory and the Sandbox's mounted folders are lost, including anything installed inside the container.",
     );
     expect(dialog.textContent).toContain("a running turn stops");
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(writes()).toHaveLength(0);
 
     fireEvent.click(screen.getByTestId("recreate-container-confirm"));
-    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledOnce());
-    expect(fetchSpy.mock.calls[0]![0]).toBe("/api/sessions/s1/recreate-container");
-    expect(fetchSpy.mock.calls[0]![1]?.method).toBe("POST");
+    await vi.waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]![0]).toBe("/api/sessions/s1/recreate-container");
+    expect(writes()[0]![1]?.method).toBe("POST");
     if (refusal) {
       expect((await screen.findByRole("alert")).textContent).toBe(`Couldn't recreate the container: ${refusal}`);
       expect(screen.getByRole("dialog", { name: "Recreate container" })).toBeTruthy();

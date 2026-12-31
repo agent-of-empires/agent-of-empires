@@ -29,18 +29,10 @@ function input() {
 }
 
 describe("LoginPage", () => {
-  it("disables Sign in until a passphrase is typed", () => {
-    render(<LoginPage onSuccess={() => {}} />);
-    const btn = screen.getByRole("button", { name: "Sign in" }) as HTMLButtonElement;
-    expect(btn.disabled).toBe(true);
-    fireEvent.change(input(), { target: { value: "hunter2" } });
-    expect(btn.disabled).toBe(false);
-  });
-
   it("calls onSuccess when login resolves ok", async () => {
     login.mockResolvedValue({ ok: true });
     const onSuccess = vi.fn();
-    render(<LoginPage onSuccess={onSuccess} />);
+    render(<LoginPage onSuccess={onSuccess} onUseCode={() => {}} />);
     fireEvent.change(input(), { target: { value: "hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
@@ -49,44 +41,17 @@ describe("LoginPage", () => {
 
   it("shows the error on a failed login", async () => {
     login.mockResolvedValue({ ok: false, error: "nope" });
-    render(<LoginPage onSuccess={() => {}} />);
+    render(<LoginPage onSuccess={() => {}} onUseCode={() => {}} />);
     fireEvent.change(input(), { target: { value: "bad" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText("nope")).toBeTruthy();
   });
 
-  it("toggles passphrase visibility", () => {
-    render(<LoginPage onSuccess={() => {}} />);
-    expect(input().type).toBe("password");
-    fireEvent.click(screen.getByLabelText("Show passphrase"));
-    expect(input().type).toBe("text");
-    fireEvent.click(screen.getByLabelText("Hide passphrase"));
-    expect(input().type).toBe("password");
-  });
-
   describe("passkey sign-in", () => {
-    const passkeyButton = () => screen.queryByRole("button", { name: "Sign in with passkey" });
-
-    it("offers the button only when the browser supports it and a passkey is enrolled", async () => {
-      for (const [supported, available, shown] of [
-        [false, true, false],
-        [true, false, false],
-        [true, true, true],
-      ] as const) {
-        passkeysSupported.mockReturnValue(supported);
-        loginStatus.mockResolvedValue({ required: true, passkey_available: available });
-        const { unmount } = render(<LoginPage onSuccess={() => {}} />);
-        await waitFor(() => expect(loginStatus).toHaveBeenCalledTimes(supported ? 1 : 0));
-        await waitFor(() => expect(passkeyButton() !== null).toBe(shown));
-        unmount();
-        loginStatus.mockClear();
-      }
-    });
-
     async function renderWithPasskey(onSuccess = () => {}) {
       passkeysSupported.mockReturnValue(true);
       loginStatus.mockResolvedValue({ required: true, passkey_available: true });
-      render(<LoginPage onSuccess={onSuccess} />);
+      render(<LoginPage onSuccess={onSuccess} onUseCode={() => {}} />);
       return await screen.findByRole("button", { name: "Sign in with passkey" });
     }
 

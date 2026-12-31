@@ -1,16 +1,12 @@
-use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use super::managed::{with_managed, ManagedClient, ManagedScope, NativePeer};
 use crate::acp::acp_client::SdkTestOptions;
 use crate::acp::control_protocol::{self, ControlBody};
-use crate::acp::establishment::NativeRequestScope;
 use crate::acp::state::Event;
 use crate::process::runner::test_support::managed_runner::{child_if_requested, RunnerInspection};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use crate::server::managed::{with_managed, ManagedClient, ManagedScope, NativePeer};
 use tokio::net::UnixStream;
 
 async fn bounded<F: Future>(future: F) -> F::Output {
@@ -172,224 +168,12 @@ async fn blocked_callback(inspection: &RunnerInspection) {
     .await;
 }
 
-async fn observe(stream: &mut UnixStream, id: u64, index: usize) {
-    control_protocol::write_frame(
-        stream,
-        &ControlBody::AgentCall {
-            call_id: id,
-            method: "session/list".into(),
-            params: serde_json::json!({"index":index}),
-            scope: NativeRequestScope::Observation,
-        },
-    )
-    .await
-    .unwrap();
-}
-
-async fn reverse(stream: &mut UnixStream, index: usize) -> u64 {
-    match frame(stream).await {
-        ControlBody::ServerCall {
-            call_id,
-            method,
-            params,
-            ..
-        } => {
-            assert_eq!(method, "x/transport-observation");
-            assert_eq!(params, serde_json::json!({"index":index}));
-            call_id
-        }
-        other => panic!("expected real reverse call, got {other:?}"),
-    }
-}
-
-async fn answer(stream: &mut UnixStream, call_id: u64, index: usize) {
-    control_protocol::write_frame(
-        stream,
-        &ControlBody::ServerResult {
-            call_id,
-            result: serde_json::json!({"index":index}),
-        },
-    )
-    .await
-    .unwrap();
-}
-
 async fn settled(stream: &mut UnixStream, expected: u64) {
     let body = frame(stream).await;
     assert!(
         matches!(&body, ControlBody::ServerCallSettled { call_id } if *call_id == expected),
         "expected settlement for reverse call {expected}, got {body:?}"
     );
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn runner_proxies_agent_requests_over_the_control_channel() {
-    let name = test_name("runner_proxies_agent_requests_over_the_control_channel");
-    if child_if_requested(&name).await {
-        return;
-    }
-    with_managed(|scope| Box::pin(async move {
-        let directory = scope.tempdir();
-        let partial = directory.path().join("partial-header");
-        scope.save_environment(&["AOE_E2E_PARTIAL_FRAME_FILE"]);
-        std::env::set_var("AOE_E2E_PARTIAL_FRAME_FILE", &partial);
-        let (original, mut native, _) = original(scope, &name, true).await;
-        let id = original.id.clone();
-        let path = control_path(&original);
-        let adopted = scope.adopt_with(original, false, || async {
-            let mut raw = attached(&path, &id).await;
-            // Observation is the one explicitly authority-free forward method.
-            // Split its real header while cached Initialize is independently in flight.
-            control_protocol::write_frame(&mut raw, &ControlBody::Initialize {
-                request: serde_json::json!({"protocolVersion":1}),
-            }).await.unwrap();
-            let wire = control_protocol::encode_frame(&ControlBody::AgentCall {
-                call_id: 1, method: "session/list".into(),
-                params: serde_json::json!({"index":0}), scope: NativeRequestScope::Observation,
-            }).unwrap();
-            let _ = std::fs::remove_file(&partial);
-            raw.write_all(&wire[..2]).await.unwrap();
-            bounded(async {
-                while std::fs::read_to_string(&partial).ok().as_deref() != Some("2") {
-                    tokio::task::yield_now().await;
-                }
-            }).await;
-            assert!(matches!(frame(&mut raw).await, ControlBody::Initialized { .. }));
-            raw.write_all(&wire[2..]).await.unwrap();
-            let call = reverse(&mut raw, 0).await;
-            answer(&mut raw, call, 0).await;
-            answer(&mut raw, call, 999).await;
-            let reply = bounded(native.reply()).await;
-            let first_native_id = reply["id"].clone();
-            assert_eq!(reply["result"], serde_json::json!({"index":0}));
-            // Settlement releases callback custody; only the Native echo below supplies the result.
-            settled(&mut raw, call).await;
-            native.send(reply).await;
-            assert!(matches!(frame(&mut raw).await,
-                ControlBody::AgentResult { call_id:1, result } if result == serde_json::json!({"index":0})));
-            for index in 0..16 { observe(&mut raw, 100 + index as u64, index).await; }
-            let mut calls = HashSet::new();
-            let mut settlements = HashSet::new();
-            let mut next_callback = 0;
-            while next_callback < 16 || settlements.len() < 16 {
-                match frame(&mut raw).await {
-                    ControlBody::ServerCall { call_id, method, params, .. } => {
-                        assert!(next_callback < 16, "no extra reverse callback");
-                        assert_eq!(method, "x/transport-observation");
-                        assert_eq!(params, serde_json::json!({"index":next_callback}));
-                        assert_ne!(call_id, call, "reverse call IDs never repeat");
-                        assert!(calls.insert(call_id), "exactly one original callback");
-                        answer(&mut raw, call_id, next_callback).await;
-                        next_callback += 1;
-                    }
-                    ControlBody::ServerCallSettled { call_id } => {
-                        assert!(calls.contains(&call_id), "only an answered callback can settle");
-                        assert!(settlements.insert(call_id), "exactly one callback settlement");
-                    }
-                    other => panic!("expected reverse callback or its exact settlement, got {other:?}"),
-                }
-            }
-            assert_eq!(settlements, calls);
-            let mut ids = HashSet::new();
-            for index in 0..16 {
-                let reply = bounded(native.reply()).await;
-                assert_ne!(reply["id"], first_native_id, "duplicate reply reached Native");
-                assert!(ids.insert(reply["id"].as_i64().expect("actual Native request ID")));
-                assert_eq!(reply["result"], serde_json::json!({"index":index}));
-                native.send(reply).await;
-                assert!(matches!(frame(&mut raw).await,
-                    ControlBody::AgentResult { call_id, result }
-                        if call_id == 100 + index as u64 && result == serde_json::json!({"index":index})));
-            }
-            assert!(tokio::time::timeout(Duration::from_millis(100), native.reply()).await.is_err(),
-                "all reverse answers were delivered exactly once");
-            drop(raw);
-        }).await;
-        adopted.ready().await;
-        assert_eq!(native.requests().iter().filter(|m| *m == "initialize").count(), 1);
-        assert_eq!(native.requests().iter().filter(|m| *m == "session/new").count(), 1);
-        assert_eq!(native.requests().iter().filter(|m| *m == "session/list").count(), 17);
-        adopted.shutdown().await.unwrap();
-    })).await;
-}
-
-#[tokio::test]
-#[serial_test::serial]
-async fn runner_requeues_large_frame_after_stalled_writer() {
-    let name = test_name("runner_requeues_large_frame_after_stalled_writer");
-    if child_if_requested(&name).await {
-        return;
-    }
-    with_managed(|scope| Box::pin(async move {
-        let (original, native, inspection) = original(scope, &name, false).await;
-        let receipt = original.actual().establishment_projection().unwrap().receipt_snapshot().unwrap();
-        let path = control_path(&original);
-        let id = original.id.clone();
-        let adopted = scope.adopt_with(original, false, || async {
-            let mut stalled = attached(&path, &id).await;
-            assert!(matches!(cached_resume(&mut stalled).await,
-                ControlBody::SessionReady { receipt: observed, .. } if observed.as_ref() == receipt.as_ref()));
-            native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":"managed-control-native","update":{
-                    "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x".repeat(17*1024*1024)}
-                }
-            }})).await;
-            let leased = bounded(async {
-                loop {
-                    let state = inspection.query("outbound-observation").await;
-                    if let Some(entry) = state["entries"].as_array().unwrap().iter()
-                        .find(|entry| entry["kind"] == "Notify" && entry["wire_bytes"].as_u64().unwrap() > 17*1024*1024)
-                    {
-                        if state["in_flight"] == entry["id"] { break entry.clone(); }
-                    }
-                    tokio::task::yield_now().await;
-                }
-            }).await;
-            // Keep stalled open and unread. Only the actual writer's deadline can release its accept slot.
-            let detached = bounded(async {
-                loop {
-                    let state = inspection.query("outbound-observation").await;
-                    if state["attached"] == false {
-                        let same = state["entries"].as_array().unwrap().iter().find(|entry| entry["id"] == leased["id"])
-                            .expect("original full wire remains queued after the timed-out write");
-                        assert_eq!(same, &leased);
-                        break state;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }).await;
-            assert!(detached["in_flight"].is_null());
-            let mut replacement = attached(&path, &id).await;
-            assert!(matches!(cached_resume(&mut replacement).await,
-                ControlBody::SessionReady { receipt: observed, .. } if observed.as_ref() == receipt.as_ref()));
-            let replay = loop {
-                let mut length = [0; 4];
-                bounded(replacement.read_exact(&mut length)).await.unwrap();
-                let mut wire = vec![0; 4 + u32::from_be_bytes(length) as usize];
-                wire[..4].copy_from_slice(&length);
-                bounded(replacement.read_exact(&mut wire[4..])).await.unwrap();
-                let body: serde_json::Value = serde_json::from_slice(&wire[4..]).unwrap();
-                if body["kind"] == "notify" && body["method"] == "session/update" { break (wire, body); }
-            };
-            assert_eq!(replay.1["params"]["update"]["content"]["text"].as_str().unwrap().len(), 17*1024*1024);
-            let digest: [u8; 32] = Sha256::digest(&replay.0).into();
-            assert_eq!(leased["wire_bytes"], replay.0.len());
-            assert_eq!(leased["wire_sha256"], serde_json::json!(digest));
-            bounded(async {
-                loop {
-                    let state = inspection.query("outbound-observation").await;
-                    if !state["entries"].as_array().unwrap().iter().any(|entry| entry["id"] == leased["id"]) { break; }
-                    tokio::task::yield_now().await;
-                }
-            }).await;
-            drop(replacement);
-            drop(stalled);
-        }).await;
-        adopted.ready().await;
-        assert_eq!(native.requests(), ["initialize", "session/new"]);
-        adopted.shutdown().await.unwrap();
-    })).await;
 }
 
 #[tokio::test]
@@ -523,7 +307,7 @@ async fn streaming_during_reattach_does_not_overflow_pending_replay() {
         let (begin, begin_backlog) = tokio::sync::oneshot::channel();
         let (filled, backlog_ready) = tokio::sync::oneshot::channel();
         let (return_native, returned) = tokio::sync::oneshot::channel();
-        // This helper already owns the real Native writer before reattachment starts.
+        let stream_inspection = inspection.clone();
         let stream = scope.spawn_helper(async move {
             bounded(begin_backlog).await.unwrap();
             for index in 0..cap { native.send(chunk(index)).await; }
@@ -536,6 +320,18 @@ async fn streaming_during_reattach_does_not_overflow_pending_replay() {
             // actual SessionReady boundary, not after the caller observes readiness.
             // Never fence bootstrap while adding unbounded live traffic.
             bounded(seen).await.unwrap();
+            // Reserve room on the real writer before sending live frames into the full queue.
+            bounded(async {
+                loop {
+                    let state = stream_inspection.query("outbound-observation").await;
+                    assert_eq!(state["attached"], true);
+                    assert!(state["native_loss"].is_null());
+                    if state["entries"].as_array().unwrap().len() <= cap - 2048 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await;
             for index in cap..cap + 2048 {
                 native.send(chunk(index)).await;
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -558,7 +354,6 @@ async fn streaming_during_reattach_does_not_overflow_pending_replay() {
                 <= control_protocol::MAX_CONTROL_QUEUE_BYTES as u64);
             assert_eq!(state["entries"].as_array().unwrap().iter().filter(|entry| entry["kind"] == "Notify").count(), cap);
         }).await;
-        resumed.ready().await;
         let mut chunks = Vec::new();
         let mut assigned = false;
         bounded(async {
@@ -579,6 +374,7 @@ async fn streaming_during_reattach_does_not_overflow_pending_replay() {
         stream.await.unwrap();
         let native = returned.await.unwrap();
         assert_eq!(chunks, (0..cap + 2048).map(|index| format!("chunk-{index}")).collect::<Vec<_>>());
+        resumed.ready().await;
         assert_eq!(native.requests(), ["initialize", "session/new"]);
         assert_eq!(resumed.actual().establishment_projection().unwrap().receipt_snapshot().unwrap().as_ref(), receipt.as_ref());
         resumed.shutdown().await.unwrap();

@@ -8,12 +8,18 @@ export type SidebarSort = SidebarView["sort"];
 export const DEFAULT_SIDEBAR_VIEW: SidebarView = { group_by: "project", sort: "custom" };
 
 export const GROUP_BY_LABEL: Record<SidebarGroupBy, string> = { project: "Repository", group: "Groups" };
-export const SORT_LABEL: Record<SidebarSort, string> = { custom: "Custom", newest: "Newest first", name: "Name" };
+export const SORT_LABEL: Record<SidebarSort, string> = {
+  custom: "Custom",
+  newest: "Newest first",
+  last_activity: "Last activity",
+  name: "Name",
+};
 
 const GROUPING_PHRASE: Record<SidebarGroupBy, string> = { project: "by repository", group: "grouped" };
 const SORT_PHRASE: Record<SidebarSort, string> = {
   custom: "in custom order",
   newest: "newest first",
+  last_activity: "by last activity",
   name: "sorted by name",
 };
 
@@ -69,6 +75,7 @@ export const GROUP_BY_FEATURE: Record<SidebarGroupBy, FeatureUse> = {
 export const SORT_FEATURE: Record<SidebarSort, FeatureUse> = {
   custom: "sort_custom",
   newest: "sort_newest",
+  last_activity: "sort_last_activity",
   name: "sort_az",
 };
 

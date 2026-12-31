@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn run_under_exclusion(
     transaction: &crate::daemon::lifecycle::Transaction,
-    serve: &crate::cli::serve::ServeLock,
+    serve: &crate::daemon::serve_lock::ServeLock,
 ) -> Result<()> {
-    crate::cli::serve::with_inactive_serve_state(transaction, Some(serve), |_| recover_components())
+    crate::daemon::serve_lock::with_inactive_serve_state(transaction, Some(serve), |_| {
+        recover_components()
+    })
 }
 
 struct SessionPlan {
@@ -362,7 +364,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         let _manager = crate::process::systemd::legacy_runtime_fixture::install(runtime.path());
         let mut row = crate::session::Instance::new("legacy", "/tmp/repo");
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = None;
         // macOS has no Linux scope backend, so teardown resolves the row on its own there.
         assert_eq!(row.release_scope().is_err(), cfg!(target_os = "linux"));
@@ -465,7 +467,7 @@ mod tests {
             let good = crate::session::Storage::new_unwatched("a-good")?;
             let bad = crate::session::Storage::new_unwatched("z-bad")?;
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
-            row.view = crate::session::View::Terminal;
+            row.runtime = crate::session::View::Terminal;
             row.terminal_scopes = None;
             good.update(|rows, _| {
                 rows.push(row.clone());
@@ -477,8 +479,8 @@ mod tests {
             let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
                 std::time::Duration::from_secs(1),
             )?;
-            let serve = crate::cli::serve::try_lock_serve()?.unwrap();
-            assert!(crate::cli::serve::with_inactive_serve_state(
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
+            assert!(crate::daemon::serve_lock::with_inactive_serve_state(
                 &transaction,
                 Some(&serve),
                 |_| recover_components()

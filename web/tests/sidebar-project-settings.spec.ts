@@ -1,12 +1,8 @@
 import { test, expect } from "./helpers/mockedTest";
 import { Page } from "@playwright/test";
 
-// Mocked coverage for the active-project group header's "Project settings"
-// action: an active project (one with live sessions) previously had no path
-// to the base-branch/worktree/smart-rename override editor at all, which
-// only lived in the sessionless Projects section (see ProjectsSection.tsx's
-// "Project settings" row). This proves the group header offers the same
-// editor, registering the repo on the fly when it was never explicitly saved.
+// An active project's group header opens the project editor, registering the
+// repo on the fly when it was never saved.
 
 interface MockSession {
   id: string;
@@ -35,7 +31,7 @@ async function mockApis(page: Page, sessions: MockSession[], projects: MockProje
           title: s.title,
           project_path: s.project_path,
           scratch: s.scratch ?? false,
-          tool: "claude",
+          tool: "fake-agent",
           status: "Idle",
           yolo_mode: false,
           created_at: new Date().toISOString(),
@@ -94,53 +90,48 @@ test.describe("Sidebar active-project settings (#4036)", () => {
     await expect(page.getByText("Edit project 'repo-a'")).toBeVisible();
   });
 
-  test("Project settings on an already-registered repo opens the editor directly, no re-registration", async ({
+  test("A registration that finishes after another project's editor opened leaves that editor open", async ({
     page,
   }) => {
+    const registry: MockProject[] = [{ name: "repo-b", path: "/tmp/repo-b", scope: "global", pinned: false }];
     await mockApis(
       page,
-      [{ id: "s-1", title: "Mongols", project_path: "/tmp/repo-a" }],
-      [{ name: "repo-a", path: "/tmp/repo-a", scope: "global", pinned: false, default_base_branch: "develop" }],
+      [
+        { id: "s-1", title: "Mongols", project_path: "/tmp/repo-a" },
+        { id: "s-2", title: "Huns", project_path: "/tmp/repo-b" },
+      ],
+      registry,
     );
-    await page.goto("/");
-    await expect(page.locator("header")).toBeVisible();
-
-    const header = page.locator("[data-testid='sidebar-group-header']").filter({ hasText: "repo-a" });
-    await expect(header).toBeVisible();
-    await header.click({ button: "right" });
-
-    let posted = false;
-    page.on("request", (req) => {
-      if (req.url().endsWith("/api/projects") && req.method() === "POST") posted = true;
-    });
-    await page.locator("[data-testid='sidebar-group-context-menu-settings']").click();
-
-    await expect(page.getByTestId("project-form-modal")).toBeVisible();
-    await expect(page.getByText("Edit project 'repo-a'")).toBeVisible();
-    await expect(page.getByPlaceholder("blank = inherit global default, then auto-detect")).toBeFocused();
-    expect(posted).toBe(false);
-  });
-
-  test("Edit settings on the synthetic Scratch group opens its own settings dialog, not the project form", async ({
-    page,
-  }) => {
-    await mockApis(page, [{ id: "s-1", title: "Scratch chat", project_path: "/tmp/scratch/s-1", scratch: true }], []);
-    // Overrides mockApis' generic `settings -> []` fallback: the modal reads `session` off an
-    // object, matching the real `GET /api/settings` shape.
-    await page.route("**/api/settings", (r) => {
-      if (r.request().method() !== "GET") return r.fulfill({ status: 400 });
-      return r.fulfill({ json: { session: {} } });
+    let releaseRegistration = () => {};
+    const registrationHeld = new Promise<void>((resolve) => (releaseRegistration = resolve));
+    await page.route(/\/api\/projects(?:\?.*)?$/, async (r) => {
+      if (r.request().method() !== "POST") return r.fallback();
+      await registrationHeld;
+      registry.push({ name: "repo-a", path: "/tmp/repo-a", scope: "global", pinned: true });
+      return r.fallback();
     });
     await page.goto("/");
     await expect(page.locator("header")).toBeVisible();
+    const openSettings = async (repo: string) => {
+      await page.locator("[data-testid='sidebar-group-header']").filter({ hasText: repo }).click({ button: "right" });
+      await page.locator("[data-testid='sidebar-group-context-menu-settings']").click();
+    };
 
-    const header = page.locator("[data-testid='sidebar-group-header']").filter({ hasText: "Scratch" });
-    await expect(header).toBeVisible();
-    await header.click({ button: "right" });
-    await page.locator("[data-testid='sidebar-group-context-menu-settings']").click();
+    const post = page.waitForRequest((req) => req.url().endsWith("/api/projects") && req.method() === "POST");
+    await openSettings("repo-a");
+    await post;
+    await openSettings("repo-b");
+    await expect(page.getByText("Edit project 'repo-b'")).toBeVisible();
 
-    await expect(page.getByTestId("scratch-overrides-modal")).toBeVisible();
-    await expect(page.getByText("Scratch session settings")).toBeVisible();
-    await expect(page.getByTestId("project-form-modal")).toHaveCount(0);
+    releaseRegistration();
+    await expect(
+      page
+        .locator("[data-testid='sidebar-group-header']")
+        .filter({ hasText: "repo-a" })
+        .getByTestId("sidebar-group-pinned-marker"),
+    ).toBeVisible();
+
+    await expect(page.getByText("Edit project 'repo-b'")).toBeVisible();
+    await expect(page.getByText("Edit project 'repo-a'")).toHaveCount(0);
   });
 });

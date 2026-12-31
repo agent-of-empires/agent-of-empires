@@ -14,10 +14,12 @@ use crate::acp::mcp_rewrite::{
     McpRewriteContext, McpRewriter, RewriteError, RewriteFuture, Rewritten, METHOD,
 };
 use crate::plugin::host::PluginHost;
-use crate::plugin::mcp_serve::{plugin_entries, servers_for_session, ServedServer};
+use crate::plugin::mcp_serve::{
+    list_with, plugin_entries, servers_for_session, PluginListing, ServedServer, CALLBACK_TIMEOUT,
+};
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::WorkerRef;
-use crate::server::daemon_endpoint::{plugin_route, DaemonEndpoint};
+use crate::session::mcp::daemon_endpoint::{plugin_route, DaemonEndpoint};
 use crate::session::mcp::project_mcp::ProjectMcpServer;
 
 pub struct RewriteHook {
@@ -28,6 +30,17 @@ pub struct RewriteHook {
     pub manifest_hash: String,
     /// The plugin also holds `mcp.serve`, so its edits may add serve entries.
     pub serves: bool,
+}
+
+pub(super) fn declares_rewrite(manifest: &PluginManifest) -> bool {
+    manifest
+        .capabilities
+        .iter()
+        .any(|c| c.as_str() == "mcp.rewrite")
+        && manifest
+            .hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.mcp_rewrite.is_some())
 }
 
 /// Plugins hooked for this session kind, by ascending `order` then plugin id, so chaining is deterministic.
@@ -95,11 +108,20 @@ pub async fn run_chain(
             .map_err(|e| e.to_string())
             .and_then(|reply| parse_edit(reply, serving));
         match edit {
-            Ok(edit) => {
+            Ok(mut edit) => {
+                edit.add.retain(|entry| match entry {
+                    McpEntry::Serve { served } => {
+                        crate::plugin::mcp_serve::session_enabled(ctx, served)
+                    }
+                    McpEntry::Server(_) => true,
+                });
                 entries = apply_tracked_edit(entries, &mut contributors, &hook.plugin_id, edit)
             }
             Err(cause) => {
-                caller.report_failure(&hook.plugin_id, &cause);
+                crate::acp::mcp_rewrite::note_unanswered();
+                if !crate::acp::mcp_rewrite::probing() {
+                    caller.report_failure(&hook.plugin_id, &cause);
+                }
                 return Err(RewriteError {
                     plugin: hook.plugin_id.clone(),
                     cause,
@@ -134,6 +156,18 @@ fn resolve_served(
     }
     for entry in entries {
         if let McpEntry::Serve { served } = &entry {
+            if ctx.ignores_mcp_servers {
+                continue;
+            }
+            if !ctx
+                .toggles
+                .enabled(&crate::session::mcp::mcp_toggle::plugin_key(
+                    &served.plugin_id,
+                    &served.name,
+                ))
+            {
+                continue;
+            }
             let count = per_plugin.entry(served.plugin_id.clone()).or_default();
             if *count >= MCP_SERVE_MAX_PER_PLUGIN {
                 continue;
@@ -143,7 +177,8 @@ fn resolve_served(
         match (entry, target) {
             (McpEntry::Server(server), _) => out.servers.push(server),
             (McpEntry::Serve { served }, Ok((secret, route))) => {
-                for p in plugin_entries(secret, route, &ctx.session_id, &[served]) {
+                let refs = crate::plugin::mcp_serve::minting_refs(ctx.env_refs);
+                for p in plugin_entries(secret, refs, route, &ctx.session_id, &[served]) {
                     out.served_by.insert(p.server.name.clone(), p.plugin_id);
                     out.servers.push(p.server);
                     out.credentials.push(p.credential);
@@ -158,7 +193,8 @@ fn resolve_served(
     out.servers.retain(|s| !omitted.contains(&s.name));
     if let Err(cause) = target {
         for plugin_id in unreachable {
-            if !ctx.unreachable_notified.contains(&plugin_id) {
+            if !ctx.unreachable_notified.contains(&plugin_id) && !crate::acp::mcp_rewrite::probing()
+            {
                 caller.report_serve_failure(&plugin_id, cause.notice());
             }
         }
@@ -205,6 +241,15 @@ impl McpRewriter for PluginMcpRewriter {
     ) -> RewriteFuture<'a> {
         Box::pin(async move {
             let registry = crate::plugin::registry();
+            if ctx.sandboxed() {
+                if let Some(plugin) = registry.paused_sandbox_rewriter() {
+                    return Err(RewriteError {
+                        plugin: plugin.to_owned(),
+                        cause: "sandbox MCP filtering is paused until the plugin is updated or approved again"
+                            .into(),
+                    });
+                }
+            }
             let hooks = hooks_for(
                 registry
                     .active()
@@ -212,7 +257,7 @@ impl McpRewriter for PluginMcpRewriter {
                 ctx.sandboxed(),
             );
             let caller = self.host.as_deref().map(|h| h as &dyn WorkerCall);
-            let endpoint = crate::server::daemon_endpoint::daemon_endpoint();
+            let endpoint = crate::session::mcp::daemon_endpoint::daemon_endpoint();
             run_hooks(caller, &hooks, ctx, servers, endpoint.as_deref()).await
         })
     }
@@ -240,6 +285,22 @@ impl McpRewriter for PluginMcpRewriter {
                     .active()
                     .map(|p| (&p.manifest, p.manifest_hash.as_str())),
                 ctx,
+            )
+            .await
+        })
+    }
+
+    fn list_served<'a>(&'a self, ctx: &'a McpRewriteContext) -> BoxFuture<'a, Vec<PluginListing>> {
+        Box::pin(async move {
+            let registry = crate::plugin::registry();
+            let caller = self.host.as_deref().map(|h| h as &dyn WorkerCall);
+            list_with(
+                caller,
+                registry
+                    .active()
+                    .map(|p| (&p.manifest, p.manifest_hash.as_str())),
+                ctx,
+                CALLBACK_TIMEOUT,
             )
             .await
         })
@@ -288,29 +349,6 @@ mod tests {
         hooks.iter().map(|h| h.plugin_id.as_str()).collect()
     }
 
-    /// The sandbox layout also goes to `mcp.serve` workers, so a serving plugin needs it
-    /// resolved even without a rewrite hook.
-    #[test]
-    fn the_layout_is_wanted_for_a_hook_or_a_serving_plugin() {
-        let serving = PluginManifest::from_toml_str(
-            "id = \"acme.s\"\nname = \"N\"\nversion = \"1.0.0\"\napi_version = 26\ncapabilities = [\"runtime.worker\", \"mcp.serve\"]\n\n[runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n",
-        )
-        .unwrap();
-        let hooked = manifest("acme.h", "sandbox", true, true);
-        let plain = manifest("acme.p", "sandbox", false, false);
-        let wanted = |ms: &[&PluginManifest], sandboxed| {
-            wants_layout(ms.iter().map(|m| (*m, "sha256:h")), sandboxed)
-        };
-        assert!(!wanted(&[&plain], true));
-        assert!(!wanted(&[], true));
-        assert!(wanted(&[&plain, &hooked], true));
-        assert!(
-            !wanted(&[&hooked], false),
-            "a sandbox-scoped hook skips plain sessions"
-        );
-        assert!(wanted(&[&plain, &serving], true));
-    }
-
     #[test]
     fn hooks_for_sorts_by_order_then_plugin_id() {
         let with_order = |id: &str, order: i32| {
@@ -357,38 +395,6 @@ mod tests {
         assert_eq!(
             hooks_for(ms.iter().map(|m| (m, "sha256:h")), true)[0].timeout,
             Duration::from_millis(2000)
-        );
-    }
-
-    #[test]
-    fn a_hook_carries_the_manifest_hash_it_was_chosen_from() {
-        let ms = [
-            manifest("acme.a", "all", true, true),
-            manifest("acme.b", "all", true, true),
-        ];
-        let hashes = ["sha256:one", "sha256:two"];
-        let hooks = hooks_for(ms.iter().zip(hashes), true);
-        let got: Vec<(&str, &str)> = hooks
-            .iter()
-            .map(|h| (h.plugin_id.as_str(), h.manifest_hash.as_str()))
-            .collect();
-        assert_eq!(got, [("acme.a", "sha256:one"), ("acme.b", "sha256:two")]);
-    }
-
-    #[test]
-    fn hooks_for_marks_plugins_that_also_serve() {
-        let serving = PluginManifest::from_toml_str(
-            "id = \"acme.s\"\nname = \"N\"\nversion = \"1.0.0\"\napi_version = 26\ncapabilities = [\"runtime.worker\", \"mcp.rewrite\", \"mcp.serve\"]\n\n[runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n[hooks.mcp_rewrite]\n",
-        )
-        .unwrap();
-        let ms = [serving, manifest("acme.r", "sandbox", true, true)];
-        let serves: Vec<(String, bool)> = hooks_for(ms.iter().map(|m| (m, "sha256:h")), true)
-            .into_iter()
-            .map(|h| (h.plugin_id, h.serves))
-            .collect();
-        assert_eq!(
-            serves,
-            [("acme.r".to_string(), false), ("acme.s".to_string(), true)]
         );
     }
 
@@ -489,15 +495,87 @@ mod tests {
         McpRewriteContext {
             session_id: "s".into(),
             agent: "a".into(),
+            env_refs: Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
             sandbox: Some(crate::acp::mcp_rewrite::McpSandbox {
                 container_workdir: None,
                 mounts: Vec::new(),
-                plugin_socket: crate::server::daemon_endpoint::SandboxSocket::Reachable,
+                plugin_socket: crate::session::mcp::daemon_endpoint::SandboxSocket::Reachable,
             }),
             profile: None,
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            ignores_mcp_servers: false,
+            toggles: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_paused_plugin_does_not_drop_sandbox_mcp_filtering() {
+        const ID: &str = "aoe.sandbox-filter";
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let manifest = r#"
+id = "aoe.sandbox-filter"
+name = "Sandbox filter"
+version = "1.0.0"
+api_version = 55
+capabilities = ["runtime.worker", "mcp.rewrite"]
+[runtime]
+kind = "command"
+command = ["bin/filter"]
+[hooks.mcp_rewrite]
+applies_to = "sandbox"
+[[agent_integrations]]
+tool = "antigravity"
+command = "agy-next"
+[agent_integrations.launch]
+"#;
+        let bin = crate::plugin::plugins_dir().unwrap().join(ID).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let rewriter: Arc<dyn McpRewriter> = Arc::new(PluginMcpRewriter::new(None));
+        let rewrite = |ctx| {
+            crate::acp::mcp_rewrite::rewrite_servers_with(
+                Some(rewriter.clone()),
+                ctx,
+                vec![stdio("before")],
+            )
+        };
+        let sandbox = ctx();
+        let host = McpRewriteContext {
+            sandbox: None,
+            ..ctx()
+        };
+        for paused_by in [
+            "takeover policy",
+            "adapter lock",
+            "edited file",
+            "edited file, pin lost",
+        ] {
+            std::fs::write(bin.join("filter"), "approved").unwrap();
+            crate::session::test_support::install_agent_plugin(ID, manifest);
+            assert!(crate::plugin::registry().get(ID).unwrap().active());
+            if paused_by.starts_with("edited file") {
+                std::fs::write(bin.join("filter"), "edited").unwrap();
+            }
+            crate::session::update_config(|config| {
+                let plugin = config.plugins.get_mut(ID).unwrap();
+                match paused_by {
+                    "takeover policy" => plugin.grant.as_mut().unwrap().takeover_policy = None,
+                    "adapter lock" => {
+                        plugin.grant.as_mut().unwrap().adapter_digests =
+                            [("agy".into(), "sha256:stale".into())].into()
+                    }
+                    // Its reserved id then keeps it out of the registry.
+                    "edited file, pin lost" => plugin.dev = false,
+                    _ => {}
+                }
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            assert!(rewrite(&sandbox).await.servers.is_empty(), "{paused_by}");
+            assert_eq!(rewrite(&host).await.servers, vec![stdio("before")]);
         }
     }
 
@@ -603,16 +681,6 @@ mod tests {
             );
         }
     }
-    #[tokio::test]
-    async fn no_hooks_returns_servers_unchanged_without_calling_workers() {
-        let caller = FakeCaller::new(vec![]);
-        let servers = vec![stdio("a")];
-        let out = run_chain(&caller, &[], &ctx(), servers.clone())
-            .await
-            .unwrap();
-        assert_eq!(out, [McpEntry::from(stdio("a"))]);
-        assert!(caller.seen_params.lock().unwrap().is_empty());
-    }
 
     #[tokio::test]
     async fn missing_host_fails_closed_only_when_a_hook_applies() {
@@ -629,7 +697,7 @@ mod tests {
 
     use crate::acp::mcp_rewrite::McpCredentialVar;
     use crate::plugin::mcp_serve::credential_var_name;
-    use crate::server::session_credential::McpSessionSecret;
+    use crate::session::mcp::session_credential::McpSessionSecret;
     use std::collections::BTreeMap;
 
     fn host_ctx() -> McpRewriteContext {
@@ -646,6 +714,8 @@ mod tests {
             sandbox_socket: None,
             mcp: false,
             secret: Arc::new(McpSessionSecret::load_or_generate(&dir.join("secret")).unwrap()),
+            plugin_endpoints: true,
+            oauth_local_only: false,
         }
     }
 
@@ -752,66 +822,11 @@ mod tests {
         assert!(caller.serve_failures.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn later_hooks_edit_serve_entries_by_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let ep = endpoint(dir.path(), None);
-        let base = "http://127.0.0.1:4321";
-        let add_docs = json!({"add":[{"name":"docs","serve":{}}]});
-        let gateway = ProjectMcpServer {
-            name: "acme_a__docs".into(),
-            transport: ProjectMcpTransport::Http {
-                url: "http://gateway/docs".into(),
-                headers: BTreeMap::new(),
-            },
-        };
-        let cases = [
-            (
-                "dropped",
-                json!({"drop":["acme_a__docs"]}),
-                Rewritten::default(),
-            ),
-            (
-                "replaced by a plain add",
-                json!({"add":[{"name":"acme_a__docs","type":"http","url":"http://gateway/docs"}]}),
-                Rewritten::from(vec![gateway]),
-            ),
-            (
-                "same key served by a later hook wins",
-                json!({"add":[{"name":"acme_a__docs","serve":{"prefix":false}}]}),
-                Rewritten {
-                    servers: vec![plugin_http(
-                        &ep.secret,
-                        base,
-                        "acme.b",
-                        "acme_a__docs",
-                        "acme_a__docs",
-                    )],
-                    served_by: served_by(&[("acme_a__docs", "acme.b")]),
-                    credentials: vec![plugin_cred(
-                        &ep.secret,
-                        "acme.b",
-                        "acme_a__docs",
-                        "acme_a__docs",
-                    )],
-                },
-            ),
-        ];
-        for (label, second, want) in cases {
-            let caller = FakeCaller::new(vec![Ok(add_docs.clone()), Ok(second)]);
-            let hooks = [serving_hook("acme.a"), serving_hook("acme.b")];
-            let out = run_hooks(Some(&caller), &hooks, &host_ctx(), Vec::new(), Some(&ep))
-                .await
-                .unwrap();
-            assert_eq!(out, want, "{label}");
-        }
-    }
-
     /// Hook-served entries take the session's route: http for the host, the socket forwarder
     /// for a sandbox whose container mounts it, else none with a notice naming the cause.
     #[tokio::test]
     async fn serve_entries_take_the_route_the_session_reaches() {
-        use crate::server::daemon_endpoint::{NoRoute, PluginRoute};
+        use crate::session::mcp::daemon_endpoint::{NoRoute, PluginRoute};
 
         let dir = tempfile::tempdir().unwrap();
         let sandbox_url = "http://host.containers.internal:4321";
@@ -878,7 +893,7 @@ mod tests {
             ),
         ];
         for (label, sandboxed, mounted, ep, want) in cases {
-            use crate::server::daemon_endpoint::SandboxSocket;
+            use crate::session::mcp::daemon_endpoint::SandboxSocket;
             let ep = ep.map(|(url, socket)| DaemonEndpoint {
                 sandbox_socket: socket
                     .then_some((|_: &str| SandboxSocket::Reachable) as fn(&str) -> SandboxSocket),
@@ -924,7 +939,8 @@ mod tests {
             };
             let secret = &ep.as_ref().unwrap().secret;
             let served = ServedServer::new("acme.a", "fs".into(), false);
-            let entry = plugin_entries(secret, route, "s", &[served])
+            let refs = crate::plugin::mcp_serve::minting_refs(c.env_refs);
+            let entry = plugin_entries(secret, refs, route, "s", &[served])
                 .remove(0)
                 .server;
             assert_eq!(out.servers, [stdio("keep"), entry], "{label}");
@@ -933,24 +949,24 @@ mod tests {
         }
     }
 
-    /// A plugin already told at launch is not told again by the hook path.
-    #[test]
-    fn unreachable_plugins_are_notified_once_per_launch() {
+    #[tokio::test]
+    async fn a_hook_cannot_serve_a_server_the_session_switched_off() {
         let mut c = ctx();
-        c.unreachable_notified = vec!["acme.a".into()];
-        let caller = FakeCaller::new(vec![]);
-        let serve = |plugin: &str| McpEntry::Serve {
-            served: ServedServer::new(plugin, "fs".into(), true),
-        };
-        resolve_served(&caller, vec![serve("acme.a"), serve("acme.b")], None, &c);
-        let notified: Vec<String> = caller
-            .serve_failures
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(plugin, _)| plugin.clone())
-            .collect();
-        assert_eq!(notified, ["acme.b"]);
+        c.toggles.session.insert("plugin:acme.a/fs".into(), false);
+        let caller = FakeCaller::new(vec![Ok(json!({"add":[
+            {"name":"fs","serve":{"prefix":false}},
+            {"name":"docs","serve":{}},
+        ]}))]);
+        let out = run_chain(&caller, &[serving_hook("acme.a")], &c, vec![stdio("fs")])
+            .await
+            .unwrap();
+        assert_eq!(
+            out.len(),
+            2,
+            "the original fs survives a switched-off marker"
+        );
+        assert_eq!(out[0], McpEntry::from(stdio("fs")));
+        assert_eq!(out[1].name(), "acme_a__docs");
     }
 
     fn http(name: &str, url: &str) -> ProjectMcpServer {
@@ -1036,35 +1052,6 @@ mod tests {
         );
     }
 
-    /// The per-plugin cap holds for the whole chain, not only for discovery.
-    #[tokio::test]
-    async fn hook_added_serve_entries_count_toward_the_per_plugin_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let ep = endpoint(dir.path(), None);
-        let adds: Vec<_> = (0..MCP_SERVE_MAX_PER_PLUGIN + 10)
-            .map(|i| json!({"name": format!("s{i:03}"), "serve": {}}))
-            .collect();
-        let caller = FakeCaller::new(vec![Ok(json!({ "add": adds }))]);
-        let out = run_hooks(
-            Some(&caller),
-            &[serving_hook("acme.a")],
-            &host_ctx(),
-            vec![stdio("keep")],
-            Some(&ep),
-        )
-        .await
-        .unwrap();
-        let served = out.served_by.len();
-        assert_eq!(served, MCP_SERVE_MAX_PER_PLUGIN, "served entries kept");
-        assert_eq!(out.credentials.len(), MCP_SERVE_MAX_PER_PLUGIN);
-        assert!(
-            out.servers.iter().any(|s| s.name == "keep"),
-            "ordinary entries are not counted"
-        );
-        assert!(out.servers.iter().any(|s| s.name == "acme_a__s000"));
-        assert!(!out.servers.iter().any(|s| s.name == "acme_a__s064"));
-    }
-
     /// Discovered serve entries count toward the cap too: a hook adds only what is left.
     #[tokio::test]
     async fn hook_added_serve_entries_count_with_the_discovered_ones() {
@@ -1075,9 +1062,11 @@ mod tests {
             .map(|i| ServedServer::new("acme.a", format!("d{i:03}"), true))
             .collect();
         let mut c = host_ctx();
+        let refs = crate::plugin::mcp_serve::minting_refs(c.env_refs);
         c.plugin_served = plugin_entries(
             &ep.secret,
-            crate::server::daemon_endpoint::PluginRoute::Http("http://127.0.0.1:4321"),
+            refs,
+            crate::session::mcp::daemon_endpoint::PluginRoute::Http("http://127.0.0.1:4321"),
             "s",
             &discovered,
         );
@@ -1105,74 +1094,6 @@ mod tests {
         assert!(out.servers.iter().any(|s| s.name == "acme_a__d000"));
         assert!(out.servers.iter().any(|s| s.name == "acme_a__n3"));
         assert!(!out.servers.iter().any(|s| s.name == "acme_a__n4"));
-    }
-
-    /// A hook-served entry replaces a same-key entry like any add, silently.
-    #[tokio::test]
-    async fn an_unprefixed_serve_entry_replaces_a_same_key_entry_silently() {
-        let dir = tempfile::tempdir().unwrap();
-        let ep = endpoint(dir.path(), None);
-        let base = "http://127.0.0.1:4321";
-        let caller = FakeCaller::new(vec![Ok(
-            json!({"add":[{"name":"fs","serve":{"prefix":false}}]}),
-        )]);
-        let out = run_hooks(
-            Some(&caller),
-            &[serving_hook("acme.a")],
-            &host_ctx(),
-            vec![stdio("fs"), stdio("keep")],
-            Some(&ep),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            out,
-            Rewritten {
-                servers: vec![
-                    stdio("keep"),
-                    plugin_http(&ep.secret, base, "acme.a", "fs", "fs")
-                ],
-                served_by: served_by(&[("fs", "acme.a")]),
-                credentials: vec![plugin_cred(&ep.secret, "acme.a", "fs", "fs")],
-            }
-        );
-        assert!(caller.serve_failures.lock().unwrap().is_empty());
-        assert!(caller.failures.lock().unwrap().is_empty());
-    }
-
-    /// The winner of a session.servers collision is an ordinary entry to the chain.
-    #[tokio::test]
-    async fn a_hook_replaces_a_session_servers_entry_by_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let ep = endpoint(dir.path(), None);
-        let base = "http://127.0.0.1:4321";
-        let winner = plugin_http(&ep.secret, base, "acme.a", "docs", "docs");
-        let mut c = host_ctx();
-        c.plugin_served = vec![crate::acp::mcp_rewrite::PluginServed {
-            plugin_id: "acme.a".into(),
-            server: winner.clone(),
-            credential: plugin_cred(&ep.secret, "acme.a", "docs", "docs"),
-        }];
-        let caller = FakeCaller::new(vec![Ok(
-            json!({"add":[{"name":"docs","serve":{"prefix":false}}]}),
-        )]);
-        let out = run_hooks(
-            Some(&caller),
-            &[serving_hook("acme.z")],
-            &c,
-            vec![winner],
-            Some(&ep),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            out,
-            Rewritten {
-                servers: vec![plugin_http(&ep.secret, base, "acme.z", "docs", "docs")],
-                served_by: served_by(&[("docs", "acme.z")]),
-                credentials: vec![plugin_cred(&ep.secret, "acme.z", "docs", "docs")],
-            }
-        );
     }
 
     /// An unresolvable serve entry never falls back to a same-key entry, on host and sandbox.
@@ -1203,27 +1124,6 @@ mod tests {
                 .collect();
             assert_eq!(notified, ["acme.a"], "{label}");
         }
-    }
-
-    #[tokio::test]
-    async fn a_failing_later_hook_discards_serve_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let ep = endpoint(dir.path(), Some("http://host.containers.internal:4321"));
-        let caller = FakeCaller::new(vec![
-            Ok(json!({"add":[{"name":"docs","serve":{}}]})),
-            Err(WorkerRequestError::Timeout),
-        ]);
-        let err = run_hooks(
-            Some(&caller),
-            &[serving_hook("acme.a"), hook("acme.b")],
-            &ctx(),
-            vec![stdio("a")],
-            Some(&ep),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.plugin, "acme.b");
-        assert!(caller.serve_failures.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

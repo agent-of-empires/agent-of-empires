@@ -21,12 +21,12 @@
 //      record-web-demo.mjs). Create the profile:
 //        $CLEAN "$AOE" profile create demo
 //   3. In $SB/home/.config/agent-of-empires/profiles/demo/config.toml, open
-//      new sessions in live mode with Claude Code:
+//      new sessions with Claude Code:
 //        [session]
-//        new_session_mode = "live_send"
 //        default_tool = "claude"
 //      Answer the first-run prompts once before recording: run
-//      `$CLEAN "$AOE" telemetry disable`, then open the TUI and skip the
+//      `$CLEAN "$AOE" telemetry disable` and `$CLEAN "$AOE" hooks approve`
+//      (step 4 can't launch without it), then open the TUI and skip the
 //      walkthrough. Start Claude Code once in the project to trust the folder.
 //   4. Create the background agents, each on its own worktree branch:
 //        P=$SB/home/demo-projects/my-app
@@ -42,8 +42,7 @@
 //        $CLEAN ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
 //          -t fontSize=15 --writable "$AOE" -p demo
 //   6. Run this script.
-// Status detection in live mode relies on the agent status hooks; accept the
-// one-time prompt (this script presses `y`) or pre-enable `agent_status_hooks`.
+// Status detection in live mode relies on the agent hooks approved in step 3.
 
 import { chromium } from "@playwright/test";
 import { spawnSync } from "node:child_process";
@@ -85,7 +84,7 @@ const text = () => page.evaluate(() => document.body.innerText);
 
 await page.goto(url, { waitUntil: "domcontentloaded" });
 await sleep(4200);
-// Skip the first-run walkthrough if it shows.
+// Skip the first-run welcome if it shows.
 if (/Welcome to Agent of Empires/i.test(await text())) {
   await page.keyboard.press("Escape");
   await sleep(900);
@@ -100,18 +99,18 @@ for (let i = 0; i < 3; i++) {
 // === Create a Claude Code session (lands in live mode) ===
 await page.keyboard.press("n");
 await sleep(1300);
-// New Session dialog focus order: [Profile, when more than one profile
-// exists] -> Path -> Title. The dialog's Profile row is a "< name >" cycler
-// (the preview's "Profile:" line has no arrows). Leave Path at its default
-// (the project cwd); Tab to Title, name it, keep tool = claude.
-if (/Profile:\s*<\s/.test(await text())) await page.keyboard.press("Tab");
+// New Session focus order: Path, Profile (more than one profile), Agent (more
+// than one agent), Title. Profile and Agent draw as cyclers when they can change.
+const dialog = await text();
 await page.keyboard.press("Tab");
+if (/Profile:\s*<\s/.test(dialog)) await page.keyboard.press("Tab");
+if (/Agent:\s*(\[\d\]|●)\s/.test(dialog)) await page.keyboard.press("Tab");
 await page.keyboard.type("Claude Code", { delay: 45 });
 await sleep(700);
 await page.keyboard.press("Enter");
-// Accept the one-time status-hooks prompt if it appears.
+// Accept the one-time agent hooks prompt if it appears.
 await sleep(1500);
-if (/Agent Status Hooks/i.test(await text())) {
+if (/Agent (Identity )?Hooks/i.test(await text())) {
   await page.keyboard.press("y");
   await sleep(900);
 }

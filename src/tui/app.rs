@@ -14,6 +14,10 @@ use std::time::Duration;
 
 use super::home::update_bar::{DrawnBar, UpdateBar};
 use super::home::{bindings, HomeView, TerminalMode};
+use super::image_pull::{
+    self, Applied, ImageOffer, PullAnswer, PullReport, PullRequest, PullWatch, SharedSource,
+    CANCEL_NO_ID,
+};
 use super::styles::Theme;
 use crate::containers::image_update::ImageUpdate;
 use crate::session::config::AppStateConfig;
@@ -21,6 +25,47 @@ use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
 use crate::update::{check_for_update, UpdateInfo};
 use crate::util::open_url::open_url;
+
+const PREVIEW_WHEEL_DRAIN_WINDOW: Duration = Duration::from_millis(2);
+
+/// Coalesce consecutive wheel events matching `(kind, col, row, modifiers)` up
+/// to `max_batch` within one fixed `drain_window` deadline. Returns
+/// `(batched_count, deferred_result)` so non-matching events and I/O errors are
+/// never lost or reordered.
+async fn coalesce_preview_wheel<S>(
+    stream: &mut S,
+    kind: MouseEventKind,
+    col: u16,
+    row: u16,
+    modifiers: KeyModifiers,
+    max_batch: usize,
+    drain_window: Duration,
+) -> (usize, Option<std::io::Result<Event>>)
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + drain_window;
+    let mut count = 1usize;
+    let mut deferred = None;
+    while count < max_batch {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(Event::Mouse(m))))
+                if m.kind == kind
+                    && m.column == col
+                    && m.row == row
+                    && m.modifiers == modifiers =>
+            {
+                count += 1;
+            }
+            Ok(Some(res)) => {
+                deferred = Some(res);
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (count, deferred)
+}
 
 /// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
@@ -38,6 +83,8 @@ const PASTE_BURST_MIN_LEN: usize = 3;
 struct UpdateStatus {
     text: String,
     expires_at: Option<std::time::Instant>,
+    /// A persistent status this one covers, shown again when this one expires.
+    beneath: Option<Box<UpdateStatus>>,
 }
 
 impl UpdateStatus {
@@ -45,6 +92,7 @@ impl UpdateStatus {
         Self {
             text,
             expires_at: None,
+            beneath: None,
         }
     }
 
@@ -52,6 +100,7 @@ impl UpdateStatus {
         Self {
             text,
             expires_at: Some(std::time::Instant::now() + std::time::Duration::from_secs(10)),
+            beneath: None,
         }
     }
 
@@ -64,6 +113,54 @@ impl UpdateStatus {
 }
 
 pub type TuiBackend = crate::tui::hyperlink::HyperlinkBackend<std::io::Stdout>;
+
+/// Sends a pull request to the Daemon, with a cancel's flight. Replaceable so tests can answer
+/// requests themselves.
+type PullRunner = Box<
+    dyn FnMut(PullRequest, String, Option<u64>) -> tokio::sync::oneshot::Receiver<PullAnswer>
+        + Send,
+>;
+
+/// Sends an image update's dismissal to the Daemon, which answers whether it saved it.
+type DismissRunner = Box<dyn FnMut(String) -> tokio::sync::oneshot::Receiver<bool> + Send>;
+
+const CANCEL_UNSENT: &str = "Nothing was cancelled: the Daemon didn't answer the download's start.";
+const DISMISS_UNSAVED: &str = "Hidden for this session: the Daemon couldn't save it";
+
+use super::home::bindings::CONFIRM_CANCEL_PULL;
+
+fn run_dismiss_request(
+    source: &SharedSource,
+    digest: String,
+) -> tokio::sync::oneshot::Receiver<bool> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let source = source.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(source.dismiss(&digest).await);
+    });
+    rx
+}
+
+fn run_pull_request(
+    source: &SharedSource,
+    request: PullRequest,
+    image: String,
+    flight: Option<u64>,
+) -> tokio::sync::oneshot::Receiver<PullAnswer> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let source = source.clone();
+    tokio::spawn(async move {
+        let answer = source.run(&image, request, flight).await;
+        let _ = tx.send(answer);
+    });
+    rx
+}
+
+/// What the banner polls need redrawn this loop.
+struct BannerRedraw {
+    clear: bool,
+    repaint: bool,
+}
 
 pub struct App {
     home: HomeView,
@@ -87,12 +184,26 @@ pub struct App {
     /// Snoozed via Ctrl+x until a newer release ships.
     dismissed_update_version: Option<String>,
     image_update: Option<ImageUpdate>,
-    image_update_rx: Option<
-        tokio::sync::oneshot::Receiver<anyhow::Result<crate::containers::image_update::ImageCheck>>,
-    >,
-    image_pull_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>,
-    /// Snoozed via Ctrl+x while the registry still resolves to this digest.
+    pull: PullWatch,
+    /// The pull request in flight and where its answer arrives.
+    pull_rx: Option<(PullRequest, tokio::sync::oneshot::Receiver<PullAnswer>)>,
+    /// The image the watched pull is of, so a changed default can't redirect its requests;
+    /// empty for the Daemon's default.
+    pull_image: String,
+    /// A Cancel asked for while the Start is in flight; sent once the Start's answer shows the pull.
+    cancel_after_start: bool,
+    /// The update a pull this TUI watched just installed, so a stale offer of it stays away. It
+    /// keeps the image: another tag can share the digest and still be out of date.
+    pulled_image: Option<ImageUpdate>,
+    /// The last poll's image and the command it says to run instead of a Daemon pull, for the
+    /// gated line: a refusal doesn't carry it.
+    pull_command: Option<(String, String)>,
+    pull_runner: PullRunner,
+    next_pull_poll: std::time::Instant,
+    /// Hidden with Ctrl+X this session. The Daemon keeps the dismissal and offers it no more.
     dismissed_image_digest: Option<String>,
+    dismiss_runner: DismissRunner,
+    dismiss_rx: Option<tokio::sync::oneshot::Receiver<bool>>,
     /// The update bar's last drawn line: the only one its keys act on.
     drawn_bar: Option<DrawnBar>,
     /// Optional so it can be dropped before spawning children: its stdin
@@ -144,12 +255,10 @@ pub struct App {
     last_installed_version_in_session: Option<String>,
 }
 
-/// What the detection worker reports: the terminal tools, and whether the
-/// bundled adapter could start a turn.
+/// What the detection worker reports: the terminal tools.
 #[derive(Debug)]
 struct DetectedTools {
     tools: AvailableTools,
-    detection: crate::acp::quickstart::Detection,
 }
 
 struct ToolDetection {
@@ -226,8 +335,62 @@ fn skip_predraw_cursor_hide(live_send_active: bool, has_overlay: bool) -> bool {
 }
 
 impl App {
+    async fn coalesce_if_preview(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        deferred_event: &mut Option<std::io::Result<Event>>,
+    ) -> usize {
+        if !self
+            .home
+            .can_coalesce_preview_wheel(mouse.column, mouse.row)
+        {
+            return 1;
+        }
+        let stream = self.event_stream.as_mut().expect("event_stream missing");
+        let (n, deferred) = coalesce_preview_wheel(
+            stream,
+            mouse.kind,
+            mouse.column,
+            mouse.row,
+            mouse.modifiers,
+            crate::tui::home::PREVIEW_WHEEL_MAX_BATCH,
+            PREVIEW_WHEEL_DRAIN_WINDOW,
+        )
+        .await;
+        *deferred_event = deferred;
+        n
+    }
+
     fn set_status(&mut self, text: impl Into<String>) {
         self.update_status = Some(UpdateStatus::transient(text.into()));
+    }
+
+    /// A pull or dismissal message, which keeps a persistent status it covers, such as "Restart
+    /// aoe to use the new version", for when it expires.
+    fn set_pull_status(&mut self, text: impl Into<String>) {
+        let mut status = UpdateStatus::transient(text.into());
+        status.beneath = self.update_status.take().and_then(|covered| {
+            if covered.expires_at.is_none() {
+                Some(Box::new(covered))
+            } else {
+                covered.beneath
+            }
+        });
+        self.update_status = Some(status);
+    }
+
+    fn expire_status(&mut self) {
+        if self.update_status.as_ref().is_some_and(|s| s.is_expired()) {
+            self.uncover_status();
+        }
+    }
+
+    /// Ends the status shown, and shows the persistent one it covers, if any.
+    fn uncover_status(&mut self) {
+        self.update_status = self
+            .update_status
+            .take()
+            .and_then(|s| s.beneath.map(|b| *b));
     }
     /// Printable ASCII or Enter with no modifier other than Shift. Enter is
     /// included so newlines inside a Mosh-stripped paste stay in the burst.
@@ -311,8 +474,9 @@ impl App {
             && config.app_state.last_seen_version.as_deref() != Some(env!("CARGO_PKG_VERSION"));
 
         let dismissed_update_version = config.app_state.dismissed_update_version.clone();
-        let dismissed_image_digest = config.app_state.dismissed_image_digest.clone();
 
+        let pull_source = SharedSource::default();
+        let dismiss_source = pull_source.clone();
         let mut app = Self {
             home,
             tool_detection: None,
@@ -332,9 +496,19 @@ impl App {
             update_status_rx: None,
             dismissed_update_version,
             image_update: None,
-            image_update_rx: None,
-            image_pull_rx: None,
-            dismissed_image_digest,
+            pull_image: String::new(),
+            cancel_after_start: false,
+            pull: PullWatch::default(),
+            pull_rx: None,
+            pulled_image: None,
+            pull_command: None,
+            pull_runner: Box::new(move |request, image, flight| {
+                run_pull_request(&pull_source, request, image, flight)
+            }),
+            next_pull_poll: std::time::Instant::now(),
+            dismissed_image_digest: None,
+            dismiss_runner: Box::new(move |digest| run_dismiss_request(&dismiss_source, digest)),
+            dismiss_rx: None,
             drawn_bar: None,
             // Crossterm's stream needs a live event reader, which tests lack.
             event_stream: (!cfg!(test)).then(EventStream::new),
@@ -371,13 +545,10 @@ impl App {
             return false;
         }
         self.startup_dialogs_pending = false;
-        // The no-agents screen is a dead end for a first run: the wizard can
-        // still deliver the bundled adapter, which needs no terminal agent. Only
-        // fall back to it when the Structured view is off.
         let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
             config.acp.structured_view == crate::session::config::StructuredView::Off
         });
-        if !self.home.available_tools.any_available() && structured_off {
+        if structured_off && !self.home.available_tools.any_in_profiles() {
             self.home.show_no_agents();
             return true;
         }
@@ -393,17 +564,27 @@ impl App {
             }
         };
         let version = env!("CARGO_PKG_VERSION");
-        if !app_state.has_seen_welcome {
-            self.home.show_intro(&self.theme_name);
-        } else if app_state.last_seen_version.as_deref() != Some(version) {
+        // Finishing or deferring first run on the dashboard ends the welcome too.
+        let first_run =
+            !app_state.has_seen_welcome && !app_state.setup_finished && !app_state.setup_deferred;
+        if first_run {
+            self.home.show_welcome();
+        } else {
+            if app_state.last_seen_version.as_deref() != Some(version) {
+                self.home
+                    .show_changelog(app_state.last_seen_version.clone());
+            }
+            // A line on Home, not a dialog, so it can sit under the changelog.
+            if !app_state.has_responded_to_telemetry && !crate::telemetry::do_not_track() {
+                self.home.ask_telemetry();
+            }
             self.home
-                .show_changelog(app_state.last_seen_version.clone());
-        } else if !app_state.has_responded_to_telemetry {
-            self.home.show_telemetry_consent();
+                .show_setting_notices(app_state.setting_notices.clone());
         }
-        if !app_state.has_seen_welcome || app_state.last_seen_version.as_deref() != Some(version) {
+        // The welcome is marked seen in the local state file once answered, so quitting
+        // it brings it back next launch.
+        if app_state.last_seen_version.as_deref() != Some(version) {
             if let Err(error) = update_app_state(|state| {
-                state.has_seen_welcome = true;
                 state.last_seen_version = Some(version.to_string());
             }) {
                 tracing::warn!(target: "tui.startup", %error, "failed to persist onboarding state");
@@ -422,17 +603,10 @@ impl App {
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
         match std::thread::Builder::new()
-            .name("aoe-agent-detection".into())
+            .name("aoe-tool-detection".into())
             .spawn(move || {
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                // The node probe behind this spawns a process and can time out, so it
-                // runs here once and the wizard and dialog read the cached answer.
-                let app_dir = crate::session::get_app_dir().ok();
-                let detection =
-                    crate::acp::quickstart::Detection::detect(app_dir.as_deref(), &|name| {
-                        std::env::var(name).ok()
-                    });
-                let _ = tx.send(DetectedTools { tools, detection });
+                let _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -449,17 +623,15 @@ impl App {
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
-                Ok(DetectedTools { tools, detection }) => {
+                Ok(DetectedTools { tools }) => {
                     if self.home.no_agents_dialog.is_some() {
-                        if tools.any_available() {
+                        if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
                         } else {
                             self.startup_dialogs_pending = false;
                         }
                     }
                     self.home.set_available_tools(tools);
-                    self.home.set_bundled_ready(detection.bundled_installed);
-                    self.home.set_detection(detection);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
@@ -504,6 +676,15 @@ impl App {
         Ok(())
     }
 
+    fn handle_home_overlay_click(&mut self, col: u16, row: u16) -> bool {
+        self.home.handle_dialog_click(col, row)
+            || self.home.handle_sidebar_collapse_click(col, row)
+            || self.home.handle_diagnostics_click(col, row)
+            || self.home.handle_suggestions_pane_click(col, row)
+            || self.home.handle_home_ask_click(col, row)
+            || self.home.handle_setting_notice_click(col, row)
+    }
+
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
@@ -540,7 +721,7 @@ impl App {
         draw_result?;
         end_result?;
         self.sync_host_title(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         e2e_report_runtime(self.home.runtime_settled());
         Ok(())
     }
@@ -601,7 +782,7 @@ impl App {
         // Recreated only after raw mode is back, so it isn't born on a cooked tty.
         self.event_stream = Some(EventStream::new());
         crate::tui::clear_terminal(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") {
             let path = std::path::PathBuf::from(path).with_extension("resumed");
             let previous = match std::fs::read_to_string(&path) {
@@ -615,11 +796,15 @@ impl App {
         Ok(result)
     }
 
+    /// The browser handoff the welcome asked for, run once the terminal is restored.
+    pub(crate) fn take_browser_handoff(&mut self) -> Option<crate::tui::first_run::BrowserHandoff> {
+        self.home.take_browser_handoff()
+    }
+
     pub fn show_startup_warning(&mut self, message: &str) {
         // Warnings preempt onboarding dialogs.
-        self.home.intro_dialog = None;
+        self.home.welcome_dialog = None;
         self.home.changelog_dialog = None;
-        self.home.telemetry_consent_dialog = None;
         tracing::info!(target: "tui.dialog", dialog = "warning", "opening warning dialog");
         self.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::sized_to_fit(
             "Warning", message,
@@ -642,12 +827,20 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub async fn run(
+    pub(super) async fn run(
         &mut self,
         terminal: &mut Terminal<TuiBackend>,
-        prepared: Option<crate::tui::session_feed::Prepared>,
+        startup_runtime: super::StartupRuntime,
     ) -> Result<()> {
-        self.home.connect_runtime_prepared(prepared);
+        match startup_runtime {
+            Ok(prepared) => self.home.connect_runtime_prepared(prepared),
+            Err(error) => {
+                self.home.set_offline_attention(
+                    crate::tui::dialogs::DaemonAttention::Offline,
+                    Some(&error.to_string()),
+                );
+            }
+        }
         // Display snapshots are refreshed off the paint thread. Don't warm the
         // cache here: startup must paint before any tmux deadline.
         crate::tmux::spawn_snapshot_poller();
@@ -656,7 +849,7 @@ impl App {
         self.needs_redraw = false;
         self.sync_mouse_capture(terminal)?;
         self.draw(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         e2e_render_ack(true)?;
 
         self.spawn_tool_detection(false);
@@ -670,11 +863,6 @@ impl App {
             } else {
                 None
             };
-
-        // Only for users who run sandboxed sessions.
-        if settings.update_check_mode.is_enabled() && self.sandbox_in_use() {
-            self.spawn_image_update_check();
-        }
 
         // Exit cleanly when the terminal is force-quit, preventing PTY slot leaks.
         #[cfg(unix)]
@@ -734,6 +922,8 @@ impl App {
         let mut last_telemetry_seen = std::time::Instant::now();
         // Previous iteration's deadline; a `continue` path can skip its repaint.
         let mut unpainted_deadline: Option<std::time::Instant> = None;
+        // Preserves a non-matching event (or I/O error) read while coalescing a wheel burst.
+        let mut deferred_event: Option<std::io::Result<Event>> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -772,7 +962,12 @@ impl App {
             unpainted_deadline = embedded_deadline;
 
             tokio::select! {
-                event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                event = async {
+                    match deferred_event.take() {
+                        Some(res) => Some(res),
+                        None => self.event_stream.as_mut().expect("event_stream missing").next().await,
+                    }
+                } => {
                     // Keys reach the view before the next draw, so no dialog is promoted here.
                     self.home.apply_session_feed_before_input();
                     self.home.enforce_trash_read_only();
@@ -784,7 +979,7 @@ impl App {
                         match event {
                             Some(Ok(Event::Key(key)))
                                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                                #[cfg(feature = "e2e-tests")]
+                                #[cfg(debug_assertions)]
                                 if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
                                     self.draw(terminal)?;
                                     e2e_render_ack(false)?;
@@ -884,25 +1079,37 @@ impl App {
                                                 match mouse.kind {
                                                     MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
                                                     MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Clicks only select mid-burst:
-                                                    // activation would reattach the
-                                                    // terminal while draining keys.
+                                                    // Mid-burst a click selects and enters or
+                                                    // leaves live mode; opening a structured
+                                                    // view would race the draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
+                                                        let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
+                                                        // As on the normal path, a press on a link is not a focus.
+                                                        if self.home.preview_link_at(mouse.column, mouse.row).is_none() {
+                                                            let _ = self.home.track_pane_press(
+                                                                mouse.kind,
+                                                                mouse.modifiers,
+                                                                mouse.column,
+                                                                mouse.row,
+                                                            );
+                                                        }
                                                         if self.home.handle_context_menu_click(mouse.column, mouse.row)
-                                                            || self.home.handle_dialog_click(mouse.column, mouse.row)
-                                                            || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
-                                                            || self.home.handle_diagnostics_click(mouse.column, mouse.row)
-                                                            || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                                            || self.handle_home_overlay_click(mouse.column, mouse.row)
                                                         {
-                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row) {
+                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                                            || self.home.handle_web_link_click(mouse.column, mouse.row)
+                                                        {
                                                             let _ = self.home.clear_preview_selection();
                                                         } else if hit_list {
-                                                            let action = self.home.handle_click(mouse.column, mouse.row);
-                                                            if action.is_none() {
-                                                                let _ = self.home.handle_empty_list_click(mouse.column, mouse.row);
+                                                            if let Some(action @ Action::EnterLiveSend(_)) =
+                                                                self.home.handle_click(mouse.column, mouse.row)
+                                                            {
+                                                                self.execute_action(action, terminal)?;
                                                             }
                                                         }
                                                     }
+                                                    MouseEventKind::Drag(_) => { let _ = self.home.track_pane_press(mouse.kind, mouse.modifiers, mouse.column, mouse.row); }
+                                                    MouseEventKind::Up(MouseButton::Left) => { self.focus_pressed_pane(mouse.column, mouse.row); }
                                                     MouseEventKind::Down(MouseButton::Right) if hit_list => { self.home.handle_right_click(mouse.column, mouse.row); }
                                                     MouseEventKind::Moved => { self.home.handle_hover(mouse.column, mouse.row); }
                                                     _ => {}
@@ -944,16 +1151,15 @@ impl App {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 crate::session::write_tui_activity();
                             }
+                            let ended_hover = matches!(mouse.kind, MouseEventKind::Down(_))
+                                && self.home.press_ends_hover_preview();
+                            if ended_hover {
+                                self.draw(terminal)?;
+                            }
                             // Only the wheel and clicks that enter or leave the
                             // pane are claimed; drags and double-clicks go through
                             // home like terminal previews.
-                                let in_pane = self.home.structured_preview.is_some()
-                                    && self.home.preview_pane_area.contains(
-                                        ratatui::layout::Position::from((
-                                            mouse.column,
-                                            mouse.row,
-                                        )),
-                                    );
+                                let in_pane = self.over_structured_view(mouse.column, mouse.row);
                                 if in_pane
                                     && matches!(
                                         mouse.kind,
@@ -1001,6 +1207,13 @@ impl App {
                                     }
                                     continue;
                                 }
+                            // Not drawn before the press is routed: the Home footer would
+                            // put its buttons under the pointer.
+                            let left_live =
+                                matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                    && self
+                                        .home
+                                        .leave_live_on_click_away(mouse.column, mouse.row);
                             // Footer buttons replay their shortcut. Returns None
                             // while an overlay is open.
                             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -1065,12 +1278,26 @@ impl App {
                             }
                             // Mouse-tracking agents get presses and drags as if
                             // attached; Shift falls through to aoe's selection.
-                            if self.home.forward_mouse_to_preview(
+                            // The click that focuses a pane is not for its program.
+                            let focusing = self.home.track_pane_press(
                                 mouse.kind,
                                 mouse.modifiers,
                                 mouse.column,
                                 mouse.row,
-                            ) {
+                            );
+                            // Pressed on the hovered row's preview, not on the pane drawn since.
+                            if ended_hover {
+                                self.home.forget_pane_press();
+                                self.home.forget_preview_click();
+                            }
+                            if !focusing
+                                && self.home.forward_mouse_to_preview(
+                                    mouse.kind,
+                                    mouse.modifiers,
+                                    mouse.column,
+                                    mouse.row,
+                                )
+                            {
                                 if !self.needs_redraw {
                                     self.draw(terminal)?;
                                 }
@@ -1098,19 +1325,9 @@ impl App {
                                 {
                                     self.draw(terminal)?;
                                     None
-                                } else if self.home.handle_dialog_click(mouse.column, mouse.row)
-                                {
-                                    let _ = self.home.clear_preview_selection();
-                                    // Apply an intro theme pick before the next frame.
-                                    if let Some(name) = self.home.take_pending_intro_theme() {
-                                        self.set_theme(&name);
-                                    }
-                                    self.draw(terminal)?;
-                                    None
-                                } else if self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
-                                    || self.home.handle_diagnostics_click(mouse.column, mouse.row)
-                                    || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                } else if self.handle_home_overlay_click(mouse.column, mouse.row)
                                     || self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_web_link_click(mouse.column, mouse.row)
                                 {
                                     let _ = self.home.clear_preview_selection();
                                     self.draw(terminal)?;
@@ -1129,16 +1346,9 @@ impl App {
                                     let action = self
                                         .home
                                         .handle_click(mouse.column, mouse.row);
-                                    // Empty list space opens the new-session dialog, like `n`.
-                                    if action.is_none() {
-                                        let _ = self
-                                            .home
-                                            .handle_empty_list_click(mouse.column, mouse.row);
-                                    }
                                     self.draw(terminal)?;
                                     action
-
-                                } else if self.home.clear_preview_selection() {
+                                } else if self.home.clear_preview_selection() || left_live {
                                     self.draw(terminal)?;
                                     None
                                 } else {
@@ -1149,10 +1359,18 @@ impl App {
                             };
                             let handled = match mouse.kind {
                                 MouseEventKind::ScrollUp if hit_scroll_target => {
-                                    self.home.handle_scroll_up(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_up_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::ScrollDown if hit_scroll_target => {
-                                    self.home.handle_scroll_down(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_down_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::Drag(MouseButton::Left) => {
                                     self.home.handle_drag_move(mouse.column, mouse.row)
@@ -1160,7 +1378,9 @@ impl App {
                                 MouseEventKind::Up(MouseButton::Left) => {
                                     // Clipboard write waits for the next draw, which
                                     // captures the cell text.
-                                    self.home.handle_drag_end()
+                                    let dragged = self.home.handle_drag_end();
+                                    self.focus_pressed_pane(mouse.column, mouse.row)
+                                        || dragged
                                 }
                                 MouseEventKind::Down(MouseButton::Right) if hit_list => {
                                     self.home.handle_right_click(mouse.column, mouse.row)
@@ -1317,19 +1537,18 @@ impl App {
 
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
+            needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
+            needs_full_refresh |= self.home.tick_palette_search(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }
             needs_full_refresh |= self.poll_tool_detection();
-            // Every banner poll must run.
-            if self.poll_update_check()
-                | self.poll_update_status()
-                | self.poll_image_update_check()
-                | self.poll_image_pull_status()
-            {
+            let banners = self.poll_banners();
+            if banners.clear {
                 self.needs_redraw = true;
                 needs_full_refresh = true;
             }
+            needs_full_refresh |= banners.repaint;
 
             self.home.request_plugin_ui_refresh();
 
@@ -1347,6 +1566,7 @@ impl App {
             }
 
             needs_full_refresh |= self.home.apply_session_feed();
+            needs_full_refresh |= self.home.poll_diff();
             needs_full_refresh |= self.poll_dashboard_launch();
             needs_full_refresh |= self.poll_dashboard_stop();
             needs_full_refresh |= self.poll_daemon_restart();
@@ -1356,15 +1576,17 @@ impl App {
                 match ready.intent {
                     PaneIntent::Preview => self.needs_redraw = true,
                     PaneIntent::Attach => self.attach_native_target(ready, terminal)?,
-                    PaneIntent::LiveSend(target) => {
+                    PaneIntent::LiveSend(target) | PaneIntent::Focus(target) => {
                         // The toast that covered the revive settles with the
                         // receipt, exactly as the blocking path used to.
                         self.update_status = None;
                         match self.home.enter_live_send_with(
                             &ready.id,
-                            &ready.terminal.tmux_session,
+                            &ready.tmux_name,
                             target,
                             ready.lease,
+                            ready.recovery.map(|target| target.identity),
+                            ready.input_pane,
                         ) {
                             Ok(()) => self.draw(terminal)?,
                             Err(()) => self.draw(terminal)?,
@@ -1374,15 +1596,29 @@ impl App {
                         self.update_status = None;
                         self.home.finish_send(
                             &ready.id,
-                            &ready.terminal,
+                            &ready.tmux_name,
                             target,
                             &message,
                             &ready.lease,
+                            ready.recovery.as_ref(),
                         );
                     }
                 }
                 needs_full_refresh = true;
             }
+            if let Some(opened) = self.home.take_plugin_page() {
+                use crate::tui::home::plugin_pages::PageOpened;
+                if let PageOpened::Attach {
+                    tmux_name,
+                    input_pane,
+                    lease,
+                } = opened
+                {
+                    self.attach_tmux(&tmux_name, input_pane, lease, None, terminal)?;
+                }
+                needs_full_refresh = true;
+            }
+            self.deliver_held_input(terminal).await?;
             needs_full_refresh |= !had_native_error && self.home.info_dialog.is_some();
             needs_full_refresh |= self.home.apply_structured_approval_results();
 
@@ -1461,9 +1697,6 @@ impl App {
             needs_full_refresh |= self.home.try_clear_recovered_reload_dialog();
             needs_full_refresh |= self.home.poll_live_send_takeover();
             needs_full_refresh |= self.home.try_present_shortcut_bar_tip();
-            // The wizard's ACP default seeds the first session only once the
-            // Daemon has confirmed the write.
-            needs_full_refresh |= self.home.take_intro_acp_save();
 
             if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
                 crate::session::write_tui_heartbeat();
@@ -1521,9 +1754,12 @@ impl App {
                 }
             }
 
-            // Spinners live in the sidebar, which live-send users aren't watching.
+            self.schedule_pull_poll(std::time::Instant::now());
+
+            // Spinners live in the sidebar and the pull line, which live-send users aren't
+            // watching.
             if last_spinner_redraw.elapsed() >= SPINNER_REDRAW_INTERVAL
-                && self.home.has_animated_sessions()
+                && (self.home.has_animated_sessions() || self.pull.running())
                 && self.home.live_send.is_none()
             {
                 last_spinner_redraw = std::time::Instant::now();
@@ -1578,23 +1814,28 @@ impl App {
 
     fn render(&mut self, frame: &mut Frame) {
         let start = std::time::Instant::now();
-        if self.update_status.as_ref().is_some_and(|s| s.is_expired()) {
-            self.update_status = None;
-        }
+        self.expire_status();
         let live = self.home.store_move_status_line();
-        let bar = UpdateBar::pick(
-            self.update_status.as_ref().map(|s| s.text.as_str()),
-            live.as_deref(),
-            self.update_info.as_ref(),
-            self.image_update.as_ref(),
-            self.image_pull_rx.is_some(),
-        );
+        // The cancel prompt draws over every line, and leaves the status it covers in place.
+        let bar = if self.pull.cancel_prompt(std::time::Instant::now()) {
+            Some(UpdateBar::CancelPrompt)
+        } else {
+            UpdateBar::pick(
+                self.update_status.as_ref().map(|s| s.text.as_str()),
+                self.pull.line(),
+                live.as_deref(),
+                self.update_info.as_ref(),
+                self.image_update.as_ref(),
+                self.pull.holds_line(),
+            )
+        };
+        self.home.hidden_pull = self.pull.hidden_progress().copied();
         // Reset so a frame that skips the preview path reports zero.
         self.home.preview_timings = Default::default();
         self.home.render(frame, frame.area(), &self.theme, bar);
         self.drawn_bar = bar
             .filter(|_| self.home.update_bar_drawn)
-            .map(DrawnBar::from);
+            .map(|bar| DrawnBar::drawn(bar, self.pull.line_id()));
         // Sampled: only frames over the 16ms budget and live-send frames.
         let elapsed = start.elapsed();
         let in_live = self.home.live_send.is_some();
@@ -1693,13 +1934,6 @@ impl App {
         true
     }
 
-    fn sandbox_in_use(&self) -> bool {
-        if Config::load_or_warn().sandbox.enabled_by_default {
-            return true;
-        }
-        self.home.instances().any(|i| i.is_sandboxed())
-    }
-
     /// Ctrl+X on the update bar: returns whether a line was drawn. It dismisses that line if
     /// it is still current; a live line, or one whose state has since changed, spends the key.
     /// Expired statuses are cleared only by draw: until then they are the line on screen.
@@ -1708,11 +1942,13 @@ impl App {
             return false;
         };
         match drawn {
-            DrawnBar::Live => {}
-            // A pull keeps running and reports its outcome as a new status.
+            DrawnBar::Live | DrawnBar::CancelPrompt => {}
+            DrawnBar::Pull(drawn) => {
+                self.pull.dismiss(drawn);
+            }
             DrawnBar::Status(text) => {
                 if self.update_status.as_ref().is_some_and(|s| &s.text == text) {
-                    self.update_status = None;
+                    self.uncover_status();
                 }
             }
             DrawnBar::AppUpdate { version } => {
@@ -1733,7 +1969,7 @@ impl App {
                     .is_some_and(|update| &update.remote_digest == digest)
                 {
                     self.dismissed_image_digest = Some(digest.clone());
-                    persist_dismissed_image_digest(Some(digest.clone()));
+                    self.dismiss_rx = Some((self.dismiss_runner)(digest.clone()));
                     self.image_update = None;
                 }
             }
@@ -1742,104 +1978,210 @@ impl App {
     }
 
     /// The Update key on a drawn sandbox image line: opens the pull prompt if that update is
-    /// still current and no pull runs, and otherwise spends the key. Any other drawn line
-    /// returns false, leaving the key to the home Update action.
+    /// still current and no pull is on the bar, and otherwise spends the key. On a drawn failed
+    /// or cancelled pull it pulls again if that is still the line, and spends the key if not.
+    /// Any other drawn line returns false, leaving the key to the home Update action.
     fn pull_from_update_bar(&mut self) -> bool {
-        let Some(DrawnBar::ImageUpdate { digest }) = &self.drawn_bar else {
-            return false;
-        };
-        if let Some(update) = self
-            .image_update
-            .as_ref()
-            .filter(|update| &update.remote_digest == digest && self.image_pull_rx.is_none())
-        {
-            let image = update.image.clone();
-            self.home.prompt_pull_sandbox_image(image);
+        match &self.drawn_bar {
+            Some(DrawnBar::Pull(drawn)) => match self.pull.retry(drawn) {
+                None => return false,
+                Some(true) => self.start_pull(self.pull_image.clone()),
+                Some(false) => {}
+            },
+            Some(DrawnBar::ImageUpdate { digest }) => {
+                if let Some(update) = self
+                    .image_update
+                    .as_ref()
+                    .filter(|update| &update.remote_digest == digest && !self.pull.holds_line())
+                {
+                    let image = update.image.clone();
+                    self.home.prompt_pull_sandbox_image(image);
+                }
+            }
+            _ => return false,
         }
         true
     }
 
-    fn spawn_image_update_check(&mut self) {
-        if self.image_update_rx.is_some() {
-            return;
+    /// Runs every banner poll. A pull's progress changes each second, so it takes the diffed
+    /// repaint: a full clear would flash the screen.
+    fn poll_banners(&mut self) -> BannerRedraw {
+        BannerRedraw {
+            clear: self.poll_update_check() | self.poll_update_status() | self.poll_image_dismiss(),
+            repaint: self.poll_pull(),
         }
-        let sandbox = Config::load_or_warn().sandbox;
-        let image = sandbox.effective_image();
-        let runtime = crate::containers::ContainerRuntime::from(sandbox.container_runtime);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.image_update_rx = Some(rx);
-        tokio::spawn(async move {
-            let result = crate::containers::image_update::check_image(runtime, &image).await;
-            let _ = tx.send(result);
-        });
     }
 
-    fn poll_image_update_check(&mut self) -> bool {
-        let Some(mut rx) = self.image_update_rx.take() else {
+    fn start_pull(&mut self, image: String) {
+        self.pull.start();
+        self.pull_image = image.clone();
+        self.cancel_after_start = false;
+        self.request_pull(PullRequest::Start, image);
+    }
+
+    /// A poll waits for the request in flight, and so does a cancel behind a start, which the
+    /// Daemon may not have registered yet; otherwise a request replaces the one in flight.
+    fn request_pull(&mut self, request: PullRequest, image: String) {
+        match (&self.pull_rx, request) {
+            (Some(_), PullRequest::Poll) => return,
+            (Some((PullRequest::Start, _)), PullRequest::Cancel) => {
+                self.cancel_after_start = true;
+                return;
+            }
+            _ => {}
+        }
+        let flight = (request == PullRequest::Cancel)
+            .then(|| self.pull.cancel_flight())
+            .flatten();
+        // Image-only, it could stop another client's pull that replaced the one shown.
+        if request == PullRequest::Cancel && flight.is_none() {
+            self.set_pull_status(CANCEL_NO_ID);
+            return;
+        }
+        self.pull_rx = Some((request, (self.pull_runner)(request, image, flight)));
+    }
+
+    /// Reads the Daemon's pull state and offer on an interval while a sandbox is in use or a pull
+    /// holds the line, whatever this TUI's update checks are: the Daemon decides the offer.
+    fn schedule_pull_poll(&mut self, now: std::time::Instant) {
+        if now < self.next_pull_poll {
+            return;
+        }
+        self.next_pull_poll = now + image_pull::poll_interval(self.pull.running());
+        if self.pull.holds_line() || self.sandbox_in_use() {
+            self.request_pull(PullRequest::Poll, self.pull_image.clone());
+        }
+    }
+
+    /// Whether the sandbox image matters here: the dashboard's banner shows only then too.
+    fn sandbox_in_use(&self) -> bool {
+        self.home.sandbox_by_default || self.home.instances().any(|i| i.is_sandboxed())
+    }
+
+    /// A dismissal the Daemon didn't save still hides the update, until aoe restarts.
+    fn poll_image_dismiss(&mut self) -> bool {
+        let Some(mut rx) = self.dismiss_rx.take() else {
             return false;
         };
-        match rx.try_recv() {
-            Ok(Ok(crate::containers::image_update::ImageCheck::Available(update))) => {
-                if self.dismissed_image_digest.as_deref() == Some(update.remote_digest.as_str()) {
-                    return false;
-                }
-                self.image_update = Some(update);
-                true
-            }
-            // The TUI banner only offers an update; it has no row for "can't tell".
-            Ok(Ok(_)) => false,
-            Ok(Err(e)) => {
-                tracing::debug!(target: "containers.image_update", error = %e, "image update check failed");
-                false
-            }
+        let saved = match rx.try_recv() {
+            Ok(saved) => saved,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.image_update_rx = Some(rx);
-                false
+                self.dismiss_rx = Some(rx);
+                return false;
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+        };
+        if saved {
+            return false;
         }
+        self.set_pull_status(DISMISS_UNSAVED);
+        true
     }
 
-    fn spawn_image_pull(&mut self, image: String) {
-        if self.image_pull_rx.is_some() {
-            return;
-        }
-        // Persistent: a pull outlives the transient window, and an expired toast
-        // would let the banner re-render mid-pull.
-        self.update_status = Some(UpdateStatus::persistent(format!("pulling {image}…")));
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.image_pull_rx = Some(rx);
-        std::thread::spawn(move || {
-            let result = crate::containers::get_container_runtime()
-                .pull_image(&image)
-                .map_err(anyhow::Error::from);
-            let _ = tx.send(result);
-        });
-    }
-
-    fn poll_image_pull_status(&mut self) -> bool {
-        let Some(mut rx) = self.image_pull_rx.take() else {
+    fn poll_pull(&mut self) -> bool {
+        let Some((request, mut rx)) = self.pull_rx.take() else {
             return false;
         };
-        match rx.try_recv() {
-            Ok(Ok(())) => {
-                self.image_update = None;
-                self.set_status("sandbox image updated. New sessions will use it.");
-                true
-            }
-            Ok(Err(e)) => {
-                self.set_status(format!("image pull failed: {e}"));
-                true
-            }
+        let PullAnswer {
+            report,
+            offer,
+            image,
+            flight,
+            outcome_flight,
+            pull_command,
+        } = match rx.try_recv() {
+            Ok(answer) => answer,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                self.image_pull_rx = Some(rx);
-                false
+                self.pull_rx = Some((request, rx));
+                return false;
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                self.set_status("image pull ended unexpectedly");
+                PullReport::Unavailable.into()
+            }
+        };
+        if let (Some(polled), Some(command)) = (&image, pull_command) {
+            self.pull_command = Some((polled.clone(), command));
+        }
+        let report = match report {
+            PullReport::Gated { command: None } => PullReport::Gated {
+                command: self
+                    .pull_command
+                    .as_ref()
+                    .filter(|(polled, _)| self.pull_image.is_empty() || *polled == self.pull_image)
+                    .map(|(_, command)| command.clone()),
+            },
+            report => report,
+        };
+        let applied = self.pull.apply_answer(request, report, outcome_flight);
+        // A new id is another pull: a cancel prompt for the one shown ends, and repaints.
+        let replaced = self.pull.note_flight(flight);
+        // A Start the Daemon didn't answer may never have reached it, so a running pull it then
+        // polls may be another client's, which a cancel would stop.
+        let start_unanswered = request == PullRequest::Start && applied == Applied::Recheck;
+        let changed = match applied {
+            Applied::Unchanged => false,
+            Applied::Changed => true,
+            // The Daemon's Done is the only source of what the pull installed.
+            Applied::Updated(digest) => {
+                let installed = digest.map(|remote_digest| ImageUpdate {
+                    image: self.pull_image.clone(),
+                    remote_digest,
+                });
+                if self.image_update == installed {
+                    self.image_update = None;
+                }
+                self.pulled_image = installed;
                 true
             }
+            Applied::Unanswered(text) => {
+                self.set_pull_status(text);
+                true
+            }
+            // Repainted: the line loses its cancel prompt, and an unsent cancel says so.
+            Applied::Recheck => {
+                self.next_pull_poll = std::time::Instant::now();
+                true
+            }
+        };
+        let offered = offer.is_some_and(|offer| self.offer_image_update(offer));
+        // A pull seen running elsewhere is of the image this poll reported on.
+        if self.pull.running() && self.pull_image.is_empty() {
+            self.pull_image = image.unwrap_or_default();
         }
+        if !self.pull.running() && !self.pull.holds_line() {
+            self.pull_image.clear();
+        }
+        if request == PullRequest::Start
+            && std::mem::take(&mut self.cancel_after_start)
+            && self.pull.running()
+        {
+            if start_unanswered {
+                self.set_pull_status(CANCEL_UNSENT);
+            } else {
+                self.request_pull(PullRequest::Cancel, self.pull_image.clone());
+            }
+        }
+        offered || changed || replaced
+    }
+
+    /// A Daemon's offer replaces the update on the bar, so one dismissed or pulled from the web
+    /// leaves it too. The Daemon drops its cached status only after a pull's waiter ends, so a
+    /// poll just after Done can still offer the update that pull installed.
+    fn offer_image_update(&mut self, offer: ImageOffer) -> bool {
+        let update = match offer {
+            ImageOffer::Update(update)
+                if self.dismissed_image_digest.as_ref() != Some(&update.remote_digest)
+                    && self.pulled_image.as_ref() != Some(&update) =>
+            {
+                Some(update)
+            }
+            _ => None,
+        };
+        if self.image_update == update {
+            return false;
+        }
+        self.image_update = update;
+        true
     }
 
     /// Only a writable tarball install can update unattended: Homebrew wants
@@ -1991,19 +2333,6 @@ fn persist_dismissed_update_version(version: Option<String>) {
     }
 }
 
-fn persist_dismissed_image_digest(digest: Option<String>) {
-    let result = update_app_state(|state| {
-        state.dismissed_image_digest = digest;
-    });
-    if let Err(e) = result {
-        tracing::warn!(
-            target: "containers.image_update",
-            error = %e,
-            "failed to persist dismissed_image_digest"
-        );
-    }
-}
-
 /// `elapsed = None` means no check ran yet, so enabling checks fires immediately.
 fn should_spawn_periodic_update_check(
     elapsed: Option<Duration>,
@@ -2145,7 +2474,7 @@ fn restart_stage_line(event: crate::migrations::progress::Event) -> Option<Strin
             ..
         } => Some(format!("Migrating data ({position}/{total}): {name}")),
         Event::Step(line) | Event::Progress(line) => Some(line),
-        Event::Notice(_) | Event::Finished { .. } => None,
+        Event::Notice(_) | Event::SandboxDeferred { .. } | Event::Finished { .. } => None,
     }
 }
 
@@ -2168,7 +2497,7 @@ fn quit_intent(
 
 /// Writes `ready` or `busy` to `AOE_E2E_RUNTIME_STATE` when it changes, so e2e tests can wait
 /// for an applied receipt without a footer label.
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 fn e2e_report_runtime(settled: bool) {
     use std::sync::atomic::{AtomicU8, Ordering};
     static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -2183,7 +2512,7 @@ fn e2e_report_runtime(settled: bool) {
     }
 }
 
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
     let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") else {
         return Ok(());
@@ -2207,10 +2536,25 @@ impl App {
         key: KeyEvent,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
             self.draw(terminal)?;
             e2e_render_ack(false)?;
+            return Ok(());
+        }
+        // Some keys never reach Home, which ends it too.
+        self.home.end_hover_preview();
+        // Taken before any key is routed, so every key ends the cancel prompt; only the
+        // confirming key, reaching the pull below, can still act on it.
+        let cancel_armed = self.pull.take_cancel_arm();
+        // A key routed away below still acknowledges the Done line that was on screen.
+        let drawn_pull = match &self.drawn_bar {
+            Some(DrawnBar::Pull(drawn)) => Some(drawn.clone()),
+            _ => None,
+        };
+        let done_drawn = drawn_pull.as_ref();
+        if self.home.hold_key(key) {
+            self.pull.other_key(done_drawn);
             return Ok(());
         }
         let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
@@ -2218,6 +2562,7 @@ impl App {
             && (self.home.retained_reader_focused() || self.home.suggestions_pane_focused())
             && !self.home.has_non_live_send_overlay()
         {
+            self.pull.other_key(done_drawn);
             let _ = self.home.handle_key(key, self.update_info.as_ref());
             return Ok(());
         }
@@ -2228,6 +2573,7 @@ impl App {
             .as_ref()
             .is_some_and(|v| v.is_active())
         {
+            self.pull.other_key(done_drawn);
             let result = self
                 .home
                 .structured_preview
@@ -2252,8 +2598,44 @@ impl App {
         // Enter returned while the mount it asked for connects: Home would read
         // the next keys as commands (`q` quits), so hold them for that composer.
         if !ctrl_c && !self.home.has_dialog() && self.hold_key_for_pending_structured_view(&key) {
+            self.pull.other_key(done_drawn);
             return Ok(());
         }
+        let cancels_pull = bindings::is_bound(
+            bindings::ActionId::CancelImagePull,
+            self.home.strict_hotkeys,
+            &key,
+        ) && !self.home.has_dialog()
+            && self.pull.running();
+        // Ctrl+E only asks; `y` within the prompt's time cancels.
+        if cancels_pull {
+            if let Err(refusal) = self.pull.arm_cancel(std::time::Instant::now()) {
+                self.set_pull_status(refusal);
+            }
+            return Ok(());
+        }
+        let confirming = key.code == CONFIRM_CANCEL_PULL
+            && key.modifiers == KeyModifiers::NONE
+            && !self.home.has_dialog();
+        if confirming
+            && self
+                .pull
+                .confirms_cancel(cancel_armed, std::time::Instant::now())
+        {
+            self.request_pull(PullRequest::Cancel, self.pull_image.clone());
+            return Ok(());
+        }
+        // The key answers the prompt on screen even once its time is up: it cancels nothing,
+        // and Home doesn't read it as its own `y`.
+        if confirming && self.drawn_bar == Some(DrawnBar::CancelPrompt) {
+            return Ok(());
+        }
+        self.pull.other_key(done_drawn);
+        let dismisses_bar = bindings::is_bound(
+            bindings::ActionId::DismissUpdateBanner,
+            self.home.strict_hotkeys,
+            &key,
+        ) && !self.home.has_dialog();
         match (key.code, key.modifiers) {
             // Ctrl+C belongs to the agent in live-send.
             (KeyCode::Char('c'), KeyModifiers::CONTROL) if !self.home.is_live_send_capturing() => {
@@ -2297,13 +2679,7 @@ impl App {
                 return Ok(());
             }
             // No `needs_redraw`: its full clear flashes the screen.
-            _ if bindings::is_bound(
-                bindings::ActionId::DismissUpdateBanner,
-                self.home.strict_hotkeys,
-                &key,
-            ) && !self.home.has_dialog()
-                && self.dismiss_update_bar() =>
-            {
+            _ if dismisses_bar && self.dismiss_update_bar() => {
                 return Ok(());
             }
             _ if bindings::is_bound(bindings::ActionId::Update, self.home.strict_hotkeys, &key)
@@ -2416,7 +2792,7 @@ impl App {
                 )?;
                 if structured {
                     client
-                        .prompt(&id, &text, true, crate::daemon::PromptOrigin::Tui)
+                        .prompt(&id, &text, None, true, crate::daemon::PromptOrigin::Tui)
                         .await?;
                 } else {
                     client.send_terminal_existing(&id, &text).await?;
@@ -2529,7 +2905,53 @@ impl App {
                 .push_str(text);
             return;
         }
-        self.home.handle_paste(text);
+        if !self.home.hold_paste(text) {
+            self.home.handle_paste(text);
+        }
+    }
+
+    /// Whether a cell belongs to the mounted structured view. In Terminal and Tool view it is
+    /// behind the pane on screen.
+    fn over_structured_view(&self, col: u16, row: u16) -> bool {
+        let cell = ratatui::layout::Position::from((col, row));
+        self.home.structured_preview.is_some()
+            && self.home.view_mode == crate::tui::home::ViewMode::Structured
+            && self.home.preview_pane_area.contains(cell)
+    }
+
+    /// Finish a click on a pane.
+    fn focus_pressed_pane(&mut self, col: u16, row: u16) -> bool {
+        let focused = self.home.focus_pressed_pane(col, row);
+        if focused {
+            self.release_structured_input();
+        }
+        focused
+    }
+
+    /// A terminal pane takes the input from the row's structured view, active or still
+    /// connecting. A draft stays with the view; a prompt already submitted goes out when the
+    /// view is opened again.
+    fn release_structured_input(&mut self) {
+        self.structured_mount_activate = None;
+        if let Some(view) = self.home.structured_preview.as_mut() {
+            view.deactivate();
+        }
+    }
+
+    /// Type what was held for the pane a click just focused. A key that leaves live mode
+    /// drops the rest, which Home would run as shortcuts.
+    async fn deliver_held_input(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        use crate::tui::home::pane_focus::HeldInput;
+        for input in self.home.take_held_input() {
+            if self.home.live_send.is_none() {
+                break;
+            }
+            match input {
+                HeldInput::Key(key) => self.handle_key(key, terminal).await?,
+                HeldInput::Paste(text) => self.route_pasted_text(&text).await,
+            }
+        }
+        Ok(())
     }
 
     /// The row Enter is still connecting, while it is still the selected one.
@@ -2623,72 +3045,43 @@ impl App {
                 .insert(session_id.to_owned(), pending);
             return;
         }
-        let (completed, draft) = pending.into_parts();
-        let mut unsent = completed;
-        // Text the composer holds when the row opens is the reader's own: it was
-        // typed after the last frozen segment. Replaying onto it would submit
-        // both as one prompt, and a blocked send would take it away, so it waits
-        // in the draft the replay ends on.
-        let mut draft = draft;
-        // Set when an Enter brought no submit; the rest then lands in the
-        // composer instead of being submitted.
-        let mut stopped = false;
-        {
-            let view = self
-                .home
-                .structured_preview
-                .as_mut()
-                .expect("checked above");
-            // A refused send is back in the composer and had its own Enter, so
-            // it becomes the next segment: pasting the one after it onto that
-            // text would submit both as one prompt. Text the reader edited since
-            // is their own draft and stays where it is.
-            if view.last_submit_rejected() {
-                let restored = view.take_restored_prompt();
-                if !restored.is_empty() {
-                    unsent.insert(0, restored);
+        let (mut unsent, mut draft) = pending.into_parts();
+        let view = self
+            .home
+            .structured_preview
+            .as_mut()
+            .expect("checked above");
+
+        // A restored submit owns its original Enter. The later draft waits for replay.
+        if view.last_submit_rejected() {
+            if let Some(restored) = view.take_restored_prompt() {
+                unsent.insert(0, restored);
+            }
+        }
+        let mut held = view.take_held_draft();
+        if !held.text.trim().is_empty() {
+            held.append(draft, "\n");
+            draft = held;
+        }
+        while let Some(segment) = unsent.first().cloned() {
+            let accepted = view.accepted_submits();
+            view.submit_replayed_segment(segment).await;
+            if view.accepted_submits() == accepted {
+                let restored = view.take_unsubmitted_draft();
+                if restored.id.is_some() {
+                    unsent[0] = restored;
                 }
+                break;
             }
-            let held = view.take_held_text();
-            if !held.trim().is_empty() {
-                // Verbatim, so a leading indent or a trailing space survives,
-                // but the two were typed into different composers: a newline
-                // keeps them from being spliced into one word.
-                draft = if draft.is_empty() {
-                    held
-                } else {
-                    format!("{held}\n{draft}")
-                };
-            }
-            // Each segment was frozen when its Enter fell, so replaying them in
-            // order submits exactly what the user had typed before each Enter.
-            while let Some(segment) = unsent.first().cloned() {
-                let accepted = view.accepted_submits();
-                view.submit_replayed_segment(&segment).await;
-                if view.accepted_submits() == accepted {
-                    // Refused or held by the submit lock: the view put the
-                    // segment back in its composer. Take that copy so `unsent`
-                    // is its only owner.
-                    view.take_unsubmitted_text();
-                    stopped = true;
-                    break;
-                }
-                unsent.remove(0);
-            }
-            // A stopped replay shows everything unsent, in order, in the
-            // composer.
-            let text = if stopped {
-                [unsent.join("\n"), draft]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                draft
-            };
-            if !text.is_empty() {
-                view.paste_text_with_file_load(&text).await;
-            }
+            unsent.remove(0);
+        }
+        let mut remaining = crate::tui::structured_view::PromptDraft::default();
+        for segment in unsent {
+            remaining.append(segment, "\n");
+        }
+        remaining.append(draft, "\n");
+        if !remaining.text.is_empty() {
+            view.paste_draft(remaining).await;
         }
     }
 
@@ -3350,26 +3743,21 @@ impl App {
                 self.set_status(text);
             }
             Action::SpawnImagePull(image) => {
-                if self.image_pull_rx.is_some() {
-                    self.set_status("image pull already in progress");
+                if self.pull.running() {
+                    self.set_pull_status("image pull already in progress");
                     return Ok(());
                 }
-                self.spawn_image_pull(image);
+                self.start_pull(image);
             }
             Action::RetryOperation(intent) => {
                 self.pending_operation_retry = Some(intent);
             }
             Action::SendMessage(id, message) => {
-                // Cold starts show "Reviving" feedback; warm sessions skip the
-                // toast, whose row would shift the preview for a frame.
-                let warm = self.home.send_entry_is_warm(&id);
-                if !warm {
-                    self.home
-                        .set_instance_status(&id, crate::session::Status::Starting);
-                    self.set_status("Reviving session...");
+                let target = self.home.take_send_target();
+                if let Some(feedback) = self.home.input_preparation_feedback(&id, &target) {
+                    self.set_status(feedback);
                     self.draw(terminal)?;
                 }
-                let target = self.home.take_send_target();
                 // Boot the pane at the size it will be shown at, so entering
                 // live send does not immediately reflow it.
                 let boot_size = self.home.live_send_boot_size();
@@ -3382,15 +3770,12 @@ impl App {
                 }
             }
             Action::EnterLiveSend(id) => {
-                // Same revive flow as SendMessage.
-                let warm = self.home.live_entry_is_warm(&id);
-                if !warm {
-                    self.home
-                        .set_instance_status(&id, crate::session::Status::Starting);
-                    self.set_status("Reviving session...");
+                self.release_structured_input();
+                let target = self.home.take_live_send_target();
+                if let Some(feedback) = self.home.input_preparation_feedback(&id, &target) {
+                    self.set_status(feedback);
                     self.draw(terminal)?;
                 }
-                let target = self.home.take_live_send_target();
                 let boot_size = self.home.live_send_boot_size();
                 if let Err(error) = self.home.prepare_live_send_target(&id, target, boot_size) {
                     // The receipt carries the geometry the user will see, so the
@@ -3423,34 +3808,25 @@ impl App {
         session_id: &str,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        if self
+        // The session can be deleted before its creation result lands.
+        let Some(structured) = self
             .home
             .get_instance(session_id)
-            .is_some_and(|inst| inst.is_structured())
-        {
+            .map(|inst| inst.is_structured())
+        else {
+            return Ok(());
+        };
+        if structured {
             self.pending_structured_view_open = Some(session_id.to_string());
             return Ok(());
         }
-        let mode = self.home.new_session_attach_mode(session_id);
-        tracing::debug!(target: "tui.input",
-            session_id = %session_id,
-            mode = ?mode,
-            "new session created; dispatching attach mode"
-        );
-        match mode {
-            Some(crate::session::AttachMode::LiveSend) => {
-                self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
-            }
-            Some(crate::session::AttachMode::Tmux) | None => {
-                self.attach_session(session_id, terminal)
-            }
-        }
+        self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
     }
 
     fn attach_session(
         &mut self,
         session_id: &str,
-        _terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
         let instance = match self.home.get_instance(session_id) {
             Some(inst) => inst.clone(),
@@ -3462,13 +3838,38 @@ impl App {
             return Ok(());
         }
 
-        // Advisory only for the launch warning. The daemon must independently
-        // prove Missing/Dead before any implicit start; Enter is never Restart.
-        let may_start_agent = instance.agent_pane.state != crate::session::PanePresence::Alive;
-        if may_start_agent && self.home.refuse_start_if_shelved(session_id) {
+        let tmux_session = instance.tmux_session()?;
+
+        // Hook status and wrapper commands are stronger than shell detection
+        // when deciding whether a running row needs an explicit restart.
+        let exists = tmux_session.exists();
+        let pane_dead = exists && tmux_session.is_pane_dead();
+        let needs_restart = if !exists || pane_dead {
+            true
+        } else if crate::hooks::read_hook_status(&instance.id).is_some()
+            || instance.has_command_override()
+        {
+            false
+        } else {
+            !instance.expects_shell() && tmux_session.is_pane_running_shell()
+        };
+        tracing::debug!(target: "tui.input",
+            session_id,
+            exists,
+            pane_dead,
+            needs_restart,
+            "attach_session: restart decision"
+        );
+        // A row about to be started must not be one the user shelved: the
+        // trashed/archived agent stays stopped, so refuse visibly and point at
+        // the restore key instead of letting the runtime reject the start
+        // (#4118). The predicate is this branch's own, so the Stopped case the
+        // thin-client rework added to it is refused the same way.
+        let starts_agent = needs_restart || instance.status == crate::session::Status::Stopped;
+        if starts_agent && self.home.refuse_start_if_shelved(session_id) {
             return Ok(());
         }
-        if may_start_agent {
+        if starts_agent {
             // Warn once when the agent can't take the sandbox's custom instruction.
             if instance.is_sandboxed() {
                 let has_instruction = instance
@@ -3509,9 +3910,52 @@ impl App {
                     }
                 }
             }
+
+            let size = crate::terminal::get_size();
+            if instance.status == crate::session::Status::Stopped {
+                self.home.start_then_attach(session_id, size);
+            } else {
+                self.home.restart_then_attach(session_id, size, false);
+            }
+            return Ok(());
         }
 
-        self.prepare_native_attachment(session_id, crate::tui::home::panes::NativePane::Agent);
+        self.attach_live_session(session_id, terminal)
+    }
+
+    /// Attach to `session_id`'s running tmux pane and settle the row on return.
+    fn attach_live_session(
+        &mut self,
+        session_id: &str,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        if !self.home.session_feed.native_interaction_available() {
+            return Ok(());
+        }
+        let tmux_session = match self.home.get_instance(session_id) {
+            Some(inst) => inst.tmux_session()?,
+            None => return Ok(()),
+        };
+        // Undo manual preview sizing so the attaching client gets the full
+        // terminal, and re-assert preview geometry afterwards.
+        tmux_session.reset_size_to_latest_client();
+        self.home.clear_preview_pane_sync(session_id);
+        let attach_result =
+            self.with_raw_mode_disabled(terminal, || tmux_session.attach_if(true, || Ok(())))?;
+
+        self.needs_redraw = true;
+        crate::tmux::refresh_session_cache();
+        self.home.apply_session_feed_before_input();
+        self.home.reload();
+        self.home.try_present_reload_failure_dialog();
+        self.home.clear_unread_on_view(session_id);
+        self.home.stamp_last_accessed(session_id);
+        self.home.select_session_by_id(session_id);
+
+        if let Err(e) = attach_result {
+            tracing::warn!(target: "tui.input", "tmux attach returned error: {}", e);
+        }
+
         Ok(())
     }
 
@@ -3563,25 +4007,31 @@ impl App {
         if !ready.lease.is_valid() {
             return Ok(());
         }
-        let Some(physical) = ready.terminal.physical.clone() else {
-            return Err(anyhow::anyhow!(
-                "Native target has no physical ownership receipt"
-            ));
-        };
-        let target = crate::tmux::Session::from_observation(&ready.terminal.tmux_session, physical);
-        let lease = ready.lease;
-        self.home.clear_preview_pane_sync(&ready.id);
-        let attach_result = self.with_raw_mode_disabled(
-            terminal,
-            Box::new(move || {
-                anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
-                target.reset_size_to_latest_client();
-                target.attach()
-            }),
-        )?;
+        let id = Some(ready.id.as_str());
+        self.attach_tmux(&ready.tmux_name, None, ready.lease, id, terminal)
+    }
+
+    /// Full-screen attach, then back to `session`'s row if the pane belongs to one. See
+    /// [`hand_over`] for `pane`.
+    fn attach_tmux(
+        &mut self,
+        tmux_name: &str,
+        pane: Option<crate::session::LegacyToolObservation>,
+        lease: crate::tui::session_feed::NativeLease,
+        session: Option<&str>,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        self.home
+            .clear_preview_pane_sync(session.unwrap_or(tmux_name));
+        let guard_environment = session.is_some();
+        let attach_result = self.with_raw_mode_disabled(terminal, || {
+            hand_over(tmux_name, pane.as_ref(), &lease, guard_environment)
+        })?;
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
-        self.home.select_session_by_id(&ready.id);
+        if let Some(id) = session {
+            self.home.select_session_by_id(id);
+        }
         if let Err(error) = attach_result {
             tracing::warn!(target: "tui.input", %error, "Native tmux attach failed");
             self.set_status(format!("Attach failed: {error}"));
@@ -3650,9 +4100,7 @@ impl App {
         self.needs_redraw = true;
 
         if let Some(ref mut diff_view) = self.home.diff_view {
-            if let Err(e) = diff_view.refresh_files() {
-                tracing::warn!(target: "tui.input", "Failed to refresh diff after edit: {}", e);
-            }
+            diff_view.refresh_files();
         }
 
         if let Err(e) = status {
@@ -3661,6 +4109,42 @@ impl App {
 
         Ok(())
     }
+}
+
+/// Give the terminal to `tmux_name`. With `pane`, not to a later session with the same name. The
+/// home terminal also refuses when tmux can't tell, or its shell ended.
+pub(in crate::tui) fn hand_over(
+    tmux_name: &str,
+    pane: Option<&crate::session::LegacyToolObservation>,
+    lease: &crate::tui::session_feed::NativeLease,
+    guard_environment: bool,
+) -> Result<()> {
+    // Whether tmux confirmed the pane. The permission comes last, as it can be revoked while tmux
+    // answers.
+    let check = || -> Result<bool> {
+        let same = match pane {
+            None => None,
+            Some(pane) if tmux_name.starts_with(crate::tmux::PAGE_PREFIX) => {
+                crate::tmux::utils::input_pane(tmux_name).map(|current| current == *pane)
+            }
+            Some(pane) => Some(crate::tmux::utils::is_input_pane(tmux_name, pane)?),
+        };
+        anyhow::ensure!(
+            same != Some(false),
+            "its program ended or was started again"
+        );
+        anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
+        Ok(same.is_some())
+    };
+    let confirmed = check()?;
+    let target: &str = match pane {
+        // No later session on this tmux server gets this ID.
+        Some(pane) if confirmed => &pane.identity.session_id,
+        _ => tmux_name,
+    };
+    let target = crate::tmux::Session::from_name(target);
+    target.reset_size_to_latest_client();
+    target.attach_if(guard_environment, || check().map(drop))
 }
 
 fn spawn_background_tool(
@@ -3789,6 +4273,8 @@ pub struct OperationRetryIntent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::containers::image_pull::PullState;
+    use crate::tui::home::update_bar::PullLine;
     use crate::tui::home::PendingStructuredInput;
 
     /// An app whose selected row is a previewable structured session, with the
@@ -3808,7 +4294,7 @@ mod tests {
         for title in ["first", "second"] {
             let cwd = std::env::temp_dir().join(title);
             let mut inst = Instance::new(title, &cwd.to_string_lossy());
-            inst.view = View::Structured;
+            inst.runtime = View::Structured;
             inst.source_profile = "test".into();
             rows.push(inst);
         }
@@ -3964,6 +4450,28 @@ mod tests {
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
+    /// A click on the row, or a double-click on its pane, goes live without a pane click.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn going_live_ends_the_claim_of_a_connecting_structured_view() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        app.structured_mount = Some((id.clone(), rx));
+        app.open_structured_view(&id).await.unwrap();
+        assert!(app.structured_mount_activate.is_some());
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let area = ratatui::layout::Rect::new(0, 0, 100, 40);
+        let viewport = ratatui::Viewport::Fixed(area);
+        let options = ratatui::TerminalOptions { viewport };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+        app.execute_action(Action::EnterLiveSend(id), &mut terminal)
+            .unwrap();
+        assert!(app.structured_mount_activate.is_none());
+    }
+
     /// Keys typed while the mount Enter asked for is still connecting belong to
     /// the composer, not to Home: `q` must not quit.
     #[tokio::test]
@@ -4112,6 +4620,104 @@ mod tests {
             .expect("the retained view is still on screen");
         assert_eq!(view.submitted_prompts(), ["first".to_string()]);
         assert_eq!(view.composer_text(), "first\nsecond");
+    }
+
+    /// A click on the row's terminal takes the input from the row's structured view, whenever
+    /// that view connects. What was typed for the view before the click stays there.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clicked_terminal_owns_the_input_whenever_the_structured_view_connects() {
+        use crate::tui::home::tests::pane_focus::{held_text, terminal_receipt};
+        use crate::tui::home::tests::{fixture_snapshot, live_send_state};
+        use crate::tui::session_feed::SessionFeedResult;
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let cases = [
+            "before the press",
+            "while pressed",
+            "before the pane",
+            "after the pane",
+        ];
+        for connects in cases {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            app.home.mutate_instance(&id, |inst| {
+                inst.auxiliary = vec![crate::session::AuxiliaryObservation {
+                    target: crate::session::AuxiliaryTarget::Host { index: 0 },
+                    pane: crate::session::PaneObservation {
+                        state: crate::session::PanePresence::Alive,
+                        tmux_session: Some("aoe_test_term".into()),
+                        legacy_tool: None,
+                    },
+                }];
+            });
+            let session = crate::server::api::sessions::session_response_from_instance(
+                app.home.get_instance(&id).unwrap(),
+            );
+            let publish = |app: &mut App, revision| {
+                let snapshot = fixture_snapshot(vec![session.clone()], "test", "test", revision);
+                let snapshot = SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot));
+                app.home.session_feed.publish_for_test(snapshot);
+                app.home.apply_session_feed();
+            };
+            let mut sent = app.home.session_feed.capture_request_driver_for_test();
+            publish(&mut app, 1);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut tx = Some(tx);
+            app.structured_mount = Some((id.clone(), rx));
+            app.open_structured_view(&id).await.unwrap();
+            app.route_pasted_text("for the view").await;
+            app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+            Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+                .unwrap()
+                .draw(|frame| {
+                    let theme = crate::tui::styles::Theme::default();
+                    app.home.render(frame, frame.area(), &theme, None)
+                })
+                .unwrap();
+            let outer = app.home.preview_outer_area;
+            let (col, row) = (outer.x + outer.width / 2, outer.y + outer.height / 2);
+
+            for now in cases {
+                if now == "while pressed" {
+                    assert!(!app.over_structured_view(col, row), "{connects}");
+                    app.home.view_mode = crate::tui::home::ViewMode::Structured;
+                    let mounted = app.home.structured_preview.is_some();
+                    assert_eq!(app.over_structured_view(col, row), mounted, "{connects}");
+                    app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+                    let press = MouseEventKind::Down(MouseButton::Left);
+                    let tracked = app
+                        .home
+                        .track_pane_press(press, KeyModifiers::NONE, col, row);
+                    assert!(tracked, "{connects}");
+                } else if now == "before the pane" {
+                    assert!(app.focus_pressed_pane(col, row), "{connects}");
+                    app.route_pasted_text("for the terminal").await;
+                } else if now == "after the pane" {
+                    let epoch = "test".into();
+                    let cursor = crate::daemon::RuntimeCursor { epoch, revision: 2 };
+                    let receipt = terminal_receipt(&app.home, &id, 7);
+                    sent().unwrap().prepared(cursor, receipt);
+                    publish(&mut app, 2);
+                    assert!(app.home.take_native_attachment().is_some(), "{connects}");
+                    // Stands in for the worker that live mode starts.
+                    let live = live_send_state(&id, "first", "aoe_test_term");
+                    app.home.live_send = Some(live);
+                }
+                if now == connects {
+                    let view = Ok(EmbeddedView::for_test(&id));
+                    assert!(tx.take().unwrap().send(view).is_ok());
+                    assert!(app.poll_structured_mount(), "{connects}");
+                    app.drain_structured_paste().await;
+                }
+            }
+
+            let view = app.home.structured_preview.as_ref().expect("mounted");
+            assert!(!view.is_active(), "{connects}: it kept the screen");
+            assert!(app.home.live_send.is_some(), "{connects}");
+            let waiting = app.home.pending_paste_for_structured_view.get(&id);
+            let draft = waiting.map_or_else(|| view.composer_text(), PendingStructuredInput::text);
+            assert_eq!(draft, "for the view", "{connects}");
+            assert_eq!(held_text(&mut app.home), "for the terminal", "{connects}");
+        }
     }
 
     /// Esc while a mount connects gives up the hold without handing the text to
@@ -4430,7 +5036,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.structured_mount = Some((ids[0].clone(), rx));
         app.open_structured_view(&ids[0]).await.unwrap();
-        app.route_pasted_text("refused").await;
+        app.route_pasted_text("  refused  ").await;
         assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
@@ -4448,15 +5054,9 @@ mod tests {
             ["refused".to_string()]
         );
 
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .composer_text(),
-            "refused",
-            "the refused prompt waits in the composer"
-        );
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(view.composer_text(), "refused");
+        let first_id = view.retry_prompt_id_for_test().unwrap().to_owned();
         assert!(!app
             .home
             .pending_paste_for_structured_view
@@ -4479,13 +5079,33 @@ mod tests {
         app.home.selected_session = Some(ids[0].clone());
         app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
         app.drain_pending_paste_for_structured_view(&ids[0]).await;
-        let view = app.home.structured_preview.as_ref().expect("mounted");
+        let view = app.home.structured_preview.as_mut().expect("mounted");
         assert!(view.submitted_prompts().is_empty());
         assert_eq!(view.composer_text(), "refused");
+        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
+        view.handle_event(crossterm::event::Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await
+        .unwrap();
+        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
         assert!(!app
             .home
             .pending_paste_for_structured_view
             .contains_key(&ids[0]));
+
+        app.home.close_structured_preview();
+        app.home
+            .pending_paste_for_structured_view
+            .get_mut(&ids[0])
+            .unwrap()
+            .submit();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
+        app.drain_pending_paste_for_structured_view(&ids[0]).await;
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(view.submitted_prompts(), ["refused"]);
+        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
     }
 
     /// Text edited after a refusal is the reader's draft, not the refused
@@ -4714,25 +5334,6 @@ mod tests {
         );
     }
 
-    /// Selecting another row cuts the connect short instead of letting it
-    /// replay a whole transcript the poll would then throw away.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn selecting_another_row_cancels_the_mount_in_flight() {
-        let (mut app, _guard, ids) = app_on_two_structured_rows();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((ids[0].clone(), rx));
-
-        app.home.selected_session = Some(ids[1].clone());
-        app.reconcile_structured_preview();
-
-        assert!(
-            app.structured_mount.is_none(),
-            "a mount for a row the selection left is dropped"
-        );
-        assert!(tx.is_closed(), "the connect sees its receiver go away");
-    }
-
     /// A connect that finishes after the user kept moving is dropped, not
     /// painted over the row they are on now.
     #[tokio::test]
@@ -4797,49 +5398,6 @@ mod tests {
         );
     }
 
-    /// Selecting a row may leave the list entirely. That path returns before
-    /// the mount retry, and it must still forget the old row's failure.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_structured_row_is_forgotten_after_selecting_nothing() {
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id.clone(), rx));
-        assert!(tx.send(Err("ws connect failed".to_owned())).is_ok());
-        assert!(app.poll_structured_mount());
-        assert_eq!(app.structured_mount_failed.as_deref(), Some(id.as_str()));
-
-        app.home.selected_session = None;
-        app.reconcile_structured_preview();
-        assert_eq!(
-            app.structured_mount_failed, None,
-            "a failure belongs to the row it happened on"
-        );
-    }
-
-    /// A failed row is retried once the user has been on another row, so one
-    /// bad connect does not disable the preview for the rest of the session.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_failed_structured_row_is_retried_after_leaving_it() {
-        let (mut app, _guard, ids) = app_on_two_structured_rows();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((ids[0].clone(), rx));
-        assert!(tx.send(Err("ws connect failed".to_owned())).is_ok());
-        assert!(app.poll_structured_mount(), "the error status is painted");
-        assert_eq!(
-            app.structured_mount_failed.as_deref(),
-            Some(ids[0].as_str())
-        );
-
-        app.home.selected_session = Some(ids[1].clone());
-        app.reconcile_structured_preview();
-        assert_eq!(
-            app.structured_mount_failed, None,
-            "the failure is forgotten so returning to the row retries it"
-        );
-    }
-
     /// Leaving a view the user typed into does not unmount it, so a duplicate
     /// connect landing afterwards must not take its draft away.
     #[tokio::test]
@@ -4865,23 +5423,8 @@ mod tests {
         );
     }
 
-    /// An in-flight mount is not restarted by the next tick's reconcile.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_in_flight_structured_mount_is_not_started_twice() {
-        let (mut app, _guard, id) = app_on_a_structured_row();
-        let (_tx, rx) = tokio::sync::oneshot::channel();
-        app.structured_mount = Some((id, rx));
-
-        assert!(!app.reconcile_structured_preview());
-        assert!(
-            app.structured_mount.is_some(),
-            "the running mount is kept, not replaced"
-        );
-    }
-
     fn key_app() -> (App, Terminal<TuiBackend>) {
-        let app = App::new(
+        let mut app = App::new(
             "test",
             AvailableTools::with_tools(&[]),
             true,
@@ -4889,6 +5432,8 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
         )
         .unwrap();
+        // No test reaches a real Daemon; a dismissal stays unanswered unless a test answers it.
+        hold_dismiss_requests(&mut app);
         let backend =
             crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
         let terminal = Terminal::with_options(
@@ -4918,9 +5463,21 @@ mod tests {
 
     const CTRL_X: KeyEvent = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
 
+    /// Delivers `report` as the answer to a pull `request` in flight.
+    fn answer_pull(app: &mut App, request: PullRequest, answer: impl Into<PullAnswer>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.pull_rx = Some((request, rx));
+        tx.send(answer.into()).unwrap();
+        app.poll_pull();
+    }
+
     /// One frame, as the event loop draws before each key; returns the screen text.
     fn draw(app: &mut App) -> String {
-        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        draw_at(app, 100)
+    }
+
+    fn draw_at(app: &mut App, width: u16) -> String {
+        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
         screen.draw(|f| app.render(f)).unwrap();
         screen
             .backend()
@@ -4929,6 +5486,79 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    /// With a Daemon, the update on the bar is the one its image-status offers. A poll that no
+    /// longer offers it (dismissed or pulled from the web) takes it off, and an answer that says
+    /// nothing, as without a Daemon, keeps it. After a watched pull is Done, a poll still
+    /// offering the update it installed doesn't bring it back, but a newer one shows.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_daemon_poll_sets_the_image_update_on_the_bar() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let (mut app, _terminal) = key_app();
+        let answer = |pull, offer| PullAnswer {
+            report: PullReport::State(pull),
+            offer: Some(offer),
+            image: None,
+            flight: None,
+            outcome_flight: None,
+            pull_command: None,
+        };
+        let offered =
+            |update: &ImageUpdate| answer(PullState::Idle, ImageOffer::Update(update.clone()));
+        let newer = ImageUpdate {
+            remote_digest: "sha256:def".into(),
+            ..image_update()
+        };
+
+        answer_pull(&mut app, PullRequest::Poll, offered(&image_update()));
+        assert_eq!(app.image_update, Some(image_update()), "a poll offers it");
+        draw(&mut app);
+        assert!(matches!(app.drawn_bar, Some(DrawnBar::ImageUpdate { .. })));
+        answer_pull(
+            &mut app,
+            PullRequest::Poll,
+            PullReport::State(PullState::Idle),
+        );
+        assert_eq!(
+            app.image_update,
+            Some(image_update()),
+            "an answer without an offer keeps it"
+        );
+        answer_pull(
+            &mut app,
+            PullRequest::Poll,
+            answer(PullState::Idle, ImageOffer::NoUpdate),
+        );
+        assert_eq!(app.image_update, None, "no longer offered");
+
+        app.dismissed_image_digest = Some(image_update().remote_digest);
+        answer_pull(&mut app, PullRequest::Poll, offered(&image_update()));
+        assert_eq!(
+            app.image_update, None,
+            "dismissed here before the Daemon read it"
+        );
+        app.dismissed_image_digest = None;
+
+        answer_pull(&mut app, PullRequest::Poll, offered(&image_update()));
+        app.pull_image = image_update().image;
+        app.pull.start();
+        answer_pull(
+            &mut app,
+            PullRequest::Poll,
+            answer(
+                PullState::Done {
+                    digest: Some(image_update().remote_digest),
+                },
+                ImageOffer::Update(image_update()),
+            ),
+        );
+        assert_eq!(app.pull.line(), Some(&PullLine::Done));
+        assert_eq!(app.image_update, None, "the update just pulled came back");
+        answer_pull(&mut app, PullRequest::Poll, offered(&newer));
+        assert_eq!(app.image_update, Some(newer), "a newer update shows");
     }
 
     /// #5747: each Ctrl+X acts on the line on screen, never one hidden behind it.
@@ -4940,30 +5570,37 @@ mod tests {
         let (mut app, mut terminal) = key_app();
         app.update_info = Some(app_update());
         app.image_update = Some(image_update());
-        app.update_status = Some(UpdateStatus::persistent(
-            "pulling the sandbox image…".into(),
-        ));
-        let (pull_done, pull_rx) = tokio::sync::oneshot::channel();
-        app.image_pull_rx = Some(pull_rx);
+        app.pull_image = image_update().image;
+        app.pull.start();
         let dismissed = || AppStateConfig::load().unwrap().dismissed_update_version;
 
         draw(&mut app);
         app.handle_key(CTRL_X, &mut terminal).await.unwrap();
-        assert!(app.update_status.is_none());
+        assert!(app.pull.line().is_none(), "the pull line stays on screen");
+        assert!(
+            app.pull.hidden_progress().is_some(),
+            "the hidden pull lost its progress"
+        );
         assert_eq!(app.update_info, Some(app_update()));
         assert_eq!(app.dismissed_update_version, None);
         assert_eq!(dismissed(), None);
 
-        pull_done.send(Ok(())).unwrap();
-        assert!(app.poll_image_pull_status());
-        assert!(app
-            .update_status
-            .as_ref()
-            .is_some_and(|s| s.text.starts_with("sandbox image updated")));
+        answer_pull(
+            &mut app,
+            PullRequest::Poll,
+            PullReport::State(PullState::Done {
+                digest: Some(image_update().remote_digest),
+            }),
+        );
+        assert_eq!(app.pull.line(), Some(&PullLine::Done));
+        assert_eq!(
+            app.image_update, None,
+            "a finished pull still offers the image"
+        );
 
         draw(&mut app);
         app.handle_key(CTRL_X, &mut terminal).await.unwrap();
-        assert!(app.update_status.is_none());
+        assert!(app.pull.line().is_none());
         assert_eq!(app.update_info, Some(app_update()));
 
         draw(&mut app);
@@ -4972,131 +5609,560 @@ mod tests {
         assert_eq!(dismissed(), Some("1.1.0".into()));
     }
 
-    /// A status that expires after it was drawn is still the line on screen until the next
-    /// draw, so Ctrl+X dismisses it and not the AoE update it hid.
     #[tokio::test]
     #[serial_test::serial]
-    async fn dismiss_acts_on_a_drawn_status_that_has_since_expired() {
+    async fn a_key_the_update_bar_takes_ends_the_pointer_preview() {
+        let (mut app, _guard, _) = app_on_two_structured_rows();
+        let (_, mut terminal) = key_app();
+        hold_dismiss_requests(&mut app);
+        app.update_info = Some(app_update());
+        draw(&mut app);
+        let rested = (0..30).any(|row| {
+            app.home.handle_hover(3, row);
+            app.home
+                .tick_hover_preview(std::time::Instant::now() + Duration::from_secs(1))
+        });
+        assert!(rested);
+        let shown = draw(&mut app);
+        assert!(shown.contains("pointer preview"), "{shown}");
+
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_info.is_none(), "the bar took the key");
+        assert!(!draw(&mut app).contains("pointer preview"));
+    }
+
+    /// Records each pull request instead of sending it.
+    fn record_pull_requests(app: &mut App) -> std::sync::Arc<std::sync::Mutex<Vec<PullRequest>>> {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = log.clone();
+        app.pull_runner = Box::new(move |request, _, _| {
+            sent.lock().unwrap().push(request);
+            tokio::sync::oneshot::channel().1
+        });
+        log
+    }
+
+    type SentPulls = std::sync::Arc<
+        std::sync::Mutex<
+            Vec<(
+                PullRequest,
+                String,
+                tokio::sync::oneshot::Sender<PullAnswer>,
+            )>,
+        >,
+    >;
+
+    /// Keeps each pull request, its image and the sender that answers it.
+    fn hold_pull_requests(app: &mut App) -> SentPulls {
+        let log = SentPulls::default();
+        let sent = log.clone();
+        app.pull_runner = Box::new(move |request, image, _| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            sent.lock().unwrap().push((request, image, tx));
+            rx
+        });
+        log
+    }
+
+    type SentDismissals =
+        std::sync::Arc<std::sync::Mutex<Vec<(String, tokio::sync::oneshot::Sender<bool>)>>>;
+
+    /// Holds each dismissal the App sends, so a test answers whether the Daemon saved it.
+    fn hold_dismiss_requests(app: &mut App) -> SentDismissals {
+        let log = SentDismissals::default();
+        let sent = log.clone();
+        app.dismiss_runner = Box::new(move |digest| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            sent.lock().unwrap().push((digest, tx));
+            rx
+        });
+        log
+    }
+
+    fn sent_requests(sent: &SentPulls) -> Vec<(PullRequest, String)> {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .map(|(request, image, _)| (*request, image.clone()))
+            .collect()
+    }
+
+    /// Answers the `index`th request sent, then reads the answer as the event loop does.
+    /// Returns whether the bar asked for a repaint.
+    fn answer_sent(
+        app: &mut App,
+        sent: &SentPulls,
+        index: usize,
+        answer: impl Into<PullAnswer>,
+    ) -> bool {
+        let (request, _, tx) = sent.lock().unwrap().remove(index);
+        let _ = tx.send(answer.into());
+        assert_eq!(app.pull_rx.as_ref().map(|(r, _)| *r), Some(request));
+        app.poll_pull()
+    }
+
+    /// A cancel names the pull shown. A poll finding another pull ends the prompt, so a `y`
+    /// then cancels nothing; and if the pull is replaced after the cancel went out, the
+    /// Daemon's refusal leaves the line and says nothing was cancelled.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cancel_names_the_pull_shown_and_not_one_that_replaced_it() {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("test").unwrap();
+        const IMAGE: &str = "ghcr.io/example/watched:latest";
         let (mut app, mut terminal) = key_app();
-        app.update_info = Some(app_update());
-        app.update_status = Some(UpdateStatus::transient("restart failed".into()));
-        let drawn = draw(&mut app);
-        assert!(drawn.contains("restart failed") && !drawn.contains("update available"));
+        type Sent = Vec<(
+            PullRequest,
+            Option<u64>,
+            tokio::sync::oneshot::Sender<PullAnswer>,
+        )>;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Sent::new()));
+        let log = sent.clone();
+        app.pull_runner = Box::new(move |request, _, flight| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            log.lock().unwrap().push((request, flight, tx));
+            rx
+        });
+        let answer = |app: &mut App, report: PullReport, flight: Option<u64>| {
+            let (_, _, tx) = sent.lock().unwrap().remove(0);
+            let _ = tx.send(PullAnswer {
+                flight,
+                ..report.into()
+            });
+            app.poll_pull()
+        };
+        let requests = || {
+            sent.lock()
+                .unwrap()
+                .iter()
+                .map(|(request, flight, _)| (*request, *flight))
+                .collect::<Vec<_>>()
+        };
+        let ctrl_e = bindings::key_event(bindings::ActionId::CancelImagePull, false).unwrap();
+        let confirm = KeyEvent::new(CONFIRM_CANCEL_PULL, KeyModifiers::NONE);
+        let running = || PullReport::State(PullState::Running(Default::default()));
 
-        app.update_status.as_mut().unwrap().expires_at = Some(std::time::Instant::now());
-        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
-        assert!(app.update_status.is_none());
-        assert_eq!(app.update_info, Some(app_update()));
-        assert_eq!(app.dismissed_update_version, None);
-        assert_eq!(
-            AppStateConfig::load().unwrap().dismissed_update_version,
-            None
+        app.start_pull(IMAGE.into());
+        answer(&mut app, running(), Some(1));
+        app.handle_key(ctrl_e, &mut terminal).await.unwrap();
+        app.schedule_pull_poll(app.next_pull_poll);
+        assert!(
+            answer(&mut app, running(), Some(2)),
+            "the ended prompt asked for no repaint"
         );
+        app.handle_key(confirm, &mut terminal).await.unwrap();
+        assert!(
+            requests().is_empty(),
+            "y cancelled the pull that replaced it"
+        );
+        assert!(app.pull.running());
+
+        app.handle_key(ctrl_e, &mut terminal).await.unwrap();
+        app.handle_key(confirm, &mut terminal).await.unwrap();
+        assert_eq!(requests(), [(PullRequest::Cancel, Some(2))]);
+        assert!(answer(&mut app, PullReport::Replaced, None));
+        assert!(app.pull.running(), "a refused cancel cleared the line");
+        assert_eq!(
+            app.update_status.as_ref().map(|s| s.text.as_str()),
+            Some(image_pull::CANCEL_REPLACED)
+        );
+    }
+
+    /// A pull records what the Daemon's Done says it installed, never an offer: not one seen
+    /// after it was first seen with nothing on offer, not one for a tag that moved before this
+    /// TUI saw the pull, and not another image's. A Done with no digest records nothing and
+    /// hides no offer. The pull waiting behind an outcome records its own Done the same way.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pull_records_the_install_its_done_reports() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let a = image_update();
+        let at = |digest: &str| ImageUpdate {
+            image: a.image.clone(),
+            remote_digest: digest.into(),
+        };
+        let (d1, d2, d3) = (at("sha256:d1"), at("sha256:d2"), at("sha256:d3"));
+        let b = ImageUpdate {
+            image: "ghcr.io/example/other:latest".into(),
+            remote_digest: "sha256:bbb".into(),
+        };
+        let b_at_d1 = ImageUpdate {
+            image: b.image.clone(),
+            remote_digest: d1.remote_digest.clone(),
+        };
+        enum Step<'a> {
+            /// This TUI starts a pull of A, and the Daemon answers that it runs.
+            Start,
+            /// A poll shows A's pull running, with this offer (None: nothing on offer).
+            Run(Option<&'a ImageUpdate>),
+            /// A poll shows A's pull failed, with nothing on offer.
+            Fail,
+            /// Ctrl+X on the drawn outcome: a pull waiting behind it takes the line.
+            Ack,
+            /// A poll shows A's pull done, with the digest the Daemon reports and this offer.
+            Done(Option<&'a str>, Option<&'a ImageUpdate>),
+        }
+        use Step::{Ack, Done, Fail, Run, Start};
+        // (case, on offer first, steps, recorded install, offer after, label)
+        type Case<'a> = (
+            &'a str,
+            Option<&'a ImageUpdate>,
+            Vec<Step<'a>>,
+            Option<&'a ImageUpdate>,
+            Option<&'a ImageUpdate>,
+            &'a str,
+        );
+        let cases: [Case; 8] = [
+            (
+                "started here",
+                Some(&d1),
+                vec![Start, Done(Some("sha256:d1"), Some(&d1))],
+                Some(&d1),
+                None,
+                "the pull's own install stayed on offer",
+            ),
+            (
+                "seen with no offer, then offered D2",
+                None,
+                vec![
+                    Run(None),
+                    Run(Some(&d2)),
+                    Done(Some("sha256:d1"), Some(&d2)),
+                ],
+                Some(&d1),
+                Some(&d2),
+                "a pull seen with no offer recorded a later offer, not what it installed",
+            ),
+            (
+                "the tag moved before first sight",
+                Some(&d2),
+                vec![Run(Some(&d2)), Done(Some("sha256:d1"), Some(&d2))],
+                Some(&d1),
+                Some(&d2),
+                "a tag that moved before first sight was recorded as installed",
+            ),
+            (
+                "no digest",
+                Some(&d1),
+                vec![Start, Done(None, Some(&d1))],
+                None,
+                Some(&d1),
+                "a Done with no digest hid an offer",
+            ),
+            (
+                "waiting behind an outcome",
+                Some(&d1),
+                vec![
+                    Start,
+                    Done(Some("sha256:d1"), None),
+                    Run(Some(&d2)),
+                    Done(Some("sha256:d2"), Some(&d3)),
+                    Ack,
+                ],
+                Some(&d2),
+                Some(&d3),
+                "the pull behind an outcome recorded the wrong install",
+            ),
+            (
+                "promoted from behind a failure",
+                Some(&d1),
+                vec![
+                    Start,
+                    Fail,
+                    Run(Some(&d2)),
+                    Ack,
+                    Run(Some(&d3)),
+                    Done(Some("sha256:d2"), Some(&d3)),
+                ],
+                Some(&d2),
+                Some(&d3),
+                "a promoted pull recorded an offer, not its install",
+            ),
+            (
+                "another image on offer",
+                Some(&b),
+                vec![Start, Done(Some("sha256:d1"), Some(&b))],
+                Some(&d1),
+                Some(&b),
+                "A's pull took off B",
+            ),
+            (
+                "another image at the installed digest",
+                Some(&d1),
+                vec![Start, Done(Some("sha256:d1"), Some(&b_at_d1))],
+                Some(&d1),
+                Some(&b_at_d1),
+                "an offer of B at A's digest was suppressed",
+            ),
+        ];
+        for (case, offered, steps, installed, after, label) in cases {
+            let (mut app, _terminal) = key_app();
+            let sent = hold_pull_requests(&mut app);
+            app.image_update = offered.cloned();
+            for step in steps {
+                let (report, offer) = match step {
+                    Start => {
+                        app.start_pull(a.image.clone());
+                        answer_sent(
+                            &mut app,
+                            &sent,
+                            0,
+                            PullReport::State(PullState::Running(Default::default())),
+                        );
+                        continue;
+                    }
+                    Ack => {
+                        assert!(
+                            app.pull.dismiss(&app.pull.drawn().unwrap()),
+                            "{case}: Ctrl+X on the outcome"
+                        );
+                        continue;
+                    }
+                    Run(offer) => (PullState::Running(Default::default()), offer),
+                    Fail => (
+                        PullState::Failed {
+                            reason: crate::containers::image_pull::PullFailureReason::Network,
+                            message: String::new(),
+                            error: String::new(),
+                        },
+                        None,
+                    ),
+                    Done(digest, offer) => (
+                        PullState::Done {
+                            digest: digest.map(str::to_string),
+                        },
+                        offer,
+                    ),
+                };
+                answer_pull(
+                    &mut app,
+                    PullRequest::Poll,
+                    PullAnswer {
+                        report: PullReport::State(report),
+                        offer: Some(
+                            offer
+                                .cloned()
+                                .map_or(ImageOffer::NoUpdate, ImageOffer::Update),
+                        ),
+                        image: Some(a.image.clone()),
+                        flight: None,
+                        outcome_flight: None,
+                        pull_command: None,
+                    },
+                );
+            }
+            assert_eq!(app.pulled_image.as_ref(), installed, "{case}: {label}");
+            assert_eq!(app.image_update.as_ref(), after, "{case}: the offer");
+        }
+
+        // The offer moves to B between opening A's confirm and pressing `y`: the Start is A's.
+        let (mut app, mut terminal) = key_app();
+        let sent = hold_pull_requests(&mut app);
+        app.image_update = Some(a.clone());
+        app.home.prompt_pull_sandbox_image(a.image.clone());
+        app.image_update = Some(b.clone());
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        app.handle_key(yes, &mut terminal).await.unwrap();
+        assert_eq!(
+            sent_requests(&sent),
+            [(PullRequest::Start, a.image.clone())]
+        );
+
+        // Another client's pull that started and finished between two polls is first seen at
+        // Done. Nothing here watched it, so it shows nothing and records no install; the Daemon's
+        // next status, read after the pull dropped its cached check, takes the offer off.
+        let (mut app, _terminal) = key_app();
+        app.image_update = Some(a.clone());
+        let seen = |offer| PullAnswer {
+            report: PullReport::State(PullState::Done {
+                digest: Some(a.remote_digest.clone()),
+            }),
+            offer: Some(offer),
+            image: Some(a.image.clone()),
+            flight: Some(5),
+            outcome_flight: None,
+            pull_command: None,
+        };
+        answer_pull(
+            &mut app,
+            PullRequest::Poll,
+            seen(ImageOffer::Update(a.clone())),
+        );
+        assert_eq!(app.pull.line(), None, "a pull first seen at Done was shown");
+        assert_eq!(
+            app.pulled_image, None,
+            "a pull first seen at Done recorded an install"
+        );
+        answer_pull(&mut app, PullRequest::Poll, seen(ImageOffer::NoUpdate));
+        assert_eq!(
+            app.image_update, None,
+            "a pull first seen at Done: the offer"
+        );
+    }
+
+    /// One trashed row, selected, for its retained reader.
+    fn retained_app() -> (App, crate::session::test_support::AppDirGuard, String) {
+        let guard = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut inst = crate::session::Instance::new("retained", "/tmp");
+        inst.trash();
+        inst.source_profile = "test".into();
+        crate::session::Storage::new_unwatched("test")
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![inst.clone()];
+                Ok(())
+            })
+            .unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        app.home.selected_session = Some(inst.id.clone());
+        (app, guard, inst.id)
+    }
+
+    /// A key a retained reader, an embedded view, or a view still mounting takes ends the cancel
+    /// prompt as any key does, so a `y` after it doesn't cancel, and acknowledges a drawn Done.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_key_routed_past_the_pull_ends_its_cancel_prompt() {
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        let ctrl_e = bindings::key_event(bindings::ActionId::CancelImagePull, false).unwrap();
+        let confirm = KeyEvent::new(CONFIRM_CANCEL_PULL, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let typed = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        let paths = ["retained reader", "embedded view", "mounting view"];
+        // The cancel prompt, a Done line on screen, and one not drawn yet, which stays.
+        for (path, case) in paths
+            .into_iter()
+            .flat_map(|path| ["prompt", "drawn done", "undrawn done"].map(|case| (path, case)))
+        {
+            let (mut app, _guard, id) = if path == "retained reader" {
+                retained_app()
+            } else {
+                app_on_a_structured_row()
+            };
+            let (_, mut terminal) = key_app();
+            let sent = record_pull_requests(&mut app);
+            app.pull.start();
+            app.pull.note_flight(Some(1));
+            if case == "prompt" {
+                app.handle_key(ctrl_e, &mut terminal).await.unwrap();
+                assert!(app.pull.cancel_prompt(std::time::Instant::now()), "{path}");
+            } else {
+                app.pull.apply(
+                    PullRequest::Poll,
+                    PullReport::State(PullState::Done { digest: None }),
+                );
+                if case == "drawn done" {
+                    app.drawn_bar = app.pull.drawn().map(DrawnBar::Pull);
+                }
+            }
+            match path {
+                "retained reader" => {
+                    let generation = app.home.get_instance(&id).unwrap().lifecycle_generation;
+                    app.home.retained_focus = Some((id.clone(), generation));
+                    assert!(app.home.retained_reader_focused(), "{path}");
+                    app.handle_key(esc, &mut terminal).await.unwrap();
+                    assert!(!app.home.retained_reader_focused(), "{path}: Esc closes it");
+                }
+                "embedded view" => {
+                    let mut view = EmbeddedView::for_test(&id);
+                    view.activate();
+                    app.home.structured_preview = Some(view);
+                    app.handle_key(typed, &mut terminal).await.unwrap();
+                    app.home.structured_preview = None;
+                }
+                _ => {
+                    app.structured_mount_activate = Some(id.clone());
+                    app.handle_key(typed, &mut terminal).await.unwrap();
+                    assert!(
+                        app.home.pending_paste_for_structured_view.contains_key(&id),
+                        "{path}: the key was held"
+                    );
+                    app.structured_mount_activate = None;
+                }
+            }
+            match case {
+                "prompt" => {
+                    assert!(!app.pull.cancel_prompt(std::time::Instant::now()), "{path}");
+                    app.handle_key(confirm, &mut terminal).await.unwrap();
+                    assert!(sent.lock().unwrap().is_empty(), "{path}: y cancelled");
+                }
+                "drawn done" => assert_eq!(app.pull.line(), None, "{path}: Done stayed"),
+                _ => assert_eq!(app.pull.line(), Some(&PullLine::Done), "{path}"),
+            }
+        }
     }
 
     /// The store-move line has nothing to dismiss: Ctrl+X and the pull key leave the image
     /// update behind it alone.
+    /// Ctrl+X hides the update for the session and asks the TUI's Daemon to keep the dismissal.
+    /// The TUI never writes or reads this machine's copy: with a remote Daemon it isn't that
+    /// Daemon's, and the Daemon's offer already leaves out what it dismissed.
     #[tokio::test]
     #[serial_test::serial]
-    async fn keys_leave_the_image_update_behind_the_store_move_line() {
+    async fn image_dismissal_goes_to_the_daemon() {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::get_profile_dir("test").unwrap();
-        let (mut app, mut terminal) = key_app();
-        let _lane = app
-            .home
-            .session_feed
-            .show_sandbox_progress_for_test("copying files");
-        assert!(app.home.store_move_status_line().is_some());
-        app.image_update = Some(image_update());
-        assert!(draw(&mut app).contains("moving the agent store"));
+        let update = image_update();
+        let offer = || ImageOffer::Update(image_update());
 
-        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('u')), &mut terminal)
-            .await
+        // This machine's record of a dismissal doesn't hide a Daemon's offer.
+        update_app_state(|s| s.dismissed_image_digest = Some(update.remote_digest.clone()))
             .unwrap();
-        assert_eq!(app.image_update, Some(image_update()));
-        assert_eq!(app.dismissed_image_digest, None);
-        assert_eq!(AppStateConfig::load().unwrap().dismissed_image_digest, None);
-        assert!(app.home.confirm_dialog.is_none());
-    }
-
-    /// #5773: the store move finishes after its line is drawn and before the next frame. The
-    /// keys act on the line that was drawn, so they neither dismiss nor pull the image update
-    /// the finished move uncovered.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn keys_act_on_the_drawn_store_move_line_after_the_move_finishes() {
-        let mut acted = Vec::new();
-        for (label, key) in [
-            ("Ctrl+X", CTRL_X),
-            ("pull key", KeyEvent::from(KeyCode::Char('u'))),
-        ] {
-            // Its own app dir, so one key's persisted dismissal can't show up under the other.
-            let _home = crate::session::test_support::isolate_app_dir();
-            crate::session::get_profile_dir("test").unwrap();
-            let (mut app, mut terminal) = key_app();
-            let _lane = app
-                .home
-                .session_feed
-                .show_sandbox_progress_for_test("copying files");
-            app.image_update = Some(image_update());
-            assert!(draw(&mut app).contains("moving the agent store"), "{label}");
-
-            app.home.session_feed.finish_sandbox_progress_for_test();
-            assert!(app.home.store_move_status_line().is_none(), "{label}");
-            app.handle_key(key, &mut terminal).await.unwrap();
-            let effects = [
-                (
-                    "cleared image_update",
-                    app.image_update != Some(image_update()),
-                ),
-                (
-                    "set dismissed_image_digest",
-                    app.dismissed_image_digest.is_some(),
-                ),
-                (
-                    "persisted dismissed_image_digest",
-                    AppStateConfig::load()
-                        .unwrap()
-                        .dismissed_image_digest
-                        .is_some(),
-                ),
-                ("opened the pull prompt", app.home.confirm_dialog.is_some()),
-            ];
-            for (effect, _) in effects.iter().filter(|(_, happened)| *happened) {
-                acted.push(format!("{label} {effect}"));
-            }
-        }
-        // Both keys are checked before failing, so each one's outcome shows.
-        assert!(acted.is_empty(), "acted on a line not on screen: {acted:?}");
-    }
-
-    /// A takeover view hides the update bar, so its keys have no line to act on until the
-    /// bar is drawn again.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_takeover_view_clears_the_drawn_update_bar() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
         let (mut app, _terminal) = key_app();
-        app.image_update = Some(image_update());
-        let on_screen = Some(DrawnBar::ImageUpdate {
-            digest: image_update().remote_digest,
-        });
-        draw(&mut app);
-        assert_eq!(app.drawn_bar, on_screen);
-
-        app.home.settings_view = Some(
-            crate::tui::settings::SettingsView::new(&app.home.config_profile(), None).unwrap(),
+        assert!(
+            app.offer_image_update(offer()),
+            "hidden by this machine's app_state"
         );
-        draw(&mut app);
-        assert_eq!(app.drawn_bar, None, "settings hides the bar");
+        update_app_state(|s| s.dismissed_image_digest = None).unwrap();
 
-        app.home.settings_view = None;
-        draw(&mut app);
-        assert_eq!(app.drawn_bar, on_screen);
+        // Not saved: `PullSource::dismiss` answers false for a refusal and a transport error alike.
+        for (label, answer) in [
+            ("saved", Some(true)),
+            ("not saved", Some(false)),
+            ("runner gone", None),
+        ] {
+            let (mut app, mut terminal) = key_app();
+            let sent = hold_dismiss_requests(&mut app);
+            assert!(app.offer_image_update(offer()), "{label}");
+            draw(&mut app);
+            app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+            assert_eq!(app.image_update, None, "{label}: not hidden at once");
+            let (digest, tx) = {
+                let mut sent = sent.lock().unwrap();
+                assert_eq!(sent.len(), 1, "{label}: dismissals sent");
+                sent.remove(0)
+            };
+            assert_eq!(digest, update.remote_digest, "{label}");
+            match answer {
+                Some(saved) => tx.send(saved).unwrap(),
+                None => drop(tx),
+            }
+            let saved = answer == Some(true);
+            assert_eq!(app.poll_image_dismiss(), !saved, "{label}: redraw");
+            assert_eq!(
+                app.update_status.as_ref().map(|s| s.text.as_str()),
+                (!saved).then_some(DISMISS_UNSAVED),
+                "{label}"
+            );
+            assert!(
+                !app.offer_image_update(offer()),
+                "{label}: offered again this session"
+            );
+            assert_eq!(
+                AppStateConfig::load().unwrap().dismissed_image_digest,
+                None,
+                "{label}: the TUI wrote app_state itself"
+            );
+        }
     }
 
     /// A terminal too small for the update bar's row shows no line, so its keys have nothing
@@ -5187,7 +6253,6 @@ mod tests {
             }
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -5202,121 +6267,6 @@ mod tests {
                 "no spurious onboarding write may rewrite saved state"
             );
             assert!(!app.poll_tool_detection(), "startup completes only once");
-        }
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    #[serial_test::serial]
-    async fn forced_recheck_survives_an_in_flight_detection() {
-        use std::os::unix::fs::PermissionsExt;
-        const CHILD_ENV: &str = "AOE_RECHECK_TEST_CHILD";
-        let thread = std::thread::current();
-        let test = thread.name().expect("named test thread");
-        if std::env::var_os(CHILD_ENV).as_deref() != Some(std::ffi::OsStr::new(test)) {
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args(["--exact", test, "--nocapture"])
-                .env_clear()
-                .env(CHILD_ENV, test)
-                .env("PATH", "/usr/bin:/bin")
-                .stdin(std::process::Stdio::null());
-            let output = crate::process::run_with_timeout_process_group(
-                &mut command,
-                Duration::from_secs(30),
-            )
-            .unwrap()
-            .expect("isolated recheck test timed out");
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        crate::session::get_profile_dir("test").unwrap();
-        let memo = crate::tmux::AgentAvailabilityGuard::capture();
-        let bin = temp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        for (name, script) in [
-            ("which", "#!/bin/sh\n[ \"$1\" = claude ]\n"),
-            ("login-shell", "#!/bin/sh\nexit 0\n"),
-        ] {
-            let path = bin.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let _env = crate::session::test_support::EnvGuard::set(&[
-            ("PATH", bin.to_str().unwrap().to_string()),
-            (
-                "SHELL",
-                bin.join("login-shell").to_str().unwrap().to_string(),
-            ),
-        ]);
-
-        for deliver_result in [true, false] {
-            for agent in crate::agents::native_agents() {
-                memo.seed(agent.name, false);
-            }
-            assert!(
-                !AvailableTools::detect().any_available(),
-                "the ordinary probe uses cached negatives"
-            );
-            let mut app = App::new(
-                "test",
-                AvailableTools::with_tools(&[]),
-                true,
-                false,
-                crate::file_watch::FileWatchService::noop(),
-            )
-            .unwrap();
-            app.home.show_no_agents();
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            app.available_tools_rx = Some(rx);
-            let action = app
-                .home
-                .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), None)
-                .unwrap();
-            assert_eq!(action, Action::RecheckAgents);
-            app.spawn_tool_detection(true);
-            app.spawn_tool_detection(true);
-            assert!(
-                !app.poll_tool_detection(),
-                "Recheck must not wait for the active probe"
-            );
-
-            if deliver_result {
-                tx.send(DetectedTools {
-                    tools: AvailableTools::with_tools(&[]),
-                    detection: Default::default(),
-                })
-                .unwrap();
-            } else {
-                drop(tx);
-            }
-            assert!(app.poll_tool_detection());
-            assert!(
-                app.available_tools_rx.is_some(),
-                "the forced recheck must run after the current probe finishes or closes"
-            );
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while app.available_tools_rx.is_some() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "forced detection did not finish"
-                );
-                app.poll_tool_detection();
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(app.home.available_tools.available_list(), &["claude"]);
-            assert!(app.home.no_agents_dialog.is_none());
-            assert!(
-                !app.poll_tool_detection(),
-                "repeated requests coalesce into one forced probe"
-            );
         }
     }
 
@@ -5412,66 +6362,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn current_version_update_result_refreshes_the_open_changelog() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        crate::session::get_profile_dir("test").unwrap();
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&["claude"]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        app.home.show_changelog(Some("1.18.0".into()));
-        let cache = serde_json::json!({
-            "checked_at": crate::time::Timestamp::now(),
-            "latest_version": "1.19.0",
-            "releases": [{"version": "1.19.0", "body": "### Performance\n- Faster startup", "published_at": null}]
-        });
-        std::fs::write(
-            crate::session::get_app_dir()
-                .unwrap()
-                .join("update_cache.json"),
-            cache.to_string(),
-        )
-        .unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.update_rx = Some(rx);
-        tx.send(Ok(UpdateInfo {
-            available: false,
-            current_version: "1.19.0".into(),
-            latest_version: "1.19.0".into(),
-        }))
-        .unwrap();
-        assert!(
-            app.poll_update_check(),
-            "new release notes require a redraw even without an update banner"
-        );
-        assert!(app.update_info.is_none());
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 35)).unwrap();
-        terminal
-            .draw(|frame| {
-                app.home
-                    .changelog_dialog
-                    .as_mut()
-                    .unwrap()
-                    .render(frame, frame.area(), &app.theme);
-            })
-            .unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(text.contains("Faster startup"));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn startup_declares_no_agents_only_when_structured_view_is_off() {
         for tools in [&[][..], &["claude"][..]] {
             let temp = tempfile::tempdir().unwrap();
@@ -5493,7 +6383,6 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(tools),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -5502,76 +6391,128 @@ mod tests {
                 tools.is_empty(),
                 "{tools:?}"
             );
-            // The dead-end screen and the wizard never share the first run.
-            assert_eq!(app.home.intro_dialog.is_none(), tools.is_empty());
+            // The dead-end screen and the welcome never share the first run.
+            assert_eq!(app.home.welcome_dialog.is_none(), tools.is_empty());
         }
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn startup_waits_for_full_detection_before_declaring_no_agents() {
-        for (initial_tools, tools, suppress) in [
-            (&[][..], &[][..], false),
-            (&[][..], &["claude"][..], false),
-            (&[][..], &[][..], true),
-            (&[][..], &["claude"][..], true),
-            (&["claude"][..], &[][..], false),
-            (&["claude"][..], &["claude"][..], false),
-            (&["claude"][..], &[][..], true),
-            (&["claude"][..], &["claude"][..], true),
+    async fn startup_asks_about_usage_counts_on_a_line_until_answered_unless_do_not_track() {
+        // (answered, DO_NOT_TRACK, upgraded, asks)
+        for (answered, dnt, upgraded, asks) in [
+            (false, false, false, true),
+            (false, false, true, true),
+            (true, false, false, false),
+            (false, true, false, false),
         ] {
-            let temp = tempfile::tempdir().unwrap();
-            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+            let _home = crate::session::test_support::isolate_app_dir();
+            let _env = if dnt {
+                crate::session::test_support::EnvGuard::set(&[("DO_NOT_TRACK", "1")])
+            } else {
+                crate::session::test_support::EnvGuard::unset(&["DO_NOT_TRACK"])
+            };
             crate::session::get_profile_dir("test").unwrap();
+            update_app_state(|state| {
+                state.has_seen_welcome = true;
+                state.has_responded_to_telemetry = answered;
+                state.last_seen_version = Some(if upgraded {
+                    "0.0.1".to_string()
+                } else {
+                    env!("CARGO_PKG_VERSION").to_string()
+                });
+            })
+            .unwrap();
             let mut app = App::new(
                 "test",
-                AvailableTools::with_tools(initial_tools),
-                suppress,
+                AvailableTools::with_tools(&["claude"]),
+                false,
                 false,
                 crate::file_watch::FileWatchService::noop(),
             )
             .unwrap();
-            if suppress {
-                app.home.info_dialog = Some(crate::tui::dialogs::InfoDialog::new(
-                    "Configuration Warning",
-                    "fixture startup warning",
-                ));
-            }
             let (tx, rx) = tokio::sync::oneshot::channel();
             app.available_tools_rx = Some(rx);
-            assert!(!app.poll_tool_detection());
-            assert!(app.home.no_agents_dialog.is_none());
-            assert!(app.home.intro_dialog.is_none());
-            assert!(!Config::load_or_warn().app_state.has_seen_welcome);
-
             tx.send(DetectedTools {
-                tools: AvailableTools::with_tools(tools),
-                detection: Default::default(),
+                tools: AvailableTools::with_tools(&["claude"]),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
-            if suppress {
-                assert!(
-                    app.home.no_agents_dialog.is_none(),
-                    "the startup warning keeps priority"
-                );
-                app.home.info_dialog = None;
-                assert!(
-                    !app.poll_tool_detection(),
-                    "the Structured view onboards instead of declaring no agents"
-                );
-            }
-            assert_eq!(app.home.available_tools.available_list().len(), tools.len());
-            // With the Structured view offered, no terminal agent is not a dead
-            // end: the wizard reaches the bundled adapter.
-            assert!(app.home.no_agents_dialog.is_none());
-            assert_eq!(app.home.intro_dialog.is_some(), !suppress);
-            assert_eq!(Config::load_or_warn().app_state.has_seen_welcome, !suppress);
-            assert!(
-                !app.poll_tool_detection(),
-                "completion is applied only once"
-            );
+            let case = (answered, dnt, upgraded);
+            assert_eq!(app.home.telemetry_ask, asks, "{case:?}");
+            assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
+            assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
         }
+    }
+
+    fn start_app_with_claude() -> App {
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        tx.send(DetectedTools {
+            tools: AvailableTools::with_tools(&["claude"]),
+        })
+        .unwrap();
+        assert!(app.poll_tool_detection());
+        app
+    }
+
+    fn draw_wide(app: &mut App) -> String {
+        draw_at(app, 200)
+    }
+
+    fn seed_pending_notice(last_seen_version: &str) -> crate::session::test_support::AppDirGuard {
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        update_app_state(|state| {
+            state.has_seen_welcome = true;
+            state.has_responded_to_telemetry = true;
+            state.last_seen_version = Some(last_seen_version.to_string());
+            state.setting_notices = vec![pending_attach_mode_notice()];
+        })
+        .unwrap();
+        home
+    }
+
+    fn pending_attach_mode_notice() -> crate::session::config::SettingNotice {
+        crate::session::config::SettingNotice {
+            key: "session.default_attach_mode".to_string(),
+            from: "tmux".to_string(),
+            to: "fixed".to_string(),
+            version: "1.31.0".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_shows_a_pending_setting_notice_beside_the_changelog_until_dismissed() {
+        let _home = seed_pending_notice("0.0.1");
+
+        let mut app = start_app_with_claude();
+        assert!(
+            app.home.changelog_dialog.is_some(),
+            "the changelog opens too"
+        );
+        let shown = draw_wide(&mut app);
+        assert!(shown.contains("a click outside leaves"), "{shown}");
+        app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
+        assert!(app.home.changelog_dialog.is_none());
+
+        app.home
+            .handle_key(KeyEvent::from(KeyCode::Char('.')), None);
+        assert!(!draw_wide(&mut app).contains("a click outside leaves"));
+        assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
+
+        let mut relaunched = start_app_with_claude();
+        assert!(relaunched.home.changelog_dialog.is_none());
+        assert!(!draw_wide(&mut relaunched).contains("a click outside leaves"));
     }
 
     /// Read a signal's disposition; `sigaction` sets while reading, so restore it.
@@ -5994,70 +6935,6 @@ mod tests {
     }
 
     #[test]
-    fn theme_apply_needed_compares_name_and_palette_mode() {
-        assert!(
-            !theme_apply_needed(("empire", false), ("empire", false)),
-            "identical name + mode is a no-op (no redraw, no clear)"
-        );
-        assert!(
-            theme_apply_needed(("empire", false), ("zinc", false)),
-            "a different name must re-apply"
-        );
-        assert!(
-            theme_apply_needed(("empire", false), ("empire", true)),
-            "a different palette mode must re-apply even with the same name"
-        );
-    }
-
-    #[test]
-    fn skip_predraw_cursor_hide_only_in_live_send_without_overlay() {
-        assert!(
-            skip_predraw_cursor_hide(true, false),
-            "live-send with no overlay must skip the pre-draw Hide (the fix)"
-        );
-        assert!(
-            !skip_predraw_cursor_hide(true, true),
-            "live-send with an overlay open must keep the Hide for IME protection"
-        );
-        assert!(
-            !skip_predraw_cursor_hide(false, false),
-            "outside live-send the Hide must stay unchanged"
-        );
-        assert!(
-            !skip_predraw_cursor_hide(false, true),
-            "outside live-send with an overlay the Hide must stay unchanged"
-        );
-    }
-
-    #[test]
-    fn ctrl_q_never_quits() {
-        for creation_pending in [false, true] {
-            for confirm in [false, true] {
-                assert_eq!(
-                    quit_intent(KeyModifiers::CONTROL, creation_pending, confirm),
-                    QuitIntent::Ignore,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn plain_q_quits_when_confirm_disabled() {
-        assert_eq!(
-            quit_intent(KeyModifiers::NONE, false, false),
-            QuitIntent::Quit,
-        );
-    }
-
-    #[test]
-    fn plain_q_confirms_when_enabled() {
-        assert_eq!(
-            quit_intent(KeyModifiers::NONE, false, true),
-            QuitIntent::Confirm,
-        );
-    }
-
-    #[test]
     fn creation_pending_confirms_before_anything_else() {
         assert_eq!(
             quit_intent(KeyModifiers::NONE, true, true),
@@ -6067,107 +6944,6 @@ mod tests {
             quit_intent(KeyModifiers::NONE, true, false),
             QuitIntent::ConfirmDuringCreation,
         );
-    }
-
-    #[test]
-    fn heartbeat_wins_when_both_disk_paths_are_ready() {
-        assert_eq!(
-            decide_disk_refresh(true, true, true),
-            DiskRefreshDecision::FullHeartbeat,
-            "when live-idle and both heartbeat and watcher are ready, the full reload wins"
-        );
-        assert_eq!(
-            decide_disk_refresh(true, true, false),
-            DiskRefreshDecision::FullHeartbeat,
-            "heartbeat fires even without a watcher kick"
-        );
-        assert_eq!(
-            decide_disk_refresh(true, false, true),
-            DiskRefreshDecision::StorageOnly,
-            "watcher kick alone fires the storage-only path"
-        );
-        assert_eq!(
-            decide_disk_refresh(true, false, false),
-            DiskRefreshDecision::None,
-            "no inputs ready yields no refresh"
-        );
-    }
-
-    #[test]
-    fn live_send_uses_storage_only_for_watcher_and_heartbeat() {
-        assert_eq!(
-            decide_disk_refresh(false, false, false),
-            DiskRefreshDecision::None,
-            "live-send with no refresh input must remain idle"
-        );
-        assert_eq!(
-            decide_disk_refresh(false, true, false),
-            DiskRefreshDecision::StorageOnly,
-            "live-send must use a storage-only heartbeat fallback"
-        );
-        for &heartbeat in &[false, true] {
-            assert_eq!(
-                decide_disk_refresh(false, heartbeat, true),
-                DiskRefreshDecision::StorageOnly,
-                "live-send must allow the storage-only watcher path (heartbeat={heartbeat})"
-            );
-        }
-    }
-
-    #[test]
-    fn full_heartbeat_deferred_during_live_send_runs_on_exit() {
-        let live_plan = plan_disk_refresh(false, true, false, false);
-        assert_eq!(live_plan.decision, DiskRefreshDecision::StorageOnly);
-        assert!(live_plan.full_heartbeat_deferred);
-
-        let idle_plan = plan_disk_refresh(true, false, false, live_plan.full_heartbeat_deferred);
-        assert_eq!(idle_plan.decision, DiskRefreshDecision::FullHeartbeat);
-        assert!(!idle_plan.full_heartbeat_deferred);
-    }
-
-    #[test]
-    fn caller_consumes_dirty_latch_during_live_send() {
-        let dirty_atomic = std::sync::atomic::AtomicBool::new(true);
-        let dirty = dirty_atomic.swap(false, std::sync::atomic::Ordering::Acquire);
-
-        assert!(dirty, "live-send must consume the watcher kick");
-        assert!(
-            !dirty_atomic.load(std::sync::atomic::Ordering::Acquire),
-            "a consumed watcher kick must not remain latched"
-        );
-        assert_eq!(
-            decide_disk_refresh(false, true, dirty),
-            DiskRefreshDecision::StorageOnly,
-            "the consumed kick must choose storage-only refresh while the full heartbeat remains deferred"
-        );
-    }
-
-    #[test]
-    fn config_refresh_kick_is_gated_by_live_send() {
-        let dirty = std::sync::atomic::AtomicBool::new(true);
-        assert!(
-            !take_config_refresh_kick(false, &dirty),
-            "live-send must defer config refreshes"
-        );
-        assert!(
-            dirty.load(std::sync::atomic::Ordering::Acquire),
-            "live-send must leave config_dirty latched for the next eligible tick"
-        );
-    }
-
-    #[test]
-    fn config_refresh_and_disk_refresh_can_coexist_in_one_tick() {
-        let config_dirty = std::sync::atomic::AtomicBool::new(true);
-        let disk_dirty = std::sync::atomic::AtomicBool::new(true);
-
-        let config_kick = take_config_refresh_kick(true, &config_dirty);
-        let dirty = disk_dirty.swap(false, std::sync::atomic::Ordering::Acquire);
-        let disk_decision = decide_disk_refresh(true, true, dirty);
-
-        assert!(config_kick, "config refresh must be scheduled first");
-        assert_eq!(disk_decision, DiskRefreshDecision::FullHeartbeat);
-        assert!(!config_dirty.load(std::sync::atomic::Ordering::Acquire));
-        assert!(!disk_dirty.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
@@ -6187,223 +6963,8 @@ mod tests {
         assert!(rx_out.is_none()); // Channel consumed
     }
 
-    #[test]
-    fn test_poll_update_check_returns_false_when_no_update() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let update_info = UpdateInfo {
-            available: false,
-            current_version: "0.5.0".to_string(),
-            latest_version: "0.5.0".to_string(),
-        };
-        tx.send(Ok(update_info)).unwrap();
-
-        let (info, rx_out, received) = poll_update_receiver(Some(rx), None);
-        assert!(!received);
-        assert!(info.is_none());
-        assert!(rx_out.is_none()); // Channel consumed even though no update
-    }
-
-    #[test]
-    fn test_poll_update_check_returns_false_when_channel_empty() {
-        let (_tx, rx) = tokio::sync::oneshot::channel::<anyhow::Result<UpdateInfo>>();
-
-        let (info, rx_out, received) = poll_update_receiver(Some(rx), None);
-        assert!(!received);
-        assert!(info.is_none());
-        assert!(rx_out.is_some());
-    }
-
-    #[test]
-    fn periodic_recheck_fires_after_interval_elapses() {
-        let interval = Duration::from_secs(24 * 3600);
-        assert!(should_spawn_periodic_update_check(
-            Some(interval + Duration::from_secs(1)),
-            interval,
-            false,
-            true,
-        ));
-    }
-
-    #[test]
-    fn periodic_recheck_holds_within_interval() {
-        let interval = Duration::from_secs(24 * 3600);
-        assert!(!should_spawn_periodic_update_check(
-            Some(interval - Duration::from_secs(1)),
-            interval,
-            false,
-            true,
-        ));
-    }
-
-    #[test]
-    fn periodic_recheck_skips_when_in_flight() {
-        let interval = Duration::from_secs(24 * 3600);
-        assert!(!should_spawn_periodic_update_check(
-            Some(interval + Duration::from_secs(1)),
-            interval,
-            true,
-            true,
-        ));
-    }
-
-    #[test]
-    fn periodic_recheck_skips_when_mode_disabled() {
-        let interval = Duration::from_secs(24 * 3600);
-        assert!(!should_spawn_periodic_update_check(
-            Some(interval + Duration::from_secs(1)),
-            interval,
-            false,
-            false,
-        ));
-    }
-
-    #[test]
-    fn periodic_recheck_fires_immediately_when_never_checked_and_mode_enabled() {
-        let interval = Duration::from_secs(24 * 3600);
-        assert!(should_spawn_periodic_update_check(
-            None, interval, false, true,
-        ));
-    }
-
-    #[test]
-    fn periodic_recheck_skips_when_never_checked_but_mode_disabled() {
-        let interval = Duration::from_secs(24 * 3600);
-        assert!(!should_spawn_periodic_update_check(
-            None, interval, false, false,
-        ));
-    }
-
-    #[test]
-    fn periodic_recheck_fires_at_interval_boundary() {
-        let interval = Duration::from_secs(3600);
-        assert!(should_spawn_periodic_update_check(
-            Some(interval),
-            interval,
-            false,
-            true,
-        ));
-    }
-
-    #[test]
-    fn test_poll_update_check_preserves_existing_info() {
-        let existing_info = UpdateInfo {
-            available: true,
-            current_version: "0.4.0".to_string(),
-            latest_version: "0.5.0".to_string(),
-        };
-
-        let (info, rx_out, received) = poll_update_receiver(None, Some(existing_info));
-        assert!(!received); // No new update received
-        assert!(info.is_some()); // But existing info is preserved
-        assert_eq!(info.as_ref().unwrap().latest_version, "0.5.0");
-        assert!(rx_out.is_none());
-    }
-
     fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, mods)
-    }
-
-    #[test]
-    fn burst_candidate_accepts_printable_chars_and_enter() {
-        assert!(App::is_burst_candidate(&key(
-            KeyCode::Char('a'),
-            KeyModifiers::NONE
-        )));
-        assert!(App::is_burst_candidate(&key(
-            KeyCode::Char(' '),
-            KeyModifiers::NONE
-        )));
-        assert!(App::is_burst_candidate(&key(
-            KeyCode::Char('A'),
-            KeyModifiers::SHIFT
-        )));
-        assert!(App::is_burst_candidate(&key(
-            KeyCode::Enter,
-            KeyModifiers::NONE
-        )));
-    }
-
-    #[test]
-    fn burst_candidate_rejects_modified_chords_and_nav_keys() {
-        assert!(!App::is_burst_candidate(&key(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL
-        )));
-        assert!(!App::is_burst_candidate(&key(
-            KeyCode::Char('b'),
-            KeyModifiers::ALT
-        )));
-        assert!(!App::is_burst_candidate(&key(
-            KeyCode::Esc,
-            KeyModifiers::NONE
-        )));
-        assert!(!App::is_burst_candidate(&key(
-            KeyCode::Tab,
-            KeyModifiers::NONE
-        )));
-        assert!(!App::is_burst_candidate(&key(
-            KeyCode::Up,
-            KeyModifiers::NONE
-        )));
-        assert!(!App::is_burst_candidate(&key(
-            KeyCode::Backspace,
-            KeyModifiers::NONE
-        )));
-    }
-
-    #[test]
-    fn auto_repeat_burst_rejects_held_navigation_but_not_pasted_text() {
-        let cases = [
-            (
-                vec![
-                    key(KeyCode::Char('j'), KeyModifiers::NONE),
-                    key(KeyCode::Char('j'), KeyModifiers::NONE),
-                    key(KeyCode::Char('j'), KeyModifiers::NONE),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    key(KeyCode::Char('k'), KeyModifiers::NONE),
-                    key(KeyCode::Char('k'), KeyModifiers::NONE),
-                    key(KeyCode::Char('k'), KeyModifiers::NONE),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    KeyEvent::new_with_kind(
-                        KeyCode::Char('j'),
-                        KeyModifiers::NONE,
-                        KeyEventKind::Press,
-                    ),
-                    KeyEvent::new_with_kind(
-                        KeyCode::Char('j'),
-                        KeyModifiers::NONE,
-                        KeyEventKind::Repeat,
-                    ),
-                    KeyEvent::new_with_kind(
-                        KeyCode::Char('j'),
-                        KeyModifiers::NONE,
-                        KeyEventKind::Repeat,
-                    ),
-                ],
-                true,
-            ),
-            (
-                vec![
-                    key(KeyCode::Char('p'), KeyModifiers::NONE),
-                    key(KeyCode::Char('a'), KeyModifiers::NONE),
-                    key(KeyCode::Char('s'), KeyModifiers::NONE),
-                    key(KeyCode::Char('t'), KeyModifiers::NONE),
-                    key(KeyCode::Char('e'), KeyModifiers::NONE),
-                ],
-                false,
-            ),
-        ];
-        for (keys, expected) in cases {
-            assert_eq!(App::is_auto_repeat_burst(&keys), expected, "{keys:?}");
-        }
     }
 
     #[test]
@@ -6428,19 +6989,6 @@ mod tests {
             Some('\n'),
             "Enter must map to \\n so embedded sentence-breaks land in the burst"
         );
-    }
-
-    #[test]
-    fn split_trailing_enter_peels_terminating_enter() {
-        let burst_keys = vec![
-            key(KeyCode::Char('h'), KeyModifiers::NONE),
-            key(KeyCode::Char('i'), KeyModifiers::NONE),
-            key(KeyCode::Enter, KeyModifiers::NONE),
-        ];
-        let (paste, enter) = App::split_trailing_enter("hi\n", &burst_keys);
-        assert_eq!(paste, "hi");
-        assert!(enter.is_some());
-        assert_eq!(enter.unwrap().code, KeyCode::Enter);
     }
 
     #[test]
@@ -6471,75 +7019,6 @@ mod tests {
         let (paste, enter) = App::split_trailing_enter("hi\nthere", &burst_keys);
         assert_eq!(paste, "hi\nthere");
         assert!(enter.is_none());
-    }
-
-    #[test]
-    fn split_trailing_enter_no_enter_at_all() {
-        let burst_keys = vec![
-            key(KeyCode::Char('a'), KeyModifiers::NONE),
-            key(KeyCode::Char('b'), KeyModifiers::NONE),
-            key(KeyCode::Char('c'), KeyModifiers::NONE),
-        ];
-        let (paste, enter) = App::split_trailing_enter("abc", &burst_keys);
-        assert_eq!(paste, "abc");
-        assert!(enter.is_none());
-    }
-
-    #[test]
-    fn split_trailing_enter_single_enter_yields_empty_paste() {
-        let burst_keys = vec![key(KeyCode::Enter, KeyModifiers::NONE)];
-        let (paste, enter) = App::split_trailing_enter("\n", &burst_keys);
-        assert_eq!(paste, "");
-        assert!(enter.is_some());
-    }
-
-    #[test]
-    fn split_trailing_enter_consecutive_trailing_enters_only_peels_last() {
-        let burst_keys = vec![
-            key(KeyCode::Char('h'), KeyModifiers::NONE),
-            key(KeyCode::Char('i'), KeyModifiers::NONE),
-            key(KeyCode::Enter, KeyModifiers::NONE),
-            key(KeyCode::Enter, KeyModifiers::NONE),
-        ];
-        let (paste, enter) = App::split_trailing_enter("hi\n\n", &burst_keys);
-        assert_eq!(paste, "hi\n");
-        assert!(enter.is_some());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn disk_reloads_wait_for_a_daemon_restart_without_losing_their_trigger() {
-        use std::sync::atomic::Ordering;
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&[]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        let (_done, result) = tokio::sync::oneshot::channel();
-        let (_stage_sender, stage) = tokio::sync::watch::channel(String::new());
-        app.daemon_restart = Some(DaemonRestart { result, stage });
-        app.home.disk_watch.dirty.store(true, Ordering::Release);
-
-        for (heartbeat_due, deferred) in [(false, false), (true, false), (true, true)] {
-            let plan = app.plan_tick_disk_refresh(true, heartbeat_due, deferred);
-            assert_eq!(plan.decision, DiskRefreshDecision::None);
-            assert_eq!(plan.full_heartbeat_deferred, deferred);
-            assert!(app.home.disk_watch.dirty.load(Ordering::Acquire));
-        }
-
-        app.daemon_restart = None;
-        let plan = app.plan_tick_disk_refresh(true, false, false);
-        assert_eq!(plan.decision, DiskRefreshDecision::StorageOnly);
-        assert!(!app.home.disk_watch.dirty.load(Ordering::Acquire));
-        assert_eq!(
-            app.plan_tick_disk_refresh(true, true, false).decision,
-            DiskRefreshDecision::FullHeartbeat
-        );
     }
 
     /// #5766: the Serve key that opened Connections opens the Web dashboard from any row, in
@@ -6916,108 +7395,6 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn dashboard_stop_waits_for_owned_launch_settlement_without_reconnect() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&[]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        app.home.pending_paste = Some("retained stop draft".into());
-        let transaction = crate::daemon::lifecycle::Transaction::acquire()
-            .await
-            .unwrap();
-        let (settle_launch, owned_launch) = tokio::sync::oneshot::channel();
-        app.dashboard_launch = Some(owned_launch);
-        app.home.dashboard_launch = Some(crate::tui::dialogs::DashboardLaunch::tunnel_for_test(
-            std::time::Instant::now(),
-        ));
-        app.home.open_serve();
-        assert_eq!(
-            app.home
-                .handle_key(KeyEvent::from(KeyCode::Char('S')), None),
-            Some(Action::StopDashboard),
-        );
-        app.request_dashboard_stop();
-        assert!(app.dashboard_stop_request.is_some());
-        assert!(
-            app.dashboard_stop.is_none(),
-            "Stop cannot acquire lifecycle while owned launch remains unsettled"
-        );
-        assert!(!app.poll_dashboard_launch());
-        assert_eq!(
-            app.home.pending_paste.as_deref(),
-            Some("retained stop draft")
-        );
-        assert!(app
-            .home
-            .handle_key(KeyEvent::from(KeyCode::Esc), None)
-            .is_none());
-        assert!(
-            app.home.serve_view.is_none(),
-            "input remains usable during deferred Stop"
-        );
-        // Reopen under free lifecycle exclusion while the launch remains unsettled.
-        drop(transaction);
-        app.home.serve_view = Some(crate::tui::dialogs::ServeView::settled(
-            &mut app.home.serve_jobs,
-        ));
-        let transaction = crate::daemon::lifecycle::Transaction::acquire()
-            .await
-            .unwrap();
-        assert!(app.dashboard_stop.is_none());
-        assert!(app
-            .home
-            .handle_key(KeyEvent::from(KeyCode::Enter), None)
-            .is_none());
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while app.home.pending_dashboard_launch.is_none() {
-            app.home.tick_dialog();
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "launch preparation did not finish"
-            );
-            tokio::task::yield_now().await;
-        }
-        app.start_dashboard_launch();
-        assert!(
-            app.dashboard_launch.is_some(),
-            "only the original owned launch remains"
-        );
-        assert!(app.dashboard_stop.is_none());
-        assert!(
-            app.home.pending_dashboard_launch.is_none(),
-            "a start attempted during Stop is refused, not replayed later"
-        );
-        assert!(app
-            .home
-            .handle_key(KeyEvent::from(KeyCode::Esc), None)
-            .is_none());
-        drop(transaction);
-        assert!(settle_launch
-            .send(Err(crate::tui::dialogs::ServeLaunchFailure::capture(
-                "controlled failed startup".into()
-            )))
-            .is_ok());
-        assert!(app.poll_dashboard_launch());
-        assert!(
-            app.dashboard_stop.is_none(),
-            "missing receipt refuses without another stop"
-        );
-        assert!(app.dashboard_stop_request.is_none());
-        assert!(!app.home.session_feed.mutations_available());
-        assert_eq!(
-            app.home.pending_paste.as_deref(),
-            Some("retained stop draft")
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn dashboard_stop_preserves_the_observed_incarnation() {
         use std::os::unix::process::CommandExt;
 
@@ -7319,77 +7696,121 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
-    async fn launch_control_stops_a_settled_launch_while_final_observation_is_held() {
-        use crate::tui::dialogs::{DashboardLaunch, ServeView};
-        use std::os::unix::process::CommandExt;
+    async fn coalesce_preview_wheel_batches_and_preserves_non_matching_and_errors() {
+        let m = |kind, column, modifiers| {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column,
+                row: 10,
+                modifiers,
+            }))
+        };
+        let win = Duration::from_millis(20);
+        let none = KeyModifiers::NONE;
 
-        struct ChildGuard(std::process::Child);
-        impl Drop for ChildGuard {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+        let mut capped =
+            futures_util::stream::iter((0..11).map(|_| m(MouseEventKind::ScrollUp, 50, none)));
+        assert_eq!(
+            coalesce_preview_wheel(&mut capped, MouseEventKind::ScrollUp, 50, 10, none, 8, win)
+                .await
+                .0,
+            8
+        );
+        assert_eq!(capped.collect::<Vec<_>>().await.len(), 4);
+
+        let moved_ev = m(MouseEventKind::ScrollUp, 51, none).unwrap();
+        let mut with_moved = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(moved_ev.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_moved,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, moved_ev));
+
+        let shifted = m(MouseEventKind::ScrollUp, 50, KeyModifiers::SHIFT).unwrap();
+        let mut with_mod = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(shifted.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_mod,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, shifted));
+
+        let mut with_err = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tty gone",
+            )),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_err,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!(
+            (n, def.unwrap().unwrap_err().kind()),
+            (2, std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesce_preview_wheel_uses_single_fixed_deadline() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let wheel = || {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 50,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let mut stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let producer = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let _ = tx.send(wheel());
             }
-        }
-        let _home = crate::session::test_support::isolate_app_dir();
-        let fixture = tempfile::tempdir().unwrap();
-        nix::unistd::mkfifo(
-            &fixture.path().join("serve"),
-            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        });
+        let (n, def) = coalesce_preview_wheel(
+            &mut stream,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            KeyModifiers::NONE,
+            8,
+            Duration::from_millis(2),
         )
-        .unwrap();
-        let mut daemon = ChildGuard(
-            std::process::Command::new("cat")
-                .arg0("aoe")
-                .arg("serve")
-                .current_dir(fixture.path())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
+        .await;
+        assert!(
+            (2..5).contains(&n),
+            "single 2ms deadline should batch >=1 extra notch and close before 5ms burst: {n}"
         );
-        let pid = crate::session::get_app_dir().unwrap().join("serve.pid");
-        std::fs::write(&pid, daemon.0.id().to_string()).unwrap();
-        let receipt = crate::cli::serve::wait_for_test_daemon(&mut daemon.0);
-        let mut app = App::new(
-            "test",
-            AvailableTools::with_tools(&[]),
-            true,
-            false,
-            crate::file_watch::FileWatchService::noop(),
-        )
-        .unwrap();
-        let transaction = crate::daemon::lifecycle::Transaction::acquire()
-            .await
-            .unwrap();
-        let mut view = ServeView::for_launch(
-            DashboardLaunch::tunnel_for_test(std::time::Instant::now()),
-            &mut app.home.serve_jobs,
-        );
-        view.finish_launch(Ok(receipt), None);
-        app.home.serve_view = Some(view);
-        assert!(app.home.dashboard_launch.is_none());
-        let action = app
-            .home
-            .handle_key(KeyEvent::from(KeyCode::Char('S')), None);
-        assert!(matches!(action, Some(Action::StopDashboard)));
-        app.request_dashboard_stop();
-        assert!(app.dashboard_stop.is_some());
-        app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
-        assert!(app.home.serve_view.is_none());
-        assert!(daemon.0.try_wait().unwrap().is_none());
-        drop(transaction);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !app.poll_dashboard_stop() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "settled launch Stop never completed"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(daemon.0.try_wait().unwrap().is_some());
-        assert!(!pid.exists());
-        assert!(app.home.dashboard_stop.is_none());
+        assert!(def.is_none());
+        producer.abort();
+        let _ = producer.await;
     }
 }

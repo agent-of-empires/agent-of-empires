@@ -1,6 +1,13 @@
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace, WorkspaceStatus } from "./types";
 import { isSessionActive } from "./session";
-import { compareNames, descending, headerNewestMs, workspaceIsSunk } from "./sidebarSort";
+import {
+  compareNames,
+  descending,
+  headerTimeMs,
+  workspaceIsListed,
+  workspaceTriageTier,
+  type HeaderTimeSort,
+} from "./sidebarSort";
 import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../hooks/useRepoGroups";
 
 // Bucket for sessions with no `group_path`; also a localStorage collapse key.
@@ -11,10 +18,70 @@ export interface SidebarGroupCapabilities {
   create: "repo" | "generic";
 }
 
-// Under Groups `sessions` is a per-group slice, so use `workspace.id` for actions and `key` only for render/DnD identity.
+// `sessions` is a slice: one Group's Sessions, all visible or all hidden by the same mark or Group. Use `workspace.id`
+// for actions and `key` only for render/DnD identity.
 export interface SidebarWorkspaceView {
   key: string;
   workspace: Workspace;
+  /** Levels below a parent Session shown in the same list; absent for a top-level row. */
+  depth?: number;
+  /** Position under the sidebar sort, before nesting. Nesting orders rows by it, so a filter that nests the rows it
+   *  keeps again restores the sort instead of the previous tree order. List order when absent. */
+  sortRank?: number;
+  /** `key` of the parent row this one nests under; absent for a top-level row. A child moves only among the rows that
+   *  share it, since nesting puts it back under its parent wherever the order lists it. */
+  parentKey?: string;
+}
+
+const nestable = (ws: Workspace) => workspaceTriageTier(ws) === 1 && workspaceIsListed(ws);
+
+/** Moves each child Session's row right under its parent's. Only live, unpinned, listed rows nest, under a live,
+ *  unpinned, listed parent shown in this list, so nesting never moves a row across the pinned, live and sunk tiers nor
+ *  between a header and the Hidden section; any other row stays top level. Siblings and top-level rows follow
+ *  `sortRank`. With `rollUp`, as under Newest first and Last activity, a parent ranks by the best of itself and its
+ *  descendants, so a waiting child lifts its quiet parent, as Sessions lift their Group header. */
+export function nestChildRows(views: SidebarWorkspaceView[], rollUp = false): SidebarWorkspaceView[] {
+  const rank = new Map(views.map((v, i) => [v, v.sortRank ?? i] as const));
+  const bySession = new Map<string, SidebarWorkspaceView>();
+  for (const v of views) for (const s of v.workspace.sessions) bySession.set(s.id, v);
+  const children = new Map<SidebarWorkspaceView, SidebarWorkspaceView[]>();
+  const roots: SidebarWorkspaceView[] = [];
+  for (const v of views) {
+    // Sessions of one worktree share a row: it nests only when they all name the same parent, so a row never brings
+    // an unrelated Session under a parent.
+    const parents = new Set(v.workspace.sessions.map((s) => s.parent_session_id ?? null));
+    const parentId = parents.size === 1 ? [...parents][0] : undefined;
+    const parent = parentId ? bySession.get(parentId) : undefined;
+    const nests = parent && parent !== v && nestable(v.workspace) && nestable(parent.workspace);
+    if (nests) children.set(parent, [...(children.get(parent) ?? []), v]);
+    else roots.push(v);
+  }
+  const best = new Map<SidebarWorkspaceView, number>();
+  const bestOf = (v: SidebarWorkspaceView): number => {
+    const known = best.get(v);
+    if (known !== undefined) return known;
+    // Set before descending, so a parent cycle ends on the row's own rank.
+    best.set(v, rank.get(v)!);
+    let b = rank.get(v)!;
+    if (rollUp) for (const child of children.get(v) ?? []) b = Math.min(b, bestOf(child));
+    best.set(v, b);
+    return b;
+  };
+  const byBest = (list: SidebarWorkspaceView[]) => [...list].sort((a, b) => bestOf(a) - bestOf(b));
+  const out: SidebarWorkspaceView[] = [];
+  const placed = new Set<SidebarWorkspaceView>();
+  const place = (v: SidebarWorkspaceView, depth: number, parentKey?: string) => {
+    if (placed.has(v)) return;
+    placed.add(v);
+    // A filter nests the rows it keeps again: a row whose parent it hides loses both its depth and its parent.
+    const same = (v.depth ?? 0) === depth && v.parentKey === parentKey;
+    out.push(same ? v : { ...v, depth, parentKey });
+    for (const child of byBest(children.get(v) ?? [])) place(child, depth + 1, v.key);
+  };
+  for (const v of byBest(roots)) place(v, 0);
+  // Only a parent cycle leaves rows unplaced; list them rather than drop them.
+  for (const v of byBest(views)) place(v, 0);
+  return out;
 }
 
 export interface SidebarGroup {
@@ -35,8 +102,10 @@ export interface SidebarGroup {
   pinned: boolean;
   /** Pinned with no live workspace. */
   pinnedEmpty: boolean;
-  /** A Repository subgroup whose rows render straight under the repo header: Ungrouped, or a Group named after
-   *  its repository. Never collapsed, since it has no header to expand it. */
+  /** A parent row ranks by its best descendant too: `nestChildRows`' `rollUp`, kept so a filter nests the same way. */
+  nestRollUp?: boolean;
+  /** Rows that render without a header of their own: a lone Ungrouped, or a Repository's Ungrouped or Group named
+   *  after it. Never collapsed, since it has no header to expand it. */
   headerless?: boolean;
 }
 
@@ -75,18 +144,21 @@ function normalizeGroupPath(path: string | null | undefined): string {
   return trimmed.replace(/^\/+|\/+$/g, "");
 }
 
-function groupDisplayName(path: string): string {
+export function groupDisplayName(path: string): string {
   if (path === "") return "Ungrouped";
   // Flat rendering shows the full path, since sibling groups can share a leaf name.
   return path.split("/").join(" / ");
 }
 
-/** How Group headers are ordered: by a path comparator, or "newest" for the Newest first sort. */
-export type PathOrder = "newest" | ((a: string, b: string) => number);
+/** How Group headers are ordered: by a path comparator, or by time for the Newest first and Last activity sorts. */
+export type PathOrder = HeaderTimeSort | ((a: string, b: string) => number);
 
-/** Orders Group paths as the TUI's tree under Newest first: a Group before its descendants, siblings by the newest
- *  session under them in `workspaces`, then by name. */
-export function newestPathComparator(workspaces: readonly Workspace[]): (a: string, b: string) => number {
+/** Orders Group paths as the TUI's tree under Newest first or Last activity: a Group before its descendants,
+ *  siblings by the newest or latest-used session under them in `workspaces`, then by name. */
+export function timePathComparator(
+  workspaces: readonly Workspace[],
+  sort: HeaderTimeSort = "newest",
+): (a: string, b: string) => number {
   const members = new Map<string, SessionResponse[]>();
   for (const s of workspaces.flatMap((ws) => ws.sessions)) {
     const parts = normalizeGroupPath(s.group_path).split("/");
@@ -95,7 +167,7 @@ export function newestPathComparator(workspaces: readonly Workspace[]): (a: stri
       members.set(prefix, [...(members.get(prefix) ?? []), s]);
     }
   }
-  const newest = new Map([...members].map(([path, sessions]) => [path, headerNewestMs(sessions)] as const));
+  const newest = new Map([...members].map(([path, sessions]) => [path, headerTimeMs(sessions, sort)] as const));
   return (a, b) => {
     const left = a.split("/");
     const right = b.split("/");
@@ -114,6 +186,7 @@ function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWin
   const next: Workspace = {
     ...ws,
     sessions,
+    agents: [...new Set(sessions.map((s) => s.tool))],
     status: sessions.some((s) => isSessionActive(s, idleDecayWindowMs)) ? "active" : "idle",
   };
   const prev = groupSlices.get(sessions[0]!);
@@ -133,7 +206,14 @@ function sliceWorkspace(ws: Workspace, sessions: SessionResponse[], idleDecayWin
   return out;
 }
 
-// Split workspaces by per-session `group_path`; a workspace spanning groups appears once per group.
+/** What lists a Session in the Hidden section: the hidden Group above it or, as "", its own mark. Null when it lists
+ *  elsewhere; Archive, Trash and Snooze outrank Hidden. */
+function hiddenUnder(s: SessionResponse): string | null {
+  const sunk = s.archived_at != null || s.trashed_at != null || s.snoozed_until != null;
+  return s.hidden && !sunk ? (s.hidden_group ?? "") : null;
+}
+
+// Split workspaces by per-session `group_path` and hiding mark; a workspace spanning several appears once for each.
 export function buildSessionGroups(
   workspaces: Workspace[],
   opts: {
@@ -148,25 +228,26 @@ export function buildSessionGroups(
   },
 ): SidebarGroup[] {
   const { compareWorkspace } = opts;
-  const comparePaths = opts.comparePaths === "newest" ? newestPathComparator(workspaces) : opts.comparePaths;
+  // Time sorts rank a header by its best Session; a parent row ranks by its best descendant the same way.
+  const nestRollUp = opts.comparePaths === "newest" || opts.comparePaths === "last_activity";
+  const comparePaths =
+    typeof opts.comparePaths === "string" ? timePathComparator(workspaces, opts.comparePaths) : opts.comparePaths;
   const byGroup = new Map<string, SidebarWorkspaceView[]>();
   const order: string[] = [];
 
   for (const ws of workspaces) {
-    const sessionsByGroup = new Map<string, SessionResponse[]>();
+    const slices = new Map<string, { gp: string; sessions: SessionResponse[] }>();
     for (const session of ws.sessions) {
       const gp = opts.ungrouped ? "" : normalizeGroupPath(session.group_path);
-      const existing = sessionsByGroup.get(gp);
-      if (existing) existing.push(session);
-      else sessionsByGroup.set(gp, [session]);
+      const hidden = hiddenUnder(session);
+      const key = hidden === null ? `${gp}::${ws.id}` : `${gp}::${ws.id}::hidden::${hidden}`;
+      const existing = slices.get(key);
+      if (existing) existing.sessions.push(session);
+      else slices.set(key, { gp, sessions: [session] });
     }
 
-    for (const [gp, sessions] of sessionsByGroup) {
-      const sliced = sliceWorkspace(ws, sessions, opts.idleDecayWindowMs);
-      const view: SidebarWorkspaceView = {
-        key: `${gp}::${ws.id}`,
-        workspace: sliced,
-      };
+    for (const [key, { gp, sessions }] of slices) {
+      const view: SidebarWorkspaceView = { key, workspace: sliceWorkspace(ws, sessions, opts.idleDecayWindowMs) };
       const bucket = byGroup.get(gp);
       if (bucket) {
         bucket.push(view);
@@ -181,6 +262,7 @@ export function buildSessionGroups(
   for (const gp of order) {
     const views = byGroup.get(gp)!;
     views.sort((a, b) => compareWorkspace(a.workspace, b.workspace));
+    views.forEach((v, i) => (v.sortRank = i));
     const id = gp === "" ? UNGROUPED_GROUP_ID : gp;
     const hasActive = views.some((v) => v.workspace.status === "active");
     groups.push({
@@ -188,7 +270,8 @@ export function buildSessionGroups(
       kind: "sessionGroup",
       displayName: groupDisplayName(gp),
       remoteOwnerKey: null,
-      workspaces: views,
+      workspaces: nestChildRows(views, nestRollUp),
+      nestRollUp,
       status: hasActive ? "active" : "idle",
       collapsed: opts.isCollapsed(id, gp),
       capabilities: { create: "generic" },
@@ -206,11 +289,16 @@ export function buildSessionGroups(
     return comparePaths ? comparePaths(a.groupPath!, b.groupPath!) : compareNames(a.displayName, b.displayName);
   });
 
+  // With no other Group to tell it apart from, Ungrouped needs no header.
+  const live = groups.filter(sidebarGroupHasLiveWorkspace);
+  if (live.length === 1 && live[0]!.id === UNGROUPED_GROUP_ID) {
+    return groups.map((g) => (g.id === UNGROUPED_GROUP_ID ? { ...g, headerless: true, collapsed: false } : g));
+  }
   return groups;
 }
 
 export function sidebarGroupHasLiveWorkspace(group: SidebarGroup): boolean {
-  return group.workspaces.some((v) => !workspaceIsSunk(v.workspace));
+  return group.workspaces.some((v) => workspaceIsListed(v.workspace));
 }
 
 // A pinned-but-empty project still renders its header.
@@ -218,14 +306,14 @@ export function sidebarGroupShouldRender(group: SidebarGroup): boolean {
   return group.pinnedEmpty || sidebarGroupHasLiveWorkspace(group);
 }
 
-// Workspaces whose primary session (`sessions[0]`, the triage target) is not archived.
-export function archivableWorkspaces(group: SidebarGroup): Workspace[] {
-  return group.workspaces
-    .map((v) => v.workspace)
-    .filter((ws) => {
-      const primary = ws.sessions[0];
-      return primary != null && primary.archived_at == null;
-    });
+/** What "Archive all" archives: each Session in the group's rows that is not archived or trashed yet, as a workspace
+ *  of its own, since triage acts on a workspace's first Session. */
+export function archivableSessions(group: SidebarGroup): Workspace[] {
+  return group.workspaces.flatMap(({ workspace }) =>
+    workspace.sessions
+      .filter((s) => s.archived_at == null && s.trashed_at == null)
+      .map((session) => ({ ...workspace, sessions: [session] })),
+  );
 }
 
 // A Repository header with its workspaces split into the user's Groups. Ungrouped rows, and a Group named after its

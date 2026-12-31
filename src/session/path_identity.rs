@@ -7,7 +7,7 @@ use anyhow::Context;
 use super::Instance;
 
 /// Resolve existing ancestors before normalizing a missing suffix.
-pub(crate) fn canonicalize_or_raw(path: impl AsRef<Path>) -> PathBuf {
+pub fn canonicalize_or_raw(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     canonicalize_path(path, false, None)
         .unwrap_or_else(|_| crate::git::template::lexical_normalize(path))
@@ -172,7 +172,7 @@ impl PathIdentity {
 
 /// Freeze references before cleanup can remove their symlink spellings.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CleanupProtection {
+pub struct CleanupProtection {
     paths: Vec<PathIdentity>,
     branches: Vec<(usize, String)>,
 }
@@ -256,7 +256,7 @@ impl CleanupProtection {
     /// whether this protection can stand in for `other` as the reason to keep
     /// resources alive. Used to tell a plan that merely repeats what a
     /// still-registered row already claims from one that holds more.
-    pub(crate) fn covers(&self, other: &Self) -> bool {
+    pub fn covers(&self, other: &Self) -> bool {
         other.paths.iter().all(|path| self.covers_path(path))
             && other
                 .branches

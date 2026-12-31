@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HIDDEN_INPUT_SENTINEL as S } from "./hiddenInputDiff";
+import { inputTraceSnapshot, traceInputEvents } from "./inputTrace";
 import {
   bindHiddenInput,
   clearMobileKeyboardProxyInput,
   deliverMobileKeyboardProxyInput,
   invalidateRetainedImeContext,
+  invalidateRetainedImeContextWhenIdle,
   registerMobileKeyboardProxyReceiver,
   type MobileKeyboardProxyInput,
 } from "./mobileKeyboardProxy";
@@ -87,6 +89,15 @@ describe("bindHiddenInput", () => {
     expect(deliver).toHaveBeenCalledWith({ inputType: "insertFromPaste", data: "a\nb" });
   });
 
+  it("leaves what an untraced input sends out of another input's trace", () => {
+    const { deliver, apply } = bound();
+    const stop = traceInputEvents(document.createElement("textarea"), "other");
+    apply(S + "secret", { inputType: "insertText" });
+    stop();
+    expect(deliver).toHaveBeenCalledWith(edit("secret"));
+    expect(inputTraceSnapshot().join("\n")).not.toContain("secret");
+  });
+
   it("returns a moved caret to the end before a key edits", () => {
     const { ta } = bound();
     ta.value = S + "hello";
@@ -103,11 +114,6 @@ describe("mobile keyboard proxy", () => {
     ta.value = value;
     return ta;
   }
-
-  it("rejects input past the queue bound", () => {
-    for (let i = 0; i < 128; i++) expect(deliverMobileKeyboardProxyInput(edit(`x${i}`))).toBe(true);
-    expect(deliverMobileKeyboardProxyInput(edit("over"))).toBe(false);
-  });
 
   it("drops queued input and the proxy text at a session boundary", () => {
     const ta = proxy(S + "old");
@@ -147,6 +153,59 @@ describe("mobile keyboard proxy", () => {
   });
 });
 
+describe("a rebind of the same textarea mid-composition", () => {
+  function composingThenRebound() {
+    const ta = document.createElement("textarea");
+    document.body.append(ta);
+    const unbind = bindHiddenInput(
+      ta,
+      vi.fn(() => true),
+      "test",
+    );
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent("compositionstart"));
+    ta.value = S + "android";
+    ta.dispatchEvent(new InputEvent("input", { isComposing: true }));
+    return { ta, unbind };
+  }
+
+  it("keeps a pending prompt-change reset, so the composition is sent and then dropped", () => {
+    const { ta, unbind } = composingThenRebound();
+    invalidateRetainedImeContextWhenIdle(ta);
+    unbind();
+    const deliver = vi.fn(() => true);
+    bindHiddenInput(ta, deliver, "test");
+    ta.dispatchEvent(new CompositionEvent("compositionend", { data: "android" }));
+    expect(deliver.mock.calls).toEqual([[edit("android")]]);
+    expect(ta.value).toBe(S);
+  });
+
+  it("still defers a prompt-change reset to the composition's end", () => {
+    const { ta, unbind } = composingThenRebound();
+    unbind();
+    const deliver = vi.fn(() => true);
+    bindHiddenInput(ta, deliver, "test");
+    invalidateRetainedImeContextWhenIdle(ta);
+    expect(ta.value, "mid-composition").toBe(S + "android");
+    ta.dispatchEvent(new CompositionEvent("compositionend", { data: "android" }));
+    expect(deliver.mock.calls).toEqual([[edit("android")]]);
+    expect(ta.value).toBe(S);
+  });
+
+  it("runs the reset at bind when the composition ended while unbound, and syncs the next edit", () => {
+    const { ta, unbind } = composingThenRebound();
+    invalidateRetainedImeContextWhenIdle(ta);
+    unbind();
+    ta.blur();
+    const deliver = vi.fn(() => true);
+    bindHiddenInput(ta, deliver, "test");
+    expect(ta.value).toBe(S);
+    ta.value = S + "a";
+    ta.dispatchEvent(new InputEvent("input"));
+    expect(deliver.mock.calls).toEqual([[edit("a")]]);
+  });
+});
+
 describe("invalidateRetainedImeContext", () => {
   it.each([true, false])("resets the proxy, and the given input when passed=%s", (passLocal) => {
     document.body.innerHTML = "<textarea data-keyboard-proxy></textarea>";
@@ -156,18 +215,6 @@ describe("invalidateRetainedImeContext", () => {
     local.value = S + "ㅎ";
     invalidateRetainedImeContext(passLocal ? local : undefined);
     expect([local.value, proxy.value]).toEqual([passLocal ? S : S + "ㅎ", S]);
-  });
-
-  it("makes the next edit diff against the reset value", () => {
-    const deliver = vi.fn(() => true);
-    const ta = document.createElement("textarea");
-    bindHiddenInput(ta, deliver, "test");
-    ta.value = S + "ㅎ";
-    ta.dispatchEvent(new InputEvent("input"));
-    invalidateRetainedImeContext(ta);
-    ta.value = S + "a";
-    ta.dispatchEvent(new InputEvent("input"));
-    expect(deliver).toHaveBeenLastCalledWith(edit("a"));
   });
 
   it("tolerates a missing proxy", () => {

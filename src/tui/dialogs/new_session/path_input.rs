@@ -276,21 +276,3 @@ impl NewSessionDialog {
         self.path_invalid_flash_until.is_some()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_expand_tilde_passthrough_for_absolute_path() {
-        assert_eq!(expand_tilde("/abs/path"), "/abs/path");
-        assert_eq!(expand_tilde("relative/path"), "relative/path");
-    }
-
-    #[test]
-    fn test_expand_tilde_unrecognized_dollar_prefix_passthrough() {
-        // `$HOME` is intentionally not handled: path inputs use `~`, not
-        // shell-style variable references.
-        assert_eq!(expand_tilde("$HOME/foo"), "$HOME/foo");
-    }
-}

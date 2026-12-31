@@ -1,6 +1,6 @@
 import type { AgentInfo } from "../../../lib/types";
 import type { AgentLifecycleInfo } from "../../../lib/types";
-import type { WizardData } from "../wizardReducer";
+import { isSelectableAgent, type WizardData } from "../wizardReducer";
 import { hasFinePointer } from "../../../lib/platform";
 import { CHOICE, CHOICE_SELECTED } from "../../../lib/surfaces";
 
@@ -18,7 +18,8 @@ function lifecycleWarningText(name: string, lifecycle: Extract<AgentLifecycleInf
 
 /** The always-visible agent picker grid; the structured-view choice lives in `AgentOptions`. */
 export function AgentPickerEssentials({ data, onChange, agents }: Props) {
-  const selectableAgents = agents.filter((agent) => agent.kind === "custom" || agent.installed);
+  const selectableAgents = agents.filter(isSelectableAgent);
+  const missingPlugins = agents.filter((agent) => agent.unavailable);
   const selected = agents.find((agent) => agent.name === data.tool);
   const selectedLifecycle = selected?.lifecycle;
   const selectedDeprecated =
@@ -31,15 +32,15 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
       {/* No agents installed */}
       {selectableAgents.length === 0 && agents.length > 0 && (
         <div className="mb-5 p-4 rounded-xl border border-status-warning/30 bg-status-warning/5">
-          <p className="text-sm font-semibold text-status-warning mb-2">No agents installed</p>
+          <p className="text-sm font-semibold text-status-warning-text mb-2">No agents installed</p>
           <p className="text-sm text-text-muted mb-3">Install at least one AI coding agent to create a session.</p>
           <div className="space-y-1.5">
             {agents
-              .filter((a) => ["claude", "codex", "gemini"].includes(a.name))
+              .filter((a) => !a.unavailable && a.install_hint)
               .map((agent) => (
                 <div key={agent.name} className="flex items-baseline gap-2">
                   <span className="text-sm font-medium text-text-primary w-20">{agent.name}</span>
-                  <code className="text-xs text-text-dim font-mono">{agent.install_hint}</code>
+                  <code className="text-xs md:text-meta text-text-secondary font-mono">{agent.install_hint}</code>
                 </div>
               ))}
           </div>
@@ -59,13 +60,11 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[15px] md:text-sm font-semibold text-text-primary">{agent.name}</span>
               {agent.kind === "custom" && (
-                <span className="rounded px-1.5 py-px text-[10px] font-mono uppercase tracking-wide bg-surface-700 text-text-dim">
-                  Custom
-                </span>
+                <span className="rounded px-1.5 py-px text-meta bg-surface-700 text-text-primary">Custom</span>
               )}
               {agent.lifecycle?.state === "deprecated" && (
                 <span
-                  className="rounded-full px-1.5 py-px text-[10px] uppercase tracking-wide bg-status-warning/15 text-status-warning"
+                  className="rounded-full px-1.5 py-px text-[10px] md:text-meta uppercase tracking-wide bg-status-warning/15 text-status-warning-text"
                   data-testid={`wizard-agent-deprecated-badge-${agent.name}`}
                 >
                   Deprecated
@@ -74,11 +73,27 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
             </div>
           </button>
         ))}
+        {missingPlugins.map((agent) => (
+          <div
+            key={agent.name}
+            aria-disabled="true"
+            data-testid={`wizard-agent-unavailable-${agent.name}`}
+            className={`${CHOICE} cursor-not-allowed opacity-50`}
+          >
+            <span className="text-[15px] md:text-sm font-semibold text-text-primary">{agent.name}</span>
+            <p className="text-xs md:text-meta text-text-secondary">
+              Install the {agent.unavailable?.plugin_id} plugin
+            </p>
+            <code className="text-xs md:text-meta text-text-secondary font-mono">
+              {agent.unavailable?.install_hint}
+            </code>
+          </div>
+        ))}
       </div>
 
       {/* Selected agent is deprecated: non-blocking notice under the grid. */}
       {selectedDeprecated && (
-        <p className="mt-2 text-xs text-status-warning" data-testid="wizard-agent-deprecated-warning">
+        <p className="mt-2 text-xs md:text-meta text-status-warning-text" data-testid="wizard-agent-deprecated-warning">
           {selectedDeprecated}
         </p>
       )}

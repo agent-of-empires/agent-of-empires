@@ -9,15 +9,17 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { canTakeFocusBack } from "../lib/editingFocus";
+import { addError } from "../lib/errorLog";
 import { toastBus, type ToastApi, type ToastKind } from "../lib/toastBus";
 import { requestOpenSession } from "../lib/sessionRoute";
 import { openPluginLink } from "../lib/pluginCommands";
 import { isAllowedHref, isInternalHref } from "../lib/pluginHref";
 import { BUTTON_INLINE } from "../lib/surfaces";
+import { ErrorAnnouncer } from "./ErrorBar";
 
 interface Toast {
   id: number;
-  kind: ToastKind;
   message: string;
   sessionId?: string;
   href?: string;
@@ -118,19 +120,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     const openers = [...all.slice(at + 1), ...all.slice(0, at).reverse()].map((el) =>
       el.querySelector<HTMLElement>("[data-toast-opener]"),
     );
-    const coarse = window.matchMedia?.("(pointer: coarse)").matches;
     const prev = lastOutside.current;
-    const prevUsable =
-      prev?.isConnected &&
-      !prev.closest("[inert]") &&
-      !(prev as HTMLButtonElement).disabled &&
-      !(coarse && prev.matches("input, textarea, select, [contenteditable]"));
     const next = openers.find(Boolean);
     if (next) {
       // The column scrolls, so an opener past the intervening toasts may be clipped.
       next.focus({ preventScroll: true });
       next.scrollIntoView?.({ block: "nearest" });
-    } else if (prevUsable) prev.focus({ preventScroll: true });
+    } else if (canTakeFocusBack(prev)) prev.focus({ preventScroll: true });
   }, []);
 
   useEffect(() => {
@@ -142,10 +138,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const push = useCallback(
-    (message: string, kind: ToastKind = "info") => {
+    (message: string, kind: ToastKind = "info", stay = false) => {
+      if (kind === "error") return addError(message);
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind, message }]);
-      scheduleDismiss(id);
+      setToasts((t) => [...t, { id, message }]);
+      if (!stay) scheduleDismiss(id);
     },
     [scheduleDismiss],
   );
@@ -154,7 +151,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const pushWithSession = useCallback(
     (message: string, sessionId: string) => {
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind: "info", message, sessionId }]);
+      setToasts((t) => [...t, { id, message, sessionId }]);
       scheduleDismiss(id);
     },
     [scheduleDismiss],
@@ -164,23 +161,24 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   // from an async push, so opening waits for the tap.
   const pushWithHref = useCallback(
     (message: string, href: string, kind: ToastKind = "info") => {
+      if (kind === "error") {
+        // The server already rejects other schemes; never hand one to window.open.
+        return addError(
+          message,
+          isAllowedHref(href) ? { label: "Open", run: () => void openPluginLink(href) } : undefined,
+        );
+      }
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind, message, href }]);
+      setToasts((t) => [...t, { id, message, href }]);
       scheduleDismiss(id);
     },
     [scheduleDismiss],
   );
 
-  const pushWithAction = useCallback((message: string, label: string, run: () => boolean | void) => {
-    const id = nextId.current++;
-    // Stays until used or dismissed: its action can be the only way back to what failed.
-    setToasts((t) => [...t, { id, kind: "error", message, action: { label, run } }]);
-  }, []);
-
   const pushInfoAction = useCallback(
     (message: string, label: string, run: () => boolean | void) => {
       const id = nextId.current++;
-      setToasts((t) => [...t, { id, kind: "info", message, action: { label, run } }]);
+      setToasts((t) => [...t, { id, message, action: { label, run } }]);
       scheduleDismiss(id);
       return () => dismiss(id);
     },
@@ -190,13 +188,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const api = useMemo<ToastApi>(
     () => ({
       push,
-      error: (m: string) => push(m, "error"),
-      info: (m: string) => push(m, "info"),
+      error: (m: string) => addError(m),
+      info: (m: string, stay?: boolean) => push(m, "info", stay),
       openLink: pushWithHref,
-      action: pushWithAction,
+      action: (message, label, run) => addError(message, { label, run }),
       infoAction: pushInfoAction,
     }),
-    [push, pushWithHref, pushWithAction, pushInfoAction],
+    [push, pushWithHref, pushInfoAction],
   );
 
   // Service worker forwards incoming push payloads here when the PWA is already visible and focused, so we show
@@ -243,6 +241,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={api}>
       {children}
+      <ErrorAnnouncer />
       <div
         ref={listRef}
         data-testid="toast-list"
@@ -275,7 +274,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <div
               key={t.id}
               data-toast-id={t.id}
-              role={t.kind === "error" ? "alert" : "status"}
+              role="status"
               onClick={clickable ? onToastClick : undefined}
               onPointerEnter={() => pause(t.id, "hover")}
               onPointerLeave={() => resume(t.id, "hover")}
@@ -283,11 +282,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               onBlur={(e) => {
                 if (!e.currentTarget.contains(e.relatedTarget)) resume(t.id, "focus");
               }}
-              className={`flex items-start gap-2 px-3 py-2 rounded-md border shadow-lg animate-slide-up text-sm ${
-                t.kind === "error"
-                  ? "bg-status-error/10 border-status-error/40 text-status-error"
-                  : "bg-surface-800 border-surface-700 text-text-primary"
-              } ${clickable ? "cursor-pointer hover:bg-surface-700 transition-colors" : ""}`}
+              className={`flex items-start gap-2 px-3 py-2 rounded-md border shadow-lg animate-slide-up text-sm bg-surface-800 border-surface-700 text-text-primary ${
+                clickable ? "cursor-pointer transition-colors hover:bg-surface-700" : ""
+              }`}
             >
               {clickable ? (
                 // The message is the toast's own control, so the keyboard can follow its link; a click on the
@@ -337,7 +334,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 }
 
 /** Hook that wires the React ToastProvider into the module-level toastBus so non-React callers (like the fetch
- *  interceptor) can surface errors as toasts. */
+ *  interceptor) can surface messages. */
 export function ToastBusBridge() {
   const ctx = useContext(ToastContext);
   useEffect(() => {

@@ -5,12 +5,14 @@ import type { StatusSoundEvent } from "../lib/statusSounds";
 import { useServerDown } from "../lib/connectionState";
 import { retryDelayMs } from "../lib/wsBackoff";
 import { acpSocketProtocols } from "./acpSession/useAcpConnection";
+import { hiddenLongEnough, listen, LIVENESS_INTERVAL_MS, SUSPEND_GAP_MS } from "./domEvents";
 import { useLatestRef } from "./useLatestRef";
 import { useSnapshotStore } from "./useSnapshotStore";
 
 export interface SessionStatusStreamHandlers {
   /** `cursor` is the snapshot that already includes the move. */
-  onStatus: (id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => void;
+  /** `lastIdleAt` is the published row's, from the same snapshot as `cursor`. */
+  onStatus: (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => void;
   onSoundDue: (id: string, event: StatusSoundEvent) => void;
   /** The stream is (re)established or lost events; refetch the full list. */
   onResync: () => void;
@@ -48,6 +50,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let stopped = false;
+    let lastTick = Date.now();
 
     const connect = () => {
       timer = undefined;
@@ -62,7 +65,15 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       };
       socket.onmessage = (e) => {
         if (stopped || ws !== socket) return;
-        let frame: { kind?: string; id?: string; status?: string; event?: string; epoch?: string; revision?: string };
+        let frame: {
+          kind?: string;
+          id?: string;
+          status?: string;
+          last_idle_at?: unknown;
+          event?: string;
+          epoch?: string;
+          revision?: string;
+        };
         try {
           frame = JSON.parse(String(e.data));
         } catch {
@@ -81,10 +92,12 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
           frame.epoch &&
           /^\d+$/.test(frame.revision ?? "")
         ) {
-          h.onStatus(frame.id, frame.status as SessionResponse["status"], {
-            epoch: frame.epoch,
-            revision: BigInt(frame.revision!),
-          });
+          h.onStatus(
+            frame.id,
+            frame.status as SessionResponse["status"],
+            { epoch: frame.epoch, revision: BigInt(frame.revision!) },
+            typeof frame.last_idle_at === "string" ? frame.last_idle_at : undefined,
+          );
         } else if (frame.kind === "sound_due" && frame.id && SOUND_EVENTS.includes(frame.event ?? "")) {
           h.onSoundDue(frame.id, frame.event as StatusSoundEvent);
         }
@@ -109,6 +122,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       markClosed();
       clearTimeout(timer);
       attempt = 0;
+      lastTick = Date.now();
       connect();
     };
     redialRef.current = redial;
@@ -119,9 +133,51 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       if (timer !== undefined) redial();
     };
 
+    let hiddenAt = 0;
+    const hide = () => {
+      if (hiddenAt === 0) hiddenAt = Date.now();
+    };
+    // A socket the browser still reports open can be dead after a suspend, even one that opened while
+    // hidden, so every suspend-length resume redials.
+    const resume = () => {
+      if (document.visibilityState !== "visible") return;
+      if (hiddenAt === 0) return;
+      const hiddenStarted = hiddenAt;
+      hiddenAt = 0;
+      if (!hiddenLongEnough(hiddenStarted)) return;
+      redial();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hide();
+        return;
+      }
+      if (document.visibilityState !== "visible") return;
+      resume();
+    };
+    const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPagehide = listen(hide, [window, "pagehide"]);
+    // A page back from the bfcache can show a pageshow or an online without a visibilitychange, so both
+    // reach the same resume decision.
+    const stopNetwork = listen(resume, [window, "pageshow"], [window, "online"]);
+    // A resumed page may skip every page event, so a skipped interval also means the page was suspended.
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      const gap = now - lastTick;
+      lastTick = now;
+      if (gap <= SUSPEND_GAP_MS) return;
+      if (document.visibilityState !== "visible") return;
+      hiddenAt = 0;
+      redial();
+    }, LIVENESS_INTERVAL_MS);
+
     connect();
     return () => {
       stopped = true;
+      stopVisibility();
+      stopPagehide();
+      stopNetwork();
+      clearInterval(watchdog);
       clearTimeout(timer);
       ws?.close();
     };

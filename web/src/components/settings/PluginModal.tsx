@@ -1,7 +1,9 @@
-import { useEffect, type ReactNode, type Ref } from "react";
+import { useLayoutEffect, type ReactNode, type Ref } from "react";
 import { CAPTION } from "../../lib/surfaces";
+import type { PluginUpdateUiView } from "../../lib/api";
 import { CancelButton, CloseButton, ConfirmButton, ModalFrame } from "../Dialog";
 import { DIALOG_BODY, DIALOG_FOOTER } from "../../lib/surfaces";
+import { uniqueSlots } from "./uniqueSlots";
 
 interface Props {
   testId: string;
@@ -45,7 +47,7 @@ export function PluginModal({
     if (!busy) onClose();
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!closeOnEscape) return;
     const onKey = (e: KeyboardEvent) => {
       if (!busy && e.key === "Escape") onClose();
@@ -83,23 +85,74 @@ export function ModalSection({
   testId?: string;
   children: ReactNode;
 }) {
-  const color = warn ? "text-status-warning" : "text-text-dim";
+  const color = warn ? "text-status-warning-text" : "text-text-secondary";
   return (
     <div className="mb-3" data-testid={testId}>
-      <p className={`${CAPTION} !px-0 !mb-1 ${warn ? "!text-status-warning" : ""}`}>{label}</p>
-      {typeof children === "string" ? <p className={`text-[13px] md:text-xs ${color}`}>{children}</p> : children}
+      <p className={`${CAPTION} !px-0 !mb-1 ${warn ? "!text-status-warning-text" : ""}`}>{label}</p>
+      {typeof children === "string" ? <p className={`text-meta ${color}`}>{children}</p> : children}
     </div>
   );
 }
 
-export function BuildSteps({ steps, testId }: { steps: string[]; testId: string }) {
-  if (steps.length === 0) return null;
+/** Capabilities to approve. A name that does not say what it allows gets a line, worded as `capability_note` in Rust. */
+export function CapabilityList({
+  label,
+  capabilities,
+  testId,
+}: {
+  label: string;
+  capabilities: string[];
+  testId: string;
+}) {
+  if (capabilities.length === 0) return null;
   return (
-    <ModalSection label="Build commands (run as you, unsandboxed)" warn testId={testId}>
+    <ModalSection label={label} warn testId={testId}>
+      <p className="text-meta text-status-warning-text">{capabilities.join(", ")}</p>
+      {capabilities.includes("speech.input") && (
+        <p className="mt-1 text-meta text-text-secondary">
+          speech.input: while one of its pages is open, it can start your microphone without a press. The sound goes to
+          your Speech server; the plugin gets the text.
+        </p>
+      )}
+      {capabilities.includes("search.provide") && (
+        <p className="mt-1 text-meta text-text-secondary">
+          search.provide: it gets everything you type in the search (Ctrl+K), also when you look for a Session or a
+          command, and its results show there.
+        </p>
+      )}
+    </ModalSection>
+  );
+}
+
+export function BuildSteps({ steps, testId }: { steps: string[]; testId: string }) {
+  return <Commands label="Build commands (run as you, unsandboxed)" commands={steps} testId={testId} />;
+}
+
+/** The slots a plugin fills, and the commands its pages run in the terminal. */
+export function PluginUiDisclosure({ ui }: { ui: PluginUpdateUiView[] }) {
+  return (
+    <>
+      {ui.length > 0 && <ModalSection label="Dashboard UI slots">{uniqueSlots(ui)}</ModalSection>}
+      <Commands
+        label="Terminal views (run as you, unsandboxed, when opened)"
+        commands={ui.flatMap((u) => u.terminal ?? [])}
+        testId="plugin-terminal-views"
+      />
+    </>
+  );
+}
+
+function Commands({ label, commands, testId }: { label: string; commands: string[]; testId: string }) {
+  if (commands.length === 0) return null;
+  return (
+    <ModalSection label={label} warn testId={testId}>
       <ul className="space-y-0.5">
-        {steps.map((step, i) => (
-          <li key={i} className="font-mono text-[11px] text-text-dim">
-            $ {step}
+        {commands.map((command, i) => (
+          <li
+            key={i}
+            className="font-mono text-[11px] md:text-meta text-text-secondary whitespace-pre-wrap break-words"
+          >
+            $ {command}
           </li>
         ))}
       </ul>

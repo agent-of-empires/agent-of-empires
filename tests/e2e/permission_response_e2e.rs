@@ -23,7 +23,7 @@ fn install_fake_prompt(h: &TuiTestHarness, tool: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).expect("create fake-bin dir");
     let prompt = dir.join(format!("fake-{tool}"));
     // The pane's tty starts in canonical line-buffered mode, so a bare
-    // digit with no trailing Enter (exactly what `send_key_tokens` sends)
+    // key with no trailing Enter (exactly what `send_key_tokens` sends)
     // sits in the kernel tty driver's line buffer forever; `dd` would
     // never see it without a newline. Disable icanon/echo first so a
     // single byte is delivered to `dd` as soon as it arrives, matching
@@ -54,15 +54,15 @@ sleep 60\n";
 
 #[test]
 #[parallel]
-fn test_respond_to_permission_allow_sends_bare_digit() {
+fn test_respond_to_permission_allow_sends_bare_key() {
     require_tmux!();
 
     let mut h = TuiTestHarness::new("perm_resp_allow");
-    h.install_path_command("claude");
-    let fake_claude = install_fake_prompt(&h, "claude");
+    h.install_path_command("codex");
+    let fake_codex = install_fake_prompt(&h, "codex");
 
     let project = h.project_path();
-    // `--launch` starts the tmux session (spawning the fake claude script)
+    // `--launch` starts the tmux session (spawning the fake codex script)
     // and skips the interactive terminal-attach step, since `run_cli` has no
     // controlling terminal; the exit status is asserted to cover that.
     let output = h.run_cli(&[
@@ -71,9 +71,9 @@ fn test_respond_to_permission_allow_sends_bare_digit() {
         "-t",
         "PermRespTest",
         "--tool",
-        "claude",
+        "codex",
         "--cmd-override",
-        fake_claude.to_str().unwrap(),
+        fake_codex.to_str().unwrap(),
         "--launch",
     ]);
     assert!(
@@ -85,7 +85,7 @@ fn test_respond_to_permission_allow_sends_bare_digit() {
     h.spawn_tui();
     h.wait_for(" aoe ");
     h.wait_for("PermRespTest");
-    // The fake claude's static prompt block should already be visible in
+    // The fake codex's static prompt block should already be visible in
     // the attached-by-default preview / pane.
     h.wait_for("Do you want to proceed?");
 
@@ -97,8 +97,8 @@ fn test_respond_to_permission_allow_sends_bare_digit() {
     // convention. Submits immediately (no Enter needed).
     h.send_keys("a");
 
-    // The shim should have received exactly the bare digit "1" (claude's
+    // The shim should have received exactly the bare "y" (codex's
     // PermissionResponse.allow), with nothing else injected before or
     // after it.
-    h.wait_for("GOT:[1]");
+    h.wait_for("GOT:[y]");
 }

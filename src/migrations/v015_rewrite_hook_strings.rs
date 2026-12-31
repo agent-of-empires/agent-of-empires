@@ -83,6 +83,11 @@ fn rewrite_one(target: &HookTarget) -> Result<()> {
         HookTargetKind::JsonSettings => {
             install_hooks(&target.path, &target.events, HookInstallTarget::Host)
         }
+        HookTargetKind::JsonNamedGroups => crate::hooks::install_named_group_hooks(
+            &target.path,
+            &target.events,
+            HookInstallTarget::Host,
+        ),
         HookTargetKind::CodexJson => {
             install_codex_json_hooks(&target.path, &target.events, HookInstallTarget::Host)
                 .map(drop)
@@ -219,7 +224,7 @@ mod tests {
                                 status,
                                 &waiting_tools,
                                 HookInstallTarget::Host,
-                                true,
+                                Some("claude"),
                             ));
                         }
                     }
@@ -371,7 +376,7 @@ mod tests {
             crate::agents::HookStatus::Running,
             &["AskUserQuestion".to_string()],
             crate::hooks::HookInstallTarget::Host,
-            true,
+            Some("claude"),
         );
         let found_hardened = pre_tool.iter().skip(1).any(|m| {
             m["hooks"].as_array().is_some_and(|arr| {
@@ -388,20 +393,20 @@ mod tests {
 
     #[test]
     #[serial_test::serial(shell_env)]
-    fn settl_marker_only_rewrites_aoe_lines() {
+    fn flat_toml_marker_only_rewrites_aoe_lines() {
         let _g = unset_agent_home_env();
         let (_tmp, home, app_dir) = setup_dirs();
-        let settl = home.join(".settl/config.toml");
-        fs::create_dir_all(settl.parent().unwrap()).unwrap();
+        let kimi = home.join(".kimi-code/config.toml");
+        fs::create_dir_all(kimi.parent().unwrap()).unwrap();
         fs::write(
-            &settl,
+            &kimi,
             format!(
                 "[[hooks]]\n\
-                 event = \"GameWon\"\n\
+                 event = \"Stop\"\n\
                  command = \"echo user-only\"\n\
                  \n\
                  [[hooks]]\n\
-                 event = \"TurnStarted\"\n\
+                 event = \"UserPromptSubmit\"\n\
                  command = {LEGACY_STATUS_CMD:?}\n"
             ),
         )
@@ -409,13 +414,13 @@ mod tests {
 
         run_in(&home, &app_dir).unwrap();
 
-        let parsed: toml::Value = toml::from_str(&fs::read_to_string(&settl).unwrap()).unwrap();
+        let parsed: toml::Value = toml::from_str(&fs::read_to_string(&kimi).unwrap()).unwrap();
         let hooks = parsed["hooks"].as_array().unwrap();
         let user = hooks
             .iter()
             .find(|h| h["command"].as_str() == Some("echo user-only"))
             .expect("user hook must survive");
-        assert_eq!(user["event"].as_str(), Some("GameWon"));
+        assert_eq!(user["event"].as_str(), Some("Stop"));
         let aoe: Vec<_> = hooks
             .iter()
             .filter_map(|h| h["command"].as_str())
@@ -588,7 +593,7 @@ mod tests {
         for (rel, body, sibling) in [
             (".claude/settings.json", Some(user_only.as_str()), None),
             (".claude/settings.json", Some("{not json"), None),
-            (".settl/config.toml", Some("[[hooks\n# unclosed"), None),
+            (".kimi-code/config.toml", Some("[[hooks\n# unclosed"), None),
             (
                 ".hermes/config.yaml",
                 Some("hooks:\n  pre_tool_call:\n    - command: 'unterminated\n"),
@@ -597,7 +602,7 @@ mod tests {
             (".claude/settings.json", None, None),
             (".codex/config.toml", None, None),
             (".hermes/config.yaml", None, None),
-            (".settl/config.toml", None, None),
+            (".kimi-code/config.toml", None, None),
         ] {
             let _g = unset_agent_home_env();
             let (_tmp, home, app_dir) = setup_dirs();

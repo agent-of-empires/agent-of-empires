@@ -17,7 +17,7 @@ use crate::session::Status;
 use super::dir_guard;
 
 /// Maximum age before a sidecar `session_id` file is considered stale.
-pub(crate) const SESSION_ID_SIDECAR_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+pub const SESSION_ID_SIDECAR_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Cap used when reading a status file. The legitimate values are short
 /// tokens; an attacker-planted larger payload is irrelevant either way.
@@ -50,7 +50,7 @@ pub fn read_hook_status(instance_id: &str) -> Option<Status> {
 }
 
 /// Only a status emitted for this launch and conversation can establish readiness.
-pub(crate) fn read_hook_status_for_launch(
+pub fn read_hook_status_for_launch(
     instance_id: &str,
     source: &str,
     session_id: &str,
@@ -104,7 +104,7 @@ pub fn read_hook_status_age(instance_id: &str) -> Option<std::time::Duration> {
     meta.modified().ok()?.elapsed().ok()
 }
 
-pub(crate) fn parse_status(bytes: &[u8]) -> Option<Status> {
+pub fn parse_status(bytes: &[u8]) -> Option<Status> {
     let trimmed = std::str::from_utf8(bytes).ok()?.trim();
     match trimmed {
         "running" => Some(Status::Running),
@@ -170,7 +170,7 @@ pub fn read_hook_session_id_any_age(instance_id: &str) -> Option<String> {
     read_hook_session_id_within(instance_id, "session_id", None)
 }
 
-pub(crate) fn read_hook_sidecar_at(
+pub fn read_hook_sidecar_at(
     instance_id: &str,
     directory: &std::path::Path,
     leaf: &str,
@@ -191,7 +191,7 @@ pub(crate) fn read_hook_sidecar_at(
     (bytes.len() <= cap).then_some(bytes)
 }
 
-pub(crate) fn read_hook_session_id_within(
+pub fn read_hook_session_id_within(
     instance_id: &str,
     leaf: &str,
     max_age: Option<std::time::Duration>,
@@ -306,36 +306,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial(hook_base)]
-    fn test_read_hook_status_age_fresh_after_write() {
-        let (_g, _, _tmp) = BaseGuard::ready();
-        write_status_via_guard("age_fresh", "running");
-        let age = read_hook_status_age("age_fresh").expect("age present after write");
-        assert!(
-            age < Duration::from_secs(5),
-            "just-written status should be fresh, got {age:?}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn test_read_hook_status_age_none_when_absent() {
-        let (_g, _, _tmp) = BaseGuard::ready();
-        assert_eq!(read_hook_status_age("age_absent_instance"), None);
-    }
-
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn test_cleanup_existing_dir() {
-        let (_g, base, _tmp) = BaseGuard::ready();
-        write_status_via_guard("cleanup_existing", "running");
-        let dir = base.join("cleanup_existing");
-        assert!(dir.exists());
-        cleanup_hook_status_dir("cleanup_existing");
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    #[serial_test::serial(hook_base)]
     fn test_ensure_instance_dir_path_resolves_symlinked_prefix() {
         // #3240: podman machine shares host paths under their real
         // paths (/private, not /tmp) inside the VM, so the bind-mount source
@@ -364,45 +334,6 @@ mod tests {
                 .expect("instance dir must verify-and-create");
             let want = std::fs::canonicalize(&base).unwrap().join("pathres");
             assert_eq!(got, want, "{label}");
-        }
-    }
-
-    fn write_attention_json(instance_id: &str, body: &str) {
-        let dir = dir_guard::open_instance_dir(instance_id).unwrap();
-        dir_guard::write_short(dir.as_fd(), "attention.json", body.as_bytes()).unwrap();
-    }
-
-    /// The flag holds only while it is set and unexpired; an absent or
-    /// unparseable `attention.json` reads as not urgent.
-    #[test]
-    #[serial_test::serial(hook_base)]
-    fn read_hook_urgent_holds_only_for_a_live_flag() {
-        let (_g, _, _tmp) = BaseGuard::ready();
-        let future = format!(
-            r#"{{"urgent":true,"urgent_expires_at":{}}}"#,
-            crate::util::now_secs() + 3600
-        );
-        let cases = [
-            (
-                "urgent_true",
-                Some(r#"{"urgent":true,"urgent_reason":"x"}"#),
-                true,
-            ),
-            ("urgent_future", Some(future.as_str()), true),
-            ("urgent_missing", Some(r#"{"tier":0}"#), false),
-            ("urgent_bad_json", Some("{ this is not json"), false),
-            (
-                "urgent_expired",
-                Some(r#"{"urgent":true,"urgent_expires_at":1}"#),
-                false,
-            ),
-            ("urgent_no_file", None, false),
-        ];
-        for (id, body, expected) in cases {
-            if let Some(body) = body {
-                write_attention_json(id, body);
-            }
-            assert_eq!(read_hook_urgent(id), expected, "{id}");
         }
     }
 

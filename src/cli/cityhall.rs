@@ -13,7 +13,7 @@ pub enum CityHallCommands {
     Export(ExportArgs),
 
     /// Apply a bundle to this install (merge settings, clone and register
-    /// projects, register MCP servers, install the git identity)
+    /// projects, register MCP servers, install plugins and the git identity)
     Apply(ApplyArgs),
 }
 
@@ -95,6 +95,9 @@ async fn run_apply(args: ApplyArgs) -> Result<()> {
     if !report.mcp_removed.is_empty() {
         println!("MCP servers removed: {}", report.mcp_removed.join(", "));
     }
+    if !report.plugins_installed.is_empty() {
+        println!("Plugins installed: {}", report.plugins_installed.join(", "));
+    }
     for failure in &report.failures {
         eprintln!("Warning: {failure}");
     }
@@ -112,64 +115,26 @@ fn nothing_applied(report: &cityhall_bundle::ApplyReport) -> bool {
         && report.cloned.is_empty()
         && report.registered.is_empty()
         && report.preserved.is_empty()
+        && report.plugins_installed.is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cityhall_bundle::ApplyReport;
-
-    fn report(
-        cloned: &[&str],
-        registered: &[&str],
-        preserved: &[&str],
-        failures: &[&str],
-    ) -> ApplyReport {
-        let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
-        ApplyReport {
-            settings_applied: 0,
-            cloned: own(cloned),
-            registered: own(registered),
-            preserved: own(preserved),
-            mcp_servers: Vec::new(),
-            mcp_removed: Vec::new(),
-            failures: own(failures),
-        }
-    }
 
     #[test]
-    fn only_an_apply_that_applied_nothing_is_an_error() {
-        let cases = [
-            (report(&[], &[], &[], &["a: clone failed"]), true),
-            (report(&[], &[], &["kept"], &["a: clone failed"]), false),
-            (report(&["new"], &[], &[], &["a: clone failed"]), false),
-            (report(&[], &["reg"], &[], &["a: clone failed"]), false),
-            (report(&[], &[], &[], &[]), false),
-            (report(&[], &[], &["kept"], &[]), false),
-            (
-                ApplyReport {
-                    settings_applied: 2,
-                    ..report(&[], &[], &[], &["a: clone failed"])
-                },
-                false,
-            ),
-            (
-                ApplyReport {
-                    mcp_servers: vec!["docs".into()],
-                    ..report(&[], &[], &[], &["a: clone failed"])
-                },
-                false,
-            ),
-            (
-                ApplyReport {
-                    mcp_removed: vec!["docs".into()],
-                    ..report(&[], &[], &[], &["a: clone failed"])
-                },
-                false,
-            ),
-        ];
-        for (report, expected) in cases {
-            assert_eq!(nothing_applied(&report), expected, "{report:?}");
-        }
+    fn a_partial_plugin_install_is_not_reported_as_nothing_applied() {
+        let report = cityhall_bundle::ApplyReport {
+            failures: vec!["plugins: /local/path: must be a gh:owner/repo slug".into()],
+            plugins_installed: vec!["acme.widget".into()],
+            ..Default::default()
+        };
+        assert!(!nothing_applied(&report));
+
+        let refused = cityhall_bundle::ApplyReport {
+            failures: report.failures,
+            ..Default::default()
+        };
+        assert!(nothing_applied(&refused));
     }
 }

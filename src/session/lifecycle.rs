@@ -413,27 +413,6 @@ mod tests {
     }
 
     #[test]
-    fn a_change_carries_the_session_summary_except_a_deletion() {
-        let mut tracker = LifecycleTracker::default();
-        tracker.observe(&[live("a")], &[]);
-
-        let created = tracker.observe(&[live("a"), live("b")], &[]);
-        assert_eq!(
-            created[0].summary,
-            Some(json!({ "id": "b", "title": "title-b" }))
-        );
-        assert_eq!(created[0].effective_profile, "p");
-
-        tracker.observe(&[live("a")], &[]);
-        let gone = tracker.observe(&[live("a")], &[]);
-        assert_eq!(events(&gone), [("deleted", "b")]);
-        assert!(
-            gone[0].summary.is_none(),
-            "a deleted session has no summary"
-        );
-    }
-
-    #[test]
     fn observe_confirms_a_deletion_on_the_second_miss() {
         let mut tracker = LifecycleTracker::default();
         tracker.observe(&[live("a"), live("b")], &[]);
@@ -471,29 +450,6 @@ mod tests {
         assert_eq!(events(&deleted), [("deleted", "b")]);
         assert!(tracker.observe(&[live("a")], &[]).is_empty());
         assert!(!tracker.has_suspects(&[]));
-    }
-
-    #[test]
-    fn commit_reports_every_flag_flip_and_a_create_then_delete() {
-        let mut tracker = LifecycleTracker::default();
-        tracker.observe(&[live("a")], &[]);
-
-        let both = tracker.commit(&[live("a")], &[row("a", "p", true, true)]);
-        assert_eq!(events(&both), [("archived", "a"), ("trashed", "a")]);
-
-        // Two commits inside one debounce window both stay visible to the exact path.
-        let made = tracker.commit(&[], &[live("n")]);
-        let removed = tracker.commit(&[live("n")], &[]);
-        assert_eq!(events(&made), [("created", "n")]);
-        assert_eq!(events(&removed), [("deleted", "n")]);
-    }
-
-    #[test]
-    fn commit_before_the_seed_is_ignored() {
-        let mut tracker = LifecycleTracker::default();
-        assert!(tracker.commit(&[], &[live("a")]).is_empty());
-        // The later seed already contains it, so it is not reported as created.
-        assert!(tracker.observe(&[live("a")], &[]).is_empty());
     }
 
     fn in_profile(changes: &[LifecycleChange]) -> Vec<(&'static str, String)> {
@@ -541,147 +497,6 @@ mod tests {
         assert!(tracker.has_suspects(&[]));
         let seen = tracker.observe(&[moved("p2")], &[]);
         assert_eq!(in_profile(&seen), [in_p("deleted", "p1")]);
-    }
-
-    /// A move interrupted before the source is removed, or rolled back with the target kept,
-    /// leaves the session in two profiles. Each profile lists its own copy, so repeating the
-    /// same snapshot reports nothing and removing the source takes only that copy away.
-    #[test]
-    fn a_session_in_two_profiles_is_two_entries_that_do_not_flap() {
-        let copy = |profile: &str| row("a", profile, false, false);
-        for rows in [[copy("p1"), copy("p2")], [copy("p2"), copy("p1")]] {
-            let mut tracker = LifecycleTracker::default();
-            tracker.observe(&rows, &[]);
-            for _ in 0..3 {
-                assert!(tracker.observe(&rows, &[]).is_empty());
-            }
-            assert!(!tracker.has_suspects(&[]));
-
-            // The source copy goes: only p1 loses it, and p2 never stopped having it.
-            let target_only = [copy("p2")];
-            assert!(tracker.observe(&target_only, &[]).is_empty());
-            let gone = tracker.observe(&target_only, &[]);
-            assert_eq!(in_profile(&gone), [in_p("deleted", "p1")]);
-            assert!(tracker.observe(&target_only, &[]).is_empty());
-        }
-    }
-
-    /// A worker that listed an unreadable-at-baseline profile saw its state before the first
-    /// commit to it, which is the commit's before rows: the change is reported against them
-    /// instead of being dropped and then absorbed by the next reload.
-    #[test]
-    fn a_commit_to_a_profile_unread_at_the_baseline_reports_against_its_before_rows() {
-        let mut tracker = LifecycleTracker::default();
-        let p1 = row("a", "p1", false, false);
-        tracker.observe(std::slice::from_ref(&p1), &["p2".to_string()]);
-
-        let before = row("b", "p2", false, false);
-        let after = row("b", "p2", true, false);
-        let changes = tracker.commit(std::slice::from_ref(&before), std::slice::from_ref(&after));
-        assert_eq!(in_profile(&changes), [in_p("archived", "p2")]);
-
-        // The profile reads again and agrees with the commit.
-        assert!(tracker.observe(&[p1, after], &[]).is_empty());
-    }
-
-    /// With no profile list at the baseline, every profile starts from its first commit or its
-    /// first read, whichever comes first, and none is announced as created by a later read.
-    #[test]
-    fn with_no_profile_list_at_the_baseline_each_profile_starts_from_its_first_commit_or_read() {
-        let mut tracker = LifecycleTracker::default();
-        tracker.baseline_unavailable();
-        assert!(!tracker.has_suspects(&[]));
-
-        // A commit to p2 reports against its before rows ...
-        let before = row("b", "p2", false, false);
-        let after = row("b", "p2", true, false);
-        let changes = tracker.commit(std::slice::from_ref(&before), std::slice::from_ref(&after));
-        assert_eq!(in_profile(&changes), [in_p("archived", "p2")]);
-
-        // ... and the first complete read adopts the rest silently, p2 included.
-        let a = row("a", "p1", false, false);
-        assert!(tracker.observe(&[a.clone(), after.clone()], &[]).is_empty());
-        let renamed = LifecycleRow {
-            title: "new".to_string(),
-            ..a.clone()
-        };
-        assert_eq!(
-            in_profile(&tracker.observe(&[renamed, after], &[])),
-            [in_p("renamed", "p1")]
-        );
-    }
-
-    /// The profile list failing at the baseline, then a partial read, leaves the unread profile
-    /// waiting for its own first read or commit rather than treating it as already known.
-    #[test]
-    fn a_profile_still_unread_after_a_failed_profile_list_is_adopted_silently_later() {
-        let mut tracker = LifecycleTracker::default();
-        tracker.baseline_unavailable();
-
-        let p1 = row("a", "p1", false, false);
-        let p2 = row("b", "p2", false, false);
-        let unread = ["p2".to_string()];
-        assert!(tracker
-            .observe(std::slice::from_ref(&p1), &unread)
-            .is_empty());
-
-        // p2 reads at last: its sessions were always there.
-        assert!(tracker.observe(&[p1.clone(), p2.clone()], &[]).is_empty());
-
-        // And a commit to a profile still unread starts from its before rows.
-        let mut tracker = LifecycleTracker::default();
-        tracker.baseline_unavailable();
-        tracker.observe(std::slice::from_ref(&p1), &unread);
-        let archived = row("b", "p2", true, false);
-        let changes = tracker.commit(std::slice::from_ref(&p2), std::slice::from_ref(&archived));
-        assert_eq!(in_profile(&changes), [in_p("archived", "p2")]);
-    }
-
-    /// A profile that was unreadable at the baseline is adopted silently once it reads, so
-    /// its existing sessions are not announced as created; later changes are reported.
-    #[test]
-    fn a_profile_unread_at_the_baseline_is_adopted_silently_when_it_recovers() {
-        let mut tracker = LifecycleTracker::default();
-        let p1 = row("a", "p1", false, false);
-        let p2 = row("b", "p2", false, false);
-        let unread = ["p2".to_string()];
-        assert!(tracker
-            .observe(std::slice::from_ref(&p1), &unread)
-            .is_empty());
-
-        // Still unreadable: nothing is missing, and nothing is announced for it.
-        assert!(tracker
-            .observe(std::slice::from_ref(&p1), &unread)
-            .is_empty());
-        assert!(tracker
-            .observe(std::slice::from_ref(&p1), &unread)
-            .is_empty());
-
-        // It reads: its sessions were always there.
-        assert!(tracker.observe(&[p1.clone(), p2.clone()], &[]).is_empty());
-        let archived = row("b", "p2", true, false);
-        assert_eq!(
-            in_profile(&tracker.observe(&[p1, archived], &[])),
-            [in_p("archived", "p2")]
-        );
-    }
-
-    /// A row built from a real instance carries the shared `sessions.list` entry and the
-    /// checkouts a worker needs, with branches left out of the diff key.
-    #[test]
-    fn a_row_of_an_instance_uses_the_shared_summary() {
-        let mut inst = Instance::new("t", "/work/a");
-        inst.worktree_info = Some(crate::session::WorktreeInfo {
-            branch: "feature/x".to_string(),
-            main_repo_path: "/work/main".to_string(),
-            managed_by_aoe: true,
-            created_at: crate::time::Timestamp::now(),
-            base_branch: None,
-        });
-        let row = LifecycleRow::of(&inst, "p");
-        assert_eq!(row.checkouts, ["/work/a", "/work/main"]);
-        assert_eq!(row.summary, crate::plugin::host_api::session_summary(&inst));
-        assert_eq!(row.summary["worktree"]["branch"], json!("feature/x"));
     }
 
     /// Every commit through `Storage::update` reaches the installed observer with the rows

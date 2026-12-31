@@ -31,11 +31,13 @@ impl std::fmt::Display for HookStatus {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum DetectionMethod<'a> {
     Which(&'a str),
     RunWithArg(&'a str, &'a str),
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum YoloMode<'a> {
     CliFlag(&'a str),
     EnvVar(&'a str, &'a str),
@@ -76,15 +78,28 @@ impl<'a> YoloMode<'a> {
         }
     }
 
-    /// Whether the agent runs in Yolo mode with no way to turn it off, whichever
-    /// generation is installed.
+    /// Whether an installed generation can run in Yolo mode with no way to
+    /// turn it off.
     pub fn always_on(&self) -> bool {
         match self {
             YoloMode::AlwaysYolo => true,
             YoloMode::EitherGeneration { legacy, current } => {
-                legacy.always_on() && current.always_on()
+                legacy.always_on() || current.always_on()
             }
             YoloMode::CliFlag(_) | YoloMode::EnvVar(..) => false,
+        }
+    }
+
+    /// Whether the installed generation always runs in Yolo mode. When the
+    /// generation is unknown, only two always-on arms prove it.
+    pub fn always_on_in(&self, generation: AgentGeneration) -> bool {
+        match self {
+            YoloMode::EitherGeneration { legacy, current } => match generation {
+                AgentGeneration::Legacy => legacy.always_on(),
+                AgentGeneration::Current => current.always_on(),
+                AgentGeneration::Unknown => legacy.always_on() && current.always_on(),
+            },
+            mode => mode.always_on(),
         }
     }
 }
@@ -159,9 +174,19 @@ pub struct SessionCaptureSpec {
     pub backend: SessionCaptureBackend,
     pub host: SessionCaptureContext,
     pub sandbox: SessionCaptureContext,
+    /// The host mints the conversation id and passes it on the launch line.
+    /// Independent of `host` and `sandbox`, which say where the id is read.
+    pub preassign: bool,
 }
 
 impl SessionCaptureSpec {
+    /// Whether a fresh launch in this context mints its own id: `preassign` holds only where
+    /// the id is read from the pane.
+    pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
+        let context = if sandboxed { self.sandbox } else { self.host };
+        self.preassign && context == SessionCaptureContext::PaneScoped
+    }
+
     /// Whether, in `context`, the pane's conversation id is published into the AoE hook sidecar
     /// under this pane's own `AOE_INSTANCE_ID`.
     ///
@@ -189,14 +214,14 @@ pub struct SessionSupport<'a> {
     pub capture: Option<SessionCaptureSpec>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkStrategy {
-    ClaudeFork,
+pub enum ForkStrategy<'a> {
+    /// Root flags with a `{parent}` placeholder and, when AoE chooses the child
+    /// id, a `{child}` one. Without `{child}` the agent mints the child, so AoE
+    /// can fork only where it can capture that id.
+    Template(&'a str),
     CodexFork,
     PiFork,
-    Flag(&'static str),
-    /// A root flag whose value is the parent id, with no resume flag; the agent
-    /// mints the child, so AoE can fork only where it can capture that id.
-    ValueFlag(&'static str),
+    Flag(&'a str),
     /// The agent's store mints the child over its own API before the launch, so
     /// the session that follows is still the interactive one.
     ServeFork,
@@ -204,25 +229,29 @@ pub enum ForkStrategy {
     /// agent spanning the rename declares both and `resolve` picks the one the
     /// installed build accepts.
     EitherGeneration {
-        legacy: &'static ForkStrategy,
-        current: &'static ForkStrategy,
+        legacy: &'a ForkStrategy<'a>,
+        current: &'a ForkStrategy<'a>,
     },
     Unsupported,
 }
 
-impl ForkStrategy {
+impl<'a> ForkStrategy<'a> {
     /// Whether the launch itself produces the child id, which makes the id AoE
     /// pre-pinned for the fork a placeholder to drop. A root fork flag never
     /// carries that id, so the agent mints one of its own.
-    pub(crate) const fn mints_child(self) -> bool {
-        matches!(self, Self::CodexFork | Self::Flag(_) | Self::ValueFlag(_))
+    pub(crate) fn mints_child(self) -> bool {
+        match self {
+            Self::CodexFork | Self::Flag(_) => true,
+            Self::Template(args) => !args.contains("{child}"),
+            _ => false,
+        }
     }
 
     /// The mechanism the installed build understands. A strategy that spans two
     /// generations resolves to the matching arm; any other is itself. `None`
     /// means the generation is unknown, so the caller has to refuse rather than
     /// pick one for the user.
-    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy> {
+    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy<'a>> {
         match self {
             ForkStrategy::EitherGeneration { legacy, current } => match generation {
                 AgentGeneration::Legacy => Some(legacy),
@@ -289,6 +318,8 @@ pub enum HookIdentityField {
     /// Delegated subagents (`platform: subagent`) and side tasks (`bg_`, `preview_` ids) fire
     /// the same hooks from the same process with their own ids.
     HermesForegroundSessionId,
+    /// `rootConversationId`: a subagent's hooks name the top-level conversation with it.
+    RootConversationId,
 }
 
 /// Tool names borrowed from a built-in table or from a plugin declaration.
@@ -328,9 +359,8 @@ pub struct ResolvedHookEvent {
     pub status: Option<HookStatus>,
     pub identity_field: Option<HookIdentityField>,
     pub waiting_tools: Vec<String>,
-    /// Binary of the agent whose config declares this event. The identity publisher carries it
-    /// so a nested agent of another kind cannot publish into the pane's sidecar, and Claude's
-    /// status writers use it to bind to the pane's `session_id`.
+    /// Binary of the agent whose config declares this event. The hooks carry it so they write only
+    /// in that agent's pane, and Claude's status writers also bind to the pane's `session_id`.
     pub publisher: Option<String>,
 }
 
@@ -345,9 +375,12 @@ pub struct SidecarHookEvent {
 pub enum HookFormat {
     JsonSettings,
     CodexJson,
+    /// Plugin-declared only: see `json_settings::install_named_group_hooks`.
+    JsonNamedGroups,
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentHookConfig<'a> {
     pub settings_rel_path: &'a str,
     pub config_dir_env_var: Option<&'a str>,
@@ -360,6 +393,7 @@ pub struct AgentHookConfig<'a> {
 
 /// An agent has at most one of `hook_config` or `sidecar_hooks`.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SidecarHooks {
     pub host_config_subpath: &'static str,
     pub sandbox_config_subpath: &'static str,
@@ -382,6 +416,7 @@ pub struct SidecarHooks {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SelectedAgentHooks {
     pub flag: &'static str,
     pub resolve_config_file: fn(&std::path::Path, &str) -> std::path::PathBuf,
@@ -399,12 +434,106 @@ pub struct SiblingSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarFormat {
-    SettlToml,
     HermesYaml,
     KiroJson,
     KimiToml,
 }
 
+/// How a built-in definition reads pane status, independent of the callback it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneDetection {
+    /// `detect_status` parses the pane through a compiled manifest.
+    Manifest,
+    /// `detect_status` reads no pane; hooks alone report status.
+    HookOnly,
+    /// `detect_status` reads no pane; a plugin report alone owns status.
+    NativeOnly,
+}
+
+/// The option tables that separate an agent's bare positional startup turns
+/// from its options. Unknown long options fail open and consume a following
+/// non-flag word.
+#[derive(Clone, Copy, Debug)]
+pub struct StartupTurns<'a> {
+    pub value_options: &'a [&'a str],
+    pub optional_value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
+}
+
+/// The native argv a managed conversation may carry. Backend rules in
+/// `validate_managed_arguments` still constrain what these lists admit.
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedArgv<'a> {
+    pub value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
+    /// Refused as the final word where the backend reads that word as a prompt.
+    pub forbidden_subcommands: &'a [&'a str],
+    /// Flags that pick a native conversation, in match order.
+    pub selector_flags: &'a [&'a str],
+    /// Flags whose presence disables the agent's user hooks.
+    pub hook_disabling: &'a [&'a str],
+    /// `(option, member)`: the option disables user hooks unless its comma list holds `member`.
+    pub hook_disabling_unless: &'a [(&'a str, &'a str)],
+}
+
+impl ManagedArgv<'static> {
+    pub const EMPTY: Self = Self {
+        value_options: &[],
+        switches: &[],
+        forbidden_subcommands: &[],
+        selector_flags: &[],
+        hook_disabling: &[],
+        hook_disabling_unless: &[],
+    };
+}
+
+/// Prime Agent options that take a value; its launch parser reads the same list.
+pub(crate) const PRIME_VALUE_OPTIONS: &[&str] = &[
+    "--model",
+    "--provider",
+    "--api-key",
+    "--models",
+    "--thinking",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--goal",
+    "--goal-token-budget",
+    "--autonomous-gate",
+    "--autonomous-gate-retries",
+    "--autonomous-gate-timeout-ms",
+    "--autonomous-max-continuations",
+    "--autonomous-max-turns",
+    "--autonomous-max-tokens",
+    "--autonomous-timeout-ms",
+    "--skill",
+    "--prompt-template",
+    "--theme",
+    "--session-dir",
+    "--cwd",
+    "--mode",
+];
+
+/// What an agent that declares no `managed_argv` may carry.
+pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
+    value_options: &[
+        "--model",
+        "-m",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--agent",
+        "--session-dir",
+    ],
+    switches: &[
+        "--yolo",
+        "--dangerously-skip-permissions",
+        "--allow-all-tools",
+        "--trust-all-tools",
+        "--verbose",
+    ],
+    ..ManagedArgv::EMPTY
+};
+
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -413,29 +542,55 @@ pub struct AgentDef<'a> {
     /// Must not be combined with `ResumeStrategy::Subcommand`, which inserts after the binary.
     pub launch_subcommand: Option<&'a str>,
     pub aliases: &'a [&'a str],
+    /// Executable names an earlier release launched this agent as. They identify only a process
+    /// or pane that release started, never detection or a new launch.
+    pub retired_binaries: &'a [&'a str],
     pub detection: DetectionMethod<'a>,
     pub yolo: Option<YoloMode<'a>>,
-    /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
-    /// and a current arm, so a launch resolves both against the installed
-    /// binary. Declaring it once keeps the two from disagreeing.
+    /// Set when the agent's `yolo` or `fork_strategy` spans a legacy and a
+    /// current arm, so a launch resolves against the installed binary.
     pub spans_agent_generations: bool,
+    /// The flag the legacy generation's `--help` lists and the current one does
+    /// not; `None` uses `--fork`.
+    pub legacy_help_flag: Option<&'a str>,
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
+    /// A plugin's declaration that `oneshot_flag` takes the prompt as its value.
+    pub oneshot_flag_takes_prompt: bool,
     pub model_flag: Option<&'a str>,
+    pub session_name_flag: Option<&'a str>,
+    pub oneshot_cheap_model: Option<&'a str>,
+    /// In-session command template reopening a prior conversation, with one `{id}`.
+    pub resume_command: Option<&'a str>,
+    /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
+    pub managed_argv: Option<ManagedArgv<'a>>,
+    /// The option tables that find startup turns; `None` means the agent has no startup turns.
+    pub startup_turns: Option<StartupTurns<'a>>,
+    /// The capture backend whose argv rules managed validation applies; `None` means this
+    /// agent's own. A takeover carries its bundled fallback's.
+    pub argv_grammar: Option<SessionCaptureBackend>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
+    pub pane_detection: PaneDetection,
     pub container_env: &'a [(&'a str, &'a str)],
+    /// Declared `launch.env` templates, rendered per launch.
+    pub launch_env: &'a [(&'a str, &'a str)],
     pub hook_config: Option<AgentHookConfig<'a>>,
-    /// Declared folder trust, written for plugin declarations only; native agents, the
-    /// bundled Claude fallback included, write theirs through `trust_host_project`.
+    /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    /// Declared native conversation store a launch routes.
+    pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
-    pub fork_strategy: ForkStrategy,
+    pub fork_strategy: ForkStrategy<'a>,
     /// The fork reads the parent's transcript on the host, so a sandboxed parent cannot fork.
     pub fork_host_only: bool,
+    /// The agent's ACP adapter supports `session/fork`.
+    pub structured_fork: bool,
     pub host_only: bool,
+    /// A declaration whose session hook directory is bind-mounted into the container.
+    pub mounts_hook_dir: bool,
     /// Delay before Enter, for agents whose paste-burst detection swallows a fast Enter.
     pub send_keys_enter_delay_ms: u64,
     /// Case-insensitive screen text that shows the agent's input box is up;
@@ -535,12 +690,6 @@ const GEMINI_HOOK_EVENTS: &[HookEvent<'static>] = &[
     matched_hook("Notification", "ToolPermission", HookStatus::Waiting),
 ];
 
-pub(crate) const SETTL_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
-    sidecar("TurnStarted", HookStatus::Running),
-    sidecar("WaitingForHuman", HookStatus::Waiting),
-    sidecar("GameWon", HookStatus::Idle),
-];
-
 pub(crate) const HERMES_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
     // Fires every foreground turn, so the id follows `/new`, `/resume` and compression rotation.
     // Tool events carry no `platform` and cannot tell a subagent apart.
@@ -582,6 +731,7 @@ const fn session_support(
             backend,
             host,
             sandbox,
+            preassign: false,
         }),
     })
 }
@@ -608,7 +758,7 @@ const fn json_hooks(
 }
 
 /// Defaults shared by every registry entry; each entry overrides what differs.
-const fn agent(
+pub(crate) const fn agent(
     name: &'static str,
     binary: &'static str,
     install_hint: &'static str,
@@ -619,22 +769,36 @@ const fn agent(
         binary,
         launch_subcommand: None,
         aliases: &[],
+        retired_binaries: &[],
         detection: DetectionMethod::Which(binary),
         yolo: None,
         spans_agent_generations: false,
+        legacy_help_flag: None,
         instruction_flag: None,
         oneshot_flag: None,
+        oneshot_flag_takes_prompt: false,
         model_flag: None,
+        session_name_flag: None,
+        oneshot_cheap_model: None,
+        resume_command: None,
+        managed_argv: None,
+        startup_turns: None,
+        argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
+        pane_detection: PaneDetection::HookOnly,
         container_env: &[],
+        launch_env: &[],
         hook_config: None,
         trust: None,
+        native_store: None,
         sidecar_hooks: None,
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
         fork_host_only: false,
+        structured_fork: false,
         host_only: false,
+        mounts_hook_dir: false,
         send_keys_enter_delay_ms: 0,
         ready_markers: &[],
         install_hint,
@@ -643,58 +807,14 @@ const fn agent(
     }
 }
 
-pub static AGENTS: &[AgentDef<'static>] = &[
-    AgentDef {
-        oneshot_flag: Some("run"),
-        aliases: &["open-code"],
-        // 2.x dropped the inlined permission object and the root fork flag, and
-        // serves the fork endpoint under `/api` where 1.x used no prefix, so
-        // both generations are declared and the launch resolves against the one
-        // the installed build speaks.
-        yolo: Some(YoloMode::EitherGeneration {
-            legacy: &YoloMode::EnvVar("OPENCODE_PERMISSION", r#"{"*":"allow"}"#),
-            current: &YoloMode::CliFlag("--auto"),
-        }),
-        set_default_command: true,
-        detect_status: status_detection::detect_opencode_status,
-        session_support: session_support(
-            ResumeStrategy::Flag("--session"),
-            SessionCaptureBackend::OpenCode,
-            SessionCaptureContext::Preassigned,
-            SessionCaptureContext::Unsupported,
-        ),
-        fork_strategy: ForkStrategy::EitherGeneration {
-            legacy: &ForkStrategy::Flag("--fork"),
-            current: &ForkStrategy::ServeFork,
-        },
-        spans_agent_generations: true,
-        ready_markers: &["ask anything"],
-        permission_response: Some(PermissionResponse {
-            allow: &[KeyToken::Named("Enter")],
-            allow_always: Some(&[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-                KeyToken::Named("Enter"),
-            ]),
-            deny: &[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-            ],
-        }),
-        display_name: "OpenCode",
-        ..agent(
-            "opencode",
-            "opencode",
-            "curl -fsSL https://opencode.ai/install | bash",
-        )
-    },
+static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["mistral-vibe"],
         detection: DetectionMethod::RunWithArg("vibe", "--version"),
         yolo: Some(YoloMode::CliFlag("--agent auto-approve")),
         detect_status: status_detection::detect_vibe_status,
+        pane_detection: PaneDetection::Manifest,
         session_support: resume_only(ResumeStrategy::Flag("--resume")),
         display_name: "Mistral Vibe",
         ..agent("vibe", "vibe", "pip install mistral-vibe")
@@ -707,6 +827,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         instruction_flag: Some("--config developer_instructions={}"),
         set_default_command: true,
         detect_status: status_detection::detect_codex_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".codex/hooks.json",
             CODEX_HOOK_EVENTS,
@@ -728,13 +849,53 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             allow_always: Some(&[KeyToken::Literal("a")]),
             deny: &[KeyToken::Literal("d")],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "-m",
+                "--sandbox",
+                "-s",
+                "--ask-for-approval",
+                "-a",
+                "--config",
+                "-c",
+            ],
+            switches: &[
+                "--full-auto",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+                "--search",
+                "--no-alt-screen",
+                "--no-daemon",
+                "--verbose",
+            ],
+            forbidden_subcommands: &[
+                "resume",
+                "fork",
+                "exec",
+                "cloud",
+                "app-server",
+                "login",
+                "logout",
+                "mcp",
+                "mcp-server",
+                "completion",
+                "debug",
+                "apply",
+                "sandbox",
+                "review",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Codex",
+        resume_command: Some("/resume {id}"),
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
         oneshot_flag: Some("-p"),
         yolo: Some(YoloMode::CliFlag("--approval-mode yolo")),
         detect_status: status_detection::detect_gemini_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".gemini/settings.json",
             GEMINI_HOOK_EVENTS,
@@ -758,6 +919,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["agent"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_cursor_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("CURSOR_CONFIG_DIR", "/root/.cursor")],
         sidecar_hooks: Some(SidecarHooks {
             host_config_subpath: ".cursor/hooks.json",
@@ -778,13 +940,16 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         display_name: "Cursor",
-        ..agent("cursor", "agent", "see https://docs.cursor.com/cli")
+        // Not `agent`, which Grok Build's installer can take over.
+        retired_binaries: &["agent"],
+        ..agent("cursor", "cursor-agent", "see https://docs.cursor.com/cli")
     },
     AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["github-copilot"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_copilot_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("COPILOT_CONFIG_DIR", "/root/.copilot")],
         session_support: resume_only(ResumeStrategy::Flag("--session-id")),
         display_name: "Copilot CLI",
@@ -797,6 +962,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         yolo: Some(YoloMode::AlwaysYolo),
         detect_status: status_detection::detect_pi_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("PI_CODING_AGENT_DIR", "/root/.pi/agent")],
         // `--session-id` pins a new id; `--session` only resumes an existing one.
         session_support: session_support(
@@ -809,6 +975,25 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         fork_strategy: ForkStrategy::PiFork,
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "--thinking",
+                "-m",
+                "--system-prompt",
+                "--append-system-prompt",
+                "--agent",
+                "--session-dir",
+            ],
+            switches: &[
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--allow-all-tools",
+                "--trust-all-tools",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Pi",
         ..agent(
             "pi",
@@ -820,35 +1005,14 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         aliases: &["factory-droid"],
         yolo: Some(YoloMode::CliFlag("--skip-permissions-unsafe")),
         detect_status: status_detection::detect_droid_status,
+        pane_detection: PaneDetection::Manifest,
         display_name: "Factory Droid",
         ..agent("droid", "droid", "npm install -g droid")
     },
     AgentDef {
-        aliases: &["settlers", "catan"],
-        yolo: Some(YoloMode::AlwaysYolo),
-        sidecar_hooks: Some(SidecarHooks {
-            host_config_subpath: ".settl/config.toml",
-            sandbox_config_subpath: "",
-            install: crate::hooks::install_settl_hooks_with_events,
-            uninstall: crate::hooks::uninstall_settl_hooks,
-            post_install_host: None,
-            selected_agent_hooks: None,
-            format: SidecarFormat::SettlToml,
-            events: SETTL_SIDECAR_EVENTS,
-            sibling_settings: &[],
-            post_install_note: None,
-        }),
-        host_only: true,
-        display_name: "Settl",
-        ..agent(
-            "settl",
-            "settl",
-            "brew install --cask mozilla-ai/tap/settl",
-        )
-    },
-    AgentDef {
         yolo: Some(YoloMode::CliFlag("--yolo")),
         detect_status: status_detection::detect_hermes_status,
+        pane_detection: PaneDetection::Manifest,
         container_env: &[("HERMES_ACCEPT_HOOKS", "1")],
         sidecar_hooks: Some(SidecarHooks {
             host_config_subpath: ".hermes/config.yaml",
@@ -909,6 +1073,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         yolo: Some(YoloMode::CliFlag("--yolo")),
         instruction_flag: Some("--append-system-prompt {}"),
         detect_status: status_detection::detect_qwen_status,
+        pane_detection: PaneDetection::Manifest,
         hook_config: json_hooks(
             ".qwen/settings.json",
             QWEN_HOOK_EVENTS,
@@ -916,17 +1081,6 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         ),
         display_name: "Qwen Code",
         ..agent("qwen", "qwen", "npm install -g @qwen-code/qwen-code")
-    },
-    AgentDef {
-        aliases: &["agy"],
-        yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
-        detect_status: status_detection::detect_antigravity_status,
-        display_name: "Antigravity CLI",
-        ..agent(
-            "antigravity",
-            "agy",
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        )
     },
     AgentDef {
         oneshot_flag: Some("-p"),
@@ -961,6 +1115,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
     AgentDef {
         oneshot_flag: Some("-p"),
         detect_status: status_detection::detect_native_only_status,
+        pane_detection: PaneDetection::NativeOnly,
         yolo: Some(YoloMode::AlwaysYolo),
         instruction_flag: Some("--append-system-prompt {}"),
         container_env: &[(
@@ -973,7 +1128,25 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::Unsupported,
             SessionCaptureContext::ManagedExclusiveStore,
         ),
-        fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        fork_strategy: ForkStrategy::Template("--fork {parent}"),
+        managed_argv: Some(ManagedArgv {
+            value_options: PRIME_VALUE_OPTIONS,
+            switches: &[
+                "--offline",
+                "--verbose",
+                "--print",
+                "-p",
+                "--autonomous",
+                "--no-skills",
+                "-ns",
+                "--no-prompt-templates",
+                "-np",
+                "--no-themes",
+                "--no-context-files",
+                "-nc",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Prime Agent",
         ..agent(
             "prime-agent",
@@ -981,27 +1154,40 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             "curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
         )
     },
-    // Neutral stand-in for core tests; keep last so settings indices stay stable.
-    #[cfg(feature = "e2e-tests")]
+    // Neutral stand-in for e2e tests. Keep it last: `builtin_agents` cuts it off there.
+    #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
+        fork_strategy: ForkStrategy::Template(
+            "--resume {parent} --fork-session --session-id {child}",
+        ),
+        structured_fork: true,
         display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
 ];
 
 impl AgentDef<'_> {
+    /// A sandbox capture through the extension sidecar writes into the hook directory.
+    pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
+        self.session_support
+            .and_then(|support| support.capture)
+            .is_some_and(|capture| {
+                capture.backend == SessionCaptureBackend::ExtensionSidecar
+                    && capture.sandbox == SessionCaptureContext::PaneScoped
+            })
+    }
+
     /// Whether a fork can run in this context. A host-only fork needs a host
-    /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
-    /// needs a capture context that can read it.
+    /// parent, and a template without `{child}` leaves the child id to the agent,
+    /// so it needs a capture context that can read it.
     pub fn can_fork_in(&self, sandboxed: bool) -> bool {
         if sandboxed && self.fork_host_only {
             return false;
         }
-        if !matches!(self.fork_strategy, ForkStrategy::ValueFlag(_)) {
-            return true;
-        }
-        self.captures_minted_child_in(sandboxed)
+        let agent_mints_child = matches!(self.fork_strategy, ForkStrategy::Template(_))
+            && self.fork_strategy.mints_child();
+        !agent_mints_child || self.captures_minted_child_in(sandboxed)
     }
 
     /// Whether a child id this agent mints after launch can be captured in
@@ -1049,41 +1235,57 @@ impl AgentDef<'_> {
 
     pub fn oneshot_model_flag(&self) -> Option<&str> {
         self.model_flag.or(match self.name {
-            "claude" | "copilot" | "prime-agent" | "vibe" => Some("--model"),
-            "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
+            "copilot" | "prime-agent" | "vibe" => Some("--model"),
+            "codex" | "gemini" | "kimi" | "opencode" => Some("-m"),
             _ => None,
         })
     }
 
     /// Stable, non-dated aliases only: AoE pins no CLI version.
-    pub fn oneshot_cheap_model(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("haiku"),
-            _ => None,
-        }
+    pub fn oneshot_cheap_model(&self) -> Option<&str> {
+        self.oneshot_cheap_model
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// The declared managed argv, or the generic table.
+    pub fn managed_argv_table(&self) -> ManagedArgv<'_> {
+        self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
+    }
+
+    /// The backend whose argv rules managed validation applies.
+    pub fn argv_grammar(&self) -> Option<SessionCaptureBackend> {
+        self.argv_grammar.or_else(|| {
+            self.session_support
+                .and_then(|support| support.capture)
+                .map(|capture| capture.backend)
+        })
+    }
+
+    /// The declared resume command for `prior_session_id`, or `None` when the agent declares
+    /// none or the id is not safe to show as a command.
+    pub fn resume_command_for(&self, prior_session_id: &str) -> Option<String> {
+        let safe = !prior_session_id.is_empty()
+            && prior_session_id.len() <= 128
+            && prior_session_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
+        let template = self.resume_command.filter(|_| safe)?;
+        Some(template.replacen("{id}", prior_session_id, 1))
+    }
+
+    /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
+    /// value, so model args must trail the prompt.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        self.oneshot_flag_takes_prompt
+            || matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
     }
 
-    /// Documented flag naming the agent's own session at launch. Gated by
-    /// [`Self::supported_session_name_flag`], since an older install rejects it and exits.
-    fn session_name_flag(&self) -> Option<&'static str> {
-        match self.name {
-            "claude" => Some("--name"),
-            _ => None,
-        }
-    }
-
-    /// The launch's help must advertise a session-name flag before injection.
+    /// The declared flag naming the agent's own session, injected only when the launch's help
+    /// advertises it: an older install rejects it and exits.
     pub(crate) fn supported_session_name_flag(
         &self,
         command: &std::process::Command,
-    ) -> Option<&'static str> {
-        let flag = self.session_name_flag()?;
+    ) -> Option<&str> {
+        let flag = self.session_name_flag?;
         with_agent_help(command, false, |help| help_advertises_flag(help, flag)).then_some(flag)
     }
 
@@ -1137,18 +1339,28 @@ pub fn agent_generation_for(agent: &AgentDef, command: &std::process::Command) -
     if !agent.spans_agent_generations {
         return AgentGeneration::Current;
     }
-    with_agent_help(command, false, agent_generation_from_help)
+    probe_agent_generation(command, agent.legacy_help_flag())
 }
 
-pub(crate) fn agent_generation_from_help(help: &str) -> AgentGeneration {
+/// Probe the installed binary's help under its explicit launch environment.
+pub fn probe_agent_generation(
+    command: &std::process::Command,
+    legacy_help_flag: &str,
+) -> AgentGeneration {
+    with_agent_help(command, false, |help| {
+        agent_generation_from_help(help, legacy_help_flag)
+    })
+}
+
+pub(crate) fn agent_generation_from_help(help: &str, legacy_help_flag: &str) -> AgentGeneration {
     // Late 1.x builds also advertise --auto; only --fork distinguishes them.
-    if help_advertises_flag(help, LEGACY_GENERATION_MARKER) {
+    if help_advertises_flag(help, legacy_help_flag) {
         return AgentGeneration::Legacy;
     }
     if help.trim().is_empty() {
         tracing::warn!(target: "session.create",
             "agent --help did not answer, so its generation cannot be established; \
-             launch features that depend on it are refused");
+             features that depend on it cannot be applied");
         return AgentGeneration::Unknown;
     }
     AgentGeneration::Current
@@ -1273,9 +1485,14 @@ const CODEX_VALUE_OPTIONS: &[&str] = &[
 const CODEX_VARIADIC_OPTIONS: &[&str] = &["-i", "--image"];
 
 /// A flag the older generation's help lists and the current one's does not.
-const LEGACY_GENERATION_MARKER: &str = "--fork";
+pub(crate) const LEGACY_GENERATION_MARKER: &str = "--fork";
 
 impl AgentDef<'_> {
+    /// The help marker that distinguishes this agent's generations.
+    pub(crate) fn legacy_help_flag(&self) -> &str {
+        self.legacy_help_flag.unwrap_or(LEGACY_GENERATION_MARKER)
+    }
+
     /// Probe the executable and environment AoE itself would launch.
     pub fn detected_generation(&self) -> AgentGeneration {
         if !self.spans_agent_generations {
@@ -1288,10 +1505,15 @@ impl AgentDef<'_> {
 
 fn help_advertises_flag(help: &str, flag: &str) -> bool {
     help.match_indices(flag).any(|(index, _)| {
-        help[index + flag.len()..]
+        let before_ok = help[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_alphanumeric() && prev != '-');
+        let after_ok = help[index + flag.len()..]
             .chars()
             .next()
-            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',')
+            .is_none_or(|next| next.is_whitespace() || next == '=' || next == ',');
+        before_ok && after_ok
     })
 }
 
@@ -1379,7 +1601,6 @@ enum HelpAnswer {
 
 #[derive(Default)]
 struct ProgramHelpCache {
-    retry_timeout_escalated: bool,
     contexts: Vec<CachedHelp>,
 }
 
@@ -1417,12 +1638,7 @@ impl ProgramHelpCache {
                 HelpAnswer::Available(_) => {}
             }
         }
-        let timeout = if self.retry_timeout_escalated {
-            HELP_RETRY_TIMEOUT
-        } else {
-            HELP_PROBE_TIMEOUT
-        };
-        let help = probe(timeout).filter(|help| !help.trim().is_empty());
+        let help = probe(HELP_PROBE_TIMEOUT).filter(|help| !help.trim().is_empty());
         if !cache_success {
             if let Some(help) = &help {
                 if let Some(index) = index {
@@ -1434,8 +1650,7 @@ impl ProgramHelpCache {
         let answer = match help {
             Some(help) => HelpAnswer::Available(help),
             None => {
-                self.retry_timeout_escalated = true;
-                tracing::warn!(target: "session.create", timeout_secs = timeout.as_secs(),
+                tracing::warn!(target: "session.create", timeout_secs = HELP_PROBE_TIMEOUT.as_secs(),
                     "agent --help did not answer; this launch context cools down before retrying");
                 HelpAnswer::RetryAt(clock() + HELP_RETRY_COOLDOWN)
             }
@@ -1494,12 +1709,17 @@ fn pi_help_advertises(flag: &str) -> bool {
 
 /// Whether the opencode at `program` has `--standalone` (2.x), which runs one command on a
 /// private server instead of the shared background service. Asked from `cwd`, the launch
-/// directory, because a version-manager shim picks its install by directory.
+/// directory, because a version-manager shim picks its install by directory. `env` is the
+/// launch wrapper's environment, which the shim's own exec inherits.
 pub(crate) fn opencode_supports_standalone(
     program: &std::path::Path,
     cwd: &std::path::Path,
+    env: &[(String, String)],
 ) -> bool {
     let mut command = ambient_help_command(program);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     command.current_dir(cwd);
     // Uncached on success, like the generation probe: a shim can change what it runs.
     with_agent_help(&command, false, |help| {
@@ -1519,16 +1739,68 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
     pi_help_advertises("--fork") && pi_supports_session_id_flag()
 }
 
-const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Every native definition, whether or not a plugin has taken it over. Bundled
-/// Claude leads so pickers and defaults keep their order; the other bundled
-/// fallbacks trail the table.
-pub(crate) fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+/// Whether the e2e harness asked for the Fake Agent.
+#[cfg(debug_assertions)]
+pub(crate) fn fake_agent_enabled() -> bool {
+    // Unit tests that share a process toggle the variable, so they read it each time.
+    if cfg!(test) {
+        return std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+    }
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("AOE_E2E_FAKE_AGENT").is_some());
+    *ENABLED
+}
+
+/// The built-in table, without the Fake Agent unless the e2e harness asked for it.
+fn builtin_agents() -> &'static [AgentDef<'static>] {
+    #[cfg(debug_assertions)]
+    if !fake_agent_enabled() {
+        return &AGENTS[..AGENTS.len() - 1];
+    }
+    #[cfg(all(test, debug_assertions))]
+    return &AGENTS_WITH_FAKE_STORE;
+    #[cfg(not(all(test, debug_assertions)))]
+    AGENTS
+}
+
+/// Core's unit tests give the Fake Agent a store. The binaries e2e runs do not.
+#[cfg(all(test, debug_assertions))]
+static AGENTS_WITH_FAKE_STORE: std::sync::LazyLock<Vec<AgentDef<'static>>> =
+    std::sync::LazyLock::new(|| {
+        let mut agents = AGENTS.to_vec();
+        let fake = agents.last_mut().expect("the Fake Agent is last");
+        fake.native_store = Some(Box::leak(Box::new(
+            aoe_plugin_api::agent_integration::AgentStoreDeclaration {
+                config_dir_env: "FAKE_AGENT_HOME".into(),
+                default_dir: ".fake-agent".into(),
+                export_default: false,
+                pin_per_conversation: true,
+                transcript: Some("state/threads/{cwd}/{id}.log".into()),
+            },
+        )));
+        agents
+    });
+
+/// Every native definition in implicit selection order, including taken-over fallbacks.
+pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let mut bundled = crate::plugin::bundled_agents::definitions();
-    bundled.next().into_iter().chain(AGENTS).chain(bundled)
+    let claude = bundled.next();
+    let builtins = builtin_agents();
+    let kimi = builtins
+        .iter()
+        .position(|agent| agent.name == "kimi")
+        .unwrap_or(builtins.len());
+    let (before_kimi, remaining) = builtins.split_at(kimi);
+    claude
+        .into_iter()
+        .chain(crate::plugin::bundled_agents::definition("opencode"))
+        .chain(before_kimi)
+        .chain(crate::plugin::bundled_agents::definition("antigravity"))
+        .chain(remaining)
+        .chain(bundled.filter(|agent| agent.name != "antigravity" && agent.name != "opencode"))
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
@@ -1536,22 +1808,14 @@ pub(crate) fn is_native(agent: &AgentDef<'_>) -> bool {
     native_agents().any(|native| std::ptr::eq(native, agent))
 }
 
-/// The trust table a plugin declaration writes. Native agents, the bundled Claude
-/// fallback included, write theirs by name through `trust_host_project`.
-pub(crate) fn declared_trust<'a>(
-    agent: &AgentDef<'a>,
-) -> Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration> {
-    agent.trust.filter(|_| !is_native(agent))
-}
-
 /// Names of the built-in tools. Bundled fallbacks are deliberately excluded: a
 /// reserved takeover would otherwise be dropped as a builtin collision.
-pub(crate) fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
-    AGENTS.iter().map(|agent| agent.name)
+pub fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
+    builtin_agents().iter().map(|agent| agent.name)
 }
 
 /// `native_agents` minus the bundled fallbacks an active plugin has taken over.
-pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
+pub fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let registry = crate::plugin::registry();
     native_agents()
         .filter(move |agent| !crate::plugin::bundled_agents::taken_over(&registry, agent.name))
@@ -1559,7 +1823,7 @@ pub(crate) fn listed_agents() -> impl Iterator<Item = &'static AgentDef<'static>
 
 /// Display name and install hint of `tool`: the listed native agent, else the
 /// approved plugin declaration that provides it.
-pub(crate) fn labels_for(tool: &str) -> Option<(String, String)> {
+pub fn labels_for(tool: &str) -> Option<(String, String)> {
     if let Some(agent) = get_agent(tool) {
         return Some((agent.display_name.to_owned(), agent.install_hint.to_owned()));
     }
@@ -1578,20 +1842,39 @@ pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
 /// The native identity for `name`, whether or not a declaration supersedes it
 /// in listings. A tool keeps the identity its own contract names, so mounts,
 /// stores and recovery do not depend on which plugin currently provides it.
-pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
+pub fn native_definition(name: &str) -> Option<&'static AgentDef<'static>> {
     native_agents().find(|agent| agent.name == name)
 }
 
+/// The names earlier releases launched the native agent whose binary is `binary` as.
+pub fn retired_binaries(binary: &str) -> &'static [&'static str] {
+    native_agents()
+        .find(|agent| agent.binary == binary)
+        .map_or(&[], |agent| agent.retired_binaries)
+}
+
+/// Every name the native agent launched as `binary` runs as: its binary and its retired names, whichever
+/// of them `binary` is. A name no agent retired stands alone.
+pub fn binary_family(binary: &str) -> Vec<&str> {
+    native_agents()
+        .find(|agent| agent.binary == binary || agent.retired_binaries.contains(&binary))
+        .map_or_else(
+            || vec![binary],
+            |agent| {
+                std::iter::once(agent.binary)
+                    .chain(agent.retired_binaries.iter().copied())
+                    .collect()
+            },
+        )
+}
+
 /// The native definition a stored command runs, even while a declaration hides it.
-pub(crate) fn execution_definition(
-    tool: &str,
-    command: &str,
-) -> Option<&'static AgentDef<'static>> {
+pub fn execution_definition(tool: &str, command: &str) -> Option<&'static AgentDef<'static>> {
     get_agent(tool)
         .or_else(|| native_definition(tool).filter(|a| command.is_empty() || command == a.binary))
 }
 
-pub(crate) fn registry_lifecycle(name: &str) -> AgentLifecycle {
+pub fn registry_lifecycle(name: &str) -> AgentLifecycle {
     get_agent(name)
         .map(|def| def.lifecycle)
         .unwrap_or(AgentLifecycle::Active)
@@ -1607,10 +1890,18 @@ pub fn terminal_tool_for_acp_agent(agent: &str) -> Option<&'static str> {
     native_definition(tool).map(|def| def.name)
 }
 
-/// Only claude qualifies: claude-agent-acp's session id is the id `claude --resume` reads.
+/// Whether `acp_agent`'s session id is the one `execution_agent`'s CLI resumes.
 /// `execution_agent` is the native identity the session runs as, not its tool name.
-pub fn acp_transcript_cli_resumable(execution_agent: &str, acp_agent: &str) -> bool {
-    execution_agent == "claude" && matches!(acp_agent, "claude" | "claude-code")
+pub fn acp_transcript_cli_resumable(
+    registry: &crate::acp::AgentRegistry,
+    execution_agent: &str,
+    acp_agent: &str,
+) -> bool {
+    registry.resolved(acp_agent).is_some_and(|agent| {
+        agent.transcript_shared_with_cli && agent.paired_tool.as_deref() == Some(execution_agent)
+    }) && crate::session::capture::store::transcript_layout(execution_agent).is_some()
+        // The worker records a store under this key; an alias with none has nothing to resume.
+        && crate::session::capture::store::transcript_layout(acp_agent).is_some()
 }
 
 fn configured_status_map<'a>(
@@ -1665,7 +1956,10 @@ pub fn effective_status_map(
     }
 
     if map.is_empty() {
-        anyhow::bail!("agent '{}' does not declare status hooks", agent.name);
+        anyhow::bail!(
+            "agent '{}' does not declare status-reporting agent hooks",
+            agent.name
+        );
     }
     Ok(map)
 }
@@ -1693,8 +1987,8 @@ fn append_configured_status_events(
     }
 }
 
-pub(crate) fn hook_install_required(agent: &AgentDef, status_hooks_enabled: bool) -> bool {
-    (status_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
+pub fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
+    (agent_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
         || agent.hook_config.as_ref().is_some_and(|hooks| {
             hooks
                 .events
@@ -1832,7 +2126,220 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+pub fn canonical_agent_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    native_agents()
+        .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
+        .map(|agent| agent.name)
+}
+
+/// The native agent whose name, alias or binary is the file name of `word`.
+fn named_agent(word: &str) -> Option<&'static str> {
+    let file = std::path::Path::new(word).file_name()?.to_str()?;
+    canonical_agent_name(file).or_else(|| {
+        native_agents()
+            .find(|agent| agent.binary.eq_ignore_ascii_case(file))
+            .map(|agent| agent.name)
+    })
+}
+
+/// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
+/// names one decides. An unterminated quote, which `shell_words` refuses, names none, so the
+/// longest agent name decides.
+fn launched_agent(cmd: &str) -> Option<&'static str> {
+    let tokens = command_tokens(cmd)?;
+    tokens
+        .split(|token| token.operator)
+        .rev()
+        .find_map(|command| {
+            command_agent(
+                &command
+                    .iter()
+                    .map(|token| token.text.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+}
+
+#[derive(Debug)]
+struct Token {
+    text: String,
+    operator: bool,
+}
+
+fn word_token(text: String) -> Token {
+    Token {
+        text,
+        operator: false,
+    }
+}
+
+/// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
+/// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
+/// `>|`) is not an operator, and nothing splits inside `( )`, `${ }` or backticks.
+fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
+    enum State {
+        Delimiter,
+        Backslash,
+        Unquoted,
+        UnquotedBackslash,
+        Single,
+        Double,
+        DoubleBackslash,
+        Comment,
+    }
+    use State::*;
+    let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
+    // `prev`: the last character added, if it was unquoted. Inside `${ }` a `(` or `)` is text,
+    // as in `${X:-(}`; outside, each one opens or closes a group, whatever comes before it.
+    let (mut parens, mut braces, mut prev, mut backtick) = (0usize, 0usize, None, false);
+    let mut chars = cmd.chars().peekable();
+    loop {
+        let last = prev.take();
+        state = match (state, chars.next()) {
+            (Delimiter | Comment, None) => break,
+            (Unquoted, None) => {
+                tokens.push(word_token(word));
+                break;
+            }
+            (Backslash | UnquotedBackslash, None) => {
+                word.push('\\');
+                tokens.push(word_token(word));
+                break;
+            }
+            (Single | Double | DoubleBackslash, None) => return None,
+            (Delimiter | Unquoted, Some('\'')) => Single,
+            (Delimiter | Unquoted, Some('"')) => Double,
+            (Delimiter, Some('\\')) => Backslash,
+            (Unquoted, Some('\\')) => {
+                prev = last;
+                UnquotedBackslash
+            }
+            (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
+            (Unquoted, Some(' ' | '\t' | '\n')) => {
+                tokens.push(word_token(std::mem::take(&mut word)));
+                Delimiter
+            }
+            (Delimiter, Some('#')) => Comment,
+            (Backslash, Some('\n')) => Delimiter,
+            (UnquotedBackslash, Some('\n')) => {
+                prev = last;
+                Unquoted
+            }
+            (Backslash | UnquotedBackslash, Some(c)) => {
+                word.push(c);
+                Unquoted
+            }
+            (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
+                if parens == 0
+                    && braces == 0
+                    && !backtick
+                    && !(c != ';' && matches!(last, Some('>' | '<')))
+                    && !(c == '&' && chars.peek() == Some(&'>')) =>
+            {
+                if matches!(current, Unquoted) {
+                    tokens.push(word_token(std::mem::take(&mut word)));
+                }
+                let doubled = c != ';' && chars.next_if_eq(&c).is_some();
+                let operator = match (c, doubled) {
+                    ('&', true) => "&&",
+                    ('|', true) => "||",
+                    ('&', false) => "&",
+                    ('|', false) => "|",
+                    _ => ";",
+                };
+                tokens.push(Token {
+                    text: operator.into(),
+                    operator: true,
+                });
+                Delimiter
+            }
+            (Delimiter | Unquoted, Some(c)) => {
+                match c {
+                    '{' if last == Some('$') => braces += 1,
+                    '}' if braces > 0 => braces -= 1,
+                    '(' if braces == 0 => parens += 1,
+                    ')' if braces == 0 => parens = parens.saturating_sub(1),
+                    '`' => backtick = !backtick,
+                    _ => {}
+                }
+                prev = Some(c);
+                word.push(c);
+                Unquoted
+            }
+            (Single, Some('\'')) | (Double, Some('"')) => Unquoted,
+            (Single, Some(c)) => {
+                word.push(c);
+                Single
+            }
+            (Double, Some('\\')) => DoubleBackslash,
+            (Double, Some(c)) => {
+                word.push(c);
+                Double
+            }
+            (DoubleBackslash, Some('\n')) => Double,
+            (DoubleBackslash, Some(c)) => {
+                if !matches!(c, '$' | '`' | '"' | '\\') {
+                    word.push('\\');
+                }
+                word.push(c);
+                Double
+            }
+            (Comment, Some('\n')) => Delimiter,
+            (Comment, Some(_)) => Comment,
+        };
+    }
+    Some(tokens)
+}
+
+/// One command's agent: its program, after any variable assignments, when that names an
+/// agent; else, when the program's file name contains no agent name, the first later word
+/// naming one, skipping assignments and options. `Some(None)` leaves the command to the
+/// search: its program contains an agent name, or the word naming one may be an option's
+/// value. `None` names nothing.
+fn command_agent(words: &[String]) -> Option<Option<&'static str>> {
+    let is_assignment = |word: &str| {
+        word.split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    };
+    let mut words = words.iter().skip_while(|word| is_assignment(word));
+    let program = words.next()?;
+    if let Some(agent) = named_agent(program) {
+        return Some(Some(agent));
+    }
+    let file = std::path::Path::new(program)
+        .file_name()?
+        .to_str()?
+        .to_lowercase();
+    if native_agents().any(|agent| file.contains(agent.name) || file.contains(agent.binary)) {
+        return Some(None);
+    }
+    let mut after_option = false;
+    for word in words {
+        let option = word.starts_with('-');
+        if !(option || is_assignment(word)) {
+            if let Some(agent) = named_agent(word) {
+                // It may be the option's value (`sudo -u claude`) or its program (`env -i omp`),
+                // so the search decides.
+                return Some((!after_option).then_some(agent));
+            }
+        }
+        // A bare `--` ends the options and takes no value.
+        after_option = option && !word.contains('=') && word != "--";
+    }
+    None
+}
+
+/// The agent `launched_agent` finds decides, as an argument may name another (a model, a path).
+/// Otherwise the longest agent name in `cmd` wins.
+/// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
+    if let Some(launched) = launched_agent(cmd) {
+        return listed_agents()
+            .map(|agent| agent.name)
+            .find(|name| *name == launched);
+    }
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
         return Some("claude");
@@ -1846,6 +2353,109 @@ pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
         }
     }
     best.map(|(_, name)| name)
+}
+
+/// The tool a session launches when its caller named none. A configured tool is kept even
+/// when it is not available; the host install check runs only for an explicit tool, so an
+/// implicit one is not checked there. With none configured (or a blank one) the first
+/// available tool wins, else the first listed agent (a sandbox image ships it).
+pub fn resolve_default_tool(
+    configured: Option<String>,
+    available: &[String],
+) -> anyhow::Result<String> {
+    configured
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| available.first().cloned())
+        .or_else(|| listed_agents().next().map(|agent| agent.name.to_owned()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No agent is available. Install one, or set session.default_tool to a configured agent"
+            )
+        })
+}
+
+#[derive(Debug)]
+pub enum DefaultToolError {
+    Unresolved { name: String, held: Option<String> },
+    NoneAvailable(anyhow::Error),
+}
+
+/// The agent session create launches for the configured default. A name that matches no
+/// agent comes back, trimmed, in the error, with the remote-hold reason when one applies.
+pub fn resolve_session_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+) -> Result<String, DefaultToolError> {
+    let named = session
+        .default_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| named_default(session, available, name))
+        .transpose()?;
+    let tool = resolve_default_tool(named, available).map_err(DefaultToolError::NoneAvailable)?;
+    Ok(canonical_tool(session, tool))
+}
+
+fn named_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+    name: &str,
+) -> Result<String, DefaultToolError> {
+    let has_command = |command: &String| !command.trim().is_empty();
+    if session.custom_agents.get(name).is_some_and(has_command)
+        || available.iter().any(|tool| tool == name)
+    {
+        return Ok(name.to_owned());
+    }
+    // Exact names and aliases only: substring matching is for commands, so a default of
+    // "retired-agent" must not launch Cursor.
+    if let Some(agent) = canonical_agent_name(name).and_then(get_agent) {
+        return Ok(agent.name.to_owned());
+    }
+    let custom_names = session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| has_command(command))
+        .map(|(custom, _)| custom.as_str());
+    crate::plugin::agent_integration::resolve_declared_name(
+        &crate::plugin::registry(),
+        name,
+        custom_names,
+    )
+    .map_err(|held| DefaultToolError::Unresolved {
+        name: name.to_owned(),
+        held,
+    })
+}
+
+/// The agent a session inherits from its parent. Unlike a default, an unknown name is kept.
+pub fn resolve_inherited_tool(
+    session: &crate::session::config::SessionConfig,
+    tool: String,
+    available: &[String],
+) -> anyhow::Result<String> {
+    resolve_default_tool(Some(tool), available).map(|tool| canonical_tool(session, tool))
+}
+
+/// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
+fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
+    if session.custom_agents.contains_key(&tool) {
+        return tool;
+    }
+    canonical_agent_name(tool.trim())
+        .and_then(get_agent)
+        .map_or(tool, |agent| agent.name.to_owned())
+}
+
+/// The default agent for a client that only shows it: an unresolved name stays as configured.
+pub fn session_default_or_configured(session: &crate::session::config::SessionConfig) -> String {
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(session);
+    match resolve_session_default(session, available.available_list()) {
+        Ok(tool) => tool,
+        Err(DefaultToolError::Unresolved { name, .. }) => name,
+        Err(DefaultToolError::NoneAvailable(_)) => String::new(),
+    }
 }
 
 pub fn install_hint(name: &str) -> Option<&'static str> {
@@ -1863,17 +2473,144 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
-    /// A real Claude Code 2.1.326 footer as `capture-pane -e` returns it: every
-    /// word carries its own color escape, so a raw substring match misses it.
+    /// A preassigning spec mints in the context in use, and only where that context is pane scoped.
     #[test]
-    fn claude_ready_markers_match_a_colored_footer_once_escapes_are_stripped() {
-        let capture = "\x1b[39m  \x1b[38;5;211m\u{23f5}\u{23f5}\x1b[39m \x1b[38;5;211mbypass\x1b[39m \x1b[38;5;211mpermissions\x1b[39m \x1b[38;5;211mon\x1b[38;5;246m (shift+tab\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246mcycle)\x1b[39m \x1b[38;5;246m\u{b7}\x1b[39m \x1b[38;5;246mPR\x1b[39m\n";
-        let shows = |screen: &str| {
-            let screen = screen.to_lowercase();
-            ready_markers("claude").iter().any(|m| screen.contains(m))
+    fn preassign_mints_only_in_a_pane_scoped_context_in_use() {
+        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Preassigned, Unsupported};
+        let spec = |host, sandbox, preassign| SessionCaptureSpec {
+            backend: SessionCaptureBackend::ExtensionSidecar,
+            host,
+            sandbox,
+            preassign,
         };
-        assert!(!shows(capture));
-        assert!(shows(&crate::tmux::utils::strip_ansi(capture)));
+        for (host, sandbox, preassign, sandboxed, mints) in [
+            (PaneScoped, Unsupported, true, false, true),
+            (PaneScoped, Unsupported, true, true, false),
+            (Unsupported, PaneScoped, true, true, true),
+            (Unsupported, PaneScoped, true, false, false),
+            (PaneScoped, PaneScoped, true, true, true),
+            (Preassigned, ManagedExclusiveStore, true, false, false),
+            (Preassigned, ManagedExclusiveStore, true, true, false),
+            (PaneScoped, PaneScoped, false, false, false),
+        ] {
+            assert_eq!(
+                spec(host, sandbox, preassign).preassigns_in(sandboxed),
+                mints,
+                "{host:?} {sandbox:?} preassign={preassign} sandboxed={sandboxed}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn default_tool_keeps_configured_else_first_available_else_first_listed() {
+        let first_listed = listed_agents().next().map(|agent| agent.name);
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let cases = [
+            (Some("x"), list(&["a", "b"]), Some("x")),
+            (None, list(&["a", "b"]), Some("a")),
+            (Some(" "), list(&["a", "b"]), Some("a")),
+            (None, list(&[]), first_listed),
+        ];
+        for (configured, available, expected) in cases {
+            let got = resolve_default_tool(configured.map(String::from), &available);
+            assert_eq!(got.ok().as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn antigravity_precedes_kimi_for_an_implicit_default() {
+        let available: Vec<_> = native_agents()
+            .filter(|agent| matches!(agent.binary, "agy" | "kimi"))
+            .map(|agent| agent.name.to_owned())
+            .collect();
+        assert_eq!(
+            resolve_default_tool(None, &available).unwrap(),
+            "antigravity"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_session_default_resolves_to_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "acme.zz",
+            "id = \"acme.zz\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 21\n\
+             [[agent_integrations]]\ntool = \"zz\"\ncommand = \"zz\"\n\
+             [agent_integrations.launch]\naliases = [\"zz-helper\"]\n",
+        );
+        let available = vec!["first".to_string(), "second".to_string()];
+        let unresolved = |name: &str| Err((name.to_string(), None));
+        let custom_claude = Some(("Claude", "my-claude"));
+        let cases = [
+            (Some("Claude"), None, Ok("claude".into())),
+            (Some("open-code"), None, Ok("opencode".into())),
+            (Some(" my-agent "), None, Ok("my-agent".into())),
+            (Some("Claude"), custom_claude, Ok("Claude".into())),
+            (Some("zz-helper"), None, Ok("zz".into())),
+            (Some("second"), None, Ok("second".into())),
+            (Some(" "), None, Ok("first".into())),
+            (None, None, Ok("first".into())),
+            (Some(" nope "), None, unresolved("nope")),
+            (Some("empty-agent"), None, unresolved("empty-agent")),
+        ];
+        let mut mismatches = Vec::new();
+        for (default, extra, expected) in cases {
+            let mut session = crate::session::config::SessionConfig::default();
+            let base = [("my-agent", "my-agent --run"), ("empty-agent", " ")];
+            for (name, command) in base.into_iter().chain(extra) {
+                session.custom_agents.insert(name.into(), command.into());
+            }
+            session.default_tool = default.map(String::from);
+            let got = match resolve_session_default(&session, &available) {
+                Ok(tool) => Ok(tool),
+                Err(DefaultToolError::Unresolved { name, held }) => Err((name, held)),
+                Err(DefaultToolError::NoneAvailable(err)) => Err((format!("none: {err}"), None)),
+            };
+            if got != expected {
+                mismatches.push(format!("{default:?}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_default_shown_to_clients_is_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        let mut mismatches = Vec::new();
+        for (default, expected) in [("Claude", "claude"), ("nope", "nope")] {
+            let session = crate::session::config::SessionConfig {
+                default_tool: Some(default.into()),
+                ..Default::default()
+            };
+            let got = session_default_or_configured(&session);
+            if got != expected {
+                mismatches.push(format!("{default}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
+    #[test]
+    #[serial_test::serial]
+    fn fake_agent_stays_hidden_without_the_e2e_harness() {
+        // A developer's shell may export the harness variable.
+        let harness = cfg!(debug_assertions) && std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+        assert_eq!(
+            builtin_tool_names().any(|name| name == "fake-agent"),
+            harness
+        );
+        assert_eq!(native_definition("fake-agent").is_some(), harness);
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
+        assert_eq!(registry.get("fake-agent").is_some(), harness);
     }
 
     /// A Terminal-view Claude session is only typed into once its input box is
@@ -1901,116 +2638,23 @@ mod tests {
         ));
     }
 
-    /// A structured session on the host OMP adapter can return to its terminal
-    /// while a declaration holds the listing; unknown identities still cannot.
     #[test]
     #[serial_test::serial]
-    fn acp_terminal_tool_resolves_retained_identities_but_not_unknown_ones() {
+    fn canonical_agent_name_matches_whole_names_and_aliases_ignoring_case() {
         let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_omp_takeover("omp-next");
-
-        assert!(get_agent("omp").is_none());
-        assert_eq!(terminal_tool_for_acp_agent("omp"), Some("omp"));
-        assert_eq!(terminal_tool_for_acp_agent("not-a-tool"), None);
-    }
-
-    /// The native defaults and user overrides survive a plugin taking `claude` over.
-    #[test]
-    #[serial_test::serial]
-    fn effective_status_map_keeps_native_defaults_after_takeover() {
-        let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_agent_plugin(
-            "aoe.claude",
-            "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
-             api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
-             command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
-        );
-        assert!(get_agent("claude").is_none());
-
-        let defaults = default_status_map_for_agent(native_definition("claude").unwrap());
-        let mut config = crate::session::config::Config::default();
-        assert_eq!(effective_status_map(&config, "claude").unwrap(), defaults);
-
-        let event = defaults.keys().next().unwrap().clone();
-        config
-            .agents
-            .entry("claude".to_string())
-            .or_default()
-            .status_map
-            .insert(event.clone(), HookStatus::Waiting);
-        let merged = effective_status_map(&config, "claude").unwrap();
-        assert_eq!(merged[&event], HookStatus::Waiting);
-        assert_eq!(merged.len(), defaults.len());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn naming_reprobes_success_without_losing_context_failure_cooldown() {
-        use std::os::unix::fs::PermissionsExt;
-        const CHILD: &str = "AOE_NAMING_PROBE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let module = module_path!().split_once("::").unwrap().1;
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    &format!(
-                        "{module}::naming_reprobes_success_without_losing_context_failure_cooldown"
-                    ),
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1");
-            let output = crate::process::run_with_timeout_process_group(
-                &mut command,
-                std::time::Duration::from_secs(60),
-            )
-            .unwrap()
-            .expect("naming probe test child timed out");
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
+        for (input, expected) in [
+            ("claude", Some("claude")),
+            ("open-code", Some("opencode")),
+            ("Claude", Some("claude")),
+            ("claude-code", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_agent_name(input), expected, "{input:?}");
         }
-        let directory = tempfile::tempdir().unwrap();
-        let program = directory.path().join("claude");
-        let response = directory.path().join("help");
-        let probes = directory.path().join("probes");
-        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$AOE_SESSION_SOURCE\" >> \"$HELP_PROBES\"\ncat \"$HELP_RESPONSE\"\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let agent = get_agent("claude").unwrap();
-        let mut command = std::process::Command::new(&program);
-        command
-            .current_dir(directory.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HELP_RESPONSE", &response)
-            .env("HELP_PROBES", &probes)
-            .env("AOE_SESSION_SOURCE", "failed-launch");
-        std::fs::write(&response, "").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), None);
-        std::fs::write(&response, "--name <name>\n").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), None);
-        command.env("AOE_SESSION_SOURCE", "fresh-launch");
-        assert_eq!(agent.supported_session_name_flag(&command), Some("--name"));
-        std::fs::write(&response, "--other <value>\n").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), None);
-        std::fs::write(&response, "--name <name>\n").unwrap();
-        assert_eq!(agent.supported_session_name_flag(&command), Some("--name"));
-        assert_eq!(
-            std::fs::read_to_string(probes).unwrap(),
-            "failed-launch\nfresh-launch\nfresh-launch\nfresh-launch\n"
-        );
     }
+
     #[test]
     fn terminal_tool_for_acp_agent_maps_only_built_in_terminal_tools() {
         for (agent, tool) in [
@@ -2028,11 +2672,30 @@ mod tests {
 
     #[test]
     fn acp_transcript_cli_resumable_only_for_claude_pairings() {
-        assert!(acp_transcript_cli_resumable("claude", "claude"));
-        assert!(acp_transcript_cli_resumable("claude", "claude-code"));
-        assert!(!acp_transcript_cli_resumable("claude", "codex"));
-        assert!(!acp_transcript_cli_resumable("claude", "aoe-agent"));
-        assert!(!acp_transcript_cli_resumable("codex", "codex"));
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
+        let resumable = |execution, acp| acp_transcript_cli_resumable(&registry, execution, acp);
+        assert!(resumable("claude", "claude"));
+        assert!(resumable("claude", "claude-code"));
+        assert!(!resumable("claude", "codex"));
+        assert!(!resumable("claude", "aoe-agent"));
+        assert!(!resumable("codex", "codex"));
+    }
+
+    #[test]
+    fn generation_marker_selects_the_legacy_arm() {
+        assert_eq!(
+            agent_generation_from_help("--legacy-auto", "--legacy-auto"),
+            AgentGeneration::Legacy
+        );
+        assert_eq!(
+            agent_generation_from_help("--auto", "--legacy-auto"),
+            AgentGeneration::Current
+        );
+        assert_eq!(
+            agent_generation_from_help("", "--legacy-auto"),
+            AgentGeneration::Unknown
+        );
     }
 
     #[test]
@@ -2041,16 +2704,19 @@ mod tests {
             let declared = agent.yolo.as_ref().is_some_and(YoloMode::always_on);
             assert_eq!(is_always_yolo(agent.name), declared, "{}", agent.name);
         }
-        for name in ["pi", "settl", "prime-agent"] {
+        for name in ["pi", "prime-agent"] {
             assert!(is_always_yolo(name), "{name}");
         }
         assert!(!is_always_yolo("not-an-agent"));
-        // A mode spanning two generations is always on only when both are.
+        // A mode spanning two generations is always on when either arm is.
         static ON: YoloMode = YoloMode::AlwaysYolo;
         static FLAG: YoloMode = YoloMode::CliFlag("--yolo");
-        for (legacy, current, expected) in
-            [(&ON, &ON, true), (&ON, &FLAG, false), (&FLAG, &ON, false)]
-        {
+        for (legacy, current, expected) in [
+            (&ON, &ON, true),
+            (&ON, &FLAG, true),
+            (&FLAG, &ON, true),
+            (&FLAG, &FLAG, false),
+        ] {
             assert_eq!(
                 YoloMode::EitherGeneration { legacy, current }.always_on(),
                 expected
@@ -2099,7 +2765,10 @@ mod tests {
             if agent.oneshot_flag == Some("-p") && !matches!(name, "claude" | "prime-agent") {
                 assert!(agent.oneshot_flag_binds_prompt(), "{name}");
             }
-            assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
+            assert_eq!(
+                agent.oneshot_cheap_model(),
+                (name == "claude").then_some("haiku")
+            );
 
             let expected = match agent.name {
                 "claude" | "codex" => Some(HookIdentityField::SessionId),
@@ -2121,52 +2790,6 @@ mod tests {
                 assert!(fields.iter().all(|f| *f == expected), "{}", agent.name);
             }
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn a_slow_help_probe_holds_only_its_own_binary() {
-        let temp = tempfile::tempdir().unwrap();
-        let started = temp.path().join("claude-started");
-        let release = temp.path().join("claude-release");
-        let _path = crate::session::test_support::install_login_shell_path_command(
-            temp.path(),
-            "claude",
-            &format!(
-                "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nprintf '  --name <name>\\n'\n",
-                started.display(),
-                release.display()
-            ),
-        );
-        let pi = temp.path().join("bin/pi");
-        std::fs::write(&pi, "#!/bin/sh\nprintf '  --session-id <id>\\n'\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        forget_agent_help_for_test();
-
-        let claude_program = temp.path().join("bin/claude");
-        let claude = std::thread::spawn(move || {
-            agent_help_advertises(&ambient_help_command(&claude_program), "--name")
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !started.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "claude --help never ran"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            pi_help_advertises("--session-id"),
-            "pi answered while claude's probe was still running"
-        );
-        assert!(!release.exists() && !claude.is_finished());
-        std::fs::write(&release, "").unwrap();
-        assert!(claude.join().unwrap());
-        forget_agent_help_for_test();
     }
 
     /// The probe runs the absolute executable it is asked about. Run by bare name from its
@@ -2226,11 +2849,11 @@ mod tests {
         }
         std::fs::write(v2.join(".v2"), "").unwrap();
         forget_agent_help_for_test();
-        assert!(opencode_supports_standalone(&shim, &v2));
-        assert!(!opencode_supports_standalone(&shim, &v1));
+        assert!(opencode_supports_standalone(&shim, &v2, &[]));
+        assert!(!opencode_supports_standalone(&shim, &v1, &[]));
         // The shim now dispatches to 2.x here: a cached answer must not outlive that.
         std::fs::write(v1.join(".v2"), "").unwrap();
-        assert!(opencode_supports_standalone(&shim, &v1));
+        assert!(opencode_supports_standalone(&shim, &v1, &[]));
         forget_agent_help_for_test();
     }
 
@@ -2305,119 +2928,6 @@ mod tests {
         }
         forget_agent_help_for_test();
     }
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn explicit_help_cwd_preserves_shim_dispatch_and_literal_path() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().unwrap();
-        let legacy = root.path().join("legacy");
-        let current = root.path().join("current");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::create_dir_all(&current).unwrap();
-        std::fs::write(legacy.join(".use-legacy"), "").unwrap();
-        let log = root.path().join("probes");
-        let wrapper = root.path().join("opencode");
-        std::fs::write(&wrapper, r#"#!/bin/sh
-printf '%s|%s\n' "$PWD" "$PATH" >> "$PROBE_LOG"
-if [ -f .use-legacy ]; then printf '%s\n' '  --fork branch'; else printf '%s\n' '  --auto approvals'; fi
-"#).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        forget_agent_help_for_test();
-        let agent = get_agent("opencode").unwrap();
-        let command = |cwd: &std::path::Path| {
-            let mut command = std::process::Command::new(&wrapper);
-            command
-                .env_clear()
-                .env("PATH", ".")
-                .env("PROBE_LOG", &log)
-                .current_dir(cwd);
-            command
-        };
-        for (cwd, expected) in [
-            (legacy.as_path(), AgentGeneration::Legacy),
-            (current.as_path(), AgentGeneration::Current),
-        ] {
-            assert_eq!(agent_generation_for(agent, &command(cwd)), expected);
-        }
-        let expected_log = format!(
-            "{}|.\n{}|.\n",
-            std::fs::canonicalize(&legacy).unwrap().display(),
-            std::fs::canonicalize(&current).unwrap().display()
-        );
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), expected_log);
-
-        std::fs::remove_file(legacy.join(".use-legacy")).unwrap();
-        assert_eq!(
-            agent_generation_for(agent, &command(&legacy)),
-            AgentGeneration::Current,
-            "a new launch must observe a changed selector in the same cwd"
-        );
-        std::fs::write(legacy.join(".use-legacy"), "").unwrap();
-        assert_eq!(
-            agent_generation_for(agent, &command(&legacy)),
-            AgentGeneration::Legacy
-        );
-        let before_missing = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            agent_generation_for(agent, &command(&root.path().join("missing"))),
-            AgentGeneration::Unknown
-        );
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            before_missing,
-            "a missing explicit cwd must not fall back to a different directory"
-        );
-        forget_agent_help_for_test();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn failed_help_cools_down_only_the_exact_launch_context() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let temp = tempfile::tempdir().unwrap();
-        let program = temp.path().join("opencode");
-        let log = temp.path().join("probes");
-        std::fs::write(
-            &program,
-            r#"#!/bin/sh
-printf '%s:%s\n' "$AOE_SESSION_SOURCE" "$PROBE_MODE" >> "$PROBE_LOG"
-if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; else exit 1; fi
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let agent = get_agent("opencode").unwrap();
-        forget_agent_help_for_test();
-        for (source, mode, expected) in [
-            ("first", "fail", AgentGeneration::Unknown),
-            ("first", "fail", AgentGeneration::Unknown),
-            ("second", "legacy", AgentGeneration::Legacy),
-            ("first", "fail", AgentGeneration::Unknown),
-            ("first", "legacy", AgentGeneration::Legacy),
-            ("third", "fail", AgentGeneration::Unknown),
-            ("third", "fail", AgentGeneration::Unknown),
-        ] {
-            let mut command = std::process::Command::new(&program);
-            command
-                .env_clear()
-                .env("AOE_SESSION_SOURCE", source)
-                .env("PROBE_MODE", mode)
-                .env("PROBE_LOG", &log)
-                .current_dir(temp.path());
-            assert_eq!(
-                agent_generation_for(agent, &command),
-                expected,
-                "{source}:{mode}"
-            );
-        }
-        assert_eq!(
-            std::fs::read_to_string(log).unwrap(),
-            "first:fail\nsecond:legacy\nfirst:legacy\nthird:fail\n"
-        );
-        forget_agent_help_for_test();
-    }
 
     /// Replacing an executable or symlink invalidates its help.
     #[cfg(unix)]
@@ -2478,12 +2988,13 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
     }
 
     #[test]
-    fn help_cooldown_starts_after_the_answer_and_retries_with_the_longer_timeout() {
+    fn help_cooldown_starts_after_the_answer() {
         let help = "--fork fork session";
         let now = std::cell::Cell::new(std::time::Instant::now());
         let mut cache = ProgramHelpCache::default();
-        let mut timeouts = Vec::new();
         let cwd = std::env::temp_dir();
+        let mut slow = std::process::Command::new("opencode");
+        slow.env_clear().env("MODE", "slow").current_dir(&cwd);
         let mut failed = std::process::Command::new("opencode");
         failed.env_clear().env("MODE", "failed").current_dir(&cwd);
         let mut healthy = std::process::Command::new("opencode");
@@ -2503,9 +3014,15 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 )
             };
         }
+        let slow_answer_time = std::time::Duration::from_secs(6);
+        assert_eq!(
+            answer!(&slow, true, |timeout| (timeout >= slow_answer_time)
+                .then(|| help.to_owned())),
+            help,
+            "the first probe gave up before a slow binary answered"
+        );
         assert_eq!(
             answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
                 now.set(now.get() + timeout);
                 None
             }),
@@ -2513,25 +3030,28 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
         let failed_at = now.get();
         now.set(failed_at + HELP_RETRY_COOLDOWN - std::time::Duration::from_millis(1));
-        assert_eq!(
-            answer!(&healthy, false, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
-            }),
-            help
-        );
+        assert_eq!(answer!(&healthy, false, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("same-context cooldown")),
             ""
         );
         now.set(failed_at + HELP_RETRY_COOLDOWN);
+        let reprobes = std::cell::Cell::new(0);
         assert_eq!(
-            answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
+            answer!(&failed, true, |_| {
+                reprobes.set(reprobes.get() + 1);
+                None
             }),
-            help
+            ""
         );
+        assert_eq!(reprobes.get(), 1, "the cooldown ended without a new probe");
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2 - std::time::Duration::from_millis(1));
+        assert_eq!(
+            answer!(&failed, true, |_| unreachable!("renewed cooldown")),
+            ""
+        );
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2);
+        assert_eq!(answer!(&failed, true, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("positive flag cache")),
             help
@@ -2545,10 +3065,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         assert_eq!(
             answer!(&failed, false, |_| Some("--auto approvals".into())),
             "--auto approvals"
-        );
-        assert_eq!(
-            timeouts,
-            [HELP_PROBE_TIMEOUT, HELP_RETRY_TIMEOUT, HELP_RETRY_TIMEOUT]
         );
     }
 
@@ -2574,50 +3090,13 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 "--extension",
                 true,
             ),
+            ("  --name <title>\n", "--name", true),
+            ("  --top-n <N>\n", "-n", false),
+            ("  -n, --name <title>\n", "-n", true),
         ];
         for (help, flag, expected) in cases {
             assert_eq!(help_advertises_flag(help, flag), expected, "{help:?}");
         }
-    }
-
-    #[test]
-    fn lifecycle_notice_label_and_wire_shape() {
-        assert!(native_agents().all(|a| a.lifecycle.is_active() == (a.name != "gemini")));
-        let claude = get_agent("claude").unwrap();
-        assert_eq!(claude.lifecycle_label(), None);
-        assert_eq!(claude.lifecycle_notice(), None);
-
-        let gemini = get_agent("gemini").unwrap();
-        assert_eq!(gemini.lifecycle_label(), Some("deprecated"));
-        assert_eq!(
-            gemini.lifecycle_notice().as_deref(),
-            Some(
-                "deprecated since 2026-06-18: consumer accounts cut off by Google; \
-                 enterprise/API-key remain valid; consider switching to antigravity"
-            )
-        );
-        let no_replacement = AgentLifecycle::Deprecated {
-            since: "2026-01-01",
-            note: "upstream shut down",
-            replacement: None,
-        };
-        assert_eq!(
-            no_replacement.notice().as_deref(),
-            Some("deprecated since 2026-01-01: upstream shut down")
-        );
-
-        assert_eq!(
-            serde_json::to_string(&AgentLifecycle::Active).unwrap(),
-            r#"{"state":"active"}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&gemini.lifecycle).unwrap(),
-            concat!(
-                r#"{"state":"deprecated","since":"2026-06-18","#,
-                r#""note":"consumer accounts cut off by Google; enterprise/API-key remain valid","#,
-                r#""replacement":"antigravity"}"#
-            )
-        );
     }
 
     fn config_with_status(
@@ -2697,11 +3176,12 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
 
         // Identity hooks are mandatory for a resume-capable agent, so turning
-        // status hooks off must not stop the install.
+        // agent hooks off must not stop the install.
         assert!(hook_install_required(codex, false));
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_resolve_tool_name() {
         let cases = [
             ("claude", Some("claude")),
@@ -2709,7 +3189,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("mistral-vibe", Some("vibe")),
             ("github-copilot", Some("copilot")),
             ("factory-droid", Some("droid")),
-            ("catan", Some("settl")),
             ("kiro-cli", Some("kiro")),
             ("agy", Some("antigravity")),
             ("kimi-code", Some("kimi")),
@@ -2718,36 +3197,116 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             // Longest token wins: prime-agent contains cursor's "agent" alias.
             ("prime-agent --mode acp", Some("prime-agent")),
             ("unknown-tool", None),
+            // The program wins over an agent named in its path or arguments.
+            ("omp --model anthropic/claude-sonnet-4-6", Some("omp")),
+            ("/opt/claude/bin/omp", Some("omp")),
+            ("HOME='/srv/my claude' omp", Some("omp")),
+            ("PROJECT_ROOT=/tmp/.. omp --model claude", Some("omp")),
+            ("/opt/a=b/omp --model claude", Some("omp")),
+            (
+                "claude --append-system-prompt 'use opencode'",
+                Some("claude"),
+            ),
+            // Any other program falls back to the whole command.
+            ("claude-wrapper --mode agent", Some("claude")),
+            ("env -u claude opencode", Some("opencode")),
+            ("npx -y @openai/codex", Some("codex")),
+            ("cd /tmp && claude", Some("claude")),
+            // A program naming no agent leaves the first later word naming one to decide.
+            ("env FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("cursor-agent --model claude-sonnet-4-6", Some("cursor")),
+            // A program containing an agent name keeps the search.
+            ("claude-wrapper omp", Some("claude")),
+            ("env -- omp --model claude", Some("omp")),
+            // The last command of a list decides, not a directory named like an agent.
+            ("cd /tmp/claude && opencode", Some("opencode")),
+            ("source ~/.env && omp --model claude", Some("omp")),
+            // A quoted or escaped operator is an argument, not a list boundary.
+            ("claude --append-system-prompt '|' opencode", Some("claude")),
+            (r"claude --append-system-prompt \| opencode", Some("claude")),
+            ("claude # note ; opencode", Some("claude")),
+            (r"claude a\ #b ; opencode", Some("opencode")),
+            ("claude $(x; opencode)", Some("claude")),
+            ("claude `echo; opencode`", Some("claude")),
+            (
+                "opencode --prompt ${PROMPT:-hello(}; claude",
+                Some("claude"),
+            ),
+            ("claude $(echo $((1)); opencode --version)", Some("claude")),
+            ("claude $(a=(x); opencode --version)", Some("claude")),
+            (
+                "claude --append-system-prompt ${PROMPT:-hello(foo|opencode|bar)}",
+                Some("claude"),
+            ),
+            ("claude @(foo|opencode|bar)", Some("claude")),
+            ("claude ${X:-a;b}", Some("claude")),
+            ("claude $(echo ${X:-)}; opencode)", Some("claude")),
+            ("claude 2>\\\n&1 opencode", Some("claude")),
+            ("claude path\u{00a0}#name ; opencode", Some("opencode")),
+            ("claude # note\ntrue && opencode", Some("opencode")),
+            ("claude # note\nopencode && codex", Some("codex")),
+            ("claude 2>&1 opencode", Some("claude")),
+            ("claude &>log opencode", Some("claude")),
+            ("claude >|f opencode", Some("claude")),
+            // An unquoted operator splits also when glued to a word.
+            ("opencode; claude", Some("claude")),
+            ("opencode ;claude", Some("claude")),
+            ("opencode;claude", Some("claude")),
+            ("claude;opencode", Some("opencode")),
+            ("a;claude", Some("claude")),
+            ("a&&claude", Some("claude")),
+            ("cd dir&&claude", Some("claude")),
+            ("cd /tmp/opencode;claude", Some("claude")),
+            ("opencode&&claude", Some("claude")),
+            ("opencode|claude", Some("claude")),
+            ("opencode 2>&1|claude", Some("claude")),
+            ("opencode ';'claude", Some("opencode")),
+            // A group is one command whose program is `(cd`, so the search finds its one agent.
+            ("(cd x; opencode)", Some("opencode")),
+            // An agent named after an option may be its value, so the search decides.
+            ("caffeinate -i opencode ~/src/codex", Some("opencode")),
+            // An assignment's value is never the program.
+            ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
+            // The tokens are shell_words' words, cut further only beside an operator.
+            match (command_tokens(cmd), shell_words::split(cmd).ok()) {
+                (None, None) => {}
+                (Some(tokens), Some(words)) => {
+                    let mut tokens = tokens.iter();
+                    for word in words {
+                        let mut parts: Vec<&Token> = tokens.next().into_iter().collect();
+                        while parts.iter().map(|t| t.text.len()).sum::<usize>() < word.len() {
+                            let Some(token) = tokens.next() else { break };
+                            parts.push(token);
+                        }
+                        let joined: String = parts.iter().map(|t| t.text.as_str()).collect();
+                        let cut_at_operator =
+                            parts.windows(2).all(|pair| pair.iter().any(|t| t.operator));
+                        assert!(
+                            joined == word && cut_at_operator,
+                            "words differ from shell_words for {cmd:?} at {word:?}"
+                        );
+                    }
+                    assert!(tokens.next().is_none(), "extra tokens for {cmd:?}");
+                }
+                (tokens, words) => panic!("{cmd:?}: {tokens:?} against {words:?}"),
+            }
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
     }
 
     #[test]
-    fn fake_agent_exists_only_in_e2e_builds_and_is_last() {
-        assert_eq!(
-            get_agent("fake-agent").is_some(),
-            cfg!(feature = "e2e-tests")
-        );
-        if cfg!(feature = "e2e-tests") {
-            assert_eq!(AGENTS.last().map(|a| a.name), Some("fake-agent"));
-        }
-    }
-
-    #[test]
     #[serial_test::serial]
-    fn native_agents_keep_claude_first_and_the_bundled_fallbacks_around_the_table() {
-        let names: Vec<_> = native_agents().map(|agent| agent.name).collect();
-        assert_eq!(names.first(), Some(&"claude"));
-        assert_eq!(names.last(), Some(&"omp"));
-        assert_eq!(names.len(), AGENTS.len() + 2);
-        assert_eq!(names.iter().filter(|name| **name == "claude").count(), 1);
-        assert!(AGENTS.iter().all(|agent| agent.name != "claude"));
-        assert_eq!(
-            AGENTS.iter().map(|agent| agent.name).collect::<Vec<_>>(),
-            names[1..names.len() - 1]
-        );
+    fn an_agent_a_plugin_took_over_is_not_replaced_by_one_in_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_omp_takeover("omp-next");
+        assert_eq!(resolve_tool_name("omp --model claude"), None);
+        assert_eq!(resolve_tool_name("env FOO=1 omp --model claude"), None);
     }
 
     #[test]

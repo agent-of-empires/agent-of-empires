@@ -63,12 +63,12 @@ struct ChildRole {
 /// Written only by the actual native parent while it still owns the unreaped Child.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeSpawnProof {
-    pub(crate) session_id: String,
-    pub(crate) producer: uuid::Uuid,
-    pub(crate) runner: crate::acp::runner_lifecycle::RunnerIdentity,
-    pub(crate) pid: u32,
-    pub(crate) birth: crate::process::ProcessBirthIdentity,
+pub struct NativeSpawnProof {
+    pub session_id: String,
+    pub producer: uuid::Uuid,
+    pub runner: crate::acp::runner_lifecycle::RunnerIdentity,
+    pub pid: u32,
+    pub birth: crate::process::ProcessBirthIdentity,
 }
 
 pub(crate) fn observe_native_spawn(
@@ -106,7 +106,7 @@ pub(crate) fn observe_native_spawn(
 
 /// Launch the selected libtest directly so it owns the spawned PID from exec.
 #[derive(Clone)]
-pub(crate) struct ManagedRunnerCommand {
+pub struct ManagedRunnerCommand {
     executable: PathBuf,
     test_name: String,
     argv: PathBuf,
@@ -114,14 +114,11 @@ pub(crate) struct ManagedRunnerCommand {
 }
 
 impl ManagedRunnerCommand {
-    pub(crate) fn executable(&self) -> &Path {
+    pub fn executable(&self) -> &Path {
         &self.executable
     }
 
-    pub(crate) fn command<'a>(
-        &self,
-        args: impl IntoIterator<Item = &'a OsStr>,
-    ) -> io::Result<Command> {
+    pub fn command<'a>(&self, args: impl IntoIterator<Item = &'a OsStr>) -> io::Result<Command> {
         let mut argv = BufWriter::new(std::fs::File::create(&self.argv)?);
         for arg in args {
             argv.write_all(arg.as_bytes())?;
@@ -138,13 +135,13 @@ impl ManagedRunnerCommand {
 }
 
 #[derive(Clone)]
-pub(crate) struct RunnerInspection {
+pub struct RunnerInspection {
     socket: PathBuf,
     native_birth: PathBuf,
 }
 
 impl RunnerInspection {
-    pub(crate) fn prepare(directory: &Path, test_name: &str) -> (ManagedRunnerCommand, Self) {
+    pub fn prepare(directory: &Path, test_name: &str) -> (ManagedRunnerCommand, Self) {
         let role = ChildRole {
             test_name: test_name.into(),
             argv: directory.join("runner-argv"),
@@ -177,7 +174,7 @@ impl RunnerInspection {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    pub(crate) fn native_spawn_proof(
+    pub fn native_spawn_proof(
         &self,
         lease: &crate::acp::runner_lifecycle::Lease,
     ) -> anyhow::Result<Option<NativeSpawnProof>> {
@@ -195,7 +192,7 @@ impl RunnerInspection {
     }
 
     /// The caller still owns this unreaped child, including on failed startup.
-    pub(crate) fn native_spawn_proof_for_child(
+    pub fn native_spawn_proof_for_child(
         &self,
         child: &std::process::Child,
         session_id: &str,
@@ -219,7 +216,7 @@ impl RunnerInspection {
         Ok(Some(proof))
     }
 
-    pub(crate) async fn query(&self, command: &str) -> serde_json::Value {
+    pub async fn query(&self, command: &str) -> serde_json::Value {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut stream = loop {
                 match tokio::net::UnixStream::connect(&self.socket).await {
@@ -259,76 +256,6 @@ impl RunnerInspection {
     }
 }
 
-async fn observe_pending_original(shared: &RunnerShared) -> serde_json::Value {
-    use crate::acp::establishment::NativeRequestScope;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let snapshot = {
-                let handshake = shared.handshake.lock().await;
-                let cache = handshake
-                    .session
-                    .as_ref()
-                    .expect("actual original native cache");
-                assert!(cache.result.is_none() && !cache.collector_finished);
-                let native = shared.native_channel.lock().unwrap();
-                assert!(native.loss.is_none());
-                assert!(native
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|receipt| Arc::ptr_eq(receipt, &cache.receipt)));
-                let mut originals = native.calls.iter().filter(|(_, call)| {
-                    let super::NativeReplyTarget::Handshake(_) = &call.target else {
-                        return false;
-                    };
-                    let NativeRequestScope::Original {
-                        attempt,
-                        owner,
-                        store,
-                        ..
-                    } = &call.scope
-                    else {
-                        return false;
-                    };
-                    attempt.as_ref() == cache.receipt.attempt.as_ref()
-                        && *owner == cache.receipt.owner
-                        && cache.receipt.same_store(store.as_deref())
-                });
-                let (request_id, call) = originals
-                    .next()
-                    .expect("actual original establishment waiter");
-                assert!(
-                    originals.next().is_none(),
-                    "one original establishment waiter"
-                );
-                if matches!(call.write, super::NativeWriteProgress::Complete) {
-                    let super::NativeReplyTarget::Handshake(sender) = &call.target else {
-                        unreachable!()
-                    };
-                    assert!(
-                        !sender.is_closed(),
-                        "original collector still owns its receiver"
-                    );
-                    assert!(call
-                        .receipt
-                        .as_ref()
-                        .is_some_and(|receipt| Arc::ptr_eq(receipt, &cache.receipt)));
-                    Some(serde_json::json!({
-                        "request_id":request_id, "scope":&call.scope, "receipt":&cache.receipt,
-                    }))
-                } else {
-                    None
-                }
-            };
-            if let Some(snapshot) = snapshot {
-                return snapshot;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("actual original Native write completes before inspection")
-}
-
 async fn outbound_observation(shared: &RunnerShared) -> serde_json::Value {
     use sha2::{Digest, Sha256};
     let channel = shared.control.lock().await;
@@ -355,7 +282,7 @@ async fn outbound_observation(shared: &RunnerShared) -> serde_json::Value {
 
 /// Called only at the beginning of the same actual test selected by `--exact`.
 /// The production detached-spawn path owns/reaps this child through its real lease.
-pub(crate) async fn child_if_requested(test_name: &str) -> bool {
+pub async fn child_if_requested(test_name: &str) -> bool {
     use clap::Parser;
     let Some(manifest) = std::env::var_os(CHILD_ROLE) else {
         return false;
@@ -466,7 +393,6 @@ pub(crate) async fn child_if_requested(test_name: &str) -> bool {
                     *probe = Some(ProducerProbe::default());
                     serde_json::json!({"observing": true})
                 }
-                "pending-original" => observe_pending_original(&shared).await,
                 "outbound-observation" => outbound_observation(&shared).await,
                 "producer-snapshot" => {
                     let events = shared

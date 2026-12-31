@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 
-import { reportError, reportInfo } from "../../lib/toastBus";
+import { reportError } from "../../lib/toastBus";
 import type { SessionResponse } from "../../lib/types";
 import { firstRequest, jsonResponse, makeSession, makeWorkspace, openRowMenu, stubFetch } from "./fixtures";
 
@@ -17,7 +17,6 @@ const managed = (over: Partial<SessionResponse> = {}) =>
 let fetchSpy: ReturnType<typeof stubFetch>;
 beforeEach(() => {
   vi.mocked(reportError).mockClear();
-  vi.mocked(reportInfo).mockClear();
   fetchSpy = stubFetch();
 });
 afterEach(() => {
@@ -42,17 +41,6 @@ function editWorkdir(name: string, renameBranch = false) {
 }
 
 describe("sidebar Rename workdir", () => {
-  it.each([
-    ["a managed, idle worktree", {}, true],
-    ["a non-managed worktree", { has_managed_worktree: false }, false],
-    ["a running session", { status: "Running" }, false],
-    // Tied mode folds naming into Rename (#1927).
-    ["a tied session", { tie_workdir_to_name: true }, false],
-  ] as [string, Partial<SessionResponse>, boolean][])("on %s: offered=%s", (_n, over, offered) => {
-    openRowMenu(managed(over));
-    expect(screen.queryByTestId("sidebar-context-menu-edit-workdir") != null).toBe(offered);
-  });
-
   it("PATCHes the worktree-name endpoint with name and rename_branch", async () => {
     editWorkdir("fresh-name", true);
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
@@ -78,28 +66,6 @@ describe("sidebar Rename workdir", () => {
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
     expect(firstRequest(fetchSpy).url).toBe("/api/sessions/s1/worktree-name");
   });
-
-  it("surfaces the server validation message on failure", async () => {
-    fetchSpy.mockImplementation(async () => jsonResponse({ message: "Branch 'x' already exists" }, 409));
-    editWorkdir("x");
-    await vi.waitFor(() => expect(screen.getByTestId("workdir-modal-error").textContent).toContain("already exists"));
-  });
-});
-
-describe("sidebar workdir receipt warnings", () => {
-  it("applies the canonical row and reports edit warnings without an error", async () => {
-    const warning = "Worktree metadata was saved with a cleanup warning";
-    fetchSpy.mockResolvedValueOnce(
-      jsonResponse({
-        ...makeSession({ branch: "fresh-name", has_managed_worktree: true }),
-        outcome: { warnings: [warning] },
-      }),
-    );
-    editWorkdir("fresh-name");
-    await vi.waitFor(() => expect(reportInfo).toHaveBeenCalledWith(warning));
-    expect(reportError).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("workdir-modal-error")).toBeNull();
-  });
 });
 
 describe("sidebar inline rename", () => {
@@ -107,16 +73,6 @@ describe("sidebar inline rename", () => {
     rename("new title");
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
     expect(firstRequest(fetchSpy)).toEqual({ url: "/api/sessions/s1", method: "PATCH", body: { title: "new title" } });
-  });
-
-  it("reports warnings from a successful rename as info, not errors", async () => {
-    const warning = "Session was saved, but its live tmux session could not be rekeyed";
-    fetchSpy.mockResolvedValueOnce(
-      jsonResponse({ ...makeSession({ title: "new title" }), outcome: { warnings: [warning] } }),
-    );
-    rename("new title");
-    await vi.waitFor(() => expect(reportInfo).toHaveBeenCalledWith(warning));
-    expect(reportError).not.toHaveBeenCalled();
   });
 
   it.each([

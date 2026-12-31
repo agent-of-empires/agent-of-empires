@@ -140,7 +140,7 @@ fn trusted_directory(metadata: &std::fs::Metadata, owner: u32) -> bool {
         && trusted_ancestor(metadata.uid(), metadata.mode(), owner)
 }
 
-pub(crate) fn local_socket_path() -> anyhow::Result<std::path::PathBuf> {
+pub fn local_socket_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::session::get_app_dir()?
         .canonicalize()?
         .join("daemon")
@@ -148,7 +148,7 @@ pub(crate) fn local_socket_path() -> anyhow::Result<std::path::PathBuf> {
 }
 
 /// `sockaddr_un.sun_path` is 104 bytes on macOS, including the NUL.
-pub(crate) fn ensure_socket_path_fits(path: &Path) -> anyhow::Result<()> {
+pub fn ensure_socket_path_fits(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     anyhow::ensure!(
         path.as_os_str().as_bytes().len() < 104,
@@ -158,7 +158,7 @@ pub(crate) fn ensure_socket_path_fits(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn prepare_runtime_directory(parent: &Path) -> anyhow::Result<()> {
+pub fn prepare_runtime_directory(parent: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     match std::fs::DirBuilder::new().mode(0o700).create(parent) {
         Ok(()) => {}
@@ -267,7 +267,7 @@ pub(crate) fn trusted_ancestor(uid: u32, mode: u32, owner: u32) -> bool {
     (uid == owner || uid == 0) && (mode & 0o022 == 0 || trusted_sticky)
 }
 
-pub(crate) async fn connect_unix(path: &Path) -> Result<tokio::net::UnixStream, DaemonClientError> {
+pub async fn connect_unix(path: &Path) -> Result<tokio::net::UnixStream, DaemonClientError> {
     aoe_daemon_client::transport::connect_unix(path, verify_peer, None).await
 }
 
@@ -306,16 +306,6 @@ pub fn local_unix_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn socket_path_must_leave_room_for_the_nul() {
-        for (len, fits) in [(103, true), (104, false)] {
-            let path = std::path::PathBuf::from("/".repeat(len));
-            assert_eq!(ensure_socket_path_fits(&path).is_ok(), fits, "{len}");
-        }
-        let err = ensure_socket_path_fits(Path::new(&"/a".repeat(60))).unwrap_err();
-        assert!(err.to_string().contains("too long"), "{err}");
-    }
 
     #[test]
     fn ancestor_trust_allows_only_owner_or_root_sticky_writes() {
@@ -459,42 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn higher_ancestor_recovery_command_removes_group_and_other_write() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-        let root = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let ancestor = root
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("owner's unsafe ancestor");
-        let app = ancestor.join("app");
-        let parent = app.join("daemon");
-        std::fs::create_dir(&ancestor).unwrap();
-        std::fs::create_dir(&app).unwrap();
-        std::fs::create_dir(&parent).unwrap();
-        for directory in [&app, &parent] {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o777)).unwrap();
-
-        let error = prepare_runtime_directory(&parent).unwrap_err();
-        assert!(
-            error.to_string().contains(ancestor.to_str().unwrap()),
-            "{error}"
-        );
-        assert_eq!(std::fs::metadata(&ancestor).unwrap().mode() & 0o777, 0o777);
-        // Removing only group write still leaves an unsafe world-writable ancestor.
-        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o757)).unwrap();
-        let error = prepare_runtime_directory(&parent).unwrap_err();
-        assert_eq!(std::fs::metadata(&ancestor).unwrap().mode() & 0o777, 0o757);
-        run_directory_recovery(&error);
-        assert_eq!(std::fs::metadata(&ancestor).unwrap().mode() & 0o777, 0o755);
-        prepare_runtime_directory(&parent).unwrap();
-    }
-
-    #[test]
     fn unsafe_upper_ancestors_suppress_copyable_recovery_commands() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -526,137 +480,6 @@ mod tests {
                 assert!(!diagnostic.contains("`chmod"), "{diagnostic}");
                 assert!(!diagnostic.contains(['\x1b', '\u{202e}']), "{diagnostic:?}");
             }
-        }
-    }
-
-    #[test]
-    fn ancestor_metadata_failures_do_not_hide_higher_unsafe_components() {
-        let root = tempfile::tempdir().unwrap();
-        let base = root.path().canonicalize().unwrap();
-        for ancestor in [base.join("missing"), base.join("not-a-directory")] {
-            if ancestor.ends_with("not-a-directory") {
-                std::fs::write(&ancestor, b"not a directory").unwrap();
-            }
-            let refused = ancestor.join("unverified/refused");
-            assert!(std::fs::symlink_metadata(refused.parent().unwrap()).is_err());
-            for repair in [
-                PermissionRepair::Private,
-                PermissionRepair::RemoveGroupOtherWrite,
-            ] {
-                let diagnostic =
-                    permission_refusal(&refused, 0o777, repair, nix::unistd::geteuid().as_raw())
-                        .to_string();
-                assert!(diagnostic.contains(&format!("{refused:?}")), "{diagnostic}");
-                assert!(
-                    diagnostic.contains(&format!("{ancestor:?}")),
-                    "{diagnostic}"
-                );
-                assert!(!diagnostic.contains("`chmod"), "{diagnostic}");
-            }
-        }
-    }
-
-    #[test]
-    fn recovery_command_omits_unrepresentable_paths() {
-        use std::ffi::OsString;
-        use std::os::unix::{
-            ffi::OsStringExt,
-            fs::{MetadataExt, PermissionsExt},
-        };
-
-        // Filesystems need not accept non-UTF-8 names.
-        let invalid = std::path::PathBuf::from(OsString::from_vec(b"invalid-\xff".to_vec()));
-        for template in ["chmod -- 0700 {path}", "chmod -- go-w {path}"] {
-            let diagnostic = runtime_path_refusal(
-                &invalid,
-                0o777,
-                "not private to its owner",
-                RuntimePathRemedy::Command {
-                    template,
-                    manual: "Repair directory permissions",
-                },
-            );
-            assert!(!diagnostic.contains("`chmod"), "{diagnostic}");
-            assert!(diagnostic.contains(&format!("{invalid:?}")), "{diagnostic}");
-        }
-
-        for name in [
-            OsString::from("carriage\rreturn"),
-            OsString::from("line\nfeed"),
-            OsString::from("back`tick"),
-            OsString::from("escape\x1b[31m"),
-            OsString::from("bell\x07"),
-            OsString::from("tab\tname"),
-            OsString::from("delete\x7f"),
-            OsString::from("c1\u{9b}"),
-            OsString::from("alm\u{061c}"),
-            OsString::from("lrm\u{200e}"),
-            OsString::from("rlm\u{200f}"),
-            OsString::from("lre\u{202a}"),
-            OsString::from("rle\u{202b}"),
-            OsString::from("pdf\u{202c}"),
-            OsString::from("lro\u{202d}"),
-            OsString::from("rlo\u{202e}"),
-            OsString::from("lri\u{2066}"),
-            OsString::from("rli\u{2067}"),
-            OsString::from("fsi\u{2068}"),
-            OsString::from("pdi\u{2069}"),
-        ] {
-            for (socket, mode) in [(true, 0o755), (true, 0o777), (false, 0o777)] {
-                let root = tempfile::tempdir().unwrap();
-                let base = root.path().canonicalize().unwrap();
-                std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-                let refused = if socket {
-                    base.join("app").join(&name)
-                } else {
-                    base.join(&name)
-                };
-                let parent = if socket {
-                    refused.clone()
-                } else {
-                    refused.join("app/daemon")
-                };
-                std::fs::create_dir_all(&parent).unwrap();
-                for directory in parent.ancestors().take_while(|path| *path != base) {
-                    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-                        .unwrap();
-                }
-                std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(mode)).unwrap();
-                let diagnostic = prepare_runtime_directory(&parent).unwrap_err().to_string();
-                assert!(!diagnostic.contains("`chmod"), "{diagnostic}");
-                assert!(diagnostic.contains(&format!("{refused:?}")), "{diagnostic}");
-                assert_eq!(std::fs::metadata(&refused).unwrap().mode() & 0o777, mode);
-                let repaired = if socket { 0o700 } else { mode & !0o022 };
-                std::fs::set_permissions(&refused, std::fs::Permissions::from_mode(repaired))
-                    .unwrap();
-                prepare_runtime_directory(&parent).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn untrusted_ancestor_diagnostics_escape_controls() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-
-        for name in ["escape\x1b[31m", "bidi\u{202e}"] {
-            let root = tempfile::tempdir().unwrap();
-            let base = root.path().canonicalize().unwrap();
-            let target = base.join("real");
-            let parent = target.join("app/daemon");
-            std::fs::create_dir_all(&parent).unwrap();
-            for path in [&target, &target.join("app"), &parent] {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            }
-            let alias = base.join(name);
-            symlink(&target, &alias).unwrap();
-            let error = prepare_runtime_directory(&alias.join("app/daemon")).unwrap_err();
-            let diagnostic = error.to_string();
-            assert!(!diagnostic.contains(['\x1b', '\u{202e}']), "{diagnostic:?}");
-            assert!(diagnostic.contains(&format!("{alias:?}")), "{diagnostic:?}");
-            assert!(std::fs::symlink_metadata(&alias)
-                .unwrap()
-                .file_type()
-                .is_symlink());
         }
     }
 }

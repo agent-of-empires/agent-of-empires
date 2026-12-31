@@ -16,13 +16,13 @@ use tokio::sync::{oneshot, Mutex};
 /// view's server-generated nonce. One map carries both permission
 /// approvals and form elicitations; nonces are unique across both, and
 /// the resolver variant records which kind of request is parked.
-pub(crate) struct PendingResponder {
+pub struct PendingResponder {
     pub(super) resolver: PendingResolver,
-    pub(crate) publication: Option<Arc<PendingRequestPublication>>,
+    pub publication: Option<Arc<PendingRequestPublication>>,
 }
 
 impl PendingResponder {
-    pub(crate) fn is_live(&self) -> bool {
+    pub fn is_live(&self) -> bool {
         match &self.resolver {
             PendingResolver::Approval(resolver) => !resolver.is_closed(),
             PendingResolver::Elicitation { resolver, .. } => !resolver.is_closed(),
@@ -48,7 +48,7 @@ pub(super) enum PendingResolver {
 
 /// Message sent over the resolver oneshot to unblock the parked
 /// `on_receive_request` callback.
-pub(crate) enum ApprovalResolutionMessage {
+pub enum ApprovalResolutionMessage {
     Decision {
         decision: ApprovalDecision,
         /// An `option_id` the client picked off the agent's own labels,
@@ -68,13 +68,13 @@ pub(super) struct ElicitationResolutionMessage {
     pub(super) answers: Vec<ElicitationAnswer>,
 }
 
-pub(crate) type PendingResponders = Arc<Mutex<HashMap<Nonce, PendingResponder>>>;
-pub(crate) type WeakPendingResponders = Weak<Mutex<HashMap<Nonce, PendingResponder>>>;
+pub type PendingResponders = Arc<Mutex<HashMap<Nonce, PendingResponder>>>;
+pub type WeakPendingResponders = Weak<Mutex<HashMap<Nonce, PendingResponder>>>;
 
 /// One real callback's display payload and immutable decision custody.
 /// Only the actual journal writer may give this request a publication seq.
 #[derive(Debug)]
-pub(crate) struct PendingRequestPublication {
+pub struct PendingRequestPublication {
     event: Arc<crate::acp::state::Event>,
     callback: Arc<super::session_identity::CapturedCallback>,
     connection: Weak<super::connection::ConnectionState>,
@@ -98,18 +98,18 @@ impl PendingRequestPublication {
         }
     }
 
-    pub(crate) fn event(&self) -> &Arc<crate::acp::state::Event> {
+    pub fn event(&self) -> &Arc<crate::acp::state::Event> {
         &self.event
     }
 
-    pub(crate) fn is_original(&self) -> bool {
+    pub fn is_original(&self) -> bool {
         self.callback
             .context
             .as_ref()
             .is_some_and(|context| context.is_original_decision())
     }
 
-    pub(crate) fn metadata(&self) -> crate::acp::event_sender::EventMetadata {
+    pub fn metadata(&self) -> crate::acp::event_sender::EventMetadata {
         let mut metadata = crate::acp::event_sender::EventMetadata::history();
         if let Some(context) = &self.callback.context {
             metadata.native_origin = context.origin();
@@ -120,7 +120,7 @@ impl PendingRequestPublication {
         metadata
     }
 
-    pub(crate) fn try_publication_guard(
+    pub fn try_publication_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -129,7 +129,7 @@ impl PendingRequestPublication {
         self.guard(true)
     }
 
-    pub(crate) fn publication_guard(
+    pub fn publication_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -199,17 +199,17 @@ impl PendingRequestPublication {
             .context
             .as_ref()
             .ok_or(super::AcpError::UnknownNonce)?;
-        let guard = if nonblocking {
-            context.try_decision_guard()
+        let guard = if self.published_at(u64::MAX) {
+            context.decision_guard(nonblocking)
         } else {
-            context.decision_guard(false)
+            context.decision_publication_guard(nonblocking)
         }?;
         anyhow::ensure!(self.callback.is_live(), super::AcpError::UnknownNonce);
         connection.admit(|| ())?;
         Ok(guard)
     }
 
-    pub(crate) fn mark_published(&self, seq: u64) {
+    pub fn mark_published(&self, seq: u64) {
         if seq != 0 {
             let _ = self
                 .seq
@@ -217,14 +217,14 @@ impl PendingRequestPublication {
         }
     }
 
-    pub(crate) fn published_at(&self, frontier: u64) -> bool {
+    pub fn published_at(&self, frontier: u64) -> bool {
         let seq = self.seq.load(Ordering::Acquire);
         seq != 0 && seq <= frontier
     }
 
     /// Release only this callback when its request never reached the journal.
     /// A replacement or already-published responder keeps its decision custody.
-    pub(crate) async fn abandon_unpublished(self: &Arc<Self>) {
+    pub async fn abandon_unpublished(self: &Arc<Self>) {
         let nonce = match self.event.as_ref() {
             crate::acp::state::Event::ApprovalRequested { approval } => &approval.nonce,
             crate::acp::state::Event::ElicitationRequested { elicitation } => &elicitation.nonce,
@@ -251,7 +251,7 @@ impl PendingRequestPublication {
         drop(removed);
     }
 
-    pub(crate) fn responders(&self) -> WeakPendingResponders {
+    pub fn responders(&self) -> WeakPendingResponders {
         self.responders.clone()
     }
 }
@@ -264,7 +264,7 @@ fn decision_refusal(error: anyhow::Error) -> super::AcpError {
     }
 }
 
-pub(crate) async fn resolve_approval(
+pub async fn resolve_approval(
     pending: &PendingResponders,
     nonce: &Nonce,
     message: ApprovalResolutionMessage,
@@ -322,7 +322,7 @@ pub(crate) async fn resolve_approval(
         .map_err(|_| super::AcpError::AgentExited)
 }
 
-pub(crate) async fn resolve_elicitation(
+pub async fn resolve_elicitation(
     pending: &PendingResponders,
     nonce: &Nonce,
     resolution: ElicitationResolution,
@@ -338,7 +338,9 @@ pub(crate) async fn resolve_elicitation(
     let outcome = resolution.outcome();
     let answers = match &resolution {
         ElicitationResolution::Accept { answers } => summarize_answers(elicitation, answers),
-        ElicitationResolution::Decline | ElicitationResolution::Cancel => Vec::new(),
+        ElicitationResolution::Open
+        | ElicitationResolution::Decline
+        | ElicitationResolution::Cancel => Vec::new(),
     };
     let response = build_response(elicitation, resolution)
         .map_err(|error| super::AcpError::InvalidAnswer(error.to_string()))?;

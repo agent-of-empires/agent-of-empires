@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -204,10 +205,12 @@ setInterval(() => {
       await expect
         .poll(() => existsSync(join(root, "runner-ready")), { timeout: 10_000, message: "fake runner renamed itself" })
         .toBe(true);
+      // Renamed into place so the runner never reads, and later resaves, a half-written record.
       writeFileSync(
-        recordPath,
+        `${recordPath}.tmp`,
         JSON.stringify({ pid: runnerPid, session_id: sessionId, socket_path: socketPath, generation: 7 }),
       );
+      renameSync(`${recordPath}.tmp`, recordPath);
       // The resave only happens if the runner read the record before teardown revokes it.
       await expect
         .poll(() => existsSync(join(root, "runner-record-loaded")), {

@@ -9,13 +9,15 @@ import { hasPendingTrash, trashRecoveryTarget } from "../../lib/trashActions";
 import type { TrashRecoveryTarget } from "../../lib/trashActions";
 import { MENU } from "../../lib/surfaces";
 import { ContextMenu, MenuItem } from "../ContextMenu";
+import { CornerCount } from "../CornerCount";
 import { EmptyTrashConfirm } from "../EmptyTrashConfirm";
 import { useContextMenu } from "../useContextMenu";
 import { useOutsideDismiss } from "../useOutsideDismiss";
+import { nearest, refocusWhenRemoved } from "./keyboardNav";
 import type { RowActivate } from "./types";
 
 const ACTION =
-  "inline-flex h-7 items-center rounded-md border px-2.5 text-[12px] font-medium cursor-pointer transition-colors";
+  "inline-flex h-7 items-center rounded-md border px-2.5 text-[12px] md:text-meta font-medium cursor-pointer transition-colors";
 const DANGER = `${ACTION} gap-1.5 border-status-error/30 bg-status-error/10 text-status-error/85 hover:border-status-error/50 hover:bg-status-error/15 hover:text-status-error`;
 
 /** Footer Trash control; kept outside the filtered list so recovery stays reachable while a filter hides every row. */
@@ -67,11 +69,13 @@ export function TrashMenu({
     y: number;
     ws: Workspace;
     epoch: string | null;
+    row: HTMLElement;
   }>();
+  const menuOpenerRef = useRef<HTMLElement | null>(null);
 
   // The Empty Trash confirm portals outside both refs and owns dismissal while it is up; the
   // row menu also portals, so it counts as inside.
-  useOutsideDismiss(open && !confirmEmpty, [ref, panelRef, menuRef], () => setOpen(false));
+  useOutsideDismiss(open && !confirmEmpty, [ref, panelRef, menuRef], () => setOpen(false), true);
 
   const sessionIds = (ws: Workspace) => ws.sessions.map((s) => s.id);
   const openWorkspace = (ws: Workspace) => {
@@ -82,6 +86,15 @@ export function TrashMenu({
   const restoreWorkspace = (ws: Workspace) => {
     const ids = sessionIds(ws);
     if (ids.length > 0) onRestore(ids);
+  };
+  /** Restore takes its row away: focus goes to the next row's Restore, else Trash, else the list. */
+  const restoreFrom = (ws: Workspace, button: HTMLElement) => {
+    restoreWorkspace(ws);
+    const sidebar = ref.current?.closest<HTMLElement>('[role="navigation"]');
+    const toggle = ref.current?.querySelector<HTMLElement>("button");
+    if (!sidebar || !toggle) return;
+    const restores = panelRef.current?.querySelectorAll<HTMLElement>('[data-testid="sidebar-trash-restore"]') ?? [];
+    refocusWhenRemoved(button, sidebar, [...nearest([...restores], button), toggle]);
   };
   const deleteWorkspace = (ws: Workspace) => {
     setOpen(false);
@@ -129,15 +142,7 @@ export function TrashMenu({
       >
         <span className="relative">
           <Trash2 className="h-4 w-4" />
-          {count > 0 && (
-            <span
-              data-testid="sidebar-trash-count"
-              aria-hidden="true"
-              className="pointer-events-none absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
-            >
-              {count > 99 ? "99+" : count}
-            </span>
-          )}
+          <CornerCount count={count} testId="sidebar-trash-count" />
         </span>
       </button>
       {open &&
@@ -157,11 +162,11 @@ export function TrashMenu({
                 <div className="flex items-center gap-2">
                   <Trash2 className="h-4 w-4 shrink-0 text-text-muted" />
                   <h2 className="text-sm font-semibold text-text-primary">Trash</h2>
-                  <span className="rounded-full bg-surface-900 px-2 py-0.5 text-[11px] font-mono tabular-nums text-text-dim leading-none">
+                  <span className="rounded-full bg-surface-900 px-2 py-0.5 text-[11px] md:text-meta font-mono tabular-nums text-text-dim leading-none">
                     {count}
                   </span>
                 </div>
-                <p className="mt-1 text-[12px] text-text-dim">Restore sessions, or delete them permanently.</p>
+                <p className="mt-1 text-meta text-text-secondary">Restore sessions, or delete them permanently.</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 {!readOnly && loaded && (
@@ -200,9 +205,14 @@ export function TrashMenu({
                       runtimeEpoch={runtimeEpoch}
                       onRetryTrash={onRetryTrash}
                       onOpen={() => openWorkspace(ws)}
-                      onRestore={() => restoreWorkspace(ws)}
+                      onRestore={(button) => restoreFrom(ws, button)}
                       onDelete={() => deleteWorkspace(ws)}
-                      onContextMenu={(x, y) => openMenu({ x, y, ws, epoch: runtimeEpoch })}
+                      onContextMenu={(x, y, row) => {
+                        // The row takes no focus itself: the button that had it, else the row's first.
+                        const focused = row.querySelector<HTMLElement>(":focus");
+                        menuOpenerRef.current = focused ?? row.querySelector("button");
+                        openMenu({ x, y, ws, epoch: runtimeEpoch, row });
+                      }}
                     />
                   ))}
               </div>
@@ -211,7 +221,13 @@ export function TrashMenu({
           document.body,
         )}
       {open && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-trash-context-menu">
+        <ContextMenu
+          menu={menu}
+          menuRef={menuRef}
+          testId="sidebar-trash-context-menu"
+          onClose={closeMenu}
+          returnFocusTo={menuOpenerRef}
+        >
           <MenuItem
             onClick={() => {
               closeMenu();
@@ -241,15 +257,19 @@ export function TrashMenu({
                   </Fragment>
                 ))}
                 {menuTargets.length === 0 && (
-                  <p className="px-3 py-2 text-[12px] text-text-dim">Recovery needs a current session identity.</p>
+                  <p className="px-3 py-2 text-meta text-text-secondary">Recovery needs a current session identity.</p>
                 )}
               </>
             ) : (
               <>
                 <MenuItem
                   onClick={() => {
+                    // The menu closes under the focus, so the row's own button takes it and passes it on.
+                    const button = menu.row.querySelector<HTMLElement>('[data-testid="sidebar-trash-restore"]');
                     closeMenu();
-                    restoreWorkspace(menu.ws);
+                    button?.focus({ preventScroll: true });
+                    if (button) restoreFrom(menu.ws, button);
+                    else restoreWorkspace(menu.ws);
                   }}
                   testId="sidebar-trash-context-menu-restore"
                   icon={<RotateCcw />}
@@ -303,9 +323,9 @@ function TrashRow({
   runtimeEpoch: string | null;
   onRetryTrash: (target: TrashRecoveryTarget) => Promise<void>;
   onOpen: () => void;
-  onRestore: () => void;
+  onRestore: (button: HTMLElement) => void;
   onDelete: () => void;
-  onContextMenu: (x: number, y: number) => void;
+  onContextMenu: (x: number, y: number, row: HTMLElement) => void;
 }) {
   const sessionCount = ws.sessions.length;
   const pendingSessions = ws.sessions.filter(hasPendingTrash);
@@ -316,15 +336,15 @@ function TrashRow({
         e.preventDefault();
         // Every row shares one menu, whose document listener would close the menu just opened.
         e.stopPropagation();
-        onContextMenu(e.clientX, e.clientY);
+        onContextMenu(e.clientX, e.clientY, e.currentTarget);
       }}
-      className="rounded-md border border-surface-700/30 bg-surface-900/20 px-3 py-2.5 text-[13px] text-text-secondary"
+      className="rounded-md border border-surface-700/30 bg-surface-900/20 px-3 py-2.5 text-[13px] md:text-body text-text-secondary"
     >
       <div className="min-w-0">
         <div className="truncate font-medium text-text-primary" title={ws.displayName}>
           {ws.displayName}
         </div>
-        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-text-dim">
+        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-text-secondary">
           <span className="max-w-full truncate font-mono" title={ws.projectPath}>
             {ws.projectPath}
           </span>
@@ -349,7 +369,7 @@ function TrashRow({
           <>
             <button
               type="button"
-              onClick={onRestore}
+              onClick={(e) => onRestore(e.currentTarget)}
               data-testid="sidebar-trash-restore"
               title="Restore"
               aria-label="Restore"
@@ -382,7 +402,7 @@ function TrashRow({
               onRetry={onRetryTrash}
             />
           ) : (
-            <p key={session.id} className="mt-2 text-xs text-text-secondary">
+            <p key={session.id} className="mt-2 text-meta text-text-secondary">
               Recovery of {session.title} needs a current session identity.
             </p>
           );
@@ -414,7 +434,7 @@ function TrashRecoveryRow({
   };
   return (
     <div className="mt-2">
-      <p className="truncate text-xs text-text-secondary">{target.title}: Trash unfinished</p>
+      <p className="truncate text-meta text-text-secondary">{target.title}: Trash unfinished</p>
       <div className="mt-1 flex flex-wrap gap-2">
         <button
           type="button"

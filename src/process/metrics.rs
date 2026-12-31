@@ -37,15 +37,13 @@ impl PressureBand {
 }
 
 /// Classify a memory sample into a pressure band. Headroom is always an input;
-/// PSI (Linux) and the macOS pressure level contribute only when present, so a
-/// platform that omits a signal never has it read as a false all-clear. The
-/// worst band across the present inputs wins.
+/// memory PSI (Linux) and the macOS pressure level contribute only when present,
+/// so a platform that omits a signal never has it read as a false all-clear. The
+/// worst band across the present inputs wins. Disk I/O pressure is not memory
+/// pressure and is left out.
 pub fn pressure_band(mem: &MemorySample) -> PressureBand {
     let mut band = band_from_headroom(mem.used_fraction());
     if let Some(v) = mem.psi_mem_some_avg10 {
-        band = band.max(band_from_psi(v));
-    }
-    if let Some(v) = mem.psi_io_some_avg10 {
         band = band.max(band_from_psi(v));
     }
     if let Some(level) = mem.macos_pressure_level {
@@ -87,7 +85,6 @@ pub struct MemorySample {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub psi_mem_some_avg10: Option<f32>,
-    pub psi_io_some_avg10: Option<f32>,
     pub macos_pressure_level: Option<u8>,
 }
 
@@ -155,7 +152,7 @@ pub(super) type SystemReading = (
 );
 
 #[derive(Default)]
-pub(crate) struct MetricsSampler {
+pub struct MetricsSampler {
     last_at: Option<Instant>,
     last_host_cpu: Option<(u64, u64)>,
     last_process_cpu: HashMap<(u32, u64), f64>,
@@ -197,7 +194,7 @@ impl PaneRoots {
 }
 
 impl MetricsSampler {
-    pub(crate) fn sample(&mut self, instances: &[Instance]) -> MetricsSnapshot {
+    pub fn sample(&mut self, instances: &[Instance]) -> MetricsSnapshot {
         let now = Instant::now();
         let elapsed = self.last_at.map(|at| now.duration_since(at).as_secs_f64());
         let memory = sample_memory();
@@ -511,52 +508,6 @@ mod tests {
         }
     }
 
-    fn sample_with_fraction(used_fraction: f64) -> MemorySample {
-        // total 1000 so available maps cleanly to the target fraction.
-        MemorySample {
-            total_bytes: 1000,
-            available_bytes: (1000.0 * (1.0 - used_fraction)).round() as u64,
-            ..MemorySample::default()
-        }
-    }
-
-    /// The band is the worst of headroom, PSI and the macOS level, so a calm
-    /// input never softens a critical one.
-    #[test]
-    fn pressure_band_takes_the_worst_of_headroom_psi_and_macos_level() {
-        use PressureBand::{Critical, Ok, Warn};
-        // (used fraction, mem PSI, io PSI, macOS level) -> band; no fraction is the default sample.
-        let cases = [
-            (Some(0.0), None, None, None, Ok),
-            (Some(0.69), None, None, None, Ok),
-            (Some(0.70), None, None, None, Warn),
-            (Some(0.89), None, None, None, Warn),
-            (Some(0.90), None, None, None, Critical),
-            (Some(0.99), None, None, None, Critical),
-            (Some(0.50), Some(6.0), None, None, Warn),
-            (Some(0.50), Some(25.0), None, None, Critical),
-            (Some(0.50), None, Some(25.0), None, Critical),
-            (Some(0.50), None, None, Some(1), Ok),
-            (Some(0.50), None, None, Some(2), Warn),
-            (Some(0.50), None, None, Some(4), Critical),
-            (Some(0.95), Some(1.0), None, None, Critical),
-            (None, None, None, None, Ok),
-        ];
-        for (fraction, psi_mem, psi_io, macos, expected) in cases {
-            let sample = MemorySample {
-                psi_mem_some_avg10: psi_mem,
-                psi_io_some_avg10: psi_io,
-                macos_pressure_level: macos,
-                ..fraction.map(sample_with_fraction).unwrap_or_default()
-            };
-            assert_eq!(
-                pressure_band(&sample),
-                expected,
-                "{fraction:?} {psi_mem:?} {psi_io:?} {macos:?}"
-            );
-        }
-    }
-
     #[test]
     fn root_for_requires_a_live_pane_whose_pid_kept_its_identity() {
         let inst = Instance::new("metrics-root", "/tmp/metrics-root");
@@ -575,5 +526,21 @@ mod tests {
                 processes.iter().map(|p| (p.pid, p)).collect();
             assert_eq!(roots.root_for(&inst, &by_pid), expected);
         }
+    }
+
+    #[test]
+    fn pressure_band_follows_memory_signals_only() {
+        let quiet = MemorySample {
+            total_bytes: 100,
+            available_bytes: 86,
+            psi_mem_some_avg10: Some(0.0),
+            macos_pressure_level: None,
+        };
+        assert_eq!(pressure_band(&quiet), PressureBand::Ok);
+        let stalled = MemorySample {
+            psi_mem_some_avg10: Some(25.0),
+            ..quiet
+        };
+        assert_eq!(pressure_band(&stalled), PressureBand::Critical);
     }
 }

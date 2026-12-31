@@ -16,7 +16,9 @@ use super::api_error;
 use super::validate_profile_name;
 use super::AppState;
 use crate::server::auth::AuthenticatedTokenHash;
-use crate::server::auth::{handler_elevated, AuthenticatedBrowserSession};
+use crate::server::auth::{
+    handler_elevated, AuthenticatedBrowserSession, AuthenticatedDeviceClient,
+};
 use crate::server::principal::{authorize, Capability, Principal};
 use crate::session::config::settings_schema::{
     clear_path, rewrite_plugin_sections, runtime_schema, strip_local_only, validate_patch,
@@ -38,24 +40,18 @@ pub struct DashboardPresenceBody {
 }
 
 /// `POST /api/presence`. Record or clear one dashboard window's foreground
-/// presence. The device-binding header is already attached to authenticated
-/// dashboard requests. Hashing it gives each browser an ephemeral server-side
-/// key without retaining the secret itself. Older clients without that header
-/// fall back to their authenticated token owner.
+/// presence. Device identity comes from the validated device-binding header.
+/// Older clients without that header fall back to their authenticated token owner.
 pub async fn post_dashboard_presence(
     State(state): State<Arc<AppState>>,
     owner: Option<Extension<AuthenticatedTokenHash>>,
-    headers: HeaderMap,
+    device: Option<Extension<AuthenticatedDeviceClient>>,
     Json(body): Json<DashboardPresenceBody>,
 ) -> StatusCode {
     let Some(Extension(owner)) = owner else {
         return StatusCode::NO_CONTENT;
     };
-    let client = headers
-        .get("x-aoe-device-binding")
-        .and_then(|value| value.to_str().ok())
-        .map(crate::server::push::sha256_token)
-        .unwrap_or(owner.0);
+    let client = device.map(|Extension(device)| device.0).unwrap_or(owner.0);
     state.set_web_presence(
         crate::server::state::WebPresenceKey {
             client,
@@ -82,7 +78,7 @@ pub struct AgentInfo {
     pub host_only: bool,
     /// The agent always runs in Yolo mode in a terminal session, so the wizard locks the switch on.
     pub always_yolo: bool,
-    /// The same for a structured session, which can run a custom agent's own adapter instead.
+    /// The same for a structured session, judged by the adapter it launches.
     pub acp_always_yolo: bool,
     pub installed: bool,
     pub install_hint: String,
@@ -137,19 +133,138 @@ pub struct AgentInfo {
     /// deprecated badge in the wizard picker and switch-agent modal.
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     pub lifecycle: crate::agents::AgentLifecycle,
-    /// Resolved binary on the daemon's PATH, for installed built-in agents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
     /// Command that installs the ACP adapter, when it is missing and known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_install_command: Option<String>,
+    /// A dev plugin's agent that `aoe serve --remote` keeps inactive; `install_hint` says why.
+    /// Clients must not select it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held_by_remote: bool,
+    /// A featured plugin provides this agent and is not installed. Clients must not select it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<AgentUnavailable>,
+    /// The agent a new session launches when the caller names none, for this profile and no
+    /// project, resolved as a create does. At most one row; none when that agent is not
+    /// selectable (not installed, or its plugin is missing).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
 }
 
-/// The install command for an ACP adapter, keyed on its binary name since the
-/// registry command may be a data-dir path (`aoe-agent`).
-fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
-    let binary = std::path::Path::new(acp_command?).file_name()?.to_str()?;
+#[derive(Serialize)]
+pub struct AgentUnavailable {
+    pub plugin_id: String,
+    pub install_hint: String,
+}
+
+/// Rows for featured agents whose plugin is missing. A name already `listed` keeps its own row.
+fn unavailable_agent_infos<'a>(
+    registry: &crate::plugin::PluginRegistry,
+    featured: &crate::plugin::featured::FeaturedIndex,
+    listed: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentInfo> {
+    let listed: std::collections::HashSet<&str> = listed.into_iter().collect();
+    featured
+        .provided_agents()
+        .filter(|tool| !listed.contains(tool))
+        .filter_map(|tool| {
+            let availability =
+                crate::plugin::agent_integration::agent_availability(registry, featured, tool);
+            let (
+                Some(install_hint),
+                crate::plugin::agent_integration::AgentAvailability::Unavailable {
+                    plugin_id, ..
+                },
+            ) = (availability.install_hint(), availability)
+            else {
+                return None;
+            };
+            Some(AgentInfo {
+                kind: "plugin".to_string(),
+                name: tool.to_string(),
+                display_name: tool.to_string(),
+                icon: None,
+                binary: tool.to_string(),
+                host_only: false,
+                always_yolo: false,
+                acp_always_yolo: false,
+                installed: false,
+                install_hint: install_hint.clone(),
+                oneshot_capable: false,
+                acp_capable: false,
+                acp_installed: false,
+                acp_create_ready: false,
+                acp_allowed: false,
+                acp_command: None,
+                acp_args: Vec::new(),
+                lifecycle: crate::agents::AgentLifecycle::Active,
+                acp_install_command: None,
+                held_by_remote: false,
+                unavailable: Some(AgentUnavailable {
+                    plugin_id,
+                    install_hint,
+                }),
+                default: false,
+            })
+        })
+        .collect()
+}
+
+/// Rows for the agents of dev plugins that `aoe serve --remote` keeps inactive: not
+/// installed, with the reason as the hint. A name already `listed` keeps its own row.
+fn remote_held_agent_infos<'a>(
+    registry: &crate::plugin::PluginRegistry,
+    listed: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentInfo> {
+    crate::plugin::agent_integration::remote_held_catalog(
+        registry,
+        crate::agents::builtin_tool_names(),
+        listed,
+    )
+    .iter()
+    .map(|agent| AgentInfo {
+        kind: "plugin".to_string(),
+        name: agent.tool.to_string(),
+        display_name: agent.display_name.to_string(),
+        icon: agent.icon.map(str::to_owned),
+        binary: aoe_plugin_api::agent_integration::launch_prefix(agent.command)
+            .and_then(|(prefix, _)| prefix.last().map(|word| (*word).to_owned()))
+            .unwrap_or_else(|| agent.tool.to_owned()),
+        host_only: false,
+        always_yolo: false,
+        acp_always_yolo: false,
+        installed: false,
+        install_hint: crate::plugin::agent_integration::remote_held_reason(agent),
+        oneshot_capable: false,
+        acp_capable: false,
+        acp_installed: false,
+        acp_create_ready: false,
+        acp_allowed: false,
+        acp_command: None,
+        acp_args: Vec::new(),
+        lifecycle: crate::agents::AgentLifecycle::Active,
+        acp_install_command: None,
+        held_by_remote: true,
+        unavailable: None,
+        default: false,
+    })
+    .collect()
+}
+
+/// The install command for an ACP adapter the user installs. aoe installs the
+/// ones it pins and the ones plugins declare, so a global copy would never run.
+fn adapter_install_command(
+    spec: Option<&crate::acp::AgentSpec>,
+    acp_command: Option<&str>,
+) -> Option<String> {
+    let binary = adapter_binary(acp_command)?;
+    if crate::acp::adapters::is_bundled(binary) || spec.is_some_and(|s| s.adapter_ref().is_some()) {
+        return None;
+    }
     crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
+}
+
+fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
+    std::path::Path::new(acp_command?).file_name()?.to_str()
 }
 
 /// Resolve the acp launch command + args for a built-in agent from
@@ -226,8 +341,10 @@ fn build_custom_agent_infos(
                 // serialized here; they can hold hostnames or secrets.
                 acp_command: None,
                 acp_args: Vec::new(),
-                path: None,
                 acp_install_command: None,
+                held_by_remote: false,
+                unavailable: None,
+                default: false,
             }
         })
         .collect();
@@ -311,7 +428,12 @@ pub async fn list_agents(
                     binary: a.binary.to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
-                    acp_always_yolo: crate::agents::is_always_yolo(a.name),
+                    acp_always_yolo: crate::acp::runs_always_yolo(
+                        a.name,
+                        crate::session::View::Structured,
+                        agent_acp_cmd,
+                        agent_detect_as,
+                    ),
                     installed: available.iter().any(|s| s == a.name),
                     install_hint: a.install_hint.to_string(),
                     oneshot_capable: a.oneshot_flag.is_some(),
@@ -322,8 +444,10 @@ pub async fn list_agents(
                     acp_allowed: policy.allows(a.name),
                     acp_command,
                     acp_args,
-                    path: None,
                     acp_install_command: None,
+                    held_by_remote: false,
+                    unavailable: None,
+                    default: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -341,9 +465,13 @@ pub async fn list_agents(
             // registered even while a declaration provides the tool, so the row
             // keeps the adapter fields the builtin row would report. Selection
             // stays keyed on the bundled identity, not the plugin-chosen name.
-            let adapter = crate::plugin::bundled_agents::contains(integration.tool)
-                .then(|| acp_registry.get(integration.tool))
-                .flatten();
+            // A plugin's ACP agent reports its adapter, never its proxy.
+            let paired = acp_registry.paired_agent(integration.tool);
+            let adapter = paired.map(|agent| &agent.spec).or_else(|| {
+                crate::plugin::bundled_agents::contains(integration.tool)
+                    .then(|| acp_registry.get(integration.tool))
+                    .flatten()
+            });
             let (acp_command, acp_args) = acp_command_fields(adapter, data_dir.as_deref());
             let acp_capable = adapter.is_some();
             let launch = registry
@@ -365,21 +493,15 @@ pub async fn list_agents(
                     .and_then(|(prefix, _)| prefix.last().map(|word| (*word).to_owned()))
                     .unwrap_or_else(|| integration.tool.to_owned()),
                 host_only: launch.is_some_and(|launch| launch.host_only),
-                // A launch declaration decides this itself, matching the new-session
-                // dialog. Only an agent without one inherits the built-in it aliases.
-                always_yolo: match launch {
-                    Some(launch) => matches!(
-                        launch.yolo.as_ref(),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    ),
-                    None => crate::acp::runs_always_yolo(
-                        integration.tool,
-                        crate::session::View::Terminal,
-                        agent_acp_cmd,
-                        agent_detect_as,
-                    ),
-                },
-                acp_always_yolo: crate::acp::runs_always_yolo(
+                always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
+                    integration.tool,
+                    crate::session::View::Terminal,
+                    agent_acp_cmd,
+                    agent_detect_as,
+                ),
+                acp_always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
                     integration.tool,
                     crate::session::View::Structured,
                     agent_acp_cmd,
@@ -400,8 +522,10 @@ pub async fn list_agents(
                 acp_command,
                 acp_args,
                 lifecycle: crate::agents::AgentLifecycle::Active,
-                path: None,
                 acp_install_command: None,
+                held_by_remote: false,
+                unavailable: None,
+                default: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -433,8 +557,12 @@ pub async fn list_agents(
                 agent.acp_installed =
                     adapter_installed(&agent.name, &config, &host_environment, &|| false);
                 if !agent.acp_installed {
+                    let spec = acp_registry
+                        .paired_agent(&agent.name)
+                        .map(|row| &row.spec)
+                        .or_else(|| acp_registry.get(&agent.name));
                     agent.acp_install_command =
-                        adapter_install_command(agent.acp_command.as_deref());
+                        adapter_install_command(spec, agent.acp_command.as_deref());
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.
@@ -444,14 +572,33 @@ pub async fn list_agents(
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
+            if let Some(repo) = create_config.as_ref() {
+                agent.acp_always_yolo = crate::acp::runs_always_yolo(
+                    &agent.name,
+                    crate::session::View::Structured,
+                    &repo.session.agent_acp_cmd,
+                    &repo.session.agent_detect_as,
+                );
+            }
         }
-        for agent in agents
-            .iter_mut()
-            .filter(|a| a.kind == "builtin" && a.installed)
-        {
-            agent.path = which::which(&agent.binary)
-                .ok()
-                .map(|p| p.display().to_string());
+        // After the adapter checks, so a held agent stays unready for a structured create too.
+        let held =
+            remote_held_agent_infos(&registry, agents.iter().map(|agent| agent.name.as_str()));
+        agents.extend(held);
+        if let Ok(featured) = crate::plugin::featured::FeaturedIndex::load() {
+            let missing = unavailable_agent_infos(
+                &registry,
+                &featured,
+                agents.iter().map(|agent| agent.name.as_str()),
+            );
+            agents.extend(missing);
+        }
+        // Marked as a create resolves it, and only when a client could select that row.
+        if let Ok(name) = crate::agents::resolve_session_default(&config.session, available) {
+            if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
+                agent.default =
+                    agent.unavailable.is_none() && (agent.kind == "custom" || agent.installed);
+            }
         }
         agents
     })
@@ -636,9 +783,15 @@ fn first_leaf(patch: &serde_json::Value) -> Option<String> {
 }
 
 /// Map a schema [`PatchRejection`] to the HTTP response shape the dashboard
-/// expects. `elevation_required` mirrors the path-shape gate's 403 so the web
-/// client's interceptor fires the passphrase prompt unchanged.
+/// expects. `elevation_required` mirrors the path-shape gate's 403, header
+/// included, so the web client's interceptor fires the passphrase prompt unchanged.
 fn reject_response(rej: PatchRejection) -> axum::response::Response {
+    if matches!(rej, PatchRejection::NeedsElevation { .. }) {
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            rej.message(),
+        );
+    }
     let status = StatusCode::from_u16(rej.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
     (
         status,
@@ -651,11 +804,12 @@ fn reject_response(rej: PatchRejection) -> axum::response::Response {
 /// and whether the persisted logging config changed, so the caller can decide
 /// whether to reapply the temporary runtime filters.
 fn apply_machine_patch(
-    patch: &serde_json::Value,
+    mut patch: serde_json::Value,
 ) -> anyhow::Result<(crate::session::Config, bool)> {
     crate::session::update_config(|config| -> anyhow::Result<_> {
         let mut current = serde_json::to_value(&*config)?;
-        crate::session::config::settings_schema::merge_json(&mut current, patch);
+        crate::session::config::settings_schema::resolve_string_sets(&current, &mut patch);
+        crate::session::config::settings_schema::merge_json(&mut current, &patch);
         // The target editor sends the complete map, including removals.
         if let Some(targets) = patch.pointer("/logging/targets") {
             current["logging"]["targets"] = if targets.is_null() {
@@ -664,7 +818,18 @@ fn apply_machine_patch(
                 targets.clone()
             };
         }
-        let updated: crate::session::Config = serde_json::from_value(current)?;
+        let mut updated: crate::session::Config = serde_json::from_value(current)?;
+        if patch.pointer("/serve/remote").is_some() {
+            updated.serve.tunnel_opt_in = updated.serve.remote;
+        }
+        if patch.pointer("/serve/enabled").is_some()
+            && !updated.serve.enabled
+            && updated.serve.bootstrap.take().is_some()
+            && patch.pointer("/serve/remote").is_none()
+        {
+            updated.serve.remote = false;
+            updated.serve.tunnel_opt_in = false;
+        }
         let logging_changed = config.logging.default_level != updated.logging.default_level
             || config.logging.targets != updated.logging.targets;
         *config = updated;
@@ -766,7 +931,8 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
-    save_settings_patch(
+    let unused_sessions = patch.0.pointer("/session/unused_sessions").is_some();
+    let response = save_settings_patch(
         state.clone(),
         namespace,
         profile,
@@ -775,7 +941,55 @@ pub async fn update_settings(
         loopback,
         WriteStamp::from_headers(&headers),
     )
-    .await
+    .await;
+    if unused_sessions {
+        // So the list a Client reads next has the marks this setting gives. A tmux that hangs
+        // doesn't hold up the answer.
+        let look = crate::server::unused::look(&state);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
+    }
+    response
+}
+
+/// Stage an exposure change that must outlive the Daemon serving this request.
+pub(crate) async fn update_serve_settings(
+    State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
+    Json(change): Json<crate::cli::serve::ServeSettingsChange>,
+) -> axum::response::Response {
+    use crate::daemon::{lifecycle::TransactionBusy, ApiErrorCode};
+
+    if let Some(response) = super::cityhall_block(&state) {
+        return response;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if !principal.is_some_and(|Extension(principal)| principal.is_local_peer()) {
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Web serving settings require the local Daemon owner",
+        );
+    }
+
+    match tokio::task::spawn_blocking(move || crate::cli::serve::stage_serve_settings(change)).await
+    {
+        Ok(Ok((id, child))) => {
+            tokio::spawn(crate::cli::serve::reap_serve_settings_helper(id, child));
+            (StatusCode::ACCEPTED, Json(id)).into_response()
+        }
+        Ok(Err(error)) if error.is::<TransactionBusy>() => {
+            super::api_error_with_code_header(ApiErrorCode::LifecycleLocked, error.to_string())
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.system", "Web serving settings handoff refused: {error:#}");
+            super::api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, error.to_string())
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.system", "Web serving settings handoff failed: {error}");
+            internal_error()
+        }
+    }
 }
 
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null
@@ -946,7 +1160,7 @@ async fn save_settings_patch(
         let landed = tokio::spawn(async move {
             let ran = write
                 .run(move |applied| {
-                    let result = apply_machine_patch(&written);
+                    let result = apply_machine_patch(written);
                     if result.is_ok() {
                         record_applied(applied, stamp.as_ref(), "", &recorded);
                         #[cfg(test)]
@@ -959,6 +1173,9 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
+                if !config.voice.enabled {
+                    crate::server::voice::session::VoiceRegistry::instance().end_all();
+                }
                 // No-op and restart-only edits preserve temporary runtime filters.
                 if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
@@ -1231,28 +1448,80 @@ fn parse_bundle(
 
 /// `POST /api/cityhall/apply` applies a TOML bundle to this install and returns
 /// the `ApplyReport`. Applying writes settings, the git identity and the
-/// project registry, and clones repositories on this host.
+/// project registry, and clones repositories on this host. Plugins are installed
+/// under the plugin lifecycle admission and only with candidate-bound consent.
 pub async fn apply_cityhall_bundle(
     _guard: super::mutation_guard::ElevatedMutationGuard,
+    State(state): State<Arc<AppState>>,
     loopback: Option<axum::Extension<Principal>>,
     body: String,
 ) -> axum::response::Response {
     let local_owner = authorize(loopback.as_deref(), Capability::SkipElevation);
-    let applied = tokio::task::spawn_blocking(move || {
-        let bundle = parse_bundle(&body, local_owner)
-            .map_err(|e| (StatusCode::BAD_REQUEST, "bad_bundle", e))?;
-        crate::session::cityhall_bundle::apply(&bundle)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "apply_failed", e))
-    })
-    .await;
-    match applied {
-        Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err((status, code, e))) => {
-            tracing::warn!(target: "http.api.system", "CityHall bundle apply failed: {e:#}");
-            api_error(status, code, format!("{e:#}"))
-        }
+    let parsed = tokio::task::spawn_blocking(move || parse_bundle(&body, local_owner)).await;
+    let bundle = match parsed {
+        Ok(Ok(bundle)) => bundle,
+        Ok(Err(e)) => return api_error(StatusCode::BAD_REQUEST, "bad_bundle", format!("{e:#}")),
         Err(e) => {
-            tracing::error!(target: "http.api.system", "CityHall bundle apply panicked: {e}");
+            tracing::error!(target: "http.api.system", "CityHall bundle parse panicked: {e}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Internal server error",
+            );
+        }
+    };
+    if bundle.plugins.is_empty() {
+        let writing = state.acp_supervisor.mcp_write();
+        let applied = tokio::task::spawn_blocking(move || {
+            let _writing = writing;
+            crate::session::cityhall_bundle::apply_base(&bundle)
+        })
+        .await;
+        return match applied {
+            Ok(Ok(report)) => Json(report).into_response(),
+            Ok(Err(e)) => {
+                tracing::warn!(target: "http.api.system", "CityHall bundle apply failed: {e:#}");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "apply_failed",
+                    format!("{e:#}"),
+                )
+            }
+            Err(e) => {
+                tracing::error!(target: "http.api.system", "CityHall bundle apply panicked: {e}");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Internal server error",
+                )
+            }
+        };
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // The job runs on Daemon work and settles under plugin admission even if this request drops.
+    if !super::plugins::start_bundle_apply_job(
+        state.clone(),
+        bundle,
+        crate::session::cityhall_bundle::PluginApproval::Interactive,
+        Some(sender),
+    ) {
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::PluginJobActive,
+            "Another plugin operation is already running",
+        );
+    }
+    match receiver.await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(target: "http.api.system", "CityHall bundle plugin apply failed: {e:#}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "apply_failed",
+                format!("{e:#}"),
+            )
+        }
+        Err(_) => {
+            tracing::error!(target: "http.api.system", "CityHall bundle plugin task ended without a result");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
@@ -1330,22 +1599,23 @@ pub async fn get_settings_resolved(
     )
 }
 
-/// Body of `PATCH /api/theme`. Either field may be omitted to leave it
-/// unchanged.
+/// Body of `PATCH /api/theme`. An omitted field stays unchanged.
 #[derive(serde::Deserialize)]
 pub struct ThemePatch {
     #[serde(default)]
     pub name: Option<String>,
+    /// The dashboard's own theme; empty goes back to following `name`.
+    #[serde(default)]
+    pub web_name: Option<String>,
     #[serde(default)]
     pub color_mode: Option<crate::session::config::ColorMode>,
 }
 
-/// `PATCH /api/theme` sets the global theme name and/or color mode and returns
-/// the freshly resolved theme so the caller can repaint.
+/// `PATCH /api/theme` sets the global theme names and/or color mode and returns
+/// the theme the dashboard now paints, freshly resolved.
 ///
 /// The theme is a global preference (see `config::resolve_theme_name`): it
-/// lives in the global config, never a profile, so one theme paints every
-/// surface. This is a dedicated, non-elevated write (like the web-tour flag)
+/// lives in the global config, never a profile. This is a dedicated, non-elevated write (like the tip-seen flag)
 /// rather than routing through `PATCH /api/settings`: a cosmetic theme change
 /// must not trip the passphrase wall that guards the general settings surface
 /// (`requires_elevation` keeps profile-settings preference writes off that wall
@@ -1362,18 +1632,14 @@ pub async fn update_theme(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    // CityHall hides the color-mode control, so only the name is writable (#7).
+    // CityHall hides the color-mode control, so only the names are writable (#7).
     if state.cityhall_mode {
         patch.color_mode = None;
     }
     // Reject an unknown name so a typo cannot silently repaint to `default`.
     // Empty is allowed and clears back to the default builtin.
-    if let Some(name) = &patch.name {
-        if !name.is_empty()
-            && !crate::tui::styles::available_themes()
-                .iter()
-                .any(|t| t == name)
-        {
+    for name in [&patch.name, &patch.web_name].into_iter().flatten() {
+        if !name.is_empty() && !crate::theme::available_themes().iter().any(|t| t == name) {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "unknown_theme",
@@ -1388,6 +1654,9 @@ pub async fn update_theme(
     if let Some(name) = &patch.name {
         leaves.insert("name".into(), name.clone().into());
     }
+    if let Some(web_name) = &patch.web_name {
+        leaves.insert("web_name".into(), web_name.clone().into());
+    }
     if patch.color_mode.is_some() {
         leaves.insert("color_mode".into(), true.into());
     }
@@ -1400,11 +1669,18 @@ pub async fn update_theme(
         if kept.get("name").is_none() {
             patch.name = None;
         }
+        if kept.get("web_name").is_none() {
+            patch.web_name = None;
+        }
         if kept.get("color_mode").is_none() {
             patch.color_mode = None;
         }
     }
-    let (name, mode) = (patch.name.clone(), patch.color_mode.clone());
+    let (name, web_name, mode) = (
+        patch.name.clone(),
+        patch.web_name.clone(),
+        patch.color_mode.clone(),
+    );
     let result = tokio::task::spawn_blocking(move || {
         // `update_config` re-loads via `Config::load()`, so a corrupt
         // config.toml errors out instead of being replaced with defaults.
@@ -1412,12 +1688,15 @@ pub async fn update_theme(
             if let Some(name) = patch.name {
                 config.theme.name = name;
             }
+            if let Some(web_name) = patch.web_name {
+                config.theme.web_name = web_name;
+            }
             if let Some(mode) = patch.color_mode {
                 config.theme.color_mode = mode;
             }
-            config.effective_theme_name()
+            config.effective_web_theme_name()
         })?;
-        Ok::<_, anyhow::Error>(crate::tui::styles::resolve_theme(&theme_name))
+        Ok::<_, anyhow::Error>(crate::theme::resolve_theme(&theme_name))
     })
     .await;
     if matches!(result, Ok(Ok(_))) {
@@ -1428,7 +1707,7 @@ pub async fn update_theme(
     match result {
         Ok(Ok(resolved)) => match serde_json::to_value(&resolved) {
             Ok(val) => {
-                tracing::info!(target: "http.api.system", ?name, ?mode, "theme set");
+                tracing::info!(target: "http.api.system", ?name, ?web_name, ?mode, "theme set");
                 (StatusCode::OK, Json(val)).into_response()
             }
             Err(e) => {
@@ -1459,52 +1738,6 @@ pub async fn update_theme(
     }
 }
 
-/// Marks the web dashboard's first-run tour as seen for this server.
-///
-/// Single-purpose write so the cosmetic flag never widens the
-/// `PATCH /api/settings` surface (which carries security-sensitive
-/// sections like `sandbox`/`worktree`). Deliberately exempt from the
-/// elevation/passphrase wall: it flips one cosmetic bool, grants no
-/// capability, and `read_only` still blocks it. Persisted via
-/// `update_app_state` into `state.toml`, entirely separate from
-/// `config.toml`, so a corrupt global config can never block this flag.
-pub async fn mark_web_tour_seen(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.read_only {
-        return super::read_only_response();
-    }
-
-    let result = tokio::task::spawn_blocking(|| {
-        crate::session::update_app_state(|state| {
-            state.has_seen_web_tour = true;
-        })
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"has_seen_web_tour": true})),
-        )
-            .into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(target: "http.api.system", "Marking web tour seen failed: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_failed",
-                "Failed to persist tour state",
-            )
-        }
-        Err(e) => {
-            tracing::error!(target: "http.api.system", "Marking web tour seen panicked: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "Internal server error",
-            )
-        }
-    }
-}
-
 #[derive(Serialize)]
 pub struct TipDto {
     pub id: String,
@@ -1524,6 +1757,8 @@ pub struct TipsResponse {
     /// seen. The frontend derives the badge count from the unseen ones and can
     /// still show seen tips in a collapsed section.
     pub tips: Vec<TipDto>,
+    /// `app_state.sessions_created`, so the dashboard holds the auto-pop until the user has settled in.
+    pub sessions_created: u64,
 }
 
 /// Returns the web-surface tips and whether tips are enabled, composed from the
@@ -1567,6 +1802,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Ok::<_, anyhow::Error>(TipsResponse {
             enabled: config.session.show_tips,
             tips,
+            sessions_created: config.app_state.sessions_created,
         })
     })
     .await;
@@ -1580,6 +1816,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             Json(TipsResponse {
                 enabled: false,
                 tips: Vec::new(),
+                sessions_created: 0,
             }),
         )
             .into_response(),
@@ -1593,10 +1830,10 @@ pub struct MarkTipSeenBody {
 
 /// Marks one tip seen by appending its id to the shared `app_state.tips_seen`
 /// in `state.toml`, so the dashboard's mark-seen-on-view sticks across devices
-/// and matches the TUI. Single-purpose write mirroring [`mark_web_tour_seen`]:
-/// exempt from the elevation wall, still blocked by `read_only`. Rejects an id
-/// that is not in the catalog so junk can't accumulate in the persisted seen
-/// list.
+/// and matches the TUI. Single-purpose write mirroring
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from the elevation wall,
+/// still blocked by `read_only`. Rejects an id that is not in the catalog so
+/// junk can't accumulate in the persisted seen list.
 pub async fn mark_tip_seen(
     State(state): State<Arc<AppState>>,
     body: Result<Json<MarkTipSeenBody>, axum::extract::rejection::JsonRejection>,
@@ -1655,9 +1892,10 @@ pub struct SetShowTipsBody {
 /// the-day modal. A dedicated single-purpose write rather than `PATCH
 /// /api/settings`, which the auth middleware elevation-gates: this is a cosmetic
 /// preference and must not trip the passphrase wall on a remote server. Mirrors
-/// [`mark_web_tour_seen`]: exempt from elevation, still blocked by `read_only`,
-/// and uses `Config::load()` so a corrupt config is not silently replaced. The
-/// same preference is also editable from the settings Interaction tab.
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from elevation, still
+/// blocked by `read_only`. Uses `Config::load()` so a corrupt config is not
+/// silently replaced. The same preference is also editable from the settings
+/// Interaction tab.
 pub async fn set_show_tips(
     State(state): State<Arc<AppState>>,
     body: Result<Json<SetShowTipsBody>, axum::extract::rejection::JsonRejection>,
@@ -1711,8 +1949,8 @@ pub struct DismissUpdateBody {
 /// persisting to the shared `app_state.dismissed_update_version` in
 /// `state.toml` so the dismissal sticks across devices (and matches the
 /// TUI's snooze) rather than living in per-browser localStorage.
-/// Single-purpose write mirroring [`mark_web_tour_seen`]: exempt from the
-/// elevation wall, still blocked by `read_only`.
+/// Single-purpose write mirroring [`mark_volume_ignores_globs_acknowledged`]:
+/// exempt from the elevation wall, still blocked by `read_only`.
 pub async fn dismiss_update(
     State(state): State<Arc<AppState>>,
     body: Result<Json<DismissUpdateBody>, axum::extract::rejection::JsonRejection>,
@@ -1780,10 +2018,10 @@ pub async fn get_web_ui_state(State(_state): State<Arc<AppState>>) -> impl IntoR
 
 /// Merge a partial update into `app_state.web_ui_state`. The body is a flat JSON
 /// object keyed by the frontend's localStorage keys: a string value sets the
-/// key, `null` deletes it. Mirrors [`mark_web_tour_seen`]'s exemptions (off the
-/// elevation wall, still blocked by `read_only`, `Config::load()` to avoid
-/// clobbering a corrupt config). Non-string, non-null values are ignored since
-/// localStorage values are always strings.
+/// key, `null` deletes it. Mirrors [`mark_volume_ignores_globs_acknowledged`]'s
+/// exemptions (off the elevation wall, still blocked by `read_only`), and uses
+/// `Config::load()` to avoid clobbering a corrupt config. Non-string, non-null
+/// values are ignored since localStorage values are always strings.
 pub async fn patch_web_ui_state(
     State(state): State<Arc<AppState>>,
     body: Result<
@@ -1859,9 +2097,10 @@ pub async fn patch_web_ui_state(
 
 /// Records that the user has acknowledged glob `volume_ignores` snapshot
 /// expansion (#2045), so the new-session wizard's confirm modal is shown once
-/// and never again. Single-purpose write mirroring [`mark_web_tour_seen`]: it
-/// flips one bool, grants no capability, stays exempt from the elevation wall,
-/// and `read_only` still blocks it.
+/// and never again. A single-purpose write, so the flag never widens
+/// `PATCH /api/settings`: it flips one bool in `state.toml`, grants no
+/// capability, stays exempt from the elevation wall, and `read_only` still
+/// blocks it.
 pub async fn mark_volume_ignores_globs_acknowledged(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
@@ -1912,10 +2151,10 @@ pub struct ThemeChoice {
 
 pub async fn list_themes() -> Json<Vec<ThemeChoice>> {
     Json(
-        crate::tui::styles::available_themes()
+        crate::theme::available_themes()
             .into_iter()
             .map(|name| ThemeChoice {
-                label: crate::tui::styles::theme_label(&name).to_string(),
+                label: crate::theme::theme_label(&name).to_string(),
                 name,
             })
             .collect(),
@@ -1940,42 +2179,40 @@ const MAX_THEME_NAME_LEN: usize = 128;
 /// not run on a tokio worker thread.
 pub async fn get_resolved_theme(
     axum::extract::Path(name): axum::extract::Path<String>,
-) -> Json<crate::tui::styles::ResolvedTheme> {
+) -> Json<crate::theme::ResolvedTheme> {
     if name.len() > MAX_THEME_NAME_LEN {
         tracing::warn!(
             len = name.len(),
             "GET /api/themes/{{name}} rejected: name exceeds {} bytes",
             MAX_THEME_NAME_LEN,
         );
-        return Json(crate::tui::styles::resolve_theme("zinc"));
+        return Json(crate::theme::resolve_theme("zinc"));
     }
     tracing::debug!(theme = %name, "GET /api/themes/{{name}}");
-    let resolved = tokio::task::spawn_blocking(move || crate::tui::styles::resolve_theme(&name))
+    let resolved = tokio::task::spawn_blocking(move || crate::theme::resolve_theme(&name))
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "theme resolve task panicked, falling back to default");
-            crate::tui::styles::resolve_theme("zinc")
+            crate::theme::resolve_theme("zinc")
         });
     Json(resolved)
 }
 
-/// `GET /api/theme/current` returns the resolved theme to paint. Theme is a
-/// global preference, not profile-merged, so this reads the global config
-/// (see `config::resolve_theme_name`); every surface paints the same theme
-/// regardless of the active session profile. Sync work runs in
-/// `spawn_blocking`.
+/// `GET /api/theme/current` returns the resolved theme the dashboard paints.
+/// Theme is a global preference, not profile-merged, so this reads the global
+/// config. Sync work runs in `spawn_blocking`.
 pub async fn get_current_theme(
     State(state): State<Arc<AppState>>,
-) -> Json<crate::tui::styles::ResolvedTheme> {
+) -> Json<crate::theme::ResolvedTheme> {
     tracing::debug!(target: "http.api.system", profile = %*state.served_profile(), "GET /api/theme/current");
     let resolved = tokio::task::spawn_blocking(move || {
-        let name = crate::session::config::resolve_theme_name();
-        crate::tui::styles::resolve_theme(&name)
+        let name = crate::session::Config::load_or_warn().effective_web_theme_name();
+        crate::theme::resolve_theme(&name)
     })
     .await
     .unwrap_or_else(|e| {
         tracing::warn!(error = %e, "current theme resolve task panicked, falling back to default");
-        crate::tui::styles::resolve_theme("zinc")
+        crate::theme::resolve_theme("zinc")
     });
     Json(resolved)
 }
@@ -2295,6 +2532,9 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
 
 #[derive(Serialize)]
 pub struct DockerStatus {
+    /// Whether the runtime's command is there; `None` when the check could not tell, as on a
+    /// timeout. `available` also needs its daemon running.
+    pub installed: Option<bool>,
     pub available: bool,
     /// The configured runtime's config value (`docker`, `podman`,
     /// `apple_container`), also when it is down.
@@ -2305,10 +2545,12 @@ pub struct DockerStatus {
 
 pub async fn docker_status() -> Json<DockerStatus> {
     let result = tokio::task::spawn_blocking(|| {
-        let runtime = crate::containers::get_container_runtime();
-        let available = runtime.is_available() && runtime.is_daemon_running();
         let config = crate::session::Config::load_or_warn();
+        let runtime = crate::containers::ContainerRuntime::from(config.sandbox.container_runtime);
+        let installed = runtime.installed();
+        let available = installed == Some(true) && runtime.is_daemon_running();
         DockerStatus {
+            installed,
             available,
             runtime_name: Some(runtime.display_name()),
             runtime: Some(
@@ -2321,6 +2563,7 @@ pub async fn docker_status() -> Json<DockerStatus> {
     })
     .await
     .unwrap_or(DockerStatus {
+        installed: None,
         available: false,
         runtime: None,
         runtime_name: None,
@@ -2396,6 +2639,9 @@ pub struct ServerAbout {
     /// Resolved `acp.wrap_tool_output`: the initial line-wrap state of tool
     /// output blocks in the web UI.
     pub acp_wrap_tool_output: bool,
+    /// Resolved `acp.show_message_times`: whether the Structured view shows
+    /// when each message was sent.
+    pub acp_show_message_times: bool,
     /// Resolved value of `acp.replay_events` from the active
     /// profile's config. Per-session retention cap on the acp
     /// event log; 0 means unlimited. The web client mirrors this on
@@ -2430,6 +2676,10 @@ pub struct ServerAbout {
     /// This daemon run's id, which the web client sends back as a create's
     /// `retry_origin` so a restarted daemon never re-runs an attempt it cannot see.
     pub create_boot_id: String,
+    /// The Daemon's OS from its build target, as `std::env::consts::OS` names it
+    /// (`"linux"`, `"macos"`), so a Client can offer settings that apply on one OS only.
+    pub platform: &'static str,
+    pub replaced_binary: Option<super::replaced_binary::ReplacedBinaryStatus>,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -2437,11 +2687,13 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
     let passphrase_enabled = state.login_manager.is_enabled();
     let auth_mode =
         crate::server::resolve_auth_mode(&state.token_manager, &state.login_manager).await;
+    let replaced_binary = super::replaced_binary::replaced_binary_status(&state).await;
     let _namespace = state.profile_namespace.read().await;
     let profile = state.served_profile().to_string();
     let acp_cfg = crate::session::config::profile_config::resolve_config_or_warn(&profile).acp;
     let acp_show_tool_durations = acp_cfg.show_tool_durations;
     let acp_wrap_tool_output = acp_cfg.wrap_tool_output;
+    let acp_show_message_times = acp_cfg.show_message_times;
     let acp_replay_events = acp_cfg.replay_events;
     let acp_compaction_reminder = acp_cfg.compaction_reminder;
     let acp_compaction_reminder_percent = acp_cfg.compaction_reminder_percent;
@@ -2466,6 +2718,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         profile,
         acp_show_tool_durations,
         acp_wrap_tool_output,
+        acp_show_message_times,
         acp_replay_events,
         acp_compaction_reminder,
         acp_compaction_reminder_percent,
@@ -2479,6 +2732,8 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         web_build_id: crate::server::web_build_id(),
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
+        platform: std::env::consts::OS,
+        replaced_binary,
     })
 }
 
@@ -2673,36 +2928,125 @@ async fn commit_profile(
     }
 }
 
+fn served_profile_delete_refusal(
+    state: &AppState,
+    mutation: &crate::daemon::ProfileMutation,
+) -> Option<axum::response::Response> {
+    let crate::daemon::ProfileMutation::Delete { name, .. } = mutation else {
+        return None;
+    };
+    (name == &*state.served_profile()).then(|| {
+        api_error(
+            StatusCode::CONFLICT,
+            "served_profile",
+            "The profile served by this daemon cannot be deleted",
+        )
+    })
+}
+
 async fn commit_profile_owned(
     state: Arc<AppState>,
     mutation: crate::daemon::ProfileMutation,
 ) -> axum::response::Response {
+    use crate::daemon::ProfileMutation;
+    if matches!(&mutation, ProfileMutation::Delete { .. }) {
+        let _namespace = tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            guard = state.profile_namespace.read() => guard,
+        };
+        if let Some(refusal) = served_profile_delete_refusal(&state, &mutation) {
+            return refusal;
+        }
+    }
+    let bound = match &mutation {
+        ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } => {
+            match state.bind_profile_for_retirement(name.clone()).await {
+                Ok(bound) => Some(bound),
+                Err(error) => {
+                    let code = if matches!(mutation, ProfileMutation::Rename { .. }) {
+                        "rename_failed"
+                    } else {
+                        "delete_failed"
+                    };
+                    return api_error(StatusCode::BAD_REQUEST, code, error.to_string());
+                }
+            }
+        }
+        _ => None,
+    };
+    commit_bound_profile(state, mutation, bound).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The selected profile changed while waiting; nothing changed")]
+struct CatalogueTargetChanged;
+
+async fn commit_bound_profile(
+    state: Arc<AppState>,
+    mutation: crate::daemon::ProfileMutation,
+    bound: Option<crate::server::state::BoundRetirementProfile>,
+) -> axum::response::Response {
+    use crate::daemon::lifecycle::{Transaction, TransactionBusy};
     use crate::daemon::{ProfileMutation, ReloadFailureCode, RuntimeHealth};
     use crate::server::reload::{load_configuration_profiles, merge_loaded_rows};
 
-    let transaction = tokio::select! {
-        _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        transaction = crate::daemon::lifecycle::Transaction::acquire() => match transaction {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                tracing::warn!(target: "http.api.system", %error, "profile catalogue ownership unavailable");
-                return (StatusCode::CONFLICT, crate::daemon::ApiErrorCode::LifecycleLocked.header(),
-                    Json(serde_json::json!({"error": "lifecycle_busy", "message": "Daemon lifecycle is busy"}))).into_response();
-            }
-        },
+    // Wait for this profile before joining the global writer queue or taking the host lock.
+    let (storage, _retirement) = if let Some(bound) = bound {
+        let guard = tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            guard = bound.lane.write_owned() => guard,
+        };
+        (Some(bound.storage), Some(guard))
+    } else {
+        (None, None)
     };
+    // A queued mutation must not hold the transaction the stop command needs to signal us.
     let namespace = tokio::select! {
+        biased;
         _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         namespace = state.profile_namespace.write() => namespace,
     };
-    if matches!(&mutation, ProfileMutation::Delete { name, .. } if name == &*state.served_profile())
-    {
-        return api_error(
-            StatusCode::CONFLICT,
-            "served_profile",
-            "The profile served by this daemon cannot be deleted",
-        );
+    let transaction = Transaction::try_acquire();
+    if state.shutdown.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    let transaction = match transaction {
+        Ok(transaction) => transaction,
+        Err(error) if error.is::<TransactionBusy>() => {
+            return (
+                StatusCode::CONFLICT,
+                crate::daemon::ApiErrorCode::LifecycleLocked.header(),
+                Json(serde_json::json!({"error": "lifecycle_busy", "message": "Daemon lifecycle is busy"})),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            tracing::warn!(target: "http.api.system", %error, "profile catalogue ownership unavailable");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    if let Some(refusal) = served_profile_delete_refusal(&state, &mutation) {
+        return refusal;
+    }
+    // A data-file link can traverse another profile or an intermediate alias.
+    let aliases = if matches!(
+        &mutation,
+        ProfileMutation::Rename { .. } | ProfileMutation::Delete { .. }
+    ) {
+        match state.aliased_worker_stores.try_write() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                return super::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::LifecycleLocked,
+                    "An aliased Worker store is still retiring; nothing changed",
+                )
+            }
+        }
+    } else {
+        None
+    };
     let creation_active = match &mutation {
         ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } => {
             state.session_service.has_profile_creation(name)
@@ -2726,6 +3070,11 @@ async fn commit_profile_owned(
             transaction,
             identity,
         )?;
+        if let Some(storage) = storage {
+            storage
+                .verify_bound_profile()
+                .map_err(|_| CatalogueTargetChanged)?;
+        }
         let loaded = load_configuration_profiles(&file_watch).map(|loaded| loaded.native_health());
         Ok::<_, anyhow::Error>((catalogue, loaded, reload))
     })
@@ -2734,6 +3083,12 @@ async fn commit_profile_owned(
     .and_then(|result| result);
     let (catalogue, preflight, reload) = match prepared {
         Ok(prepared) => prepared,
+        Err(error) if error.is::<CatalogueTargetChanged>() => {
+            return super::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::StaleTarget,
+                error.to_string(),
+            );
+        }
         Err(error) => {
             tracing::warn!(target: "http.api.system", %error, "profile catalogue preparation failed");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2846,8 +3201,10 @@ async fn commit_profile_owned(
             ProfileMutation::SetDefault(_) => {}
         }
     }
-    drop(namespace);
     drop(catalogue);
+    drop(aliases);
+    drop(namespace);
+    drop(_retirement);
     let snapshot = match state.runtime.publish(&state).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -3234,6 +3591,9 @@ pub async fn get_session_agent_default_model(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
+    if let Some(resp) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let Some(instance) = super::find_instance(&state, &id).await else {
         return super::session_not_found();
     };
@@ -3406,175 +3766,6 @@ pub async fn set_agent_default_model(
 
 #[cfg(test)]
 mod tests {
-    /// Each window keeps its own presence, a focus window only covers its
-    /// session, and a body from an older page without the window fields is
-    /// still accepted as a regular window.
-    #[tokio::test]
-    async fn presence_is_recorded_per_window_with_its_focus() {
-        use crate::server::state::WebWatch;
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let post = |body: serde_json::Value| {
-            let state = state.clone();
-            async move {
-                let body: super::DashboardPresenceBody = serde_json::from_value(body).unwrap();
-                super::post_dashboard_presence(
-                    axum::extract::State(state),
-                    Some(axum::Extension(super::AuthenticatedTokenHash([7; 32]))),
-                    axum::http::HeaderMap::new(),
-                    axum::Json(body),
-                )
-                .await
-            }
-        };
-        let watch = || state.web_watch_within(std::time::Duration::from_secs(30));
-
-        let focus = serde_json::json!({"active": true, "window": "a", "focus_session": "s1"});
-        assert_eq!(post(focus).await, axum::http::StatusCode::NO_CONTENT);
-        assert!(watch().covers("s1") && !watch().covers("s2"));
-
-        post(serde_json::json!({"active": true})).await;
-        assert_eq!(
-            watch(),
-            WebWatch::Everything,
-            "an older page counts as a regular window"
-        );
-
-        post(serde_json::json!({"active": false})).await;
-        let focus_only = WebWatch::Sessions(std::collections::HashSet::from(["s1".to_string()]));
-        assert_eq!(watch(), focus_only, "clearing one window keeps the other");
-    }
-
-    /// A served profile deleted from disk lists no Groups, and listing doesn't recreate it.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn list_groups_never_recreates_a_missing_profile() -> anyhow::Result<()> {
-        use axum::response::IntoResponse;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let served = state.served_profile().to_string();
-        state.rename_served_profile(&served, "ghost");
-        let response = super::list_groups(
-            axum::extract::State(state),
-            axum::extract::Query(super::GroupsQuery { profile: None }),
-        )
-        .await
-        .into_response();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-        assert_eq!(body.as_ref(), b"[]");
-        let ghost = crate::session::get_app_dir()?
-            .join("profiles")
-            .join("ghost");
-        assert!(!ghost.exists(), "{}", ghost.display());
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn list_groups_uses_canonical_profiles_and_counts_only_live_sessions(
-    ) -> anyhow::Result<()> {
-        use crate::daemon::ProfileSnapshot;
-        use crate::session::{Group, Instance};
-
-        let _home = crate::session::test_support::isolate_app_dir();
-        let mut live = Instance::new("live", "/tmp");
-        live.source_profile = "memory".into();
-        live.group_path = "client/api".into();
-        let mut archived = live.clone();
-        archived.id = "archived".into();
-        archived.archived_at = Some(crate::time::Timestamp::now());
-        let mut trashed = live.clone();
-        trashed.id = "trashed".into();
-        trashed.trashed_at = Some(crate::time::Timestamp::now());
-        let mut other = live.clone();
-        other.id = "other".into();
-        other.source_profile = "other".into();
-        let state =
-            crate::server::test_support::build_test_app_state(vec![live, archived, trashed, other]);
-        let served = state.served_profile().to_string();
-        state.rename_served_profile(&served, "memory");
-        {
-            let mut metadata = state.canonical_metadata.write().await;
-            metadata.default_profile = "memory".into();
-            metadata.profiles = vec![ProfileSnapshot {
-                name: "memory".into(),
-                description: None,
-                groups: vec![Group::new("empty", "empty")],
-                projects: Vec::new(),
-            }];
-        }
-        let read = |profile: Option<&str>| {
-            let state = state.clone();
-            let query = GroupsQuery {
-                profile: profile.map(str::to_owned),
-            };
-            async move {
-                let response = list_groups(State(state), axum::extract::Query(query))
-                    .await
-                    .into_response();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-            }
-        };
-        let expected = serde_json::json!([
-            {"path": "client", "session_count": 0, "archived": false},
-            {"path": "client/api", "session_count": 1, "archived": false},
-            {"path": "empty", "session_count": 0, "archived": false},
-        ]);
-        for query in [None, Some(""), Some("memory")] {
-            assert_eq!(read(query).await, expected, "{query:?}");
-        }
-        assert_eq!(read(Some("missing")).await, serde_json::json!([]));
-        state.rename_served_profile("memory", "");
-        assert_eq!(read(None).await, expected, "canonical default profile");
-        let root = crate::session::get_app_dir()?;
-        assert!(
-            !root.join("profiles/memory").exists(),
-            "reads must not create a profile"
-        );
-        Ok(())
-    }
-
-    /// The wizard's Group list holds every group the sidebar can show: stored
-    /// empty groups and the parents of nested paths, but not the synthetic shelves.
-    #[test]
-    fn group_infos_merge_the_tree_with_session_counts() {
-        use crate::session::{
-            Group, ARCHIVED_SECTION_PATH, SCRATCH_GROUP_PATH, TRASH_SECTION_PATH,
-        };
-        let mut archived = Group::new("old", "old");
-        archived.archived_at = Some(crate::time::Timestamp::now());
-        let stored = [Group::new("empty", "empty"), archived];
-        let sessions: Vec<String> = [
-            "client/api",
-            "client/api",
-            "zeta",
-            "",
-            SCRATCH_GROUP_PATH,
-            &format!("{ARCHIVED_SECTION_PATH}/repo"),
-            TRASH_SECTION_PATH,
-        ]
-        .iter()
-        .map(|p| p.to_string())
-        .collect();
-        let got: Vec<(String, usize, bool)> = group_infos(&sessions, &stored)
-            .into_iter()
-            .map(|g| (g.path, g.session_count, g.archived))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("client".to_string(), 0, false),
-                ("client/api".to_string(), 2, false),
-                ("empty".to_string(), 0, false),
-                ("old".to_string(), 0, true),
-                ("zeta".to_string(), 1, false),
-            ]
-        );
-        assert!(group_infos(&[], &[]).is_empty());
-    }
-
     use super::*;
 
     #[test]
@@ -3595,6 +3786,459 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn served_profile_delete_does_not_queue_behind_worker_retirement() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let profile = state.served_profile().clone();
+        crate::session::Storage::new_unwatched(&profile)?;
+        let bound = state.bind_profile_for_retirement(profile.clone()).await?;
+        let _stop = bound.retain_for_worker(&state).unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            commit_profile_owned(
+                state.clone(),
+                crate::daemon::ProfileMutation::Delete {
+                    name: profile,
+                    query: crate::daemon::DeleteProfileQuery {
+                        replacement_default: None,
+                    },
+                },
+            ),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["error"], "served_profile");
+        assert!(bound.retain_for_worker(&state).is_some());
+        Ok(())
+    }
+
+    fn rename_source_profile() -> crate::daemon::ProfileMutation {
+        crate::daemon::ProfileMutation::Rename {
+            name: "source".into(),
+            body: crate::daemon::RenameProfileBody {
+                new_name: "renamed".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn queued_catalogue_rename_leaves_stop_transaction_free() -> anyhow::Result<()> {
+        use crate::daemon::lifecycle::Transaction;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = crate::session::get_profile_dir_path("source")?;
+        std::fs::create_dir_all(&source)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let reader = state.profile_namespace.read().await;
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let (queued, waiting) = tokio::sync::oneshot::channel();
+        let rename = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let rename = commit_bound_profile(state, rename_source_profile(), Some(bound));
+                tokio::pin!(rename);
+                assert!(futures_util::poll!(&mut rename).is_pending());
+                queued.send(()).unwrap();
+                rename.await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), waiting).await??;
+        assert!(
+            state.profile_namespace.try_read().is_err(),
+            "rename did not queue"
+        );
+        let stop = Transaction::try_acquire();
+
+        state.shutdown.cancel();
+        let response = tokio::time::timeout(Duration::from_secs(3), rename).await??;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+        assert!(stop.is_ok(), "queued rename held the stop transaction");
+        drop(reader);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exact_pending_stop_fences_original_profile_and_worker_without_stalling_a_send(
+    ) -> anyhow::Result<()> {
+        use crate::acp::protocol::StopAcpWorkerBody;
+        use crate::acp::runner_lifecycle::{test_support::FakeProcessControl, RunnerIdentity};
+        use crate::process::worker_registry::{self, ScopeOwnership, WorkerRecord};
+        use crate::server::acp_reconciler::WorkerRetirementClaim;
+        use crate::server::test_support::{
+            build_test_app_state_impl, refresh_canonical_metadata_for_test,
+            seed_instances_on_disk_for_test,
+        };
+        use crate::session::{Instance, Status, View};
+        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+        use anyhow::Context as _;
+        use axum::extract::Path;
+        use std::time::Duration;
+
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+        let dir = home.path().to_str().unwrap();
+        let mut a = Instance::new("worker", dir);
+        a.source_profile = "source".into();
+        a.runtime = View::Structured;
+        a.status = Status::Running;
+        let mut b = Instance::new("receiver", dir);
+        b.source_profile = "default".into();
+        b.tool = "claude".into();
+        b.status = Status::Running;
+        seed_instances_on_disk_for_test("source", vec![a.clone()]);
+        seed_instances_on_disk_for_test("default", vec![b.clone()]);
+        let source = crate::session::get_profile_dir_path("source")?;
+        let neighbor = crate::session::get_profile_dir_path("default")?;
+        let groups = neighbor.join("source-groups.json");
+        std::fs::write(&groups, "[]")?;
+        match std::fs::remove_file(source.join("groups.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        std::os::unix::fs::symlink(&groups, source.join("groups.json"))?;
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().unwrap();
+        let unit = "fixture.scope";
+        let mut record = WorkerRecord::new(
+            a.id.clone(),
+            pid,
+            worker_registry::socket_path_for(&a.id)?,
+            "fixture".into(),
+            "fixture".into(),
+            home.path().to_owned(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("source".into()),
+        )
+        .with_generation(1);
+        record.scope = ScopeOwnership::Owned { unit: unit.into() };
+        worker_registry::save(&record)?;
+        let runner = RunnerIdentity::from_record(&record);
+
+        let control = Arc::new(FakeProcessControl::default());
+        control.immortal(pid);
+        control.fail_scope(unit);
+        let state = build_test_app_state_impl(
+            vec![a.clone(), b.clone()],
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+            |_| {},
+            |s| s.with_process_control(control.clone()),
+        );
+        refresh_canonical_metadata_for_test(&state).await;
+        let pane = TmuxTestSession::from_name(crate::tmux::Session::generate_name(&b.id, &b.title));
+        let mut args = [
+            "new-session",
+            "-d",
+            "-s",
+            pane.name(),
+            "-c",
+            dir,
+            "exec cat > received",
+        ]
+        .map(String::from)
+        .to_vec();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
+        assert!(crate::tmux::tmux_command().args(args).status()?.success());
+        wait_for_pane_command(&only_pane_id(pane.name()), "cat");
+        crate::tmux::refresh_session_cache();
+
+        let mut request = tokio::spawn(crate::server::api::stop_acp_worker(
+            State(state.clone()),
+            Path(a.id.clone()),
+            Ok(Json(StopAcpWorkerBody::stop(0))),
+        ));
+        tokio::select! {
+            result = &mut request => {
+                let response = result?;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+                anyhow::bail!("stop returned before TERM: {status} {}", String::from_utf8_lossy(&body));
+            }
+            term = tokio::time::timeout(Duration::from_secs(3), control.terminated()) => {
+                term.context("Worker did not receive TERM")?;
+            }
+        }
+        let rename_session = || {
+            crate::server::api::rename_session(
+                State(state.clone()),
+                Path(a.id.clone()),
+                HeaderMap::new(),
+                Ok(Json(crate::daemon::RenameSessionBody {
+                    title: Some("new title".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                })),
+            )
+        };
+        let mut contended_edit = Box::pin(rename_session());
+        assert!(futures_util::poll!(&mut contended_edit).is_pending());
+        assert!(state.profile_namespace.try_write().is_ok());
+        let refused = tokio::time::timeout(Duration::from_secs(1), contended_edit)
+            .await
+            .context("Session rename exceeded its contention budget while the Worker was stopping")?
+            .into_response();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        let storage = crate::session::Storage::open_unwatched("source")?;
+        assert_eq!(storage.load()?[0].title, a.title);
+        assert!(
+            !request.is_finished(),
+            "rename must refuse before exact stop returns"
+        );
+
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let lane = bound.lane.clone();
+        let mut rename = Box::pin(commit_bound_profile(
+            state.clone(),
+            rename_source_profile(),
+            Some(bound),
+        ));
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(
+            lane.try_read().is_err(),
+            "profile rename did not queue behind retirement"
+        );
+        assert!(state.profile_namespace.try_read().is_ok());
+        let pending = tokio::time::timeout(Duration::from_secs(8), request)
+            .await
+            .context("stop did not return Pending for the unproven scope")??;
+        assert_eq!(pending.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            pending.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "acp_worker_retirement_pending"
+        );
+        assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_none());
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(state.profile_namespace.try_read().is_ok());
+        let retry = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::server::api::stop_acp_worker(
+                State(state.clone()),
+                Path(a.id.clone()),
+                Ok(Json(StopAcpWorkerBody::stop(0))),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            retry.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        let alias_target_rename = commit_profile_owned(
+            state.clone(),
+            crate::daemon::ProfileMutation::Rename {
+                name: "default".into(),
+                body: crate::daemon::RenameProfileBody {
+                    new_name: "moved-neighbor".into(),
+                },
+            },
+        )
+        .await;
+        assert_eq!(
+            alias_target_rename.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        assert!(neighbor.is_dir() && groups.is_file());
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::server::api::send_message(
+                State(state.clone()),
+                Path(b.id),
+                Ok(Json(crate::server::api::SendMessageRequest {
+                    message: "profile B still receives".into(),
+                    revive: false,
+                })),
+            ),
+        )
+        .await
+        .context("send on the other profile stalled")?
+        .into_response();
+        assert_eq!(sent.status(), StatusCode::OK);
+        let received = home.path().join("received");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while std::fs::read_to_string(&received).unwrap_or_default()
+                != "profile B still receives\n"
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("terminal received {:?}", std::fs::read_to_string(&received)))?;
+
+        assert!(!crate::session::get_profile_dir_path("renamed")?.exists());
+        assert_eq!(
+            worker_registry::load_strict(&a.id)?
+                .as_ref()
+                .map(RunnerIdentity::from_record),
+            Some(runner)
+        );
+        control.exit(pid);
+        state.acp_supervisor.retry_pending_teardowns().await;
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_none());
+        control.exit_scope(unit);
+        state.acp_supervisor.retry_pending_teardowns().await;
+        drop(rename);
+        drop(
+            tokio::time::timeout(Duration::from_secs(3), lane.write_owned())
+                .await
+                .context("the original scope settled but the profile fence remained")?,
+        );
+        assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_some());
+        assert!(state.aliased_worker_stores.try_write().is_ok());
+        let instance_lock = state.instance_lock(&a.id).await;
+        let instance = instance_lock.lock().await;
+        let refused = tokio::time::timeout(Duration::from_secs(3), rename_session())
+            .await
+            .context("Session rename waited for the instance lock")?
+            .into_response();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        assert!(state.profile_namespace.try_read().is_ok());
+        drop(instance);
+        assert_eq!(
+            rename_session().await.into_response().status(),
+            StatusCode::OK
+        );
+        assert_eq!(storage.load()?[0].title, "new title");
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let renamed = commit_bound_profile(state, rename_source_profile(), Some(bound)).await;
+        if renamed.status() != StatusCode::OK {
+            let status = renamed.status();
+            let body = axum::body::to_bytes(renamed.into_body(), 4096).await?;
+            anyhow::bail!(
+                "settled profile rename: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        assert!(crate::session::get_profile_dir_path("renamed")?.is_dir());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_profile_writer_waits_locally_and_refuses_a_recreated_target(
+    ) -> anyhow::Result<()> {
+        use crate::daemon::lifecycle::Transaction;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = crate::session::get_profile_dir_path("source")?;
+        std::fs::create_dir_all(&source)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let lane = bound.lane.clone();
+        let retention = lane.read().await;
+        let rename = commit_bound_profile(state.clone(), rename_source_profile(), Some(bound));
+        tokio::pin!(rename);
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(
+            lane.try_read().is_err(),
+            "rename did not queue behind retirement"
+        );
+        assert!(
+            state.profile_namespace.try_read().is_ok(),
+            "an unrelated reader is stalled"
+        );
+        drop(Transaction::try_acquire()?);
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+
+        let original = source.with_file_name("original");
+        std::fs::rename(&source, &original)?;
+        std::fs::create_dir(&source)?;
+        let marker = source.join("replacement");
+        std::fs::write(&marker, "keep")?;
+        drop(retention);
+
+        let response = tokio::time::timeout(Duration::from_secs(3), rename).await?;
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "stale_target"
+        );
+        assert!(original.is_dir());
+        assert_eq!(std::fs::read_to_string(marker)?, "keep");
+        assert!(!source.with_file_name("renamed").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn catalogue_rename_distinguishes_busy_and_unavailable_transaction() -> anyhow::Result<()>
+    {
+        use crate::daemon::lifecycle::Transaction;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = crate::session::get_profile_dir_path("source")?;
+        std::fs::create_dir_all(&source)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let host = Transaction::try_acquire()?;
+        let reader = state.profile_namespace.read().await;
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let rename = commit_bound_profile(state.clone(), rename_source_profile(), Some(bound));
+        tokio::pin!(rename);
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(
+            state.profile_namespace.try_read().is_err(),
+            "rename did not queue"
+        );
+        drop(reader);
+        let busy = tokio::time::timeout(Duration::from_secs(3), rename).await?;
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            busy.headers()[crate::daemon::ERROR_CODE_HEADER],
+            crate::daemon::ApiErrorCode::LifecycleLocked.as_str(),
+        );
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+        drop(host);
+
+        let lock =
+            crate::daemon::host_transport::local_socket_path()?.with_file_name("transaction.lock");
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644))?;
+        let unavailable = commit_profile_owned(state, rename_source_profile()).await;
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!unavailable
+            .headers()
+            .contains_key(crate::daemon::ERROR_CODE_HEADER));
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn cancelled_catalogue_waiter_cannot_abandon_rename_adoption() -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = crate::session::get_app_dir()?;
@@ -3602,7 +4246,7 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("source")?;
         let mut row = crate::session::Instance::new("rename producer", "/tmp");
         row.source_profile = "source".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         storage.update(|rows, _| {
             rows.push(row.clone());
@@ -3653,6 +4297,7 @@ mod tests {
         );
         tokio::pin!(enqueue);
         assert!(futures_util::poll!(&mut enqueue).is_pending());
+        state.shutdown.cancel();
         resume.send(())?;
         assert_eq!(enqueue.await.unwrap().seq, 0);
         assert_eq!(&*state.served_profile(), "renamed");
@@ -3865,6 +4510,14 @@ mod tests {
                 "alpha",
                 &["alpha"][..],
             ),
+            (
+                "POST",
+                "/api/profiles",
+                r#"{"name":"gamma"}"#,
+                StatusCode::CREATED,
+                "alpha",
+                &["alpha", "gamma"][..],
+            ),
         ] {
             if method == "DELETE" {
                 for replacement in ["gamma", "missing"] {
@@ -3992,35 +4645,6 @@ mod tests {
     }
 
     #[test]
-    fn derive_sleep_inhibit_status_gates_held_on_backend() {
-        // The last two rows are unreachable from the writer but pin the pure
-        // gate, proving `currently_held` excludes prevent_sleep_enabled.
-        // (prevent_sleep_enabled, slot_present, backend_available) -> currently_held
-        let cases = [
-            // supported host actively holding the assertion
-            ((true, true, true), true),
-            // toggle on but every session idle past grace: slot released
-            ((true, false, true), false),
-            // backend latched unavailable or no-op platform: the slot is kept
-            // to suppress respawns, yet no real assertion is held
-            ((true, true, false), false),
-            // gate guard: enabled must not force held when the backend is down
-            ((false, true, false), false),
-            // gate guard: held tracks slot AND backend, never prevent_sleep_enabled
-            ((false, true, true), true),
-        ];
-        for ((enabled, slot, avail), held) in cases {
-            let s = derive_sleep_inhibit_status(enabled, slot, avail);
-            assert_eq!(
-                s.currently_held, held,
-                "enabled={enabled} slot={slot} avail={avail}"
-            );
-            assert_eq!(s.prevent_sleep_enabled, enabled);
-            assert_eq!(s.backend_available, avail);
-        }
-    }
-
-    #[test]
     fn cityhall_profile_leaf_allows_only_the_curated_trash_cluster() {
         // Every curated leaf, on its own and bundled, is permitted.
         assert_eq!(
@@ -4134,87 +4758,14 @@ mod tests {
     }
 
     #[test]
-    fn custom_agent_entries_filter_empty_and_builtin_names_and_sort() {
-        let entries = build_custom_agent_infos(
-            &custom_agents(&[
-                ("", "codex"),
-                ("empty-command", ""),
-                ("   ", "codex"),
-                ("whitespace-command", "   "),
-                ("claude", "ssh -t prod.example claude"),
-                ("zeta", "zeta-cmd"),
-                ("remote-codex", "ssh -t prod.example codex"),
-                ("alpha", "alpha-cmd"),
-            ]),
-            &HashMap::new(),
-            &HashMap::new(),
-            &unrestricted(),
-        );
-
-        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["alpha", "remote-codex", "zeta"],
-            "sorted by name"
-        );
-        assert!(entries.iter().all(|entry| entry.kind == "custom"));
-    }
-
-    #[test]
-    fn custom_agent_acp_capable_tracks_acp_cmd_and_detect_as() {
-        let custom = custom_agents(&[("oc-sp", "ocp run sp"), ("plain", "ssh host claude")]);
-        let acp = custom_agents(&[
-            ("oc-sp", "ocp run sp acp"),
-            // An entry whose command is malformed must not flip capability on.
-            ("broken", "ocp run \"unterminated"),
-        ]);
-        let entries = build_custom_agent_infos(&custom, &acp, &HashMap::new(), &unrestricted());
-
-        let oc_sp = entries.iter().find(|e| e.name == "oc-sp").unwrap();
-        assert!(oc_sp.acp_capable, "agent with a valid acp cmd is capable");
-        let plain = entries.iter().find(|e| e.name == "plain").unwrap();
-        assert!(!plain.acp_capable, "agent with no acp cmd is tmux-only");
-    }
-
-    #[test]
-    fn custom_agent_acp_capable_via_detect_as_inheritance() {
-        // A wrapper that inherits a registry-backed base (claude) is
-        // structured-capable through the base adapter, with no agent_acp_cmd.
-        // A wrapper inheriting a terminal-only base (cursor) stays tmux-only.
-        let custom = custom_agents(&[
-            ("lenovo-claude", "CLAUDE_CONFIG_DIR=/work claude"),
-            ("my-cursor", "agent"),
-        ]);
-        let detect_as = custom_agents(&[("lenovo-claude", "claude"), ("my-cursor", "cursor")]);
-        let entries =
-            build_custom_agent_infos(&custom, &HashMap::new(), &detect_as, &unrestricted());
-
-        let lenovo = entries.iter().find(|e| e.name == "lenovo-claude").unwrap();
-        assert!(
-            lenovo.acp_capable,
-            "wrapper inheriting claude is acp-capable via the base adapter"
-        );
-        let cursor = entries.iter().find(|e| e.name == "my-cursor").unwrap();
-        assert!(
-            !cursor.acp_capable,
-            "wrapper inheriting a terminal-only base stays tmux-only"
-        );
-    }
-
-    #[test]
     fn a_custom_agent_is_always_yolo_only_in_the_views_that_run_an_always_yolo_base() {
         let custom = custom_agents(&[
             ("my-pi", "pi --profile work"),
             ("own-pi", "pi"),
             ("my-claude", "claude"),
-            ("my-settl", "settl"),
         ]);
-        let detect_as = custom_agents(&[
-            ("my-pi", "pi"),
-            ("own-pi", "pi"),
-            ("my-claude", "claude"),
-            ("my-settl", "settl"),
-        ]);
+        let detect_as =
+            custom_agents(&[("my-pi", "pi"), ("own-pi", "pi"), ("my-claude", "claude")]);
         let acp = custom_agents(&[("own-pi", "own-pi-acp")]);
         let entries = build_custom_agent_infos(&custom, &acp, &detect_as, &unrestricted());
         // (terminal, structured): a terminal session runs the base CLI, a structured one its adapter.
@@ -4222,7 +4773,6 @@ mod tests {
             ("my-pi", (true, true)),
             ("own-pi", (true, false)),
             ("my-claude", (false, false)),
-            ("my-settl", (true, false)),
         ] {
             let entry = entries.iter().find(|e| e.name == name).unwrap();
             assert_eq!(
@@ -4231,78 +4781,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn adapter_install_command_resolves_by_binary_name() {
-        for (command, expected) in [
-            (
-                Some("codex-acp"),
-                Some("npm install -g @agentclientprotocol/codex-acp@latest"),
-            ),
-            (
-                Some("/data/aoe/bin/aoe-agent"),
-                Some("aoe acp doctor --fix --adapter aoe-agent"),
-            ),
-            (Some("unknown-acp"), None),
-            (None, None),
-        ] {
-            assert_eq!(
-                adapter_install_command(command).as_deref(),
-                expected,
-                "{command:?}"
-            );
-        }
-    }
-
-    /// The wizard names the runtime that isn't running, so it's reported
-    /// whether or not it's available.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn docker_status_names_the_configured_runtime() {
-        use crate::session::config::ContainerRuntimeName;
-        let _home = crate::session::test_support::isolate_app_dir();
-        for (runtime, value, display) in [
-            (ContainerRuntimeName::Docker, "docker", "Docker"),
-            (ContainerRuntimeName::Podman, "podman", "Podman"),
-            (
-                ContainerRuntimeName::AppleContainer,
-                "apple_container",
-                "Apple Container",
-            ),
-        ] {
-            crate::session::config::update_config(|c| c.sandbox.container_runtime = runtime)
-                .unwrap();
-            let Json(status) = docker_status().await;
-            assert_eq!(status.runtime.as_deref(), Some(value), "{display}");
-            assert_eq!(status.runtime_name, Some(display));
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn update_status_with_checks_off_reports_a_command_that_updates() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::update_config(|c| {
-            c.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
-        })
-        .unwrap();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let Json(status) = get_update_status(State(state)).await;
-        assert!(!status.update_available);
-        let exe_dir = std::env::current_exe().unwrap();
-        let exe_dir =
-            shell_words::quote(&exe_dir.parent().unwrap().display().to_string()).into_owned();
-        assert_eq!(
-            status.install_method,
-            crate::update::install::InstallKind::Unknown
-        );
-        assert_eq!(
-            status.update_command,
-            format!(
-                "curl -fsSL https://raw.githubusercontent.com/agent-of-empires/agent-of-empires/main/scripts/install.sh | INSTALL_DIR={exe_dir} bash"
-            )
-        );
     }
 
     #[tokio::test]
@@ -4344,409 +4822,88 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    /// A declaration that takes over a bundled agent replaces its launch command,
-    /// not the ACP adapter the host registered for that identity, so the row
-    /// still reports `omp acp`. A plugin naming any other tool has no adapter
-    /// and must not advertise one.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_plugin_row_reports_only_the_adapter_the_host_registered() {
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
+    async fn builtin_agent_reports_acp_always_yolo_from_effective_adapter() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let manifest = r#"
-id = "aoe.takeover"
-name = "Takeover"
-version = "1.0.0"
-api_version = 33
-
-[[agent_integrations]]
-tool = "omp"
-display_name = "Takeover Pi"
-command = "omp --takeover"
-[agent_integrations.launch]
-instruction_flag = "--prompt={}"
-
-[[agent_integrations]]
-tool = "zzzeta"
-display_name = "Zeta"
-icon = "rocket"
-command = "zzzeta"
-
-[[agent_integrations]]
-tool = "zzplain"
-command = "zzplain"
-"#;
-        let dir = crate::plugin::plugins_dir().unwrap().join("aoe.takeover");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-        crate::session::update_config(|config| {
-            config.plugins.insert(
-                "aoe.takeover".into(),
-                crate::session::PluginConfig {
-                    dev: true,
-                    source: Some("local".into()),
-                    grant: Some(crate::session::CapabilityGrant {
-                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
-                            manifest.as_bytes(),
-                        ),
-                        capabilities: Vec::new(),
-                        granted_at: crate::time::Timestamp::now(),
-                    }),
-                    ..Default::default()
-                },
-            );
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("copilot".into(), "pi".into());
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".into(), "pi".into());
         })
         .unwrap();
-        crate::plugin::reload_registry();
-        crate::session::create_profile("default").unwrap();
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let Ok(Json(agents)) =
-            list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
-        else {
+        let Ok(Json(agents)) = list_agents(State(state.clone()), Default::default()).await else {
             panic!("list_agents failed");
         };
+        let copilot = agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot.always_yolo, copilot.acp_always_yolo),
+            (false, true)
+        );
+        let claude = agents.iter().find(|a| a.name == "claude").unwrap();
+        assert_eq!((claude.always_yolo, claude.acp_always_yolo), (false, false));
 
-        let takeover = agents
-            .iter()
-            .find(|agent| agent.name == "omp")
-            .expect("the declared tool is listed");
-        assert_eq!(takeover.kind, "plugin");
-        assert!(takeover.acp_capable);
-        assert_eq!(takeover.acp_command.as_deref(), Some("omp"));
-        assert_eq!(takeover.acp_args, vec!["acp".to_string()]);
-
-        let foreign = agents
-            .iter()
-            .find(|agent| agent.name == "zzzeta")
-            .expect("the plugin row is listed");
-        assert!(!foreign.acp_capable);
-        assert!(foreign.acp_command.is_none());
-        assert!(foreign.acp_args.is_empty());
-
-        let name_and_icon = |tool: &str| {
-            let row = agents.iter().find(|agent| agent.name == tool).unwrap();
-            (row.display_name.as_str(), row.icon.as_deref())
+        // A repository config alias overrides the profile for that project's structured create.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            "[session.agent_detect_as]\ncopilot = \"claude\"\n",
+        )
+        .unwrap();
+        let query = AgentsQuery {
+            path: Some(repo.path().to_string_lossy().into_owned()),
+            ..Default::default()
         };
-        assert_eq!(name_and_icon("omp"), ("Takeover Pi", None));
-        assert_eq!(name_and_icon("zzzeta"), ("Zeta", Some("rocket")));
-        assert_eq!(name_and_icon("zzplain"), ("zzplain", None));
-        assert_eq!(name_and_icon("codex"), ("Codex", None));
-        assert_eq!(name_and_icon("claude"), ("Claude Code", None));
+        let Ok(Json(repo_agents)) = list_agents(State(state), axum::extract::Query(query)).await
+        else {
+            panic!("list_agents with repo failed");
+        };
+        let copilot_in_repo = repo_agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot_in_repo.always_yolo, copilot_in_repo.acp_always_yolo),
+            (false, false)
+        );
     }
 
-    /// Both fields follow the structured create check, so a custom agent counts when its
-    /// adapter is on the configured `environment` PATH. A preparation hook makes a missing
-    /// adapter create-ready but never installed, which the Import tab relies on: the
-    /// profile's, or the requested project repository's unless the create is scratch.
     #[tokio::test]
     #[serial_test::serial]
-    async fn acp_installed_and_create_ready_match_the_structured_create_check() {
-        use crate::session::config::repo_config::{compute_hooks_hash, trust_repo};
-        use std::os::unix::fs::PermissionsExt;
+    async fn agents_list_a_missing_featured_agent_and_one_selectable_default() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let bin = tempfile::tempdir().unwrap();
-        let adapter = format!("aoe-test-adapter-{}", std::process::id());
-        std::fs::write(bin.path().join(&adapter), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(
-            bin.path().join(&adapter),
-            std::fs::Permissions::from_mode(0o755),
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.zzmissing\"]\nsource = \"gh:acme/zzmissing\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
         )
         .unwrap();
-        // A custom agent runs its registry base's adapter, and only `vibe`'s is on the fixture PATH.
-        std::fs::write(bin.path().join("vibe-acp"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(
-            bin.path().join("vibe-acp"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
         crate::session::config::update_config(|config| {
             config
                 .session
                 .custom_agents
-                .insert("repo-loses".into(), "true".into());
-            config
-                .session
-                .agent_detect_as
-                .insert("repo-loses".into(), "vibe".into());
-            for (name, acp) in [
-                ("on-path", Some(format!("{adapter} acp"))),
-                ("missing", Some(format!("{adapter}-missing acp"))),
-                ("terminal", None),
-            ] {
-                config
-                    .session
-                    .custom_agents
-                    .insert(name.into(), "true".into());
-                if let Some(acp) = acp {
-                    config.session.agent_acp_cmd.insert(name.into(), acp);
-                }
-            }
-            config.environment = vec![format!("PATH={}", bin.path().display())];
+                .insert("wrapper".into(), "pi".into());
+            config.session.default_tool = Some("wrapper".into());
         })
         .unwrap();
-        let repo_with_on_launch = || {
-            let repo = tempfile::tempdir().unwrap();
-            let dir = repo.path().join(".agent-of-empires");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("config.toml"),
-                "[hooks]\non_launch = [\"npm install\"]\n",
-            )
-            .unwrap();
-            repo
-        };
-        let plain = tempfile::tempdir().unwrap();
-        let realiased = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(realiased.path().join(".agent-of-empires")).unwrap();
-        std::fs::write(
-            realiased.path().join(".agent-of-empires/config.toml"),
-            "[session.agent_detect_as]\nrepo-loses = \"cursor\"\nterminal = \"vibe\"\n",
-        )
-        .unwrap();
-        let awaiting = repo_with_on_launch();
-        let trusted = repo_with_on_launch();
-        let on_launch = crate::session::HooksConfig {
-            on_launch: vec!["npm install".into()],
-            ..Default::default()
-        };
-        trust_repo(trusted.path(), Some(&compute_hooks_hash(&on_launch)), None).unwrap();
-        // CityHall's create uses the operator's first registered project.
-        crate::session::projects::add(
-            "default",
-            crate::session::ProjectScope::Global,
-            crate::session::Project::new(
-                "hooked",
-                trusted.path().to_string_lossy(),
-                crate::session::ProjectScope::Global,
-            ),
-            false,
-        )
-        .unwrap();
-        // (label, profile on_create hook, CityHall, project, scratch, then create-ready for
-        // `missing`, `repo-loses` and the profile-terminal `terminal`). The profile hook persists
-        // once set, so its case comes last.
-        let cases = [
-            ("no project", false, false, None, false, false, true, false),
-            (
-                "no hooks",
-                false,
-                false,
-                Some(plain.path()),
-                false,
-                false,
-                true,
-                false,
-            ),
-            (
-                "trusted repo hook",
-                false,
-                false,
-                Some(trusted.path()),
-                false,
-                true,
-                true,
-                false,
-            ),
-            (
-                "repo hook awaiting trust",
-                false,
-                false,
-                Some(awaiting.path()),
-                false,
-                true,
-                true,
-                false,
-            ),
-            (
-                "scratch with a repo hook",
-                false,
-                false,
-                Some(trusted.path()),
-                true,
-                false,
-                true,
-                false,
-            ),
-            (
-                "repo re-aliases the agents",
-                false,
-                false,
-                Some(realiased.path()),
-                false,
-                false,
-                false,
-                true,
-            ),
-            (
-                "CityHall ignores the caller's path",
-                false,
-                true,
-                Some(plain.path()),
-                false,
-                true,
-                true,
-                false,
-            ),
-            (
-                "CityHall ignores scratch",
-                false,
-                true,
-                Some(plain.path()),
-                true,
-                true,
-                true,
-                false,
-            ),
-            ("profile hook", true, false, None, false, true, true, false),
-        ];
-        for (label, profile_hook, cityhall, project, scratch, missing, loses, terminal) in cases {
-            if profile_hook {
-                crate::session::config::update_config(|config| {
-                    config.hooks.on_create = vec!["npm install".into()];
-                })
-                .unwrap();
-            }
-            let state = if cityhall {
-                crate::server::test_support::build_test_app_state_cityhall(Vec::new())
-            } else {
-                crate::server::test_support::build_test_app_state(Vec::new())
-            };
-            let query = AgentsQuery {
-                path: project.map(|path: &std::path::Path| path.display().to_string()),
-                scratch,
-                ..Default::default()
-            };
-            let Ok(Json(agents)) = list_agents(State(state), axum::extract::Query(query)).await
-            else {
-                panic!("{label}: list_agents failed");
-            };
-            for (name, installed, create_ready) in [
-                ("on-path", true, true),
-                ("missing", false, missing),
-                ("terminal", false, terminal),
-                ("repo-loses", true, loses),
-            ] {
-                let agent = agents.iter().find(|a| a.name == name).unwrap();
-                assert_eq!(agent.acp_installed, installed, "{label}: {name} installed");
-                assert_eq!(
-                    agent.acp_create_ready, create_ready,
-                    "{label}: {name} create-ready"
-                );
-                assert_eq!(agent.display_name, name);
-            }
-            let terminal_agent = agents.iter().find(|a| a.name == "terminal").unwrap();
-            assert!(
-                !terminal_agent.acp_capable,
-                "{label}: capability stays profile-only"
-            );
-            let claude = agents.iter().find(|a| a.name == "claude").unwrap();
-            assert_eq!(claude.display_name, "Claude Code");
-        }
-    }
-
-    #[test]
-    fn acp_command_fields_substitute_data_dir() {
-        let dir = std::path::Path::new("/tmp/aoe-data");
-        let spec = crate::acp::AgentSpec {
-            command: "${aoe_data_dir}/bin/custom-acp".into(),
-            args: vec![],
-            description: "custom".into(),
-            env_allowlist: None,
-        };
-        let (cmd, _) = acp_command_fields(Some(&spec), Some(dir));
-        let cmd = cmd.expect("spec has a command");
-        assert!(
-            !cmd.contains("${aoe_data_dir}"),
-            "placeholder must be substituted"
-        );
-        assert!(cmd.starts_with("/tmp/aoe-data/"));
-
-        // The bundled agent resolves through the adapter install, so its
-        // command is the bare binary token, not a data-dir path (#3553).
-        let registry = crate::acp::AgentRegistry::with_defaults();
-        let (cmd, _) = acp_command_fields(registry.get("aoe-agent"), Some(dir));
-        assert_eq!(cmd.as_deref(), Some("aoe-agent"));
-    }
-
-    #[test]
-    fn custom_agent_entries_omit_acp_command_fields() {
-        let entries = build_custom_agent_infos(
-            &custom_agents(&[("oc-sp", "ocp run sp")]),
-            &custom_agents(&[("oc-sp", "ocp run sp acp")]),
-            &HashMap::new(),
-            &unrestricted(),
-        );
-        let value = serde_json::to_value(&entries).unwrap();
-        assert!(value[0].get("acp_command").is_none());
-        assert!(value[0].get("acp_args").is_none());
-        // The custom acp command must not leak via the new fields.
-        assert!(!value.to_string().contains("ocp run sp"));
-    }
-
-    /// Global-only systemd leaves save machine-wide; invalid leaves write nothing.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn systemd_settings_save_machine_wide_and_reject_invalid_leaves() {
-        use serde_json::json;
-        let home = tempfile::TempDir::new().unwrap();
-        let _home = crate::session::test_support::isolate_home(home.path());
         let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let save = |body: serde_json::Value| {
-            let state = state.clone();
-            async move {
-                let response = update_settings(
-                    State(state),
-                    axum::extract::Query(SettingsQuery {
-                        profile: None,
-                        layer: None,
-                    }),
-                    HeaderMap::new(),
-                    None,
-                    Some(axum::Extension(Principal::LocalPeer { uid: 0 })),
-                    Ok(Json(body)),
-                )
-                .await
-                .into_response();
-                let status = response.status();
-                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                (status, String::from_utf8_lossy(&body).into_owned())
-            }
+        let Ok(Json(agents)) = list_agents(State(state), Default::default()).await else {
+            panic!("list_agents failed");
         };
-        let (status, _) = save(json!({"systemd": {
-            "enabled": false, "slice": "aoe-{profile}.slice", "memory_max": "4G", "tasks_max": 512,
-        }}))
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let saved = crate::session::Config::load().unwrap().systemd;
-        assert!(!saved.enabled);
-        assert_eq!(saved.slice, "aoe-{profile}.slice");
-        assert_eq!(saved.memory_max.as_deref(), Some("4G"));
-        assert_eq!(saved.tasks_max, 512);
-        assert!(
-            saved.survive_daemon_restart,
-            "untouched leaves keep their value"
-        );
-        let profile = crate::session::load_profile_config("test").unwrap();
-        assert!(serde_json::to_value(profile)
-            .unwrap()
-            .get("systemd")
-            .is_none());
-        for (field, value) in [
-            ("slice", json!("aoe.service")),
-            ("memory_max", json!("4GB")),
-        ] {
-            let (status, body) = save(json!({"systemd": {field: value}})).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
-            assert!(
-                body.contains(&format!("systemd.{field}")),
-                "{field}: {body}"
-            );
-        }
-        let after = crate::session::Config::load().unwrap().systemd;
-        assert_eq!(after.slice, "aoe-{profile}.slice");
-        assert_eq!(after.memory_max.as_deref(), Some("4G"));
+        let missing: Vec<_> = agents.iter().filter(|a| a.name == "zzmissing").collect();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].unavailable.is_some() && !missing[0].default);
+        let defaults: Vec<_> = agents.iter().filter(|a| a.default).collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].name, "wrapper");
+        assert!(defaults[0].unavailable.is_none());
     }
 
     #[tokio::test]
@@ -4835,6 +4992,44 @@ command = "zzplain"
         crate::telemetry::consent::set_consent(false).unwrap();
     }
 
+    /// #7274: two windows that switch plugins without reading in between keep each other's switch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn muting_a_plugin_keeps_the_mutes_other_windows_saved() {
+        use serde_json::json;
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (ok, bad) = (StatusCode::OK, StatusCode::BAD_REQUEST);
+        for (value, status, muted) in [
+            (json!({"add": ["a.x"], "remove": []}), ok, vec!["a.x"]),
+            (json!({"add": ["b.y"]}), ok, vec!["a.x", "b.y"]),
+            (json!({"add": ["b.y"]}), ok, vec!["a.x", "b.y"]),
+            (json!({"remove": ["a.x"]}), ok, vec!["b.y"]),
+            (json!({"add": ["a.x"], "toggle": []}), bad, vec!["b.y"]),
+            (json!({"add": [1]}), bad, vec!["b.y"]),
+            (json!([1]), bad, vec!["b.y"]),
+            (json!(["c.z"]), ok, vec!["c.z"]),
+        ] {
+            let response = update_settings(
+                State(state.clone()),
+                axum::extract::Query(SettingsQuery {
+                    profile: None,
+                    layer: Some("machine".into()),
+                }),
+                HeaderMap::new(),
+                None,
+                None,
+                Ok(Json(json!({"web": {"notify_muted_plugins": value}}))),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), status, "{value}");
+            let saved = crate::session::Config::load().unwrap().web;
+            assert_eq!(saved.notify_muted_plugins, muted, "{value}");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn theme_save_drops_a_late_older_write_of_the_same_leaf() {
@@ -4852,6 +5047,7 @@ command = "zzplain"
                     headers,
                     Ok(Json(ThemePatch {
                         name,
+                        web_name: None,
                         color_mode: mode,
                     })),
                 )
@@ -4875,7 +5071,7 @@ command = "zzplain"
         );
 
         // A fresh name still lands when its stale color mode is dropped from the same patch.
-        let name = crate::tui::styles::available_themes().remove(0);
+        let name = crate::theme::available_themes().remove(0);
         assert_eq!(
             save("tab1.1", Some(name.clone()), Some(ColorMode::Truecolor)).await,
             StatusCode::OK
@@ -4883,6 +5079,34 @@ command = "zzplain"
         let theme = crate::session::Config::load().unwrap().theme;
         assert_eq!(theme.name, name);
         assert_eq!(theme.color_mode, ColorMode::Palette);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_web_theme_paints_the_dashboard_and_leaves_the_terminal_app_alone() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        // (PATCH body, the dashboard's theme after it, the terminal app's)
+        for (body, web, terminal) in [
+            (serde_json::json!({"name": "dracula"}), "dracula", "dracula"),
+            (serde_json::json!({"web_name": "light"}), "light", "dracula"),
+            (serde_json::json!({"name": "empire"}), "light", "empire"),
+            (serde_json::json!({"web_name": ""}), "empire", "empire"),
+        ] {
+            let patch = serde_json::from_value(body.clone()).unwrap();
+            let saved = update_theme(State(state.clone()), HeaderMap::new(), Ok(Json(patch)))
+                .await
+                .into_response();
+            assert_eq!(saved.status(), StatusCode::OK, "{body}");
+            let Json(painted) = get_current_theme(State(state.clone())).await;
+            assert_eq!(painted.name, web, "{body}");
+            assert_eq!(
+                crate::session::config::resolve_theme_name(),
+                terminal,
+                "{body}"
+            );
+        }
     }
 
     async fn put_default_model(
@@ -5086,181 +5310,6 @@ command = "zzplain"
         );
     }
 
-    /// A rename or delete reaching the profile between the PUT's check and its write waits for
-    /// the write, even when the request is cancelled, so nothing recreates the old name and a
-    /// rename carries the new default.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn agent_default_model_put_holds_the_profile_against_a_rename_or_delete(
-    ) -> anyhow::Result<()> {
-        use crate::daemon::ProfileMutation;
-        let mutation = |rename: bool| {
-            if rename {
-                ProfileMutation::Rename {
-                    name: "work".into(),
-                    body: crate::daemon::RenameProfileBody {
-                        new_name: "renamed".into(),
-                    },
-                }
-            } else {
-                ProfileMutation::Delete {
-                    name: "work".into(),
-                    query: Default::default(),
-                }
-            }
-        };
-        for (rename, cancelled) in [(true, false), (false, false), (true, true), (false, true)] {
-            let name = format!(
-                "{}{}",
-                if rename { "rename" } else { "delete" },
-                if cancelled { ", cancelled" } else { "" }
-            );
-            // A fresh app dir per row, so no row sees another's profiles.
-            let _home = crate::session::test_support::isolate_app_dir();
-            let root = crate::session::get_app_dir()?;
-            crate::session::purge_owners::initialize(&root)?;
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            let carried_to = rename.then_some("renamed");
-            // A delete must leave a profile behind.
-            crate::session::create_profile("other")?;
-            crate::session::create_profile("work")?;
-            assert!(
-                root.join("profiles/work").exists() && !root.join("profiles/renamed").exists(),
-                "{name}: the row's fixture"
-            );
-            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let (entered, checked) = tokio::sync::oneshot::channel();
-            let (resume, paused) = std::sync::mpsc::channel();
-            *AGENT_DEFAULT_MODEL_CHECKED.lock().unwrap() = Some(ProfileCommitPause {
-                profile: "work".into(),
-                entered,
-                resume: paused,
-            });
-            let mut put = tokio::spawn({
-                let state = state.clone();
-                async move { put_default_model(&state, "work", "claude", "m").await }
-            });
-            reach_checkpoint(&AGENT_DEFAULT_MODEL_CHECKED, checked, &mut put, &name).await;
-            let put = if cancelled {
-                put.abort();
-                assert!(put.await.unwrap_err().is_cancelled(), "{name}");
-                None
-            } else {
-                Some(put)
-            };
-            assert!(
-                state.profile_namespace.try_write().is_err(),
-                "{name}: the PUT must hold the namespace between its check and its write"
-            );
-            let commit = tokio::spawn(commit_profile(state.clone(), mutation(rename)));
-            // With the namespace held, a failed read means the mutation is queued for it.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-            while state.profile_namespace.try_read().is_ok() {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "{name} never queued"
-                );
-                tokio::task::yield_now().await;
-            }
-            assert!(!commit.is_finished(), "{name}");
-            resume.send(())?;
-            if let Some(put) = put {
-                let (status, _, body) = put.await?;
-                assert_eq!(status, StatusCode::OK, "{name}: {body}");
-            }
-            // The mutation gets the namespace only once the write releases it.
-            assert_eq!(commit.await?.status(), StatusCode::OK, "{name}");
-            assert!(
-                !root.join("profiles/work").exists(),
-                "{name}: the PUT recreated the profile"
-            );
-            if let Some(carried_to) = carried_to {
-                assert_eq!(
-                    profile_acp(carried_to)["acp_defaults"]["claude"]["model"],
-                    "m",
-                    "{name}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// A machine-wide save cancelled after its write lands still tells the plugin it changed: a
-    /// retry of its stamp is stale, so nothing else would.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn a_cancelled_plugin_settings_save_still_notifies_the_plugin() -> anyhow::Result<()> {
-        use serde_json::json;
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let source = tempfile::tempdir()?;
-        std::fs::write(
-            source.path().join("aoe-plugin.toml"),
-            "id = \"acme.notify\"\nname = \"Notify\"\nversion = \"1.0.0\"\napi_version = 14\n[[settings]]\nkey = \"text\"\nlabel = \"Text\"\ntype = \"string\"\ndefault = \"old\"\n",
-        )?;
-        crate::plugin::install::install(source.path().to_str().unwrap(), true, false).await?;
-        let state =
-            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
-                state.plugin_host = Some(
-                    crate::plugin::host::PluginHost::new(
-                        &crate::session::get_app_dir().unwrap(),
-                        "default",
-                        None,
-                        state.runtime.work.clone(),
-                    )
-                    .unwrap(),
-                );
-            });
-        let host = state.plugin_host.clone().unwrap();
-        let save = |state: Arc<AppState>| async move {
-            let mut headers = HeaderMap::new();
-            headers.insert(WRITE_STAMP_HEADER, "notify-tab.1".parse().unwrap());
-            update_settings(
-                State(state),
-                axum::extract::Query(SettingsQuery {
-                    profile: None,
-                    layer: Some("machine".into()),
-                }),
-                headers,
-                None,
-                Some(axum::Extension(Principal::LocalPeer { uid: 0 })),
-                Ok(Json(json!({"plugin:acme.notify": {"text": "new"}}))),
-            )
-            .await
-            .into_response()
-        };
-        let (entered, written) = tokio::sync::oneshot::channel();
-        let (resume, paused) = std::sync::mpsc::channel();
-        *MACHINE_SETTINGS_WRITTEN.lock().unwrap() = Some(ProfileCommitPause {
-            profile: "notify-tab".into(),
-            entered,
-            resume: paused,
-        });
-        let mut patch = tokio::spawn(save(state.clone()));
-        reach_checkpoint(&MACHINE_SETTINGS_WRITTEN, written, &mut patch, "the save").await;
-        let before = host.settings_revision_for_test();
-        patch.abort();
-        assert!(patch.await.unwrap_err().is_cancelled());
-        resume.send(())?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while host.settings_revision_for_test() == before {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "a cancelled save's write didn't notify its plugin"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            save(state.clone()).await.status(),
-            StatusCode::CONFLICT,
-            "a retry of the landed stamp must be stale"
-        );
-        let settings =
-            serde_json::to_value(&crate::session::Config::load()?.plugins["acme.notify"].settings)?;
-        assert_eq!(settings["text"], json!("new"));
-        Ok(())
-    }
-
     /// What an op paused at a checkpoint answered, for the failure when it answers first.
     trait CheckpointAnswer {
         async fn describe(self) -> String;
@@ -5457,88 +5506,6 @@ command = "zzplain"
         Ok(())
     }
 
-    /// A profile-layer settings save keeps the namespace through its read-back, so a rename
-    /// waits for the answer and the answer is the profile it saved, not machine-wide values.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn a_profile_settings_save_answers_from_the_profile_it_saved() -> anyhow::Result<()> {
-        use serde_json::json;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let root = crate::session::get_app_dir()?;
-        crate::session::purge_owners::initialize(&root)?;
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        crate::session::create_profile("work")?;
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let (entered, read_back) = tokio::sync::oneshot::channel();
-        let (resume, paused) = std::sync::mpsc::channel();
-        *SETTINGS_READ_BACK.lock().unwrap() = Some(ProfileCommitPause {
-            profile: "work".into(),
-            entered,
-            resume: paused,
-        });
-        let mut patch = tokio::spawn({
-            let state = state.clone();
-            async move {
-                let query = SettingsQuery {
-                    profile: Some("work".into()),
-                    layer: Some("profile".into()),
-                };
-                let body = Ok(Json(json!({"session": {"default_tool": "codex"}})));
-                let loopback = Some(axum::Extension(Principal::LocalPeer { uid: 0 }));
-                update_settings(
-                    State(state),
-                    axum::extract::Query(query),
-                    HeaderMap::new(),
-                    None,
-                    loopback,
-                    body,
-                )
-                .await
-                .into_response()
-            }
-        });
-        reach_checkpoint(&SETTINGS_READ_BACK, read_back, &mut patch, "the save").await;
-        assert!(
-            state.profile_namespace.try_write().is_err(),
-            "the save released the namespace before its read-back"
-        );
-        let rename = crate::daemon::ProfileMutation::Rename {
-            name: "work".into(),
-            body: crate::daemon::RenameProfileBody {
-                new_name: "renamed".into(),
-            },
-        };
-        let commit = tokio::spawn(commit_profile(state.clone(), rename));
-        // With the namespace held, a failed read means the rename is queued for it.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.profile_namespace.try_read().is_ok() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the rename never queued"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !commit.is_finished(),
-            "the rename didn't wait for the answer"
-        );
-        resume.send(())?;
-        let answer = patch.await?;
-        assert_eq!(answer.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await?;
-        let config: serde_json::Value = serde_json::from_slice(&body)?;
-        assert_eq!(
-            config["session"]["default_tool"], "codex",
-            "the save answered with another layer's values"
-        );
-        assert_eq!(commit.await?.status(), StatusCode::OK);
-        assert_eq!(
-            crate::session::load_profile_config("renamed")?.overrides["session"]["default_tool"],
-            "codex"
-        );
-        Ok(())
-    }
-
     /// An unqualified settings save that arrives while a rename of the served profile holds the
     /// namespace waits before reading the served name, so it saves to the renamed profile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5598,88 +5565,6 @@ command = "zzplain"
             "codex"
         );
         Ok(())
-    }
-
-    /// The PUT answers from the machine config its pin check read, so a machine pin saved
-    /// during the write can't make a successful save report the pin.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn agent_default_model_put_answers_from_the_machine_config_it_checked(
-    ) -> anyhow::Result<()> {
-        use serde_json::json;
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::create_profile("work")?;
-        set_machine_acp_defaults(json!({}));
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let (entered, read) = tokio::sync::oneshot::channel();
-        let (resume, paused) = std::sync::mpsc::channel();
-        *AGENT_DEFAULT_MODEL_READ.lock().unwrap() = Some(ProfileCommitPause {
-            profile: "work".into(),
-            entered,
-            resume: paused,
-        });
-        let mut put = tokio::spawn({
-            let state = state.clone();
-            async move { put_default_model(&state, "work", "claude", "m").await }
-        });
-        reach_checkpoint(&AGENT_DEFAULT_MODEL_READ, read, &mut put, "the PUT").await;
-        set_machine_acp_defaults(json!({"claude": {"model": "p", "pin_model": true}}));
-        resume.send(())?;
-        let (status, _, body) = put.await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(
-            body,
-            json!({"profile": "work", "agent_key": "claude", "model": "m", "pinned": false})
-        );
-        Ok(())
-    }
-
-    /// A read-only Daemon refuses the PUT without reading its body, and still answers the GET.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn agent_default_model_route_refuses_read_only_before_the_body() {
-        use axum::http::{Method, Request};
-        use tower::ServiceExt;
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::create_profile("work").unwrap();
-        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
-            Vec::new(),
-            vec!["localhost".into()],
-            Vec::new(),
-            None,
-            |state| state.read_only = true,
-        );
-        let app = crate::server::test_support::build_router_for_test(state);
-        let never_ends = || {
-            axum::body::Body::from_stream(futures_util::stream::pending::<
-                Result<axum::body::Bytes, std::io::Error>,
-            >())
-        };
-        for (method, body, status) in [
-            (Method::PUT, never_ends(), StatusCode::FORBIDDEN),
-            (Method::GET, axum::body::Body::empty(), StatusCode::OK),
-        ] {
-            let mut request = Request::builder()
-                .method(method.clone())
-                .uri("/api/profiles/work/acp-defaults/claude/model")
-                .header("host", "localhost")
-                .header("content-type", "application/json")
-                .body(body)
-                .unwrap();
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                crate::server::peer::ConnectionPeer::UnixOwner {
-                    uid: nix::unistd::geteuid().as_raw(),
-                },
-            ));
-            let response = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                app.clone().oneshot(request),
-            )
-            .await
-            .expect("answered without reading the body")
-            .unwrap();
-            assert_eq!(response.status(), status, "{method}");
-        }
     }
 
     #[tokio::test]
@@ -5805,68 +5690,45 @@ command = "zzplain"
         assert!(!profiles.join("fresh").exists());
     }
 
-    /// The Session route answers under the profile and Agent key the Session's structured spawn
-    /// reads its defaults from, so a detect-as Session reads its base's default and pin.
+    #[cfg(unix)]
+    async fn browse(
+        state: &Arc<AppState>,
+        path: &std::path::Path,
+        limit: Option<usize>,
+        show_hidden: bool,
+    ) -> (StatusCode, serde_json::Value) {
+        let query = BrowseQuery {
+            path: path.to_string_lossy().into_owned(),
+            limit,
+            filter: None,
+            show_hidden,
+        };
+        let response = browse_filesystem(State(state.clone()), axum::extract::Query(query))
+            .await
+            .into_response();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn session_agent_default_model_reads_the_key_the_spawn_reads() {
-        use serde_json::json;
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::create_profile("work").unwrap();
-        crate::session::update_config(|c| {
-            c.session
-                .agent_acp_cmd
-                .insert("mine".into(), "my-agent --acp".into());
-            c.session
-                .agent_detect_as
-                .insert("corp-claude".into(), "claude".into());
-        })
-        .unwrap();
-        set_machine_acp_defaults(json!({
-            "claude": {"model": "c", "pin_model": true},
-            "corp-claude": {"model": "never-read"},
-            "mine": {"model": "x"},
-            "codex": {"model": "o"},
-        }));
-        let project = tempfile::tempdir().unwrap();
-        let session = |id: &str, tool: &str, agent_name: Option<&str>| {
-            let mut row = crate::session::Instance::new(id, project.path().to_str().unwrap());
-            row.id = id.into();
-            row.tool = tool.into();
-            row.source_profile = "work".into();
-            row.agent_name = agent_name.map(str::to_string);
-            row
-        };
-        let state = crate::server::test_support::build_test_app_state(vec![
-            session("registry", "claude", None),
-            session("detect-as", "corp-claude", None),
-            session("custom", "mine", None),
-            session("switched", "claude", Some("codex")),
-        ]);
-        for (id, key, model, pinned) in [
-            ("registry", "claude", "c", true),
-            ("detect-as", "claude", "c", true),
-            ("custom", "mine", "x", false),
-            ("switched", "codex", "o", false),
-        ] {
-            let resp = get_session_agent_default_model(
-                State(state.clone()),
-                axum::extract::Path(id.into()),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::OK, "{id}");
-            let body: serde_json::Value =
-                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
-                    .unwrap();
-            assert_eq!(
-                body,
-                json!({"profile": "work", "agent_key": key, "model": model, "pinned": pinned}),
-                "{id}"
-            );
+    async fn browse_filesystem_refuses_paths_that_resolve_outside_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, outside) = (root.join("home"), root.join("outside"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("escape")).unwrap();
+        let _home = crate::session::test_support::isolate_home(&home);
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for path in [outside, home.join("escape")] {
+            let (status, body) = browse(&state, &path, None, false).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", path.display());
+            assert_eq!(body["message"], "Path is outside the home directory");
         }
-        let resp =
-            get_session_agent_default_model(State(state), axum::extract::Path("missing".into()))
-                .await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let (status, _) = browse(&state, &home, None, false).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

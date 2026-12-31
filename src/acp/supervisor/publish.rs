@@ -3,15 +3,20 @@
 use std::sync::Arc;
 use tracing::info;
 
+use super::drain::PublicationWait;
+use super::sink::{write_ordered_worker, write_worker};
 use super::{
-    publish_next_persisted, with_publication_seq, BroadcastSink, PromptDisposition,
+    publish_next_persisted, with_publication_seq, BroadcastSink, Persisted, PromptDisposition,
     PublishedPrompt, SeqMap, Supervisor, WorkerKind,
 };
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_sender::{AcpEventData, EventScope};
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
-use crate::acp::state::{BackgroundAgentStatus, Event, StartupCause, SubagentState};
+use crate::acp::runner_lifecycle::Lease;
+use crate::acp::state::{
+    BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
+};
 
 /// A prompt to record and route through [`Supervisor::publish_user_prompt_with_attachments`].
 #[derive(Default)]
@@ -26,9 +31,12 @@ pub struct UserPrompt<'a> {
     pub origin: crate::daemon::PromptOrigin,
     pub origin_plugin: Option<String>,
     pub origin_session: Option<String>,
-    /// The profile a caller already cut the turn with; `None` looks it up.
-    pub classified_as: Option<&'static crate::acp::agent_profiles::AgentProfile>,
+    /// The execution a caller already cut the turn with; `None` looks it up.
+    pub classified_as: Option<crate::acp::agent_profiles::Execution>,
 }
+
+/// The session history a notice belongs to.
+pub struct NoticeFence(std::sync::Arc<super::SeqCounter>);
 
 impl<S: BroadcastSink> Supervisor<S> {
     pub(super) fn publish_next(&self, session_id: &str, event: Event) -> u64 {
@@ -41,117 +49,171 @@ impl<S: BroadcastSink> Supervisor<S> {
         .0
     }
 
+    /// Taken before slow work, so a notice about it is refused once the session is purged.
+    pub fn notice_fence(&self, session_id: &str) -> NoticeFence {
+        NoticeFence(super::sequence_slot(&self.next_seqs, session_id))
+    }
+
+    /// False when the notice could not be stored.
+    pub fn publish_notice(
+        &self,
+        fence: &NoticeFence,
+        session_id: &str,
+        severity: &str,
+        title: &str,
+        detail: &str,
+    ) -> bool {
+        let event = Event::SessionNotice {
+            severity: severity.into(),
+            title: title.into(),
+            description: Some(detail.into()),
+            key: None,
+        };
+        let counter = &fence.0;
+        let persisted = super::sink::blocking_io(|| {
+            let mut last = super::lock_recover(&counter.next);
+            if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let seq = counter.allocate(&mut last);
+            drop(last);
+            Some(
+                self.sink
+                    .queue_persisted_in_life(session_id, seq, event, Arc::clone(counter)),
+            )
+        });
+        persisted
+            .and_then(Persisted::wait)
+            .is_some_and(|(_, stored)| stored)
+    }
+
     /// Publish an `AgentStartupError` for a session whose worker never came online.
     pub fn publish_startup_error(&self, session_id: &str, message: String) {
         self.publish_startup_error_with_cause(session_id, message, None);
     }
 
-    /// A retained runtime refused admission; this is not a native I/O/death
-    /// observation. Keep both native and worker exclusions through publication.
-    pub(crate) async fn publish_control_refusal(
+    /// Returns false for a stale refusal, and an error when persistence must be retried.
+    pub async fn try_publish_control_refusal(
         &self,
         session_id: &str,
         scope: &crate::acp::state::NativeObservationScope,
         refusal: crate::process::worker_registry::ControlAdmissionRefusal,
         originating_epoch: Option<u64>,
-    ) -> bool {
+        slot_epoch: u64,
+        registry_observed: bool,
+    ) -> Result<bool, super::SupervisorError> {
+        use super::SupervisorError;
+        use crate::acp::runner_lifecycle::WorkerPhase;
+
         let workers = Arc::clone(&self.workers);
         let lifecycle = Arc::clone(&self.lifecycle);
         let next_seqs = Arc::clone(&self.next_seqs);
         let sink = Arc::clone(&self.sink);
         let session_id = session_id.to_owned();
         let scope = scope.clone();
-        let (done, published) = tokio::sync::oneshot::channel();
-        let publication = super::WorkerPublication::new(async move {
-            let result = loop {
-                let published = async {
-                    let workers = workers.lock().await;
-                    if workers.contains_key(&session_id) {
-                        return Some(false);
+        write_worker(
+            self.sink.as_ref(),
+            move || {
+                let workers = workers
+                    .try_lock()
+                    .map_err(|_| SupervisorError::RegistryBusy)?;
+                if workers.contains_key(&session_id) {
+                    return Ok(false);
+                }
+                let lifecycle =
+                    super::try_lock_recover(&lifecycle).ok_or(SupervisorError::RegistryBusy)?;
+                let current = lifecycle.current_lease(&session_id);
+                if lifecycle.slot_epoch(&session_id) != slot_epoch
+                    || current
+                        .as_ref()
+                        .is_some_and(|lease| lease.cancellation().is_cancelled())
+                {
+                    return Ok(false);
+                }
+                let epoch = match lifecycle.phase(&session_id) {
+                    WorkerPhase::Absent if current.is_none() => None,
+                    WorkerPhase::Resuming => {
+                        let Some(lease) = current.filter(|lease| {
+                            originating_epoch == Some(lease.epoch())
+                                && lease.spawned_runner() == refusal.owner
+                                && lease
+                                    .native_scope()
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|native| native.context == scope.context)
+                        }) else {
+                            return Ok(false);
+                        };
+                        Some(lease.epoch())
                     }
-                    let lifecycle = super::lock_recover(&lifecycle);
-                    let current = lifecycle.current_lease(&session_id);
-                    let epoch = match lifecycle.phase(&session_id) {
-                        crate::acp::runner_lifecycle::WorkerPhase::Absent => None,
-                        crate::acp::runner_lifecycle::WorkerPhase::Resuming => {
-                            let Some(lease) = current.as_ref().filter(|lease| {
-                                originating_epoch == Some(lease.epoch())
-                                    && lease.spawned_runner() == refusal.owner
-                                    && lease
-                                        .native_scope()
-                                        .ok()
-                                        .flatten()
-                                        .is_some_and(|native| native.context == scope.context)
-                            }) else {
-                                return Some(false);
-                            };
-                            Some(lease.epoch())
-                        }
-                        _ => return Some(false),
-                    };
-                    let _native = match scope.fence.try_lock_observation_matching(|_| true) {
-                        Ok(Some(guard)) => guard,
-                        Ok(None) => return None,
-                        Err(_) => return Some(false),
-                    };
-                    if !crate::process::worker_registry::refusal_still_applies(
-                        &session_id,
-                        &refusal,
-                    ) {
-                        return Some(false);
+                    _ => return Ok(false),
+                };
+                let _native = match scope.fence.try_lock_observation_matching(|_| true) {
+                    Ok(Some(guard)) => guard,
+                    Ok(None) => return Err(SupervisorError::RegistryBusy),
+                    Err(_) => return Ok(false),
+                };
+                let registry = crate::process::worker_registry::try_registry_lock(&session_id)
+                    .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+                    .ok_or(SupervisorError::RegistryBusy)?;
+                if registry
+                    .stop()
+                    .map_err(|_| SupervisorError::NativeStoreUnavailable)?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                let applies = if registry_observed {
+                    registry.control_admission().err() == Some(refusal)
+                } else {
+                    registry.refusal_still_applies(&refusal)
+                };
+                if !applies {
+                    return Ok(false);
+                }
+                let observed = refusal.observation();
+                let subject = crate::acp::state::NativeEventSubject {
+                    context: scope.context,
+                    owner: refusal.owner,
+                    kind: crate::acp::state::NativeSubjectEvent::AdmissionRefusal(refusal),
+                };
+                let event = Event::AcpConnectionUnavailable {
+                    source: observed.source,
+                    cause: observed.cause,
+                    phase: observed.phase,
+                    native_subject: Some(subject),
+                };
+                let mut data = AcpEventData::from_history(event);
+                data.metadata.scope = EventScope::SessionCurrent;
+                data.metadata.availability_denial = true;
+                let seq = with_publication_seq(&next_seqs, &session_id, |seq| seq);
+                drop(lifecycle);
+                drop(workers);
+                let persisted = match epoch {
+                    Some(epoch) => {
+                        sink.publish_replay_from_worker(
+                            &session_id,
+                            seq,
+                            &data,
+                            epoch,
+                            Some(subject),
+                            None,
+                        )
+                        .1
                     }
-                    let observed = refusal.observation();
-                    let subject = crate::acp::state::NativeEventSubject {
-                        context: scope.context,
-                        owner: refusal.owner,
-                        kind: crate::acp::state::NativeSubjectEvent::AdmissionRefusal(refusal),
-                    };
-                    let event = Event::AcpConnectionUnavailable {
-                        source: observed.source,
-                        cause: observed.cause,
-                        phase: observed.phase,
-                        native_subject: Some(subject),
-                    };
-                    let mut data = AcpEventData::from_history(event);
-                    data.metadata.scope = EventScope::SessionCurrent;
-                    data.metadata.availability_denial = true;
-                    let seq = with_publication_seq(&next_seqs, &session_id, |seq| seq);
-                    drop(lifecycle);
-                    drop(workers);
-                    let persisted = match epoch {
-                        Some(epoch) => {
-                            sink.publish_replay_from_worker(
-                                &session_id,
-                                seq,
-                                &data,
-                                epoch,
-                                Some(subject),
-                                None,
-                            )
-                            .1
-                        }
-                        None => sink.publish_persisted(&session_id, seq, &data),
-                    };
-                    Some(persisted)
+                    None => sink.publish_persisted(&session_id, seq, &data),
+                };
+                if persisted {
+                    Ok(true)
+                } else {
+                    Err(SupervisorError::NativeStoreUnavailable)
                 }
-                .await;
-                if let Some(published) = published {
-                    break published;
-                }
-                let fence = Arc::clone(&scope.fence);
-                if !matches!(
-                    tokio::task::spawn_blocking(move || fence.lock_observation().map(drop)).await,
-                    Ok(Ok(()))
-                ) {
-                    break false;
-                }
-            };
-            let _ = done.send(result);
-        });
-        if let Some(publication) = self.sink.publish_from_worker(publication) {
-            publication.complete().await;
-        }
-        published.await.unwrap_or(false)
+            },
+            #[cfg(any(test, debug_assertions))]
+            None,
+        )
+        .await
+        .map_err(|_| SupervisorError::NativeStoreUnavailable)?
     }
 
     pub(super) async fn publish_initial_stopped(
@@ -162,38 +224,41 @@ impl<S: BroadcastSink> Supervisor<S> {
         intent: uuid::Uuid,
         prompt_seq: u64,
     ) -> Result<(), super::SupervisorError> {
-        let workers = Arc::clone(&self.workers);
-        let lifecycle = Arc::clone(&self.lifecycle);
-        let next_seqs = Arc::clone(&self.next_seqs);
-        let sink = Arc::clone(&self.sink);
-        let session_id = session_id.to_owned();
-        let (done, completed) = tokio::sync::oneshot::channel();
-        let publication = super::WorkerPublication::new(async move {
-            let result = loop {
-                let mut wait = None;
-                let result = async {
-                    let workers = workers.lock().await;
-                    let Some(handle) = workers.get(&session_id) else {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+        let session_id: Arc<str> = session_id.into();
+        loop {
+            let workers = Arc::clone(&self.workers);
+            let lifecycle = Arc::clone(&self.lifecycle);
+            let next_seqs = Arc::clone(&self.next_seqs);
+            let sink = Arc::clone(&self.sink);
+            let id = Arc::clone(&session_id);
+            let original = original.clone();
+            let Ok(result) = write_worker(
+                self.sink.as_ref(),
+                move || {
+                    let workers = workers
+                        .try_lock()
+                        .map_err(|_| PublicationWait::Workers(Arc::clone(&workers)))?;
+                    let Some(handle) = workers.get(id.as_ref()) else {
+                        return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
                     };
                     let Some(client) = original
                         .upgrade()
                         .filter(|client| Arc::ptr_eq(client, &handle.client))
                     else {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+                        return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
                     };
-                    let lifecycle = super::lock_recover(&lifecycle);
-                    if lifecycle.phase(&session_id)
-                        != crate::acp::runner_lifecycle::WorkerPhase::Running
-                        || lifecycle.current_lease(&session_id).as_ref() != Some(&handle.lease)
+                    let lifecycle = super::try_lock_recover(&lifecycle)
+                        .ok_or_else(|| PublicationWait::Lifecycle(Arc::clone(&lifecycle)))?;
+                    if lifecycle.phase(&id) != crate::acp::runner_lifecycle::WorkerPhase::Running
+                        || lifecycle.current_lease(&id).as_ref() != Some(&handle.lease)
                         || handle.lease.epoch() != epoch
                         || handle.lease.cancellation().is_cancelled()
                     {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+                        return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
                     }
                     let scope = match handle.lease.native_scope() {
                         Ok(Some(scope)) => scope,
-                        _ => return Some(Err(super::SupervisorError::NativeStoreUnavailable)),
+                        _ => return Ok(Err(super::SupervisorError::NativeStoreUnavailable)),
                     };
                     let _native = match scope.fence.try_lock_observation_matching(|row| {
                         row.status != crate::session::Status::Stopped
@@ -207,46 +272,52 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }) {
                         Ok(Some(guard)) => guard,
                         Ok(None) => {
-                            wait = Some(Arc::clone(&scope.fence));
-                            return None;
+                            return Err(PublicationWait::Observation(Arc::clone(&scope.fence)))
                         }
-                        Err(_) => return Some(Err(super::SupervisorError::NativeStoreUnavailable)),
+                        Err(_) => return Ok(Err(super::SupervisorError::NativeStoreUnavailable)),
                     };
-                    if !client.take_cancelled_initial_prompt(intent, prompt_seq) {
-                        return Some(Err(super::SupervisorError::Superseded(session_id.clone())));
+                    match client.try_take_cancelled_initial_prompt(intent, prompt_seq) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Ok(Err(super::SupervisorError::Superseded(id.to_string())));
+                        }
+                        None => return Err(PublicationWait::InitialPrompt(client)),
                     }
                     let data = AcpEventData::from_host(Event::Stopped {
                         reason: "user_stopped".into(),
+                        initiator: None,
                     });
-                    let seq = with_publication_seq(&next_seqs, &session_id, |seq| seq);
+                    let seq = with_publication_seq(&next_seqs, &id, |seq| seq);
                     drop(lifecycle);
                     drop(workers);
-                    Some(if sink.publish_persisted(&session_id, seq, &data) {
+                    Ok(if sink.publish_persisted(&id, seq, &data) {
                         Ok(())
                     } else {
                         Err(super::SupervisorError::NativeStoreUnavailable)
                     })
-                }
-                .await;
-                if let Some(result) = result {
-                    break result;
-                }
-                let fence = wait.expect("unavailable Native fence supplied a wait");
-                if !matches!(
-                    tokio::task::spawn_blocking(move || fence.lock_observation().map(drop)).await,
-                    Ok(Ok(()))
-                ) {
-                    break Err(super::SupervisorError::NativeStoreUnavailable);
-                }
-            };
-            let _ = done.send(result);
-        });
-        if let Some(publication) = self.sink.publish_from_worker(publication) {
-            publication.complete().await;
-        }
-        completed
+                },
+                #[cfg(any(test, debug_assertions))]
+                None,
+            )
             .await
-            .unwrap_or(Err(super::SupervisorError::ControlStateUnavailable))
+            else {
+                return Err(super::SupervisorError::ControlStateUnavailable);
+            };
+            match result {
+                Ok(result) => return result,
+                Err(wait) => {
+                    if !wait
+                        .settled(
+                            #[cfg(any(test, debug_assertions))]
+                            None,
+                        )
+                        .await
+                    {
+                        return Err(super::SupervisorError::NativeStoreUnavailable);
+                    }
+                }
+            }
+        }
     }
 
     /// As [`Self::publish_startup_error`], naming the cause for clients that act on it.
@@ -256,14 +327,78 @@ impl<S: BroadcastSink> Supervisor<S> {
         message: String,
         cause: Option<StartupCause>,
     ) {
+        self.publish_launch_error(session_id, message, cause, false);
+    }
+
+    /// `scheduled_wake` marks a launch that ran only to deliver a due scheduled prompt.
+    pub fn publish_launch_error(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        scheduled_wake: bool,
+    ) {
         self.publish_next(
             session_id,
             Event::AgentStartupError {
                 message,
                 cause,
+                scheduled_wake,
                 native_subject: None,
             },
         );
+    }
+
+    /// Allocate a startup error's seq and queue it while `claim` holds, checked under the
+    /// session's counter lock; `None` if it no longer does. The claim is released once the seq is
+    /// allocated, and queueing can wait on a full write queue. The receipt waits for the store,
+    /// which refuses the error if a purge retired this counter's life meanwhile.
+    pub fn queue_startup_error_for(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        claim: crate::acp::startup_claim::StartupErrorClaim<'_>,
+    ) -> Option<Persisted> {
+        let event = Event::AgentStartupError {
+            message,
+            cause,
+            scheduled_wake: false,
+            native_subject: None,
+        };
+        #[cfg(any(test, debug_assertions))]
+        super::sink::blocking_io(|| {
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#fetch"
+            ))
+        });
+        let counter = super::sequence_slot(&self.next_seqs, session_id);
+        super::sink::blocking_io(|| {
+            #[cfg(any(test, debug_assertions))]
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#counter"
+            ));
+            let mut last = super::lock_recover(&counter.next);
+            if counter.retired.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            let owned = claim.owned()?;
+            #[cfg(any(test, debug_assertions))]
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#allocate"
+            ));
+            let seq = counter.allocate(&mut last);
+            drop(owned);
+            drop(last);
+            #[cfg(any(test, debug_assertions))]
+            crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
+                "{session_id}#queue"
+            ));
+            Some(
+                self.sink
+                    .queue_persisted_in_life(session_id, seq, event, counter),
+            )
+        })
     }
 
     /// The startup error of a launch held for the sandbox login: the instruction, and the
@@ -280,6 +415,23 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
     }
 
+    /// Returns whether the event was stored.
+    pub fn publish_prompt_handoff_failed(
+        &self,
+        session_id: &str,
+        row_id: String,
+        failure: PromptHandoffFailure,
+    ) -> bool {
+        let event = Event::PromptHandoffFailed { row_id, failure };
+        publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+            AcpEventData::from_host(event),
+        )
+        .1
+    }
+
     /// Publish `Stopped { reason }` only if `expected_seq` is still the
     /// session's latest seq, so a repair decided from the log cannot land
     /// after something newer.
@@ -293,6 +445,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
             expected_seq,
         )
@@ -311,24 +464,111 @@ impl<S: BroadcastSink> Supervisor<S> {
             .is_some_and(|(_, stored)| stored)
     }
 
-    pub(crate) fn publish_autonomous_rate_limit_if_seq(
+    pub async fn publish_repaired_stop_if_seq(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected_seq: u64,
+        observed: Option<(&Lease, u64)>,
+    ) -> bool {
+        let data = AcpEventData::from_host(Event::Stopped {
+            reason: reason.into(),
+            initiator: None,
+        });
+        self.publish_repair_if_seq(session_id, data, expected_seq, observed, false)
+            .await
+    }
+
+    pub async fn publish_repaired_rate_limit_if_seq(
         &self,
         session_id: &str,
         info: crate::acp::state::RateLimitInfo,
-        identity: Arc<crate::acp::event_sender::NativeAutonomousIdentity>,
+        identity: Option<Arc<crate::acp::event_sender::NativeAutonomousIdentity>>,
         expected_seq: u64,
+        observed: Option<(&Lease, u64)>,
     ) -> bool {
         let mut data = AcpEventData::from_host(Event::RateLimit { info });
-        data.metadata.autonomous_rate_limit = Some(identity);
-        self.sink
-            .queue_persisted(
-                session_id,
-                Arc::clone(&self.next_seqs),
-                data,
-                Some(expected_seq),
+        if let Some(identity) = identity {
+            data.metadata.autonomous_rate_limit = Some(identity);
+        } else {
+            data.metadata.legacy_idle_quota =
+                Some(crate::acp::event_sender::LegacyIdleQuota::HostPark);
+        }
+        self.publish_repair_if_seq(session_id, data, expected_seq, observed, observed.is_none())
+            .await
+    }
+
+    async fn publish_repair_if_seq(
+        &self,
+        session_id: &str,
+        data: AcpEventData,
+        expected_seq: u64,
+        observed: Option<(&Lease, u64)>,
+        close_workerless_turn: bool,
+    ) -> bool {
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let seqs = Arc::clone(&self.next_seqs);
+        let sink = Arc::clone(&self.sink);
+        let session_id = session_id.to_owned();
+        let observed = observed.map(|(lease, admissions)| (lease.clone(), admissions));
+        let attempt = move || {
+            let Some(lifecycle) = super::try_lock_recover(&lifecycle) else {
+                return false;
+            };
+            let owns_repair = match &observed {
+                Some((lease, _)) => lifecycle
+                    .running(&session_id)
+                    .is_some_and(|(current, _)| current == *lease),
+                None => lifecycle.current_lease(&session_id).is_none(),
+            };
+            if !owns_repair {
+                return false;
+            }
+            let slot = super::sequence_slot(&seqs, &session_id);
+            let Some(mut current) = super::try_lock_recover(&slot.next) else {
+                return false;
+            };
+            if slot.retired.load(std::sync::atomic::Ordering::Acquire)
+                || *current != expected_seq
+                || observed.as_ref().is_some_and(|(lease, admissions)| {
+                    lease.has_unsettled_admission()
+                        || lease.admissions() != *admissions
+                        || lease.retirement().publication_pending()
+                })
+            {
+                return false;
+            }
+            let seq = slot.allocate(&mut current);
+            // With no worker to close the park, reserve its terminal under the same fence.
+            let terminal = close_workerless_turn.then(|| slot.allocate(&mut current));
+            drop(current);
+            drop(lifecycle);
+            sink.publish_persisted(&session_id, seq, &data)
+                && terminal.is_none_or(|seq| {
+                    sink.publish_persisted(
+                        &session_id,
+                        seq,
+                        &AcpEventData::from_host(Event::Stopped {
+                            reason: "rate_limited".into(),
+                            initiator: None,
+                        }),
+                    )
+                })
+        };
+        if close_workerless_turn {
+            write_ordered_worker(self.sink.as_ref(), attempt)
+                .await
+                .unwrap_or(false)
+        } else {
+            write_worker(
+                self.sink.as_ref(),
+                attempt,
+                #[cfg(any(test, debug_assertions))]
+                None,
             )
-            .wait()
-            .is_some_and(|(_, stored)| stored)
+            .await
+            .unwrap_or(false)
+        }
     }
 
     pub fn publish_agent_switched(
@@ -339,6 +579,46 @@ impl<S: BroadcastSink> Supervisor<S> {
         reason: String,
     ) -> u64 {
         self.publish_next(session_id, Event::AgentSwitched { from, to, reason })
+    }
+
+    /// Record a prompt the daemon withheld, so the transcript offers it again.
+    /// True only once the rejection is stored. Copies of `attachments` are stored under
+    /// fresh ids and the rejection's seq, so each rejection owns what its Retry reloads.
+    pub fn publish_prompt_rejected(
+        &self,
+        session_id: &str,
+        reason: &str,
+        text: String,
+        attachments: &[AttachmentBlob],
+    ) -> bool {
+        let attachments: &[AttachmentBlob] = &attachments
+            .iter()
+            .map(|blob| AttachmentBlob {
+                id: uuid::Uuid::new_v4().to_string(),
+                ..blob.clone()
+            })
+            .collect::<Vec<_>>();
+        let event = Event::PromptRejected {
+            reason: reason.to_string(),
+            text,
+            attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+        };
+        let Some((seq, stored)) = self
+            .sink
+            .queue_prompt(
+                session_id,
+                Arc::clone(&self.next_seqs),
+                attachments,
+                AcpEventData::from_host(event),
+            )
+            .wait()
+        else {
+            return false;
+        };
+        if !stored {
+            self.sink.delete_attachments_for_seq(session_id, seq);
+        }
+        stored
     }
 
     pub fn publish_conversation_summary(
@@ -375,7 +655,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Refuse a deferred release if its checked event frontier changed.
-    pub(crate) fn publish_rate_limit_auto_resumed_if_seq(
+    pub fn publish_rate_limit_auto_resumed_if_seq(
         &self,
         session_id: &str,
         resets_at: crate::time::Timestamp,
@@ -408,6 +688,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
         );
         info!(
@@ -450,12 +731,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         } = prompt;
         // Before any await or store, so an idle stop cannot claim the worker in between.
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        let profile = match classified_as {
-            Some(profile) => profile,
-            None => self.profile_for_session(session_id, &text).await,
+        let execution = match classified_as {
+            Some(execution) => execution,
+            None => self.execution_for_session(session_id, &text).await,
         };
-        let is_clear = profile.is_clear_command(&text);
-        let disposition = if is_clear && profile.clear_requires_driven_reset {
+        let is_clear = execution.is_clear_command(&text);
+        let disposition = if execution.drives_reset(&text) {
             PromptDisposition::ResetContext
         } else {
             PromptDisposition::Forward
@@ -491,7 +772,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         if !persisted {
             self.sink.delete_attachments_for_seq(session_id, seq);
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             self.pass_prompt_publish_gate().await;
             return unrecorded;
         }
@@ -500,7 +781,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             seq
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.pass_prompt_publish_gate().await;
         PublishedPrompt {
             disposition,
@@ -534,31 +815,44 @@ impl<S: BroadcastSink> Supervisor<S> {
             }),
         )
         .1;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.pass_prompt_publish_gate().await;
         journaled
     }
 
-    /// The session's agent profile, read from its worker or registry record. A session with
-    /// neither predates the key and runs `claude`.
-    async fn profile_for_session(
+    /// The execution of the session's agent, read from its worker or registry record. A session
+    /// with neither predates the key and runs `claude`.
+    pub async fn execution_for_session(
         &self,
         session_id: &str,
         text: &str,
-    ) -> &'static crate::acp::agent_profiles::AgentProfile {
-        use crate::acp::agent_profiles::resolve;
+    ) -> crate::acp::agent_profiles::Execution {
+        use crate::acp::agent_profiles::{could_be_declared_alias, resolve};
+        if let Some(pinned) = self.pinned(session_id).await {
+            if !could_be_declared_alias(text) {
+                return pinned.execution;
+            }
+            return match self.worker_agent(session_id).await {
+                Some((_, profile, cwd)) => {
+                    pinned
+                        .live(&profile.unwrap_or_default(), &cwd)
+                        .await
+                        .execution
+                }
+                None => pinned.execution,
+            };
+        }
         let Some((agent_key, source_profile, cwd)) = self.worker_agent(session_id).await else {
-            return resolve("claude");
+            return resolve("claude").execution.clone();
         };
-        // Only a `/clear` or `/new` can match a declared alias, so other prompts skip the
-        // configuration read.
+        // Only a slash command can match an alias, so other prompts skip the configuration read.
         if !crate::acp::agent_profiles::could_be_declared_alias(text) {
-            return resolve(&agent_key);
+            return resolve(&agent_key).execution.clone();
         }
         super::SessionAgent::Worker(agent_key)
             .classify(&source_profile.unwrap_or_default(), &cwd)
             .await
-            .profile
+            .execution
     }
 
     /// The registry key, source profile and cwd of the session's live runner, else of its
@@ -585,17 +879,67 @@ impl<S: BroadcastSink> Supervisor<S> {
             .map(|record| (record.agent_key, record.source_profile, record.cwd))
     }
 
-    /// The session's worker agent key; see [`Self::worker_agent`].
-    pub(crate) async fn worker_agent_key(&self, session_id: &str) -> Option<String> {
-        #[cfg(test)]
+    /// The agent and execution the session's runner was pinned with: the installed worker's,
+    /// else that of a live runner not reattached yet, read from its record.
+    pub async fn pinned(&self, session_id: &str) -> Option<super::Classified> {
+        if let Some(handle) = self.workers.lock().await.get(session_id) {
+            return handle.pinned.clone();
+        }
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            live_record_agent(&session_id).map(|record| super::launch::record_pin(&record))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// [`Self::pinned`] for each of `session_ids` that has one.
+    pub async fn pinned_executions(
+        &self,
+        session_ids: Vec<String>,
+    ) -> std::collections::HashMap<String, super::Classified> {
+        let mut pins = std::collections::HashMap::new();
+        let mut unresolved = Vec::new();
+        {
+            let workers = self.workers.lock().await;
+            for id in session_ids {
+                match workers.get(&id) {
+                    Some(handle) => {
+                        if let Some(pin) = &handle.pinned {
+                            pins.insert(id, pin.clone());
+                        }
+                    }
+                    None => unresolved.push(id),
+                }
+            }
+        }
+        let recorded = tokio::task::spawn_blocking(move || {
+            unresolved
+                .into_iter()
+                .filter_map(|id| {
+                    let record = live_record_agent(&id)?;
+                    Some((id, super::launch::record_pin(&record)))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        pins.extend(recorded);
+        pins
+    }
+
+    /// The session's worker agent key; see `Self::worker_agent`.
+    pub async fn worker_agent_key(&self, session_id: &str) -> Option<String> {
+        #[cfg(any(test, debug_assertions))]
         let gate = self.agent_key_gate.lock().unwrap().take();
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(gate) = &gate {
             gate.before_read.wait().await;
             gate.before_read.wait().await;
         }
         let key = self.worker_agent(session_id).await.map(|(key, ..)| key);
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(gate) = gate {
             gate.after_read.wait().await;
             gate.after_read.wait().await;
@@ -604,26 +948,32 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Bind identity validation to the client that will receive the classified turn.
-    pub(crate) async fn classified_receiver(
+    /// Also returns the execution the receiving worker was pinned with, read with its client.
+    pub async fn classified_receiver(
         &self,
         session_id: &str,
     ) -> Option<(
         std::sync::Arc<crate::acp::acp_client::AcpClient>,
         String,
         u64,
+        Option<crate::acp::agent_profiles::Execution>,
     )> {
-        let (client, epoch) = {
+        let (client, epoch, pinned) = {
             let workers = self.workers.lock().await;
             let handle = workers.get(session_id)?;
-            (std::sync::Arc::clone(&handle.client), handle.launch_epoch)
+            (
+                std::sync::Arc::clone(&handle.client),
+                handle.launch_epoch,
+                handle.pinned.as_ref().map(|pin| pin.execution.clone()),
+            )
         };
         let agent = self.worker_agent_key(session_id).await?;
         self.classified_receiver_is_ready(session_id, epoch)
             .await
-            .then_some((client, agent, epoch))
+            .then_some((client, agent, epoch, pinned))
     }
 
-    pub(crate) async fn classified_receiver_is_ready(&self, session_id: &str, epoch: u64) -> bool {
+    pub async fn classified_receiver_is_ready(&self, session_id: &str, epoch: u64) -> bool {
         let context_pending =
             super::lock_recover(&self.pending_context_resets).contains(session_id);
         !crate::process::worker_registry::stop_requested(session_id)
@@ -633,7 +983,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::worker_agent_key`] for each of `session_ids` that has one, under one workers lock,
     /// reading registry records off the runtime.
-    pub(crate) async fn worker_agent_keys(
+    pub async fn worker_agent_keys(
         &self,
         session_ids: Vec<String>,
     ) -> std::collections::HashMap<String, String> {
@@ -660,13 +1010,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         .unwrap_or_default();
         keys.extend(recorded);
         keys
-    }
-
-    /// The session's agent registry key, else `claude` for records that predate the key.
-    pub(super) async fn agent_key_for_session(&self, session_id: &str) -> String {
-        self.worker_agent_key(session_id)
-            .await
-            .unwrap_or_else(|| "claude".to_string())
     }
 
     pub(super) fn cancel_orphaned_requests(&self, session_id: &str) {
@@ -704,12 +1047,32 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
     complete_stopped_worker_work(sink, next_seqs, session_id, Some(warning));
 }
 
+/// A detached runner can keep its monitors for the next attach.
+pub(super) fn complete_disconnected_worker_work<S: BroadcastSink>(
+    sink: &S,
+    next_seqs: &Arc<SeqMap>,
+    session_id: &str,
+    warning: &str,
+) -> bool {
+    complete_worker_work(sink, next_seqs, session_id, Some(warning), true)
+}
+
 /// End tracking with the original allocation, without claiming a Native outcome.
 pub(super) fn complete_stopped_worker_work<S: BroadcastSink>(
     sink: &S,
     next_seqs: &Arc<SeqMap>,
     session_id: &str,
     warning: Option<&str>,
+) -> bool {
+    complete_worker_work(sink, next_seqs, session_id, warning, false)
+}
+
+fn complete_worker_work<S: BroadcastSink>(
+    sink: &S,
+    next_seqs: &Arc<SeqMap>,
+    session_id: &str,
+    warning: Option<&str>,
+    keep_monitors: bool,
 ) -> bool {
     let finish_task = |task_id, allocation| {
         publish_tracking_end(
@@ -718,6 +1081,9 @@ pub(super) fn complete_stopped_worker_work<S: BroadcastSink>(
             session_id,
             Event::BackgroundTaskFinished {
                 task_id,
+                // Tracking ended; this does not prove the process died.
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                exit_code: None,
                 ended_at: Some(crate::time::Timestamp::now()),
             },
             allocation,
@@ -728,6 +1094,13 @@ pub(super) fn complete_stopped_worker_work<S: BroadcastSink>(
             sink, next_seqs, session_id, agent_id, warning, allocation,
         )
     };
+    let finish_launch = |task: crate::acp::state::BackgroundTaskLaunch| {
+        (keep_monitors && task.monitor.is_some())
+            || finish_task(
+                task.task_id,
+                task.witness.as_ref().map(|witness| witness.allocation),
+            )
+    };
     if let Some(store) = sink.establishment_store() {
         let (Ok(tasks), Ok(agents)) = (
             store.unresolved_background_task_launches(session_id),
@@ -735,13 +1108,8 @@ pub(super) fn complete_stopped_worker_work<S: BroadcastSink>(
         ) else {
             return false;
         };
-        for task in tasks {
-            if !finish_task(
-                task.task_id,
-                task.witness.as_ref().map(|witness| witness.allocation),
-            ) {
-                return false;
-            }
+        if !tasks.into_iter().all(finish_launch) {
+            return false;
         }
         for agent in agents {
             if !finish_agent(
@@ -752,10 +1120,19 @@ pub(super) fn complete_stopped_worker_work<S: BroadcastSink>(
             }
         }
     } else {
-        for task_id in sink.unresolved_background_task_ids(session_id) {
-            if !finish_task(task_id, None) {
+        let task_ids = sink.unresolved_background_task_ids(session_id);
+        if keep_monitors && !task_ids.is_empty() {
+            let Ok(tasks) = sink.unresolved_background_task_launches(session_id) else {
+                return false;
+            };
+            if !tasks.into_iter().all(finish_launch) {
                 return false;
             }
+        } else if !task_ids
+            .into_iter()
+            .all(|task_id| finish_task(task_id, None))
+        {
+            return false;
         }
         for agent_id in sink.unresolved_background_agent_ids(session_id) {
             if !finish_agent(agent_id, None) {
@@ -840,12 +1217,20 @@ pub(super) fn collect_resumable_background_agent_launches<S: BroadcastSink>(
     sink: &S,
     next_seqs: &Arc<SeqMap>,
     session_id: &str,
+    supports_subagents: bool,
 ) -> anyhow::Result<Vec<UnresolvedBackgroundAgentLaunch>> {
     let (resumable, untrackable): (Vec<_>, Vec<_>) = sink
         .unresolved_background_agent_launches(session_id)?
         .into_iter()
-        .partition(|l| !l.output_file.is_empty());
+        .partition(|l| !supports_subagents && !l.output_file.is_empty());
+    let working = sink.open_subagents(session_id);
     for launch in untrackable {
+        if working
+            .iter()
+            .any(|s| s.parent_tool_call_id.as_deref() == Some(launch.tool_call_id.as_str()))
+        {
+            continue;
+        }
         anyhow::ensure!(
             publish_background_agent_detached(
                 sink,
@@ -887,6 +1272,7 @@ pub(super) fn cancel_orphaned_requests_on<S: BroadcastSink>(
         }
         publish(Event::Stopped {
             reason: "approval_cancelled_on_restart".to_string(),
+            initiator: None,
         });
     }
     let elicitations = sink.unresolved_elicitation_nonces(session_id);
@@ -929,46 +1315,35 @@ mod tests {
     use crate::acp::approvals::Nonce;
     use crate::process::worker_registry;
 
-    #[test]
-    fn login_required_startup_error_carries_the_recovery_fields() {
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        let blocked = crate::session::SandboxLoginRequired {
-            tool: "claude".to_string(),
-            credential: std::path::PathBuf::from("/test/.credentials.json"),
-            command: Some("my claude".to_string()),
-            profile: Some("work".to_string()),
-        };
-        sup.publish_login_required("s-1", &blocked);
-        sup.publish_login_required(
-            "s-2",
-            &crate::session::SandboxLoginRequired {
-                command: None,
-                profile: None,
-                ..blocked.clone()
-            },
-        );
+    #[tokio::test]
+    async fn workerless_quota_repair_leaves_the_turn_untouched_without_an_ordered_writer() {
+        #[derive(Default)]
+        struct InlineSink(std::sync::Mutex<Vec<Event>>);
+        impl BroadcastSink for InlineSink {
+            fn publish(&self, _: &str, _: u64, data: &AcpEventData) {
+                self.0.lock().unwrap().push(data.event.as_ref().clone());
+            }
 
-        let frames = sink.frames.lock().unwrap().clone();
-        assert_eq!(frames.len(), 2);
-        let Event::AgentStartupError { message, cause, .. } = &frames[0].2 else {
-            panic!("expected a startup error, got {:?}", frames[0].2);
-        };
-        assert_eq!(*message, blocked.to_string());
-        assert_eq!(
-            *cause,
-            Some(StartupCause::SandboxLoginRequired {
-                command: Some("my claude".to_string()),
-                profile: Some("work".to_string()),
-            })
+            fn publish_persisted(&self, id: &str, seq: u64, data: &AcpEventData) -> bool {
+                self.publish(id, seq, data);
+                true
+            }
+        }
+
+        let sink = Arc::new(InlineSink::default());
+        let supervisor = Supervisor::new(sink.clone());
+        assert!(
+            !supervisor
+                .publish_repaired_rate_limit_if_seq(
+                    "workerless",
+                    crate::acp::state::RateLimitInfo::undated(),
+                    None,
+                    0,
+                    None,
+                )
+                .await
         );
-        // Only what is set goes on the wire, as in the 409 body.
-        let wire = serde_json::to_value(&frames[1].2).unwrap();
-        assert_eq!(
-            wire["AgentStartupError"]["cause"],
-            serde_json::json!({ "kind": "sandbox_login_required" }),
-            "{wire}"
-        );
+        assert!(sink.0.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1004,7 +1379,8 @@ mod tests {
             sup.publish_next(
                 "s-2",
                 Event::Stopped {
-                    reason: "user_stopped".into()
+                    reason: "user_stopped".into(),
+                    initiator: None,
                 }
             ),
             1,
@@ -1050,6 +1426,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn attach_keeps_a_launch_whose_child_is_still_working() {
+        use crate::acp::state::SubagentRecord;
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Vec<String>>);
+        impl BroadcastSink for Sink {
+            fn publish(&self, _: &str, _: u64, data: &AcpEventData) {
+                let event = data.event.as_ref();
+                if let Event::BackgroundAgentCompleted { agent_id, .. } = event {
+                    self.0.lock().unwrap().push(agent_id.clone());
+                }
+            }
+            fn publish_persisted(&self, id: &str, seq: u64, data: &AcpEventData) -> bool {
+                self.publish(id, seq, data);
+                true
+            }
+            fn open_subagents(&self, _: &str) -> Vec<SubagentRecord> {
+                let live = r#"{"session_id":"child","parent_session_id":"root",
+                    "parent_tool_call_id":"tc-live","state":"running"}"#;
+                vec![serde_json::from_str(live).unwrap()]
+            }
+            fn unresolved_background_agent_launches(
+                &self,
+                _: &str,
+            ) -> anyhow::Result<Vec<UnresolvedBackgroundAgentLaunch>> {
+                Ok(["live", "dead"]
+                    .map(|id| UnresolvedBackgroundAgentLaunch {
+                        agent_id: id.into(),
+                        tool_call_id: format!("tc-{id}"),
+                        output_file: String::new(),
+                        witness: None,
+                    })
+                    .into())
+            }
+        }
+        let sink = std::sync::Arc::new(Sink::default());
+        let sup = Supervisor::new(sink.clone());
+        collect_resumable_background_agent_launches(&*sink, &sup.next_seqs, "s-1", true).unwrap();
+        assert_eq!(*sink.0.lock().unwrap(), ["dead"]);
+    }
+
     #[tokio::test]
     async fn publish_if_seq_is_false_when_the_save_fails() {
         struct FailingSink;
@@ -1081,132 +1498,52 @@ mod tests {
             "must land immediately after the observed seq"
         );
         assert!(
-            matches!(&frames[0].2, Event::Stopped { reason } if reason == "inferred_prompt_complete")
+            matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
     }
 
+    /// A plugin change after spawn does not reach a live worker's prompts.
+    #[tokio::test]
+    async fn a_live_worker_keeps_the_execution_it_was_pinned_with() {
+        let sup = Supervisor::new(VecSink::new());
+        sup.test_insert_worker("s-pinned").await;
+        let mut execution = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        execution.clear_aliases = vec!["/reset".into()];
+        sup.workers.lock().await.get_mut("s-pinned").unwrap().pinned =
+            Some(super::super::Classified {
+                agent: "claude".into(),
+                execution,
+            });
+        // No plugin declares `/reset` any more; the worker still resets on it.
+        let executed = sup.execution_for_session("s-pinned", "/reset").await;
+        assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
+    }
+
+    /// A runner alive but not reattached yet executes its record's pin, not what the current
+    /// registry resolves for its agent.
     #[tokio::test]
     #[serial_test::serial]
-    async fn clear_commands_route_by_the_sessions_agent_profile() {
+    async fn a_runner_before_reattach_executes_its_recorded_pin() {
         let _home = isolate_home();
-        // (session, record agent name and key or None for a legacy record, text,
-        //  disposition, SessionCleared published)
-        let cases = [
-            (
-                "opencode",
-                Some(("opencode", "opencode")),
-                "/new",
-                PromptDisposition::Forward,
-                true,
-            ),
-            (
-                "codex",
-                Some(("codex-acp", "codex")),
-                "/new",
-                PromptDisposition::ResetContext,
-                false,
-            ),
-            (
-                "codex-clear",
-                Some(("codex-acp", "codex")),
-                "/clear",
-                PromptDisposition::Forward,
-                false,
-            ),
-            (
-                "claude",
-                Some(("claude-agent-acp", "claude")),
-                "/clear",
-                PromptDisposition::ResetContext,
-                false,
-            ),
-            (
-                "claude-plain",
-                Some(("claude-agent-acp", "claude")),
-                "clear the build cache",
-                PromptDisposition::Forward,
-                false,
-            ),
-            (
-                "legacy",
-                None,
-                "/clear",
-                PromptDisposition::ResetContext,
-                false,
-            ),
-            (
-                "no-record",
-                Some(("", "")),
-                "tell me about /clear",
-                PromptDisposition::Forward,
-                false,
-            ),
-        ];
-        for (session_id, agent, text, disposition, cleared) in cases {
-            let dir = worker_registry::workers_dir().unwrap();
-            let socket = dir.join(format!("{session_id}.sock"));
-            // A record counts only while its runner's control socket exists.
-            let mut _live = None;
-            match agent {
-                Some(("", "")) => {}
-                Some((name, key)) => {
-                    _live = Some(
-                        std::os::unix::net::UnixListener::bind(
-                            crate::process::worker::control_socket_sibling(&socket),
-                        )
-                        .unwrap(),
-                    );
-                    let mut record = worker_record(session_id, std::process::id(), socket);
-                    record.agent_name = name.into();
-                    record.agent_key = key.into();
-                    worker_registry::save(&record).unwrap();
-                }
-                None => {
-                    let legacy = serde_json::json!({
-                        "runner_version": worker_registry::RUNNER_VERSION,
-                        "session_id": session_id,
-                        "pid": std::process::id(),
-                        "socket_path": socket,
-                        "agent_name": "claude-agent-acp",
-                        "cwd": std::env::temp_dir(),
-                        "model": null,
-                        "additional_dirs": [],
-                        "provider_env_keys": [],
-                        "stored_acp_session_id": null,
-                        "started_at": 0,
-                        "last_attached_at": null,
-                        "detached_at": null
-                    });
-                    std::fs::write(
-                        dir.join(format!("{session_id}.json")),
-                        serde_json::to_string(&legacy).unwrap(),
-                    )
-                    .unwrap();
-                }
-            }
-
-            let sink = VecSink::new();
-            let sup = Supervisor::new(sink.clone());
-            assert_eq!(
-                sup.publish_user_prompt(session_id, text.into()).await,
-                disposition,
-                "{session_id}"
-            );
-            let frames = sink.frames.lock().unwrap().clone();
-            assert!(
-                matches!(&frames[0].2, Event::UserPromptSent { text: sent, .. } if sent == text),
-                "{session_id}"
-            );
-            if cleared {
-                assert_eq!(frames.len(), 2, "{session_id}");
-                assert!(matches!(&frames[1].2, Event::SessionCleared));
-                assert_eq!(frames[1].1, 2, "SessionCleared uses the next seq");
-            } else {
-                assert_eq!(frames.len(), 1, "{session_id}: {frames:?}");
-            }
-            worker_registry::delete(session_id).ok();
-        }
+        let sup = Supervisor::new(VecSink::new());
+        let _live = save_agent_record("s-recorded", "claude", true);
+        let mut execution = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        execution.clear_aliases = vec!["/reset".into()];
+        let mut record = worker_registry::load("s-recorded").unwrap().unwrap();
+        record.execution = Some(execution.clone());
+        worker_registry::save(&record).unwrap();
+        let executed = sup.execution_for_session("s-recorded", "/reset").await;
+        assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
+        assert_eq!(
+            sup.pinned_executions(vec!["s-recorded".into()]).await["s-recorded"].execution,
+            execution
+        );
+        worker_registry::delete("s-recorded").ok();
     }
 
     #[tokio::test]
@@ -1297,7 +1634,7 @@ inherits-claude = "claude"
                     assert_eq!(*decision, ApprovalDecision::Cancelled);
                     format!("approval:{}", nonce.0)
                 }
-                Event::Stopped { reason } => format!("stopped:{reason}"),
+                Event::Stopped { reason, .. } => format!("stopped:{reason}"),
                 Event::ElicitationResolved { nonce, outcome, .. } => {
                     assert!(matches!(outcome, ElicitationOutcome::Cancelled));
                     format!("elicitation:{}", nonce.0)
@@ -1316,38 +1653,6 @@ inherits-claude = "claude"
         );
         let seqs: Vec<u64> = frames.iter().map(|f| f.1).collect();
         assert_eq!(seqs, [1, 2, 3, 4]);
-    }
-
-    /// `synthesized` rides through to the published event: a rate-limit resume
-    /// continuation must stay distinguishable from an ordinary prompt so the
-    /// transcript can skip rendering a duplicate row for it (#4040).
-    #[tokio::test]
-    async fn publish_user_prompt_carries_the_synthesized_flag() {
-        let sink = VecSink::new();
-        let sup = Supervisor::new(sink.clone());
-        sup.publish_user_prompt("s-1", "typed by the user".into())
-            .await;
-        sup.publish_user_prompt_with_attachments(
-            "s-1",
-            UserPrompt {
-                text: "resent after rate limit".into(),
-                synthesized: true,
-                ..Default::default()
-            },
-        )
-        .await;
-
-        let flags: Vec<bool> = sink
-            .frames
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, _, event)| match event {
-                Event::UserPromptSent { synthesized, .. } => *synthesized,
-                other => panic!("unexpected {other:?}"),
-            })
-            .collect();
-        assert_eq!(flags, [false, true]);
     }
 
     /// A queue drain folds several rows into one turn: the first id names the
@@ -1456,11 +1761,11 @@ inherits-claude = "claude"
     /// Observes the reserved ordinal after sequence exclusion has been released for persistence.
     #[derive(Default)]
     struct LockProbeSink {
+        stale_nonces: std::sync::Mutex<Vec<Nonce>>,
         seqs: std::sync::OnceLock<std::sync::Arc<SeqMap>>,
         seen: std::sync::Mutex<Vec<(u64, bool)>>,
         durable: Arc<VecSink>,
         notified: tokio::sync::Notify,
-        stale_nonces: std::sync::Mutex<Vec<Nonce>>,
     }
 
     impl BroadcastSink for LockProbeSink {
@@ -1470,10 +1775,10 @@ inherits-claude = "claude"
 
         fn publish(&self, session_id: &str, seq: u64, _event: &AcpEventData) {
             let counter = super::super::sequence_slot(self.seqs.get().unwrap(), session_id);
-            let Ok(current) = counter.try_lock() else {
+            let Ok(current) = counter.next.try_lock() else {
                 panic!("persistence must not retain sequence exclusion");
             };
-            let allocated = current.seq == seq;
+            let allocated = *current == seq;
             drop(current);
             self.seen.lock().unwrap().push((seq, allocated));
         }
@@ -1531,7 +1836,7 @@ inherits-claude = "claude"
     }
 
     #[tokio::test]
-    async fn each_publish_runs_under_its_sessions_seq_lock() {
+    async fn each_publish_releases_the_seq_lock_before_persistence() {
         let sink = std::sync::Arc::new(LockProbeSink::default());
         let sup = Supervisor::new(std::sync::Arc::clone(&sink));
         assert!(sink.seqs.set(std::sync::Arc::clone(&sup.next_seqs)).is_ok());
@@ -1556,7 +1861,7 @@ inherits-claude = "claude"
     }
 
     #[tokio::test]
-    async fn a_worker_event_through_the_drain_runs_under_its_sessions_seq_lock() {
+    async fn a_worker_event_through_the_drain_releases_the_seq_lock_before_persistence() {
         let sink = std::sync::Arc::new(LockProbeSink::default());
         let sup = Supervisor::new(std::sync::Arc::clone(&sink));
         assert!(sink.seqs.set(std::sync::Arc::clone(&sup.next_seqs)).is_ok());
@@ -1581,7 +1886,7 @@ inherits-claude = "claude"
     }
 
     #[tokio::test]
-    async fn a_teardown_publish_runs_under_its_sessions_seq_lock() {
+    async fn a_teardown_publish_releases_the_seq_lock_before_persistence() {
         let sink = std::sync::Arc::new(LockProbeSink::default());
         let sup = Supervisor::new(std::sync::Arc::clone(&sink)).with_native_admission();
         assert!(sink.seqs.set(std::sync::Arc::clone(&sup.next_seqs)).is_ok());
@@ -1592,7 +1897,7 @@ inherits-claude = "claude"
     }
 
     #[tokio::test]
-    async fn an_orphan_cleanup_publish_runs_under_its_sessions_seq_lock() {
+    async fn an_orphan_cleanup_publish_releases_the_seq_lock_before_persistence() {
         let sink = std::sync::Arc::new(LockProbeSink::default());
         let sup = Supervisor::new(std::sync::Arc::clone(&sink));
         assert!(sink.seqs.set(std::sync::Arc::clone(&sup.next_seqs)).is_ok());

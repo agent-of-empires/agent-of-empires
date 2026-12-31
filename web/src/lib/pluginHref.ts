@@ -2,7 +2,9 @@
 // untrusted, so only http(s) URLs and same-origin relative paths ever become
 // links. Mirrors the backend `is_allowed_href` in src/util.rs.
 
+import { openWebTab } from "./openInNewTab";
 import { requestNavigate, requestOpenSession } from "./sessionRoute";
+import { reportOpenLink } from "./toastBus";
 
 const HTTP_RE = /^https?:\/\//i;
 
@@ -73,6 +75,14 @@ function decodeSessionId(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Opens an external `url` in a new tab cut off from the dashboard, or offers a
+ *  click-to-open toast for it when the browser blocks the tab. True when the tab opened. */
+export function openExternalHref(url: string): boolean {
+  const opened = openWebTab(url);
+  if (!opened) reportOpenLink("Open link", url);
+  return opened;
 }
 
 /** An opaque page deep-link value, mirroring the backend `deep_link_value_ok`. */

@@ -2,11 +2,14 @@
 
 use serde::Serialize;
 
+use crate::acp::adapters::AdapterRef;
+use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::api::{api_error, find_instance};
 
 use super::*;
 
-/// Serializes installs process-wide: `npm install -g` shares one global prefix.
+/// Serializes `install-agent`'s `npm install -g` into one global prefix. Bounded by
+/// `INSTALL_TIMEOUT`, so a stalled registry cannot hold the lock.
 static INSTALL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -43,6 +46,10 @@ pub struct InstallAgentResponse {
     pub recovered_sessions: usize,
 }
 
+fn install_timed_out(message: &str) -> Response {
+    api_error(StatusCode::GATEWAY_TIMEOUT, "install_timeout", message)
+}
+
 /// Run a bounded install command; `kill_on_drop` reaps it on timeout.
 async fn run_install(
     mut command: tokio::process::Command,
@@ -56,11 +63,7 @@ async fn run_install(
             start_error.0,
             format!("{}: {e}", start_error.1),
         )),
-        Err(_) => Err(api_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "install_timeout",
-            timeout_message,
-        )),
+        Err(_) => Err(install_timed_out(timeout_message)),
     }
 }
 
@@ -118,7 +121,7 @@ async fn install_in_container(
     package: &str,
 ) -> Result<std::process::Output, Response> {
     if !container_running(session_id).await {
-        return Err(refusal(InstallBlock::ContainerNotRunning));
+        return Err(refusal(InstallBlock::ContainerNotRunning, None));
     }
 
     let [runtime_bin, args @ ..] = container_install_argv(session_id, package);
@@ -135,18 +138,24 @@ async fn install_in_container(
     .await
 }
 
-/// The agent a session's Structured view spawns as, and its adapter binary.
+/// The agent a session's Structured view spawns as, and its adapter binary and owner.
 async fn session_adapter(
     state: &AppState,
     instance: &crate::session::Instance,
-) -> (String, Result<String, SupervisorError>) {
+) -> (
+    String,
+    Result<(String, Option<AdapterRef>), SupervisorError>,
+) {
     let agent = pick_agent(state, instance, instance.agent_name.as_deref()).await;
-    let binary = state
+    let adapter = state
         .acp_supervisor
         .resolve_agent(&agent)
         .await
-        .map(|spec| spec.command);
-    (agent, binary)
+        .map(|spec| {
+            let owner = spec.adapter_ref();
+            (spec.command, owner)
+        });
+    (agent, adapter)
 }
 
 /// How to install a session's adapter, for the startup error banner. Describes
@@ -165,6 +174,11 @@ pub struct AgentInstallInfo {
     pub sandboxed: bool,
     /// The in-container install for a sandboxed session's npm adapter.
     pub container_install_command: Option<String>,
+    /// How aoe supplies this Session's pinned adapter (`managed`, `auto_install_off` or
+    /// `prebuilt`), whatever this dashboard may do; `None` for any other adapter.
+    pub managed_by: Option<InstallBlock>,
+    /// How to install aoe's copy of a pinned adapter while automatic installs are off.
+    pub doctor_command: Option<String>,
 }
 
 /// `GET /api/sessions/{id}/acp/install-info`
@@ -172,11 +186,22 @@ pub async fn agent_install_info(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let Some(instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
-    let (agent, binary) = session_adapter(&state, &instance).await;
-    let binary = binary.ok();
+    let (agent, resolved) = session_adapter(&state, &instance).await;
+    // A host Session runs only aoe's own copy of a pinned adapter, never a global one.
+    let (binary, owner) = match resolved {
+        Ok((binary, owner)) => (Some(binary), owner),
+        Err(_) => (None, None),
+    };
+    let pinned = owner.filter(|_| !instance.is_sandboxed());
+    let managed = pinned.is_some();
+    let managed_by = pinned.as_ref().map(managed_block);
+    let binary = binary.filter(|_| !managed);
     let package = binary
         .as_deref()
         .and_then(crate::acp::install_hints::npm_package_for);
@@ -184,6 +209,7 @@ pub async fn agent_install_info(
     // start it even when installs are off. Only dashboards that can't respawn come first.
     let install_blocked = match install_block(&state) {
         block @ Some(InstallBlock::ReadOnly | InstallBlock::Cityhall) => block,
+        _ if managed => managed_by,
         _ if instance.is_sandboxed() && !container_running(&id).await => {
             Some(InstallBlock::ContainerNotRunning)
         }
@@ -202,7 +228,11 @@ pub async fn agent_install_info(
         sandboxed: instance.is_sandboxed(),
         container_install_command: package
             .filter(|_| instance.is_sandboxed())
-            .map(|package| container_install_argv(&id, package).join(" ")),
+            .map(|package| container_install_argv(&id, &package).join(" ")),
+        doctor_command: pinned
+            .filter(|_| managed_by == Some(InstallBlock::AutoInstallOff))
+            .map(|adapter| adapter.install_command()),
+        managed_by,
         agent,
     })
     .into_response()
@@ -215,6 +245,27 @@ pub enum InstallBlock {
     Cityhall,
     SettingOff,
     ContainerNotRunning,
+    /// aoe installs its own copy when the Session starts.
+    Managed,
+    /// aoe runs its own copy, which `acp.auto_install_adapters` off leaves to doctor.
+    AutoInstallOff,
+    /// aoe runs the copy in `AOE_ACP_ADAPTERS_DIR` and never installs one.
+    Prebuilt,
+}
+
+/// How a host Session gets its pinned adapter, which is never npm's. A prebuilt dir
+/// replaces core's install only.
+fn managed_block(adapter: &AdapterRef) -> InstallBlock {
+    if matches!(adapter, AdapterRef::Core(_)) && crate::acp::adapters::prebuilt_dir().is_some() {
+        InstallBlock::Prebuilt
+    } else if crate::session::Config::load_or_warn()
+        .acp
+        .auto_install_adapters
+    {
+        InstallBlock::Managed
+    } else {
+        InstallBlock::AutoInstallOff
+    }
 }
 
 /// Session-independent refusals of `install-agent`. `install-info` adds the
@@ -235,13 +286,15 @@ fn install_block(state: &AppState) -> Option<InstallBlock> {
 }
 
 fn install_gate(state: &AppState) -> Result<(), Response> {
+    // Kept in this body, where the read-only admission audit looks for it.
     if let Some(resp) = read_only_block(state) {
         return Err(resp);
     }
-    install_block(state).map_or(Ok(()), |block| Err(refusal(block)))
+    install_block(state).map_or(Ok(()), |block| Err(refusal(block, None)))
 }
 
-fn refusal(block: InstallBlock) -> Response {
+/// `adapter` names the pinned adapter a managed refusal's recovery targets.
+fn refusal(block: InstallBlock, adapter: Option<&AdapterRef>) -> Response {
     match block {
         InstallBlock::ReadOnly => crate::server::api::read_only_response(),
         InstallBlock::Cityhall => crate::server::api::cityhall_response(),
@@ -254,6 +307,27 @@ fn refusal(block: InstallBlock) -> Response {
             StatusCode::CONFLICT,
             "container_not_running",
             "The session's sandbox container is not running. Open the session (which starts its container) and try again.",
+        ),
+        InstallBlock::Managed => api_error(
+            StatusCode::BAD_REQUEST,
+            "not_npm_installable",
+            "aoe installs its own copy of this connector when the Session starts. Retry instead.",
+        ),
+        InstallBlock::AutoInstallOff => api_error(
+            StatusCode::BAD_REQUEST,
+            "not_npm_installable",
+            format!(
+                "aoe runs its own copy of this connector, and acp.auto_install_adapters is off. Run {}, then retry.",
+                adapter.map_or_else(
+                    || "aoe acp doctor --fix --adapter <adapter>".to_string(),
+                    AdapterRef::install_command
+                )
+            ),
+        ),
+        InstallBlock::Prebuilt => api_error(
+            StatusCode::BAD_REQUEST,
+            "not_npm_installable",
+            "aoe runs this connector from AOE_ACP_ADAPTERS_DIR. Replace it there, or unset the variable, then retry.",
         ),
     }
 }
@@ -273,9 +347,9 @@ pub async fn install_agent(
         return session_not_found();
     };
 
-    let (agent, binary) = session_adapter(&state, &instance).await;
-    let binary = match binary {
-        Ok(binary) => binary,
+    let (agent, resolved) = session_adapter(&state, &instance).await;
+    let (binary, owner) = match resolved {
+        Ok(resolved) => resolved,
         Err(e) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -284,6 +358,9 @@ pub async fn install_agent(
             );
         }
     };
+    if let Some(owner) = owner.filter(|_| !instance.is_sandboxed()) {
+        return refusal(managed_block(&owner), Some(&owner));
+    }
     let Some(package) = crate::acp::install_hints::npm_package_for(&binary) else {
         let hint =
             crate::acp::install_hints::install_hint_for(&binary).unwrap_or("(see project docs)");
@@ -304,9 +381,9 @@ pub async fn install_agent(
     let _guard = inst_lock.lock().await;
 
     let installed = if instance.is_sandboxed() {
-        install_in_container(&id, package).await
+        install_in_container(&id, &package).await
     } else {
-        install_on_host(package).await
+        install_on_host(&package).await
     };
     let output = match installed {
         Ok(output) => output,
@@ -395,19 +472,14 @@ mod tests {
         })
         .unwrap();
         let claude_npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
-        let in_container =
-            "podman exec aoe-sandbox-sandboxe npm install -g @agentclientprotocol/claude-agent-acp@latest";
-        // Installs are off; the sandboxed session's container never ran, which wins.
+        let in_container = format!(
+            "podman exec aoe-sandbox-sandboxe npm install -g {}",
+            crate::acp::adapters::pinned_npm_spec("claude-agent-acp").unwrap()
+        );
+        // Installs are off; the sandboxed session's container never ran, which wins, and aoe
+        // installs its own copy of a pinned adapter for a host Session.
         for (id, agent, name, command, npm, sandboxed, container) in [
-            (
-                "claude",
-                "claude",
-                "Claude Code",
-                Some(claude_npm),
-                true,
-                false,
-                None,
-            ),
+            ("claude", "claude", "Claude Code", None, false, false, None),
             (
                 "opencode",
                 "opencode",
@@ -417,15 +489,7 @@ mod tests {
                 false,
                 None,
             ),
-            (
-                "override",
-                "codex",
-                "Codex",
-                Some("npm install -g @agentclientprotocol/codex-acp@latest"),
-                true,
-                false,
-                None,
-            ),
+            ("override", "codex", "Codex", None, false, false, None),
             (
                 "custom",
                 "my-wrapper",
@@ -442,7 +506,7 @@ mod tests {
                 Some(claude_npm),
                 true,
                 true,
-                Some(in_container),
+                Some(in_container.as_str()),
             ),
         ] {
             let (status, body) = get(id).await;
@@ -455,24 +519,51 @@ mod tests {
                     "install_command": command,
                     "npm_installable": npm,
                     "install_allowed": false,
-                    "install_blocked": if sandboxed { "container_not_running" } else { "setting_off" },
+                    "install_blocked": match (sandboxed, agent) {
+                        (true, _) => "container_not_running",
+                        (false, "claude" | "codex") => "managed",
+                        (false, _) => "setting_off",
+                    },
                     "sandboxed": sandboxed,
                     "container_install_command": container,
+                    "managed_by": (!sandboxed && matches!(agent, "claude" | "codex")).then_some("managed"),
+                    "doctor_command": null,
                 }),
                 "{id}"
             );
         }
 
+        // Where aoe can't install its copy itself, the screen names the manual step.
+        crate::session::config::update_config(|c| c.acp.auto_install_adapters = false).unwrap();
+        let (_, body) = get("override").await;
+        assert_eq!(body["install_blocked"], "auto_install_off");
+        assert_eq!(
+            body["doctor_command"],
+            "aoe acp doctor --fix --adapter @aoe:codex-acp"
+        );
+        let prebuilt = tempfile::tempdir().unwrap();
+        let _prebuilt = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_ACP_ADAPTERS_DIR",
+            prebuilt.path(),
+        )]);
+        assert_eq!(get("claude").await.1["install_blocked"], "prebuilt");
+        drop(_prebuilt);
+
         assert_eq!(get("missing").await.0, StatusCode::NOT_FOUND);
 
         // `install_allowed` is false exactly where `install-agent` refuses.
+        let structured_session = |id, tool, agent, sandboxed| {
+            let mut inst = session(id, tool, agent, sandboxed);
+            inst.runtime = crate::session::View::Structured;
+            inst
+        };
         let cityhall = crate::server::test_support::build_test_app_state_cityhall(vec![
-            session("claude", "claude", None, false),
-            session("sandboxed", "claude", None, true),
+            structured_session("opencode", "opencode", None, false),
+            structured_session("sandboxed", "claude", None, true),
         ]);
         let read_only = crate::server::test_support::build_test_app_state_configured(
             vec![
-                session("claude", "claude", None, false),
+                session("opencode", "opencode", None, false),
                 session("sandboxed", "claude", None, true),
             ],
             |state| state.read_only = true,
@@ -483,7 +574,7 @@ mod tests {
                 "setting off",
                 false,
                 state.clone(),
-                "claude",
+                "opencode",
                 Some("setting_off"),
             ),
             (
@@ -493,12 +584,12 @@ mod tests {
                 "sandboxed",
                 Some("container_not_running"),
             ),
-            ("setting on", true, state.clone(), "claude", None),
+            ("setting on", true, state.clone(), "opencode", None),
             (
                 "CityHall",
                 true,
                 cityhall.clone(),
-                "claude",
+                "opencode",
                 Some("cityhall"),
             ),
             (
@@ -512,7 +603,7 @@ mod tests {
                 "read-only",
                 true,
                 read_only.clone(),
-                "claude",
+                "opencode",
                 Some("read_only"),
             ),
             (
@@ -540,7 +631,29 @@ mod tests {
             }
         }
 
-        // The loop leaves the setting on; a stopped container still refuses.
+        // An observer dashboard still learns that aoe owns a pinned adapter (installs are
+        // still off from above).
+        let observer = crate::server::test_support::build_test_app_state_configured(
+            vec![session("claude", "claude", None, false)],
+            |state| state.read_only = true,
+        );
+        let body = fetch(observer, "claude").await.1;
+        assert_eq!(body["install_blocked"], "read_only");
+        assert_eq!(body["managed_by"], "auto_install_off");
+
+        // The loop leaves the setting on. A host Session never gets a global copy of a
+        // pinned adapter, and a stopped container still refuses.
+        let host = install_agent(State(state.clone()), Path("claude".to_string()))
+            .await
+            .into_response();
+        assert_eq!(
+            host.status(),
+            StatusCode::BAD_REQUEST,
+            "host pinned adapter"
+        );
+        let host = axum::body::to_bytes(host.into_body(), 4096).await.unwrap();
+        let host: serde_json::Value = serde_json::from_slice(&host).unwrap();
+        assert_eq!(host["error"], "not_npm_installable");
         let body = fetch(state.clone(), "sandboxed").await.1;
         assert_eq!(body["install_allowed"], false, "stopped container");
         assert_eq!(body["install_blocked"], "container_not_running");

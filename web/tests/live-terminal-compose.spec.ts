@@ -1,8 +1,6 @@
 import { test, expect, observeFor } from "./helpers/mockedTest";
 import type { MockHandle } from "./helpers/terminal-mocks";
 import { openLiveTerminal } from "./helpers/liveTerminal";
-import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
-import { seedSettings } from "./helpers/terminal-mocks";
 import { iPhone13 } from "./helpers/viewports";
 
 const pastes = (handle: MockHandle) =>
@@ -23,7 +21,10 @@ test.describe("Live terminal mobile controls", () => {
   }) => {
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { bottom: 34 } } as never);
-    const handle = await openLiveTerminal(page, { mobile: true });
+    const handle = await openLiveTerminal(page, {
+      mobile: true,
+      settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+    });
     const typedBefore = handle.liveInput.length;
 
     await page.getByRole("button", { name: "Compose" }).tap();
@@ -43,18 +44,44 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
-  test("with the keyboard up, the bar's Compose moves typing into the sheet", async ({ page }) => {
+  test("the message box frame marks the field's focus", async ({ page }) => {
     await openLiveTerminal(page, { mobile: true });
-    await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
-    await expect(page.getByLabel("Live terminal input")).toBeFocused();
-
     await page.getByRole("button", { name: "Compose" }).tap();
-    await expect(page.getByRole("textbox", { name: "Message" })).toBeFocused();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await expect(message).toBeFocused();
+    const frame = message.locator("xpath=../..");
+    const brand = await page.evaluate(() => {
+      const probe = document.body.appendChild(document.createElement("div"));
+      probe.style.borderColor = "var(--color-brand-600)";
+      const color = getComputedStyle(probe).borderTopColor;
+      probe.remove();
+      return color;
+    });
+    await expect(frame).toHaveCSS("border-top-color", brand);
+    await message.blur();
+    await expect(frame).not.toHaveCSS("border-top-color", brand);
+  });
+
+  test("a long draft grows the field to 40% of the screen's height, then scrolls", async ({ page }) => {
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await message.fill(Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n"));
+    const field = await message.evaluate((el) => ({
+      height: el.getBoundingClientRect().height,
+      limit: innerHeight * 0.4,
+      scrolls: el.scrollHeight > el.clientHeight,
+    }));
+    expect(Math.abs(field.height - field.limit)).toBeLessThanOrEqual(1);
+    expect(field.scrolls).toBe(true);
   });
 
   for (const chord of ["Control+Enter", "Meta+Enter"]) {
     test(`${chord} pastes once and hands focus to the terminal`, async ({ page }) => {
-      const handle = await openLiveTerminal(page, { mobile: true });
+      const handle = await openLiveTerminal(page, {
+        mobile: true,
+        settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+      });
       const typedBefore = handle.liveInput.length;
 
       await page.getByRole("button", { name: "Compose" }).tap();
@@ -69,134 +96,44 @@ test.describe("Live terminal mobile controls", () => {
     });
   }
 
-  test("Enter sends the line and puts the soft keyboard away; Shift+Enter keeps it up", async ({ page }) => {
-    const handle = await openLiveTerminal(page, { mobile: true });
+  test("Tab and Shift+Tab from the terminal input go to the pane, keep focus there and leave a latched Ctrl for the next key", async ({
+    page,
+  }) => {
+    const handle = await openLiveTerminal(page, {
+      mobile: true,
+      settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+    });
     const input = page.getByLabel("Live terminal input");
-    await input.focus();
-    // The soft keyboard occludes the bottom of the visual viewport.
-    await page.evaluate(async () => {
-      const vv = window.visualViewport!;
-      const height = window.innerHeight - 300;
-      Object.defineProperty(vv, "height", { get: () => height, configurable: true });
-      vv.dispatchEvent(new Event("resize"));
-      // Two frames, so the keyboard state the resize set has rendered.
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    });
-    await page.keyboard.press("Shift+Enter");
+    const ctrl = page.getByRole("button", { name: "Ctrl", exact: true });
+    await page.getByRole("button", { name: /^Type in terminal/ }).tap();
+    await ctrl.tap();
+    await expect(ctrl).toHaveAttribute("aria-pressed", "true");
     await expect(input).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect.poll(() => handle.liveInput.map((b) => b.toString())).toContain("\r");
-    await expect(input).not.toBeFocused();
-  });
 
-  test("the default key row fits one line, and an eight-key row still does not scroll", async ({ page }) => {
-    const handle = await openLiveTerminal(page, { mobile: true });
-    const row = ["Escape", "Tab", "Ctrl", "Paste from clipboard"];
-    for (const name of [...row, "Enter"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
-    // Compose sits in the typing bar, not the row.
-    await expect(page.locator("[data-terminal-toolbar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
-    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toBeVisible();
-    await page.getByRole("button", { name: "Tab", exact: true }).tap();
-    await expect.poll(() => handle.liveInput.map((b) => b.toString())).toContain("\t");
-
-    await seedSettings(page, {
-      mobileToolbarKeys: ["esc", "tab", "shift-tab", "ctrl", "backspace", "enter", "paste", "compose"],
-    });
-    await page.reload();
-    await openMobileSidebar(page);
-    await clickSidebarSession(page, "pinch-test");
-    const enter = page.getByRole("button", { name: "Enter", exact: true });
-    await expect(enter).toBeVisible();
-    // A row with its own Compose key leaves the bar without one.
-    await expect(page.getByRole("button", { name: "Compose", exact: true })).toHaveCount(1);
-    await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
-    expect((await enter.boundingBox())!.width).toBeGreaterThanOrEqual(40);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  });
-
-  test("the key row sits low and inset from the corners without a keyboard, and keeps the full inset with one", async ({
-    page,
-  }) => {
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { bottom: 34 } } as never);
-    await openLiveTerminal(page, { mobile: true });
-    const esc = page.getByRole("button", { name: "Escape" });
-    const layout = () =>
-      esc.evaluate((key) => {
-        const bar = key.parentElement!.getBoundingClientRect();
-        const cap = key.getBoundingClientRect();
-        return {
-          barGap: innerHeight - bar.bottom,
-          keyGap: innerHeight - cap.bottom,
-          left: cap.left,
-          height: cap.height,
-        };
-      });
-    // 34 - 8 below the keys, and 0.7 * 34 in from each corner.
-    const closed = await layout();
-    expect(closed).toMatchObject({ barGap: 0, keyGap: 26, height: 36 });
-    expect(closed.left).toBeCloseTo(23.8, 0);
-
-    await page.getByLabel("Live terminal input").focus();
-    await expect.poll(async () => (await layout()).keyGap).toBe(40);
-    expect(await layout()).toMatchObject({ barGap: 0, left: 8, height: 40 });
-  });
-
-  test("a long-press moves the joystick to the left edge, clear of the bars below, and it stays there", async ({
-    page,
-  }) => {
-    await openLiveTerminal(page, { mobile: true });
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
-    const start = (await pad.boundingBox())!;
-    const cdp = await page.context().newCDPSession(page);
-    const touch = (type: string, x: number, y: number) =>
-      cdp.send("Input.dispatchTouchEvent", {
-        type,
-        touchPoints: type === "touchEnd" ? [] : [{ x, y }],
-      } as never);
-    const cx = start.x + start.width / 2;
-    const cy = start.y + start.height / 2;
-    await touch("touchStart", cx, cy);
-    await expect(pad).toHaveAttribute("data-moving", "true");
-    // Dropped low on the left, past the bottom of the terminal area, so the clamp has to hold it above the bars.
-    for (const step of [20, 60, 120, 200, 260]) await touch("touchMove", cx - step, cy + step);
-    await touch("touchEnd", cx - 260, cy + 260);
-    await expect(pad).not.toHaveAttribute("data-moving");
-
-    const placed = async () => {
-      const r = await pad.evaluate((el) => {
-        const own = el.getBoundingClientRect();
-        const area = el.parentElement!.getBoundingClientRect();
-        const below = [...document.querySelectorAll("[data-terminal-toolbar], [data-live-control-strip]")].map(
-          (bar) => bar.getBoundingClientRect().top,
-        );
-        return {
-          leftGap: own.left - area.left,
-          top: own.top,
-          bottom: own.bottom,
-          areaTop: area.top,
-          areaBottom: area.bottom,
-          below,
-        };
-      });
-      return { ...r, clearOfBars: r.below.every((top) => r.bottom <= top) };
-    };
-    await expect.poll(async () => (await placed()).leftGap).toBe(8);
-    const dropped = await placed();
-    // Dropped below the area, it rests on the left side's floor: an 8px gap above the area's bottom.
-    expect(dropped.areaBottom - dropped.bottom).toBe(8);
-    expect(dropped.top).toBeGreaterThanOrEqual(dropped.areaTop);
-    expect(dropped.below.length).toBeGreaterThan(0);
-    expect(dropped.clearOfBars).toBe(true);
-
-    await openLiveTerminal(page, { mobile: true });
-    await expect.poll(async () => (await placed()).leftGap).toBe(8);
-    expect((await placed()).bottom).toBe(dropped.bottom);
+    const before = handle.liveInput.length;
+    const sent = () => handle.liveInput.slice(before).map((b) => b.toString());
+    const expected: string[] = [];
+    for (const [key, bytes] of [
+      ["Tab", "\t"],
+      ["Shift+Tab", "\x1b[Z"],
+    ] as const) {
+      await page.keyboard.press(key);
+      await expect(input, key).toBeFocused();
+      expected.push(bytes);
+      await expect.poll(sent, key).toEqual(expected);
+      await expect(ctrl, key).toHaveAttribute("aria-pressed", "true");
+    }
+    await page.keyboard.press("c");
+    await expect.poll(sent).toEqual([...expected, "\x03"]);
+    await expect(ctrl).toHaveAttribute("aria-pressed", "false");
   });
 
   test("dragging the joystick sends arrows and never opens the sidebar", async ({ page }) => {
-    const handle = await openLiveTerminal(page, { mobile: true });
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
+    const handle = await openLiveTerminal(page, {
+      mobile: true,
+      settings: { mobileFontSize: 14, autoOpenKeyboard: false },
+    });
+    const pad = page.locator("[data-arrow-joystick]");
     const box = (await pad.boundingBox())!;
     const cx = box.x + box.width / 2;
     const cy = box.y + box.height / 2;
@@ -218,7 +155,12 @@ test.describe("Live terminal mobile controls", () => {
       page.evaluate((selector) => {
         const target = document.querySelector<HTMLElement>(selector)!;
         const fire = (type: string, x: number) => {
-          const t = new Touch({ identifier: 7, target, clientX: x, clientY: 400 });
+          const t = new Touch({
+            identifier: 7,
+            target,
+            clientX: x,
+            clientY: 400,
+          });
           const lifted = type === "touchend";
           target.dispatchEvent(
             new TouchEvent(type, {

@@ -52,7 +52,6 @@ export function isNewSessionStarting(
 ): boolean {
   if (isRetryingStart(state)) return !connectionRetriesExhausted(connection);
   if (
-    startedBefore ||
     nativeInputAvailable(state) ||
     state.startupError ||
     state.integrationLost ||
@@ -62,8 +61,12 @@ export function isNewSessionStarting(
   )
     return false;
   const { status, hasEverOpened, reconnecting } = connection;
+  // A saved conversation can be opening again even though it has run before.
+  if (startedBefore && (state.establishmentRevision === null || state.retrySame)) {
+    return false;
+  }
   if (acpWorkerState === "resuming") return true;
   // Wait for its current receipt after the connection opens.
   if (acpWorkerState === "running") return hasEverOpened;
-  return !hasEverOpened && (reconnecting || status === "connecting" || status === "error");
+  return !startedBefore && !hasEverOpened && (reconnecting || status === "connecting" || status === "error");
 }

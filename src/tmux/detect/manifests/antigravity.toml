@@ -1,11 +1,29 @@
 id = "antigravity"
 
-# Sign-in is a blocking state of its own: the CLI parks on it before any turn
-# can start, and it renders no prompt shape the approval rules would catch.
+[input_line]
+prompt = '^>'
+
+[input_box]
+prompt = '^>'
+chrome = [
+  '^└\s+Tip:',
+]
+
+[mode]
+line = '(?:^|\s{2,})(?P<label>accept-edits|auto|plan)\s+\x{00B7}\s'
+
+[markers.composer_prompt]
+line_regex = ['^>(?:\s|$)']
+
+[markers.composer_rule]
+line_regex = ['^\x{2500}{3,}.*\x{2500}$']
+max_depth = 6
+
+# Sign-in blocks before any composer is drawn.
 [[rules]]
 id = "sign_in"
 state = "waiting"
-priority = 980
+priority = 985
 region = "whole_recent"
 visible = true
 contains_any = [
@@ -14,40 +32,60 @@ contains_any = [
   "authorization url",
   "authorization code",
   "google sign-in",
+  "starting oauth authentication flow",
+]
+not = [
+  { all = [
+    { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
+    { region = "after(composer_rule)", line_regex = ['(?i)^\s*(?:\? for shortcuts|esc to cancel)(?:\s{2,}|\s*$)'] },
+  ] },
 ]
 
+# A dialog replaces the composer, so its key-hint row sits in the bottom rows
+# where transcript text cannot be while the composer is drawn.
+[[rules]]
+id = "dialog_hint"
+state = "waiting"
+priority = 970
+region = "bottom_non_empty_lines(3)"
+visible = true
+line_regex = ['(?i)^\s*(?:\x{2191}/\x{2193} navigate|enter confirm)\b']
+
+# A subagent's approval is drawn above a live composer.
 [[rules]]
 id = "approval_required"
 state = "waiting"
 priority = 975
 region = "whole_recent"
 visible = true
-contains_any = ["approval required", "awaiting user approval", "deny access", "ctrl+k approve"]
+any = [
+  { line_regex = ['^\s*\x{2503}.*ctrl\+k approve'] },
+  { line_regex = ['(?i)^[\s\x{2503}\x{26A0}]*(?:approval required|awaiting user approval)\.?\s*$'] },
+]
 
 [[rules]]
 extends = "approval_prompt"
 id = "approval_prompt"
 priority = 970
-contains_any = [
-  "permission request",
-  "do you trust the contents",
-  "yes, i trust this folder",
-  "execute?",
-  "enter to select",
-  "enter confirm",
-  "esc to cancel",
-]
+region = "bottom_non_empty_lines(3)"
 
+# During an active turn, agy replaces `? for shortcuts` in the composer footer with `esc to cancel`.
 [[rules]]
-extends = "approval_choice"
-id = "approval_choice"
-priority = 970
+id = "composer_cancel_hint"
+state = "running"
+priority = 965
+region = "after(composer_rule)"
+visible = true
+line_regex = ['(?i)^\s*esc to cancel(?:\s{2,}|\s*$)']
+all = [
+  { region = "after(composer_prompt)", line_regex = ['^\x{2500}{3,}.*\x{2500}$'] },
+]
 
 [[rules]]
 extends = "interrupt_hint"
 id = "interrupt_hint"
 priority = 960
-contains_any = ["esc to interrupt", "ctrl+c to interrupt", "ctrl+c to stop"]
+contains_any = ["press esc to interrupt", "esc to interrupt", "ctrl+c to interrupt", "ctrl+c to stop"]
 
 [[rules]]
 extends = "spinner"

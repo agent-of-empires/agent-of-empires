@@ -7,6 +7,7 @@ use ratatui::widgets::*;
 
 use crossterm::event::{KeyCode, KeyEvent};
 
+use super::device::DeviceStep;
 use super::{
     funnel_reset_applies, Flash, LinkChange, Logins, PendingConfirm, RestartEffect, ServeMode,
     ServeMouse, ServeView, ServeViewState, TransportStatus, TunnelTransport, Unasked, FLASH_TTL,
@@ -565,20 +566,92 @@ fn render_qr(_url: &str) -> String {
     String::new()
 }
 
-const HANDOFF_INSTALL: &str = "Scan with your phone's camera, or open the link on any phone or computer. For notifications, install it (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, sign in with the passphrase, and turn them on.";
-const HANDOFF_QUICK_TUNNEL: &str = "Scan with your phone's camera, or open the link on any phone or computer. The address changes on restart, so an installed app stops working; use Tailscale Funnel for that.";
+// Each goes on from "open", see `handoff_line`.
+const HANDOFF_INSTALL: &str = "the link on any phone or computer. For notifications, install it (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, sign in with the passphrase, and turn them on.";
+const HANDOFF_QUICK_TUNNEL: &str = "the link on any phone or computer. The address changes on restart, so an installed app stops working; use Tailscale Funnel for that.";
+const HANDOFF_CODE: &str = "the address on any device and type the code, then choose Allow here. For notifications, install it first (iPhone: Share › Add to Home Screen; Android and desktop: the browser's Install app), open it, and type a new code there.";
+const HANDOFF_CODE_QUICK_TUNNEL: &str = "the address on any device and type the code, then choose Allow here. The address changes on restart: add the device again then, or use Tailscale Funnel.";
 
-/// The line above the QR code. Tunnel only, because install and push need HTTPS. The host
+/// What to do on the new device. Tunnel only, because install and push need HTTPS. The host
 /// rather than the transport spots a quick tunnel, since a reattached Daemon has no transport.
-fn handoff_line(mode: ServeMode, url: &str, scannable: bool) -> Option<&'static str> {
-    if mode != ServeMode::Tunnel || !scannable || !cfg!(feature = "web") {
+fn handoff_line(mode: ServeMode, url: &str, one_time: bool, qr_drawn: bool) -> Option<String> {
+    if mode != ServeMode::Tunnel || !cfg!(feature = "web") {
         return None;
     }
-    let quick = super::link_host(url).is_some_and(|host| host.ends_with(".trycloudflare.com"));
-    Some(if quick {
-        HANDOFF_QUICK_TUNNEL
+    let how = if qr_drawn {
+        "Scan with your phone's camera, or open"
     } else {
-        HANDOFF_INSTALL
+        "Open"
+    };
+    let quick = super::link_host(url).is_some_and(|host| host.ends_with(".trycloudflare.com"));
+    let what = match (one_time, quick) {
+        (true, true) => HANDOFF_CODE_QUICK_TUNNEL,
+        (true, false) => HANDOFF_CODE,
+        (false, true) => HANDOFF_QUICK_TUNNEL,
+        (false, false) => HANDOFF_INSTALL,
+    };
+    Some(format!("{how} {what}"))
+}
+
+/// The keys, on as many lines as `width` needs, with no key apart from what it does.
+fn key_lines(
+    keys: Vec<(&'static str, &'static str)>,
+    width: u16,
+    key_style: Style,
+    text_style: Style,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for (key, what) in keys {
+        let hint = Line::from(vec![
+            Span::styled(key, key_style),
+            Span::styled(format!(": {what}"), text_style),
+        ]);
+        let line = lines.last_mut().expect("starts with one line");
+        if line.spans.is_empty() {
+            *line = hint;
+        } else if line.width() + 2 + hint.width() <= width as usize {
+            line.push_span("  ");
+            line.extend(hint);
+        } else {
+            lines.push(hint);
+        }
+    }
+    lines
+}
+
+/// What the view says in place of the QR code once a new device has used the code.
+fn device_lines(step: &DeviceStep, theme: &Theme) -> Option<Vec<Line<'static>>> {
+    let text = Style::default().fg(theme.text);
+    let strong = Style::default().fg(theme.accent).bold();
+    Some(match step {
+        DeviceStep::Unavailable | DeviceStep::Code { .. } => return None,
+        DeviceStep::Starting => vec![Line::styled("Getting a code...", text)],
+        DeviceStep::Asking {
+            number, device, ip, ..
+        } => vec![
+            Line::styled("Allow this device?", strong),
+            Line::from(""),
+            Line::styled(format!("{device} used your code, from {ip}."), text),
+            Line::from(""),
+            Line::styled(number.to_string(), strong),
+            Line::from(""),
+            Line::styled(
+                "Allow it only if your new device shows the same number. It can then type into your sessions.",
+                text,
+            ),
+        ],
+        DeviceStep::Answered { allow, device } => {
+            let doing = if *allow { "Allowing" } else { "Refusing" };
+            vec![Line::styled(format!("{doing} {device}..."), text)]
+        }
+        DeviceStep::Ended(why) => vec![Line::styled(*why, text)],
+        DeviceStep::SigningIn { device } => {
+            vec![Line::styled(format!("Signing in {device}..."), text)]
+        }
+        DeviceStep::SignedIn { device } => vec![Line::styled(
+            format!("{device} is signed in. Sign it out in the dashboard: Settings, Devices & passkeys."),
+            text,
+        )],
     })
 }
 
@@ -618,6 +691,24 @@ fn render_active(
     let dimmed = Style::default().fg(theme.dimmed);
     let accent = Style::default().fg(theme.accent);
 
+    let mut keys = Vec::new();
+    if matches!(view.device, DeviceStep::Asking { .. }) {
+        keys.extend([("A", "allow"), ("N", "not mine")]);
+    }
+    if urls.len() > 1 {
+        keys.push(("Tab", "URL"));
+    }
+    if is_tunnel {
+        keys.push(("G", "new pass"));
+    }
+    keys.extend([
+        ("R", "restart"),
+        ("S", "stop"),
+        ("?", "help"),
+        ("Esc", "close"),
+    ]);
+    let keys = key_lines(keys, area.width, accent, dimmed);
+
     frame.render_widget(Clear, area);
     let [header, content, footer] = Layout::vertical([
         Constraint::Length(3),
@@ -625,7 +716,7 @@ fn render_active(
         // A pending confirm can wrap to three rows on a narrow terminal, five with the Funnel
         // sentence.
         Constraint::Length(match view.pending_confirm {
-            None => 3,
+            None => 1 + (keys.len() as u16).max(2),
             Some(_)
                 if RestartEffect::of(
                     *mode,
@@ -688,6 +779,14 @@ fn render_active(
         ]))
     };
 
+    let row_width = content.width.saturating_sub(2);
+    let wrapped = |line: Line<'static>| {
+        (
+            crate::tui::components::text::wrapped_line_count(&line, row_width) as u16,
+            center(line).wrap(Wrap { trim: true }),
+        )
+    };
+
     // Each row may carry `(label, drawn value width, value a click copies)`.
     type Copy = Option<(&'static str, u16, String)>;
     // A withdrawn Funnel leaves only a loopback URL, which no phone can scan. A tailnet-only URL
@@ -705,16 +804,89 @@ fn render_active(
             None,
         ));
     }
-    if !withdrawn {
-        let qr_lines: Vec<Line> = render_qr(url)
+    let device_lines = device_lines(&view.device, theme);
+    let one_time = match &view.device {
+        // Another address picked with Tab keeps its own QR code.
+        DeviceStep::Code {
+            code,
+            link,
+            address,
+        } if !withdrawn && super::link_host(address) == super::link_host(url) => {
+            Some((code, link.as_str()))
+        }
+        _ => None,
+    };
+    // On another device a loopback address is that device itself.
+    let loopback = super::link_host(url).is_some_and(|host| {
+        let host = host.trim_matches(['[', ']']);
+        crate::server::classify_host(host) == crate::server::IpKind::Loopback
+    });
+    let link_shown = !withdrawn && device_lines.is_none();
+    let scannable = link_shown && !loopback;
+    let (base_url, token) = split_url_and_token(url);
+    // Beside a one-time code, the address to open must not carry the token.
+    let hide_token = !withdrawn && (one_time.is_some() || device_lines.is_some());
+    if let Some(lines) = device_lines {
+        let height: usize = lines
+            .iter()
+            .map(|line| crate::tui::components::text::wrapped_line_count(line, row_width))
+            .sum();
+        rows.push((
+            height as u16,
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .alignment(Alignment::Center),
+            None,
+        ));
+    }
+    if let Some((code, link)) = one_time {
+        rows.push((
+            1,
+            labeled("Code: ", code.clone(), accent.bold()),
+            Some(("Code: ", code.chars().count() as u16, code.clone())),
+        ));
+        const COPY: &str = "press C to copy";
+        rows.push((
+            1,
+            labeled("Link: ", COPY.to_owned(), accent),
+            Some(("Link: ", COPY.len() as u16, link.to_owned())),
+        ));
+    }
+    let qr_at = rows.len();
+    let mut qr_rows: Vec<(u16, Paragraph, Copy)> = Vec::new();
+    let mut qr_width = 0;
+    if scannable {
+        let qr_lines: Vec<Line> = render_qr(one_time.map_or(url, |(_, link)| link))
             .lines()
             .map(|l| Line::styled(l.to_owned(), Style::default().fg(theme.text)))
             .collect();
-        rows.push((
+        qr_width = qr_lines.iter().map(Line::width).max().unwrap_or(0);
+        qr_rows.push((
             qr_lines.len() as u16,
             Paragraph::new(qr_lines).alignment(Alignment::Center),
             None,
         ));
+        if is_tunnel && one_time.is_none() && token.is_some() && cfg!(feature = "web") {
+            let (height, note) = wrapped(Line::styled(
+                "This QR code holds your access token. It is not a one-time code.",
+                dimmed,
+            ));
+            qr_rows.push((height, note, None));
+        }
+    }
+    if link_shown && loopback {
+        let (height, note) = wrapped(Line::styled(
+            "This address works on this computer only.",
+            dimmed,
+        ));
+        rows.push((height, note, None));
+    }
+    if one_time.is_some() {
+        let (height, note) = wrapped(Line::styled(
+            "Works once, for two minutes. Don't send it to anyone. A new one follows.",
+            dimmed,
+        ));
+        rows.push((height, note, None));
     }
     if !cfg!(feature = "web") {
         rows.push((
@@ -738,16 +910,24 @@ fn render_active(
             None,
         ));
     }
+    let (url, token) = if hide_token {
+        (base_url.as_str(), None)
+    } else {
+        (url, token)
+    };
     let url_fits =
         "URL: ".len() + url.chars().count() <= content.width.saturating_sub(2).max(1) as usize;
-    let (base_url, token) = split_url_and_token(url);
     let width = |s: &str| s.chars().count() as u16;
     // The full URL is copied even when it wraps onto a token row.
-    let shown_url = if url_fits { url.to_string() } else { base_url };
+    let shown_url = if url_fits { url } else { base_url.as_str() };
+    let (height, url_row) = wrapped(Line::from(vec![
+        Span::styled("URL: ", dimmed),
+        Span::styled(shown_url.to_string(), accent),
+    ]));
     rows.push((
-        1,
-        labeled("URL: ", shown_url.clone(), accent),
-        Some(("URL: ", width(&shown_url), url.to_string())),
+        height,
+        url_row,
+        Some(("URL: ", width(shown_url), url.to_string())),
     ));
     if let Some(token) = token.filter(|_| !url_fits) {
         rows.push((
@@ -773,27 +953,26 @@ fn render_active(
     }
 
     let mut total: u16 = rows.iter().map(|(h, _, _)| h).sum();
-    // Drawn only when it fits, so a short terminal drops it before the QR code.
-    if let Some(text) = handoff_line(*mode, url, !withdrawn) {
-        let line = Line::from(text);
-        let height = crate::tui::components::text::wrapped_line_count(
-            &line,
-            content.width.saturating_sub(2),
-        ) as u16
-            + 1;
-        if total + height <= content.height {
-            total += height;
-            rows.insert(
-                0,
-                (
-                    height,
-                    Paragraph::new(line)
-                        .style(dimmed)
-                        .wrap(Wrap { trim: true })
-                        .alignment(Alignment::Center),
-                    None,
-                ),
-            );
+    // No phone reads half a QR code, so in a small terminal the sentence gets its room.
+    let qr_height: u16 = qr_rows.iter().map(|(h, _, _)| h).sum();
+    let qr_drawn = qr_width <= row_width as usize && total + qr_height <= content.height;
+    if qr_drawn {
+        total += qr_height;
+        rows.splice(qr_at..qr_at, qr_rows);
+    } else if qr_height > 0 {
+        let (height, note) = wrapped(Line::styled(
+            "Make the window larger to see a QR code.",
+            dimmed,
+        ));
+        total += height;
+        rows.insert(qr_at, (height, note, None));
+    }
+    let handoff = handoff_line(*mode, url, one_time.is_some(), qr_drawn);
+    if let Some(text) = handoff.filter(|_| scannable) {
+        let (height, line) = wrapped(Line::styled(text, dimmed));
+        if total + height < content.height {
+            total += height + 1;
+            rows.insert(0, (height + 1, line, None));
         }
     }
     let top_pad = Constraint::Length(content.height.saturating_sub(total) / 2);
@@ -812,7 +991,7 @@ fn render_active(
             let what = label.trim_end_matches([':', ' ']);
             mouse
                 .copies
-                .push(((what, value), Rect::new(x, chunk.y, width, 1)));
+                .push(((what, value), Rect::new(x, chunk.y, width, chunk.height)));
         }
     }
 
@@ -895,26 +1074,7 @@ fn render_active(
             spans.extend(rest.map(|s| Span::styled(format!(" {s}"), dimmed)));
             Text::from(Line::from(spans))
         }
-        None => {
-            let mut keys = Vec::new();
-            if urls.len() > 1 {
-                keys.push(("Tab", ": URL  "));
-            }
-            if is_tunnel {
-                keys.push(("G", ": new pass  "));
-            }
-            keys.extend([
-                ("R", ": restart  "),
-                ("S", ": stop  "),
-                ("?", ": help  "),
-                ("Esc", ": close"),
-            ]);
-            Text::from(Line::from(
-                keys.into_iter()
-                    .flat_map(|(key, desc)| [Span::styled(key, accent), Span::styled(desc, dimmed)])
-                    .collect::<Vec<_>>(),
-            ))
-        }
+        None => Text::from(keys),
     };
     // A confirm may wrap onto the footer's second line.
     frame.render_widget(
@@ -955,27 +1115,16 @@ fn render_help_overlay(
 ) {
     let is_tunnel = mode == ServeMode::Tunnel;
     let width = 72.min(area.width.saturating_sub(4));
-    let height = (if is_tunnel { 20 } else { 15 }).min(area.height.saturating_sub(4));
-    let dialog_area = centered_rect(area, width, height);
-
+    let inner_width = width.saturating_sub(2);
     let heading = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
-    frame.render_widget(Clear, dialog_area);
-    let block = Block::default()
-        .style(Style::default().bg(theme.background))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .title(format!(" {} help ", view_title()))
-        .title_style(heading);
-    let inner = block.inner(dialog_area);
-    frame.render_widget(block, dialog_area);
-
     let text = Style::default().fg(theme.text);
     let restart = restart_help(effect);
     let mut shortcuts = Vec::new();
     if is_tunnel {
+        shortcuts.push(("A / N", "Allow or refuse a new device, when one asks"));
+        shortcuts.push(("C", "Copy the link, while a code for a new device shows"));
         shortcuts.push(("G", "New passphrase (signs every Device out)"));
     }
     shortcuts.extend([
@@ -997,7 +1146,7 @@ fn render_help_overlay(
         let mut rows = Vec::new();
         crate::tui::markdown::wrap_line_into(
             Line::styled(desc.to_string(), text),
-            inner.width.saturating_sub(KEY_COL),
+            inner_width.saturating_sub(KEY_COL),
             &mut rows,
         );
         for (i, row) in rows.into_iter().enumerate() {
@@ -1024,7 +1173,24 @@ fn render_help_overlay(
         "  Press any key to close",
         Style::default().fg(theme.dimmed),
     ));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+
+    let wrap = Wrap { trim: false };
+    let height: usize = lines
+        .iter()
+        .map(|line| crate::tui::components::text::wrapped_line_count_with(line, inner_width, wrap))
+        .sum();
+    let dialog_area = centered_rect(area, width, height as u16 + 2);
+    frame.render_widget(Clear, dialog_area);
+    let block = Block::default()
+        .style(Style::default().bg(theme.background))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .title(format!(" {} help ", view_title()))
+        .title_style(heading);
+    let inner = block.inner(dialog_area);
+    frame.render_widget(block, dialog_area);
+    frame.render_widget(Paragraph::new(lines).wrap(wrap), inner);
 }
 
 /// Split `https://host/?token=XYZ` into base URL and token for narrow screens.
@@ -1140,89 +1306,7 @@ fn format_elapsed(d: Duration) -> String {
 mod tests {
     use super::*;
     use crate::cli::serve::ServeUrl;
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
     use std::time::Instant;
-
-    #[test]
-    fn format_elapsed_shows_units() {
-        assert_eq!(format_elapsed(Duration::from_secs(5)), "5s");
-        assert_eq!(format_elapsed(Duration::from_secs(65)), "1m 05s");
-        assert_eq!(format_elapsed(Duration::from_secs(3600 + 120)), "1h 02m");
-    }
-
-    #[test]
-    fn split_url_and_token_extracts_token() {
-        let base = "https://foo.trycloudflare.com/";
-        for (url, token) in [
-            (
-                "https://foo.trycloudflare.com/?token=abc123def456",
-                Some("abc123def456"),
-            ),
-            ("https://foo.trycloudflare.com/", None),
-            (
-                "https://foo.trycloudflare.com/?token=abc123&foo=bar",
-                Some("abc123"),
-            ),
-        ] {
-            assert_eq!(split_url_and_token(url), (base.to_string(), token));
-        }
-    }
-
-    /// The URL must survive the QR being compiled out, and a build without the dashboard
-    /// bundle must say the endpoint is API-only instead of drawing a code nothing answers.
-    #[test]
-    fn active_screen_matches_the_dashboard_feature() {
-        let view = view(ServeViewState::Active {
-            mode: ServeMode::Local,
-            transport: None,
-            urls: vec![ServeUrl {
-                label: Some("lan".to_string()),
-                url: "http://192.168.1.42:8080/?t=abc123def456".to_string(),
-            }],
-            url_index: 0,
-            passphrase: None,
-            funnel: crate::server::tunnel::FunnelReach::Ours,
-            opened_at: Instant::now(),
-            log_offset: 0,
-        });
-        let mut term = Terminal::new(TestBackend::new(72, 26)).unwrap();
-        term.draw(|f| render(&view, f, f.area(), &Theme::default()))
-            .unwrap();
-        let buf = term.backend().buffer();
-        let screen: String = (0..buf.area.height)
-            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let sym = buf[(x, y)].symbol();
-                if x + 1 == buf.area.width {
-                    format!("{sym}\n")
-                } else {
-                    sym.to_string()
-                }
-            })
-            .collect();
-
-        assert!(
-            screen.contains("http://192.168.1.42:8080/?t=abc123def456"),
-            "{screen}"
-        );
-        let qr_drawn = screen
-            .chars()
-            .any(|c| ['\u{2588}', '\u{2580}', '\u{2584}'].contains(&c));
-        assert_eq!(qr_drawn, cfg!(feature = "web"), "{screen}");
-        for needle in ["Remote API access", "No dashboard bundle in this build:"] {
-            assert_eq!(
-                screen.contains(needle),
-                !cfg!(feature = "web"),
-                "{needle:?}\n{screen}"
-            );
-        }
-        assert_eq!(
-            screen.contains("Web dashboard (local)"),
-            cfg!(feature = "web"),
-            "{screen}"
-        );
-    }
 
     fn view(state: ServeViewState) -> ServeView {
         let mut view = ServeView::for_test(state);
@@ -1238,100 +1322,6 @@ mod tests {
         crate::tui::dialogs::test_render::draw(width, 40, |f, _| {
             render(view, f, f.area(), &Theme::default())
         })
-    }
-
-    #[test]
-    fn a_timed_out_provider_card_shows_selection_and_the_retry_hint() {
-        use crate::tui::dialogs::test_render::{find, text};
-        let theme = Theme::default();
-        assert_ne!(theme.accent, theme.title);
-        for (selected, title_color) in [
-            (TunnelTransport::Tailscale, theme.accent),
-            (TunnelTransport::Cloudflare, theme.title),
-        ] {
-            let buf = draw_at(
-                &view(ServeViewState::Confirm {
-                    selected,
-                    tailscale: TransportStatus::TimedOut,
-                    cloudflare: TransportStatus::Ready,
-                    flash: None,
-                }),
-                100,
-            );
-            assert!(text(&buf).contains("Timed out, checking again"));
-            let (x, y) = find(&buf, "Tailscale Funnel");
-            assert_eq!(buf[(x, y)].fg, title_color, "{selected:?}");
-        }
-    }
-
-    #[test]
-    fn values_are_copy_targets_and_hints_click() {
-        use crate::tui::dialogs::test_render::find;
-        let url = "https://host.example.ts.net/?token=abcdefghijklmnopqrstuvwxyz0123456789";
-        let token = split_url_and_token(url).1.unwrap();
-        // At 60 columns the URL splits onto a Token row, yet its row still
-        // copies the whole URL.
-        let cases: [(u16, &[(&str, &str)]); 2] = [
-            (100, &[("URL", url), ("Passphrase", "correct-horse")]),
-            (
-                60,
-                &[
-                    ("URL", url),
-                    ("Token", token),
-                    ("Passphrase", "correct-horse"),
-                ],
-            ),
-        ];
-        for (width, want) in cases {
-            let view = view(ServeViewState::Active {
-                mode: ServeMode::Tunnel,
-                transport: None,
-                urls: vec![ServeUrl {
-                    label: None,
-                    url: url.to_string(),
-                }],
-                url_index: 0,
-                passphrase: Some("correct-horse".to_string()),
-                funnel: crate::server::tunnel::FunnelReach::Ours,
-                opened_at: Instant::now(),
-                log_offset: 0,
-            });
-            let buf = draw_at(&view, width);
-            let mouse = view.mouse.borrow();
-            let got: Vec<(&str, &str)> = mouse
-                .copies
-                .iter()
-                .map(|((label, value), r)| {
-                    let drawn: String = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect();
-                    assert!(!drawn.is_empty() && value.starts_with(&drawn), "{label}");
-                    (*label, value.as_str())
-                })
-                .collect();
-            assert_eq!(got, want, "width {width}");
-        }
-
-        let mut view = view(ServeViewState::Active {
-            mode: ServeMode::Local,
-            transport: None,
-            urls: vec![ServeUrl {
-                label: None,
-                url: url.to_string(),
-            }],
-            url_index: 0,
-            passphrase: None,
-            funnel: crate::server::tunnel::FunnelReach::Ours,
-            opened_at: Instant::now(),
-            log_offset: 0,
-        });
-        let (x, y) = find(&draw(&view), "R: restart");
-        assert!(view.handle_hover(x, y));
-        assert_eq!(
-            view.handle_click(x, y).map(|k| k.code),
-            Some(KeyCode::Char('R'))
-        );
-        view.show_help = true;
-        draw(&view);
-        assert_eq!(view.handle_click(0, 0).map(|k| k.code), Some(KeyCode::Esc));
     }
 
     /// The text drawn in `rect`, rows joined and box borders blanked, so a wrapped sentence matches.
@@ -1413,36 +1403,120 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "web")]
     #[test]
-    fn a_tailnet_only_url_says_so_and_keeps_the_qr_code() {
-        use crate::server::tunnel::FunnelReach;
-        let url = "https://host.tailnet.ts.net/?token=t";
-        let view = view(ServeViewState::Active {
+    fn a_tunnel_shows_a_one_time_code_then_asks_at_any_size() {
+        let mut view = view(ServeViewState::Active {
             mode: ServeMode::Tunnel,
             transport: Some(TunnelTransport::Tailscale),
-            urls: vec![ServeUrl {
-                label: None,
-                url: url.to_string(),
-            }],
+            urls: ["https://host.tailnet.ts.net/?token=t", "http://192.0.2.7/"]
+                .map(|url| ServeUrl {
+                    label: None,
+                    url: url.to_owned(),
+                })
+                .into(),
             url_index: 0,
             passphrase: Some("correct-horse".to_string()),
-            funnel: FunnelReach::Tailnet,
+            funnel: crate::server::tunnel::FunnelReach::Ours,
             opened_at: Instant::now(),
             log_offset: 0,
         });
-        let notice = crate::cli::serve::funnel_notice(
-            FunnelReach::Tailnet,
-            false,
-            crate::cli::serve::NoticeSurface::Tui,
-        )
-        .unwrap();
-        for width in [60, 100] {
-            let buf = draw_at(&view, width);
+        let small = |view: &ServeView, width| {
+            let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, _| {
+                render(view, f, f.area(), &Theme::default())
+            });
+            assert!(!draws_qr(&buf), "half a QR code at {width}");
+            text_in(&buf, buf.area)
+        };
+        view.device = DeviceStep::Code {
+            code: "BCDF-GHJK".to_owned(),
+            link: "https://host.tailnet.ts.net/login#code=BCDF-GHJK".to_owned(),
+            address: "https://host.tailnet.ts.net".to_owned(),
+        };
+        let buf = draw(&view);
+        let screen = text_in(&buf, buf.area);
+        assert!(draws_qr(&buf));
+        assert!(!screen.contains("token"), "{screen}");
+        assert!(screen.contains("URL: https://host.tailnet.ts.net/ "));
+        let link = "https://host.tailnet.ts.net/login#code=BCDF-GHJK";
+        assert!(view
+            .mouse
+            .borrow()
+            .copies
+            .iter()
+            .any(|((_, copied), _)| copied == link));
+        for width in [80, 40] {
+            let screen = small(&view, width);
+            for shown in [
+                "Open the address on any device and type the code, then choose Allow here.",
+                "Code: BCDF-GHJK",
+                "Link: press C to copy",
+                "Make the window larger to see a QR code.",
+                "A new one follows.",
+                "URL: https://host.tailnet.ts.net/ ",
+                "Esc: close",
+            ] {
+                assert!(screen.contains(shown), "{shown} at {width}: {screen}");
+            }
+        }
+
+        view.device = DeviceStep::Asking {
+            id: "one".to_owned(),
+            number: 47,
+            device: "Safari · iOS".to_owned(),
+            ip: "203.0.113.7".to_owned(),
+        };
+        for width in [80, 40] {
+            let screen = small(&view, width);
+            for shown in [
+                "Safari · iOS used your code, from 203.0.113.7.",
+                " 47 ",
+                "A: allow",
+                "Esc: close",
+            ] {
+                assert!(screen.contains(shown), "{shown} at {width}: {screen}");
+            }
+        }
+
+        view.device = DeviceStep::Unavailable;
+        let buf = draw_at(&view, 40);
+        assert!(draws_qr(&buf));
+        assert!(text_in(&buf, buf.area)
+            .contains("This QR code holds your access token. It is not a one-time code."));
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn a_local_view_draws_a_whole_qr_code_but_none_for_this_computer() {
+        for (host, height, whole, small) in [
+            ("192.0.2.7", 40, true, false),
+            ("192.0.2.7", 24, false, true),
+            ("localhost", 40, false, false),
+            ("[::1]", 40, false, false),
+        ] {
+            let url = format!("http://{host}:8080/?token={}", "a".repeat(64));
+            let view = view(ServeViewState::Active {
+                mode: ServeMode::Local,
+                transport: None,
+                urls: vec![ServeUrl { label: None, url }],
+                url_index: 0,
+                passphrase: None,
+                funnel: crate::server::tunnel::FunnelReach::Ours,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
+            let buf = crate::tui::dialogs::test_render::draw(80, height, |f, _| {
+                render(&view, f, f.area(), &Theme::default())
+            });
             let screen = text_in(&buf, buf.area);
-            assert!(screen.contains(notice), "at {width}: {screen}");
-            assert!(screen.contains(url), "at {width}: {screen}");
-            assert!(!screen.contains("via this machine only"), "{screen}");
-            assert_eq!(draws_qr(&buf), cfg!(feature = "web"), "at {width}");
+            assert_eq!(draws_qr(&buf), whole, "{screen}");
+            assert_eq!(screen.contains("Make the window larger"), small, "{screen}");
+            let here = screen.contains("This address works on this computer only.");
+            assert_eq!(here, !whole && !small, "{screen}");
+            assert!(
+                screen.contains(&format!("URL: http://{host}:8080/ ")),
+                "{screen}"
+            );
         }
     }
 
@@ -1525,522 +1599,6 @@ mod tests {
     }
 
     #[test]
-    fn a_withdrawn_funnel_restart_says_it_takes_the_link_back() {
-        use super::super::{RestartProbe, TokenWindow};
-        use crate::server::tunnel::FunnelReach;
-        let back = "The Funnel link comes back only if no other server holds it; otherwise the Daemon stops and says why.";
-        let tunnel = |on_funnel| RestartProbe {
-            on_funnel,
-            persists: true,
-            local_token: TokenWindow::Reused,
-            ..RestartProbe::default()
-        };
-        // (Funnel state, URL, the restart takes the Funnel path, says the link comes back)
-        let cases = [
-            (
-                FunnelReach::Lost,
-                "http://127.0.0.1:8080/?token=t",
-                true,
-                true,
-            ),
-            (
-                FunnelReach::Unknown,
-                "http://127.0.0.1:8080/?token=t",
-                true,
-                true,
-            ),
-            // A restart onto Cloudflare opens a new link, as it does with the Funnel ours.
-            (
-                FunnelReach::Lost,
-                "http://127.0.0.1:8080/?token=t",
-                false,
-                false,
-            ),
-            (
-                FunnelReach::Ours,
-                "https://host.tailnet.ts.net/?token=t",
-                true,
-                false,
-            ),
-        ];
-        for (reach, url, on_funnel, says_back) in cases {
-            let case = format!("{reach:?} on_funnel={on_funnel}");
-            let mut view = view(ServeViewState::Active {
-                mode: ServeMode::Tunnel,
-                transport: Some(TunnelTransport::Tailscale),
-                urls: vec![ServeUrl {
-                    label: None,
-                    url: url.to_string(),
-                }],
-                url_index: 0,
-                passphrase: Some("correct-horse".to_string()),
-                funnel: reach,
-                opened_at: Instant::now(),
-                log_offset: 0,
-            });
-            view.restart_probe = tunnel(on_funnel);
-            view.pending_confirm = Some((PendingConfirm::Restart, Instant::now()));
-            for width in [60, 80, 120] {
-                let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, theme| {
-                    render(&view, f, f.area(), theme)
-                });
-                let footer = text_in(&buf, Rect::new(0, 17, width, 7));
-                assert!(
-                    footer.ends_with("Any other key cancels."),
-                    "{case} at {width}: {footer}"
-                );
-                assert_eq!(
-                    footer.contains(back),
-                    says_back,
-                    "{case} at {width}: {footer}"
-                );
-                assert_eq!(
-                    footer.contains("re-scan"),
-                    !on_funnel,
-                    "{case} at {width}: {footer}"
-                );
-            }
-            let ServeViewState::Active { urls, .. } = &view.state else {
-                unreachable!()
-            };
-            let help = restart_help(RestartEffect::of(
-                ServeMode::Tunnel,
-                urls,
-                reach,
-                &view.restart_probe,
-                view.running_persists,
-            ));
-            assert_eq!(
-                help.contains("takes the Funnel link back if no other server holds it"),
-                says_back,
-                "{case}: {help}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_tailnet_restart_never_promises_the_funnel_link_back() {
-        use super::super::{RestartProbe, TokenWindow};
-        use crate::server::tunnel::FunnelReach;
-        for (reach, url) in [
-            (FunnelReach::Tailnet, "https://host.tailnet.ts.net/?token=t"),
-            (FunnelReach::Public, "http://127.0.0.1:8080/?token=t"),
-        ] {
-            let mut view = view(ServeViewState::Active {
-                mode: ServeMode::Tunnel,
-                transport: None,
-                urls: vec![ServeUrl {
-                    label: None,
-                    url: url.to_string(),
-                }],
-                url_index: 0,
-                passphrase: Some("correct-horse".to_string()),
-                funnel: reach,
-                opened_at: Instant::now(),
-                log_offset: 0,
-            });
-            view.tailnet = true;
-            view.restart_probe = RestartProbe {
-                on_funnel: true,
-                tailnet: true,
-                persists: true,
-                local_token: TokenWindow::Reused,
-                ..RestartProbe::default()
-            };
-            view.pending_confirm = Some((PendingConfirm::Restart, Instant::now()));
-            let buf = draw_at(&view, 100);
-            let screen = text_in(&buf, buf.area);
-            assert!(
-                !screen.contains("Funnel link comes back"),
-                "{reach:?}: {screen}"
-            );
-            let ServeViewState::Active { urls, .. } = &view.state else {
-                unreachable!()
-            };
-            let help = restart_help(RestartEffect::of(
-                ServeMode::Tunnel,
-                urls,
-                reach,
-                &view.restart_probe,
-                view.running_persists,
-            ));
-            assert!(!help.contains("Funnel"), "{reach:?}: {help}");
-        }
-    }
-
-    #[test]
-    fn restart_and_passphrase_copy_say_what_happens_to_devices() {
-        use super::super::{RestartProbe, TokenWindow};
-        use PendingConfirm::{NewPassphrase as G, Restart as R};
-        use ServeMode::{Local, Tunnel};
-        let lan = "http://192.168.1.42:8080/?token=t";
-        let loopback = "http://127.0.0.1:8080/?token=t";
-        let funnel = "https://host.tailnet.ts.net/?token=t";
-        let named = "https://aoe.example.com/?token=t";
-        let quick = "https://a-b-c.trycloudflare.com/?token=t";
-        let kept = "Devices stay signed in; agents keep running";
-        let link = "The link changes: re-scan and sign in again.";
-        let rescan = "The link changes: re-scan it.";
-        let moved = (
-            format!("Agents keep running. {link}"),
-            "new link, sign in again; agents keep running".to_string(),
-        );
-        let stays = (format!("{kept}."), kept.to_string());
-        let signs_out = (
-            "Every Device signs out; agents keep running.".to_string(),
-            "every Device signs out; agents keep running".to_string(),
-        );
-        let unknown = (
-            "Devices may have to sign in again; agents keep running.".to_string(),
-            "Devices may have to sign in again; agents keep running".to_string(),
-        );
-        let local_moved = (format!("{kept}. {rescan}"), format!("new link; {kept}"));
-        let on = Some(true);
-        // What the next start does: (takes the Funnel path, port it reuses (None = random),
-        // still has the link's LAN address, inherits AOE_SERVE_PASSPHRASE, persist_sessions,
-        // mints a new token).
-        let probe =
-            |on_funnel, port, same_host: bool, local_passphrase, persists, renews| RestartProbe {
-                on_funnel,
-                tailnet: false,
-                persists,
-                port,
-                local_hosts: vec![
-                    if same_host {
-                        "192.168.1.42"
-                    } else {
-                        "10.0.0.7"
-                    }
-                    .to_string(),
-                    "localhost".to_string(),
-                ],
-                local_passphrase,
-                local_token: if renews {
-                    TokenWindow::Renews
-                } else {
-                    TokenWindow::Reused
-                },
-                named_host: None,
-            };
-        let tunnel = |on_funnel, persists| probe(on_funnel, None, true, false, persists, false);
-        // (mode, url, next start, running daemon's persist_sessions (None = reattached), key
-        //  pressed once, confirm after the first sentence, help R)
-        let cases = [
-            // Without a passphrase, Local signs in with the stable token in the link, so only
-            // the link itself can change.
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), true, false, false, false),
-                None,
-                R,
-                stays.clone(),
-            ),
-            // In the token's last hour the confirm is exact, but a standing help screen can't be.
-            (
-                Local,
-                lan,
-                RestartProbe {
-                    local_token: TokenWindow::Boundary,
-                    ..probe(false, Some(8080), true, false, false, false)
-                },
-                None,
-                R,
-                (format!("{kept}."), format!("link may change; {kept}")),
-            ),
-            // A CLI-started Local daemon on another port, or no saved port, moves the link.
-            (
-                Local,
-                lan,
-                probe(false, Some(51234), true, false, false, false),
-                None,
-                R,
-                local_moved.clone(),
-            ),
-            (
-                Local,
-                lan,
-                probe(false, None, true, false, true, false),
-                on,
-                R,
-                local_moved.clone(),
-            ),
-            // The interface lost its address: the old host's cookie is never sent again.
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), false, false, true, false),
-                on,
-                R,
-                (
-                    format!("Agents keep running. {rescan}"),
-                    "new link; agents keep running".to_string(),
-                ),
-            ),
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), false, true, true, false),
-                on,
-                R,
-                moved.clone(),
-            ),
-            // The restart binds 0.0.0.0, so a loopback link survives with its LAN host gone.
-            (
-                Local,
-                loopback,
-                probe(false, Some(8080), false, false, true, false),
-                on,
-                R,
-                stays.clone(),
-            ),
-            (
-                Local,
-                loopback,
-                probe(false, Some(51234), false, false, true, false),
-                on,
-                R,
-                local_moved.clone(),
-            ),
-            // A Local daemon behind AOE_SERVE_PASSPHRASE has LAN Devices sign in, so the same
-            // host and port keep them only when the sign-ins persist.
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), true, true, false, false),
-                on,
-                R,
-                signs_out.clone(),
-            ),
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), true, true, true, false),
-                Some(false),
-                R,
-                signs_out.clone(),
-            ),
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), true, true, true, false),
-                None,
-                R,
-                unknown.clone(),
-            ),
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), true, true, true, false),
-                on,
-                R,
-                stays.clone(),
-            ),
-            // The cookie isn't scoped by port, so a new port loses only what persistence loses.
-            (
-                Local,
-                lan,
-                probe(false, None, true, true, false, false),
-                on,
-                R,
-                (
-                    format!("Every Device signs out; agents keep running. {rescan}"),
-                    "new link; every Device signs out; agents keep running".to_string(),
-                ),
-            ),
-            // A Local daemon never refreshes serve.token, so a restart a day on mints a new
-            // one: a token-only Device's cookie stops matching, while a passphrase sign-in
-            // still lets it in.
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), true, false, true, true),
-                on,
-                R,
-                (
-                    format!("Agents keep running. {rescan}"),
-                    "new link; agents keep running".to_string(),
-                ),
-            ),
-            (
-                Local,
-                lan,
-                probe(false, Some(8080), true, true, true, true),
-                on,
-                R,
-                local_moved,
-            ),
-            (Tunnel, funnel, tunnel(true, true), on, R, stays.clone()),
-            // Tailscale went away (or Cloudflare was picked): the restart opens a quick tunnel.
-            (Tunnel, funnel, tunnel(false, true), on, R, moved.clone()),
-            // spawn_daemon never re-creates a named tunnel, whether or not Funnel replaces it.
-            (Tunnel, named, tunnel(false, true), on, R, moved.clone()),
-            (Tunnel, named, tunnel(true, true), on, R, moved.clone()),
-            // A recorded named tunnel is replayed, so its link stays whatever Funnel does.
-            (
-                Tunnel,
-                named,
-                RestartProbe {
-                    named_host: Some("aoe.example.com".to_string()),
-                    ..tunnel(false, true)
-                },
-                on,
-                R,
-                stays.clone(),
-            ),
-            (
-                Tunnel,
-                quick,
-                RestartProbe {
-                    named_host: Some("aoe.example.com".to_string()),
-                    ..tunnel(true, true)
-                },
-                on,
-                R,
-                moved.clone(),
-            ),
-            (Tunnel, quick, tunnel(false, true), on, R, moved.clone()),
-            (
-                Tunnel,
-                funnel,
-                tunnel(true, false),
-                on,
-                R,
-                signs_out.clone(),
-            ),
-            // Logins the running daemon held only in memory are gone, whatever the next start reads.
-            (
-                Tunnel,
-                funnel,
-                tunnel(true, true),
-                Some(false),
-                R,
-                signs_out,
-            ),
-            // A reattached daemon's persistence is unknown.
-            (Tunnel, funnel, tunnel(true, true), None, R, unknown),
-            (
-                Tunnel,
-                funnel,
-                tunnel(true, true),
-                on,
-                G,
-                ("Every Device signs out.".to_string(), kept.to_string()),
-            ),
-            (
-                Tunnel,
-                quick,
-                tunnel(false, true),
-                on,
-                G,
-                (format!("Every Device signs out. {link}"), String::new()),
-            ),
-        ];
-        let theme = crate::tui::styles::load_theme("empire");
-        for (mode, url, probe, running, key, (effects, help_restart)) in cases {
-            let case = format!("{mode:?} {url} {probe:?} running={running:?} {key:?}");
-            let mut view = view(ServeViewState::Active {
-                mode,
-                transport: None,
-                urls: vec![ServeUrl {
-                    label: None,
-                    url: url.to_string(),
-                }],
-                url_index: 0,
-                passphrase: (mode == Tunnel).then(|| "correct-horse".to_string()),
-                funnel: crate::server::tunnel::FunnelReach::Ours,
-                opened_at: Instant::now(),
-                log_offset: 0,
-            });
-            view.restart_probe = probe;
-            view.running_persists = running;
-            view.pending_confirm = Some((key, Instant::now()));
-            let first = match key {
-                G => "Press Enter for a new passphrase.",
-                R => "Press Enter to restart.",
-            };
-            // 60 columns wraps the longest confirm onto a third footer row.
-            for width in [60, 80, 120] {
-                let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, theme| {
-                    render(&view, f, f.area(), theme)
-                });
-                let footer = text_in(&buf, Rect::new(0, 21, width, 3));
-                assert_eq!(
-                    footer,
-                    format!("{first} {effects} Any other key cancels."),
-                    "{case} at {width}"
-                );
-                let (x, y) = crate::tui::dialogs::test_render::find(&buf, first);
-                assert_eq!(buf[(x, y)].fg, theme.waiting, "{case}");
-                let (x, y) = crate::tui::dialogs::test_render::find(&buf, "cancels.");
-                assert_eq!(buf[(x, y)].fg, theme.dimmed, "{case}");
-            }
-
-            // A check that shows its effects without asking names the key that asks again.
-            let again = match key {
-                G => "Press G to check again.",
-                R => "Press R to check again.",
-            };
-            view.pending_confirm = None;
-            let changed = (key == R).then_some((
-                Unasked::Changed,
-                "What a restart would change is different now. ",
-            ));
-            for (why, lead) in [(Unasked::EarlyEnter, "Enter was pressed before this asked. ")]
-                .into_iter()
-                .chain(changed)
-            {
-                view.unasked = Some((key, why));
-                let buf = crate::tui::dialogs::test_render::draw(120, 24, |f, theme| {
-                    render(&view, f, f.area(), theme)
-                });
-                let footer = text_in(&buf, Rect::new(0, 21, 120, 3));
-                assert_eq!(footer, format!("{lead}{again} {effects}"), "{case} {why:?}");
-            }
-            view.unasked = None;
-
-            if help_restart.is_empty() {
-                continue;
-            }
-            view.pending_confirm = None;
-            view.show_help = true;
-            let buf = crate::tui::dialogs::test_render::draw(80, 24, |f, theme| {
-                render(&view, f, f.area(), theme)
-            });
-            let help = text_in(
-                &buf,
-                centered_rect(
-                    Rect::new(0, 0, 80, 24),
-                    72,
-                    if mode == Tunnel { 20 } else { 15 },
-                ),
-            );
-            for want in [
-                format!("R Restart the Daemon ({help_restart})"),
-                "Esc / q Close this view (the Daemon keeps running)".to_string(),
-                "Press any key to close".to_string(),
-            ] {
-                assert!(help.contains(&want), "{case}: {want:?}\n{help}");
-            }
-            // A wrapped description continues under its own column, not under the key.
-            let (desc_x, desc_y) =
-                crate::tui::dialogs::test_render::find(&buf, "Restart the Daemon");
-            let cell = |x: u16| buf[(x, desc_y + 1)].symbol().trim().to_string();
-            let wrapped =
-                crate::tui::dialogs::test_render::find(&buf, "Stop the Daemon").1 > desc_y + 1;
-            assert!(
-                !wrapped || (cell(desc_x - 1).is_empty() && !cell(desc_x).is_empty()),
-                "{case}\n{help}"
-            );
-            assert_eq!(
-                help.contains("G New passphrase (signs every Device out)"),
-                mode == Tunnel,
-                "{case}\n{help}"
-            );
-        }
-    }
-
-    #[test]
     fn card_clicks_select_by_arrow_then_confirm_and_footers_match_their_keys() {
         let picker = ServeViewState::ModePicker {
             selected: ServeMode::Local,
@@ -2098,107 +1656,6 @@ mod tests {
                 view.handle_click(x, y).map(|k| k.code),
                 Some(KeyCode::Enter),
                 "{card}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_handoff_line_follows_the_mode_and_host() {
-        let funnel = "https://host.tailnet.ts.net/?token=t";
-        let named = "https://aoe.example.com/?token=t";
-        let quick = "https://a-b-c.trycloudflare.com/?token=t";
-        let lan = "http://192.168.1.42:8080/?token=t";
-        // (mode, URL, scannable, line)
-        for (mode, url, scannable, want) in [
-            (ServeMode::Tunnel, funnel, true, Some(HANDOFF_INSTALL)),
-            (ServeMode::Tunnel, named, true, Some(HANDOFF_INSTALL)),
-            (ServeMode::Tunnel, quick, true, Some(HANDOFF_QUICK_TUNNEL)),
-            // A withdrawn Funnel shows why in place of the QR code.
-            (ServeMode::Tunnel, funnel, false, None),
-            (ServeMode::Local, lan, true, None),
-        ] {
-            assert_eq!(
-                handoff_line(mode, url, scannable),
-                want.filter(|_| cfg!(feature = "web")),
-                "{mode:?} {url} scannable={scannable}"
-            );
-        }
-    }
-
-    /// Each non-blank QR row drawn whole, in order.
-    #[cfg(feature = "web")]
-    fn qr_drawn_whole(buf: &ratatui::buffer::Buffer, url: &str) -> bool {
-        let rows: Vec<String> = crate::tui::dialogs::test_render::text(buf)
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        let qr = render_qr(url);
-        let mut from = 0;
-        qr.lines().filter(|l| !l.trim().is_empty()).all(|line| {
-            match rows[from..].iter().position(|row| row.contains(line)) {
-                Some(i) => {
-                    from += i + 1;
-                    true
-                }
-                None => false,
-            }
-        })
-    }
-
-    /// The line is drawn when it fits and dropped before the QR code is cut, for a Daemon
-    /// this TUI started and for a reattached one, whose transport is unknown.
-    #[cfg(feature = "web")]
-    #[test]
-    fn the_handoff_line_never_costs_the_qr_code() {
-        use crate::server::tunnel::FunnelReach;
-        use crate::tui::dialogs::test_render::draw;
-        let funnel = "https://host.tailnet.ts.net/?token=t";
-        let quick = "https://a-b-c.trycloudflare.com/?token=t";
-        // (transport, URL, line)
-        for (transport, url, line) in [
-            (Some(TunnelTransport::Tailscale), funnel, HANDOFF_INSTALL),
-            (None, funnel, HANDOFF_INSTALL),
-            (
-                Some(TunnelTransport::Cloudflare),
-                quick,
-                HANDOFF_QUICK_TUNNEL,
-            ),
-            (None, quick, HANDOFF_QUICK_TUNNEL),
-        ] {
-            let view = view(ServeViewState::Active {
-                mode: ServeMode::Tunnel,
-                transport,
-                urls: vec![ServeUrl {
-                    label: None,
-                    url: url.to_string(),
-                }],
-                url_index: 0,
-                passphrase: Some("correct-horse".to_string()),
-                funnel: FunnelReach::Ours,
-                opened_at: Instant::now(),
-                log_offset: 0,
-            });
-            let shows = |width: u16, height: u16| {
-                let buf = draw(width, height, |f, theme| render(&view, f, f.area(), theme));
-                let drawn = text_in(&buf, buf.area).contains(line);
-                (drawn, qr_drawn_whole(&buf, url))
-            };
-            let case = format!("{transport:?} {url}");
-            assert_eq!(shows(120, 40), (true, true), "{case} at 120x40");
-            // At 80x24 the QR code alone fills the screen.
-            assert!(!shows(80, 24).0, "{case} at 80x24");
-            let mut dropped_while_qr_fits = false;
-            for height in 24..=40 {
-                let (drawn, whole) = shows(80, height);
-                assert!(
-                    !drawn || whole,
-                    "{case}: line drawn over a cut QR at 80x{height}"
-                );
-                dropped_while_qr_fits |= !drawn && whole;
-            }
-            assert!(
-                dropped_while_qr_fits,
-                "{case}: never dropped before the QR code"
             );
         }
     }

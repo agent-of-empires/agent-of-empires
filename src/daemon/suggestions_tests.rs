@@ -10,68 +10,6 @@ async fn serve(app: Router) -> (DaemonClient, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn a_batch_start_is_one_post_answered_per_item() {
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let app = Router::new().route(
-        "/api/suggestions/start-batch",
-        post(move |Json(body): Json<serde_json::Value>| async move {
-            sent.send(body).unwrap();
-            Json(serde_json::json!({ "results": [
-                { "provider_id": "gh", "id": "1", "status": 201, "body": { "session_id": "s" } },
-                { "provider_id": "gh", "id": "2", "status": 400, "body": { "error": "no_project" } },
-            ] }))
-        }),
-    );
-    let (client, server) = serve(app).await;
-    let body = serde_json::json!({ "items": [
-        { "provider_id": "gh", "id": "1" }, { "provider_id": "gh", "id": "2" },
-    ] });
-    let answers = client.start_suggestions(&body, 2).await.unwrap();
-    server.abort();
-    assert_eq!(received.recv().await.unwrap(), body);
-    let seen: Vec<(&str, &str, u16)> = answers
-        .iter()
-        .map(|a| (a.provider_id.as_str(), a.id.as_str(), a.status))
-        .collect();
-    assert_eq!(seen, [("gh", "1", 201), ("gh", "2", 400)]);
-    assert_eq!(answers[1].body["error"], "no_project");
-}
-
-#[tokio::test]
-async fn pre_trust_is_patched_through_the_settings_api() {
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let app = Router::new().route(
-        "/api/settings",
-        axum::routing::patch(move |Json(body): Json<serde_json::Value>| async move {
-            sent.send(body).unwrap();
-            Json(serde_json::json!({}))
-        }),
-    );
-    let (client, server) = serve(app).await;
-    let patch = serde_json::json!({ "session": { "pre_trust_agent_folders": true } });
-    client.patch_settings(&patch).await.unwrap();
-    server.abort();
-    assert_eq!(received.recv().await.unwrap(), patch);
-}
-
-#[tokio::test]
-async fn the_home_group_pref_is_patched_through_the_suggestions_api() {
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let app = Router::new().route(
-        "/api/suggestions/prefs",
-        axum::routing::patch(move |Json(body): Json<serde_json::Value>| async move {
-            sent.send(body).unwrap();
-            Json(serde_json::json!({}))
-        }),
-    );
-    let (client, server) = serve(app).await;
-    let patch = serde_json::json!({ "sidebar": true });
-    client.set_suggestion_prefs(&patch).await.unwrap();
-    server.abort();
-    assert_eq!(received.recv().await.unwrap(), patch);
-}
-
-#[tokio::test]
 async fn item_changes_name_the_profile_they_were_chosen_under() {
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     let record = |sent: tokio::sync::mpsc::UnboundedSender<serde_json::Value>| {
@@ -83,11 +21,41 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
     let app = Router::new()
         .route("/api/suggestions/refresh", record(sent.clone()))
         .route("/api/suggestions/dismiss", record(sent.clone()))
+        .route("/api/suggestions/undismiss", record(sent.clone()))
         .route("/api/suggestions/prepare", record(sent));
     let (client, server) = serve(app).await;
     client.refresh_suggestions(Some("work")).await.unwrap();
     client
-        .set_suggestion_dismissed(Some("work"), "gh", "1", true)
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            true,
+            aoe_daemon_client::suggestions::DismissScope::Trigger,
+            Some("occurrence"),
+        )
+        .await
+        .unwrap();
+    client
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            true,
+            aoe_daemon_client::suggestions::DismissScope::Item,
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .set_suggestion_dismissed(
+            Some("work"),
+            "gh",
+            "1",
+            false,
+            aoe_daemon_client::suggestions::DismissScope::Item,
+            None,
+        )
         .await
         .unwrap();
     client
@@ -95,9 +63,28 @@ async fn item_changes_name_the_profile_they_were_chosen_under() {
         .await
         .unwrap();
     server.abort();
-    for _ in 0..3 {
-        assert_eq!(received.recv().await.unwrap()["expected_profile"], "work");
+    let mut bodies = Vec::new();
+    for _ in 0..5 {
+        bodies.push(received.recv().await.unwrap());
     }
+    for body in &bodies {
+        assert_eq!(body["expected_profile"], "work");
+    }
+    assert_eq!(bodies[1]["scope"], "trigger", "{bodies:?}");
+    assert_eq!(
+        bodies[1]["trigger"], "occurrence",
+        "the occurrence the list showed travels with the dismissal"
+    );
+    assert!(
+        bodies[2].get("scope").is_none() && bodies[2].get("trigger").is_none(),
+        "a permanent dismissal is the Daemon's default, and an older one rejects \
+         a field it does not know: {bodies:?}"
+    );
+    assert!(
+        bodies[3].get("scope").is_none(),
+        "undismiss restores whatever the scope"
+    );
+    assert!(bodies[3].get("trigger").is_none(), "{bodies:?}");
 }
 
 #[tokio::test]

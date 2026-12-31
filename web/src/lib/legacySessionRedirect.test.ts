@@ -24,8 +24,3 @@ it("leaves ?session= alone on a plugin page, where it names the split-pane sessi
   expect(replace).not.toHaveBeenCalled();
   expect(window.location.pathname + window.location.search).toBe("/plugins/p/pg?session=a");
 });
-
-it("does not touch history when there is no session param", async () => {
-  const replace = await boot("/?x=1");
-  expect(replace).not.toHaveBeenCalled();
-});

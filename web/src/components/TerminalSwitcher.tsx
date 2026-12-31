@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, Plus, SquareTerminal } from "lucide-react";
 
@@ -10,6 +10,7 @@ export interface TerminalSwitcherProps {
   groups: PairedShellGroup[];
   /** The selected Session's title, for "New terminal for …"; omitted where no terminal can be created. */
   newTerminalFor?: string;
+  onShown?: () => void;
   onPick: (shell: PairedShell) => void;
   onNew?: () => void;
 }
@@ -18,11 +19,14 @@ export interface TerminalSwitcherProps {
 export function TerminalSwitcherMenu({
   groups,
   newTerminalFor,
+  onShown,
   onPick,
   onNew,
   onDone,
   maxHeight,
 }: TerminalSwitcherProps & { onDone: () => void; maxHeight?: number }) {
+  const shown = useEffectEvent(() => onShown?.());
+  useEffect(() => shown(), []);
   return (
     <DropdownMenu
       initialFocus="first"
@@ -31,10 +35,15 @@ export function TerminalSwitcherMenu({
       style={maxHeight === undefined ? undefined : { maxHeight }}
       className="w-72 max-h-[60vh]"
     >
-      {groups.length === 0 && <div className="px-3 py-1.5 text-[13px] text-text-dim">No paired terminals are open</div>}
+      {groups.length === 0 && (
+        <div className="px-3 py-1.5 text-[13px] md:text-body text-text-secondary">No paired terminals are open</div>
+      )}
       {groups.map(({ session, shells }) => (
         <div key={session.id} role="group" aria-label={session.title} className="pb-1">
-          <div className="px-3 pt-2 pb-1 truncate font-mono text-[11px] text-text-dim" title={session.project_path}>
+          <div
+            className="px-3 pt-2 pb-1 truncate font-mono text-[11px] md:text-meta text-text-secondary"
+            title={session.project_path}
+          >
             {session.title}
           </div>
           {shells.map((shell) => (
@@ -128,7 +137,7 @@ export function TerminalSwitcherButton(props: TerminalSwitcherProps) {
       {open &&
         placement &&
         createPortal(
-          <div ref={menuRef} style={placement.position} className="z-50">
+          <div ref={menuRef} data-closes-on-escape style={placement.position} className="z-50">
             <TerminalSwitcherMenu {...props} maxHeight={placement.maxHeight} onDone={() => setOpen(false)} />
           </div>,
           document.body,
@@ -147,7 +156,7 @@ export function TerminalSwitcherOverlay({ onClose, ...props }: TerminalSwitcherP
   });
   return (
     <div className="fixed inset-x-0 top-[15vh] z-50 flex justify-center px-4 pointer-events-none">
-      <div ref={ref} className="pointer-events-auto">
+      <div ref={ref} data-closes-on-escape className="pointer-events-auto">
         <TerminalSwitcherMenu {...props} onDone={onClose} />
       </div>
     </div>

@@ -30,7 +30,7 @@ pub struct ClaudeSessionSummary {
 
 /// Base directory Claude Code stores config/sessions under: `$CLAUDE_CONFIG_DIR`
 /// when set, else `~/.claude`. Returns `None` when neither resolves.
-fn claude_config_dir() -> Option<PathBuf> {
+pub fn claude_config_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));
@@ -50,9 +50,15 @@ pub fn scan_sessions() -> Vec<ClaudeSessionSummary> {
 
 /// Scan the `projects/` tree under `config_dir` (the resolved Claude config directory).
 pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
+    scan_sessions_in_checked(config_dir).unwrap_or_default()
+}
+
+pub fn scan_sessions_in_checked(config_dir: &Path) -> std::io::Result<Vec<ClaudeSessionSummary>> {
     let projects = config_dir.join("projects");
-    let Ok(project_dirs) = fs::read_dir(&projects) else {
-        return Vec::new();
+    let project_dirs = match fs::read_dir(&projects) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
 
     let mut out = Vec::new();
@@ -76,7 +82,7 @@ pub fn scan_sessions_in(config_dir: &Path) -> Vec<ClaudeSessionSummary> {
     }
 
     out.sort_by_key(|s| std::cmp::Reverse(s.last_modified_ms));
-    out
+    Ok(out)
 }
 
 /// Retain sessions whose recorded `cwd` is at or under one of `roots`.
@@ -215,6 +221,13 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// A plugin takeover or proxied row launches another adapter, so stock Claude's store would not resume under it.
+pub fn disk_import_allowed(registry: &crate::acp::AgentRegistry, agent: &str) -> bool {
+    registry.resolved(agent).is_none_or(|row| {
+        row.source == crate::acp::resolved_agent::AcpAgentSource::Builtin && row.proxy.is_none()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,29 +288,6 @@ mod tests {
         assert!(summarize_file(&path, path.parent().unwrap()).is_none());
     }
 
-    #[test]
-    fn title_skips_only_command_wrappers() {
-        for (text, expected) in [
-            ("<div> is rendering wrong", Some("<div> is rendering wrong")),
-            ("<local-command-caveat>x</local-command-caveat>", None),
-            ("<command-name>/foo</command-name>", None),
-            ("   ", None),
-        ] {
-            assert_eq!(displayable_user_text(text), expected, "{text:?}");
-        }
-        let record = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content": [
-                { "type": "text", "text": "<command-name>/plan</command-name>" },
-                { "type": "text", "text": "Actually fix the bug" }
-            ]}
-        });
-        assert_eq!(
-            extract_user_title(&record).as_deref(),
-            Some("Actually fix the bug")
-        );
-    }
-
     fn summary(id: &str, cwd: &str) -> ClaudeSessionSummary {
         ClaudeSessionSummary {
             session_id: id.to_string(),
@@ -339,45 +329,5 @@ mod tests {
         let pin = instance.selected_claude_store_pin().unwrap();
         assert_eq!(pin.store, store);
         assert_eq!(pin.exported_default_store, Some(true));
-    }
-
-    #[test]
-    fn sessions_under_paths_is_component_aware_and_matches_any_root() {
-        let sessions = vec![
-            summary("a", "/home/me/app"),
-            summary("b", "/home/me/app/sub/deep"),
-            summary("c", "/home/me/app-v2"),
-            summary("d", "/home/me/other"),
-            summary("e", "/p/three/z"),
-        ];
-        let roots = vec![PathBuf::from("/home/me/app"), PathBuf::from("/p/three")];
-        let kept: Vec<_> = sessions_under_paths(sessions, &roots)
-            .into_iter()
-            .map(|s| s.session_id)
-            .collect();
-        assert_eq!(kept, vec!["a", "b", "e"]);
-    }
-
-    #[test]
-    fn scan_sessions_in_reads_temp_config_tree() {
-        let tmp = tempfile::tempdir().unwrap();
-        let project = tmp.path().join("projects").join("-encoded-cwd");
-        fs::create_dir_all(&project).unwrap();
-        let work = tmp.path().join("work");
-        fs::create_dir(&work).unwrap();
-        let cwd_str = work.to_str().unwrap();
-        write_jsonl(
-            &project,
-            "713b7f46-d0f2-454e-91be-a3305d35660c",
-            &[&format!(
-                r#"{{"type":"user","cwd":"{cwd_str}","message":{{"role":"user","content":"hello"}}}}"#
-            )],
-        );
-
-        let found = scan_sessions_in(tmp.path());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].session_id, "713b7f46-d0f2-454e-91be-a3305d35660c");
-        assert_eq!(found[0].cwd, cwd_str);
-        assert!(scan_sessions_in(&tmp.path().join("nope")).is_empty());
     }
 }

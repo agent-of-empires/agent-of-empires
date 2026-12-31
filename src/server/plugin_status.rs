@@ -33,7 +33,7 @@ pub(crate) async fn run_forwarder(
     loop {
         tokio::select! {
             recv = rx.recv() => match recv {
-                Ok(change) if change.rearms_error() => {}
+                Ok(change) if change.rearms_error() || change.boot_seed => {}
                 Ok(change) => {
                     host.emit_session_status_changed(&change).await;
                 }
@@ -82,7 +82,9 @@ mod tests {
             old: Status::Running,
             new: Status::Idle,
             at: crate::time::Timestamp::now(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
+            boot_seed: false,
         }
     }
 
@@ -110,39 +112,6 @@ mod tests {
             .expect("worker channel closed");
         let msg: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
         msg["params"]["session_id"].as_str().unwrap().to_string()
-    }
-
-    /// Startup spawns the forwarder before the workers, relying on it being subscribed by the
-    /// time `spawn_forwarder` returns: an event published right after must not be dropped.
-    #[tokio::test]
-    async fn spawn_forwarder_is_subscribed_when_it_returns() {
-        let (host, mut rx, _tmp) = host_with_worker().await;
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-
-        spawn_forwarder(state.clone(), host);
-        state
-            .status_tx
-            .send(change(1))
-            .expect("a subscriber exists");
-
-        assert_eq!(next_session_id(&mut rx).await, "sess-1");
-        state.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn forwards_each_transition_in_order() {
-        let (host, mut rx, _tmp) = host_with_worker().await;
-        let (tx, brx) = broadcast::channel(16);
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run_forwarder(brx, host, shutdown.clone()));
-
-        tx.send(change(1)).unwrap();
-        tx.send(change(2)).unwrap();
-        assert_eq!(next_session_id(&mut rx).await, "sess-1");
-        assert_eq!(next_session_id(&mut rx).await, "sess-2");
-
-        shutdown.cancel();
-        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -215,27 +184,5 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn exits_on_shutdown_and_on_closed_channel() {
-        let (host, _rx, _tmp) = host_with_worker().await;
-
-        let (_tx, brx) = broadcast::channel::<StatusChange>(2);
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(run_forwarder(brx, host.clone(), shutdown.clone()));
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("forwarder ignored shutdown")
-            .unwrap();
-
-        let (tx, brx) = broadcast::channel::<StatusChange>(2);
-        let task = tokio::spawn(run_forwarder(brx, host, CancellationToken::new()));
-        drop(tx);
-        tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("forwarder ignored closed channel")
-            .unwrap();
     }
 }

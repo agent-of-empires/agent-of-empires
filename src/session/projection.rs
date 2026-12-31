@@ -13,7 +13,7 @@ pub use aoe_daemon_client::{
 };
 
 /// Inputs are observations, never worker presence or historical Ready events.
-pub(crate) struct RecoveryObservation<'a> {
+pub struct RecoveryObservation<'a> {
     pub diagnostic: Option<&'a str>,
     pub managed_resume_cause: Option<super::ManagedResumeCause>,
     pub operation_failed: bool,
@@ -28,7 +28,7 @@ pub(crate) struct RecoveryObservation<'a> {
     pub channel_unavailable: bool,
 }
 
-pub(crate) fn project_recovery(
+pub fn project_recovery(
     row: &Instance,
     observation: RecoveryObservation<'_>,
     expected: String,
@@ -131,29 +131,23 @@ pub(crate) fn project_recovery(
 }
 
 /// Equality witness only. Never decode this as authority or expose private launch material.
-pub(crate) fn recovery_selection(
-    row: &Instance,
-    storage: &super::Storage,
-) -> anyhow::Result<String> {
-    use sha2::{Digest, Sha256};
+pub fn recovery_selection(row: &Instance, storage: &super::Storage) -> anyhow::Result<String> {
     let context = crate::acp::state::NativeEventContext::capture(row, storage)?;
-    struct SelectionDigest(Sha256);
-    impl std::io::Write for SelectionDigest {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut digest = SelectionDigest(Sha256::new());
-    digest.0.update(b"aoe-session-recovery-selection-v1\0");
-    digest.0.update(row.native_preparation_selection()?);
+    let mut digest = RecoveryDigest::new(b"aoe-session-recovery-selection-v1\0");
     serde_json::to_writer(
         &mut digest,
         &(
             context,
+            (
+                &row.tool,
+                &row.command,
+                &row.extra_args,
+                &row.agent_session_id,
+                &row.agent_session_binding,
+                &row.resume_intent,
+                &row.resume_binding,
+                &row.pi_session_path,
+            ),
             (
                 &row.acp_session_id,
                 &row.fork_pending,
@@ -177,43 +171,54 @@ pub(crate) fn recovery_selection(
             ),
         ),
     )?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes = digest.0.finalize();
-    let mut token = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        token.push(HEX[(byte >> 4) as usize] as char);
-        token.push(HEX[(byte & 0xF) as usize] as char);
-    }
-    Ok(token)
+    Ok(digest.into_token())
 }
 
-pub(crate) fn recovery_observation_selection(
+pub fn recovery_observation_selection(
     expected: &str,
     physical: &super::LegacyToolObservation,
 ) -> anyhow::Result<String> {
-    use sha2::{Digest, Sha256};
-    struct ObservationDigest(Sha256);
-    impl std::io::Write for ObservationDigest {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut digest = ObservationDigest(Sha256::new());
-    digest.0.update(b"aoe-session-recovery-observation-v1\0");
+    let mut digest = RecoveryDigest::new(b"aoe-session-recovery-observation-v1\0");
     serde_json::to_writer(&mut digest, &(expected, physical))?;
-    use std::fmt::Write;
-    let mut token = String::with_capacity(64);
-    for byte in digest.0.finalize() {
-        write!(token, "{byte:02x}")?;
-    }
-    Ok(token)
+    Ok(digest.into_token())
 }
 
-pub(crate) fn terminal_recovery_observation(row: &Instance) -> RecoveryObservation<'_> {
+struct RecoveryDigest(sha2::Sha256);
+
+impl RecoveryDigest {
+    fn new(domain: &[u8]) -> Self {
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::new();
+        digest.update(domain);
+        Self(digest)
+    }
+
+    fn into_token(self) -> String {
+        use sha2::Digest;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = self.0.finalize();
+        let mut token = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            token.push(HEX[(byte >> 4) as usize] as char);
+            token.push(HEX[(byte & 0xF) as usize] as char);
+        }
+        token
+    }
+}
+
+impl std::io::Write for RecoveryDigest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn terminal_recovery_observation(row: &Instance) -> RecoveryObservation<'_> {
     use super::{PanePresence, RuntimeEvidence};
     let owned = row.agent_pane.state == PanePresence::Alive
         && row.agent_pane.physical.is_some()
@@ -262,7 +267,7 @@ pub(crate) fn terminal_recovery_observation(row: &Instance) -> RecoveryObservati
     }
 }
 
-pub(crate) fn current_recovery(
+pub fn current_recovery(
     row: &Instance,
     storage: &super::Storage,
     folded: Option<&crate::acp::state::AcpState>,
@@ -332,7 +337,7 @@ pub(crate) fn current_recovery(
     Ok(project_recovery(row, observation, expected, mutations))
 }
 
-pub(crate) struct SessionProjection<'a> {
+pub struct SessionProjection<'a> {
     pub id: &'a str,
     pub title: &'a str,
     pub project_path: &'a str,
@@ -347,11 +352,13 @@ pub(crate) struct SessionProjection<'a> {
     pub created_at: Timestamp,
     pub last_accessed_at: Option<Timestamp>,
     pub idle_entered_at: Option<Timestamp>,
+    pub last_idle_at: Option<Timestamp>,
     pub last_error: Option<&'a str>,
     pub last_error_evidence: Option<super::OperationErrorEvidence>,
     pub recovery: Option<SessionRecovery>,
     pub archived_at: Option<Timestamp>,
     pub ignored_at: Option<Timestamp>,
+    pub hidden_at: Option<Timestamp>,
     pub trashed_at: Option<Timestamp>,
     pub active_snoozed_until: Option<Timestamp>,
     pub pinned_at: Option<Timestamp>,
@@ -364,7 +371,7 @@ pub(crate) struct SessionProjection<'a> {
 }
 
 impl<'a> SessionProjection<'a> {
-    pub(crate) fn new(inst: &'a Instance, profile: &'a str) -> Self {
+    pub fn new(inst: &'a Instance, profile: &'a str) -> Self {
         Self {
             id: &inst.id,
             title: &inst.title,
@@ -373,11 +380,12 @@ impl<'a> SessionProjection<'a> {
             tool: &inst.tool,
             command: &inst.command,
             profile,
-            status: inst.status,
+            status: inst.shown_status(),
             bucket: inst.effective_bucket(),
             created_at: inst.created_at,
             last_accessed_at: inst.last_accessed_at,
             idle_entered_at: inst.idle_entered_at,
+            last_idle_at: inst.last_idle_at,
             last_error: inst.last_error.as_deref(),
             last_error_evidence: inst.last_error_evidence,
             recovery: project_recovery(
@@ -403,6 +411,8 @@ impl<'a> SessionProjection<'a> {
                 false,
             ),
             archived_at: inst.archived_at,
+            ignored_at: inst.ignored_at,
+            hidden_at: inst.hidden_at,
             trashed_at: inst.trashed_at,
             active_snoozed_until: inst.active_snoozed_until(),
             pinned_at: inst.pinned_at,
@@ -416,7 +426,7 @@ impl<'a> SessionProjection<'a> {
         }
     }
 
-    pub(crate) fn has_managed_worktree(&self) -> bool {
+    pub fn has_managed_worktree(&self) -> bool {
         self.worktree
             .is_some_and(|worktree| worktree.managed_by_aoe)
     }

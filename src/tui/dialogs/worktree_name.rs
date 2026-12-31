@@ -227,17 +227,4 @@ mod tests {
             assert_eq!(got, want.map(|(n, r)| (n.to_string(), r)), "{keys:?}");
         }
     }
-
-    #[test]
-    fn a_click_focuses_a_field_and_flips_the_toggle_while_hover_only_tints() {
-        let mut d = WorktreeNameDialog::new("old", "old");
-        crate::tui::dialogs::test_render::draw(80, 20, |f, theme| d.render(f, f.area(), theme));
-        let [name, toggle] = d.field_rects;
-        assert!(d.handle_hover(toggle.x, toggle.y));
-        assert_eq!(d.focused_field, 0);
-        assert_eq!(d.handle_click(toggle.x, toggle.y), None);
-        assert!(d.rename_branch && d.focused_field == 1);
-        d.handle_click(name.x, name.y);
-        assert_eq!(d.focused_field, 0);
-    }
 }

@@ -9,7 +9,7 @@ const REFUSAL_COPY: Record<string, string> = {
   npm_missing:
     "npm isn't on the Daemon's PATH. Restart aoe serve from a shell where `which npm` works, or run the install command yourself.",
   not_npm_installable:
-    "The Daemon can't install this ACP adapter with npm. Run its install command where the Daemon runs instead.",
+    "The Daemon can't install this connector with npm. Run its install command where the Daemon runs instead.",
   container_not_running: "The Session's sandbox container isn't running. Open the Session to start it, then try again.",
 };
 

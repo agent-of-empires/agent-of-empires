@@ -20,12 +20,16 @@ mod attachments;
 mod config;
 mod history;
 mod install;
+mod pane;
 mod prompt;
+mod prune;
 mod quickstart;
 mod view;
 mod worker;
 
-pub(crate) use attachments::{sniff_image_mime, validate_attachments};
+pub(crate) use attachments::{
+    sniff_image_mime, validate_attachments, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES,
+};
 pub use config::{acp_set_config_option, acp_set_mode};
 pub use history::{
     acp_context_primer, acp_files, acp_replay, acp_task_output, acp_worker_log,
@@ -33,23 +37,31 @@ pub use history::{
 };
 pub(crate) use history::{importable_sessions, list_error_response, read_log_tail};
 pub use install::{agent_install_info, install_agent};
+pub(crate) use pane::{
+    published as pane_published_approval, resolve as pane_answer, PaneAnswer, PaneApprovals,
+};
 pub use prompt::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_force_end_turn,
     acp_prompt, acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
 };
 pub(crate) use prompt::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
+pub use prune::{apply_acp_prune, plan_acp_prune};
 pub use quickstart::apply_quickstart;
 pub use view::{acp_disable, acp_enable, acp_terminal_check};
 pub(crate) use view::{
-    publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
-    recover_pending_terminal_handoffs, HandoffRecovery,
+    admit_startup_error, publish_startup_error_if_current,
+    publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
+    HandoffRecovery,
 };
 pub(crate) use worker::restart_session_recovery;
 pub use worker::{
-    get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
-    switch_acp_provider,
+    get_option_catalog, list_acp_agents, list_acp_launches, restart_acp, shutdown_acp, spawn_acp,
+    stop_acp_worker, switch_acp_agent, switch_acp_provider,
 };
-pub(in crate::server::api) use worker::{rate_limit_resume_probe, restart_purge_conflict};
+pub(in crate::server::api) use worker::{
+    rate_limit_resume_probe, restart_busy_response, restart_purge_conflict,
+    restart_supervisor_error_response,
+};
 
 /// Startup-error banner text for a failed detached structured-view spawn.
 /// `CapacityFull` is surfaced verbatim so the UI shows the capacity banner.
@@ -68,23 +80,11 @@ pub struct TurnCondition {
     pub if_turn_seq: Option<u64>,
 }
 
-impl TurnCondition {
-    /// An empty body is no condition, so clients that send none keep working.
-    pub(crate) fn from_body(body: &[u8]) -> Result<Self, Response> {
-        if body.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Self::default());
-        }
-        serde_json::from_slice(body).map_err(|e| {
-            crate::server::api::api_error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string())
-        })
-    }
-}
-
 /// 409 for a conditional cancel or stop whose turn is no longer the live one.
 /// `turn_seq` and `highest_seq` let the client see what it missed.
 pub(crate) async fn stale_target_response(state: &AppState, id: &str) -> Response {
     let Ok(fold) = state.session_service.fold_control_state(id).await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return prompt::control_state_unavailable();
     };
     (
         StatusCode::CONFLICT,
@@ -109,7 +109,7 @@ pub(crate) async fn resolve_turn(
         .session_service
         .fold_control_state(id)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+        .map_err(|_| prompt::control_state_unavailable())?;
     match (fold.turn_seq, fold.turn_identity) {
         (Some(live), Some(identity)) if live == seq => Ok(identity),
         _ => Err(stale_target_response(state, id).await),
@@ -140,9 +140,52 @@ fn session_not_found() -> Response {
     (StatusCode::NOT_FOUND, "session not found").into_response()
 }
 
-/// Plain-text status mapping for a `SupervisorError`. The dashboard matches
+/// 503 for a worker that did not come up or was lost. The dashboard matches the body,
+/// which must start with `worker_not_ready`; native clients read the header.
+fn worker_not_ready_response(body: impl Into<String>) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::daemon::ApiErrorCode::WorkerNotReady.header(),
+        body.into(),
+    )
+        .into_response()
+}
+
+fn connection_unavailable_response(
+    unavailability: crate::acp::state::AcpConnectionUnavailability,
+    message: &str,
+) -> Response {
+    let code = crate::daemon::ApiErrorCode::AcpConnectionUnavailable;
+    (
+        code.status(),
+        code.header(),
+        Json(serde_json::json!({
+            "error": code.as_str(),
+            "message": message,
+            "disposition": "unavailable",
+            "unavailability": unavailability,
+        })),
+    )
+        .into_response()
+}
+
+/// Status mapping for a `SupervisorError`. The dashboard also matches legacy
 /// body prefixes (`worker_not_ready`, `rate_limited`, `spawn_cancelled`).
 pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
+    if matches!(
+        err,
+        SupervisorError::ControlStateUnavailable
+            | SupervisorError::RegistryBusy
+            | SupervisorError::Acp(
+                AcpError::RegistryBusy
+                    | AcpError::AttachInterrupted
+                    | AcpError::AttachTimedOut
+                    | AcpError::ConnectionUnavailable(_)
+                    | AcpError::RetainedRuntimeUnavailable(_)
+            )
+    ) {
+        tracing::debug!(context, error = ?err, "agent control unavailable");
+    }
     let (status, body) = match err {
         SupervisorError::UnknownSession(_) => (
             StatusCode::NOT_FOUND,
@@ -151,6 +194,10 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         SupervisorError::UnknownAgent(name) => (
             StatusCode::BAD_REQUEST,
             format!("unknown structured view agent: {name}"),
+        ),
+        SupervisorError::AgentRetired(name) => (
+            StatusCode::BAD_REQUEST,
+            format!("the bundled agent {name:?} was retired; pick another agent for this session"),
         ),
         // 403: the agent exists but the operator's policy refuses it.
         SupervisorError::AgentNotAllowed(_) => (StatusCode::FORBIDDEN, err.to_string()),
@@ -173,10 +220,14 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         SupervisorError::Establishment(_) | SupervisorError::Acp(AcpError::Establishment(_)) => {
             (StatusCode::CONFLICT, err.to_string())
         }
-        SupervisorError::ControlStateUnavailable => (
+        SupervisorError::ControlStateUnavailable => return prompt::control_state_unavailable(),
+        SupervisorError::Acp(AcpError::AttachInterrupted | AcpError::AttachTimedOut) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "control_state_unavailable".into(),
+            "We could not reconnect to the agent. Try again in a moment.".to_string(),
         ),
+        SupervisorError::Acp(AcpError::RetainedRuntimeUnavailable(refusal)) => {
+            return connection_unavailable_response(refusal.observation(), &refusal.to_string());
+        }
         SupervisorError::CapacityFull { .. }
         | SupervisorError::TeardownPending(_)
         | SupervisorError::PurgeInProgress(_)
@@ -187,18 +238,14 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
         }
         // The worker is mid-restart (e.g. a force stop); the client re-queues.
-        SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("worker_not_ready: {context}: {err}"),
-        ),
+        SupervisorError::Acp(AcpError::AgentExited | AcpError::NotRunning) => {
+            return worker_not_ready_response(format!("worker_not_ready: {context}: {err}"));
+        }
         SupervisorError::Acp(AcpError::ConnectionUnavailable(unavailability)) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(crate::acp::dispatch::PromptDispatch::Unavailable {
-                    unavailability: *unavailability,
-                }),
-            )
-                .into_response();
+            return connection_unavailable_response(
+                *unavailability,
+                "The connection to the agent is unavailable. Try again when the agent is ready.",
+            );
         }
         SupervisorError::Acp(AcpError::RateLimited(_)) => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -210,7 +257,10 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
             format!("spawn_cancelled: {context}: {err}"),
         ),
         SupervisorError::Blocked(blocked) => {
-            return crate::server::api::start_blocked_response(*blocked)
+            return crate::server::api::start_blocked_response(*blocked);
+        }
+        SupervisorError::SandboxRequired(required) => {
+            return crate::server::api::sandbox_required_response(required)
         }
         SupervisorError::SessionGone(_) => return session_not_found(),
         SupervisorError::Acp(_) | SupervisorError::InvalidAgentCommand(_) => (
@@ -225,6 +275,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
 /// typed refusals `launch_error_response` maps.
 fn is_store_write_failure(error: &anyhow::Error) -> bool {
     !(error.is::<crate::session::StartBlocked>()
+        || error.is::<crate::session::config::SandboxRequired>()
         || error.is::<crate::session::SessionGone>()
         || error.is::<crate::session::LifecycleReservationError>()
         || error.is::<crate::session::NativeStoreUnavailable>())
@@ -243,18 +294,18 @@ async fn persist_failure_response(
         session = %id,
         "failed to persist {what}: {err:#}"
     );
-    let shutdown_ok = match state.acp_supervisor.capture_retirement(id) {
-        Ok(target) if target.lease.as_ref() == Some(expected) => {
-            crate::server::acp_events::retire_native_worker(
-                state,
-                id,
-                target,
-                std::time::Duration::from_secs(5),
-            )
-            .await
-            .is_ok()
-        }
-        _ => false,
+    let shutdown_ok = if let Some(target) = state.acp_supervisor.capture_owned_retirement(expected)
+    {
+        crate::server::acp_events::retire_native_worker(
+            state,
+            id,
+            target,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .is_ok()
+    } else {
+        false
     };
     let worker_state = state.acp_supervisor.worker_state(id).await;
     let stopped = shutdown_ok && worker_state == crate::daemon::AcpWorkerState::Absent;
@@ -318,17 +369,19 @@ pub(crate) fn spawn_request_for(
         prior_conversation: false,
         claude_store_pin: instance.selected_claude_store_pin(),
         proxy: None,
+        account: crate::server::acp_reconciler::launch_account(instance),
+        minted_host_env: None,
     }
 }
 
 async fn launch_store_for(
     state: &Arc<AppState>,
     instance: &crate::session::Instance,
-    exclusion: crate::acp::sandbox::LaunchExclusion,
+    exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Result<
     (
         Arc<crate::server::session_store::NativeSessionStore>,
-        crate::acp::sandbox::LaunchExclusion,
+        crate::server::acp_sandbox::LaunchExclusion,
     ),
     Response,
 > {
@@ -344,6 +397,9 @@ async fn launch_store_for(
 fn launch_error_response(context: &str, error: &anyhow::Error) -> Response {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         return crate::server::api::start_blocked_response(*blocked);
+    }
+    if let Some(required) = error.downcast_ref::<crate::session::config::SandboxRequired>() {
+        return crate::server::api::sandbox_required_response(required);
     }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
         return crate::server::api::sandbox_login_required_response(login);
@@ -420,8 +476,8 @@ mod tests {
     async fn persist_failure_never_retires_a_replacement_worker() {
         use crate::acp::runner_lifecycle::ProcessControl as _;
         use crate::acp::state::Event;
-        use crate::acp::supervisor::test_support::managed::with_managed;
         use crate::server::api::find_instance;
+        use crate::server::managed::with_managed;
         use crate::server::test_support as support;
 
         with_managed(|scope| {
@@ -588,21 +644,6 @@ mod tests {
         .await;
     }
 
-    #[test]
-    fn spawn_request_for_carries_the_workspace_layout() {
-        let instance = crate::server::test_support::workspace_instance(
-            "ws-spawn-request",
-            std::path::Path::new("/tmp/aoe-ws-spawn-request"),
-        );
-        let req = spawn_request_for(&instance, "claude".into(), None);
-        crate::server::test_support::assert_carries_workspace(
-            req.workspace_info.as_ref(),
-            &instance,
-            "spawn_request_for",
-        );
-        assert_eq!(req.cwd, PathBuf::from(&instance.project_path));
-    }
-
     #[tokio::test]
     async fn agent_exited_maps_to_the_retryable_status_not_a_fault() {
         let cases = [
@@ -652,32 +693,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_session_does_not_create_instance_lock() {
-        for which in ["spawn", "enable", "disable"] {
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            let (state_arg, id) = (State(state.clone()), Path("missing".to_string()));
-            let response = match which {
-                "spawn" => spawn_acp(
-                    state_arg,
-                    id,
-                    Ok(Json(worker::SpawnAcpRequest {
-                        recovery: None,
-                        agent: None,
-                        model: None,
-                        additional_dirs: Vec::new(),
-                        provider_env: Vec::new(),
-                    })),
-                )
+    async fn retained_attachment_distinguishes_transient_failure_from_unconfirmed_ownership() {
+        for transient in [AcpError::AttachInterrupted, AcpError::AttachTimedOut] {
+            let response =
+                supervisor_error_response("retained attachment failed", &transient.into());
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
-                .into_response(),
-                "enable" => acp_enable(state_arg, id).await.into_response(),
-                _ => acp_disable(state_arg, id, Default::default())
-                    .await
-                    .into_response(),
-            };
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{which}");
-            assert!(state.instance_locks.read().await.is_empty(), "{which}");
+                .unwrap();
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .starts_with("We could not reconnect"));
         }
+
+        let refusal = crate::process::worker_registry::ControlAdmissionRefusal::unconfirmed(None);
+        let response = supervisor_error_response(
+            "retained attachment failed",
+            &AcpError::RetainedRuntimeUnavailable(Box::new(refusal)).into(),
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "acp_connection_unavailable");
+        assert_eq!(body["unavailability"]["cause"], "ownership_unconfirmed");
+        assert!(body["message"].as_str().unwrap().contains("Restart"));
     }
 
     /// #4116: a peer can archive or purge the stored row after the handler's memory check; the
@@ -688,7 +729,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = crate::session::Instance::new("acp-4116", "/tmp/aoe-4116-acp");
         inst.source_profile = "default".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.resume_intent = crate::session::ResumeIntent::Use("retained-launch-boundary".into());
         let id = inst.id.clone();
@@ -740,7 +781,7 @@ mod tests {
         let mut instance =
             crate::session::Instance::new("namespace-launch", project.path().to_str().unwrap());
         instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.resume_intent =
             crate::session::ResumeIntent::Use("retained-namespace-launch".into());
         let id = instance.id.clone();
@@ -787,7 +828,9 @@ mod tests {
         );
         let group = group.into_response();
         let status = group.status();
-        let body = axum::body::to_bytes(group.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(group.into_body(), 1 << 20)
+            .await
+            .unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(state.instances.read().await[0].group_path, "moved");
@@ -815,57 +858,41 @@ mod tests {
         }))
     }
 
-    async fn errored_retry_state(
-        project: &std::path::Path,
-        id: &str,
-    ) -> Arc<crate::server::state::AppState> {
-        let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
-        errored_retry_state_with(project, id, launcher, None).await
-    }
-
     async fn errored_retry_state_with(
         project: &std::path::Path,
         id: &str,
         launcher: crate::acp::supervisor::Launcher,
         acp_mode_id: Option<&str>,
     ) -> Arc<crate::server::state::AppState> {
-        use crate::server::test_support as support;
+        let mut inst = retry_instance(project, id, crate::session::Status::Error);
+        inst.acp_mode_id = acp_mode_id.map(str::to_owned);
+        stored_retry_state(inst, launcher).await
+    }
+
+    fn retry_instance(
+        project: &std::path::Path,
+        id: &str,
+        status: crate::session::Status,
+    ) -> crate::session::Instance {
         let mut inst = crate::session::Instance::new("acp-5671", project.to_str().unwrap());
         inst.id = id.into();
-        inst.acp_mode_id = acp_mode_id.map(str::to_owned);
         inst.acp_session_id = Some("retained-conversation".into());
         inst.agent_session_id = inst.acp_session_id.clone();
         inst.source_profile = "default".into();
-        inst.view = crate::session::View::Structured;
-        inst.status = crate::session::Status::Error;
-        support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        inst.runtime = crate::session::View::Structured;
+        inst.status = status;
+        inst
+    }
+
+    async fn stored_retry_state(
+        inst: crate::session::Instance,
+        launcher: crate::acp::supervisor::Launcher,
+    ) -> Arc<AppState> {
+        use crate::server::test_support as support;
+        support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
         let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
         state
-    }
-
-    fn send_retry_status(
-        state: &AppState,
-        id: &str,
-        event: crate::acp::Event,
-        status: crate::session::Status,
-    ) {
-        use crate::acp::event_sender::{EventMetadata, EventScope};
-        state
-            .acp_events_tx
-            .send(crate::server::AcpBroadcastFrame::from_qualified(
-                id.to_owned(),
-                state.acp_supervisor.latest_seq(id) + 1,
-                Arc::new(event),
-                &EventMetadata {
-                    scope: EventScope::SessionCurrent,
-                    ..EventMetadata::history()
-                },
-                None,
-                None,
-                Some(status),
-            ))
-            .unwrap();
     }
 
     async fn next_change(
@@ -878,525 +905,330 @@ mod tests {
         (change.old, change.new)
     }
 
-    /// #5671: Retry on an Error row shows `Starting`, and a failed launch puts the row back.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_retry_shows_starting_then_returns_to_error() {
-        use crate::session::Status::{Error, Starting};
-        let _app_dir = crate::session::test_support::isolate_app_dir();
+    #[serial_test::serial(hook_base)]
+    async fn a_retry_from_error_publishes_why_the_sandbox_config_is_unreadable() {
+        use crate::acp::{state::StartupCause, Event};
+        use crate::server::{acp_sandbox::test_support as docker, test_support as support};
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _path) = docker::construction_runtime();
         let project = tempfile::tempdir().unwrap();
         for endpoint in ["spawn", "restart"] {
-            let id = format!("sess-5671-{endpoint}");
-            let state = errored_retry_state(project.path(), &id).await;
-            let mut changes = state.status_tx.subscribe();
+            let id = format!("unreadable-{endpoint}");
+            let _hooks = docker::ConstructionHookCleanup(id.clone());
+            let mut inst = retry_instance(project.path(), &id, crate::session::Status::Error);
+            inst.agent_name = Some("claude".into());
+            support::select_retained_for_test(&mut inst);
+            let shared =
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+            let folder = format!(".claude/sandbox-v2/{id}/sessions");
+            let blocked =
+                crate::session::test_support::block_config_folder(home.path(), &inst, &folder);
+            let (launcher, launches) = support::counting_failing_launcher();
+            let state = stored_retry_state(inst, launcher).await;
+            let request = Ok(Json(worker::SpawnAcpRequest {
+                agent: Some("claude".into()),
+                model: None,
+                additional_dirs: Vec::new(),
+                provider_env: Vec::new(),
+                recovery: None,
+            }));
             let response = if endpoint == "spawn" {
-                spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
+                spawn_acp(State(state.clone()), Path(id.clone()), request)
                     .await
                     .into_response()
             } else {
-                restart_acp(State(state.clone()), Path(id.clone()), retry_request())
+                restart_acp(State(state.clone()), Path(id.clone()), request)
                     .await
                     .into_response()
             };
-            assert!(
-                !response.status().is_success(),
-                "{endpoint}: {}",
-                response.status()
-            );
             assert_eq!(
-                next_change(&mut changes).await,
-                (Error, Starting),
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
                 "{endpoint}"
             );
-            assert_eq!(
-                next_change(&mut changes).await,
-                (Starting, Error),
-                "{endpoint}"
-            );
-            assert_eq!(state.instances.read().await[0].status, Error, "{endpoint}");
-            assert_eq!(rolled_back(&state, &id), Some(true), "{endpoint}");
-        }
-    }
+            support::drain_runtime_work_for_test(&state).await;
+            state.acp_supervisor.flush_events();
 
-    /// #5921: a Retry from a Stopped row shows Idle, not Starting, through either handler:
-    /// `resume_structured_stop` resumes it before `RetryStartingGuard::begin`, which admits only
-    /// Error. A Starting glyph here is #5977.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_retry_from_stopped_shows_idle_through_the_handlers() {
-        use crate::session::Status;
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let mut got = Vec::new();
-        for endpoint in ["spawn", "restart"] {
-            let id = format!("sess-5921-stopped-{endpoint}");
-            let state = errored_retry_state(project.path(), &id).await;
-            {
-                let mut rows = state.instances.write().await;
-                rows[0].status = Status::Stopped;
-                crate::server::test_support::seed_instances_on_disk_for_test(
-                    "default",
-                    rows.clone(),
-                );
-            }
-            let mut changes = state.status_tx.subscribe();
-            let _ = if endpoint == "spawn" {
-                spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
-                    .await
-                    .into_response()
-            } else {
-                restart_acp(State(state.clone()), Path(id.clone()), retry_request())
-                    .await
-                    .into_response()
-            };
-            let mut sent = Vec::new();
-            while let Ok(change) = changes.try_recv() {
-                sent.push((change.old, change.new));
-            }
-            got.push((endpoint, sent, state.instances.read().await[0].status));
-        }
-        let want = [
-            ("spawn", vec![(Status::Stopped, Status::Idle)], Status::Idle),
-            (
-                "restart",
-                vec![(Status::Stopped, Status::Idle)],
-                Status::Idle,
-            ),
-        ];
-        assert_eq!(got, want);
-    }
-
-    /// #5921: restart takes its capacity slot before it shows `Starting`. With the only slot held
-    /// by another session it is refused with no status change; its own worker in that slot is
-    /// stopped first, so it restarts.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_restart_is_admitted_at_capacity_before_it_shows_starting() {
-        use crate::acp::supervisor::ResumeKind;
-        use crate::process::worker_registry::ResumeAuthority;
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        for held_by_another in [true, false] {
-            let id = format!("sess-5921-capacity-{held_by_another}");
-            let launcher = crate::server::test_support::succeeding_launcher();
-            let state = errored_retry_state_with(project.path(), &id, launcher, None).await;
-            let _other = if held_by_another {
-                Some(
-                    state
-                        .acp_supervisor
-                        .reserve_spawn("other", ResumeKind::SpawnFirst, ResumeAuthority::Explicit)
-                        .await
-                        .expect("the other session takes the only slot"),
-                )
-            } else {
-                state.acp_supervisor.test_insert_worker(&id).await;
-                None
-            };
-            let mut changes = state.status_tx.subscribe();
-            let response = restart_acp(State(state.clone()), Path(id.clone()), retry_request())
-                .await
-                .into_response();
-            if held_by_another {
-                let status = response.status();
-                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .unwrap();
-                assert!(
-                    String::from_utf8_lossy(&body).contains("capacity"),
-                    "{status}: {}",
-                    String::from_utf8_lossy(&body)
-                );
-                // Every status change is sent before the handler returns.
-                assert!(matches!(
-                    changes.try_recv(),
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                ));
-                assert_eq!(
-                    state.instances.read().await[0].status,
-                    crate::session::Status::Error
-                );
-                assert_eq!(rolled_back(&state, &id), None);
-            } else {
-                assert!(response.status().is_success(), "{}", response.status());
-                assert_ne!(
-                    state.acp_supervisor.worker_state(&id).await,
-                    crate::daemon::AcpWorkerState::Absent
-                );
-            }
-        }
-    }
-
-    /// #5671: a Retry dropped after it wrote `Starting` (the client went away mid-launch) still
-    /// puts the row back. Only spawn runs in the request future; restart runs as runtime work.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_dropped_retry_restores_the_prior_status() {
-        use crate::session::Status::{Error, Starting};
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let [ready, release, done] = ["ready", "release", "done"].map(|f| project.path().join(f));
-        let hook = format!(
-            ": > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; : > '{}'",
-            ready.display(),
-            release.display(),
-            done.display()
-        );
-        crate::session::config::update_config(|global| {
-            global.host_hooks.before_session = vec![hook];
-        })
-        .unwrap();
-        // Nothing awaits the dropped launch's hook, and the runtime joins its blocking thread at
-        // shutdown: release it on every exit path and wait until it has seen the release.
-        struct Release([std::path::PathBuf; 2]);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                let [release, done] = &self.0;
-                let _ = std::fs::write(release, b"release");
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !done.exists() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
-        }
-        let release = Release([release, done]);
-        let id = "sess-5671-drop".to_string();
-        let state = errored_retry_state(project.path(), &id).await;
-        let mut changes = state.status_tx.subscribe();
-        let mut launch = Box::pin(spawn_acp(State(state.clone()), Path(id), retry_request()));
-        let hook_running = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !ready.exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
-        tokio::select! {
-            response = &mut launch => panic!("launch ended before its hook: {}", response.into_response().status()),
-            waited = hook_running => waited.expect("before_session hook started"),
-        }
-        assert_eq!(next_change(&mut changes).await, (Error, Starting));
-
-        drop(launch);
-        let restored = next_change(&mut changes).await;
-        drop(release);
-        assert_eq!(restored, (Starting, Error));
-        assert_eq!(state.instances.read().await[0].status, Error);
-        assert_eq!(rolled_back(&state, "sess-5671-drop"), Some(true));
-    }
-
-    /// #5921: a Retry the agent policy refuses answers 403 before it shows `Starting`, as a
-    /// restart does.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_retry_the_agent_policy_refuses_never_shows_starting() {
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let id = "sess-5921-policy".to_string();
-        let state = errored_retry_state(project.path(), &id).await;
-        crate::session::config::update_config(|config| {
-            config.acp.restrict_agents = true;
-            config.acp.allowed_agents = vec!["claude".into()];
-        })
-        .unwrap();
-        let mut changes = state.status_tx.subscribe();
-        let response = spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
-            .await
-            .into_response();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(matches!(
-            changes.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-        assert_eq!(
-            state.instances.read().await[0].status,
-            crate::session::Status::Error
-        );
-        assert_eq!(rolled_back(&state, &id), None);
-    }
-
-    /// #5921: once a Retry's worker is installed its launch has succeeded, so a request dropped
-    /// after that, while its mode is applied or past it, leaves `Starting` for the worker's own
-    /// frames rather than rolling back. A worker that then fails still turns the row Error.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_retry_dropped_after_its_worker_is_installed_keeps_starting() {
-        use crate::server::acp_events::retry_test_gate::RevertGate;
-        use crate::session::Status::{Error, Starting};
-        let _app_dir = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        for (gate_at, mode, worker_fails) in [
-            ("launched", None, false),
-            ("mode", Some("plan"), false),
-            ("mode", Some("plan"), true),
-        ] {
-            let id = format!("sess-5921-{gate_at}-{worker_fails}");
-            let launcher = crate::server::test_support::succeeding_launcher();
-            let state = errored_retry_state_with(project.path(), &id, launcher, mode).await;
-            let listener =
-                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while state.acp_events_tx.receiver_count() == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("listener subscribes");
-            let (gate, parked) = RevertGate::arm(&format!("{id}#{gate_at}"));
-            let mut changes = state.status_tx.subscribe();
-            let mut launch = Box::pin(spawn_acp(
-                State(state.clone()),
-                Path(id.clone()),
-                retry_request(),
-            ));
-            tokio::select! {
-                response = &mut launch => panic!("{gate_at}: launch ended before the gate: {}", response.into_response().status()),
-                parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked) => {
-                    parked.expect("the launch reaches the gate").expect("gate open");
-                }
-            }
-            assert_eq!(next_change(&mut changes).await, (Error, Starting));
-            drop(launch);
-            drop(gate);
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                state.runtime.work.drain(),
-            )
-            .await
-            .expect("runtime work settles");
+            let events = state.acp_event_store.replay_from(&id, 0).unwrap();
+            let errors: Vec<_> = events
+                .iter()
+                .filter_map(|stored| match stored.event.as_ref() {
+                    Event::AgentStartupError { message, cause, .. } => Some((message, cause)),
+                    _ => None,
+                })
+                .collect();
+            let expected = blocked.0.to_str().unwrap();
             assert!(
                 matches!(
-                    changes.try_recv(),
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                    errors.as_slice(),
+                    [(message, Some(StartupCause::SandboxConfigUnreadable { path, .. }))]
+                        if path == expected && message.contains(expected)
                 ),
-                "{id}: no rollback"
+                "{endpoint}: {errors:?}"
             );
-            assert_eq!(state.instances.read().await[0].status, Starting, "{id}");
-            assert_eq!(rolled_back(&state, &id), Some(false), "{id}");
-            if worker_fails {
-                send_retry_status(
-                    &state,
-                    &id,
-                    crate::acp::Event::startup_error("adapter exited"),
-                    Error,
-                );
-                assert_eq!(next_change(&mut changes).await, (Starting, Error), "{id}");
-                assert_eq!(
-                    rolled_back(&state, &id),
-                    None,
-                    "{id}: the failure settles it"
-                );
-            }
-            listener.abort();
-            let _ = listener.await;
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
 
-    /// #5921: replacing the worker publishes cancellations and detaches for the retired one,
-    /// past the Retry's watermark. Neither the listener, even while the install is still
-    /// publishing, nor lag recovery lets them settle `Starting`; the new worker's own frames, a
-    /// background one included, still do.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_retry_starting_ignores_what_its_install_publishes_for_the_retired_worker() {
-        use crate::acp::Event;
+    async fn an_unreadable_config_error_is_published_before_the_next_launch_starts() {
+        use crate::acp::event_store::StoredEvent;
+        use crate::acp::state::StartupCause;
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::server::{managed::with_managed, test_support as support};
+        use crate::session::Status;
+
+        fn unreadable(path: &str) -> anyhow::Error {
+            crate::session::SandboxConfigUnreadable {
+                path: path.into(),
+                repair: None,
+            }
+            .into()
+        }
+
+        fn config_errors(events: &[StoredEvent]) -> Vec<(u64, &str)> {
+            events
+                .iter()
+                .filter_map(|stored| match stored.event.as_ref() {
+                    crate::acp::Event::AgentStartupError {
+                        cause: Some(StartupCause::SandboxConfigUnreadable { path, .. }),
+                        ..
+                    } => Some((stored.seq, path.as_str())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        async fn response_body(response: Response) -> (StatusCode, axum::body::Bytes) {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body)
+        }
+
+        async fn assert_unreadable(response: Response, id: &str, path: &str) {
+            let (status, body) = response_body(response).await;
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {body}");
+            assert!(
+                body.contains(&unreadable(path).to_string()),
+                "{id}: expected unreadable config {path}: {body}"
+            );
+        }
+
+        let limit = std::time::Duration::from_secs(10);
+        for (id, status, gate_suffix, restart) in [
+            ("retry-7952-e", Status::Error, "#unreadable", false),
+            ("retry-7952-s", Status::Stopped, "", false),
+            ("retry-7952-r", Status::Stopped, "", true),
+        ] {
+            with_managed(|scope| {
+                Box::pin(async move {
+                    let project = scope.tempdir();
+                    let mut inst = retry_instance(project.path(), id, status);
+                    inst.source_profile = "test".into();
+                    inst.tool = "codex".into();
+                    inst.agent_name = Some("codex".into());
+                    support::select_retained_for_test(&mut inst);
+                    let selected = inst.acp_session_id.clone().unwrap();
+                    support::seed_instances_on_disk_for_test("test", vec![inst]);
+                    let state = scope.state.clone();
+                    support::accept_runtime_read_cache_for_test(&state).await;
+                    let (config, native) = scope.native_peer(
+                        project.path().into(),
+                        "codex",
+                        "codex",
+                        move |request| {
+                            let result = match request["method"].as_str().unwrap() {
+                                "initialize" => serde_json::json!({
+                                    "protocolVersion": 1, "agentCapabilities": {"loadSession": true}
+                                }),
+                                "session/load" => {
+                                    assert_eq!(request["params"]["sessionId"], selected);
+                                    serde_json::json!({})
+                                }
+                                other => panic!("{id}: unexpected Native request: {other}"),
+                            };
+                            Some(serde_json::json!({
+                                "jsonrpc": "2.0", "id": request["id"], "result": result
+                            }))
+                        },
+                    );
+                    let worker_events = scope.bind_external_launch(id, config);
+                    fail_next_preparation(id, || unreadable("/first"));
+                    fail_next_preparation(id, || unreadable("/second"));
+                    let launch = |restart: bool| {
+                        let state = State(state.clone());
+                        async move {
+                            let id = Path(id.to_owned());
+                            if restart {
+                                restart_acp(state, id, retry_request())
+                                    .await
+                                    .into_response()
+                            } else {
+                                spawn_acp(state, id, retry_request()).await.into_response()
+                            }
+                        }
+                    };
+                    let (gate, parked) = RevertGate::arm(&format!("{id}{gate_suffix}"));
+                    let first = tokio::spawn(launch(restart));
+                    tokio::time::timeout(limit, parked)
+                        .await
+                        .expect("the first failure parks")
+                        .unwrap();
+                    assert!(
+                        state.instance_lock(id).await.try_lock().is_err(),
+                        "{id}: the failed launch holds the instance lock"
+                    );
+                    let first = if restart {
+                        // Spawn refuses while Restart owns its request claim, even before the lock.
+                        let response = tokio::time::timeout(limit, first).await.unwrap().unwrap();
+                        assert_unreadable(response, id, "/first").await;
+                        None
+                    } else {
+                        Some(first)
+                    };
+
+                    let (next_gate, next_parked) = RevertGate::arm(&format!("{id}#prepare"));
+                    let second = launch(false);
+                    tokio::pin!(second);
+                    tokio::select! {
+                        biased;
+                        response = &mut second => {
+                            let (status, body) = response_body(response).await;
+                            panic!("{id}: spawn did not wait: {status}: {}", String::from_utf8_lossy(&body));
+                        }
+                        _ = std::future::ready(()) => {}
+                    }
+                    gate.release();
+                    if let Some(first) = first {
+                        let response = tokio::time::timeout(limit, first).await.unwrap().unwrap();
+                        assert_unreadable(response, id, "/first").await;
+                    }
+                    tokio::select! {
+                        response = &mut second => {
+                            let (status, body) = response_body(response).await;
+                            panic!("{id}: second spawn did not prepare: {status}: {}", String::from_utf8_lossy(&body));
+                        }
+                        parked = tokio::time::timeout(limit, next_parked) => {
+                            parked.expect("the second spawn reaches preparation").unwrap();
+                        }
+                    }
+                    state.acp_supervisor.flush_events();
+                    let events = state.acp_event_store.replay_from(id, 0).unwrap();
+                    let errors = config_errors(&events);
+                    let [(first_seq, "/first")] = errors.as_slice() else {
+                        panic!("{id}: first error must be durable before preparation: {errors:?}");
+                    };
+                    next_gate.release();
+                    let response = tokio::time::timeout(limit, second).await.unwrap();
+                    assert_unreadable(response, id, "/second").await;
+                    assert!(native.requests().is_empty(), "{id}: both failures precede Native");
+
+                    let response = tokio::time::timeout(limit, launch(false)).await.unwrap();
+                    let (status, body) = response_body(response).await;
+                    assert!(
+                        status.is_success(),
+                        "{id}: third launch: {status}: {}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    let worker = state
+                        .acp_supervisor
+                        .current_lease(id)
+                        .expect("worker installed");
+                    let client = scope.observe_external_resume(id.to_owned(), worker_events).await;
+                    client.ready().await;
+                    assert_eq!(client.lease, worker, "{id}");
+                    assert_eq!(native.requests(), ["initialize", "session/load"], "{id}");
+
+                    // A matching Spawn on the attested worker is a no-op, not another preparation.
+                    let live = tokio::time::timeout(limit, launch(false)).await.unwrap();
+                    let (status, body) = response_body(live).await;
+                    assert_eq!(status, StatusCode::OK, "{id}: {}", String::from_utf8_lossy(&body));
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        serde_json::json!({"session_id": id, "agent": "codex", "status": "running"})
+                    );
+                    assert_eq!(native.requests(), ["initialize", "session/load"], "{id}");
+                    assert_eq!(
+                        state.acp_supervisor.current_lease(id).as_ref(),
+                        Some(&worker),
+                        "{id}"
+                    );
+                    state.acp_supervisor.flush_events();
+                    let events = state.acp_event_store.replay_from(id, 0).unwrap();
+                    let errors = config_errors(&events);
+                    assert!(
+                        matches!(
+                            errors.as_slice(),
+                            [(seq, "/first"), (second_seq, "/second")] if seq == first_seq && second_seq > seq
+                        ),
+                        "{id}: {errors:?}"
+                    );
+                    client.shutdown().await.unwrap();
+                })
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_disconnected_retry_settles_its_own_launch_failure() {
         use crate::server::acp_events::retry_test_gate::RevertGate;
         use crate::session::Status::{Error, Starting};
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
-        let task = |id: &str| Event::BackgroundTaskStarted {
-            task_id: id.into(),
-            tool_call_id: None,
-            description: Some("sleep 60".into()),
-            workflow: None,
-            started_at: None,
-        };
-        let approval = Event::ApprovalRequested {
-            approval: crate::acp::approvals::Approval {
-                nonce: crate::acp::approvals::Nonce("orphan".into()),
-                tool_call: crate::acp::state::ToolCall {
-                    prompt: None,
-                    id: "tc-1".into(),
-                    name: "Terminal".into(),
-                    kind: "execute".into(),
-                    args_preview: "{}".into(),
-                    started_at: crate::time::Timestamp::now(),
-                    parent_tool_call_id: None,
-                    memory_recall: None,
-                    diffs: Vec::new(),
-                },
-                destructive: false,
-                options: Vec::new(),
-                choice: false,
-                plan: None,
-                requested_at: crate::time::Timestamp::now(),
-                resolved: None,
-            },
-        };
-        // (case, the retired worker's unresolved event, what the new worker sends; None runs
-        // lag recovery instead of the listener)
-        for (case_index, (case, orphan, fresh)) in [
-            (
-                "detach",
-                Some(task("old")),
-                Some(Event::startup_error("adapter exited")),
-            ),
-            (
-                "orphaned-approval",
-                Some(approval.clone()),
-                Some(Event::startup_error("adapter exited")),
-            ),
-            (
-                "orphaned-approval-mid-install",
-                Some(approval),
-                Some(Event::startup_error("adapter exited")),
-            ),
-            ("detach-recovery", Some(task("old")), None),
-            ("own-background", None, Some(task("new"))),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = format!("r5921-{case_index}");
-            let launcher = crate::server::test_support::succeeding_launcher();
-            let state = errored_retry_state_with(project.path(), &id, launcher, None).await;
-            state
-                .acp_supervisor
-                .publish_user_prompt(&id, "previous turn".into())
-                .await;
-            let mut seq = state.acp_supervisor.latest_seq(&id);
-            for event in orphan.iter().chain([&Event::Stopped {
-                reason: "end_turn".into(),
-            }]) {
-                seq += 1;
-                state
-                    .acp_event_store
-                    .record(
-                        &id,
-                        seq,
-                        event,
-                        &crate::acp::event_sender::EventMetadata::history(),
-                    )
-                    .unwrap();
-            }
-            state.acp_supervisor.hydrate_seqs([(id.clone(), seq)]);
-            let listener = fresh.is_some().then(|| {
-                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()))
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while listener.is_some() && state.acp_events_tx.receiver_count() == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("listener subscribes");
-            let mut changes = state.status_tx.subscribe();
-            let gate = (case == "orphaned-approval-mid-install")
-                .then(|| RevertGate::arm(&format!("{id}#retire")));
-            let mut launch = Box::pin(spawn_acp(
-                State(state.clone()),
-                Path(id.clone()),
-                retry_request(),
-            ));
-            let mid_install = gate.is_some();
-            if let Some((gate, parked)) = gate {
-                tokio::select! {
-                    response = &mut launch => {
-                        let response = response.into_response();
-                        let status = response.status();
-                        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-                        panic!("{case}: launch ended before the gate: {status}: {}", String::from_utf8_lossy(&body));
-                    },
-                    parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked) => {
-                        parked.expect("the install reaches the gate").expect("gate open");
-                    }
-                }
-                assert_eq!(next_change(&mut changes).await, (Error, Starting), "{case}");
-                // Queued behind the cleanup frames, so its change proves the listener has
-                // handled them while the install had not yet recorded their cutoff.
-                let mut sentinel =
-                    crate::session::Instance::new("sentinel", project.path().to_str().unwrap());
-                sentinel.id = format!("{id}-sentinel");
-                sentinel.view = crate::session::View::Structured;
-                sentinel.source_profile = "default".into();
-                sentinel.status = crate::session::Status::Idle;
-                state.instances.write().await.push(sentinel.clone());
-                send_retry_status(
-                    &state,
-                    &sentinel.id,
-                    Event::startup_error("sentinel"),
-                    Error,
-                );
-                let change =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
-                        .await
-                        .expect("a status change")
-                        .expect("status channel open");
-                assert_eq!(
-                    (change.instance_id.as_str(), change.new),
-                    (sentinel.id.as_str(), Error),
-                    "{case}: the retired worker's frames moved the row first"
-                );
-                assert_eq!(state.instances.read().await[0].status, Starting, "{case}");
-                assert_eq!(rolled_back(&state, &id), Some(false), "{case}");
-                gate.release();
-            }
-            let response = launch.await.into_response();
-            assert!(
-                response.status().is_success(),
-                "{case}: {}",
-                response.status()
-            );
-            if !mid_install {
-                assert_eq!(next_change(&mut changes).await, (Error, Starting), "{case}");
-            }
-            assert_eq!(
-                state.acp_supervisor.latest_seq(&id) > seq,
-                orphan.is_some(),
-                "{case}: the install published for the retired worker"
-            );
-            match fresh {
-                Some(event) => {
-                    let status = if case == "own-background" {
-                        crate::session::Status::Running
-                    } else {
-                        Error
-                    };
-                    send_retry_status(&state, &id, event, status);
-                    let change =
-                        tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
-                            .await
-                            .unwrap_or_else(|_| panic!("{case}: new worker did not settle Retry"))
-                            .expect("status channel open");
-                    let change = (change.old, change.new);
-                    if case == "own-background" {
-                        assert_eq!(change.0, Starting, "{case}: {change:?}");
-                        assert_ne!(change.1, Starting, "{case}");
-                    } else {
-                        assert_eq!(change, (Starting, Error), "{case}");
-                    }
-                    assert_eq!(rolled_back(&state, &id), None, "{case}: settled");
-                }
-                None => {
-                    crate::server::acp_events::recover_structured_unread_after_lag(
-                        &state.instances,
-                        &state.session_service,
-                        &state.instance_locks,
-                        crate::file_watch::FileWatchService::noop(),
-                        &state.status_tx,
-                        &state.retry_starting,
-                    )
-                    .await;
-                    assert!(
-                        changes.try_recv().is_err(),
-                        "{case}: recovery left Starting"
-                    );
-                    assert_eq!(state.instances.read().await[0].status, Starting, "{case}");
-                    assert_eq!(rolled_back(&state, &id), Some(false), "{case}");
-                }
-            }
-            if let Some(listener) = listener {
-                listener.abort();
-                let _ = listener.await;
+        let id = "retry-gone";
+        let missing = project.path().join("missing");
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = launches.clone();
+        let launcher = Arc::new(move |mut config: crate::acp::acp_client::SpawnConfig, id| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            config.cwd.clone_from(&missing);
+            crate::acp::acp_client::AcpClient::spawn(config, id)
+        });
+        let state = errored_retry_state_with(project.path(), id, launcher, None).await;
+        let mut changes = state.status_tx.subscribe();
+        let (gate, preparing) = RevertGate::arm(&format!("{id}#prepare"));
+        let mut launch = Box::pin(spawn_acp(
+            State(state.clone()),
+            Path(id.into()),
+            retry_request(),
+        ));
+        tokio::select! {
+            response = &mut launch => panic!("launch ended before preparation: {}", response.into_response().status()),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), preparing) => {
+                result.expect("launch reaches its preparation").expect("gate open");
             }
         }
+
+        drop(launch);
+        drop(gate);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.runtime.work.drain(),
+        )
+        .await
+        .expect("disconnected launch finishes");
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(next_change(&mut changes).await, (Error, Starting));
+        assert_eq!(next_change(&mut changes).await, (Starting, Error));
+        assert_eq!(state.instances.read().await[0].status, Error);
+        let stored = crate::server::test_support::load_instances_from_disk_for_test("default");
+        let row = stored.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.acp_session_id.as_deref(), Some("retained-conversation"));
+        assert!(row.require_resolved_acp_selection().is_ok());
     }
 
     /// #5921: a status read that scans while an install holds its provisional cutoff and applies
@@ -1419,6 +1251,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (
@@ -1427,6 +1260,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (
@@ -1492,6 +1326,7 @@ mod tests {
                             crate::file_watch::FileWatchService::noop(),
                             &state.status_tx,
                             &state.retry_starting,
+                            &state.boot_seeds,
                         )
                         .await;
                     }
@@ -1544,7 +1379,7 @@ mod tests {
                 crate::session::Instance::new("acp-4116-hook", barrier.path().to_str().unwrap());
             inst.id = format!("sess-4116-hook-{endpoint}");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = crate::session::Status::Idle;
             inst.resume_intent = crate::session::ResumeIntent::Use("retained-hook-boundary".into());
             let id = inst.id.clone();
@@ -1630,7 +1465,7 @@ mod tests {
                 crate::session::Instance::new("acp-3650", project.path().to_str().unwrap());
             inst.id = format!("sess-3650-acp-{which}");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = crate::session::Status::Idle;
             inst.acp_load_session_capable = Some(true);
             inst.command = "sleep 60".into();
@@ -1750,7 +1585,7 @@ mod tests {
             inst.agent_name = Some("claude-agent-acp".into());
             inst.resume_binding = Some(inst.asserted_resume_binding(sid, None).unwrap());
             inst.resume_intent = crate::session::ResumeIntent::Use(sid.into());
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.acp_session_id = Some(sid.into());
             let id = inst.id.clone();
             let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
@@ -1768,145 +1603,18 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let rows = storage.load().unwrap();
             let row = rows.iter().find(|row| row.id == id).unwrap();
-            assert_eq!(row.view, crate::session::View::Structured);
+            assert_eq!(row.runtime, crate::session::View::Structured);
             assert_eq!(row.acp_session_id.as_deref(), changed);
             assert_eq!(
-                state.instances.read().await[0].view,
+                state.instances.read().await[0].runtime,
                 crate::session::View::Structured
             );
         }
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn terminal_handoff_cas_follows_the_adopted_durable_row_through_a_reload() {
-        use std::{future::Future, task::Poll, time::Duration};
-
-        let temp = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap()
-            .block_on(async {
-                for (reload, expected_status) in [
-                    (None, StatusCode::OK),
-                    (Some(false), StatusCode::CONFLICT),
-                    (Some(true), StatusCode::OK),
-                ] {
-                    let profile = "handoff-reload";
-                    let project = tempfile::tempdir().unwrap();
-                    let mut cached =
-                        crate::session::Instance::new("handoff", project.path().to_str().unwrap());
-                    cached.tool = "shell".into();
-                    cached.command = "sleep 60".into();
-                    cached.source_profile = profile.into();
-                    let id = cached.id.clone();
-                    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
-                        crate::tmux::Session::generate_name(&id, &cached.title),
-                    );
-                    let mut durable = cached.clone();
-                    durable.view = crate::session::View::Structured;
-                    durable.acp_session_id = Some("11111111-1111-4111-8111-111111111111".into());
-                    let storage = crate::session::Storage::new_unwatched(profile).unwrap();
-                    storage
-                        .update(|all, _| {
-                            *all = vec![durable.clone()];
-                            Ok(())
-                        })
-                        .unwrap();
-                    let state = terminal_handoff_test_state(vec![cached], temp.path());
-                    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-                    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-                    let (release_tx, release_rx) = std::sync::mpsc::channel();
-                    let holder = tokio::task::spawn_blocking(move || {
-                        entered_tx.send(()).unwrap();
-                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                    });
-                    entered_rx.await.unwrap();
-                    let lock = state.instance_lock(&id).await;
-                    let mut handler = Box::pin(acp_disable(
-                        State(state.clone()),
-                        Path(id.clone()),
-                        Default::default(),
-                    ));
-                    std::future::poll_fn(|cx| {
-                        assert!(handler.as_mut().poll(cx).is_pending());
-                        Poll::Ready(())
-                    })
-                    .await;
-                    tokio::time::timeout(Duration::from_secs(2), async {
-                        while lock.try_lock().is_ok() {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .expect("tracked handoff task must acquire its instance exclusion");
-                    assert!(lock.try_lock().is_err());
-                    if let Some(same_identity) = reload {
-                        let mut fresh = durable;
-                        if !same_identity {
-                            fresh.acp_session_id =
-                                Some("22222222-2222-4222-8222-222222222222".into());
-                        }
-                        let metadata = state.canonical_metadata.read().await.clone();
-                        crate::server::reload::reload_state_instances_from_disk(
-                            &state,
-                            vec![fresh].into(),
-                            Vec::new(),
-                            crate::server::state::StatusSource::DiskOnly,
-                            state
-                                .mutation_epoch
-                                .load(std::sync::atomic::Ordering::SeqCst),
-                            Ok(metadata),
-                            Default::default(),
-                        )
-                        .await;
-                    }
-                    release_tx.send(()).unwrap();
-                    holder.await.unwrap();
-                    let response = tokio::time::timeout(Duration::from_secs(10), handler)
-                        .await
-                        .unwrap()
-                        .into_response();
-                    let status = response.status();
-                    let body = axum::body::to_bytes(response.into_body(), 4096)
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        status,
-                        expected_status,
-                        "reload={reload:?}: {}",
-                        String::from_utf8_lossy(&body)
-                    );
-                    let expected_sid = if expected_status == StatusCode::OK {
-                        None
-                    } else {
-                        Some("22222222-2222-4222-8222-222222222222".to_string())
-                    };
-                    let expected_view = if expected_status == StatusCode::OK {
-                        crate::session::View::Terminal
-                    } else {
-                        crate::session::View::Structured
-                    };
-                    let cached = state.instances.read().await;
-                    assert_eq!(cached[0].view, expected_view);
-                    assert_eq!(cached[0].acp_session_id, expected_sid);
-                    let durable_rows = storage.load().unwrap();
-                    assert_eq!(durable_rows[0].view, expected_view);
-                    let durable_sid = if expected_status == StatusCode::OK {
-                        None
-                    } else {
-                        Some("11111111-1111-4111-8111-111111111111".to_string())
-                    };
-                    assert_eq!(durable_rows[0].acp_session_id, durable_sid);
-                }
-            });
-    }
     #[tokio::test]
     #[serial_test::serial]
-    async fn terminal_handoff_does_not_lock_other_sessions_during_storage_contention() {
+    async fn contended_handoff_keeps_the_old_identity_visible_until_commit() {
         use anyhow::Context as _;
         use futures_util::FutureExt as _;
         use std::time::Duration;
@@ -1919,7 +1627,7 @@ mod tests {
         inst.tool = "shell".into();
         inst.command = "sleep 60".into();
         inst.source_profile = profile.into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = Some("original-acp".into());
         inst.agent_session_id = Some("native-preserved".into());
         let id = inst.id.clone();
@@ -1929,7 +1637,7 @@ mod tests {
         let expected = inst.conversation_state();
         let mut other = crate::session::Instance::new("other", "/tmp/other");
         other.source_profile = profile.into();
-        other.view = crate::session::View::Structured;
+        other.runtime = crate::session::View::Structured;
         let other_id = other.id.clone();
         let rows = vec![inst, other];
         let storage = crate::session::Storage::new_unwatched(profile).unwrap();
@@ -2117,19 +1825,468 @@ mod tests {
             Ok(result) => result.expect("listener drained before cleanup"),
             Err(panic) => std::panic::resume_unwind(panic),
         }
-        let rows = state.instances.read().await;
-        let row = rows.iter().find(|row| row.id == id).unwrap();
-        assert_eq!(row.view, crate::session::View::Terminal);
-        assert_eq!(row.acp_session_id, None);
-        assert!(expected.matches(row));
-        drop(rows);
-        let rows = crate::session::Storage::new_unwatched(profile)
+        let assert_committed = |rows: &[crate::session::Instance]| {
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.runtime, crate::session::View::Terminal);
+            assert_eq!(row.acp_session_id, None);
+            assert!(expected.matches(row));
+        };
+        assert_committed(&state.instances.read().await);
+        assert_committed(
+            &crate::session::Storage::new_unwatched(profile)
+                .unwrap()
+                .load()
+                .unwrap(),
+        );
+    }
+
+    /// Shared by the agent switch and the selector picks: names the operation,
+    /// stops the worker, and answers 500.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn persist_failure_names_the_operation_and_stops_the_worker() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(vec![]);
+        state.acp_supervisor.test_insert_worker("sess").await;
+        let lease = state.acp_supervisor.current_lease("sess").unwrap();
+        let cause = anyhow::anyhow!("disk full");
+        let registry = crate::process::worker_registry::try_registry_lock("sess")
             .unwrap()
-            .load()
             .unwrap();
-        let row = rows.iter().find(|row| row.id == id).unwrap();
-        assert_eq!(row.view, crate::session::View::Terminal);
-        assert_eq!(row.acp_session_id, None);
-        assert!(expected.matches(row));
+        let resp = persist_failure_response(&state, "sess", &lease, "agent switch", &cause);
+        tokio::pin!(resp);
+        assert!(futures_util::poll!(resp.as_mut()).is_pending());
+        drop(registry);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp)
+            .await
+            .expect("persistence failure retires the captured worker after registry contention");
+
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("persist_failed") && body.contains("agent switch"));
+        assert!(body.contains("disk full") && body.contains("worker was stopped"));
+        assert_eq!(
+            state.acp_supervisor.worker_state("sess").await,
+            crate::daemon::AcpWorkerState::Absent
+        );
+    }
+
+    /// A Retry from a Stopped row shows `Starting` through either handler, and its failed
+    /// launch leaves a durable diagnostic, moves the row to `Error` and notifies once.
+    /// It does not create Native boot evidence. A dormant Retry shows no `Starting`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_retry_from_stopped_shows_starting_then_errors_through_the_handlers() {
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut got = Vec::new();
+        for (endpoint, dormant) in [("spawn", false), ("restart", false), ("spawn", true)] {
+            let id = format!("sess-5977-{endpoint}-{dormant}");
+            let mut inst =
+                retry_instance(project.path(), &id, if dormant { Idle } else { Stopped });
+            if dormant {
+                inst.idle_dormant_since = Some(crate::time::Timestamp::now());
+            }
+            let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+            let state = stored_retry_state(inst, launcher).await;
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            let mut changes = state.status_tx.subscribe();
+            let _ = if endpoint == "spawn" {
+                spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
+                    .await
+                    .into_response()
+            } else {
+                restart_acp(State(state.clone()), Path(id.clone()), retry_request())
+                    .await
+                    .into_response()
+            };
+            let mut sent = Vec::new();
+            if !dormant {
+                loop {
+                    let change =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                            .await
+                            .expect("a status change")
+                            .expect("status channel open");
+                    let error = change.new == Error;
+                    sent.push(change);
+                    if error {
+                        break;
+                    }
+                }
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.runtime.work.drain(),
+            )
+            .await
+            .expect("the rollback finishes");
+            while let Ok(change) = changes.try_recv() {
+                sent.push(change);
+            }
+            listener.abort();
+            let failures: Vec<_> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .into_iter()
+                .filter_map(|stored| match stored.event.as_ref() {
+                    crate::acp::Event::AgentStartupError { message, .. } => Some(message.clone()),
+                    _ => None,
+                })
+                .collect();
+            got.push((
+                endpoint,
+                dormant,
+                sent.iter().map(|c| (c.old, c.new)).collect::<Vec<_>>(),
+                state.instances.read().await[0].status,
+                crate::server::acp_events::folded_sidebar_status(&state.session_service, &id).await,
+                failures
+                    .iter()
+                    .map(|m| m.starts_with("Failed to start structured view agent \"codex\""))
+                    .collect::<Vec<_>>(),
+                crate::server::push::pushes_for_test(sent),
+            ));
+        }
+        let failed = vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)];
+        let want = [
+            ("spawn", false, failed.clone(), Error, None, vec![true], 1),
+            ("restart", false, failed, Error, None, vec![true], 1),
+            ("spawn", true, vec![], Idle, None, vec![], 0),
+        ];
+        assert_eq!(got, want);
+    }
+
+    /// A Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the
+    /// resume's `Idle`. A failed preparation is the Agent's startup error; a cancelled one, a
+    /// refusal the response answers, or a failure after a stop puts the `Idle` back as a
+    /// rollback, which cues nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retry_shows_starting_through_sandbox_preparation() {
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::server::push::StatusChange;
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        async fn recv(
+            changes: &mut tokio::sync::broadcast::Receiver<StatusChange>,
+            case: &str,
+        ) -> StatusChange {
+            tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: a status change"))
+                .expect("status channel open")
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let started = vec![(Stopped, Idle), (Idle, Starting)];
+        let failed = vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)];
+        let rolled_back = vec![(Stopped, Idle), (Idle, Starting), (Starting, Idle)];
+        fn injected() -> anyhow::Error {
+            anyhow::anyhow!("injected preparation failure")
+        }
+        fn superseded() -> anyhow::Error {
+            crate::session::LifecycleReservationError::Superseded.into()
+        }
+        fn store_unavailable() -> anyhow::Error {
+            crate::session::NativeStoreUnavailable.into()
+        }
+        fn pull_failed() -> anyhow::Error {
+            anyhow::Error::from(crate::containers::error::DockerError::ImagePullFailed {
+                runtime: "docker",
+                image: "alpine:latest".into(),
+                detail: "authentication required".into(),
+                reason: crate::containers::image_pull::PullFailureReason::Auth,
+            })
+            .context("ensuring sandbox container")
+        }
+        fn login_required() -> anyhow::Error {
+            crate::session::SandboxLoginRequired {
+                tool: "claude".into(),
+                credential: "/tmp/aoe-5977-credential".into(),
+                profile: None,
+                command: None,
+            }
+            .into()
+        }
+        // (case, endpoint, what the preparation does, the row's changes and status, at the gate
+        // for a parked preparation and once settled otherwise, startup errors, pushes, the
+        // response's status where it matters). A refusal the handler answers itself, or a stop
+        // that won during preparation, rolls back quietly.
+        for (
+            index,
+            (
+                case,
+                endpoint,
+                prepare,
+                want_changes,
+                want_status,
+                want_errors,
+                want_pushes,
+                want_code,
+            ),
+        ) in [
+            (
+                "prepare-delayed",
+                "spawn",
+                "park",
+                &started,
+                Starting,
+                0,
+                0,
+                None,
+            ),
+            (
+                "prepare-delayed-restart",
+                "restart",
+                "park",
+                &started,
+                Starting,
+                0,
+                0,
+                None,
+            ),
+            (
+                "prepare-failed",
+                "spawn",
+                "fail",
+                &failed,
+                Error,
+                1,
+                1,
+                None,
+            ),
+            (
+                "prepare-failed-restart",
+                "restart",
+                "fail",
+                &failed,
+                Error,
+                1,
+                1,
+                None,
+            ),
+            (
+                "prepare-pull-failed",
+                "spawn",
+                "pull",
+                &failed,
+                Error,
+                1,
+                1,
+                Some(StatusCode::INTERNAL_SERVER_ERROR),
+            ),
+            (
+                "prepare-superseded",
+                "spawn",
+                "superseded",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+            (
+                "prepare-login-required-restart",
+                "restart",
+                "login",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+            (
+                "prepare-store-unavailable",
+                "spawn",
+                "store",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "prepare-store-unavailable-restart",
+                "restart",
+                "store",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "prepare-failed-after-stop",
+                "spawn",
+                "stop-then-fail",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Descriptive case names can overflow the retained Unix socket address.
+            let id = format!("retry-5977-{index}");
+            let inst = retry_instance(project.path(), &id, Stopped);
+            let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+            let state = stored_retry_state(inst, launcher).await;
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while state.acp_events_tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("listener subscribes");
+            let mut changes = state.status_tx.subscribe();
+            let gate = matches!(prepare, "park" | "stop-then-fail")
+                .then(|| RevertGate::arm(&format!("{id}#prepare")));
+            match prepare {
+                "fail" | "stop-then-fail" => fail_next_preparation(&id, injected),
+                "superseded" => fail_next_preparation(&id, superseded),
+                "login" => fail_next_preparation(&id, login_required),
+                "store" => fail_next_preparation(&id, store_unavailable),
+                "pull" => fail_next_preparation(&id, pull_failed),
+                _ => {}
+            }
+            let (launch_state, launch_id) = (state.clone(), id.clone());
+            let mut launch = Box::pin(async move {
+                if endpoint == "spawn" {
+                    spawn_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                } else {
+                    restart_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                }
+            });
+            let mut sent = Vec::new();
+            let mut code = None;
+            let status = match gate {
+                Some((gate, parked)) => {
+                    tokio::select! {
+                        response = &mut launch => panic!("{case}: launch ended before its preparation: {}", response.status()),
+                        parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked) => {
+                            parked.expect("the launch reaches its preparation").expect("gate open");
+                        }
+                    }
+                    // The resume and the Retry's Starting are published before the gate.
+                    while let Ok(change) = changes.try_recv() {
+                        sent.push(change);
+                    }
+                    let at_gate = state.instances.read().await[0].status;
+                    match prepare {
+                        "stop-then-fail" => {
+                            let stop = state
+                                .acp_supervisor
+                                .begin_stop_request(&id, "user_stopped", None, false)
+                                .await;
+                            drop(gate);
+                            let response =
+                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                    .await
+                                    .expect("the launch finishes");
+                            code = Some(response.status());
+                            sent.push(recv(&mut changes, case).await);
+                            drop(stop);
+                            state.instances.read().await[0].status
+                        }
+                        _ => {
+                            // What the launch does past its preparation is covered elsewhere.
+                            drop(gate);
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                    .await
+                                    .expect("the launch finishes");
+                            at_gate
+                        }
+                    }
+                }
+                None => {
+                    code = Some(launch.await.status());
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        state.runtime.work.drain(),
+                    )
+                    .await
+                    .expect("the rollback finishes");
+                    while let Ok(change) = changes.try_recv() {
+                        sent.push(change);
+                    }
+                    state.instances.read().await[0].status
+                }
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.runtime.work.drain(),
+            )
+            .await
+            .expect("the rollback finishes");
+            listener.abort();
+            state.acp_supervisor.flush_events();
+            if prepare == "stop-then-fail" {
+                let stored =
+                    crate::server::test_support::load_instances_from_disk_for_test("default");
+                let row = stored.iter().find(|row| row.id == id).unwrap();
+                assert!(row.require_resolved_acp_selection().is_ok(), "{case}");
+            }
+            let events = state.acp_event_store.replay_from(&id, 0).unwrap();
+            let messages: Vec<_> = events
+                .iter()
+                .filter_map(|stored| match stored.event.as_ref() {
+                    crate::acp::Event::AgentStartupError { message, .. } => Some(message.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let preparation = |m: &&str| m.starts_with("Failed to prepare the sandbox");
+            if matches!(prepare, "fail" | "pull") {
+                assert!(messages.iter().all(preparation), "{case}: {messages:?}");
+            }
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| message.contains("authentication required")),
+                "{case}: {messages:?}"
+            );
+            if prepare == "pull" {
+                assert!(
+                    matches!(messages.as_slice(), [message] if message.ends_with("couldn't pull image alpine:latest")),
+                    "{case}: {messages:?}"
+                );
+            }
+            // A parked launch goes on past its preparation, which other tests cover.
+            let errors = messages
+                .iter()
+                .filter(|m| prepare != "park" || preparation(m))
+                .count();
+            assert_eq!(
+                (
+                    sent.iter().map(|c| (c.old, c.new)).collect::<Vec<_>>(),
+                    status,
+                    errors,
+                    crate::server::push::pushes_for_test(sent),
+                    code.filter(|_| want_code.is_some()),
+                ),
+                (
+                    want_changes.clone(),
+                    want_status,
+                    want_errors,
+                    want_pushes,
+                    want_code
+                ),
+                "{case}"
+            );
+        }
     }
 }

@@ -1,16 +1,14 @@
 // @vitest-environment jsdom
 //
-// ArtifactImage + openInNewTab fetch session files through the
-// authed global fetch and hand back blob object URLs (see #2587). Pin the
-// load path, the failure fallback, and the new-tab open.
+// openInNewTab fetches session files through the authed global fetch and opens or
+// saves the blob (see #2587).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, waitFor } from "@testing-library/react";
-
-import { ArtifactImage } from "../artifactMedia";
-import { openInNewTab } from "../../../lib/openInNewTab";
+import { cleanup } from "@testing-library/react";
+import { openInNewTab, openWebTab } from "../../../lib/openInNewTab";
 
 const URL_ANY = "/api/sessions/s1/artifacts/shot.png";
+const APP = "Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1";
 
 beforeEach(() => {
   vi.stubGlobal("URL", {
@@ -26,28 +24,20 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("ArtifactImage", () => {
-  it("fetches the artifact and renders it as an <img> from the blob URL", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
-    const { container } = render(<ArtifactImage url={URL_ANY} alt="a shot" />);
-    // Placeholder until the bytes load.
-    expect(container.querySelector("span.acp-inert-path")).not.toBeNull();
-    await waitFor(() => {
-      const img = container.querySelector("img.acp-artifact-image");
-      expect(img).not.toBeNull();
-      expect(img?.getAttribute("src")).toBe("blob:mock-url");
-    });
-    expect(fetch).toHaveBeenCalledWith(URL_ANY);
-  });
-
-  it("keeps the alt text as inert placeholder when the fetch fails", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 404 }));
-    const { container } = render(<ArtifactImage url={URL_ANY} alt="a shot" />);
-    // Give the rejected promise a tick; it must not become an <img>.
-    await waitFor(() => {
-      expect(container.querySelector("span.acp-inert-path")?.textContent).toBe("a shot");
-    });
-    expect(container.querySelector("img")).toBeNull();
+describe("openWebTab", () => {
+  it.each([
+    ["the app opened a web address", APP, "https://example.org/", true],
+    ["the app ignored another scheme", APP, "data:text/html,x", false],
+    ["the app may still ask about this server's own address", APP, `${window.location.origin}/session/1`, false],
+    ["a browser blocked the tab", "Mozilla/5.0 (iPhone) Safari/604.1", "https://example.org/", false],
+  ])("tells whether %s when window.open answers null", (_, userAgent, url, opened) => {
+    vi.unstubAllGlobals();
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(userAgent);
+    vi.stubGlobal(
+      "open",
+      vi.fn(() => null),
+    );
+    expect(openWebTab(url)).toBe(opened);
   });
 });
 
@@ -84,19 +74,6 @@ describe("openInNewTab", () => {
     expect(tab.location.href).toBe("");
   });
 
-  it("falls back to a direct blob open when the sync tab is popup-blocked", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("x")));
-    // Popup blocked: the initial about:blank open returns null.
-    const open = vi
-      .fn()
-      .mockReturnValueOnce(null)
-      .mockReturnValue({ location: { href: "" }, close: vi.fn() });
-    vi.stubGlobal("open", open);
-    await openInNewTab(URL_ANY);
-    expect(open).toHaveBeenNthCalledWith(1, "about:blank", "_blank");
-    expect(open).toHaveBeenNthCalledWith(2, "blob:mock-url", "_blank", "noopener,noreferrer");
-  });
-
   it.each([
     ["the given name", "report.html", "report.html"],
     ["the URL's file name", undefined, "status page.html"],
@@ -120,16 +97,14 @@ describe("openInNewTab", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
   });
 
-  it("saves a file served inline when a download is forced", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("x", { headers: { "Content-Type": "image/png" } })));
-    const tab = { location: { href: "" }, close: vi.fn() };
-    vi.stubGlobal(
-      "open",
-      vi.fn(() => tab),
-    );
+  it("saves a file under its own name in the phone app, which has no tab to show it", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(APP);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("x")));
+    const open = vi.fn(() => null);
+    vi.stubGlobal("open", open);
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-    expect(await openInNewTab(URL_ANY, "broken.png", true)).toEqual({ ok: true });
-    expect(tab.close).toHaveBeenCalled();
-    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe("broken.png");
+    expect(await openInNewTab("/api/sessions/s1/acp/attachments/7f3a", "plan.txt")).toEqual({ ok: true });
+    expect((click.mock.contexts[0] as HTMLAnchorElement).download).toBe("plan.txt");
+    expect(open.mock.calls).toEqual([["about:blank", "_blank"]]);
   });
 });

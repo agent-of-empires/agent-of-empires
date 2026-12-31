@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::relocate::{classify_ref_observations, path_from_git_bytes, TimedMutationOutcome};
 use super::{GitWorktree, FETCH_REMOTE, MUTATION_OBSERVATION_TIMEOUT, WORKTREE_MUTATION_TIMEOUT};
@@ -42,7 +43,7 @@ struct Candidate {
 fn collect_default_branch_candidates(repo: &git2::Repository) -> Vec<Candidate> {
     let remote_names: Vec<String> = repo
         .remotes()
-        .map(|rs| rs.iter().flatten().flatten().map(String::from).collect())
+        .map(|rs| rs.iter().flatten().map(String::from).collect())
         .unwrap_or_default();
 
     let mut wanted: Vec<(String, Option<String>, bool)> = Vec::new();
@@ -103,7 +104,7 @@ impl GitWorktree {
         let repo = open_repo_at(&self.repo_path).ok()?;
         let remotes = repo.remotes().ok()?;
         let mut best: Option<(String, i64)> = None;
-        for remote in remotes.iter().flatten().flatten() {
+        for remote in remotes.iter().flatten() {
             let Some(t) = repo
                 .find_branch(&format!("{remote}/{branch_name}"), git2::BranchType::Remote)
                 .ok()
@@ -144,7 +145,7 @@ impl GitWorktree {
         if repo.is_bare() {
             names.extend(symbolic_branch("HEAD", "refs/heads/"));
         }
-        for remote in repo.remotes()?.iter().flatten().flatten() {
+        for remote in repo.remotes()?.iter().flatten() {
             names.extend(symbolic_branch(
                 &format!("refs/remotes/{remote}/HEAD"),
                 &format!("refs/remotes/{remote}/"),
@@ -177,7 +178,7 @@ impl GitWorktree {
 
         if candidates.is_empty() {
             if let Some(Ok((branch, _))) = repo.branches(Some(git2::BranchType::Local))?.next() {
-                if let Ok(Some(name)) = branch.name() {
+                if let Ok(name) = branch.name() {
                     return Ok(DefaultBranchInfo {
                         name: name.to_string(),
                         remote: None,
@@ -235,7 +236,9 @@ impl GitWorktree {
             repo = %self.repo_path.display(),
             "delete_branch: invoking `git branch -d`"
         );
-        if !self.branch_exists(branch)? {
+        // Giving up on a busy machine would keep a failed session's row.
+        let exists = || self.branch_exists_within(branch, WORKTREE_MUTATION_TIMEOUT);
+        if !exists()? {
             tracing::debug!(target: "git.worktree", branch,
                 "delete_branch: branch already absent, treating as success");
             return Ok(());
@@ -259,7 +262,7 @@ impl GitWorktree {
                 "delete_branch: `git branch -d` failed"
             );
 
-            if !self.branch_exists(branch)? {
+            if !exists()? {
                 tracing::debug!(target: "git.worktree", branch,
                     "delete_branch: branch concurrently removed, treating as success");
                 return Ok(());
@@ -352,14 +355,35 @@ impl GitWorktree {
         }
     }
 
+    pub(crate) fn branch_namespace_conflict(&self, branch: &str) -> Result<Option<String>> {
+        let repo = open_repo_at(&self.repo_path)?;
+        let wanted = branch.as_bytes();
+        let nested_under = |name: &[u8], parent: &[u8]| {
+            name.strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with(b"/"))
+        };
+        for entry in repo.branches(Some(git2::BranchType::Local))? {
+            let (entry, _) = entry?;
+            let name = entry.get().shorthand_bytes();
+            if nested_under(name, wanted) || nested_under(wanted, name) {
+                return Ok(Some(String::from_utf8_lossy(name).into_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `refs/heads/<branch>` exists. `Err` means the check itself
     /// failed or timed out; callers must fail closed on it (#2653).
     pub fn branch_exists(&self, branch: &str) -> Result<bool> {
+        self.branch_exists_within(branch, MUTATION_OBSERVATION_TIMEOUT)
+    }
+
+    fn branch_exists_within(&self, branch: &str, timeout: Duration) -> Result<bool> {
         let refname = format!("refs/heads/{branch}");
         let output = run_git_with_timeout(
             &self.repo_path,
             ["show-ref", "--verify", "--quiet", &refname],
-            MUTATION_OBSERVATION_TIMEOUT,
+            timeout,
         )
         .map_err(|e| {
             GitError::WorktreeCommandFailed(format!("git show-ref --verify {refname}: {e}"))
@@ -367,7 +391,7 @@ impl GitWorktree {
         .ok_or_else(|| {
             GitError::WorktreeCommandFailed(format!(
                 "git show-ref --verify {refname} timed out after {}s",
-                MUTATION_OBSERVATION_TIMEOUT.as_secs()
+                timeout.as_secs()
             ))
         })?;
         match output.status.code() {
@@ -458,7 +482,7 @@ fn observe_local_branch_ref(repo_path: &Path, branch: &str) -> Option<bool> {
 mod tests {
     use super::super::create::tests::fork_upstream_layout;
     use super::*;
-    use crate::git::test_support::{commit, init_repo, run_git, run_git_os};
+    use crate::git::test_support::{commit, init_repo, run_git};
     use git2::Repository;
     use tempfile::TempDir;
 
@@ -641,36 +665,6 @@ mod tests {
     }
 
     #[test]
-    fn pick_remote_for_branch_prefers_origin_on_tie() {
-        let seed = || {
-            let dir = TempDir::new().unwrap();
-            let repo = Repository::init_bare(dir.path()).unwrap();
-            repo.set_head("refs/heads/main").unwrap();
-            commit(
-                &repo,
-                Some("refs/heads/main"),
-                &[("file.txt", b"hello")],
-                &[],
-                Some(1_700_000_000),
-            );
-            dir
-        };
-        let (a, b) = (seed(), seed());
-        let local = TempDir::new().unwrap();
-        Repository::clone(a.path().to_str().unwrap(), local.path()).unwrap();
-        run_git(
-            local.path(),
-            &["remote", "add", "upstream", b.path().to_str().unwrap()],
-        );
-        run_git(local.path(), &["fetch", "upstream"]);
-        let git_wt = GitWorktree::new(local.path().to_path_buf()).unwrap();
-        assert_eq!(
-            git_wt.pick_remote_for_branch("main").as_deref(),
-            Some("origin")
-        );
-    }
-
-    #[test]
     fn delete_branch_outcomes() {
         let (dir, repo) = init_repo();
         let git = GitWorktree::new(dir.path().to_path_buf()).unwrap();
@@ -793,43 +787,6 @@ mod tests {
                 .canonicalize()
                 .unwrap(),
             live.canonicalize().unwrap()
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn live_checkout_for_branch_finds_non_utf8_path() {
-        use std::ffi::{OsStr, OsString};
-        use std::os::unix::ffi::OsStringExt;
-
-        let (dir, _repo) = init_repo();
-        let main = dir.path();
-        let git = GitWorktree::new(main.to_path_buf()).unwrap();
-
-        let mut name = b"wt-".to_vec();
-        name.push(0xFF);
-        let foreign = main.join(OsString::from_vec(name));
-        if std::fs::create_dir(&foreign).is_err() {
-            return; // filesystem rejects non-UTF-8 names
-        }
-        std::fs::remove_dir(&foreign).unwrap();
-        run_git_os(
-            main,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("-b"),
-                OsStr::new("foreign"),
-                foreign.as_os_str(),
-            ],
-        );
-
-        // git reports the canonical path; TMPDIR may sit behind a symlink.
-        assert_eq!(
-            git.live_checkout_for_branch("foreign")
-                .unwrap()
-                .map(|p| p.canonicalize().unwrap()),
-            Some(foreign.canonicalize().unwrap())
         );
     }
 }

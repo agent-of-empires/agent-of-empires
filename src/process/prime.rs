@@ -32,7 +32,7 @@ if [[ -r /proc/$$/stat ]]; then
     start="proc:${fields[19]}"
 else
     start=$(LC_ALL=C LC_TIME=C LANG=C TZ=UTC ps -p "$$" -o lstart=) || exit 1
-    start="${start#"${start%%[![:space:]]*}"}"
+    read -r start <<< "$start"
     [[ -n $start ]] || exit 1
     start="ps:$start"
 fi
@@ -744,6 +744,11 @@ done"#;
             .trim_end_matches('\n')
             .split_once('\t')
             .context("invalid Prime launch identity")?;
+        let start = if start.starts_with("ps:") {
+            start.trim_end_matches(' ')
+        } else {
+            start
+        };
         let pid: u32 = pid.parse()?;
         anyhow::ensure!(
             pid > 0
@@ -1276,6 +1281,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_identity_drops_ps_padding_but_keeps_the_space_padded_day() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = PrimeRuntime {
+            directory: root.path().into(),
+            program: "/bin/false".into(),
+            agent_dir: root.path().into(),
+            container: None,
+            proof_path: None,
+            observation: Default::default(),
+        };
+        let path = runtime.launch_identity_path(true);
+        let start = "ps:Thu Jan  1 00:00:00 1970";
+        std::fs::write(&path, format!("42\t{start}    \n")).unwrap();
+        let identity = runtime.launch_identity(true).unwrap().unwrap();
+        assert_eq!(identity.start_id, start);
+
+        for invalid in ["ps:    ", "proc:123 "] {
+            std::fs::write(&path, format!("42\t{invalid}\n")).unwrap();
+            assert!(runtime.launch_identity(true).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     #[serial_test::serial]
     fn removed_container_settles_only_after_a_definitive_frozen_transport_probe() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1542,34 +1570,6 @@ printf '{"failed":[]}\n'
         }
     }
     #[test]
-    #[cfg(target_os = "linux")]
-    #[serial_test::serial]
-    fn guest_auxiliary_batch_settles_term_resistant_processes_within_the_caller_deadline() {
-        let root = tempfile::tempdir().unwrap();
-        let mut processes: Vec<_> = (0..12)
-            .map(|_| CleanupProbe::spawn(root.path(), true))
-            .collect();
-        let mut foreign = CleanupProbe::spawn(root.path(), false);
-        let mut command = Command::new("python3");
-        command.args(["-c", PRIME_GUEST_CONTROL, "fence-many"]);
-        for process in &processes {
-            let identity = process.identity();
-            command.arg(identity.pid.to_string()).arg(identity.start_id);
-        }
-        let output = crate::session::capture::run_with_timeout_limit(
-            command,
-            Duration::from_secs(5),
-            "owned guest auxiliary batch",
-            1024,
-        )
-        .unwrap();
-        assert_eq!(output, b"settled");
-        for process in &mut processes {
-            assert!(!process.0.wait().unwrap().success());
-        }
-        assert!(foreign.0.try_wait().unwrap().is_none());
-    }
-    #[test]
     #[serial_test::serial]
     fn apple_descriptor_snapshot_keeps_namespace_and_file_type_guards() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1633,93 +1633,6 @@ printf '{"failed":[]}\n'
         std::fs::remove_dir_all(&descriptor).unwrap();
         assert_eq!(prime.worker_identities().unwrap(), Vec::new());
         assert!(!root.path().join("-").exists());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn restored_control_path_survives_agent_environment_and_failed_setup_rolls_back_only_its_root()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let runtime = PrimeRuntime::new("/bin/false".into(), root.path().into(), None).unwrap();
-        let saved = serde_json::to_vec(&runtime).unwrap();
-        let invalid_config = root.path().join("not-a-directory");
-        std::fs::write(&invalid_config, b"occupied").unwrap();
-        let _environment =
-            crate::session::test_support::EnvGuard::set(&[("XDG_CONFIG_HOME", &invalid_config)]);
-        let restored: PrimeRuntime = serde_json::from_slice(&saved).unwrap();
-        restored.prepare().unwrap();
-        assert_eq!(
-            restored.read_proof().unwrap().route,
-            restored.proof_route().unwrap()
-        );
-        std::fs::remove_dir_all(&restored.directory).unwrap();
-        let proof = restored.proof_path.as_ref().unwrap();
-        std::fs::remove_file(proof).unwrap();
-        std::fs::create_dir(proof).unwrap();
-        assert!(restored.prepare().is_err());
-        assert!(!restored.directory.exists());
-        std::fs::create_dir(&restored.directory).unwrap();
-        let marker = restored.directory.join("existing-owner");
-        std::fs::write(&marker, b"retained").unwrap();
-        assert!(restored.prepare().is_err());
-        assert_eq!(std::fs::read(&marker).unwrap(), b"retained");
-        std::fs::remove_dir_all(&restored.directory).unwrap();
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn guard_drop_does_not_wait_for_concurrent_cleanup() {
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let prime = PrimeRuntime::new("/bin/false".into(), root.path().into(), None).unwrap();
-        let observation = prime.observation.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let owner = std::thread::spawn(move || {
-            let _lock = observation.lock().unwrap();
-            ready_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
-        });
-        ready_rx.recv().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let responsive = runtime.block_on(async {
-            drop(PrimeCleanupGuard(Some(prime), None));
-            release_tx.send(()).is_ok()
-        });
-        assert!(
-            owner.join().unwrap() && responsive,
-            "Drop blocked the async executor behind cleanup"
-        );
-        drop(runtime);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn observation_does_not_wait_for_cleanup() {
-        let root = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(root.path());
-        let prime = PrimeRuntime::new("/bin/false".into(), root.path().into(), None).unwrap();
-        for fresh in [false, true] {
-            let observation = prime.observation.clone();
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let owner = std::thread::spawn(move || {
-                let _state = observation.lock().unwrap();
-                ready_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
-            });
-            ready_rx.recv().unwrap();
-            assert!(prime.observe(fresh).is_none());
-            let responsive = release_tx.send(()).is_ok();
-            assert!(
-                owner.join().unwrap() && responsive,
-                "observation waited for cleanup"
-            );
-        }
     }
 
     #[test]

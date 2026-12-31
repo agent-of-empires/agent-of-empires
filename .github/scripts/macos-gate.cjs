@@ -3,7 +3,7 @@
 
 const PREFIXES = [
   'src/process/', 'src/git/', 'src/migrations/', 'src/containers/',
-  'src/tmux/', 'src/acp/', 'src/daemon/',
+  'src/tmux/', 'src/acp/', 'src/daemon/', 'src/plugin/', 'src/update/',
   'src/session/config/container_config/',
   '.github/actions/rust-toolchain/',
 ];
@@ -11,8 +11,10 @@ const PREFIXES = [
 const LINUX_ONLY = ['src/process/linux.rs'];
 // Existing macOS-only bodies can change without touching their cfg.
 const EXACT = [
+  // The CLI's group test reaches a Daemon over a Unix socket.
+  'src/cli/group.rs',
   'src/hooks/dir_guard.rs',
-  'src/cli/serve.rs', 'src/server/peer.rs', 'src/server/startup.rs',
+  'src/cli/serve.rs', 'src/cli/update.rs', 'src/server/peer.rs', 'src/server/startup.rs',
   'src/status_hooks.rs',
   'src/session/storage.rs', 'src/session/deletion.rs', 'src/session/trash.rs',
   'src/session/purge_owners.rs', 'src/session/projects.rs',
@@ -22,12 +24,15 @@ const EXACT = [
   'src/session/config/container_config.rs',
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
-  'build.rs', 'rust-toolchain.toml',
+  'tests/integration/cli_read_daemon.rs', 'tests/integration/common/mod.rs',
+  'tests/integration/migration_pipeline.rs', 'tests/integration/plugin_install.rs',
+  'tests/integration/storage_concurrency.rs', 'tests/integration/update_command.rs',
+  'build.rs', 'aoe-core/build.rs', 'build_linker.rs', 'rust-toolchain.toml',
 ];
 // A PR lockfile bump runs post-merge; the queue still checks it.
 const QUEUE_ONLY = ['Cargo.lock'];
-// pulls.listFiles stops listing here.
-const FILE_LIMIT = 3000;
+// The compare API lists at most 300 files.
+const FILE_LIMIT = 300;
 // Verified free of Unix-only code. Every other file of the client crate,
 // including new ones, runs macOS.
 const CLIENT_PORTABLE = ['wire', 'error', 'values', 'time', 'suggestions', 'scope', 'runtime']
@@ -86,7 +91,13 @@ async function passedOnHead(github, context, sha) {
   return runs.length > 0 && runs.every(r => r.conclusion === 'success');
 }
 
-module.exports = async function macosGate({ github, context, core, queueRef }) {
+// Workflow edits can change what a green check means, and a truncated diff may hide them.
+const mayTouchCi = files => files.length >= FILE_LIMIT ||
+  files.some(f => [f.filename, f.previous_filename].some(n => n?.startsWith('.github/')));
+
+// `untrusted` is 'true' if macos-runner.cjs found a fork or Dependabot PR in the
+// group. Empty means none or not known.
+module.exports = async function macosGate({ github, context, core, queueRef, untrusted }) {
   const run = reason => { core.notice(`macOS runs: ${reason}`); core.setOutput('run', 'true'); };
   const pr = context.payload.pull_request;
   const queue = context.payload.merge_group;
@@ -95,32 +106,32 @@ module.exports = async function macosGate({ github, context, core, queueRef }) {
   if (!number) return run(`no PR number in ${queueRef}`);
   const { data: current } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
 
-  let files;
+  // The event's own revisions, so a re-run classifies the commit it tests. In
+  // the queue, base_sha is the entry ahead of this one, so this lists only this PR.
+  const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
+    ...context.repo,
+    basehead: pr ? `${pr.base.sha}...${pr.head.sha}` : `${queue.base_sha}...${queue.head_sha}`,
+  });
   if (pr) {
     if (current.labels.some(l => l.name === 'ci-macos')) return run('ci-macos label');
-    files = await github.paginate(github.rest.pulls.listFiles, {
-      ...context.repo, pull_number: number, per_page: 100,
-    });
   } else {
-    // base_sha is the entry ahead of this one, so this lists only this PR.
-    const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
-      ...context.repo, basehead: `${queue.base_sha}...${queue.head_sha}`,
-    });
+    const passed = () => passedOnHead(github, context, current.head.sha);
+    const skip = () => {
+      core.notice(`macOS skipped: #${number} passed it on ${current.head.sha.slice(0, 7)}; runs post-merge on main.`);
+      core.setOutput('run', 'false');
+    };
     // An entry stacked behind others also holds their changes, so only the
     // first skips. Main still runs macOS after the merge.
-    if (await aloneInQueue(github, context, queue) &&
-        await passedOnHead(github, context, current.head.sha)) {
-      core.notice(`macOS skipped: #${number} passed it on ${current.head.sha.slice(0, 7)}; runs post-merge on main.`);
-      return core.setOutput('run', 'false');
-    }
+    if (await aloneInQueue(github, context, queue) && await passed()) return skip();
     if (current.labels.some(l => l.name === 'ci-macos')) return run('ci-macos label');
-    // The compare API lists at most 300 files.
-    files = diff.files.length >= 300 ? null : diff.files;
+    // A group with a fork or Dependabot PR must use GitHub's Macs. They are
+    // scarce, and a job that gets none fails the merge, so a stacked entry skips too.
+    if (untrusted === 'true' && !mayTouchCi(diff.files) && await passed().catch(() => false)) return skip();
   }
-  if (!files || files.length >= FILE_LIMIT) return run('diff too large to inspect');
-  const hit = sensitiveFile(files, !pr);
+  if (diff.files.length >= FILE_LIMIT) return run('diff too large to inspect');
+  const hit = sensitiveFile(diff.files, !pr);
   if (hit) return run(`${hit.filename} is macOS-sensitive`);
-  const stale = await stalePortable(github, context, files, pr ? pr.head.sha : queue.head_sha);
+  const stale = await stalePortable(github, context, diff.files, pr ? pr.head.sha : queue.head_sha);
   if (stale) return run(`${stale.filename} is no longer portable`);
   core.notice('macOS skipped: runs post-merge on main. Add ci-macos and re-run this job to run it here.');
   core.setOutput('run', 'false');

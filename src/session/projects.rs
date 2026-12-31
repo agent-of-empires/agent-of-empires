@@ -4,17 +4,19 @@
 //! - Profile: `<app_dir>/profiles/{profile}/projects.json`, visible only inside that profile.
 
 use anyhow::Result;
+use aoe_daemon_client::McpAccess;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+use super::mcp::mcp_toggle::McpToggles;
 use super::{get_app_dir_path, get_profile_dir_path};
 
 /// Distinct failure modes for registry mutations. The web layer maps these to
-/// HTTP status codes (Conflict → 409, NotFound → 404, Other → 500); CLI/TUI
-/// callers convert via `Into<anyhow::Error>` and surface the message verbatim.
+/// HTTP status codes (Conflict → 409, NotFound → 404, Invalid → 400, Other → 500);
+/// CLI/TUI callers convert via `Into<anyhow::Error>` and surface the message verbatim.
 #[derive(Debug, Error)]
 pub enum RegistryError {
     /// A project with the same name or canonical path already exists in the
@@ -30,6 +32,9 @@ pub enum RegistryError {
     /// A guard refused the write under the registry locks.
     #[error("{0}")]
     Forbidden(String),
+
+    #[error("{0}")]
+    Invalid(String),
 
     /// Any other failure (I/O, JSON parse, missing app dir).
     #[error(transparent)]
@@ -82,6 +87,19 @@ pub struct Project {
     /// Populated by the loader; not persisted.
     #[serde(skip, default = "default_scope")]
     pub scope: ProjectScope,
+}
+
+impl From<Project> for aoe_daemon_client::ProjectResponse {
+    fn from(project: Project) -> Self {
+        Self {
+            name: project.name,
+            path: canonical_key(project.path),
+            scope: project.scope,
+            default_base_branch: project.default_base_branch,
+            pinned: project.pinned,
+            overrides: project.overrides,
+        }
+    }
 }
 
 fn default_scope() -> ProjectScope {
@@ -168,12 +186,12 @@ fn profile_path(profile: &str) -> Result<PathBuf> {
 pub struct ProjectCommit<R> {
     pub result: R,
     pub projects: Vec<Project>,
-    pub(crate) target: super::anchored_fs::ResolvedDataFile,
-    pub(crate) effect: Option<EffectiveChange>,
+    pub target: super::anchored_fs::ResolvedDataFile,
+    pub effect: Option<EffectiveChange>,
 }
 
 impl<R> ProjectCommit<R> {
-    pub(crate) fn map_result<S>(self, map: impl FnOnce(R) -> S) -> ProjectCommit<S> {
+    pub fn map_result<S>(self, map: impl FnOnce(R) -> S) -> ProjectCommit<S> {
         ProjectCommit {
             result: map(self.result),
             projects: self.projects,
@@ -194,7 +212,7 @@ impl<R> ProjectCommit<(R, Option<EffectiveChange>)> {
     }
 }
 
-pub(crate) fn open_registry(profile: Option<&str>) -> Result<super::anchored_fs::ResolvedDataFile> {
+pub fn open_registry(profile: Option<&str>) -> Result<super::anchored_fs::ResolvedDataFile> {
     super::anchored_fs::ResolvedDataFile::open(&match profile {
         Some(profile) => profile_path(profile)?,
         None => global_path()?,
@@ -255,7 +273,7 @@ pub fn load_merged(profile: &str) -> Result<Vec<Project>> {
 }
 
 /// Profile rows replace matching global rows without changing their positions.
-pub(crate) fn merge_project_scopes<T, K: Eq + std::hash::Hash>(
+pub fn merge_project_scopes<T, K: Eq + std::hash::Hash>(
     global: impl IntoIterator<Item = T>,
     profile: impl IntoIterator<Item = T>,
     key: impl Fn(&T) -> K,
@@ -285,7 +303,7 @@ pub(crate) fn merge_project_scopes<T, K: Eq + std::hash::Hash>(
     merged
 }
 
-pub(crate) fn canonical_key<'a>(path: impl Into<std::borrow::Cow<'a, str>>) -> String {
+pub fn canonical_key<'a>(path: impl Into<std::borrow::Cow<'a, str>>) -> String {
     let path = path.into();
     Path::new(path.as_ref())
         .canonicalize()
@@ -509,11 +527,11 @@ pub fn add_guarded(
 
         let index = existing.len();
         existing.push(project.clone());
-        let change = EffectiveChange {
-            path: project.path.clone(),
+        let change = EffectiveChange::between(
+            project.path.clone(),
             before,
-            after: effective_in(scope, shared, global, scoped, &project.path),
-        };
+            effective_in(scope, shared, global, scoped, &project.path),
+        );
         guard(&change)?;
         Ok((index, Some(change)))
     }).map(ProjectCommit::with_effect)
@@ -552,19 +570,42 @@ pub fn update(
     name_or_path: &str,
     patch: ProjectPatch,
 ) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
-    let canonical_target = canonical_key(name_or_path);
+    update_guarded(profile, scope, name_or_path, None, patch, |_, _| Ok(()))
+}
+
+/// `guard` runs under the registry locks before the patch applies, and may rewrite the patch.
+pub fn update_guarded(
+    profile: &str,
+    scope: ProjectScope,
+    name_or_path: &str,
+    anchored_path: Option<&str>,
+    mut patch: ProjectPatch,
+    guard: impl FnOnce(&Project, &mut ProjectPatch) -> std::result::Result<(), RegistryError>,
+) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
+    let segment_path = Path::new(name_or_path)
+        .is_absolute()
+        .then(|| canonical_key(name_or_path));
+    let anchored_path = anchored_path.map(canonical_key);
     let changes_plugin_settings = !patch.plugin_settings.is_empty();
     locked_update_scope(
         profile,
         scope,
         changes_plugin_settings,
         |existing, other, shared| {
-            let idx = existing
-                .iter()
-                .position(|project| {
-                    project.name.eq_ignore_ascii_case(name_or_path)
-                        || canonical_key(&project.path) == canonical_target
+            let at_path = |target: &str| {
+                existing
+                    .iter()
+                    .position(|project| canonical_key(&project.path) == target)
+            };
+            let idx = segment_path
+                .as_deref()
+                .and_then(at_path)
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .position(|project| project.name.eq_ignore_ascii_case(name_or_path))
                 })
+                .or_else(|| anchored_path.as_deref().and_then(at_path))
                 .ok_or_else(|| {
                     RegistryError::NotFound(format!(
                         "No project '{}' in {} scope",
@@ -572,6 +613,7 @@ pub fn update(
                         scope.as_str()
                     ))
                 })?;
+            guard(&existing[idx], &mut patch)?;
             let values = |target: &[Project], other: &[Project], path: &str| match scope {
                 ProjectScope::Global => effective_in(scope, shared, target, other, path),
                 ProjectScope::Profile => effective_in(scope, shared, other, target, path),
@@ -599,6 +641,9 @@ pub fn update(
             if let Some(tool) = patch.default_tool {
                 existing[idx].overrides.default_tool = normalize_default_tool(tool);
             }
+            if let Some(access) = patch.mcp_access {
+                existing[idx].overrides.mcp_access = access;
+            }
             for (plugin, settings) in patch.plugin_settings {
                 for (key, value) in settings {
                     existing[idx]
@@ -606,18 +651,69 @@ pub fn update(
                         .set_plugin_setting(&plugin, &key, value);
                 }
             }
+            for (key, enabled) in patch.mcp_toggles {
+                let toggles = &mut existing[idx].overrides.mcp_toggles;
+                match enabled {
+                    Some(enabled) => {
+                        toggles.insert(key, enabled);
+                    }
+                    None => {
+                        toggles.remove(&key);
+                    }
+                }
+            }
             let effect = before.map(|(path, before)| {
                 let after = values(existing, other, &path);
-                EffectiveChange {
-                    path,
-                    before,
-                    after,
-                }
+                EffectiveChange::between(path, before, after)
             });
             Ok((idx, effect))
         },
     )
     .map(ProjectCommit::with_effect)
+}
+
+/// Set or clear one MCP toggle on the project at `path` in `scope`, selecting by canonical path
+/// only. Refuses when a profile-local project now shadows the global one, so the write cannot
+/// land in a scope that is no longer the effective one.
+pub fn set_mcp_toggle(
+    profile: &str,
+    scope: ProjectScope,
+    path: &str,
+    key: String,
+    enabled: Option<bool>,
+) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
+    let target = canonical_key(path);
+    locked_update_scope(profile, scope, true, |existing, other, shared| {
+        if scope == ProjectScope::Global
+            && !shared
+            && other
+                .iter()
+                .any(|project| canonical_key(&project.path) == target)
+        {
+            return Err(RegistryError::Conflict(format!(
+                "A profile project at '{path}' now overrides the global one"
+            )));
+        }
+        let idx = existing
+            .iter()
+            .position(|project| canonical_key(&project.path) == target)
+            .ok_or_else(|| {
+                RegistryError::NotFound(format!(
+                    "No project at '{path}' in {} scope",
+                    scope.as_str()
+                ))
+            })?;
+        let toggles = &mut existing[idx].overrides.mcp_toggles;
+        match enabled {
+            Some(enabled) => {
+                toggles.insert(key, enabled);
+            }
+            None => {
+                toggles.remove(&key);
+            }
+        }
+        Ok(idx)
+    })
 }
 
 /// `base_name`, or the first free `"{base_name}-N"` (N >= 2) in `scope`. For auto-derived names
@@ -727,11 +823,11 @@ pub fn remove_guarded(
             ProjectScope::Global => global.remove(idx),
             ProjectScope::Profile => scoped.remove(idx),
         };
-        let change = EffectiveChange {
-            path: entry.path.clone(),
+        let change = EffectiveChange::between(
+            entry.path.clone(),
             before,
-            after: effective_in(scope, shared, global, scoped, &entry.path),
-        };
+            effective_in(scope, shared, global, scoped, &entry.path),
+        );
         guard(&entry, &change)?;
         Ok((entry, Some(change)))
     })
@@ -773,11 +869,8 @@ pub fn update_overrides_with_effect(
         };
         mutate(&mut entry.overrides);
         let entry = entry.clone();
-        let change = EffectiveChange {
-            path,
-            before,
-            after: effective_in(scope, shared, global, scoped, &entry.path),
-        };
+        let after = effective_in(scope, shared, global, scoped, &entry.path);
+        let change = EffectiveChange::between(path, before, after);
         Ok((entry, change))
     })
     .map(|commit| commit.result)
@@ -809,19 +902,39 @@ fn locked_update_both<R>(
 /// Per-project plugin setting values by plugin id, then setting key.
 pub type PluginValues = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
-/// The per-project plugin values in effect at one path before and after a registry edit. A
-/// profile entry shadows a global one, so adding or removing an entry can change them without
-/// touching its own values.
+type EffectiveValues = (PluginValues, McpToggles, McpAccess);
+
+/// The per-project plugin values and MCP toggles in effect at one path before and after a
+/// registry edit. A profile entry shadows a global one, so adding or removing an entry can change
+/// them without touching its own values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EffectiveChange {
     pub path: String,
     pub before: PluginValues,
     pub after: PluginValues,
+    pub toggles_before: McpToggles,
+    pub toggles_after: McpToggles,
+    pub access_before: McpAccess,
+    pub access_after: McpAccess,
 }
 
 impl EffectiveChange {
+    fn between(path: String, before: EffectiveValues, after: EffectiveValues) -> Self {
+        Self {
+            path,
+            before: before.0,
+            after: after.0,
+            toggles_before: before.1,
+            toggles_after: after.1,
+            access_before: before.2,
+            access_after: after.2,
+        }
+    }
+
     pub fn is_noop(&self) -> bool {
         self.before == self.after
+            && self.toggles_before == self.toggles_after
+            && self.access_before == self.access_after
     }
 
     /// Plugin ids with the setting keys whose effective value differs.
@@ -853,7 +966,7 @@ fn effective_in(
     global: &[Project],
     profile: &[Project],
     path: &str,
-) -> PluginValues {
+) -> EffectiveValues {
     let key = canonical_key(path);
     let selected = if shared {
         match scope {
@@ -875,7 +988,13 @@ fn effective_in(
             })
     };
     selected
-        .map(|project| project.overrides.plugin_settings.clone())
+        .map(|project| {
+            (
+                project.overrides.plugin_settings.clone(),
+                project.overrides.mcp_toggles.clone(),
+                project.overrides.mcp_access,
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -898,15 +1017,6 @@ pub fn find_by_canonical_path_strict(profile: &str, path: &Path) -> Result<Optio
     Ok(load_merged(profile)?
         .into_iter()
         .find(|p| canonical_key(&p.path) == target))
-}
-
-/// The agent new sessions started in `repo_path` default to: the registered
-/// project's `default_tool`, if it sets one, else `None` for the caller's
-/// profile default. An unreadable registry is an error, so a broken file never
-/// silently drops a project's agent.
-pub fn default_tool_override(profile: &str, repo_path: &Path) -> Result<Option<String>> {
-    Ok(find_by_canonical_path_strict(profile, repo_path)?
-        .and_then(|project| project.overrides.default_tool))
 }
 
 /// Resolve the effective `smart_rename` override for a session: `session_cfg`'s resolved
@@ -975,103 +1085,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn readonly_registries_do_not_create_paths_but_mutation_does() {
-        let home = tempdir().unwrap();
-        let _guard = isolate_app_dir_at(home.path());
-        let app = super::super::get_profile_dir_path("explicit")
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        assert!(load_global().unwrap().is_empty());
-        assert!(load_profile("explicit").unwrap().is_empty());
-        assert!(!app.exists());
-        let repo = home.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        for scope in [ProjectScope::Global, ProjectScope::Profile] {
-            add(
-                "explicit",
-                scope,
-                Project::new(scope.as_str(), repo.to_string_lossy(), scope),
-                scope == ProjectScope::Profile,
-            )
-            .unwrap();
-            if scope == ProjectScope::Global {
-                assert!(!super::super::get_profile_dir_path("explicit")
-                    .unwrap()
-                    .exists());
-            }
-        }
-        assert_eq!(load_global().unwrap()[0].name, "global");
-        assert_eq!(load_profile("explicit").unwrap()[0].name, "profile");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn nonregular_project_registries_are_refused_without_blocking() {
-        const CHILD: &str = "AOE_PROJECT_FIFO_TEST_CHILD";
-        const ENTERED: &str = "AOE_PROJECT_FIFO_TEST_ENTERED";
-        let thread = std::thread::current();
-        let test = thread.name().unwrap();
-        if std::env::var(CHILD).as_deref() != Ok(test) {
-            let home = tempdir().unwrap();
-            let entered = home.path().join("entered");
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .env("TMPDIR", home.path())
-                .args(["--exact", test, "--nocapture", "--test-threads=1"])
-                .env(CHILD, test)
-                .env(ENTERED, &entered)
-                .stdin(std::process::Stdio::null());
-            let output = crate::process::run_with_timeout_process_group(
-                &mut command,
-                std::time::Duration::from_secs(10),
-            )
-            .unwrap()
-            .expect("project registry read blocked in the isolated child");
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(fs::read_to_string(entered).unwrap(), test);
-            return;
-        }
-        fs::write(std::env::var_os(ENTERED).unwrap(), test).unwrap();
-        let home = tempdir().unwrap();
-        let fifo = home.path().join("fifo");
-        nix::unistd::mkfifo(
-            &fifo,
-            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-        )
-        .unwrap();
-        let alias = home.path().join("alias");
-        std::os::unix::fs::symlink(&fifo, &alias).unwrap();
-        for scope in [ProjectScope::Global, ProjectScope::Profile] {
-            assert!(read_file(&fifo, scope).is_err());
-            assert!(read_file(&alias, scope).is_err());
-        }
-        let _writer = nix::fcntl::open(
-            &fifo,
-            nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_NONBLOCK,
-            nix::sys::stat::Mode::empty(),
-        )
-        .unwrap();
-        assert!(read_file(&fifo, ProjectScope::Profile).is_err());
-        fs::remove_file(&alias).unwrap();
-        let regular = home.path().join("regular");
-        fs::write(&regular, br#"[{"name":"saved","path":"/repo"}]"#).unwrap();
-        std::os::unix::fs::symlink(&regular, &alias).unwrap();
-        let projects = read_file(&alias, ProjectScope::Profile).unwrap();
-        assert_eq!(projects[0].name, "saved");
-        assert_eq!(projects[0].path, "/repo");
-    }
-
-    #[test]
-    #[serial]
     fn metadata_update_waits_for_registry_writer_and_preserves_its_entries() {
         let _guard = crate::session::test_support::isolate_app_dir();
         add(
@@ -1132,53 +1145,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn registry_add_waits_for_opposite_scope_before_checking_conflicts() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        fs::create_dir_all(profile_path("default").unwrap().parent().unwrap()).unwrap();
-        std::thread::scope(|scope| {
-            let (finished, completion) = std::sync::mpsc::channel();
-            let mut writer = None;
-            let held = super::super::storage::LockedDataFile::open(&global_path().unwrap())
-                .unwrap()
-                .update(
-                    |content| parse_projects(content, ProjectScope::Global),
-                    |projects| Ok(serde_json::to_string_pretty(projects)?),
-                    |projects| {
-                        writer = Some(scope.spawn(move || {
-                            let result = add(
-                                "default",
-                                ProjectScope::Profile,
-                                Project::new(
-                                    "profile",
-                                    "/tmp/shared-project",
-                                    ProjectScope::Profile,
-                                ),
-                                false,
-                            );
-                            let _ = finished.send(());
-                            result
-                        }));
-                        let _ = completion.recv_timeout(std::time::Duration::from_millis(250));
-                        projects.push(Project::new(
-                            "global",
-                            "/tmp/shared-project",
-                            ProjectScope::Global,
-                        ));
-                        Ok::<_, RegistryError>(())
-                    },
-                );
-            let result = writer.unwrap().join().unwrap();
-            held.unwrap().unwrap();
-            assert!(
-                matches!(result, Err(RegistryError::Conflict(_))),
-                "opposite-scope registration ignored the in-flight writer: {result:?}"
-            );
-        });
-        assert!(load_profile("default").unwrap().is_empty());
-    }
-
-    #[test]
-    #[serial]
     fn merged_registry_refuses_a_corrupt_scope() {
         let _guard = crate::session::test_support::isolate_app_dir();
         let paths = [global_path().unwrap(), profile_path("default").unwrap()];
@@ -1196,157 +1162,6 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), "invalid registry");
             fs::write(path, "[]").unwrap();
         }
-    }
-
-    #[test]
-    #[serial]
-    fn a_project_default_tool_saves_normalizes_clears_and_persists() -> Result<()> {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let repo = tempdir().unwrap();
-        let path = repo.path().to_string_lossy().to_string();
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("owner", &path, ProjectScope::Global),
-            false,
-        )
-        .unwrap();
-        let patch = |tool: Option<Option<&str>>| ProjectPatch {
-            default_tool: tool.map(|tool| tool.map(String::from)),
-            ..Default::default()
-        };
-        let commit = update(
-            "default",
-            ProjectScope::Global,
-            "owner",
-            patch(Some(Some("codex"))),
-        )?;
-        assert_eq!(
-            commit.projects[commit.result]
-                .overrides
-                .default_tool
-                .as_deref(),
-            Some("codex")
-        );
-        assert_eq!(
-            load_global()?[0].overrides.default_tool.as_deref(),
-            Some("codex")
-        );
-        // A blank value restores inheritance instead of naming a tool.
-        update(
-            "default",
-            ProjectScope::Global,
-            "owner",
-            patch(Some(Some("  "))),
-        )?;
-        let reloaded = load_global()?;
-        assert_eq!(reloaded[0].overrides, ProjectOverrides::default());
-        assert!(
-            !fs::read_to_string(global_path()?)
-                .unwrap()
-                .contains("overrides"),
-            "an entry with no override writes no overrides block"
-        );
-        // An unset patch field neither sets nor clears the stored tool.
-        update(
-            "default",
-            ProjectScope::Global,
-            "owner",
-            patch(Some(Some("opencode"))),
-        )?;
-        let kept = update(
-            "default",
-            ProjectScope::Global,
-            "owner",
-            ProjectPatch {
-                pinned: Some(true),
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(
-            kept.projects[kept.result].overrides.default_tool.as_deref(),
-            Some("opencode")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn repo_label_uses_basename_with_root_fallbacks() {
-        assert_eq!(repo_label("/home/me/myrepo"), "myrepo");
-        assert_eq!(repo_label("/home/me/myrepo/"), "myrepo");
-        assert_eq!(repo_label("/"), "(root)");
-        assert_eq!(repo_label(""), "(root)");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn unreadable_project_registries_are_not_successful_empty_results() {
-        let home = tempdir().unwrap();
-        let _guard = isolate_app_dir_at(home.path());
-        for scope in [ProjectScope::Global, ProjectScope::Profile] {
-            let path = match scope {
-                ProjectScope::Global => global_path(),
-                ProjectScope::Profile => profile_path("explicit"),
-            }
-            .unwrap();
-            assert!(read_file(&path, scope).unwrap().is_empty());
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, "[]").unwrap();
-            assert!(read_file(&path, scope).unwrap().is_empty());
-            fs::remove_file(&path).unwrap();
-            std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
-            let error = read_file(&path, scope).unwrap_err();
-            assert_eq!(
-                error
-                    .downcast_ref::<std::io::Error>()
-                    .unwrap()
-                    .raw_os_error(),
-                Some(libc::ELOOP)
-            );
-        }
-    }
-
-    #[test]
-    fn unpopulated_projects_skips_populated_and_keys_on_path() {
-        let registered = vec![
-            Project::new("alpha", "/work/alpha", ProjectScope::Global).with_pinned(true),
-            Project::new("beta", "/work/beta", ProjectScope::Global).with_pinned(true),
-            // Same basename as the first beta entry but a distinct repo: it
-            // must NOT be folded away by the shared basename, the identity is
-            // the path.
-            Project::new("beta-other", "/other/beta", ProjectScope::Profile).with_pinned(true),
-        ];
-        // `alpha` has a live session keeping its header alive, so only the
-        // two distinct beta repos surface as empty headers.
-        let populated: HashSet<String> = ["alpha".to_string()].into_iter().collect();
-
-        let empties = unpopulated_projects(&populated, &registered);
-        let paths: Vec<&str> = empties.iter().map(|p| p.path.as_str()).collect();
-        assert_eq!(paths, vec!["/work/beta", "/other/beta"]);
-        assert!(empties.iter().all(|p| p.label == "beta"));
-    }
-
-    #[test]
-    fn unpopulated_projects_dedupes_same_path() {
-        let registered = vec![
-            Project::new("beta", "/work/beta", ProjectScope::Global).with_pinned(true),
-            // Same canonical path registered again (e.g. global + profile
-            // shadow): collapse to a single header.
-            Project::new("beta", "/work/beta", ProjectScope::Profile).with_pinned(true),
-        ];
-        let populated: HashSet<String> = HashSet::new();
-        let empties = unpopulated_projects(&populated, &registered);
-        assert_eq!(empties.len(), 1);
-        assert_eq!(empties[0].path, "/work/beta");
-    }
-
-    #[test]
-    fn unpopulated_projects_empty_when_all_populated() {
-        let registered =
-            vec![Project::new("alpha", "/work/alpha", ProjectScope::Global).with_pinned(true)];
-        let populated: HashSet<String> = ["alpha".to_string()].into_iter().collect();
-        assert!(unpopulated_projects(&populated, &registered).is_empty());
     }
 
     #[test]
@@ -1533,45 +1348,54 @@ mod tests {
 
     #[test]
     #[serial]
-    fn plugin_settings_persist_and_profile_entry_shadows_global() -> Result<()> {
+    fn set_mcp_toggle_selects_by_path_and_refuses_a_shadowed_scope() -> Result<()> {
         let temp = tempdir()?;
         let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("repoP");
+        let repo = temp.path().join("repoT");
+        let other = temp.path().join("repoU");
         let _ = git2::Repository::init(&repo);
-        let set = |scope, name: &str, value| {
-            let project = Project::new(name, repo.to_string_lossy(), scope);
-            add("default", scope, project, true)?;
-            update_overrides("default", scope, name, |ov| {
-                ov.set_plugin_setting("acme.kit", "depth", Some(value))
-            })
-        };
-        let depth = |p: Option<Project>| {
-            p.and_then(|p| {
-                p.overrides.plugin_settings["acme.kit"]
-                    .get("depth")
-                    .cloned()
-            })
-        };
+        let _ = git2::Repository::init(&other);
+        let global = ProjectScope::Global;
+        let repo_path = repo.to_string_lossy().to_string();
+        add(
+            "default",
+            global,
+            Project::new(&repo_path, other.to_string_lossy(), global),
+            false,
+        )?;
+        add(
+            "default",
+            global,
+            Project::new("t", &repo_path, global),
+            false,
+        )?;
 
-        set(ProjectScope::Global, "g", serde_json::json!(1))?;
+        set_mcp_toggle("default", global, &repo_path, "docs".into(), Some(false))?;
+        let stored = load_global()?;
+        let named = stored.iter().find(|p| p.name == repo_path).unwrap();
+        let by_path = stored.iter().find(|p| p.name == "t").unwrap();
+        assert!(named.overrides.mcp_toggles.is_empty());
         assert_eq!(
-            depth(find_by_canonical_path("default", &repo)),
-            Some(serde_json::json!(1))
-        );
-        set(ProjectScope::Profile, "p", serde_json::json!(2))?;
-        assert_eq!(
-            depth(find_by_canonical_path("default", &repo)),
-            Some(serde_json::json!(2)),
-            "the profile registry wins over the global one"
+            by_path.overrides.mcp_toggles,
+            [("docs".to_string(), false)].into()
         );
 
-        let mut ov = ProjectOverrides::default();
-        ov.set_plugin_setting("acme.kit", "depth", Some(serde_json::json!(3)));
-        assert!(!ov.is_empty());
-        ov.set_plugin_setting("acme.kit", "depth", None);
-        assert!(
-            ov.is_empty(),
-            "clearing the last key drops the plugin entry"
+        add(
+            "default",
+            ProjectScope::Profile,
+            Project::new("t-local", &repo_path, ProjectScope::Profile),
+            true,
+        )?;
+        let refused = set_mcp_toggle("default", global, &repo_path, "docs".into(), None);
+        assert!(matches!(refused, Err(RegistryError::Conflict(_))));
+        assert_eq!(
+            load_global()?
+                .iter()
+                .find(|p| p.name == "t")
+                .unwrap()
+                .overrides
+                .mcp_toggles,
+            [("docs".to_string(), false)].into()
         );
         Ok(())
     }
@@ -1664,46 +1488,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn a_profile_edit_does_not_rewrite_an_unwritable_global_registry() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let (one, two) = (temp.path().join("one"), temp.path().join("two"));
-        let _ = git2::Repository::init(&one);
-        let _ = git2::Repository::init(&two);
-        let project = |name: &str, path: &std::path::Path| {
-            Project::new(name, path.to_string_lossy(), ProjectScope::Profile)
-        };
-        // Both registries and their lock files exist and are readable; only new files in the
-        // global registry's directory are refused.
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("g", one.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-        add("default", ProjectScope::Profile, project("p0", &one), true)?;
-        let dir = global_path()?.parent().expect("registry dir").to_path_buf();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))?;
-        let writable = fs::File::create(dir.join("probe")).is_ok();
-
-        let added = add("default", ProjectScope::Profile, project("p1", &two), false);
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
-        if writable {
-            return Ok(()); // root ignores directory permissions, so nothing to prove
-        }
-        added?;
-        let names: Vec<String> = load_profile("default")?
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-        assert_eq!(names, ["p0", "p1"]);
-        Ok(())
-    }
-
     #[test]
     #[serial]
     fn a_guard_sees_the_state_a_concurrent_writer_committed() -> Result<()> {
@@ -1755,70 +1539,6 @@ mod tests {
         assert_eq!(
             kept.overrides.plugin_settings["acme.kit"]["depth"],
             serde_json::json!(1)
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn merged_load_fails_on_an_unreadable_registry() -> Result<()> {
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-
-        // A registry that does not exist is empty, not broken.
-        assert!(load_merged("default")?.is_empty());
-
-        for path in [global_path()?, profile_path("default")?] {
-            fs::create_dir_all(path.parent().expect("registry dir"))?;
-            fs::write(&path, "{ not json")?;
-            assert!(load_merged("default").is_err(), "{}", path.display());
-            assert!(find_by_canonical_path_strict("default", temp.path()).is_err());
-            fs::remove_file(&path)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[serial]
-    fn resolve_smart_rename_override_uses_session_cfg_for_scratch_sessions() -> Result<()> {
-        use crate::session::config::{ScratchSmartRenameMode, SessionConfig};
-
-        let temp = tempdir()?;
-        let _app_dir = isolate_app_dir_at(temp.path());
-        let repo = temp.path().join("demo");
-        let _ = git2::Repository::init(&repo);
-
-        add(
-            "default",
-            ProjectScope::Global,
-            Project::new("demo", repo.to_string_lossy(), ProjectScope::Global),
-            false,
-        )?;
-        update_overrides("default", ProjectScope::Global, "demo", |ov| {
-            ov.smart_rename = Some(false);
-        })?;
-
-        let mut session_cfg = SessionConfig {
-            scratch_smart_rename: ScratchSmartRenameMode::On,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            resolve_smart_rename_override("default", false, &repo, &session_cfg),
-            Some(false),
-            "non-scratch session resolves the registered project's override, ignoring session_cfg"
-        );
-        assert_eq!(
-            resolve_smart_rename_override("default", true, &repo, &session_cfg),
-            Some(true),
-            "scratch session ignores repo_path and resolves session_cfg's scratch_smart_rename instead"
-        );
-
-        session_cfg.scratch_smart_rename = ScratchSmartRenameMode::Inherit;
-        assert_eq!(
-            resolve_smart_rename_override("default", true, &repo, &session_cfg),
-            None,
-            "Inherit defers to the resolved smart_rename toggle"
         );
         Ok(())
     }

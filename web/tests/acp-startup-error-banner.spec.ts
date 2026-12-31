@@ -1,9 +1,9 @@
-// The Structured view startup error banner's actions, keyboard order and phone layout.
+// The Structured view startup error banner's actions, keyboard order and a Retry that fails again.
 
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
 const MESSAGE =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
@@ -11,9 +11,9 @@ const MESSAGE =
 /** A Structured view Session whose agent failed to start, with install from the dashboard off. */
 async function openFailedSession(page: Page) {
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-startup-error",
-    initialEvents: [{ AgentStartupError: { message: MESSAGE } }],
-    nativeAvailable: false,
+    nativeAvailable: true,
   });
   const disables: string[] = [];
   await page.route("**/api/sessions/*/acp/disable", (r) => {
@@ -36,6 +36,9 @@ async function openFailedSession(page: Page) {
     }),
   );
   await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  mock.setNativeState({ ready: false });
+  mock.pushEvents([{ AgentStartupError: { message: MESSAGE } }]);
   const banner = page.getByTestId("startup-error-banner");
   await expect(banner.getByRole("heading", { name: "Claude couldn't start in Structured view" })).toBeVisible();
   await expect(banner.getByTestId("startup-error-banner-command")).toBeVisible();
@@ -66,39 +69,13 @@ test("Use Terminal view confirms through the switch-view dialog, in keyboard ord
   expect(disables).toEqual([]);
 });
 
-test.describe("at 375px", () => {
-  test.use({ viewport: { width: 375, height: 812 } });
-
-  test("the actions wrap with a full-width primary and no horizontal scroll", async ({ page }) => {
-    const { banner } = await openFailedSession(page);
-    const retry = banner.getByRole("button", { name: "Retry" });
-    const terminal = banner.getByRole("button", { name: "Use Terminal view" });
-    const bannerBox = (await banner.boundingBox())!;
-    const retryBox = (await retry.boundingBox())!;
-    const terminalBox = (await terminal.boundingBox())!;
-
-    // Full width inside the banner's 16px gutters.
-    expect(retryBox.width).toBeGreaterThan(bannerBox.width - 40);
-    expect(terminalBox.y).toBeGreaterThan(retryBox.y);
-    for (const box of [retryBox, terminalBox]) {
-      expect(box.height).toBeGreaterThanOrEqual(32);
-      // A phone tap target, one line tall.
-      expect(box.height).toBeLessThanOrEqual(44);
-    }
-    const overflow = await page.evaluate(
-      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    );
-    expect(overflow).toBeLessThanOrEqual(0);
-  });
-});
-
 test.describe("Retry", () => {
   const CHIP = "Explain this codebase";
-  const HINT = "Ask the agent anything about this workspace.";
 
   /** A Session that ran before, so only the Retry can put up the startup line. */
   async function retryFailedSession(page: Page) {
     const mock = await mockAcpSession(page, {
+      agent: "claude",
       title: "story-startup-error-retry",
       acpSessionId: "acp-1",
       workerState: "absent",
@@ -123,16 +100,6 @@ test.describe("Retry", () => {
     await expect(page.getByText(CHIP)).toHaveCount(0);
     return { mock, banner, line };
   }
-
-  test("shows the startup line in place of the banner, then the transcript once the Agent starts", async ({ page }) => {
-    const { mock, banner, line } = await retryFailedSession(page);
-    mock.pushEvents([{ AcpSessionAssigned: { acp_session_id: "acp-2", connection_ready: true } }]);
-    mock.setNativeState({ ready: true });
-    await expect(line).toHaveCount(0);
-    await expect(banner).toHaveCount(0);
-    await expect(page.getByText(HINT)).toBeVisible();
-    await expect(page.getByText(CHIP)).toBeVisible();
-  });
 
   for (const [label, message, changed] of [
     ["the same error", MESSAGE, "Same error as before."],

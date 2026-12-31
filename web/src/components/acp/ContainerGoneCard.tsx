@@ -1,0 +1,151 @@
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+
+import { fetchAgentInstallInfo } from "../../lib/api";
+import { writeClipboard } from "../../lib/clipboard";
+import { RecreateContainerDialog } from "../sidebar/RecreateContainerDialog";
+import type { RecreateContainer } from "../sidebar/sessionActionTargets";
+import { containerGoneRemedy, REMEDY_LINE } from "./containerGone";
+import { RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
+import { StateCard } from "./StateCard";
+import { BUTTON_INLINE } from "../../lib/surfaces";
+
+export interface NewSessionLike {
+  /** The Project, as the button names it. */
+  project: string;
+  open: () => void;
+}
+
+const NO_INSTALL = { error: null, output: null };
+
+/** The startup error for a sandboxed Session whose container is gone. Retry isn't offered: Recreate is the fix. */
+export function ContainerGoneCard({
+  sessionId,
+  message,
+  canRestart,
+  recreateContainer,
+  newSession,
+  onRecreated,
+  onRestore,
+}: {
+  sessionId: string;
+  message: string;
+  /** False on read-only and CityHall dashboards, which get the owner line instead of actions. */
+  canRestart: boolean;
+  /** Offered when its `block` is null; otherwise the line names what to do instead. */
+  recreateContainer: RecreateContainer;
+  newSession?: NewSessionLike;
+  onRecreated?: () => void;
+  /** Restore the trashed Session; resolves false on failure. */
+  onRestore?: () => Promise<boolean> | void;
+}) {
+  const [name, setName] = useState("The agent");
+  const [recreating, setRecreating] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const remedy = containerGoneRemedy(canRestart, recreateContainer.block);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchAgentInstallInfo(sessionId).then((info) => {
+      if (alive && info?.display_name) setName(info.display_name);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId]);
+
+  // On success the Session leaves the trash and Recreate replaces Restore, so pending resets only on failure.
+  const restore = () => {
+    if (!onRestore) return;
+    setRestoring(true);
+    void Promise.resolve(onRestore()).then(
+      (ok) => {
+        if (ok === false) setRestoring(false);
+      },
+      () => setRestoring(false),
+    );
+  };
+  const actions: RecoveryAction[] = canRestart
+    ? [
+        ...(recreateContainer.block === null
+          ? [{ label: "Recreate container", onClick: () => setRecreating(true), testId: "container-gone-recreate" }]
+          : []),
+        ...(remedy === "restore" && onRestore
+          ? [
+              {
+                label: restoring ? "Restoring…" : "Restore",
+                onClick: restore,
+                disabled: restoring,
+                busy: restoring,
+                testId: "container-gone-restore",
+              },
+            ]
+          : []),
+        ...(newSession
+          ? [
+              {
+                label: `New Session in ${newSession.project}`,
+                onClick: newSession.open,
+                testId: "container-gone-new-session",
+              },
+            ]
+          : []),
+      ]
+    : [];
+  const [primary, ...secondary] = actions;
+
+  return (
+    <StateCard
+      kind="container-gone"
+      tone="error"
+      title={`${name} couldn't start in Structured view`}
+      footer={
+        <>
+          {primary && <RecoveryActionRow primary={primary} secondary={secondary} install={NO_INSTALL} />}
+          <div className="mt-1 border-t border-status-error/30 pt-2">
+            <button
+              type="button"
+              data-testid="container-gone-details"
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen(!detailsOpen)}
+              className={BUTTON_INLINE}
+            >
+              Details
+            </button>
+            {detailsOpen && (
+              <div className="mt-2">
+                <pre className="whitespace-pre-wrap break-all font-mono text-xs md:text-meta text-text-secondary">
+                  {message}
+                </pre>
+                <button
+                  type="button"
+                  onClick={() => void writeClipboard(message).then(setCopied)}
+                  className={`${BUTTON_INLINE} mt-1`}
+                >
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            )}
+          </div>
+          {recreating &&
+            recreateContainer.block === null &&
+            createPortal(
+              <RecreateContainerDialog
+                sessionId={sessionId}
+                sessionTitle={recreateContainer.title}
+                onClose={() => setRecreating(false)}
+                onRecreated={onRecreated}
+              />,
+              document.body,
+            )}
+        </>
+      }
+    >
+      <p role="alert" data-testid="container-gone-line">
+        This Session&apos;s sandbox container is gone.{remedy !== "none" && ` ${REMEDY_LINE[remedy]}`}
+      </p>
+    </StateCard>
+  );
+}

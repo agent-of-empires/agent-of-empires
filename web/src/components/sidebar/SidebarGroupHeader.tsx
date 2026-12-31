@@ -1,25 +1,29 @@
 import { memo, useId, useRef, useState } from "react";
 import { Folder } from "lucide-react";
-import { archivableWorkspaces, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
+import { archivableSessions, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
 import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
 import {
-  attentionBadgeText,
+  errorCountText,
+  needsYouCountText,
   workspaceAttentionCount,
   workspaceErrorCount,
   workspaceWaitingCount,
 } from "../../lib/sidebarSort";
+import { useSidebarCountsShown } from "../../lib/sidebarCounts";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
 import { OFFLINE_TITLE } from "../../lib/connectionState";
 import { ContextMenu, MenuItem, MenuSeparator } from "../ContextMenu";
 import { OwnerAvatar } from "../OwnerAvatar";
 import { Tooltip } from "../Tooltip";
+import { StatusGlyph } from "../StatusGlyph";
 import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { useContextMenu } from "../useContextMenu";
+import { useLongPress } from "./useLongPress";
 import { FoldChevron, PlusIcon } from "../icons";
-import { DISABLED_ICON_BUTTON } from "./styles";
+import { COMPACT_COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
 import { NAV_ITEM, onSidebarArrowKey, refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { DragHandleProps } from "./types";
@@ -40,6 +44,9 @@ interface Props {
   onUnpin?: (group: SidebarGroup) => void;
   /** Opens project settings, registering the repo first if needed; omitted hides it. */
   onEditProject?: (group: SidebarGroup) => void;
+  /** Hides the Group, or unhides it when `hidden`; omitted hides the item. */
+  onToggleHidden?: () => void;
+  hidden?: boolean;
   offline: boolean;
   dragHandle?: DragHandleProps;
   /** Id of the element wrapping this Group's rows, for `aria-controls`. */
@@ -50,17 +57,27 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle, rowsId } = props;
   const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
-  const archivableCount = props.onArchiveAll ? archivableWorkspaces(group).length : 0;
+  const archivableCount = props.onArchiveAll ? archivableSessions(group).length : 0;
   const canPin = !!props.onPin && group.capabilities.create === "repo" && !!group.repoPath && !group.pinned;
   const canUnpin = !!props.onUnpin && group.kind === "repo" && group.pinned;
   const canEditProject =
     !!props.onEditProject &&
     (group.id === SCRATCH_GROUP_ID || (group.capabilities.create === "repo" && !!group.repoPath));
-  const hasMenu = archivableCount > 0 || canPin || canUnpin || canEditProject;
+  const hasMenu = archivableCount > 0 || canPin || canUnpin || canEditProject || !!props.onToggleHidden;
   const rowRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
+  const openedAtRef = useRef(0);
+  const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
+  // iOS Safari fires no contextmenu on a hold, so a hold opens the menu, as on a Session row.
+  const longPress = useLongPress(hasMenu, (x, y) => {
+    openedAtRef.current = Date.now();
+    openMenu({ x, y });
+  });
   const compact = useSidebarCompact();
+  const countsShown = useSidebarCountsShown();
+  const countPill = compact
+    ? COMPACT_COUNT_PILL
+    : "shrink-0 inline-flex items-center gap-1 h-[18px] rounded-full px-1.5 text-[11px] md:text-meta font-medium tabular-nums";
 
   const dotClass = STATUS_DOT_CLASS[group.status === "active" ? "Running" : "Idle"] ?? "bg-status-idle";
   // A straight edge: the header's rounding would curve the bar into a bracket.
@@ -90,9 +107,10 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     0,
   );
   const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
-  // Waiting gets its own amber pill; the red one counts the rest of attention.
   const waitingCount = shown.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
-  const otherAttention = attentionCount - waitingCount;
+  // One count for the rest, in the waiting colour while a Session waits and in unread otherwise.
+  const needsYou = attentionCount - errorCount;
+  const needsYouText = needsYouCountText(needsYou, waitingCount);
 
   return (
     <>
@@ -108,7 +126,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               }
             : undefined
         }
-        className={`group flex items-center gap-2 ${compact ? "px-2" : "px-2.5"} py-1.5 mt-1 rounded-md transition-colors duration-75 text-text-secondary ${rowClass}`}
+        className={`group flex items-center ${compact ? "px-[4px]" : "gap-2 px-2.5"} py-1.5 mt-1 rounded-md transition-colors duration-75 text-text-secondary ${rowClass}`}
         // The whole row activates the drag; `attributes` would add a role and a second tab stop.
         ref={(el) => {
           rowRef.current = el;
@@ -116,10 +134,11 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
         }}
         {...dragHandle?.listeners}
       >
-        {dot}
+        {!compact && dot}
         <button
           ref={buttonRef}
-          onClick={onClick}
+          onClick={() => !longPress.fired.current && onClick()}
+          {...longPress.handlers}
           onKeyDown={(e) => {
             if (hasMenu && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
               e.preventDefault();
@@ -131,11 +150,6 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               );
               return;
             }
-            if (e.key === "Escape" && menu) {
-              e.preventDefault();
-              closeMenu();
-              return;
-            }
             onSidebarArrowKey(e);
           }}
           {...{ [NAV_ITEM]: "" }}
@@ -145,8 +159,9 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           aria-describedby={dotTip ? dotTipId : undefined}
           onFocus={(e) => e.currentTarget.matches(":focus-visible") && setDotTip("focus")}
           onBlur={() => setDotTip(null)}
-          className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500"
+          className={`flex items-center ${compact ? "flex-wrap gap-x-1 gap-y-0.5" : "gap-2"} flex-1 min-w-0 text-left cursor-pointer rounded select-none [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
         >
+          {compact && dot}
           <span className="relative h-4 w-4 shrink-0">
             <span
               data-testid="sidebar-group-icon"
@@ -172,7 +187,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             <Tooltip text={meaningText(MARK_MEANING.pinnedProject)}>
               <span
                 role="img"
-                className="shrink-0 text-[10px] leading-none text-text-dim"
+                className="shrink-0 text-[10px] md:text-meta leading-none text-text-dim"
                 data-testid="sidebar-group-pinned-marker"
                 aria-label="Pinned project"
               >
@@ -184,7 +199,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               <Tooltip text={meaningText(MARK_MEANING.project)}>
                 <span
                   role="img"
-                  className="shrink-0 text-[10px] leading-none text-text-dim"
+                  className="shrink-0 text-[10px] md:text-meta leading-none text-text-dim"
                   data-testid="sidebar-group-project-marker"
                   aria-label="Project"
                 >
@@ -194,46 +209,62 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             )
           )}
           <span
-            className="text-[13px] max-md:text-[15px] font-medium truncate flex-1"
+            className="md:text-body max-md:text-[15px] font-medium truncate flex-1"
             title={group.groupPath ?? group.repoPath}
           >
             {group.displayName}
           </span>
-          {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
-          {(otherAttention > 0 || waitingCount > 0) && (
+          {/* On the rail the counts stack, drop their dots but not the Waiting glyph, and can wrap below the icon and marker as text grows. */}
+          {/* A hidden Group needs you only through its rows' own markers. */}
+          {countsShown && !props.hidden && (errorCount > 0 || needsYou > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
-              {otherAttention > 0 && (
-                <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
+              {errorCount > 0 && (
+                <Tooltip text={errorCountText(errorCount)}>
                   <span
-                    className="shrink-0 min-w-[1.25rem] rounded-full bg-status-error px-1.5 text-[11px] font-semibold leading-[1.25rem] tabular-nums text-white text-center"
-                    data-testid="sidebar-group-attention-badge"
-                    aria-label={`${otherAttention} needing attention`}
+                    className={`${countPill} bg-status-error-count text-status-error-count-text`}
+                    data-testid="sidebar-group-error-badge"
+                    aria-label={errorCountText(errorCount)}
                   >
-                    {otherAttention}
+                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-error" />}
+                    {errorCount}
                   </span>
                 </Tooltip>
               )}
-              {waitingCount > 0 && (
-                <Tooltip text={`${waitingCount} waiting for you`}>
+              {needsYou > 0 && (
+                <Tooltip text={needsYouText}>
                   <span
-                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] tabular-nums text-status-waiting ${
-                      compact
-                        ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
-                        : "inline-flex items-center gap-1 h-[18px] font-medium"
+                    className={`${countPill} ${
+                      waitingCount > 0
+                        ? "bg-status-waiting-count text-status-waiting-count-text"
+                        : "bg-status-unread-count text-status-unread-count-text"
                     }`}
-                    data-testid="sidebar-group-waiting-badge"
+                    data-testid="sidebar-group-needs-you-badge"
                   >
-                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-waiting" />}
-                    <span aria-hidden="true">{waitingCount}</span>
-                    <span className="sr-only">{waitingCount} waiting for you</span>
+                    {waitingCount > 0 ? (
+                      // The Waiting status glyph rows show, so a waiting count differs by more than colour. On the
+                      // rail it keeps its size as text grows, so three digits still fit beside it.
+                      <span
+                        aria-hidden="true"
+                        className={`font-mono leading-none ${compact ? "text-[11px]" : ""}`}
+                        data-testid="sidebar-group-waiting-mark"
+                      >
+                        <StatusGlyph status="Waiting" createdAt={null} />
+                      </span>
+                    ) : (
+                      !compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-unread" />
+                    )}
+                    <span aria-hidden="true" data-count>
+                      {needsYou}
+                    </span>
+                    <span className="sr-only">{needsYouText}</span>
                   </span>
                 </Tooltip>
               )}
             </span>
           )}
-          {!compact && (
+          {!compact && group.collapsed && (
             <span
-              className="shrink-0 text-[12px] max-md:text-[14px] tabular-nums text-text-dim"
+              className="shrink-0 md:text-meta max-md:text-[14px] tabular-nums text-text-dim"
               data-testid="sidebar-group-session-count"
             >
               ({sessionCount})
@@ -259,10 +290,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           menu={menu}
           menuRef={menuRef}
           testId="sidebar-group-context-menu"
-          onClose={() => {
-            closeMenu();
-            buttonRef.current?.focus();
-          }}
+          onClose={closeMenu}
+          returnFocusTo={buttonRef}
         >
           <GroupMenuItems
             {...props}
@@ -272,7 +301,16 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               (() => {
                 const header = buttonRef.current;
                 props.onArchiveAll?.();
-                if (header) refocusNearbyWhenRemoved(header);
+                if (header) refocusNearbyWhenRemoved(header, "sunk");
+              })
+            }
+            // Hide and Unhide move the header between the list and the Hidden section.
+            onToggleHidden={
+              props.onToggleHidden &&
+              (() => {
+                const header = buttonRef.current;
+                props.onToggleHidden?.();
+                if (header) refocusNearbyWhenRemoved(header, "hidden");
               })
             }
             archivableCount={archivableCount}
@@ -297,6 +335,8 @@ function GroupMenuItems({
   onPin,
   onUnpin,
   onEditProject,
+  onToggleHidden,
+  hidden,
   archivableCount,
   canPin,
   canUnpin,
@@ -344,6 +384,11 @@ function GroupMenuItems({
       {archivableCount > 0 && (
         <MenuItem onClick={act(() => onArchiveAll?.())} testId="sidebar-group-context-menu-archive-all">
           {`Archive all (${archivableCount})`}
+        </MenuItem>
+      )}
+      {onToggleHidden && (
+        <MenuItem onClick={act(onToggleHidden)} testId="sidebar-group-context-menu-hide">
+          {hidden ? "Unhide group" : "Hide group"}
         </MenuItem>
       )}
     </>

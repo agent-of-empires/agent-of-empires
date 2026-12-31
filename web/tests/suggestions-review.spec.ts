@@ -1,6 +1,6 @@
 import { test, expect } from "./helpers/mockedTest";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
-import { CLAUDE_AGENT } from "./helpers/wizard";
+import { MOCK_AGENT, showMoreOptions } from "./helpers/wizard";
 
 const item = {
   id: "issue-1",
@@ -58,7 +58,7 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
         initial_prompt: item.draft.prompt,
         source_ref: item.source_ref,
         project: { name: "aoe", path: "/work/aoe" },
-        tool: "claude",
+        tool: "fake-agent",
         yolo: false,
         sandbox: false,
         worktree: false,
@@ -70,7 +70,7 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
   await page.route("**/api/git/is-repo**", (route) => route.fulfill({ json: { is_git_repo: true } }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (route) => route.fulfill({ json: [CLAUDE_AGENT] }),
+    (route) => route.fulfill({ json: [MOCK_AGENT] }),
   );
   await page.goto("/suggestions");
 
@@ -80,9 +80,11 @@ test("Start with changes opens the wizard with the draft prompt and creates noth
 
   await page.getByRole("button", { name: "Start options" }).click();
   await page.getByRole("menuitem", { name: /^Start with changes/ }).click();
-  const prompt = page.getByLabel("Prompt", { exact: true });
+  const prompt = page.getByLabel("First message", { exact: true });
   await expect(prompt).toHaveValue(item.draft.prompt);
   await expect(prompt).not.toHaveValue(/UNTRUSTED/);
+  // A suggestion's title is no reason to unfold the advanced rows.
+  await showMoreOptions(page);
   await expect(page.getByLabel("Title")).toHaveValue(item.draft.title);
   const from = page.getByTestId("wizard-source");
   await expect(from).toContainText("GitHub");
@@ -119,6 +121,30 @@ test("dismissed items move to the dismissed list and can be restored", async ({ 
   await page.getByRole("button", { name: "Restore" }).click();
   await page.getByRole("button", { name: "Dismissed 0" }).click();
   await expect(page.getByText(item.title, { exact: true })).toBeVisible();
+});
+
+test("a refused permanent dismissal gives the keyboard back to its button", async ({ page }) => {
+  await mockTerminalApis(page);
+  await page.route("**/api/sessions", (route) =>
+    route.fulfill({ headers: CURSOR, json: { sessions: [], workspace_ordering: [] } }),
+  );
+  const dismissed = { providers: [provider], items: [{ ...item, dismissed: true }], prefs };
+  await page.route("**/api/suggestions", (route) => route.fulfill({ json: dismissed }));
+  const refusal = Promise.withResolvers<void>();
+  await page.route("**/api/suggestions/dismiss", async (route) => {
+    await refusal.promise;
+    await route.fulfill({ status: 500, json: { message: "nope" } });
+  });
+  await page.goto("/suggestions");
+
+  await page.getByRole("button", { name: "Dismissed 1" }).click();
+  const forever = page.getByRole("button", { name: "Dismiss forever" });
+  await forever.press("Enter");
+  // The browser drops the focus of a button that is disabled.
+  await expect(forever).toBeDisabled();
+  await expect(page.locator("body")).toBeFocused();
+  refusal.resolve();
+  await expect(forever).toBeFocused();
 });
 
 test("a provider error stays visible next to the last items", async ({ page }) => {
@@ -204,7 +230,7 @@ test("Start runs the preset in one click: no wizard, a toast with Open", async (
   await expect(page.getByRole("status").filter({ hasText: `Started \u201c${item.title}\u201d` })).toBeVisible();
   expect(startPosts).toEqual([{ provider_id: "github", id: "issue-1" }]);
   expect(sessionPosts).toEqual([]);
-  await expect(page.getByLabel("Prompt", { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("First message", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page).toHaveURL(/\/session\/started-1$/);
 });
@@ -274,7 +300,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
         initial_prompt: item.draft.prompt,
         source_ref: item.source_ref,
         project: { name: "aoe", path: "/work/aoe" },
-        tool: "claude",
+        tool: "fake-agent",
         yolo: false,
         sandbox: false,
         worktree: false,
@@ -286,7 +312,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
   await page.route("**/api/git/is-repo**", (route) => route.fulfill({ json: { is_git_repo: true } }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (route) => route.fulfill({ json: [CLAUDE_AGENT] }),
+    (route) => route.fulfill({ json: [MOCK_AGENT] }),
   );
   await page.goto("/suggestions");
 
@@ -304,7 +330,7 @@ test("a started suggestion offers Open, and Start another sends no suggestion re
     expect(reachable, `${name} is clipped`).toBe(true);
   }
   await page.getByRole("menuitem", { name: "Start another Session…" }).click();
-  await expect(page.getByLabel("Prompt", { exact: true })).toHaveValue(item.draft.prompt);
+  await expect(page.getByLabel("First message", { exact: true })).toHaveValue(item.draft.prompt);
   const create = page.waitForRequest((r) => r.url().endsWith("/api/sessions") && r.method() === "POST");
   await page.getByRole("button", { name: /Launch/ }).click();
   const body = (await create).postDataJSON();

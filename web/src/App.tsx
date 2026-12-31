@@ -1,5 +1,4 @@
 import {
-  type CSSProperties,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -16,12 +15,14 @@ import {
   Archive,
   ArchiveRestore,
   Copy,
+  ExternalLink,
   FileDiff,
   FolderTree,
   Pin,
   PinOff,
   Puzzle,
   Sparkles,
+  SlidersHorizontal,
   Square,
   SquareTerminal,
   Trash2,
@@ -34,44 +35,74 @@ import {
   rememberFileEditLocation,
 } from "./lib/fileEditGuard";
 import type { NavigateOptions, To } from "react-router-dom";
-import { Navigate, useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useMatch, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
+import { SettingsRedirect } from "./components/settings/SettingsRedirect";
+import { pluginSettingsPath } from "./components/settings/settingsRoutes";
+import { SETTINGS_BACK_EVENT, settingsSubPageOf, type SettingsSubPage } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
+import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
-import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
+import { useNeedsYouCount, usePhoneNeedsYou } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
+import { closeModals, shownModals } from "./hooks/useFocusTrap";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
+import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
+import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
-import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
+import { isDragActive } from "./lib/menuBus";
+import { createToasts, focusNavigation, focusSessionOfUrl, noticedSessions, withFocusMode } from "./lib/focusMode";
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
 import { clearAcpCache } from "./hooks/useAcpSession";
-import { clearDraft } from "./lib/acpDrafts";
+import { clearSessionDraft } from "./lib/acpDrafts";
+import { clearMobileOptionBaseline } from "./components/acp/mobileComposerOptions";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
 import { recreateContainer, sessionActionEligible } from "./components/sidebar/sessionActionTargets";
-import { safeGetItem, safeRemoveItem } from "./lib/safeStorage";
 import { isAutomatedSession } from "./lib/onboarding";
 import { useWorkspaces } from "./hooks/useWorkspaces";
 import { useLastSessionRestore } from "./hooks/useLastSessionRestore";
+import { useSplitPaneSession } from "./lib/splitPaneSession";
 import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
+import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
-import { buildPluginPageActions } from "./lib/pluginPages";
-import { nextAttentionSessionId } from "./lib/sidebarSort";
+import { pluginLinkProps } from "./components/plugin/slotPayload";
+import { recordLinkLabel, sessionRecordLinks } from "./lib/pluginUi";
+import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { useResolvedTheme } from "./hooks/useResolvedTheme";
+import { dispatchThemePickerChanged, useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
+import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
+import {
+  publishSessionSurfaces,
+  sessionSurfaceIdentity,
+  useDeviceSurface,
+  useSurfaceCapabilityReader,
+} from "./hooks/useSessionSurfaces";
+import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
+import {
+  selectionRaisesKeyboard,
+  sessionRuntime,
+  structuredCandidates,
+  surfaceSwitchIsDeviceLocal,
+  switchOffer,
+  unopenedSurface,
+  type Surface,
+  type SurfacePreference,
+} from "./lib/sessionSurface";
+import { preferenceFor, readSurfacePreference } from "./lib/surfacePreference";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -116,11 +147,12 @@ import {
   stopSession,
   startSession,
   acpEnable,
+  fetchSessionSurfaces,
+  type SessionSurfaces,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
   isDebugBuild,
-  markWebTourSeen,
   createProject,
   updateProject,
   projectTarget,
@@ -133,13 +165,14 @@ import {
   trashSession,
   retryTrashSession,
   fetchPlugins,
+  fetchSessions,
 } from "./lib/api";
 import type { DeleteSessionOptions, RuntimeCursor, ServerAbout, SettingsResponse } from "./lib/api";
 import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
 import { autoResumeSettingsHref } from "./lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "./lib/agentModelDefault";
 import { getClientCapabilities } from "./lib/clientCapabilities";
-import { onServerDownChange } from "./lib/connectionState";
+import { onDaemonChanged } from "./lib/connectionState";
 import { createAboutRequests } from "./lib/aboutRequests";
 import { ABOUT_RETRY_DELAYS_MS, fetchAboutOnce, fetchAboutRetrying } from "./lib/serverAbout";
 import { normalizeProjectPathKey } from "./lib/registeredProjects";
@@ -155,33 +188,46 @@ import {
   type PanelDefaults,
 } from "./lib/panelDefaults";
 import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
-import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
+import { latestSession } from "./lib/sidebarSort";
 import { onSettingsChanged } from "./lib/settingsEvents";
+import { parseSidebarCountsShown, SidebarCountsShownContext } from "./lib/sidebarCounts";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
+import { tellAppOfSettings, usePhoneAppLinks, usePhoneAppPageState } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
   OPEN_SESSION_EVENT,
+  currentPath,
   openFocusWindow,
+  reloadDocument,
   replaceDocument,
   requestNavigate,
 } from "./lib/sessionRoute";
-import { dispatchFocusTerminal, requestSessionInputFocus, setPendingTerminalFocus } from "./lib/terminalFocus";
+import {
+  dispatchFocusTerminal,
+  focusSidebarFallback,
+  requestSessionInputFocus,
+  setPendingTerminalFocus,
+} from "./lib/terminalFocus";
+import { cycleModeItem } from "./lib/cycleMode";
+import { useCycleModeTap } from "./hooks/useCycleModeTap";
 import {
   bindHiddenInput,
   clearMobileKeyboardProxyInput,
   deliverMobileKeyboardProxyInput,
 } from "./lib/mobileKeyboardProxy";
 import { hydrateWebUiStateFromServer, initWebUiSync } from "./lib/webUiSync";
+import { ServerSwitcher } from "./components/ServerSwitcher";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { SnoozeModal } from "./components/sidebar/SnoozeModal";
 import { DeleteSessionDialog } from "./components/DeleteSessionDialog";
 import { StopSessionDialog } from "./components/StopSessionDialog";
 import { SwitchViewDialog } from "./components/SwitchViewDialog";
 import { AppShellSkeleton, MainPaneSkeleton } from "./components/AppShellSkeleton";
+import { openOnceListed, useCreatingSession } from "./lib/creatingSessions";
 import { TrashReadFailed } from "./components/TrashReadFailed";
 import { ContentSplit } from "./components/ContentSplit";
 import { StructuredSessionStack } from "./components/StructuredSessionStack";
@@ -224,10 +270,6 @@ const SessionWizard = withOpener(
     ),
   ),
 );
-const SetupWizardPage = lazyView(
-  () => import("./components/setup/SetupWizardPage").then((m) => m.SetupWizardPage),
-  <LazyFallback label="Loading setup…" />,
-);
 const PluginPageView = lazyView(
   () => import("./components/plugin/PluginPageView").then((m) => m.PluginPageView),
   <LazyFallback label="Loading page…" />,
@@ -244,6 +286,30 @@ const HelpOverlay = withOpener(
         id="help-loading"
         title="Help"
         noun="help overlay"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+  ),
+);
+const AddDeviceDialog = withOpener(
+  lazyView(
+    () => import("./components/AddDeviceDialog").then((m) => m.AddDeviceDialog),
+    (p) => (
+      <DialogLoading
+        id="add-device-loading"
+        title="Add a device"
+        noun="add device dialog"
+        onClose={p.onClose}
+        opener={p.opener ?? null}
+      />
+    ),
+    (p) => (
+      <DialogLoading
+        failed
+        id="add-device-loading"
+        title="Add a device"
+        noun="add device dialog"
         onClose={p.onClose}
         opener={p.opener ?? null}
       />
@@ -275,7 +341,13 @@ const AboutModal = withOpener(
   ),
 );
 const SettingsView = lazyView(
-  () => import("./components/SettingsView").then((m) => m.SettingsView),
+  () =>
+    import("./components/SettingsView")
+      .then((m) => m.SettingsView)
+      .catch((error: unknown) => {
+        tellAppOfSettings({ failed: true });
+        throw error;
+      }),
   <LazyFallback label="Loading settings…" />,
 );
 const loadSendCommentsDialog = () => import("./components/diff/comments/SendCommentsDialog");
@@ -302,28 +374,34 @@ import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
-import { appMenuItems } from "./lib/appMenu";
+import { appMenuItems, OPEN_ADD_DEVICE_EVENT } from "./lib/appMenu";
+import { scannedDeviceCode } from "./lib/deviceCode";
+import { onServersSaved, parseServers, type ServerList } from "./lib/servers";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
-import { TOUR_ANCHORS, findTourAnchor } from "./lib/tourSteps";
-import { SidebarLegend } from "./components/sidebar/SidebarLegend";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
 import { DiffScopeContext, loadDiffScope, saveDiffScope, type DiffScope, type DiffScopeState } from "./lib/diffScope";
 import { PairedShellPane, ShellModeToggle } from "./components/PairedTerminal";
 import { TerminalSwitcherButton, TerminalSwitcherOverlay } from "./components/TerminalSwitcher";
 import {
   effectiveShellMode,
+  HOME_TERMINAL,
   liveShellIndices,
   pairedShellGroups,
   shellLabel,
   type PairedShell,
+  type ShellOwner,
 } from "./lib/pairedShells";
 import { usePairedShellModes } from "./hooks/usePairedShellModes";
+import { PAGE_PANEL_ATTR, useHomeTerminal } from "./hooks/useHomeTerminal";
+import { HomeTerminalPage } from "./components/HomeTerminalPage";
 import { useOpenPairedTerminal, usePairedTerminalReveal } from "./hooks/usePairedTerminalReveal";
 import {
   BUILTIN_PANES,
   emptyPanelPane,
+  HOME_OWNER,
   parseTerminalTabId,
   TERMINAL_DOCK,
+  terminalTabId,
   type DockLocation,
   type TerminalRef,
 } from "./lib/panes";
@@ -331,33 +409,32 @@ import { MobileRightPanelPicker } from "./components/MobileRightPanelPicker";
 import { MobileMainPane } from "./components/MobileMainPane";
 import { ProjectFormModal } from "./components/ProjectFormModal";
 import { ScratchOverridesModal } from "./components/ScratchOverridesModal";
-import { useTour } from "./hooks/useTour";
-import { useSetupStatus } from "./hooks/useSetupStatus";
-import { bannerSteps, shouldRedirectToSetup } from "./lib/setup";
-import { SetupBanner } from "./components/setup/SetupBanner";
-import type { TourScope } from "./lib/tourSteps";
+import { useFirstSessionOpen, useSetupStatus } from "./hooks/useSetupStatus";
+import { shouldOpenFirstSession } from "./lib/setup";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
-import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
+import type { NewSessionLike } from "./components/acp/ContainerGoneCard";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
+import { ClockStrip } from "./components/ClockStrip";
+import { clearErrors } from "./lib/errorLog";
+import { DeviceSignIn } from "./components/DeviceSignIn";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
-import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
+import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, noteSignIn, resetTokenExpired } from "./lib/fetchInterceptor";
 import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
 import { useConversationSearch } from "./hooks/useConversationSearch";
+import { usePluginSearch } from "./hooks/usePluginSearch";
 import { BannerStack } from "./components/BannerStack";
+import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 
-// Pre-#1832 per-browser tour-seen flag. Read once on load to migrate users who
-// already dismissed the tour to the backend; no longer written.
-const LEGACY_TOUR_SEEN_KEY = "aoe-tour-seen";
-
 export default function App() {
   useMobileViewportLock();
+  useAppFont();
   // Apply the user-selected theme as CSS custom properties on the root
   // element. Runs once on mount + on settings-driven theme changes.
   // The pre-React /theme-bootstrap.js (referenced from index.html)
@@ -367,11 +444,17 @@ export default function App() {
   const [loginRequired, setLoginRequired] = useState<boolean | null>(null);
   const [loginAuthenticated, setLoginAuthenticated] = useState(true);
   const [tokenExpired, setTokenExpired] = useState(false);
+  /** Signing in with a one-time code; a null `code` asks for one. */
+  const [deviceSignIn, setDeviceSignIn] = useState<{ code: string | null } | null>(
+    scannedDeviceCode ? { code: scannedDeviceCode } : null,
+  );
   const [idleDecayWindowMs, setIdleDecayWindowMs] = useState(IDLE_DECAY_WINDOW_MS);
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
   const [systemHealthEnabled, setSystemHealthEnabled] = useState(false);
   const [panelDefaults, setPanelDefaults] = useState<PanelDefaults>(LOADING_PANELS);
+  const [sidebarCountsShown, setSidebarCountsShown] = useState(true);
+  const [servers, setServers] = useState<ServerList>({ ownName: "", others: [] });
   const [mobileKeyBar, setMobileKeyBar] = useState<MobileKeyBar>(() => parseMobileKeyBar(null));
 
   const applyAppSettings = useCallback((settings: SettingsResponse | null | undefined) => {
@@ -380,6 +463,8 @@ export default function App() {
     setSessionRowTagMode(parseSessionRowTagMode(settings));
     setSystemHealthEnabled(parseSystemHealthEnabled(settings));
     setPanelDefaults(parsePanelDefaults(settings));
+    setSidebarCountsShown(parseSidebarCountsShown(settings));
+    setServers(parseServers(settings));
     setMobileKeyBar(parseMobileKeyBar(settings));
   }, []);
 
@@ -393,10 +478,13 @@ export default function App() {
   }, [applyAppSettings]);
 
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
+  useEffect(() => onServersSaved((others) => setServers((now) => ({ ...now, others }))), []);
 
   useEffect(() => {
     const onTokenExpired = () => setTokenExpired(true);
     window.addEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
+    // Re-arm a 401 handled before this listener attached, so boot or resume cannot swallow it.
+    resetTokenExpired();
     return () => window.removeEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
   }, []);
 
@@ -426,41 +514,68 @@ export default function App() {
     });
   }, [refreshAppSettings]);
 
+  const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
+  usePhoneAppPageState(!!signedOut);
+  // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
+  // only when the Daemon said so, not after a failed request.
+  if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
+
+  // The Daemon refuses both before a sign-in.
+  const readSettingsAndTheme = () => {
+    void refreshAppSettings();
+    dispatchThemePickerChanged();
+  };
+
   const handleTokenSuccess = () => {
+    clearErrors();
     setTokenExpired(false);
     // Re-check login status now that token auth works
     loginStatus().then(({ required, authenticated }) => {
       setLoginRequired(required);
       setLoginAuthenticated(authenticated);
-      if (!required || authenticated) {
-        void refreshAppSettings();
-      }
+      if (!required || authenticated) readSettingsAndTheme();
     });
   };
 
   const handleLoginSuccess = () => {
+    // A request still under way at sign-out, or an expired login, can have left errors of whoever was here before.
+    clearErrors();
     setLoginAuthenticated(true);
-    // First point at which settings are readable on a login-walled server.
-    void refreshAppSettings();
-    // Reset dedup flags so a future session expiry can re-fire the event.
-    resetTokenExpired();
+    // Before the first read of the new login, so that its own rejection counts.
+    noteSignIn();
+    readSettingsAndTheme();
+  };
+
+  const handleDeviceSignIn = () => {
+    setDeviceSignIn(null);
+    // The new login needs no token.
+    setTokenExpired(false);
+    setLoginRequired(true);
+    handleLoginSuccess();
   };
 
   const handleLogout = async () => {
     await logout();
     clearAcpCache();
+    clearErrors();
     setLoginAuthenticated(false);
   };
 
   // Only hydrate once the user is past every auth gate, so the request runs as
   // the authenticated user (and never against the login/token screens).
   // Token auth is the first factor; show token entry before anything else
+  if (signedOut && deviceSignIn) {
+    return (
+      <DeviceSignIn code={deviceSignIn.code} onSuccess={handleDeviceSignIn} onCancel={() => setDeviceSignIn(null)} />
+    );
+  }
+
   if (tokenExpired) {
-    return <TokenEntryPage onSuccess={handleTokenSuccess} />;
+    return <TokenEntryPage onSuccess={handleTokenSuccess} onCode={(code) => setDeviceSignIn({ code })} />;
   }
 
   if (loginRequired && !loginAuthenticated) {
-    return <LoginPage onSuccess={handleLoginSuccess} />;
+    return <LoginPage onSuccess={handleLoginSuccess} onUseCode={() => setDeviceSignIn({ code: null })} />;
   }
 
   if (loginRequired === null) {
@@ -480,7 +595,14 @@ export default function App() {
                   the plugin UI snapshot (usePluginPanes), so the provider can't live
                   inside its own return. */}
                 <PluginUiProvider>
-                  <AppContent loginRequired={loginRequired} onLogout={handleLogout} resolvedTheme={resolvedTheme} />
+                  <SidebarCountsShownContext.Provider value={sidebarCountsShown}>
+                    <AppContent
+                      loginRequired={loginRequired}
+                      onLogout={handleLogout}
+                      resolvedTheme={resolvedTheme}
+                      servers={servers}
+                    />
+                  </SidebarCountsShownContext.Provider>
                 </PluginUiProvider>
                 <ElevationPrompt />
               </MobileKeyBarContext.Provider>
@@ -508,6 +630,9 @@ function isInsideEditable(target: EventTarget | null): boolean {
   return false;
 }
 
+const SWITCH_VIEW_SURFACES_DEADLINE_MS = 5_000;
+const SWITCH_VIEW_SURFACES_RETRIES = 2;
+
 const noop = (): void => {};
 
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
@@ -528,10 +653,12 @@ function AppContent({
   loginRequired,
   onLogout,
   resolvedTheme,
+  servers,
 }: {
   loginRequired: boolean;
   onLogout: () => void;
   resolvedTheme: ResolvedTheme | null;
+  servers: ServerList;
 }) {
   // Wire the localStorage write chokepoint and pull the server-side UI-state
   // blob into localStorage. AppContent only mounts past auth, so this runs as
@@ -546,6 +673,7 @@ function AppContent({
   }, []);
 
   const location = useLocation();
+  const navigationType = useNavigationType();
   const rawNavigate = useNavigate();
   const navigate = useCallback(
     (to: To | number, options?: NavigateOptions) => {
@@ -561,16 +689,20 @@ function AppContent({
   const sessionMatch = useMatch("/session/:sessionId");
   const settingsRootMatch = useMatch("/settings");
   const settingsTabMatch = useMatch("/settings/:tab");
+  const settingsPluginMatch = useMatch("/settings/plugins/:pluginId");
   const profilesMatch = useMatch("/profiles");
   const pluginPageMatch = useMatch("/plugins/:pluginId/:pageId");
-  const setupMatch = useMatch("/setup");
   // A focus-mode window shows one session only: no sidebar, no switching, and notifications for that session alone.
   const { focusSessionId, enterFocusMode, exitFocusMode } = useFocusMode(sessionMatch?.params.sessionId ?? null);
   const focusMode = focusSessionId !== null;
   useDashboardPresence(focusSessionId);
   const suggestionsMatch = useMatch("/suggestions");
-  // A plugin page's split pane shows `?session=` as the routed session, docks and all.
-  const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? searchParams.get("session") : null);
+  const terminalMatch = useMatch("/terminal");
+  // A plugin page's split pane shows its session, docks and all, as the routed one; `?session=` alone does not.
+  const splitPaneSessionId = useSplitPaneSession();
+  const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? splitPaneSessionId : null);
+  // Subscribed, so a create that ends before the list has its row re-renders the main pane.
+  const activeCreating = useCreatingSession(activeSessionId ?? "");
   const selectPluginPageSession = useCallback(
     (id: string | null) => {
       if (!confirmFileEditNavigation()) return;
@@ -594,10 +726,9 @@ function AppContent({
     if (onPluginPage) selectPluginPageSession(null);
     else navigate("/");
   }, [focusMode, onPluginPage, selectPluginPageSession, navigate]);
-  const showSettings = settingsRootMatch !== null || settingsTabMatch !== null;
-  // Settings and plugin pages take the full width, sidebar and session panels hidden.
-  const fullPageView = showSettings || pluginPageMatch !== null || suggestionsMatch !== null;
-  const settingsTab = settingsTabMatch?.params.tab ?? null;
+  const showSettings = settingsRootMatch !== null || settingsTabMatch !== null || settingsPluginMatch !== null;
+  const settingsPlugin = settingsPluginMatch?.params.pluginId ?? null;
+  const settingsTab = settingsPlugin !== null ? "plugins" : (settingsTabMatch?.params.tab ?? null);
 
   const {
     sessions,
@@ -606,6 +737,7 @@ function AppContent({
     sidebarView,
     polledSidebarView,
     groupOrder,
+    hiddenGroups,
     moveGroup,
     changeOrdering,
     orderingSaving,
@@ -614,6 +746,7 @@ function AppContent({
     error,
     loaded: sessionsLoaded,
     trashedCount,
+    incomplete: sessionsIncomplete,
     trashLoaded,
     trashError,
     loadTrash,
@@ -626,8 +759,10 @@ function AppContent({
     recoveryCurrentIds,
     runtimeEpoch,
     refresh: refreshSessions,
+    retry: retrySessions,
     applyPushedStatus,
   } = useSessions();
+  const aboutWatch = useAboutWatch();
   const workspaces = useWorkspaces(sessions);
   // Creates whose outcome the wizard never learned keep reconciling here, past its unmount. A focus window cannot
   // create sessions, so any it reconciles were started elsewhere and stay quiet there.
@@ -670,37 +805,67 @@ function AppContent({
   // A failed Trash read leaves the opened session unread: not settled, and not gone either.
   const openedSessionUnread = !openedSessionSettled && trashError;
 
+  useSendFailures(sessions, activeSessionId);
+
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
-  const needsYouCount = useNeedsYouCount(windowSessions);
+  const needsYouCount = useNeedsYouCount(windowSessions, focusSessionId !== null);
+  const phoneNeedsYou = usePhoneNeedsYou(windowSessions);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
-    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
       cancelCue(id);
-      applyPushedStatus(id, status, cursor);
+      applyPushedStatus(id, status, cursor, lastIdleAt);
     },
     [cancelCue, applyPushedStatus],
   );
   const statusStream = useSessionStatusStream({ onStatus: onPushedStatus, onSoundDue, onResync: refreshSessions });
   const liveUpdates = useLiveUpdatesStatus(statusStream.outage);
+  const retryConnection = useConnectionRetry(statusStream.reconnect, retrySessions);
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
-  // Remember the active session and restore it on a PWA relaunch (#2103). A focus window is not the main window.
+  const pluginPages = usePluginPages();
+  // Remember the open session or plugin page and restore it on a PWA relaunch (#2103). A focus window is not the main
+  // window.
   useLastSessionRestore({
     activeSessionId: focusMode ? null : activeSessionId,
+    activePluginPagePath:
+      pluginPageMatch && !focusMode
+        ? pluginPagePath({
+            plugin_id: pluginPageMatch.params.pluginId ?? "",
+            id: pluginPageMatch.params.pageId ?? "",
+          })
+        : null,
     sessions,
     sessionsLoaded,
     trashedCount,
     trashLoaded,
     loadTrash,
+    pluginPages,
   });
 
-  useOrphanSweep(sessions, sessionsLoaded, error, trashedCount);
+  useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
-  const pluginPages = usePluginPages();
-  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages ?? []), [pluginPages]);
+  const readSurfaceCapability = useSurfaceCapabilityReader();
+  const openPluginPage = pluginPageMatch
+    ? pluginPages?.find(
+        (p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId,
+      )
+    : undefined;
+  // Until the first ui-state snapshot, a plugin route keeps a neutral header on a wide screen and a phone.
+  // A failed or stalled poll leaves pages null, so there is still no Back, no raw id, and no sidebar.
+  const pluginPagesPending = pluginPageMatch !== null && pluginPages == null;
+  // Absent placement is a header page once the list has loaded.
+  const sidebarPluginPage = openPluginPage?.placement === "sidebar";
+  // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
+  const fullPageView =
+    showSettings ||
+    (pluginPageMatch !== null && !sidebarPluginPage) ||
+    suggestionsMatch !== null ||
+    terminalMatch !== null;
+  const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
       id: "page:suggestions",
@@ -777,6 +942,8 @@ function AppContent({
   // which this browser then keeps; dock sizes are per browser (Dock/BottomDock).
   // Null until the active Session's row loads, so Diff is never seeded from a guess.
   const activeRow = sessions.find((s) => s.id === activeSessionId);
+  const missingCreating = !activeRow && !!activeSessionId && !!activeCreating;
+  const readMissingCreating = useLatestReader(missingCreating);
   const activeOutsideRepository = activeRow ? Boolean(activeRow.outside_repository) : null;
   const pluginPanes = usePluginPanes(activeSessionId);
   const pluginPaneById = useMemo(() => {
@@ -792,15 +959,19 @@ function AppContent({
   // Host or Container per shell, so choosing one never switches another shell.
   const { modeFor: shellModeFor, setMode: setShellMode } = usePairedShellModes();
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const homeTerminalOffered = caps.canUseTerminal && !caps.readOnly;
+  const shellOwner = (id: string | undefined): ShellOwner | null =>
+    id === HOME_OWNER ? HOME_TERMINAL : (sessionById.get(id ?? "") ?? null);
   // A persisted tab is visible only if its backing pane currently exists: diff
   // always does; a terminal while its Session is listed; a plugin tab while its plugin is loaded.
   const tabAvailable = useCallback(
     (id: string) => {
       if (id.startsWith("plugin:")) return pluginPaneById.has(id);
       const shell = parseTerminalTabId(id);
+      if (shell?.sessionId === HOME_OWNER) return homeTerminalOffered;
       return !shell || sessionById.has(shell.sessionId);
     },
-    [pluginPaneById, sessionById],
+    [pluginPaneById, sessionById, homeTerminalOffered],
   );
   const {
     layout: paneLayout,
@@ -813,7 +984,14 @@ function AppContent({
     toggleKind,
     togglePlugin,
     setDockCollapsed,
-  } = usePaneLayout(activeSessionId, activeOutsideRepository, panelDefaults, autoPlugins, tabAvailable);
+  } = usePaneLayout(
+    // With no row there is no dock to render or mutate. Its saved layout resumes once listed.
+    missingCreating ? null : activeSessionId,
+    activeOutsideRepository,
+    panelDefaults,
+    autoPlugins,
+    tabAvailable,
+  );
 
   // One-shot lookup from plugin id to its manifest identity (icon name +
   // icon_asset URL), so a pane gets a real identity glyph, up to the plugin's
@@ -847,11 +1025,17 @@ function AppContent({
         return { title: plugin.title, icon, iconAssetUrl: identity?.iconAssetUrl };
       }
       const shell = parseTerminalTabId(id);
+      if (shell?.sessionId === HOME_OWNER) {
+        const titleSuffix = shell.index === 0 ? "" : ` · ${shell.index + 1}`;
+        return { title: `${HOME_TERMINAL.title}${titleSuffix}`, titleSuffix, icon: SquareTerminal };
+      }
       if (shell) {
         const term = BUILTIN_PANES.find((p) => p.id === "terminal")!;
         const session = sessionById.get(shell.sessionId);
+        const titleSuffix = ` · ${shell.index + 1}`;
         return {
-          title: `${session?.title ?? term.title} · ${shell.index + 1}`,
+          title: `${session?.title ?? term.title}${titleSuffix}`,
+          titleSuffix,
           icon: term.icon,
           badge: session?.is_sandboxed
             ? shellModeFor(shell.sessionId, shell.index) === "container"
@@ -918,6 +1102,19 @@ function AppContent({
     },
     [paneLayout, activateTab, toggleKind, focusAgent],
   );
+  // Layout topology is width-driven so it stays aligned with the `md:`
+  // Tailwind classes the rest of the layout uses. At md and up the
+  // side-by-side ContentSplit renders; below md a single full-viewport
+  // pane shows one of agent / diff / paired, chosen via the picker (#1452).
+  const isMdUp = useIsWideViewport();
+  const singlePane = !isMdUp;
+  const homeTerminal = useHomeTerminal({
+    enabled: homeTerminalOffered,
+    onPage: isMdUp && !activeSessionId && terminalMatch === null,
+    listed: sessionsLoaded && !error && !sessionsIncomplete,
+    sessions: sessionById,
+    observedById,
+  });
   const closePaneAny = useCallback(
     (id: string) => {
       // Closing an extra terminal tab kills its tmux shell so it does not leak;
@@ -952,14 +1149,10 @@ function AppContent({
     },
     [paneLayout, placeTab, tabAvailable],
   );
-  // Layout topology is width-driven so it stays aligned with the `md:`
-  // Tailwind classes the rest of the layout uses. At md and up the
-  // side-by-side ContentSplit renders; below md a single full-viewport
-  // pane shows one of agent / diff / paired, chosen via the picker (#1452).
-  const isMdUp = useIsWideViewport();
-  const singlePane = !isMdUp;
-  // Between md and the inline threshold the right dock overlays the main area as a sheet.
-  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true);
+  // Between md and the inline threshold the right dock overlays the main area as a sheet, and in a wider window
+  // where a sidebar or a plugin page's split leaves the main area too narrow for both.
+  const [mainCramped, setMainCramped] = useState(false);
+  const rightDockSheet = useMediaQuery(SHEET_MEDIA_QUERY, true) || (isMdUp && mainCramped);
   const rightSheetOpen = rightDockSheet && !rightDockCollapsed;
   // Not persisted: a reload shows the agent again.
   const [rightMaximized, setRightMaximized] = useState(false);
@@ -979,14 +1172,11 @@ function AppContent({
   // Pending `requestAnimationFrame` id for the tips auto-pop, cancelled only on
   // unmount so a dep-change re-render cannot orphan a committed open.
   const tipsAutoPopFrameRef = useRef<number | null>(null);
-  // Whether the tour was already seen when this page loaded (set in the settings
-  // fetch below). Auto-pop keys off this, not the live tourSeen, so finishing
-  // the tour this session does not then pop tips on top of the first-run flow.
-  const tourSeenAtLoadRef = useRef<boolean | null>(null);
   // All tips orchestration (open state, mark-seen, the show toggle, the auto-pop
   // decision) lives in the hook / lib so it stays out of this component and is
   // unit-tested directly.
   const tips = useTips();
+  const { close: closeTips } = tips;
   const [showPalette, setShowPalette] = useState(false);
   // Warm the palette chunk 2 s after mount so the first shortcut press opens it at once.
   useEffect(() => {
@@ -1001,7 +1191,58 @@ function AppContent({
   // drives the shared SnoozeModal. Null when no snooze is in flight.
   const [snoozeTargetId, setSnoozeTargetId] = useState<string | null>(null);
   const [showAbout, setShowAbout] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768);
+  const [showAddDevice, setShowAddDevice] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(isMdUp);
+  // Turned upright, a phone starts with its drawer closed; turned back, the sidebar is as it was left when wide.
+  const [sidebarLayout, setSidebarLayout] = useState<{ isMdUp: boolean; wideOpen?: boolean }>({ isMdUp });
+  if (sidebarLayout.isMdUp !== isMdUp) {
+    setSidebarLayout({ isMdUp, wideOpen: isMdUp ? sidebarLayout.wideOpen : sidebarOpen });
+    setSidebarOpen(isMdUp ? (sidebarLayout.wideOpen ?? sidebarOpen) : false);
+  }
+  const lastSidebarFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const remember = (event: FocusEvent) => {
+      const target = event.target;
+      lastSidebarFocus.current =
+        target instanceof HTMLElement &&
+        target.closest(
+          '[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"], [data-palette-trigger]',
+        )
+          ? target
+          : null;
+    };
+    const forgetVisible = (event: FocusEvent) => {
+      const target = lastSidebarFocus.current;
+      // Hiding a focused control can blur it without a replacement. Keep that
+      // record, but forget an ordinary blur while it was still visible.
+      if (
+        target !== null &&
+        target === event.target &&
+        !event.relatedTarget &&
+        target.getClientRects().length > 0 &&
+        getComputedStyle(target).visibility !== "hidden"
+      )
+        lastSidebarFocus.current = null;
+    };
+    document.addEventListener("focusin", remember);
+    document.addEventListener("focusout", forgetVisible);
+    return () => {
+      document.removeEventListener("focusin", remember);
+      document.removeEventListener("focusout", forgetVisible);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const target = lastSidebarFocus.current;
+    if (!target || (sidebarOpen && target.getClientRects().length && getComputedStyle(target).visibility !== "hidden"))
+      return;
+    if (document.activeElement !== target && document.activeElement !== document.body) return;
+    // A Plugin page's own handoff or a newly opened dialog wins.
+    const toggle = [...document.querySelectorAll<HTMLButtonElement>("[data-sidebar-toggle]")].find(
+      (button) => !button.hidden && button.getClientRects().length > 0,
+    );
+    if (toggle) focusSidebarFallback(toggle);
+  }, [sidebarOpen, isMdUp]);
+
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
   const [keyboardProxy, setKeyboardProxy] = useState<HTMLTextAreaElement | null>(null);
   const setKeyboardProxyRef = useCallback((element: HTMLTextAreaElement | null) => {
@@ -1014,20 +1255,75 @@ function AppContent({
     return workspaces.find((w) => w.sessions.some((s) => s.id === activeSessionId));
   }, [workspaces, activeSessionId]);
   const activeSession = activeWorkspace?.sessions.find((s) => s.id === activeSessionId);
+  // Read when a create that outlived the wizard finishes.
+  const activeSessionIdRef = useLatestRef(activeSessionId);
+  const readSessions = useLatestReader(sessions);
   const focusSession = useFocusSession(focusSessionId, activeSession, openedSessionSettled);
   const view = activeSession?.view;
+  // What this browser draws for the Session, which is not the runtime: a pane runtime serves a
+  // terminal and, where its plugin feeds one, a structured surface.
+  const deviceSurface = useDeviceSurface(activeSession ?? null);
+  const setSurfacePreference = deviceSurface.setPreference;
+  // Until a create has a list row, keep the surface the device is already drawing.
+  const [lastSurface, setLastSurface] = useState<Surface>(deviceSurface.surface);
+  if (!missingCreating && lastSurface !== deviceSurface.surface) setLastSurface(deviceSurface.surface);
+  const surface = missingCreating ? lastSurface : deviceSurface.surface;
+  const { canChoose: canChooseSurface, choose: chooseSurface } = deviceSurface;
+  const { begin: beginSwitchView, supersede: supersedeSwitchView, isCurrent: isCurrentSwitchView } = useSwitchViewSeq();
+  // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
+  // drawn as cards, so another Session becoming active does not unmount their feeds.
+  const structuredSessions = useMemo(
+    () => structuredCandidates(sessions, deviceSurface.cardSessions),
+    [sessions, deviceSurface.cardSessions],
+  );
+  // Offered only where the runtime serves both, so the choice has something to change.
+  const surfaceChoice = useMemo(
+    () =>
+      canChooseSurface
+        ? {
+            surface,
+            choose: (next: Surface) => {
+              supersedeSwitchView();
+              chooseSurface(next);
+            },
+          }
+        : null,
+    [canChooseSurface, chooseSurface, surface, supersedeSwitchView],
+  );
+  // The surface this device draws for a Session: the resolved one for the open Session, whose
+  // document this dashboard reads, and for one it has not opened the surface it will actually
+  // draw. The preference cannot stand in for the document here: a pane draws cards only where
+  // its plugin feeds them, so a tap that predicted cards for one has already spent the gesture
+  // that raises a phone's keyboard on a terminal it then draws.
+  const drawnSurface = useCallback(
+    (session: SessionResponse | undefined): Surface =>
+      session && session.id === activeSessionId
+        ? surface
+        : session
+          ? unopenedSurface(session, deviceSurface.predictedCards)
+          : "terminal",
+    [activeSessionId, surface, deviceSurface.predictedCards],
+  );
+  // Whether this device draws that Session as cards, which its own runtime does not decide.
+  const drawsCards = useCallback(
+    (session: SessionResponse | undefined) => !!session && drawnSurface(session) === "structured",
+    [drawnSurface],
+  );
   // The panes beside the agent: the right dock's review panes in its tab order, then plugin panes. The mobile
   // picker lists the same ones, so its views can't drift from desktop's capability and session gating.
   const dockPaneIds = useMemo(
-    () => [
-      // CityHall client mode hides the code-inspection panes (diff, files), the terminal and plugin panes, so
-      // only the composer and structured view remain. See #7.
-      ...(caps.canUseDiff ? ["diff", "files"] : []),
-      // Only structured-view (ACP) sessions launch sub-agents.
-      ...(view === "structured" ? ["agents"] : []),
-      ...(caps.cityhall ? [] : pluginPanes.map((p) => p.id)),
-    ],
-    [caps.canUseDiff, caps.cityhall, view, pluginPanes],
+    () =>
+      missingCreating
+        ? []
+        : [
+            // CityHall client mode hides the code-inspection panes (diff, files), the terminal and plugin panes, so
+            // only the composer and structured view remain. See #7.
+            ...(caps.canUseDiff ? ["diff", "files"] : []),
+            // Only structured-view (ACP) sessions launch sub-agents.
+            ...(view === "structured" ? ["agents"] : []),
+            ...(caps.cityhall ? [] : pluginPanes.map((p) => p.id)),
+          ],
+    [missingCreating, caps.canUseDiff, caps.cityhall, view, pluginPanes],
   );
   // On desktop the header toggles the terminal and the review panel; the panel's menu opens each of its panes,
   // so plugin panes add a menu entry rather than header width.
@@ -1046,7 +1342,8 @@ function AppContent({
 
   // Fetch the diff when the panel is actually showing: on desktop when the
   // split is expanded, on mobile when the diff view is the active pane.
-  const diffPanelActive = isMdUp ? dockOf(paneLayout, "diff") !== null : rightPanelView === "diff";
+  const diffPanelActive =
+    !missingCreating && (isMdUp ? dockOf(paneLayout, "diff") !== null : rightPanelView === "diff");
   // The comparison picked for each Session in this browser.
   const [pickedDiffScopes, setPickedDiffScopes] = useState<Record<string, DiffScope>>({});
   const requestedDiffScope: DiffScope = activeSessionId
@@ -1068,7 +1365,7 @@ function AppContent({
     revision,
     refresh: refreshDiffFiles,
     scope: diffScope,
-  } = useDiffFiles(activeSessionId, diffPanelActive, requestedDiffScope);
+  } = useDiffFiles(missingCreating ? null : activeSessionId, diffPanelActive, requestedDiffScope);
   const openFileRevision = useMemo(
     () => selectedFileRevision(revision, selectedFile, diffFiles, perRepoBases[0]?.repo_name),
     [revision, selectedFile, diffFiles, perRepoBases],
@@ -1183,33 +1480,59 @@ function AppContent({
     return () => cancelAnimationFrame(id);
   }, [singlePane, rightPanelView]);
 
-  const focusKeyboardProxy = () => {
+  const focusKeyboardProxy = useCallback(() => {
     if (window.innerWidth < 768 && navigator.maxTouchPoints > 0) {
       keyboardProxyRef.current?.focus();
     }
-  };
-  const closeKeyboardProxy = () => {
+  }, []);
+  const closeKeyboardProxy = useCallback(() => {
     if (window.innerWidth < 768 && navigator.maxTouchPoints > 0) {
       keyboardProxyRef.current?.blur();
       if (document.activeElement instanceof HTMLTextAreaElement) document.activeElement.blur();
     }
-  };
-
-  // Preserve the gesture-authorized proxy, but never carry its edits across
-  // sessions or mobile surfaces. Reselecting the same target keeps its receiver.
-  const keyboardProxySessionIdRef = useRef(activeSessionId);
-  const keyboardProxyViewRef = useRef<RightPanelView>(singlePane ? rightPanelView : "agent");
-  const transitionKeyboardProxy = useCallback((nextSessionId: string | null, nextView: RightPanelView) => {
-    if (keyboardProxySessionIdRef.current === nextSessionId && keyboardProxyViewRef.current === nextView) return;
-    keyboardProxySessionIdRef.current = nextSessionId;
-    keyboardProxyViewRef.current = nextView;
-    clearMobileKeyboardProxyInput();
   }, []);
 
+  // Preserve the gesture-authorized proxy, but never carry its edits across
+  // sessions or mobile surfaces. The drawn surface is part of the target: keys buffered for
+  // a terminal must not drain into the agent once this device shows the same Session's cards.
+  // Only the agent panel draws that surface, so a panel that hides it leaves the target alone:
+  // the paired shell's receiver is registered once and is not re-registered by this clear.
+  // Reselecting the same target keeps its receiver.
+  const keyboardProxySessionIdRef = useRef(activeSessionId);
+  const keyboardProxyViewRef = useRef<RightPanelView>(singlePane ? rightPanelView : "agent");
+  const keyboardProxySurfaceRef = useRef<Surface>(surface);
+  const transitionKeyboardProxy = useCallback(
+    (nextSessionId: string | null, nextView: RightPanelView, nextSurface: Surface) => {
+      const drawsAgentSurface = nextView === "agent";
+      if (
+        keyboardProxySessionIdRef.current === nextSessionId &&
+        keyboardProxyViewRef.current === nextView &&
+        (!drawsAgentSurface || keyboardProxySurfaceRef.current === nextSurface)
+      )
+        return;
+      keyboardProxySessionIdRef.current = nextSessionId;
+      keyboardProxyViewRef.current = nextView;
+      keyboardProxySurfaceRef.current = nextSurface;
+      clearMobileKeyboardProxyInput();
+    },
+    [],
+  );
+
+  const agentView = singlePane ? rightPanelView : "agent";
+  const feedOnlyCards =
+    deviceSurface.read === "ready" &&
+    surface === "structured" &&
+    activeSession !== undefined &&
+    activeSession.view !== "structured";
   // Cover history and programmatic switches before the next input event.
   useLayoutEffect(() => {
-    transitionKeyboardProxy(activeSessionId, singlePane ? rightPanelView : "agent");
-  }, [activeSessionId, singlePane, rightPanelView, transitionKeyboardProxy]);
+    transitionKeyboardProxy(activeSessionId, agentView, surface);
+  }, [activeSessionId, agentView, surface, transitionKeyboardProxy]);
+  // A feed-only pane panel has no input, so blur only after a ready document confirms cards;
+  // a pending read keeps the gesture-authorized proxy focused in case the terminal answers.
+  useLayoutEffect(() => {
+    if (feedOnlyCards && agentView === "agent") closeKeyboardProxy();
+  }, [feedOnlyCards, agentView, closeKeyboardProxy]);
 
   useEffect(() => {
     const proxy = keyboardProxy;
@@ -1241,7 +1564,11 @@ function AppContent({
       const ws = workspaces.find((w) => w.sessions.some((s) => s.id === sessionId));
       if (ws) {
         const picked = ws.sessions.find((s) => s.id === sessionId);
-        transitionKeyboardProxy(sessionId, sessionId === activeSessionId && singlePane ? rightPanelView : "agent");
+        transitionKeyboardProxy(
+          sessionId,
+          sessionId === activeSessionId && singlePane ? rightPanelView : "agent",
+          drawsCards(picked) ? "structured" : "terminal",
+        );
         if (route) navigate(route);
         // iOS does not permit a session's asynchronously mounted terminal
         // input to inherit this sidebar tap's keyboard authorization. The
@@ -1253,9 +1580,12 @@ function AppContent({
           // input on iOS (#3285). Start it as a monitoring view until that
           // separate transport race is fixed; other terminal agents remain
           // safe to auto-open.
-          if (picked && usableAgentProfile(picked.agent_profile).mobile_monitor_only && picked.view !== "structured") {
+          if (picked && usableAgentProfile(picked.agent_profile).mobile_monitor_only && !drawsCards(picked)) {
             closeKeyboardProxy();
-          } else if (webSettings.autoOpenKeyboard) {
+          } else if (
+            webSettings.autoOpenKeyboard &&
+            (!picked || selectionRaisesKeyboard(picked, drawnSurface(picked)))
+          ) {
             focusKeyboardProxy();
             if (picked?.view === "structured") setPendingTerminalFocus("composer");
           }
@@ -1283,6 +1613,10 @@ function AppContent({
       singlePane,
       rightPanelView,
       focusSessionId,
+      drawsCards,
+      drawnSurface,
+      closeKeyboardProxy,
+      focusKeyboardProxy,
     ],
   );
 
@@ -1291,14 +1625,18 @@ function AppContent({
     if (ws) {
       const picked = ws.sessions.find((s) => s.id === sessionId);
       if (picked) {
-        transitionKeyboardProxy(picked.id, picked.id === activeSessionId && singlePane ? rightPanelView : "agent");
+        transitionKeyboardProxy(
+          picked.id,
+          picked.id === activeSessionId && singlePane ? rightPanelView : "agent",
+          drawsCards(picked) ? "structured" : "terminal",
+        );
         navigate(`/session/${encodeURIComponent(picked.id)}`);
         // See handleSelectSession: keep focus on the persistent keyboard input
         // until the selected surface can receive it.
         if (isCoarse) {
-          if (usableAgentProfile(picked.agent_profile).mobile_monitor_only && picked.view !== "structured") {
+          if (usableAgentProfile(picked.agent_profile).mobile_monitor_only && !drawsCards(picked)) {
             closeKeyboardProxy();
-          } else if (webSettings.autoOpenKeyboard) {
+          } else if (webSettings.autoOpenKeyboard && selectionRaisesKeyboard(picked, drawnSurface(picked))) {
             focusKeyboardProxy();
             if (picked.view === "structured") setPendingTerminalFocus("composer");
           }
@@ -1307,7 +1645,7 @@ function AppContent({
           focusAgentInput(picked);
         }
       } else {
-        transitionKeyboardProxy(null, "agent");
+        transitionKeyboardProxy(null, "agent", "terminal");
         navigate("/");
       }
     }
@@ -1339,7 +1677,7 @@ function AppContent({
         window.open(detail.path, "_blank");
         return;
       }
-      navigate(detail.path);
+      if (detail.path !== currentPath()) navigate(detail.path);
       // See handleSelectSession: a mobile sidebar left open would cover the destination.
       if (window.innerWidth < 768) setSidebarOpen(false);
     };
@@ -1351,63 +1689,85 @@ function AppContent({
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
   const [deletingSessions, setDeletingSessions] = useState<SessionResponse[]>([]);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
-  const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
+  const [switchViewTarget, setSwitchViewTarget] = useState<{
+    sessionId: string;
+    toStructured: boolean;
+    preferenceAtOpen: SurfacePreference;
+  } | null>(null);
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
-  // the tour gates auto-launch on an explicit loaded flag instead.
+  // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
   const [servedProfileReady, setServedProfileReady] = useState(false);
+  // After a Daemon change the kept served Profile is unconfirmed until /api/about answers.
+  const [servedProfileCheck, setServedProfileCheck] = useState<"checking" | "failed" | null>(null);
   const [aboutRequests] = useState(() =>
     createAboutRequests(() => fetchAboutOnce(fetchAbout), {
       start: () => setServedProfileReady(false),
       answer: (about) => {
         setServerAbout(about);
         setServedProfileReady(true);
-        settleSettingsIntrosReadOnly(about.read_only);
+        setServedProfileCheck(null);
       },
-      settled: () => setServerAboutLoaded(true),
+      settled: () => {
+        setServerAboutLoaded(true);
+        setServedProfileCheck((check) => (check === "checking" ? "failed" : check));
+      },
     }),
   );
   const refreshServerAbout = aboutRequests.refresh;
-  // The setup wizard applies to writable, non-CityHall dashboards; unknown until /api/about settles.
+  // First run applies to writable, non-CityHall dashboards; unknown until /api/about settles.
   const setup = useSetupStatus(serverAboutLoaded ? !caps.readOnly && !caps.cityhall : null);
+  const opensFirstSession = shouldOpenFirstSession({
+    status: setup.status ?? null,
+    readOnly: caps.readOnly,
+    cityhall: caps.cityhall,
+    automated: isAutomatedSession(),
+    pathname: location.pathname,
+  });
+  const firstRunPath = setup.status?.project_path;
+  const openFirstSession = useCallback(() => {
+    setWizardPrefill(firstRunPath ? { path: firstRunPath } : undefined);
+    setShowSessionWizard(true);
+  }, [firstRunPath]);
+  const firstSessionPending = useFirstSessionOpen(opensFirstSession, openFirstSession, setup.refresh);
   const recoverServerAbout = aboutRequests.recover;
 
-  // Kick off the initial server-about fetch on mount. The effect body only
-  // calls fetchAbout, which doesn't setState synchronously, so
-  // set-state-in-effect is not triggered.
+  // Read /api/about on mount, and again whenever the Daemon changes: a restarted one may serve another Profile,
+  // which an implicit New Session would use. A change during the first read starts its tries over; a later one keeps
+  // the last answer meanwhile, so an open form keeps its place when the Profile is the same.
   useEffect(() => {
     let active = true;
-    const generation = aboutRequests.begin();
-    void fetchAboutRetrying(fetchAbout, ABOUT_RETRY_DELAYS_MS, () => !active || !aboutRequests.isCurrent(generation))
-      .then((about) => {
-        if (!active || !aboutRequests.isCurrent(generation)) return;
-        if (about) {
+    let started = false;
+    const start = () => {
+      const generation = aboutRequests.begin();
+      const stopped = () => !active || !aboutRequests.isCurrent(generation);
+      void fetchAboutRetrying(fetchAbout, ABOUT_RETRY_DELAYS_MS, stopped)
+        .then((about) => {
+          if (!about || stopped()) return;
           setServerAbout(about);
           setServedProfileReady(true);
-          // Settings intro choices made before this answer was in wait to learn where they go.
-          settleSettingsIntrosReadOnly(about.read_only);
-        }
-        // Read-only servers can't persist an opt-in choice, so skip the ping.
-        if (about && !about.read_only) reportTelemetrySeen("web");
-      })
-      // `serverAboutLoaded` gates the shell render, so it must flip once the tries
-      // run out too, not only on success. Otherwise the shell would hang on its
-      // placeholder; it then renders read-only with a Retry notice.
-      .finally(() => {
-        if (active && aboutRequests.isCurrent(generation)) setServerAboutLoaded(true);
-      });
+          // Read-only servers can't persist an opt-in choice, so skip the ping.
+          if (!about.read_only) reportTelemetrySeen("web");
+        })
+        // The shell waits for this, so it also flips once the tries run out: it then renders read-only with a
+        // Retry notice.
+        .finally(() => {
+          if (stopped()) return;
+          started = true;
+          setServerAboutLoaded(true);
+        });
+    };
+    start();
+    const offDaemonChanged = onDaemonChanged(() => {
+      if (!started) return start();
+      setServedProfileCheck("checking");
+      void aboutRequests.revalidate();
+    });
     return () => {
       active = false;
+      offDaemonChanged();
     };
   }, [aboutRequests]);
-
-  // A failed /api/about leaves write actions hidden, so ask again once the server answers.
-  useEffect(() => {
-    if (!serverAboutLoaded || serverAbout) return;
-    return onServerDownChange((down) => {
-      if (!down) void recoverServerAbout();
-    });
-  }, [serverAboutLoaded, serverAbout, recoverServerAbout]);
 
   // Telemetry: report that the acp web UI was opened, folded into the
   // daemon's next opt-in snapshot under the `usage_seen` map's `acp` key.
@@ -1466,8 +1826,9 @@ function AppContent({
       // Clear local state only after the daemon confirms deletion.
       purgeLocal: (id) => {
         clearAcpCache(id);
-        clearDraft(id);
+        clearSessionDraft(id);
         clearStoredComments(id);
+        clearMobileOptionBaseline(id);
       },
       navigateHome: leaveActiveSession,
       notify: toastBus.handler,
@@ -1499,8 +1860,9 @@ function AppContent({
               clearDeleting: clearDeletingStatus,
               purgeLocal: (id) => {
                 clearAcpCache(id);
-                clearDraft(id);
+                clearSessionDraft(id);
                 clearStoredComments(id);
+                clearMobileOptionBaseline(id);
               },
               navigateHome: leaveActiveSession,
               notify: null,
@@ -1619,9 +1981,85 @@ function AppContent({
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)
     : null;
 
-  const handleSwitchView = useCallback((sessionId: string, toStructured: boolean) => {
-    setSwitchViewTarget({ sessionId, toStructured });
-  }, []);
+  const handleSwitchView = useCallback(
+    async (sessionId: string, toStructured: boolean, expectedDeviceLocal?: boolean) => {
+      const target: Surface = toStructured ? "structured" : "terminal";
+      const seq = beginSwitchView(sessionId);
+      let session = readSessions().find((s) => s.id === sessionId);
+      if (!session) return;
+      const preferenceAtStart = readSurfacePreference();
+      // A Worker never serves a terminal, so switching a known Worker to the terminal is always a
+      // conversion. Skip the read and let the switch dialog run its terminal precheck.
+      if (target === "terminal" && sessionRuntime(session) === "structured") {
+        // The displayed action must have been a conversion for this to be safe to run.
+        if (expectedDeviceLocal === true) {
+          toastBus.handler?.error("That session changed. Please try again.");
+          return;
+        }
+        setSwitchViewTarget({ sessionId, toStructured: false, preferenceAtOpen: readSurfacePreference() });
+        return;
+      }
+      let capability = readSurfaceCapability();
+      let identity = sessionSurfaceIdentity(session);
+      let surfaces: SessionSurfaces | null = null;
+      let settled = false;
+      for (let attempt = 0; attempt <= SWITCH_VIEW_SURFACES_RETRIES; attempt++) {
+        surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
+        if (!isCurrentSwitchView(seq)) return;
+        const latest = readSessions().find((s) => s.id === sessionId);
+        if (!latest) return;
+        const latestIdentity = sessionSurfaceIdentity(latest);
+        const latestCapability = readSurfaceCapability();
+        session = latest;
+        if (latestIdentity !== identity || latestCapability !== capability) {
+          identity = latestIdentity;
+          capability = latestCapability;
+          // The row moved while this read was in flight; give React a tick to commit it before re-reading.
+          // This is not a poll wait: a row that has not updated by the last attempt is a stale read.
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        // A surfaces document whose runtime disagrees with this row is a stale row (for example after
+        // a conversion from another device); retry a few times, then report a recoverable error.
+        const expectedRuntime = sessionRuntime(session) === "structured" ? "worker" : "pane";
+        if (surfaces && surfaces.runtime !== expectedRuntime) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          continue;
+        }
+        if (surfaces) {
+          settled = true;
+          break;
+        }
+        // A failed or timed-out read: wait briefly too, so three of them do not fire back to back.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (!settled) {
+        toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");
+        return;
+      }
+      const actualDeviceLocal = surfaces ? surfaceSwitchIsDeviceLocal(session, surfaces, target) : false;
+      // The surfaces read at click time must agree with the action the menu advertised; a provider
+      // change in between leaves the displayed choice stale, so ask for a new selection instead.
+      if (expectedDeviceLocal !== undefined && expectedDeviceLocal !== actualDeviceLocal) {
+        toastBus.handler?.error("That session changed. Please try again.");
+        return;
+      }
+      if (surfaces && actualDeviceLocal) {
+        // Another tab changed the shared preference while this read was in flight: keep that
+        // newer choice instead of overwriting it with this older action.
+        if (readSurfacePreference() !== preferenceAtStart) return;
+        publishSessionSurfaces(session, surfaces, capability);
+        const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
+        setSurfacePreference(preferenceFor(target, runtimeView));
+        toastBus.handler?.info(
+          target === "structured" ? "Showing structured view on this device" : "Showing terminal on this device",
+        );
+        return;
+      }
+      setSwitchViewTarget({ sessionId, toStructured, preferenceAtOpen: readSurfacePreference() });
+    },
+    [setSurfacePreference, beginSwitchView, isCurrentSwitchView, readSurfaceCapability, readSessions],
+  );
   // The startup error banner's way out, where the server allows the switch. Each
   // mounted Structured view switches its own Session.
   const canSwitchToTerminal = !caps.readOnly && caps.canUseTerminal;
@@ -1630,6 +2068,7 @@ function AppContent({
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
+    supersedeSwitchView();
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
     const enabled = await acpEnable(switchViewTarget.sessionId);
@@ -1639,14 +2078,21 @@ function AppContent({
       return;
     }
     toastBus.handler?.info("Switched to structured view");
-  }, [switchViewTarget]);
+  }, [switchViewTarget, supersedeSwitchView]);
 
   // The dialog runs the switch to terminal itself and stays open on a refusal.
   // A stale dialog's late success must not close a dialog retargeted to another session.
-  const handleSwitchedToTerminal = useCallback((sessionId: string) => {
-    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
-    toastBus.handler?.info("Switched to terminal");
-  }, []);
+  const handleSwitchedToTerminal = useCallback(
+    (sessionId: string, preferenceAtOpen: SurfacePreference) => {
+      supersedeSwitchView(sessionId);
+      if (readSurfacePreference() === preferenceAtOpen) {
+        setSurfacePreference(preferenceFor("terminal", "terminal"));
+      }
+      setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
+      toastBus.handler?.info("Switched to terminal");
+    },
+    [setSurfacePreference, supersedeSwitchView],
+  );
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
@@ -1666,10 +2112,7 @@ function AppContent({
 
   const handleCreateSession = useCallback(
     (repoPath: string) => {
-      const projectSessions = sessions
-        .filter((s) => (s.main_repo_path || s.project_path) === repoPath)
-        .sort((a, b) => (b.last_accessed_at ?? "").localeCompare(a.last_accessed_at ?? ""));
-      const latest = projectSessions[0];
+      const latest = latestSession(sessions.filter((s) => (s.main_repo_path || s.project_path) === repoPath));
       const profile = latest?.profile || requireProjectProfile();
       if (!profile) return;
       const key = normalizeProjectPathKey(repoPath);
@@ -1681,7 +2124,6 @@ function AppContent({
         yoloMode: latest?.yolo_mode,
         sandboxEnabled: latest?.is_sandboxed,
         profile,
-        group: latest?.group_path || undefined,
         worktreeEnabled: registered?.overrides?.worktree_enabled,
       });
       setShowSessionWizard(true);
@@ -1689,7 +2131,7 @@ function AppContent({
     [sessions, projects, requireProjectProfile],
   );
 
-  // A Session like `session` in its Project: same Agent and Group in Structured view, other fields from the defaults.
+  // A Session like `session` in its Project: same Agent in Structured view, other fields from the defaults.
   const newSessionLike = useCallback(
     (session: SessionResponse): NewSessionLike | undefined => {
       if (caps.readOnly) return undefined;
@@ -1707,7 +2149,6 @@ function AppContent({
             path: repoPath,
             tool: session.tool,
             profile,
-            group: session.group_path || undefined,
             worktreeEnabled: registered?.overrides?.worktree_enabled,
             useStructuredView: true,
           });
@@ -1798,8 +2239,9 @@ function AppContent({
         toastBus.handler?.error(result.error ?? "Failed to register project");
         return;
       }
+      const created = result.project;
       await refreshProjects();
-      setProjectForm({ editProject: result.project, profile });
+      setProjectForm((current) => current ?? { editProject: created, profile });
     },
     [projects, refreshProjects, requireProjectProfile],
   );
@@ -1829,6 +2271,7 @@ function AppContent({
   // shortcut). Collapse hides the dock without removing its tabs so expanding
   // restores the active session's previous pane set.
   const toggleRightDock = useCallback(() => {
+    if (readMissingCreating()) return;
     if (!isMdUp) {
       setPickerOpen((o) => !o);
       return;
@@ -1840,27 +2283,37 @@ function AppContent({
     } else {
       setDockCollapsed("right", true);
     }
-  }, [isMdUp, rightDockCollapsed, setDockCollapsed, availableRightGroups.length, openTab, dockPaneIds]);
+  }, [
+    readMissingCreating,
+    isMdUp,
+    rightDockCollapsed,
+    setDockCollapsed,
+    availableRightGroups.length,
+    openTab,
+    dockPaneIds,
+  ]);
 
   const handlePickView = useCallback(
     (view: RightPanelView) => {
+      if (readMissingCreating()) return;
       if (view !== rightPanelView && !confirmFileEditPanes([null])) return;
       if (view === "files") reportFeatureUse("files_pane");
       if (view === "agents") reportFeatureUse("agents_pane");
-      transitionKeyboardProxy(activeSessionId, view);
+      transitionKeyboardProxy(activeSessionId, view, surface);
       // The picker's Paired terminal entry is the active Session's primary shell.
       if (view === "paired") setMobileShell(null);
       setRightPanelView(view);
       setPickerOpen(false);
     },
-    [activeSessionId, rightPanelView, transitionKeyboardProxy],
+    [readMissingCreating, activeSessionId, rightPanelView, transitionKeyboardProxy, surface],
   );
 
   // On a phone the Diff tab toggles with the Agent.
   const toggleDiff = useCallback(() => {
+    if (readMissingCreating()) return;
     if (isMdUp) toggleKind("diff", "right");
     else handlePickView(rightPanelView === "diff" ? "agent" : "diff");
-  }, [isMdUp, toggleKind, handlePickView, rightPanelView]);
+  }, [readMissingCreating, isMdUp, toggleKind, handlePickView, rightPanelView]);
 
   const handleSelectFile = useCallback(
     (path: string, repoName?: string, line?: number) => {
@@ -1873,13 +2326,8 @@ function AppContent({
     [rightDockSheet, setDockCollapsed],
   );
 
-  // Open a local file reference cited in an acp transcript (Codex
-  // `path:line` markdown links). Resolve the absolute path back to a
-  // repo-relative path for the active session and open it in the in-app
-  // diff/file viewer, keeping the current session route. A path outside
-  // the session's known repo roots surfaces a non-destructive toast
-  // rather than navigating away. The parsed line is threaded through so the
-  // viewer scrolls it into view. See #1718, #1809.
+  // Opens a local file cited in a transcript at its line, on the same Session. A phone shows an open file only in its
+  // Diff view, so the link switches to that. See #1718, #1809.
   const handleOpenFileRef = useCallback(
     (ref: FileRef) => {
       if (!activeSession) return;
@@ -1896,6 +2344,7 @@ function AppContent({
           line: ref.line,
           cited: true,
         });
+        if (singlePane) setRightPanelView("diff");
         return;
       }
       if (resolved || isAbsolutePath(ref.path)) {
@@ -1906,17 +2355,45 @@ function AppContent({
           cited: true,
           external: true,
         });
+        if (singlePane) setRightPanelView("diff");
         return;
       }
       toastBus.handler?.error(`Could not open ${ref.path}: not inside this session's repo`);
     },
-    [activeSession],
+    [activeSession, singlePane],
   );
 
-  const handleCloseFile = useCallback(() => {
-    if (!confirmFileEditPanes([null])) return;
+  // After a tapped notification the person sees what it is about, whatever was open.
+  usePhoneAppLinks((href) => {
+    const focused = focusMode && focusSessionOfUrl(withFocusMode(href)) === focusSessionId;
+    // A focus window never switches Session, and a second window may be blocked here.
+    if (focusMode && !focused) return replaceDocument(href);
+    const path = focused ? withFocusMode(href) : href;
+    const here = path === currentPath();
+    if (!here && !confirmFileEditNavigation()) return;
+    if (here && singlePane && rightPanelView !== "agent" && !confirmFileEditPanes([null])) return;
+    if (here && !singlePane && rightSheetOpen && !setDockCollapsed("right", true)) return;
+    // The sheet with a Session's own questions is what its notification is about.
+    if (!closeModals(here ? "[data-needs-you]" : undefined)) return here ? reloadDocument() : replaceDocument(path);
+    // Also when it is open already: a plugin's page listens, as it may have moved on from the card of its address.
+    if (!focused) requestNavigate(path);
+    else if (!here) navigate(path);
+    setRightPanelView("agent");
+    setAgentTabFor(selectedFile);
+    setRightMaximized(false);
+    if (singlePane) setSidebarOpen(false);
+  });
+
+  const readSelectedFile = useLatestReader(selectedFile);
+  // On a phone, a file opened from the conversation closes back to it, one from the Diff list to that list.
+  const closeFile = useCallback(() => {
+    if (readSelectedFile()?.cited) setRightPanelView((view) => (view === "diff" ? "agent" : view));
     setSelectedFile(null);
-  }, []);
+  }, [readSelectedFile]);
+
+  const handleCloseFile = useCallback(() => {
+    if (confirmFileEditPanes([null])) closeFile();
+  }, [closeFile]);
 
   const handleGoDashboard = useCallback(() => {
     navigate("/");
@@ -1947,10 +2424,10 @@ function AppContent({
   }, [navigate, activeSessionId]);
 
   const handleClosePluginPage = useCallback(() => {
-    // A deep link has no in-app history to pop.
-    if (location.key !== "default") navigate(-1);
+    // A deep link or a restored page has no in-app history to pop. The key does not tell: a replace changes it.
+    if (((window.history.state as { idx?: number } | null)?.idx ?? 0) > 0) navigate(-1);
     else navigate("/");
-  }, [navigate, location.key]);
+  }, [navigate]);
 
   const handleOpenHelp = useCallback(() => {
     setShowHelp(true);
@@ -1959,6 +2436,13 @@ function AppContent({
   const handleOpenAbout = useCallback(() => {
     setShowAbout(true);
   }, []);
+
+  const handleAddDevice = useCallback(() => setShowAddDevice(true), []);
+  const closeAddDevice = useCallback(() => setShowAddDevice(false), []);
+  useEffect(() => {
+    window.addEventListener(OPEN_ADD_DEVICE_EVENT, handleAddDevice);
+    return () => window.removeEventListener(OPEN_ADD_DEVICE_EVENT, handleAddDevice);
+  }, [handleAddDevice]);
 
   const handleToggleSidebar = useCallback(() => {
     setSidebarOpen((o) => !o);
@@ -1970,6 +2454,10 @@ function AppContent({
     (action: DrawerSwipeAction) => {
       // On a phone page a right swipe opens the session drawer and a left swipe the header's ⋯.
       const phonePage = !focusMode && !fullPageView;
+      if (action === "settings-back") {
+        window.dispatchEvent(new Event(SETTINGS_BACK_EVENT));
+        return;
+      }
       if (action === "open-sidebar" || action === "close-sidebar") {
         if (phonePage) setSidebarOpen(action === "open-sidebar");
       } else if (action === "open-panels") {
@@ -2035,6 +2523,7 @@ function AppContent({
       panelsOpen: pickerOpen,
       // A left swipe opens the header's ⋯, which holds More panes and the rest.
       panelsAvailable: phoneDrawerTracking,
+      settingsOpen: showSettings,
     },
     handleDrawerSwipe,
     // Only a phone's session drawer, which the page card covers, follows the finger.
@@ -2056,16 +2545,12 @@ function AppContent({
     setShowSessionWizard(true);
   }, [caps.readOnly]);
 
-  const handleCloneFromUrl = useCallback(() => {
-    setWizardPrefill({ initialTab: "clone" });
-    setShowSessionWizard(true);
-  }, []);
-
   const showMobileShell = useCallback((shell: TerminalRef) => {
     setMobileShell(shell);
     setRightPanelView("paired");
   }, []);
   const { revealActive: showPairedTerminal, revealShell } = usePairedTerminalReveal({
+    enabled: !missingCreating,
     singlePane,
     activeSessionId,
     layout: paneLayout,
@@ -2091,25 +2576,24 @@ function AppContent({
       return shell && tabAvailable(t.id) ? [shell] : [];
     });
   }, [singlePane, rightPanelView, mobileShellShown, paneLayout, tabAvailable]);
-  const shellGroups = useMemo(
-    () =>
-      pairedShellGroups(
-        sessions,
-        shownShells,
-        (session, index) => effectiveShellMode(session, shellModeFor(session.id, index)),
-        activeSessionId,
-      ),
-    [sessions, shownShells, shellModeFor, activeSessionId],
+  const pageShells = homeTerminal.shown ? homeTerminal.tabs.map((id) => parseTerminalTabId(id)!) : [];
+  const shellGroups = pairedShellGroups(
+    // A phone reaches the home terminal from the ⋯ itself.
+    homeTerminalOffered && !singlePane ? [HOME_TERMINAL, ...sessions] : sessions,
+    activeSessionId ? shownShells : pageShells,
+    (session, index) => effectiveShellMode(session, shellModeFor(session.id, index)),
+    activeSessionId,
+    homeTerminal.running,
   );
-  const pickShell = useCallback(
-    (shell: PairedShell) =>
-      revealShell(shell, () => {
-        const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
-        setShellMode(shell.sessionId, shell.index, shell.mode);
-        return remounts;
-      }),
-    [revealShell, shownShellMode, setShellMode],
-  );
+  const pickShell = (shell: PairedShell) => {
+    const setMode = () => {
+      const remounts = shownShellMode(shell.sessionId, shell.index) !== shell.mode;
+      setShellMode(shell.sessionId, shell.index, shell.mode);
+      return remounts;
+    };
+    if (activeSessionId) revealShell(shell, setMode);
+    else homeTerminal.open(terminalTabId(shell.sessionId, shell.index), setMode());
+  };
   // A new shell skips the indices the Daemon sees alive, which another browser may have opened.
   const newTerminal = useCallback(
     (dock?: DockLocation) =>
@@ -2119,11 +2603,13 @@ function AppContent({
       ),
     [addTerminal, paneLayout, activeSession],
   );
-  const canOpenTerminals = caps.canUseTerminal && !!activeSession;
-  const newTerminalFor = caps.readOnly || !activeSession ? undefined : activeSession.title;
+  const pageTerminals = homeTerminalOffered && isMdUp && !activeSessionId && terminalMatch === null;
+  const canOpenTerminals = (caps.canUseTerminal && !!activeSession) || pageTerminals;
+  const newTerminalFor = pageTerminals ? HOME_TERMINAL.title : caps.readOnly ? undefined : activeSession?.title;
+  const newShell = (dock?: DockLocation) => (pageTerminals ? void homeTerminal.openNew() : newTerminal(dock));
   const toggleTerminalSwitcher = useCallback(() => {
-    if (canOpenTerminals) setTerminalSwitcherOpen((o) => !o);
-  }, [canOpenTerminals]);
+    if (!readMissingCreating() && canOpenTerminals) setTerminalSwitcherOpen((o) => !o);
+  }, [readMissingCreating, canOpenTerminals]);
   const handleOpenPairedTerminal = useOpenPairedTerminal(
     activeSessionId,
     showPairedTerminal,
@@ -2131,8 +2617,19 @@ function AppContent({
     setShellMode,
   );
 
+  const pageTerminalShortcut = useLatestRef(() => {
+    if (terminalMatch) handleClosePluginPage();
+    else if (!homeTerminalOffered) return;
+    else if (singlePane) requestNavigate("/terminal");
+    else homeTerminal.toggleFocus();
+  });
   const handleToggleTerminalFocus = useCallback(() => {
-    if (!activeSessionId) return;
+    // The create progress is the only available pane until the Session row arrives.
+    if (readMissingCreating()) return;
+    if (!activeSessionId) {
+      pageTerminalShortcut.current();
+      return;
+    }
     // Probe by data-term attribute rather than a component ref: it is
     // robust against panel reorderings and against the paired terminal
     // living in either the desktop split or the mobile single pane.
@@ -2171,15 +2668,15 @@ function AppContent({
       return;
     }
     dispatchFocusTerminal(target);
-  }, [activeSessionId, singlePane, fileShown, selectedFile, showPairedTerminal]);
-
-  const { attentionJump } = sidebar;
-
-  const handleJumpToAttention = useCallback(() => {
-    reportFeatureUse("attention_jump");
-    const next = nextAttentionSessionId(attentionJump.orderedIds, attentionJump.attention, activeSessionId);
-    if (next) handleSelectSession(next);
-  }, [attentionJump, activeSessionId, handleSelectSession]);
+  }, [
+    readMissingCreating,
+    activeSessionId,
+    singlePane,
+    fileShown,
+    selectedFile,
+    showPairedTerminal,
+    pageTerminalShortcut,
+  ]);
 
   const handleFocusSidebar = useCallback(() => {
     // Commit the drawer's visible state before moving focus.
@@ -2195,7 +2692,6 @@ function AppContent({
       () => ({
         // A focus window has no sidebar and never switches session.
         onNew: focusMode ? noop : handleNewSession,
-        onJumpToAttention: focusMode ? noop : handleJumpToAttention,
         onFocusSidebar: focusMode ? noop : handleFocusSidebar,
         onNewScratch: focusMode ? noop : handleNewScratch,
         onDiff: () => toggleDiff(),
@@ -2206,6 +2702,8 @@ function AppContent({
         // abort. Cancel/stop must stay behind an explicit gesture
         // (the assistant-ui Stop button in the composer).
         onEscape: () => {
+          // It cancels a running drag first, wherever focus is; dnd-kit listens after this capture-phase shortcut.
+          if (isDragActive()) return;
           if (deletingSessions.length > 0) {
             setDeletingSessions([]);
             return;
@@ -2219,17 +2717,39 @@ function AppContent({
             setPaletteQuery("");
             return;
           }
-          // Only when the sheet is on top: Escape over Help, Settings or another dialog closes that first.
-          if (rightSheetOpen && !showHelp && !showSessionWizard && !showSettings && !showAbout) {
+          // The dialog takes Escape as its answer and still needs the wizard behind it.
+          if (document.querySelector("[data-answers-escape]")) return;
+          // Only the top dialog closes. The wizard has the highest layer; the others are drawn in the order rendered.
+          if (showSessionWizard) {
+            setShowSessionWizard(false);
+            return;
+          }
+          if (showAbout || tips.isOpen || showHelp) {
+            // A dialog drawn over these three, such as the snooze picker, takes Escape itself.
+            const top = shownModals().at(-1);
+            if (top && !/^(about|tips|help)-/.test(top.getAttribute("data-testid") ?? "")) return;
+          }
+          if (showAbout) {
+            setShowAbout(false);
+            return;
+          }
+          if (tips.isOpen) {
+            closeTips();
+            return;
+          }
+          if (showHelp) {
+            setShowHelp(false);
+            return;
+          }
+          // The terminal switcher closes itself, also while focus is outside it.
+          if (document.querySelector("[data-closes-on-escape]")) return;
+          if (rightSheetOpen && !showSettings) {
             setDockCollapsed("right", true);
             return;
           }
-          setShowSessionWizard(false);
-          setShowHelp(false);
           // Settings dialogs handle Escape after this capture-phase shortcut.
-          if (showSettings && !document.querySelector('[aria-modal="true"]')) handleCloseSettings();
-          setShowAbout(false);
-          if (!isFileEditorOpen()) setSelectedFile(null);
+          if (showSettings && shownModals().length === 0) handleCloseSettings();
+          if (!isFileEditorOpen()) closeFile();
         },
         onHelp: () => setShowHelp((h) => !h),
         onSettings: () => (showSettings ? handleCloseSettings() : handleOpenSettings()),
@@ -2250,17 +2770,19 @@ function AppContent({
         showHelp,
         showSessionWizard,
         showAbout,
+        tips.isOpen,
+        closeTips,
         setDockCollapsed,
         deletingSessions,
         stoppingSessionId,
         showSettings,
+        closeFile,
         handleCloseSettings,
         handleOpenSettings,
         handleToggleTerminalFocus,
         toggleTerminalSwitcher,
         handleNewSession,
         handleNewScratch,
-        handleJumpToAttention,
         handleFocusSidebar,
         focusMode,
       ],
@@ -2318,7 +2840,7 @@ function AppContent({
     };
   }, [singlePane, activeSession, caps.canUseTerminal, dockPaneIds, shellGroups.length, rightPanelView, paneDescriptor]);
   // The open Session's actions, a phone's only way to them; desktop keeps the sidebar row's menu.
-  // The open Session's full menu, the one a long press on its row opens, from a phone's title pill. Kept mounted after
+  // The open Session's full menu, the one a long press on its row opens, from a phone's title. Kept mounted after
   // it closes so a picker it opened, such as Rename, can finish.
   const [titleMenu, setTitleMenu] = useState<SessionMenuRequest | null>(null);
   const renderSessionMenu = (request: SessionMenuRequest) => (
@@ -2335,14 +2857,25 @@ function AppContent({
         onStart: handleStartSession,
         onSwitchView: handleSwitchView,
         onCreateSession: handleCreateSession,
+        canToggleMcp: !caps.cityhall,
       }}
     />
   );
+  const cycleTap = useCycleModeTap(refreshSessions, activeSession?.id, activeSession?.agent_mode);
   const phoneSessionItems = useMemo<OverflowItem[] | undefined>(() => {
     if (!singlePane || !activeSession) return undefined;
     const s = activeSession;
     const items: OverflowItem[] = [];
     if (caps.readOnly) return undefined;
+    // Its keys reach the agent through the terminal the agent view shows.
+    const cycle =
+      rightPanelView === "agent"
+        ? cycleModeItem(s, {
+            pending: cycleTap.pending,
+            onSent: () => cycleTap.onSent(s.id, s.agent_mode),
+          })
+        : undefined;
+    if (cycle) items.push(cycle);
     if (s.branch) {
       const branch = s.branch;
       items.push({
@@ -2352,6 +2885,36 @@ function AppContent({
         onClick: () =>
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
+    }
+    // The links the row menu lists for this Session, which a phone would otherwise reach only from its title.
+    for (const link of sessionRecordLinks(pluginUiEntries, s.id)) {
+      items.push({ id: link.key, label: recordLinkLabel(link), icon: ExternalLink, ...pluginLinkProps(link.url) });
+    }
+    if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
+      // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
+      // does not label a device-local switch as a runtime conversion.
+      if (!(sessionRuntime(s) === "terminal" && deviceSurface.read === "pending")) {
+        const offer = switchOffer(surface);
+        const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
+        // Archived rows keep the no-launch Worker-to-Terminal conversion; trashed rows and
+        // archived Pane-to-Worker conversions stay blocked, since the Daemon refuses them.
+        const archivedConversion = !deviceLocal && (s.trashed_at || (s.archived_at && offer !== "terminal"));
+        // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
+        if (!archivedConversion && !(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
+          items.push({
+            id: `switch-view:${s.id}`,
+            label: deviceLocal
+              ? offer === "structured"
+                ? "Show structured view on this device"
+                : "Show terminal on this device"
+              : offer === "structured"
+                ? "Switch to structured view…"
+                : "Switch to terminal…",
+            icon: offer === "structured" ? Sparkles : SquareTerminal,
+            onClick: () => void handleSwitchView(s.id, offer === "structured", deviceLocal),
+          });
+        }
+      }
     }
     items.push(
       s.pinned_at != null
@@ -2370,8 +2933,25 @@ function AppContent({
     if (!s.trashed_at) {
       items.push({ label: "Move to Trash", icon: Trash2, onClick: () => void handleSessionStateAction(s.id, "trash") });
     }
+    // Cycle mode is the agent's, a group of its own above the Session's actions.
+    if (cycle && items[1]) items[1] = { ...items[1], separated: true };
     return items;
-  }, [singlePane, activeSession, caps.readOnly, handleSessionStateAction, handleStopSession]);
+  }, [
+    singlePane,
+    activeSession,
+    caps.readOnly,
+    caps.canUseTerminal,
+    rightPanelView,
+    cycleTap,
+    handleSessionStateAction,
+    handleStopSession,
+    deviceSurface.canChoose,
+    deviceSurface.document,
+    deviceSurface.read,
+    surface,
+    handleSwitchView,
+    pluginUiEntries,
+  ]);
 
   const commandActions = useCommandActions({
     sessions,
@@ -2383,8 +2963,6 @@ function AppContent({
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
     onSelectSession: handleSelectSession,
-    onJumpToAttention: handleJumpToAttention,
-    hasAttentionSession: attentionJump.attention.size > 0,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
     onOpenSettings: handleOpenSettings,
@@ -2398,6 +2976,7 @@ function AppContent({
     // An installed dashboard on a phone cannot open a second window.
     onOpenFocusWindow: isCoarse ? undefined : openFocusWindow,
     onExitFocusMode: exitFocusMode,
+    deviceSurface: surfaceChoice,
   });
 
   const openSettings = useCallback(
@@ -2412,6 +2991,7 @@ function AppContent({
   const settingsCommands = useSettingsCommands({
     open: showPalette,
     readOnly: caps.readOnly,
+    daemonPlatform: serverAbout?.platform,
     onOpenSettingsTab: openSettingsTab,
   });
   const { actions: pluginCommandActions, overlay: pluginLinkPicker } = usePluginCommands(
@@ -2423,6 +3003,11 @@ function AppContent({
   // declared above (near showPalette) so the keyboard handlers can clear it
   // on close/toggle; consumed here.
   const { results: conversationHits, loading: conversationSearching } = useConversationSearch(paletteQuery);
+  const { answers: pluginAnswers, loading: pluginsSearching } = usePluginSearch(
+    paletteQuery,
+    focusMode ? null : pluginPages,
+  );
+  const pluginSearchGroups = useMemo(() => buildPluginSearchGroups(pluginAnswers), [pluginAnswers]);
   const conversationActions = useMemo(
     () =>
       focusMode
@@ -2434,24 +3019,55 @@ function AppContent({
     [conversationHits, sessions, activeSessionId, handleSelectSession, focusMode],
   );
 
+  // A sandboxed Session's shell switches Host or Container from its dock's strip.
+  const shellModeActions = (id: string): ReactNode => {
+    const shell = parseTerminalTabId(id);
+    const session = shell && sessionById.get(shell.sessionId);
+    if (!shell || !session?.is_sandboxed) return null;
+    return (
+      <ShellModeToggle
+        mode={shellModeFor(shell.sessionId, shell.index)}
+        onModeChange={(mode) => setShellMode(shell.sessionId, shell.index, mode)}
+        label={`${session.title} ${shellLabel(shell.index).toLowerCase()}`}
+      />
+    );
+  };
+  const renderShell = (id: string): ReactNode => {
+    const shell = parseTerminalTabId(id);
+    return (
+      <PairedShellPane
+        readOnly={caps.readOnly}
+        session={shellOwner(shell?.sessionId)}
+        terminalIndex={shell?.index ?? 0}
+        mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
+        onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
+      />
+    );
+  };
+  // Another browser may have started or ended a shell.
+  const refreshHomeTerminals = () => {
+    if (homeTerminalOffered) void homeTerminal.refresh();
+  };
+  const terminalControls = (dock: DockLocation): DockControls => ({
+    onNewTerminal: newTerminalFor === undefined ? undefined : () => newShell(dock),
+    newTerminalLabel: newTerminalFor === undefined ? undefined : `New terminal for ${newTerminalFor}`,
+    tabActions: shellModeActions,
+    terminalSwitcher: canOpenTerminals ? (
+      <TerminalSwitcherButton
+        groups={shellGroups}
+        newTerminalFor={newTerminalFor}
+        onShown={refreshHomeTerminals}
+        onPick={pickShell}
+        onNew={() => newShell(dock)}
+      />
+    ) : undefined,
+  });
+
   /** The routed session with its docks: the session route, or a plugin page's split pane. */
   const renderSessionLayout = () => {
     // Render a pane body by id. Passed to the docks as a callback (rather than
     // building an array of {icon, body} objects here) so the per-session JSX is
     // constructed inside the dock, not threaded through a prop object.
-    // A sandboxed Session's shell switches Host or Container from its dock's strip.
-    const shellModeActions = (id: string): ReactNode => {
-      const shell = parseTerminalTabId(id);
-      const session = shell && sessionById.get(shell.sessionId);
-      if (!shell || !session?.is_sandboxed) return null;
-      return (
-        <ShellModeToggle
-          mode={shellModeFor(shell.sessionId, shell.index)}
-          onModeChange={(mode) => setShellMode(shell.sessionId, shell.index, mode)}
-          label={`${session.title} ${shellLabel(shell.index).toLowerCase()}`}
-        />
-      );
-    };
     const renderPaneBody = (id: string): ReactNode => {
       const plugin = pluginPaneById.get(id);
       if (plugin) return <PluginPaneBody entry={plugin.entry} />;
@@ -2461,6 +3077,7 @@ function AppContent({
             sessionId={activeSessionId}
             readOnly={caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
             focus={agentFocus}
+            agentProfile={activeSession?.agent_profile}
           />
         );
       }
@@ -2498,30 +3115,11 @@ function AppContent({
           />
         );
       }
-      const shell = parseTerminalTabId(id);
-      return (
-        <PairedShellPane
-          readOnly={caps.readOnly}
-          session={(shell && sessionById.get(shell.sessionId)) ?? null}
-          terminalIndex={shell?.index ?? 0}
-          mode={shell ? shellModeFor(shell.sessionId, shell.index) : "host"}
-          onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
-        />
-      );
+      return renderShell(id);
     };
-    const dockControls = (dock: DockLocation): DockControls => ({
-      onNewTerminal: newTerminalFor === undefined ? undefined : () => newTerminal(dock),
-      newTerminalLabel: newTerminalFor === undefined ? undefined : `New terminal for ${newTerminalFor}`,
-      tabActions: shellModeActions,
-      terminalSwitcher: canOpenTerminals ? (
-        <TerminalSwitcherButton
-          groups={shellGroups}
-          newTerminalFor={newTerminalFor}
-          onPick={pickShell}
-          onNew={() => newTerminal(dock)}
-        />
-      ) : undefined,
-    });
+    // A maximized or sheeted dock covers the conversation, so a structured view
+    // there is not on screen.
+    const conversationShown = !rightSheetOpen && !(rightMaximized && !rightDockCollapsed);
     return (
       <div className="flex-1 flex flex-col min-h-0">
         <PaneDndController groupsByDock={groupsByDock} descriptorFor={dockDescriptor} onPlaceTab={placeVisibleTab}>
@@ -2530,6 +3128,7 @@ function AppContent({
             onToggleCollapse={toggleRightDock}
             sheet={rightDockSheet}
             maximized={rightMaximized}
+            onCramped={setMainCramped}
             left={
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
                 {selectedFilePath && (
@@ -2547,28 +3146,40 @@ function AppContent({
                     ? { id: MAIN_VIEW_IDS.agentPanel, role: "tabpanel", "aria-labelledby": MAIN_VIEW_IDS.agentTab }
                     : {})}
                 >
-                  {activeSession?.view === "structured" ? (
+                  {surface === "structured" ? (
                     <StructuredSessionStack
-                      active={!fileShown}
+                      onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
+                      active={!fileShown && conversationShown}
                       activeSessionId={activeSessionId!}
-                      sessions={sessions.filter((session) => session.view === "structured")}
+                      missingCreating={missingCreating}
+                      sessions={structuredSessions}
                       persistent={webSettings.persistentStructuredViews}
                       maxPersistentViews={webSettings.maxPersistentStructuredViews}
                       renderSession={(session, active, selected) => (
                         <StructuredView
                           active={active}
                           selected={selected}
+                          feedOnly={session.view !== "structured"}
+                          paneApprovals={session.pending_approvals}
                           sessionId={session.id}
-                          readOnly={serverAbout?.read_only}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
                           rateLimitFailoverTo={session.rate_limit_failover_to}
+                          hidden={session.hidden}
+                          rateLimitPoolExhausted={session.rate_limit_pool_exhausted}
+                          accessRequest={session.access_request}
+                          accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
+                          accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                          pluginPrompts={session.plugin_prompts}
+                          sessionTitle={(id) => sessions.find((s) => s.id === id)?.title}
+                          onSessionMutation={applySessionMutation}
                           settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                           agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
                           onOpenSettings={openSettings}
                           tool={session.tool}
                           acpAgent={session.acp_agent ?? null}
                           startedBefore={hasStartedBefore(session)}
+                          sessionStopped={session.status === "Stopped"}
                           acpProvider={session.acp_provider ?? null}
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
@@ -2595,14 +3206,18 @@ function AppContent({
                           }
                           canRestartAgent={canRestartAgent}
                           newSessionLike={newSessionLike(session)}
+                          initialPromptError={session.initial_prompt_error}
+                          initialPromptErrorCode={session.initial_prompt_error_code}
                         />
                       )}
                     />
                   ) : (
                     <TerminalSessionStack
                       readOnly={caps.readOnly}
+                      onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       recoveryCurrentIds={recoveryCurrentIds}
                       activeSessionId={activeSessionId!}
+                      missingCreating={missingCreating}
                       sessions={sessions.filter((session) => session.view !== "structured")}
                       persistent={webSettings.persistentTerminals}
                       maxPersistentTerminals={webSettings.maxPersistentTerminals}
@@ -2652,7 +3267,7 @@ function AppContent({
                   onActivate={(id) => activateTab("right", id)}
                   onMove={movePaneAny}
                   onClose={closePaneAny}
-                  {...dockControls("right")}
+                  {...terminalControls("right")}
                   maximize={
                     rightDockSheet
                       ? undefined
@@ -2670,7 +3285,7 @@ function AppContent({
               onActivate={(id) => activateTab("bottom", id)}
               onMove={movePaneAny}
               onClose={closePaneAny}
-              {...dockControls("bottom")}
+              {...terminalControls("bottom")}
             />
           )}
         </PaneDndController>
@@ -2698,7 +3313,7 @@ function AppContent({
               setSendDialogOpen(false);
               // Close the diff viewer to show the agent transcript or terminal
               // after dispatching feedback. The file remains in the diff list.
-              setSelectedFile(null);
+              closeFile();
               toastBus.handler?.info("Comments sent to agent");
             }}
           />
@@ -2719,7 +3334,7 @@ function AppContent({
           cityhall={caps.cityhall}
           theme={resolvedTheme}
           link={searchParams.get("link")}
-          selectedSessionId={activeSessionId}
+          selectedSessionId={searchParams.get("session")}
           onSelectSession={selectPluginPageSession}
           renderSession={() => {
             if (!sessionsLoaded) return { title: "", view: <MainPaneSkeleton /> };
@@ -2727,8 +3342,12 @@ function AppContent({
             return activeSession ? { title: activeSession.title, view: renderSessionLayout() } : null;
           }}
           renderSessionMenu={renderSessionMenu}
+          banner={singlePane && !sidebarPluginPage ? bannerStack : undefined}
         />
       );
+    }
+    if (terminalMatch) {
+      return <HomeTerminalPage available={homeTerminalOffered} ownHeader={singlePane} onBack={handleClosePluginPage} />;
     }
     if (suggestionsMatch) {
       return (
@@ -2763,51 +3382,71 @@ function AppContent({
       );
     }
     if (showSettings) {
+      const profileParam = searchParams.get("profile");
+      const settingsProfileQuery = profileParam ? `?profile=${encodeURIComponent(profileParam)}` : "";
       return (
-        <SettingsView
-          banner={singlePane ? bannerStack : undefined}
-          tab={settingsTab}
-          onClose={handleCloseSettings}
-          onSelectTab={(t) => {
-            const p = searchParams.get("profile");
-            // Marks a tab opened from the mobile section list, so its Back pops to it.
-            navigate(`/settings/${t}${p ? `?profile=${encodeURIComponent(p)}` : ""}`, {
-              state: { fromSettingsList: settingsTab === null },
-            });
-          }}
-          onShowList={() => {
-            if ((location.state as { fromSettingsList?: boolean } | null)?.fromSettingsList) {
-              navigate(-1);
-              return;
+        <SettingsRedirect tab={settingsTab} plugin={settingsPlugin} cityhall={caps.cityhall}>
+          <SettingsView
+            banner={singlePane ? bannerStack : undefined}
+            tab={settingsTab}
+            plugin={settingsPlugin}
+            onOpenPlugin={(id, name) =>
+              navigate(`${pluginSettingsPath(id)}${settingsProfileQuery}`, {
+                state: { settingsSubPage: { label: name, back: "Plugins" } satisfies SettingsSubPage },
+              })
             }
-            const p = searchParams.get("profile");
-            navigate(`/settings${p ? `?profile=${encodeURIComponent(p)}` : ""}`, { replace: true });
-          }}
-          onServerAboutRefresh={async () => {
-            await refreshServerAbout();
-            await refreshProjects();
-          }}
-          profile={searchParams.get("profile")}
-          historyKey={location.key}
-          onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
-          presetFocus={
-            searchParams.get("preset_provider") && searchParams.get("preset_criterion")
-              ? {
-                  providerId: searchParams.get("preset_provider")!,
-                  criterion: searchParams.get("preset_criterion")!,
-                  returnToSuggestions: searchParams.get("from") === "suggestions",
-                }
-              : undefined
-          }
-          field={searchParams.get("field")}
-          onSelectProfile={(p) => {
-            const next = new URLSearchParams(searchParams);
-            next.set("profile", p);
-            setSearchParams(next, { replace: true });
-          }}
-          readOnly={caps.readOnly}
-          cityhall={caps.cityhall}
-        />
+            onClosePlugin={() => {
+              if (settingsSubPageOf(location.state)) navigate(-1);
+              else navigate(`/settings/plugins${settingsProfileQuery}`, { replace: true });
+            }}
+            onClose={handleCloseSettings}
+            onSelectTab={(t, plugin) => {
+              // Marks a tab opened from the mobile section list, so its Back pops to it.
+              navigate(`${plugin ? pluginSettingsPath(plugin) : `/settings/${t}`}${settingsProfileQuery}`, {
+                state: { fromSettingsList: settingsTab === null },
+              });
+            }}
+            onShowList={() => {
+              // A sub-page (a Profile opened from the Profiles list) is its own entry: back pops to the page below.
+              if (settingsSubPageOf(location.state)) {
+                navigate(-1);
+                return;
+              }
+              if ((location.state as { fromSettingsList?: boolean } | null)?.fromSettingsList) {
+                navigate(-1);
+                return;
+              }
+              navigate(`/settings${settingsProfileQuery}`, { replace: true });
+            }}
+            onServerAboutRefresh={async () => {
+              await refreshServerAbout();
+              await refreshProjects();
+            }}
+            profile={searchParams.get("profile")}
+            historyKey={location.key}
+            navigationType={navigationType}
+            subPage={settingsSubPageOf(location.state)}
+            onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
+            presetFocus={
+              searchParams.get("preset_provider") && searchParams.get("preset_criterion")
+                ? {
+                    providerId: searchParams.get("preset_provider")!,
+                    criterion: searchParams.get("preset_criterion")!,
+                    returnToSuggestions: searchParams.get("from") === "suggestions",
+                  }
+                : undefined
+            }
+            field={searchParams.get("field")}
+            onSelectProfile={(p) => {
+              const next = new URLSearchParams(searchParams);
+              next.set("profile", p);
+              setSearchParams(next, { replace: true });
+            }}
+            readOnly={caps.readOnly}
+            cityhall={caps.cityhall}
+            daemonPlatform={serverAbout?.platform}
+          />
+        </SettingsRedirect>
       );
     }
 
@@ -2817,10 +3456,10 @@ function AppContent({
     // reappears once the fetch lands. Hold the minimal pre-auth shell
     // until the first fetch settles, then let the real fallback decide.
     // See #1351.
-    if (activeSessionId && openedSessionUnread) {
+    if (activeSessionId && !missingCreating && openedSessionUnread) {
       return <TrashReadFailed onRetry={loadTrash} />;
     }
-    if (activeSessionId && !openedSessionSettled) {
+    if (activeSessionId && !missingCreating && !openedSessionSettled) {
       // The shell (TopBar + sidebar) already renders around this; fill the main
       // pane with a skeleton rather than blanking it until the first fetch lands.
       return <MainPaneSkeleton />;
@@ -2837,16 +3476,15 @@ function AppContent({
       );
     }
 
-    if (!activeWorkspace || !activeSession) {
+    if (!missingCreating && (!activeWorkspace || !activeSession)) {
       return (
         <Dashboard
           sessions={sessions}
           onSelectSession={handleSelectSession}
           onNewSession={handleNewSession}
-          onCloneFromUrl={handleCloneFromUrl}
+          sessionsLoaded={sessionsLoaded}
           readOnly={caps.readOnly}
           canManageProjects={caps.canManageProjects}
-          banner={setupBanner}
           canLinkSuggestions={!caps.nameOnlyWizard}
           canManageSuggestions={caps.canManageSuggestions}
           onEditSuggestionPreset={
@@ -2863,7 +3501,6 @@ function AppContent({
           }}
           onViewAllSuggestions={() => requestNavigate("/suggestions")}
           onOpenSuggestionsMarketplace={() => requestNavigate("/settings/plugins?marketplace=suggestions")}
-          tourActive={tour.isTourActive}
         />
       );
     }
@@ -2880,7 +3517,9 @@ function AppContent({
       return (
         <MobileMainPane
           onStartSession={(id) => void handleStartSession(id)}
+          onDeleteSession={caps.readOnly ? undefined : handleDeleteSession}
           onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
+          onSessionMutation={applySessionMutation}
           readOnly={caps.readOnly}
           recoveryCurrentIds={recoveryCurrentIds}
           view={rightPanelView}
@@ -2896,7 +3535,7 @@ function AppContent({
           canRestartAgent={canRestartAgent}
           newSessionLike={newSessionLike}
           pairedShell={{
-            session: (mobileShellShown && sessionById.get(mobileShellShown.sessionId)) ?? null,
+            session: shellOwner(mobileShellShown?.sessionId),
             index: mobileShellShown?.index ?? 0,
           }}
           shellMode={mobileShellShown ? shellModeFor(mobileShellShown.sessionId, mobileShellShown.index) : "host"}
@@ -2904,8 +3543,11 @@ function AppContent({
             mobileShellShown && setShellMode(mobileShellShown.sessionId, mobileShellShown.index, mode)
           }
           pairedMounted={pairedMounted}
+          surface={surface}
+          cardSessions={deviceSurface.cardSessions}
           activeSession={activeSession ?? null}
           activeSessionId={activeSessionId}
+          missingCreating={missingCreating}
           sessions={sessions}
           webSettings={webSettings}
           selectedFilePath={selectedFilePath}
@@ -2954,6 +3596,7 @@ function AppContent({
       compactionReminderPercent: serverAbout?.acp_compaction_reminder_percent ?? 75,
       noticeDisplay: serverAbout?.acp_notice_display ?? "persistent",
       noticeTimeoutSecs: serverAbout?.acp_notice_timeout_secs ?? 10,
+      showMessageTimes: serverAbout?.acp_show_message_times ?? false,
     }),
     [
       serverAbout?.acp_show_tool_durations,
@@ -2963,134 +3606,94 @@ function AppContent({
       serverAbout?.acp_compaction_reminder_percent,
       serverAbout?.acp_notice_display,
       serverAbout?.acp_notice_timeout_secs,
+      serverAbout?.acp_show_message_times,
     ],
   );
 
-  const tourScope: TourScope =
-    !activeWorkspace || !activeSession
-      ? "dashboard"
-      : activeSession.view === "structured"
-        ? "structured-view"
-        : "session";
-  // First-run tour "seen" state, sourced from the backend (app_state) so it
-  // follows the user across browsers and devices. `tourSeenKnown` stays false
-  // until settings resolve, so the tour never flashes on a `false` default
-  // while the request is in flight (and never auto-launches when the fetch
-  // fails). Fetched here in AppContent (post-auth) so the request runs as the
-  // authenticated user. `LEGACY_TOUR_SEEN_KEY` is the pre-#1832 per-browser
-  // flag, read once to migrate existing users so they are not re-shown the tour.
-  const [tourSeen, setTourSeen] = useState(false);
-  const [tourSeenKnown, setTourSeenKnown] = useState(false);
-
-  useEffect(() => {
-    fetchSettings().then((settings) => {
-      // Fetch failed: leave the seen state unknown so the tour does not
-      // auto-launch over an error/recovery screen. The menu trigger still works.
-      if (!settings) return;
-      const backendSeen = settings.app_state?.has_seen_web_tour === true;
-      const legacySeen = safeGetItem(LEGACY_TOUR_SEEN_KEY) === "1";
-      // Treat the legacy local flag as a suppression hint while the migration
-      // POST is in flight, so the tour cannot flash before the backend agrees.
-      const seenAtLoad = backendSeen || legacySeen;
-      setTourSeen(seenAtLoad);
-      setTourSeenKnown(true);
-      // Capture whether onboarding was already done at load so completing the
-      // tour this session does not then pop the tip-of-the-day on top of it.
-      tourSeenAtLoadRef.current = seenAtLoad;
-      if (legacySeen && !backendSeen) {
-        void markWebTourSeen().then((ok) => {
-          if (ok) safeRemoveItem(LEGACY_TOUR_SEEN_KEY);
-        });
-      }
-    });
-  }, []);
-
-  // Persist the seen flag when the user finishes or skips the tour. Optimistic:
-  // flip local state immediately so a failed POST (e.g. read-only 403) cannot
-  // re-auto-launch the tour for the rest of this page's lifetime.
-  const handleTourSeen = useCallback(() => {
-    setTourSeen(true);
-    void markWebTourSeen();
-  }, []);
-
-  // Only auto-launch on a settled, unobstructed dashboard. Any open overlay or
-  // an in-flight session route defers it (the flag stays unset until then).
-  const onSetup =
-    !!setupMatch ||
-    shouldRedirectToSetup({
-      status: setup.status ?? null,
-      readOnly: caps.readOnly,
-      cityhall: caps.cityhall,
-      automated: isAutomatedSession(),
-      pathname: location.pathname,
-    });
-  const tourAutoLaunchReady =
+  // Tips auto-pop only on a settled, unobstructed dashboard.
+  const dashboardSettled =
     serverAboutLoaded &&
-    // The shell stays behind a placeholder until setup status answers, and the tour needs the dashboard.
+    // The shell stays behind a placeholder until setup status answers, and first run opens the form first.
     setup.status !== undefined &&
-    !onSetup &&
+    !firstSessionPending &&
     sessionsLoaded &&
     !activeSessionId &&
     !fullPageView &&
+    !pluginPageMatch &&
     !showSessionWizard &&
     !showHelp &&
     !showAbout &&
+    !showAddDevice &&
     !showPalette &&
-    !projectForm;
-  const tour = useTour({
-    scope: tourScope,
-    readOnly: caps.readOnly,
-    isDesktop: !isCoarse,
-    autoLaunchReady: tourAutoLaunchReady,
-    seen: tourSeen,
-    seenKnown: tourSeenKnown,
-    onSeen: handleTourSeen,
-  });
-  // The symbol legend opens from the app's ⋯, beside whichever ⋯ opened it.
-  const [legend, setLegend] = useState<{ anchor: { x: number; y: number }; opener: HTMLElement | null } | null>(null);
-  const openLegend = useCallback(() => {
-    const opener = findTourAnchor(TOUR_ANCHORS.topbarMore);
-    const r = opener?.getBoundingClientRect();
-    setLegend({ anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 }, opener });
-  }, []);
-  const closeLegend = useCallback(() => setLegend(null), []);
-  const startTour = tour.startTour;
+    !projectForm &&
+    !scratchSettingsOpen &&
+    deletingSessions.length === 0 &&
+    !stoppingSessionId &&
+    !snoozeTargetId;
+  const openPageSettings = openPluginPage && openPluginPage.plugin_id;
+  const openPhoneTerminal = useCallback(() => {
+    if (readMissingCreating()) return;
+    if (activeSessionId) revealShell({ sessionId: HOME_OWNER, index: 0 });
+    else requestNavigate("/terminal");
+  }, [readMissingCreating, activeSessionId, revealShell]);
+  // On a plugin's page the header's ⋯ leads to that plugin's settings.
+  const headerMenuItems = useMemo<OverflowItem[]>(() => {
+    const items = [...(phoneSessionItems ?? [])];
+    // A Session's own Terminal is among its views, so this one names the computer there.
+    if (singlePane && homeTerminalOffered && !missingCreating)
+      items.unshift({
+        label: activeSessionId ? HOME_TERMINAL.title : "Terminal",
+        icon: SquareTerminal,
+        onClick: openPhoneTerminal,
+      });
+    if (openPageSettings)
+      items.push({
+        label: "Plugin settings",
+        icon: SlidersHorizontal,
+        onClick: () => requestNavigate(pluginSettingsPath(openPageSettings)),
+      });
+    return items;
+  }, [
+    phoneSessionItems,
+    openPageSettings,
+    singlePane,
+    homeTerminalOffered,
+    missingCreating,
+    activeSessionId,
+    openPhoneTerminal,
+  ]);
   const appMenu = useMemo(
     () =>
       appMenuItems({
         onOpenHelp: handleOpenHelp,
-        onOpenLegend: openLegend,
-        onStartTutorial: startTour,
         onOpenTips: tips.open,
         onOpenAbout: handleOpenAbout,
+        onAddDevice: caps.cityhall || caps.readOnly ? undefined : handleAddDevice,
         onLogout,
         loginRequired,
       }),
-    [handleOpenHelp, openLegend, startTour, tips.open, handleOpenAbout, onLogout, loginRequired],
+    [handleOpenHelp, tips.open, handleOpenAbout, caps, handleAddDevice, onLogout, loginRequired],
   );
 
-  // Auto-pop the tip-of-the-day once per load, after onboarding settles, like
-  // GIMP/DBeaver. Gated like the tour: only on a settled dashboard, only when a
-  // tip is unseen and tips are enabled, never while the welcome/telemetry/tour
-  // flows are up, and never in an automated browser session (so the modal can't
-  // intercept the rest of the Playwright suite). Only for users who already
-  // finished onboarding before this load: first-run users get the welcome and
-  // tour, not a tips modal piled on top. Reopen any time from the menu.
+  // Auto-pop the tip-of-the-day once per load, like GIMP/DBeaver: only on a
+  // settled dashboard, only when a tip is unseen and tips are enabled, never in
+  // an automated browser session (so the modal can't intercept the Playwright
+  // suite), and only once the user has created a few Sessions. Reopen any time
+  // from the menu.
   useEffect(() => {
     if (tipsAutoPoppedRef.current) return;
     const gate = shouldAutoPopTips({
       loaded: tips.loaded,
       hasUnseen: tips.hasUnseen,
-      tourSeenAtLoad: tourSeenAtLoadRef.current,
-      onboardingReady: tourAutoLaunchReady,
-      tourActive: tour.isTourActive,
+      sessionsCreated: tips.sessionsCreated,
+      dashboardSettled,
       automated: isAutomatedSession(),
     });
     if (!gate) return;
     tipsAutoPoppedRef.current = true;
-    // Defer one frame so the open happens off the effect body (mirrors the
-    // tour's begin()), keeping the state change out of the effect. The frame is
-    // deliberately NOT cancelled when this effect re-runs: `useTips()` returns a
+    // Defer one frame so the open happens off the effect body, keeping the
+    // state change out of the effect. The frame is deliberately NOT cancelled
+    // when this effect re-runs: `useTips()` returns a
     // fresh object each render, so `tips` changes identity on every render and
     // this effect re-runs constantly. Cancelling on re-run meant any render in
     // the ~16ms before the frame fired (an in-flight fetch resolving, the 3s
@@ -3099,7 +3702,7 @@ function AppContent({
     // appeared for that load. The ref already makes the pop one-shot, so the
     // only cleanup needed is on unmount (below).
     tipsAutoPopFrameRef.current = requestAnimationFrame(() => tips.open());
-  }, [tips, tourSeenKnown, tourAutoLaunchReady, tour.isTourActive]);
+  }, [tips, dashboardSettled]);
 
   // Drop a still-pending auto-pop frame on unmount only, so a committed open is
   // never cancelled by an unrelated re-render (see the effect above).
@@ -3113,69 +3716,55 @@ function AppContent({
   );
 
   // Hold the shell behind a placeholder until /api/about resolves, so
-  // CityHall-gated affordances (Clone URL, advanced sidebar) never flash in
+  // CityHall-gated affordances (the advanced sidebar) never flash in
   // before caps.cityhall settles. Early return (matching the other loading
   // gates) rather than a wrapper so the shell markup stays unindented. See #7.
-  const setupViewer = {
-    status: setup.status ?? null,
-    readOnly: caps.readOnly,
-    cityhall: caps.cityhall,
-    automated: isAutomatedSession(),
-  };
-  const setupBannerSteps = bannerSteps(setupViewer);
-  const setupBanner =
-    setupBannerSteps.length > 0 && setup.status ? (
-      <SetupBanner
-        steps={setup.status.steps}
-        open={setupBannerSteps}
-        onDismiss={() => void setup.update({ banner_dismissed: true })}
-      />
-    ) : null;
-
-  // On / and /setup, also hold it until setup status answers, so a fresh install never sees the dashboard
-  // flash before /setup. Deep links render without it, so a stalled /api/setup can't blank them.
-  if (!serverAboutLoaded || (setup.status === undefined && (location.pathname === "/" || setupMatch))) {
-    return <div className="h-(--app-height) bg-surface-900 safe-area-inset" />;
-  }
-  if (setupMatch) {
-    if (!setup.status) return <Navigate to="/" replace />;
-    return (
-      <SetupWizardPage
-        status={setup.status}
-        about={serverAbout}
-        profile={serverAbout?.profile ?? ""}
-        refresh={setup.refresh}
-        onLeave={() => navigate("/")}
-      />
-    );
-  }
-  if (shouldRedirectToSetup({ ...setupViewer, pathname: location.pathname })) {
-    return <Navigate to="/setup" replace />;
+  // On /, also hold it until setup status answers, so first run's form opens over a settled dashboard. Deep links
+  // render without it, so a stalled /api/setup can't blank them.
+  if (!serverAboutLoaded || (setup.status === undefined && location.pathname === "/")) {
+    return <AppShellSkeleton />;
   }
 
   // A phone shows one page at a time, the landing page or a Session, with the session list in a drawer that pushes
   // the page aside as a card, as Muse and Claude's app do.
   const phoneDrawer = singlePane && !fullPageView && !focusMode;
-  const phoneHome = phoneDrawer && !activeSession;
+  const phoneHome = phoneDrawer && !activeSession && !missingCreating;
   const drawerPushed = phoneDrawer && sidebarOpen;
-  const phonePagesHostBanners = phoneDrawer || (singlePane && showSettings);
+  const phonePagesHostBanners = phoneDrawer || (singlePane && (showSettings || pluginPageMatch !== null));
 
   const bannerStack = (
     <BannerStack
+      about={aboutWatch}
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
-      tourActive={tour.isTourActive}
+      onRetryConnection={retryConnection}
+      askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
+      covered={drawerPushed}
     />
   );
+  const pluginPageTitle = pluginPageMatch ? (openPluginPage?.title ?? pluginPageMatch.params.pageId ?? "") : null;
+  let headerPage: { title: string; onBack: () => void } | undefined;
+  if (isMdUp && showSettings) headerPage = { title: "Settings", onBack: handleCloseSettings };
+  else if (isMdUp && !pluginPagesPending && pluginPageTitle !== null && !sidebarPluginPage)
+    headerPage = { title: pluginPageTitle, onBack: handleClosePluginPage };
+  else if (isMdUp && terminalMatch) headerPage = { title: HOME_TERMINAL.title, onBack: handleClosePluginPage };
   const topBar = (
     <TopBar
       activeWorkspace={activeWorkspace}
       activeSession={activeSession ?? null}
       onToggleSidebar={handleToggleSidebar}
       onOpenPalette={() => setShowPalette(true)}
-      terminal={caps.canUseTerminal ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") } : undefined}
+      terminal={
+        pageTerminals
+          ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle(), buttonRef: homeTerminal.toggleRef }
+          : caps.canUseTerminal && activeWorkspace && activeSession
+            ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") }
+            : undefined
+      }
       phoneFloating={singlePane && !fullPageView && !focusMode}
-      page={showSettings && isMdUp ? { title: "Settings", onBack: handleCloseSettings } : undefined}
-      sessionItems={phoneSessionItems}
+      page={headerPage}
+      pageSlot={isMdUp && sidebarPluginPage}
+      phonePageTitle={sidebarPluginPage ? openPluginPage?.title : undefined}
+      sessionItems={headerMenuItems}
       onOpenSessionMenu={
         singlePane && activeSession
           ? (x, y) =>
@@ -3203,6 +3792,7 @@ function AppContent({
           : undefined
       }
       needsYouCount={needsYouCount}
+      phoneNeedsYou={phoneNeedsYou}
       isDevBuild={isDebugBuild(serverAbout)}
       onGoDashboard={handleGoDashboard}
       onExitFocusMode={focusMode ? exitFocusMode : undefined}
@@ -3212,6 +3802,7 @@ function AppContent({
         !rightDockSheet &&
         !rightMaximized &&
         !fullPageView &&
+        !pluginPageMatch &&
         !!activeWorkspace &&
         !!activeSession &&
         !rightDockCollapsed
@@ -3237,27 +3828,24 @@ function AppContent({
             <div
               // The session drawer's colour on a phone: its home, and behind a Session card the drawer pushes aside, so
               // nothing lighter shows past the card's rounded edge.
-              className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 md:chrome-canvas text-text-primary overflow-hidden safe-area-inset`}
-              // What a phone's floating header covers, for the views that keep their banners and first lines clear of it.
-              style={
-                phoneDrawer
-                  ? ({ "--phone-header-h": "76px", "--phone-overlay-top": "76px" } as CSSProperties)
-                  : undefined
-              }
+              className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 text-text-primary overflow-hidden safe-area-inset`}
             >
               {phoneDrawer && (
-                // Under the clock, which an installed app draws beneath: the page colour, never content. Fixed and opaque,
-                // so iOS 26 tints the status bar from it rather than blurring; under sheets and dialogs, and following the
-                // visible viewport while the keyboard pans the page.
-                <div
-                  className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-[env(safe-area-inset-top)] transition-colors duration-[400ms] [mask-image:linear-gradient(to_bottom,#000_calc(100%-0.375rem),transparent)] ${
-                    drawerPushed || phoneHome ? "bg-surface-950" : "bg-surface-900"
-                  }`}
-                />
+                <ClockStrip surface={drawerPushed || (phoneHome && !sidebarPluginPage) ? "950" : "900"} />
               )}
               {!phoneDrawer && (
-                // A phone's Settings heads its own page; a wide one puts Back and its search in this header.
-                <div className={showSettings ? "max-md:hidden" : undefined}>{topBar}</div>
+                // A phone's Settings and header plugin pages head themselves. A sidebar page uses the session header.
+                // Hidden here, not by a media query, which would drop a focused Back's focus before it can be handed on.
+                <div
+                  className={
+                    singlePane &&
+                    (showSettings || terminalMatch || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending))
+                      ? "hidden"
+                      : undefined
+                  }
+                >
+                  {topBar}
+                </div>
               )}
               {/* A phone's pages host the banners under their own top controls. */}
               {!phonePagesHostBanners && bannerStack}
@@ -3286,6 +3874,7 @@ function AppContent({
                     onSortChange={sidebar.selectSort}
                     groups={sidebar.groups}
                     nestedGroups={sidebar.nestedGroups}
+                    hiddenGroups={hiddenGroups}
                     trashedWorkspaces={trashedWorkspaces}
                     trashedCount={trashedCount}
                     trashLoaded={trashLoaded}
@@ -3302,10 +3891,12 @@ function AppContent({
                     onToggleRepo={sidebar.toggleRepoCollapsed}
                     onToggleGroup={sidebar.toggleGroupCollapsed}
                     onNew={(prefill) => {
-                      setWizardPrefill(prefill?.group ? { group: prefill.group } : undefined);
+                      setWizardPrefill(
+                        prefill?.scratch ? { scratch: true } : prefill?.group ? { group: prefill.group } : undefined,
+                      );
                       setShowSessionWizard(true);
                     }}
-                    onGroupCreated={refreshSessions}
+                    onRefresh={refreshSessions}
                     onCreateSession={handleCreateSession}
                     onOpenPalette={() => setShowPalette(true)}
                     onPinProject={projectsReady ? handlePinProject : undefined}
@@ -3313,10 +3904,26 @@ function AppContent({
                     onEditProjectSettings={handleEditProjectSettings}
                     savedProjects={sidebar.savedProjects}
                     projects={projects}
+                    listsLoaded={
+                      sessionsLoaded &&
+                      !error &&
+                      !sessionsIncomplete &&
+                      projectsReady &&
+                      // CityHall gets no plugin entries.
+                      (caps.cityhall || pluginPages !== null)
+                    }
                     onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
                     onSettings={handleOpenSettings}
+                    serverSwitcher={
+                      !caps.cityhall && (
+                        <ServerSwitcher
+                          servers={servers}
+                          onManage={caps.readOnly ? undefined : () => openSettingsTab("security", "web.servers")}
+                        />
+                      )
+                    }
                     onDeleteSession={handleDeleteSession}
                     onRestoreSession={handleRestoreSession}
                     onEmptyTrash={handleEmptyTrash}
@@ -3327,6 +3934,7 @@ function AppContent({
                     readOnly={caps.readOnly}
                     canArrangeView={!caps.cityhall}
                     canManageProjects={caps.canManageProjects}
+                    canToggleMcp={!caps.cityhall}
                     pluginSortRef={sidebar.pluginSortRef}
                     onPluginSortChange={sidebar.selectPluginSort}
                     suggestions={{
@@ -3352,9 +3960,9 @@ function AppContent({
                   ref={cardRef}
                   // With a Session open on a phone this is a card over the session drawer: the drawer pushes it aside
                   // whole, header and all, as clawbolt's and Claude's apps do.
-                  className={`flex-1 flex flex-col min-h-0 min-w-0 ${PUSH_MOTION} ${phoneHome ? "max-md:pt-[var(--phone-header-h)]" : ""} ${
+                  className={`flex-1 flex flex-col min-h-0 min-w-0 ${PUSH_MOTION} ${
                     phoneDrawer
-                      ? `max-md:relative max-md:z-10 ${phoneHome ? "max-md:bg-surface-950" : "max-md:bg-surface-900"} max-md:has-[>[data-phone-banner]:not(:empty)]:[--phone-overlay-top:0px]`
+                      ? `max-md:relative max-md:z-10 ${phoneHome && !sidebarPluginPage ? "max-md:bg-surface-950" : "max-md:bg-surface-900"}`
                       : ""
                   } ${
                     drawerPushed
@@ -3363,23 +3971,32 @@ function AppContent({
                   }`}
                 >
                   {phoneDrawer && (
-                    // Floats over the Session, which scrolls beneath it; only its controls take taps. Placed by `top`, not a
-                    // transform, which would bound the ⋯ backdrop's `fixed` box to this strip.
-                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_button]:pointer-events-auto [&_[role=menu]]:pointer-events-auto [&_[data-testid=session-title-pill]]:pointer-events-auto">
-                      {topBar}
-                    </div>
+                    // Heads the card in its flow, so the Session starts under it. Placed by `top`, not a transform, which
+                    // would bound the ⋯ backdrop's `fixed` box to this strip.
+                    <div className="md:hidden relative top-[var(--vv-offset-top,0px)] z-30 shrink-0">{topBar}</div>
                   )}
                   {phoneDrawer && (
-                    // In the card's flow under the floating header, whose menus open over it. While it shows, the
-                    // views below it start right under it instead of clearing the header themselves.
+                    // In the card's flow under the header, whose menus open over it and which it follows when iOS pans.
                     <div
                       data-phone-banner
-                      className={`md:hidden shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
+                      className={`md:hidden relative top-[var(--vv-offset-top,0px)] z-20 shrink-0 mx-3 my-2 empty:my-0 ${PHONE_BANNER_CARD}`}
                     >
                       {bannerStack}
                     </div>
                   )}
                   {renderContent()}
+                  {homeTerminal.shown && (
+                    <div {...{ [PAGE_PANEL_ATTR]: "" }} className="contents">
+                      <BottomDock
+                        groups={[{ group: 0, tabs: homeTerminal.tabs, active: homeTerminal.active }]}
+                        descriptorFor={dockDescriptor}
+                        renderBody={renderShell}
+                        onActivate={homeTerminal.activate}
+                        onClose={(id) => void homeTerminal.close(id)}
+                        {...terminalControls("bottom")}
+                      />
+                    </div>
+                  )}
                   {phoneDrawer && (
                     // Dims the pushed-aside Session; a tap on it closes the drawer.
                     <button
@@ -3398,13 +4015,13 @@ function AppContent({
               </div>
 
               {titleMenu && renderSessionMenu(titleMenu)}
-              {legend && <SidebarLegend anchor={legend.anchor} onClose={closeLegend} opener={legend.opener} />}
 
               {showSessionWizard && (
                 <SessionWizard
                   restore={wizardRestore ?? undefined}
                   onReopenFailure={reopenFailure}
                   servedProfile={servedProfileReady ? serverAbout?.profile : undefined}
+                  servedProfileCheck={servedProfileCheck ?? undefined}
                   onRetryServedProfile={refreshServerAbout}
                   onClose={() => {
                     setShowSessionWizard(false);
@@ -3422,10 +4039,28 @@ function AppContent({
                     setWizardPrefill(undefined);
                     clearRestore();
                   }}
+                  onOpenCreating={(id) => {
+                    setShowSessionWizard(false);
+                    setWizardPrefill(undefined);
+                    clearRestore();
+                    if (window.innerWidth < 768) setSidebarOpen(false);
+                    refreshSessions();
+                    const from = activeSessionIdRef.current;
+                    void openOnceListed(id, {
+                      readList: (signal) => fetchSessions(signal),
+                      inject: injectSession,
+                      // Another Session opened meanwhile keeps the screen.
+                      open: () => {
+                        if (activeSessionIdRef.current === from) navigate(`/session/${encodeURIComponent(id)}`);
+                      },
+                    });
+                  }}
                   onCreatedInBackground={(session?: SessionResponse) => {
                     if (!session) return;
                     injectSession(session);
-                    toastBus.handler?.info(`"${session.title}" is ready`);
+                    // The open Session shows its own start.
+                    if (session.id !== activeSessionIdRef.current)
+                      toastBus.handler?.info(`"${session.title}" is ready`);
                   }}
                   prefill={wizardPrefill}
                   nameOnly={caps.nameOnlyWizard}
@@ -3463,15 +4098,14 @@ function AppContent({
                 />
               )}
 
-              {tour.tourElement}
-
               {showHelp && <HelpOverlay onClose={() => setShowHelp(false)} />}
               {terminalSwitcherOpen && canOpenTerminals && (
                 <TerminalSwitcherOverlay
                   groups={shellGroups}
                   newTerminalFor={isMdUp ? newTerminalFor : undefined}
+                  onShown={refreshHomeTerminals}
                   onPick={pickShell}
-                  onNew={() => newTerminal()}
+                  onNew={() => newShell()}
                   onClose={() => setTerminalSwitcherOpen(false)}
                 />
               )}
@@ -3488,6 +4122,7 @@ function AppContent({
               )}
 
               {showAbout && <AboutModal onClose={() => setShowAbout(false)} sessionId={activeSessionId} />}
+              {showAddDevice && <AddDeviceDialog onClose={closeAddDevice} />}
 
               {deletingSession && deletingCleanupDefaults && (
                 <DeleteSessionDialog
@@ -3530,7 +4165,10 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
-                        onSwitched: () => handleSwitchedToTerminal(switchViewTarget.sessionId),
+                        // Earlier switch clicks, on any Session, are now stale.
+                        onConfirm: () => supersedeSwitchView(),
+                        onSwitched: () =>
+                          handleSwitchedToTerminal(switchViewTarget.sessionId, switchViewTarget.preferenceAtOpen),
                       })}
                   sessionTitle={switchViewSession.title}
                   onCancel={() => setSwitchViewTarget(null)}
@@ -3553,6 +4191,8 @@ function AppContent({
                 ]}
                 onSearchChange={setPaletteQuery}
                 searching={conversationSearching}
+                plugins={pluginSearchGroups}
+                pluginsSearching={pluginsSearching}
               />
 
               {pluginLinkPicker}
@@ -3604,6 +4244,7 @@ function AppContent({
                 data-session-input={
                   activeSession &&
                   !fullPageView &&
+                  !pluginPageMatch &&
                   (!singlePane || rightPanelView === "agent" || rightPanelView === "paired")
                     ? ""
                     : undefined
@@ -3634,8 +4275,8 @@ function AppContent({
 
 function LazyFallback({ label }: { label: string }) {
   return (
-    <div className="flex h-full items-center justify-center bg-surface-900 text-text-dim">
-      <div className="text-xs font-mono uppercase tracking-wide">{label}</div>
+    <div className="flex h-full items-center justify-center bg-surface-900 text-text-secondary">
+      <div className="text-meta uppercase tracking-wide">{label}</div>
     </div>
   );
 }

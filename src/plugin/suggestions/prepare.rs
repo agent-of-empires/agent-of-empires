@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 /// Why `prepare` refused an item.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PrepareRefusal {
+pub enum PrepareRefusal {
     PromptTooLong,
     /// The source closed or changed, so the item cannot start.
     Stale,
@@ -145,7 +145,7 @@ fn resolve_projects(
 /// The profile's project mappings, keyed by provider and mapping key.
 pub(crate) type Mappings = HashMap<(String, String), Vec<String>>;
 
-pub(crate) fn load_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Mappings> {
+pub fn load_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Mappings> {
     let rows: Vec<(String, String, String)> = conn
         .prepare(
             "SELECT provider_id, mapping_key, projects_json FROM suggestion_mappings
@@ -175,7 +175,7 @@ pub(crate) fn load_mappings(conn: &Connection, profile: &str) -> anyhow::Result<
 /// Sets `resolved_project` (`{ name, path }` or `null`) on every snapshot item,
 /// through the same rules `prepare` applies. Touches the filesystem, so call it
 /// without the store lock.
-pub(crate) fn attach_projects(mappings: &Mappings, snapshot: &mut Value, registered: &[Project]) {
+pub fn attach_projects(mappings: &Mappings, snapshot: &mut Value, registered: &[Project]) {
     let Some(items) = snapshot["items"].as_array_mut() else {
         return;
     };
@@ -201,7 +201,7 @@ pub(crate) fn attach_projects(mappings: &Mappings, snapshot: &mut Value, registe
 /// what Start would create with. Run after [`attach_projects`], whose
 /// `resolved_project` it reads. Touches the filesystem, so call it without the
 /// store lock.
-pub(crate) fn attach_presets(
+pub fn attach_presets(
     profile: &str,
     stored: &[(String, String, Preset)],
     registered: &[Project],
@@ -226,6 +226,7 @@ pub(crate) fn attach_presets(
         }
     }
     let mut by_project: HashMap<String, Preset> = HashMap::new();
+    let required = crate::session::config::sandbox_required();
     for item in snapshot["items"].as_array_mut().into_iter().flatten() {
         let project = item["resolved_project"].clone();
         let own = stored_for(
@@ -247,7 +248,7 @@ pub(crate) fn attach_presets(
             "agent": effective.agent,
             "view": effective.view,
             "worktree": effective.worktree,
-            "sandbox": effective.sandbox,
+            "sandbox": effective.sandbox || required,
             "yolo": effective.yolo,
         });
         if !project.is_null() {
@@ -263,8 +264,24 @@ pub(crate) fn attach_presets(
     }
 }
 
+/// The item's own source, read without its mapping.
+///
+/// Separate from `find_item_with_mapping` for callers that want the source and
+/// nothing else: an undecodable stored mapping is a tolerated store state, and
+/// it must not cost a Session the source it was started for.
+pub fn item_source(
+    conn: &Connection,
+    profile: &str,
+    provider: &Provider,
+    id: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(find_item(conn, profile, provider, id)?
+        .map(|item| item.source_url)
+        .filter(|url| !url.is_empty()))
+}
+
 /// The live item plus the mapping its `mapping_key` names, if any.
-pub(crate) fn find_item_with_mapping(
+pub fn find_item_with_mapping(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -308,7 +325,7 @@ fn start_prompt(
 /// A mapping whose first path resolves supplies the project and the rest of
 /// its list as extras. Otherwise the provider's `project` hint applies; an
 /// extra is never promoted to primary.
-pub(crate) fn prepare(
+pub fn prepare(
     profile: &str,
     item: &Suggestion,
     preset: Option<&Preset>,
@@ -323,14 +340,19 @@ pub(crate) fn prepare(
         .map_err(|error| PrepareRefusal::Registry(error.to_string()))?;
     let (project, extras) =
         resolve_projects(&Resolver::new(&registered), item.project.as_deref(), mapped);
-    let effective = preset
+    let mut effective = preset
         .cloned()
         .unwrap_or_else(|| default_preset(&project_config(profile, project.as_ref())));
+    // A preset saved before `sandbox.required` was turned on.
+    effective.sandbox |= crate::session::config::sandbox_required();
     let describe = |p: &Project| json!({ "name": p.name, "path": p.path });
     Ok(json!({
         "title": item.draft.title,
         "initial_prompt": prompt,
         "customized": preset.is_some(),
+        "prompt_customized": preset
+            .and_then(|p| p.prompt.as_ref())
+            .is_some_and(|prompt| !prompt.trim().is_empty()),
         "source_ref": item.source_ref,
         "project": project.as_ref().map(describe),
         "extra_projects": extras.iter().map(describe).collect::<Vec<_>>(),
@@ -344,7 +366,7 @@ pub(crate) fn prepare(
 
 /// The preset fields whose default differs from `base` (the profile's) in at least
 /// one registered project: a per-kind editor cannot show one value for them.
-pub(crate) fn project_default_overrides(
+pub fn project_default_overrides(
     profile: &str,
     registered: &[Project],
     base: &Preset,
@@ -394,81 +416,19 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_project_override_marks_the_preset_default_it_changes() {
+    fn sandbox_required_sandboxes_a_saved_preset() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let scope = projects::ProjectScope::Global;
-        let mut sandboxed = Project::new("sandboxed", "/tmp/aoe-sandboxed", scope);
-        sandboxed.overrides.sandbox_enabled = Some(true);
-        let plain = Project::new("plain", "/tmp/aoe-plain", scope);
-        let base = default_preset(&resolve_config_or_warn("default"));
-        assert!(!base.sandbox);
-        assert_eq!(
-            project_default_overrides("default", &[plain.clone(), sandboxed], &base),
-            ["sandbox"]
-        );
-        assert!(project_default_overrides("default", &[plain], &base).is_empty());
-    }
-
-    /// The suggestion's agent: stored `(provider, criterion)` preset, then the
-    /// item's project, then the profile's `session.default_tool`, then `claude`.
-    #[test]
-    #[serial_test::serial]
-    fn the_suggested_agent_cascades_from_the_preset_through_the_project_to_the_profile() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let path = repo.to_string_lossy().into_owned();
-        let scope = projects::ProjectScope::Global;
-        projects::add("default", scope, Project::new("repo", &path, scope), false).unwrap();
-
-        let prepared = |preset: Option<&Preset>, project: Option<&str>| {
-            let mut i = item("a", "assigned");
-            i.project = project.map(String::from);
-            prepare("default", &i, preset, None).unwrap()["tool"].clone()
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let saved = Preset {
+            agent: "codex".into(),
+            view: PresetView::Terminal,
+            worktree: false,
+            sandbox: false,
+            yolo: false,
+            prompt: None,
         };
-        let set_project_tool = |tool: Option<&str>| {
-            projects::update_overrides("default", scope, "repo", |overrides| {
-                overrides.default_tool = tool.map(String::from);
-            })
-            .unwrap();
-        };
-
-        assert_eq!(prepared(None, Some("repo")), json!("claude"));
-        set_project_tool(Some("codex"));
-        assert_eq!(prepared(None, Some("repo")), json!("codex"));
-        assert_eq!(
-            prepared(None, Some("unregistered")),
-            json!("claude"),
-            "an unresolved project leaves the profile default in place"
-        );
-
-        crate::session::config::update_config(|config| {
-            config.session.default_tool = Some("opencode".to_string());
-        })
-        .unwrap();
-        assert_eq!(prepared(None, Some("repo")), json!("codex"));
-        assert_eq!(
-            prepared(None, None),
-            json!("opencode"),
-            "no resolved project falls back to the profile default"
-        );
-
-        set_project_tool(None);
-        assert_eq!(
-            prepared(None, Some("repo")),
-            json!("opencode"),
-            "an unset project tool inherits the profile default"
-        );
-
-        set_project_tool(Some("codex"));
-        let mut own = default_preset(&crate::session::config::Config::default());
-        own.agent = "gemini".into();
-        assert_eq!(
-            prepared(Some(&own), Some("repo")),
-            json!("gemini"),
-            "a stored criterion preset is narrower than the project"
-        );
+        let out = prepare("default", &item("a", "assigned"), Some(&saved), None).unwrap();
+        assert_eq!(out["sandbox"], true);
     }
 
     /// A repo cannot choose the agent: `session.default_tool` is repo-denied, so
@@ -651,52 +611,6 @@ mod tests {
     }
 
     #[test]
-    fn expand_substitutes_only_known_names_once() {
-        let vars: BTreeMap<String, String> = [
-            ("pr_number".to_string(), "42".to_string()),
-            ("repo".to_string(), "{pr_number}".to_string()),
-            ("name".to_string(), "日本語".to_string()),
-        ]
-        .into();
-        let cases = [
-            ("/aoe-review #{pr_number}", "/aoe-review #42"),
-            ("{pr_number}{pr_number}", "4242"),
-            ("{repo}", "{pr_number}"),
-            ("{bogus} {} { {pr_number", "{bogus} {} { {pr_number"),
-            ("{a{pr_number}}", "{a42}"),
-            ("no placeholders", "no placeholders"),
-            ("", ""),
-            ("é{pr_number}日 {é}", "é42日 {é}"),
-            ("{name}é{", "日本語é{"),
-        ];
-        for (template, expected) in cases {
-            assert_eq!(
-                expand(template, &vars).as_deref(),
-                Ok(expected),
-                "{template:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn expand_stops_at_the_prompt_bound() {
-        let vars: BTreeMap<String, String> = [("x".to_string(), "ab".to_string())].into();
-        assert!(expand(&"a".repeat(MAX_INITIAL_PROMPT_BYTES), &vars).is_ok());
-        assert_eq!(
-            expand(&"a".repeat(MAX_INITIAL_PROMPT_BYTES + 1), &vars),
-            Err(PromptTooLong)
-        );
-        // Exactly at the bound, then one byte over, through substitution.
-        let at = format!("{}{{x}}", "a".repeat(MAX_INITIAL_PROMPT_BYTES - 2));
-        assert_eq!(expand(&at, &vars).unwrap().len(), MAX_INITIAL_PROMPT_BYTES);
-        let over = format!("{}{{x}}", "a".repeat(MAX_INITIAL_PROMPT_BYTES - 1));
-        assert_eq!(expand(&over, &vars), Err(PromptTooLong));
-        // Many braces stay linear and verbatim.
-        let braces = "{".repeat(MAX_INITIAL_PROMPT_BYTES);
-        assert_eq!(expand(&braces, &vars).unwrap(), braces);
-    }
-
-    #[test]
     #[serial_test::serial]
     fn prepare_applies_the_template_in_place_of_the_draft_prompt() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -721,25 +635,6 @@ mod tests {
         assert_eq!(prompt(Some(&bomb)), Err(PrepareRefusal::PromptTooLong));
     }
 
-    /// A preset prompt keeps its line breaks and spacing through storage and expansion.
-    #[test]
-    #[serial_test::serial]
-    fn a_multi_line_preset_prompt_expands_with_its_whitespace_intact() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let template = "Review {repo}\n\n1. Find it.   Then run:\r\n2. Done\n";
-        let preset = Preset {
-            prompt: Some(template.to_string()),
-            ..default_preset(&crate::session::config::Config::default())
-        };
-        let stored: Preset =
-            serde_json::from_str(&serde_json::to_string(&preset).unwrap()).unwrap();
-        let prepared = prepare("default", &item("a", "assigned"), Some(&stored), None).unwrap();
-        assert_eq!(
-            prepared["initial_prompt"],
-            "Review acme/widgets\n\n1. Find it.   Then run:\r\n2. Done\n"
-        );
-    }
-
     #[test]
     fn prepare_refuses_a_stale_item() {
         let mut stale = item("a", "assigned");
@@ -748,110 +643,5 @@ mod tests {
             prepare("default", &stale, None, None),
             Err(PrepareRefusal::Stale)
         );
-    }
-
-    #[test]
-    fn an_absolute_path_hint_beats_a_project_named_like_it() {
-        let scope = projects::ProjectScope::Global;
-        let registered = [
-            Project::new("/tmp/aoe-by-path", "/tmp/aoe-decoy", scope),
-            Project::new("target", "/tmp/aoe-by-path", scope),
-        ];
-        assert_eq!(
-            Resolver::new(&registered)
-                .hint("/tmp/aoe-by-path")
-                .unwrap()
-                .name,
-            "target"
-        );
-        assert_eq!(
-            Resolver::new(&registered).hint("target").unwrap().path,
-            "/tmp/aoe-by-path"
-        );
-        let named_only = [Project::new("/tmp/aoe-by-name", "/tmp/aoe-x", scope)];
-        assert_eq!(
-            Resolver::new(&named_only)
-                .hint("/tmp/aoe-by-name")
-                .unwrap()
-                .path,
-            "/tmp/aoe-x",
-            "a path that names no project still falls back to the name"
-        );
-    }
-
-    #[test]
-    fn a_path_is_canonicalized_once_however_many_items_ask() {
-        let registered = [Project::new(
-            "api",
-            "/tmp/aoe-api",
-            projects::ProjectScope::Global,
-        )];
-        let resolver = Resolver::new(&registered);
-        for _ in 0..3 {
-            assert_eq!(resolver.path("/tmp/aoe-api").unwrap().name, "api");
-            assert_eq!(resolver.hint("/tmp/aoe-api").unwrap().name, "api");
-        }
-        assert_eq!(resolver.wanted.borrow().len(), 1);
-    }
-
-    #[test]
-    fn items_get_the_project_prepare_would_resolve() {
-        let conn = store();
-        let project = |name: &str, path: &str| {
-            let scope = projects::ProjectScope::Global;
-            Project::new(name, path, scope)
-        };
-        let registered = [
-            project("api", "/tmp/aoe-api"),
-            project("web", "/tmp/aoe-web"),
-            project("twin", "/tmp/aoe-twin-a"),
-            project("twin", "/tmp/aoe-twin-b"),
-        ];
-        put_mapping(
-            &conn,
-            "p",
-            "acme.github",
-            "o/r",
-            &["/tmp/aoe-web".to_string()],
-        )
-        .unwrap();
-        let mut snapshot = json!({ "items": [
-            { "provider_id": "acme.github", "id": "hint", "project": "api" },
-            { "provider_id": "acme.github", "id": "mapped", "project": "api", "mapping_key": "o/r" },
-            { "provider_id": "acme.github", "id": "ambiguous", "project": "twin" },
-            { "provider_id": "acme.github", "id": "none" },
-            { "provider_id": "other", "id": "unmapped", "mapping_key": "o/r" },
-        ]});
-        attach_projects(
-            &load_mappings(&conn, "p").unwrap(),
-            &mut snapshot,
-            &registered,
-        );
-        let resolved = |i: usize| snapshot["items"][i]["resolved_project"].clone();
-        assert_eq!(resolved(0)["name"], "api");
-        assert_eq!(
-            resolved(1),
-            json!({ "name": "web", "path": "/tmp/aoe-web" })
-        );
-        assert!(resolved(2).is_null(), "an ambiguous hint is never guessed");
-        assert!(resolved(3).is_null());
-        assert!(resolved(4).is_null(), "a mapping belongs to its provider");
-    }
-
-    #[test]
-    fn an_undecodable_stored_mapping_is_skipped() {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::plugin::suggestions::init(&conn).unwrap();
-        for (key, json) in [("good", r#"["/a"]"#), ("bad", "not json")] {
-            conn.execute(
-                "INSERT INTO suggestion_mappings (profile, provider_id, mapping_key, projects_json)
-                 VALUES ('p', 'x', ?1, ?2)",
-                [key, json],
-            )
-            .unwrap();
-        }
-        let mappings = load_mappings(&conn, "p").unwrap();
-        assert_eq!(mappings.len(), 1);
-        assert_eq!(mappings[&("x".into(), "good".into())], ["/a"]);
     }
 }

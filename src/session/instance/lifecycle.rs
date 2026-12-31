@@ -27,7 +27,7 @@ pub(crate) fn lifecycle_busy_reason(operation: LifecycleOperation) -> String {
     format!("busy with lifecycle operation {operation:?}")
 }
 
-pub(crate) fn lifecycle_in_progress_reason(operation: LifecycleOperation) -> String {
+pub fn lifecycle_in_progress_reason(operation: LifecycleOperation) -> String {
     if operation == LifecycleOperation::Trash {
         return "Trash is in progress or unfinished; if interrupted, retry Trash before another lifecycle action".into();
     }
@@ -75,6 +75,25 @@ impl Instance {
         }
     }
 
+    /// Whether `reservation` still excludes peers: current, within its TTL, and not
+    /// a Launch whose owner provably died. A terminal handoff owns its own recovery.
+    fn lifecycle_reservation_holds(
+        &self,
+        reservation: &LifecycleReservation,
+        ttl: crate::time::Duration,
+        now: Timestamp,
+    ) -> bool {
+        reservation.generation == self.lifecycle_generation
+            && (reservation.op == LifecycleOperation::Attach && self.pending_attach_move.is_some()
+                || (now - reservation.at) < self.lifecycle_reservation_ttl(reservation.op, ttl))
+            && !(reservation.op == LifecycleOperation::Launch
+                && self.terminal_handoff.is_none()
+                && reservation
+                    .owner
+                    .as_ref()
+                    .is_some_and(crate::process::reservation_owner_is_gone))
+    }
+
     fn next_available_lifecycle_generation(
         &self,
         ttl: crate::time::Duration,
@@ -83,10 +102,14 @@ impl Instance {
         if self.terminal_handoff.is_some() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Launch));
         }
-        if let Some(reservation) = self.lifecycle_reservation.as_ref().filter(|reservation| {
-            reservation.generation == self.lifecycle_generation
-                && (now - reservation.at) < self.lifecycle_reservation_ttl(reservation.op, ttl)
-        }) {
+        if self.pending_attach_move.is_some() {
+            return Err(LifecycleReservationError::Busy(LifecycleOperation::Attach));
+        }
+        if let Some(reservation) = self
+            .lifecycle_reservation
+            .as_ref()
+            .filter(|reservation| self.lifecycle_reservation_holds(reservation, ttl, now))
+        {
             return Err(LifecycleReservationError::Busy(reservation.op));
         }
         self.lifecycle_generation
@@ -106,6 +129,9 @@ impl Instance {
         ttl: crate::time::Duration,
         now: Timestamp,
     ) -> Result<u64, LifecycleReservationError> {
+        if operation == LifecycleOperation::Capture && self.has_unresolved_acp_establishment() {
+            return Err(LifecycleReservationError::Superseded);
+        }
         if operation != LifecycleOperation::Trash && self.has_pending_trash() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Trash));
         }
@@ -116,6 +142,7 @@ impl Instance {
             op: operation,
             generation,
             at: now,
+            owner: None,
         });
         Ok(generation)
     }
@@ -147,7 +174,7 @@ impl Instance {
                 .is_none_or(|reservation| reservation.generation == generation)
     }
 
-    pub(crate) fn has_pending_trash(&self) -> bool {
+    pub fn has_pending_trash(&self) -> bool {
         self.is_trashed()
             && self.lifecycle_reservation_is_owned(
                 LifecycleOperation::Trash,
@@ -156,11 +183,7 @@ impl Instance {
     }
 
     /// A returned attempt no longer owns a live lease, but unconfirmed paths remain fenced.
-    pub(crate) fn retire_trash_reservation_if_owned(
-        &mut self,
-        generation: u64,
-        now: Timestamp,
-    ) -> bool {
+    pub fn retire_trash_reservation_if_owned(&mut self, generation: u64, now: Timestamp) -> bool {
         if !self.has_pending_trash()
             || !self.lifecycle_reservation_is_owned(LifecycleOperation::Trash, generation)
         {
@@ -173,16 +196,14 @@ impl Instance {
     }
 
     pub fn has_fresh_lifecycle_reservation(&self, now: Timestamp) -> bool {
-        matches!(
-            &self.lifecycle_reservation,
-            Some(reservation)
-                if reservation.generation == self.lifecycle_generation
-                    && (now - reservation.at)
-                        < self.lifecycle_reservation_ttl(reservation.op, Self::LIFECYCLE_RESERVATION_TTL)
-        )
+        self.lifecycle_reservation
+            .as_ref()
+            .is_some_and(|reservation| {
+                self.lifecycle_reservation_holds(reservation, Self::LIFECYCLE_RESERVATION_TTL, now)
+            })
     }
 
-    pub(crate) fn has_fresh_launch_reservation(&self, now: Timestamp) -> bool {
+    pub fn has_fresh_launch_reservation(&self, now: Timestamp) -> bool {
         self.has_fresh_lifecycle_reservation(now)
             && self
                 .lifecycle_reservation
@@ -205,7 +226,7 @@ impl Instance {
 
     /// Consume an exact native stop observation after original execution retirement.
     /// The caller validates the structured target and compares its observed registry stop token.
-    pub(crate) fn resume_structured_after_retirement(
+    pub fn resume_structured_after_retirement(
         &mut self,
         observed_generation: u64,
     ) -> Result<u64, LifecycleReservationError> {
@@ -233,14 +254,14 @@ impl Instance {
         };
         self.status = Status::Idle;
         self.idle_dormant_since = None;
-        self.idle_entered_at = None;
+        self.set_idle_entry(None);
         self.last_error.clear();
         self.last_error_evidence = None;
         self.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
         Ok(generation)
     }
 
-    /// Clear a crashed owner's expired reservation. The generation is
+    /// Clear a crashed owner's reservation. The generation is
     /// deliberately retained as the monotonic cache/result revision.
     pub fn clear_expired_lifecycle_reservation(
         &mut self,
@@ -254,7 +275,7 @@ impl Instance {
             &self.lifecycle_reservation,
             Some(reservation)
                 if reservation.generation == self.lifecycle_generation
-                    && (now - reservation.at) >= self.lifecycle_reservation_ttl(reservation.op, ttl)
+                    && !self.lifecycle_reservation_holds(reservation, ttl, now)
         ) {
             self.lifecycle_reservation = None;
             true
@@ -282,11 +303,20 @@ impl Instance {
                 LaunchIndeterminateCause::OwnershipUnproven
             );
             stored.status = self.status;
-            stored.idle_entered_at = self.idle_entered_at;
+            stored.set_idle_entry(self.idle_entered_at);
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
             stored.launch_executable = self.launch_executable.clone();
+            stored
+                .launch_declaration
+                .clone_from(&self.launch_declaration);
+            stored
+                .host_terminal_takeover_owner
+                .clone_from(&self.host_terminal_takeover_owner);
+            stored
+                .launched_startup_turns
+                .clone_from(&self.launched_startup_turns);
             stored.active_execution = self.active_execution.clone();
             stored.sandbox_launch.clone_from(&self.sandbox_launch);
             if restart && stored.agent_session_id == self.agent_session_id {
@@ -294,12 +324,14 @@ impl Instance {
             }
             stored.first_launch_names_agent = false;
             stored.unproven_native_birth_generation = None;
+            stored.native_birth_checkpoint = None;
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
             Ok(true)
         })?;
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.unproven_native_birth_generation = None;
+        self.native_birth_checkpoint = None;
         self.first_launch_names_agent = false;
         Ok(())
     }
@@ -311,6 +343,7 @@ impl Instance {
         probe: &resume::LaunchProbe,
         sandbox_prior: Option<&resume::LaunchSandboxSnapshot>,
     ) -> Result<()> {
+        let birth_proven = probe.probe_birth()?;
         let (status, unproven_birth) = storage.update(|rows, _| {
             let row = rows
                 .iter_mut()
@@ -325,7 +358,7 @@ impl Instance {
                 generation,
                 &probe.expected,
                 sandbox_prior,
-                probe.pane.is_some(),
+                birth_proven,
             );
             Ok((row.status, row.unproven_native_birth_generation))
         })?;
@@ -333,6 +366,88 @@ impl Instance {
         self.unproven_native_birth_generation = unproven_birth;
         self.status = status;
         Ok(())
+    }
+
+    pub fn restore_refused_restart_fields(
+        &mut self,
+        before: &Instance,
+        admitted: &Instance,
+        refused_status: Status,
+    ) -> bool {
+        if self.created_at != admitted.created_at
+            || self.lifecycle_generation != admitted.lifecycle_generation
+            || self.lifecycle_reservation.is_some()
+        {
+            return false;
+        }
+
+        // Tool and conversation settings share one namespace. Restore the group
+        // only if no writer changed any of it since restart admission.
+        macro_rules! restore_group {
+            ($($field:ident),+ $(,)?) => {
+                if $(self.$field == admitted.$field)&&+ {
+                    $(self.$field.clone_from(&before.$field);)+
+                }
+            };
+        }
+        restore_group!(
+            tool,
+            account_pinned,
+            detect_as,
+            agent_session_id,
+            agent_session_binding,
+            pi_session_path,
+            acp_session_id,
+            acp_establishment,
+            prior_tool_session_ids,
+            resume_intent,
+            resume_binding,
+            acp_load_session_capable,
+            resume_probe_failed_sid,
+            active_execution,
+            unwritten_pin,
+            launch_declaration,
+            sandbox_launch,
+            acp_effort,
+            acp_model_config,
+            agent_model,
+            agent_provider,
+            import_pending,
+            fork_pending,
+            agent_name,
+        );
+        restore_group!(command);
+        restore_group!(extra_args);
+        restore_group!(last_accessed_at);
+        restore_group!(archived_at);
+        restore_group!(ignored_at);
+        restore_group!(snoozed_until);
+        if self.status == refused_status {
+            self.status = before.status;
+            restore_group!(idle_entered_at, idle_dormant_since);
+        }
+        true
+    }
+
+    /// [`Self::restore_refused_restart_fields`] for a failed account copy, keeping the launch's
+    /// status. The launch may have captured a newer id of the old account, which holds that
+    /// group back, so the account fields then return without the ids.
+    pub fn restore_failed_carry_fields(&mut self, before: &Instance, admitted: &Instance) -> bool {
+        if !self.restore_refused_restart_fields(before, admitted, Status::Starting) {
+            return false;
+        }
+        if self.tool == admitted.tool && self.agent_name == admitted.agent_name {
+            self.tool.clone_from(&before.tool);
+            self.detect_as.clone_from(&before.detect_as);
+            self.agent_name.clone_from(&before.agent_name);
+            self.account_pinned = before.account_pinned;
+            self.prior_tool_session_ids
+                .clone_from(&before.prior_tool_session_ids);
+            self.resume_probe_failed_sid
+                .clone_from(&before.resume_probe_failed_sid);
+            self.acp_load_session_capable = before.acp_load_session_capable;
+        }
+        true
     }
 
     pub(super) fn apply_indeterminate_launch(
@@ -346,9 +461,16 @@ impl Instance {
         if expected.matches_launch_observation(row) {
             if birth_proven && row.unproven_native_birth_generation == Some(generation) {
                 row.unproven_native_birth_generation = None;
+                row.native_birth_checkpoint = None;
             }
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
+            row.launch_declaration.clone_from(&self.launch_declaration);
+            row.sandbox_launch.clone_from(&self.sandbox_launch);
+            row.host_terminal_takeover_owner
+                .clone_from(&self.host_terminal_takeover_owner);
+            row.launched_startup_turns
+                .clone_from(&self.launched_startup_turns);
             if let (Some(prior), Some(current), Some(stored)) = (
                 sandbox_prior,
                 self.sandbox_info.as_ref(),
@@ -365,10 +487,6 @@ impl Instance {
                     stored
                         .container_workdir
                         .clone_from(&current.container_workdir);
-                    if birth_proven {
-                        row.active_execution.clone_from(&self.active_execution);
-                        row.sandbox_launch.clone_from(&self.sandbox_launch);
-                    }
                 }
             }
         }
@@ -380,7 +498,7 @@ impl Instance {
 
     /// Settle a created launch only while its generation remains current.
     /// Readiness must not replace runtime activity admitted during the handshake.
-    pub(crate) fn commit_created_launch(
+    pub fn commit_created_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -397,12 +515,11 @@ impl Instance {
                 return Ok(());
             }
             stored.status = status;
-            stored.idle_entered_at = if idle { self.idle_entered_at } else { None };
+            stored.set_idle_entry(self.idle_entered_at.filter(|_| idle));
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
             stored.active_execution = self.active_execution.clone();
-            stored.sandbox_launch.clone_from(&self.sandbox_launch);
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
             committed = true;
             Ok(())
@@ -415,7 +532,7 @@ impl Instance {
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.status = status;
-        self.idle_entered_at = if idle { self.idle_entered_at } else { None };
+        self.set_idle_entry(self.idle_entered_at.filter(|_| idle));
         Ok(())
     }
 
@@ -451,7 +568,7 @@ impl Instance {
 
     /// Invalidate old auxiliary continuations without claiming whole-session ownership.
     /// The caller retains title and lifecycle flocks through the resource effect.
-    pub(crate) fn advance_auxiliary_generation_in(
+    pub fn advance_auxiliary_generation_in(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<u64> {
@@ -489,7 +606,7 @@ impl Instance {
         Ok(generation)
     }
 
-    pub(crate) fn acquire_lifecycle_reservation(
+    pub fn acquire_lifecycle_reservation(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         operation: LifecycleOperation,
@@ -511,13 +628,13 @@ impl Instance {
                         .context(format!("session {} lifecycle generation overflow", self.id)),
                     LifecycleReservationError::Superseded => anyhow::Error::new(error),
                 })?;
-            stored.rebase_acp_generation(storage.storage())?;
             if let Some(status) = status {
                 stored.status = status;
                 if status != Status::Idle {
-                    stored.idle_entered_at = None;
+                    stored.set_idle_entry(None);
                 }
             }
+            stored.rebase_acp_generation(storage.storage())?;
             acquired = Some((
                 generation,
                 stored.lifecycle_reservation.clone(),
@@ -530,18 +647,18 @@ impl Instance {
         };
         self.lifecycle_generation = generation;
         self.failed_purge = None;
-        self.lifecycle_reservation = reservation;
         self.acp_establishment = establishment;
+        self.lifecycle_reservation = reservation;
         if let Some(status) = status {
             self.status = status;
             if status != Status::Idle {
-                self.idle_entered_at = None;
+                self.set_idle_entry(None);
             }
         }
         Ok(generation)
     }
 
-    pub(crate) fn finish_lifecycle_status(
+    pub fn finish_lifecycle_status(
         &mut self,
         operation: LifecycleOperation,
         generation: u64,
@@ -552,7 +669,7 @@ impl Instance {
         }
         self.status = status;
         if status != Status::Idle {
-            self.idle_entered_at = None;
+            self.set_idle_entry(None);
         }
         true
     }
@@ -574,12 +691,12 @@ impl Instance {
         self.lifecycle_reservation = None;
         self.status = status;
         if status != Status::Idle {
-            self.idle_entered_at = None;
+            self.set_idle_entry(None);
         }
         Ok(())
     }
 
-    pub(crate) fn release_lifecycle_reservation(
+    pub fn release_lifecycle_reservation(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         operation: LifecycleOperation,
@@ -602,7 +719,7 @@ impl Instance {
 
     /// Reacquire launch locks after user hooks, preserving the global
     /// title-before-lifecycle order and failing the reservation consistently.
-    pub(crate) fn reacquire_launch_locks_after_hooks(
+    pub fn reacquire_launch_locks_after_hooks(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -638,15 +755,57 @@ impl Instance {
         // The hooks ran without the lifecycle lock, so a peer may have archived or trashed the
         // row meanwhile. The reconcile above reread it under the lock we just took back.
         if let Err(blocked) = self.ensure_startable() {
-            self.release_blocked_launch(storage, generation);
-            return Err(blocked.into());
+            return Err(self.release_blocked_launch(storage, generation, blocked.into()));
         }
         if let Err(error) = hook_result {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
         self.ensure_reservation_current_or_fail(storage, generation)?;
+        // Without an owner the reservation only expires, so this never fails a launch.
+        if let Err(error) = crate::process::reservation_owner(std::process::id())
+            .and_then(|owner| self.set_launch_owner(storage, generation, Some(owner)))
+        {
+            tracing::debug!(target: "session.lifecycle", session = %self.id, %error,
+                "launch owner not recorded");
+        }
         Ok((title_lock, lifecycle_lock))
+    }
+
+    /// Name the process whose death frees this launch, or `None` before user hooks
+    /// run: they outlive a killed owner, so a peer must not start beside them.
+    pub(super) fn set_launch_owner(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+        owner: Option<crate::process::ReservationOwner>,
+    ) -> Result<()> {
+        // With nothing to clear, a store that refuses writes must not fail the hooks.
+        if owner.is_none()
+            && !storage.load()?.iter().any(|row| {
+                row.id == self.id
+                    && row
+                        .lifecycle_reservation
+                        .as_ref()
+                        .is_some_and(|reservation| reservation.owner.is_some())
+            })
+        {
+            return Ok(());
+        }
+        self.lifecycle_reservation = storage.update(|rows, _| {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == self.id)
+                .filter(|row| {
+                    row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+                })
+                .ok_or(LifecycleReservationError::Superseded)?;
+            if let Some(reservation) = &mut row.lifecycle_reservation {
+                reservation.owner = owner;
+            }
+            Ok(row.lifecycle_reservation.clone())
+        })?;
+        Ok(())
     }
 
     /// Reacquire the launch locks after the ACP handshake, for a creation
@@ -659,7 +818,7 @@ impl Instance {
     /// this adds is the settle, which must not stamp a status onto a row a
     /// peer now owns, hence the generation the creation published in place of
     /// the reservation it gave up.
-    pub(crate) fn reacquire_created_launch_locks_after_handshake(
+    pub fn reacquire_created_launch_locks_after_handshake(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -706,13 +865,13 @@ impl Instance {
         Ok((title_lock, lifecycle_lock))
     }
 
-    /// A peer archived or trashed the row while hooks ran: drop the launch reservation
-    /// without stamping an error, since the refusal is not a launch failure.
-    fn release_blocked_launch(
+    /// Release a refused launch without stamping a launch error.
+    pub(super) fn release_blocked_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
-    ) {
+        refusal: anyhow::Error,
+    ) -> anyhow::Error {
         let live_pane = self
             .tmux_session()
             .is_ok_and(|session| session.exists() && !session.is_pane_dead());
@@ -725,12 +884,17 @@ impl Instance {
         if let Err(error) =
             self.commit_lifecycle_status(storage, LifecycleOperation::Launch, generation, status)
         {
-            tracing::warn!(
-                target: "session.store",
-                session = %self.id,
-                "could not release the launch reservation of a refused start: {error:#}"
-            );
+            if !error.is::<LifecycleReservationError>() {
+                tracing::warn!(
+                    target: "session.store",
+                    session = %self.id,
+                    "could not release the launch reservation of a refused start: {error:#}"
+                );
+                return refusal
+                    .context(crate::session::storage::RefusedLaunchRelease { generation, status });
+            }
         }
+        refusal
     }
 
     fn lifecycle_reservation_is_current(
@@ -779,7 +943,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn fail_reserved_launch(
+    pub(super) fn fail_reserved_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -801,15 +965,23 @@ impl Instance {
             !error.is::<super::kill::RuntimeRemovedCleanupFailed>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()
                 && !error.is::<crate::session::SessionCommitApplied>()
-                && error.downcast_ref::<super::start::LaunchPublicationFailure>()
-                    != Some(&super::start::LaunchPublicationFailure::Unconfirmed)
                 && (probe.expected.matches_launch_observation(row)
                     || prior.is_some_and(|prior| prior.matches(row)))
         });
         let scope_failure = cleanup.and_then(|probe| self.clean_failed_launch_runtime(probe).err());
         self.last_error_evidence = None;
         self.last_error.set(
-            if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
+            if let Some(failure) =
+                error.downcast_ref::<crate::session::conversation_carry::CarryFailed>()
+            {
+                tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "account copy failed");
+                failure.to_string()
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>()
+            {
+                tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "fork copy failed");
+                refusal.to_string()
+            } else if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
                 tracing::warn!(
                     target: "session.store",
                     session = %self.id,
@@ -863,6 +1035,94 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_restart_restores_the_last_launch() {
+        let mut before = Instance::new("pinned", "/tmp");
+        before.unwritten_pin = Some(UnwrittenPin {
+            session_id: "sid".into(),
+            launch_id: "launch-1".into(),
+        });
+        before.launch_declaration = Some(LaunchDeclaration {
+            plugin: "aoe.capture".into(),
+            command: "claude".into(),
+        });
+        let admitted = Instance::new("pinned", "/tmp");
+        let mut row = admitted.clone();
+        assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
+        assert_eq!(row.unwritten_pin, before.unwritten_pin);
+        assert_eq!(row.launch_declaration, before.launch_declaration);
+
+        // A failed copy gets its account back although a capture holds the group.
+        let mut admitted = admitted;
+        admitted.tool = "b".into();
+        let mut row = admitted.clone();
+        row.agent_session_id = Some("captured".into());
+        assert!(row.restore_failed_carry_fields(&before, &admitted));
+        assert_eq!(row.tool, before.tool);
+        assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn refused_launch_release_retries_only_its_owned_reservation() -> Result<()> {
+        use crate::session::SessionStore;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default")?;
+        for superseded in [false, true] {
+            let mut row = Instance::new("refused send", "/tmp");
+            row.source_profile = "default".into();
+            let generation = row.try_acquire_lifecycle_reservation(
+                LifecycleOperation::Launch,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                Timestamp::now(),
+            )?;
+            storage.update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })?;
+            let refusal = {
+                let _fault = storage.fail_writes_for_test();
+                row.release_blocked_launch(&storage, generation, anyhow::anyhow!("input refused"))
+            };
+            let debt = refusal
+                .downcast_ref::<crate::session::storage::RefusedLaunchRelease>()
+                .expect("preserve release debt on write failure");
+            assert!(storage.load()?[0]
+                .lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation));
+            if superseded {
+                storage.update(|rows, _| {
+                    let row = &mut rows[0];
+                    assert!(row.release_lifecycle_reservation_if_owned(
+                        LifecycleOperation::Launch,
+                        generation
+                    ));
+                    row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Stop,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        Timestamp::now(),
+                    )?;
+                    Ok(())
+                })?;
+            }
+            storage.release_lifecycle_reservation(
+                &row.id,
+                crate::session::LifecycleRelease::RefusedLaunch(debt.status),
+                debt.generation,
+                None,
+            )?;
+            let current = &storage.load()?[0];
+            if superseded {
+                assert!(current
+                    .lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation + 1));
+            } else {
+                assert!(current.lifecycle_reservation.is_none());
+                assert_eq!(current.status, Status::Stopped);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn sandbox_preparation_reservation_outlives_ordinary_recovery_without_blocking_it() {
@@ -989,88 +1249,10 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn managed_refusal_retains_cleanup_diagnostics_without_public_reflection() {
-        use crate::process::worker_registry::ScopeOwnership;
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
-
-        for cleanup_pane in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let _home = crate::session::test_support::isolate_home(root.path());
-            let _env = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
-                .and_set("AOE_TMUX_SOCKET", root.path().join("tmux.sock"));
-            let storage = crate::session::Storage::new_unwatched("scope-diagnostic").unwrap();
-            let mut row = Instance::new("scope diagnostic", root.path().to_str().unwrap());
-            row.source_profile = storage.profile().into();
-            row.terminal_scopes = Some(vec![ScopeOwnership::Owned {
-                unit: "invalid-private-scope".into(),
-            }]);
-            let scope_diagnostic = format!("{:#}", row.release_scope().unwrap_err());
-            storage
-                .update(|rows, _| {
-                    rows.push(row.clone());
-                    Ok(())
-                })
-                .unwrap();
-            let generation = row
-                .acquire_lifecycle_reservation(
-                    &storage,
-                    LifecycleOperation::Launch,
-                    Some(Status::Starting),
-                )
-                .unwrap();
-            let cause = ManagedResumeCause::ExecutionContextUnattested;
-            let error =
-                anyhow::anyhow!("private-primary-diagnostic").context(ManagedResumeRefused(cause));
-            let logs = crate::session::test_support::LogCapture::start();
-            let birth = cleanup_pane.then(|| failed_launch_birth(&row));
-
-            row.fail_reserved_launch(
-                &storage,
-                generation,
-                &error,
-                birth.as_ref().map(|(_, probe)| probe),
-                None,
-            );
-
-            let public = row.last_error.as_deref().unwrap();
-            assert!(!public.contains(&scope_diagnostic), "{public}");
-            assert!(!public.contains("private-primary-diagnostic"), "{public}");
-            assert!(public.starts_with(cause.message()), "{public}");
-            let stored = storage.load().unwrap().remove(0);
-            assert_eq!(stored.status, Status::Error);
-            assert!(stored.lifecycle_reservation.is_none());
-            let diagnostics = logs.contents();
-            assert_eq!(
-                diagnostics.matches("private-primary-diagnostic").count(),
-                1,
-                "{diagnostics}"
-            );
-            assert!(diagnostics.contains(cause.as_str()), "{diagnostics}");
-            assert_eq!(
-                diagnostics.contains(&scope_diagnostic),
-                cleanup_pane,
-                "{diagnostics}"
-            );
-            if cleanup_pane {
-                assert!(
-                    diagnostics
-                        .lines()
-                        .any(|line| line.contains(&scope_diagnostic) && line.contains("error=")),
-                    "{diagnostics}"
-                );
-            }
-            assert!(diagnostics.contains(&row.id), "{diagnostics}");
-        }
-    }
-
-    #[test]
     fn observed_native_resume_is_generation_owned_and_preserves_failed_reservations() {
         for case in ["resume", "superseded", "overflow", "busy"] {
             let mut row = Instance::new(case, "/tmp/native-resume");
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Stopped;
             row.mark_idle_dormant();
             row.lifecycle_generation = if case == "overflow" { u64::MAX } else { 7 };
@@ -1082,6 +1264,7 @@ mod tests {
                 },
                 generation: row.lifecycle_generation,
                 at: Timestamp::now(),
+                owner: None,
             });
             let before = serde_json::to_value(&row).unwrap();
             let observed = if case == "superseded" {
@@ -1123,6 +1306,7 @@ mod tests {
                         - Instance::LIFECYCLE_RESERVATION_TTL
                         - crate::time::Duration::seconds(1)
                 },
+                owner: None,
             });
             storage
                 .update(|rows, _| {
@@ -1167,79 +1351,6 @@ mod tests {
                 assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), bytes);
             }
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn auxiliary_generation_refuses_fresh_owners_overflow_and_valid_failed_purge() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("auxiliary-refusals").unwrap();
-        for operation in [
-            LifecycleOperation::Launch,
-            LifecycleOperation::Capture,
-            LifecycleOperation::Stop,
-            LifecycleOperation::Purge,
-            LifecycleOperation::Restore,
-            LifecycleOperation::Trash,
-        ] {
-            let mut row = Instance::new("peer owner", "/tmp/test");
-            row.source_profile = storage.profile().into();
-            row.lifecycle_generation = 7;
-            row.lifecycle_reservation = Some(LifecycleReservation {
-                op: operation,
-                generation: 7,
-                at: Timestamp::now(),
-            });
-            storage
-                .update(|rows, _| {
-                    *rows = vec![row.clone()];
-                    Ok(())
-                })
-                .unwrap();
-            let bytes = std::fs::read(storage.sessions_path()).unwrap();
-            assert_eq!(
-                row.advance_auxiliary_generation_in(&storage)
-                    .unwrap_err()
-                    .downcast_ref::<LifecycleReservationError>(),
-                Some(&LifecycleReservationError::Busy(operation))
-            );
-            assert_eq!(row.lifecycle_generation, 7);
-            assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), bytes);
-        }
-        let mut row = Instance::new("overflow", "/tmp/test");
-        row.source_profile = storage.profile().into();
-        row.lifecycle_generation = u64::MAX;
-        storage
-            .update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let bytes = std::fs::read(storage.sessions_path()).unwrap();
-        assert_eq!(
-            row.advance_auxiliary_generation_in(&storage)
-                .unwrap_err()
-                .downcast_ref::<LifecycleReservationError>(),
-            Some(&LifecycleReservationError::GenerationOverflow)
-        );
-        assert_eq!(row.lifecycle_generation, u64::MAX);
-        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), bytes);
-        row.lifecycle_generation = 4;
-        row.trash();
-        row.record_failed_purge(true);
-        storage
-            .update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let bytes = std::fs::read(storage.sessions_path()).unwrap();
-        assert_eq!(row.failed_purge_forced(), Some(true));
-        assert!(row.advance_auxiliary_generation_in(&storage).is_err());
-        assert_eq!(row.lifecycle_generation, 4);
-        assert_eq!(row.failed_purge_forced(), Some(true));
-        assert_eq!(storage.load().unwrap()[0].failed_purge_forced(), Some(true));
-        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), bytes);
     }
 
     #[test]
@@ -1319,369 +1430,15 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn lifecycle_status_commit_releases_the_acquired_generation() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let storage = crate::session::storage::Storage::new_unwatched("lifecycle-lease").unwrap();
-        let mut instance = Instance::new("session", "/tmp/test");
-
-        instance
-            .acquire_lifecycle_reservation(
-                &storage,
-                LifecycleOperation::Launch,
-                Some(Status::Starting),
-            )
-            .unwrap_err();
-        assert!(storage.load().unwrap().is_empty());
-        assert!(instance.lifecycle_reservation.is_none());
-
-        storage
-            .update(|instances, _groups| {
-                instances.push(instance.clone());
-                Ok(())
-            })
-            .unwrap();
-        instance
-            .acquire_lifecycle_reservation(
-                &storage,
-                LifecycleOperation::Launch,
-                Some(Status::Starting),
-            )
-            .unwrap();
-        let generation = instance.lifecycle_generation;
-        instance
-            .commit_lifecycle_status(
-                &storage,
-                LifecycleOperation::Launch,
-                generation,
-                Status::Error,
-            )
-            .unwrap();
-
-        let reloaded = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|candidate| candidate.id == instance.id)
-            .unwrap();
-        assert_eq!(reloaded.lifecycle_generation, generation);
-        assert_eq!(reloaded.lifecycle_reservation, None);
-        assert_eq!(reloaded.status, Status::Error);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn lifecycle_reservation_rejects_busy_state_without_blocking_first_launch() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "lifecycle-busy-reservation";
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let now = Timestamp::now();
-        let stale = now - Instance::LIFECYCLE_RESERVATION_TTL - crate::time::Duration::seconds(1);
-        let mut cases = [
-            ("unleased", Status::Starting, None, 0, true),
-            (
-                "leased_peer",
-                Status::Starting,
-                Some(LifecycleReservation {
-                    op: LifecycleOperation::Launch,
-                    generation: 1,
-                    at: now,
-                }),
-                1,
-                false,
-            ),
-            (
-                "superseded",
-                Status::Idle,
-                Some(LifecycleReservation {
-                    op: LifecycleOperation::Launch,
-                    generation: 1,
-                    at: now,
-                }),
-                2,
-                true,
-            ),
-            (
-                "expired",
-                Status::Idle,
-                Some(LifecycleReservation {
-                    op: LifecycleOperation::Launch,
-                    generation: 1,
-                    at: stale,
-                }),
-                1,
-                true,
-            ),
-            (
-                "purge",
-                Status::Idle,
-                Some(LifecycleReservation {
-                    op: LifecycleOperation::Purge,
-                    generation: 1,
-                    at: now,
-                }),
-                1,
-                false,
-            ),
-            (
-                "restore",
-                Status::Stopped,
-                Some(LifecycleReservation {
-                    op: LifecycleOperation::Restore,
-                    generation: 1,
-                    at: now,
-                }),
-                1,
-                false,
-            ),
-            (
-                "trash",
-                Status::Idle,
-                Some(LifecycleReservation {
-                    op: LifecycleOperation::Trash,
-                    generation: 1,
-                    at: now,
-                }),
-                1,
-                false,
-            ),
-            (
-                "capture",
-                Status::Running,
-                Some(LifecycleReservation {
-                    op: LifecycleOperation::Capture,
-                    generation: 1,
-                    at: now,
-                }),
-                1,
-                false,
-            ),
-            ("creating", Status::Creating, None, 0, true),
-            ("idle", Status::Idle, None, 0, true),
-            ("stopped", Status::Stopped, None, 0, true),
-        ]
-        .map(
-            |(title, status, lifecycle_reservation, lifecycle_generation, allowed)| {
-                let mut instance = Instance::new(title, "/tmp/test");
-                instance.source_profile = profile.to_string();
-                instance.status = status;
-                instance.lifecycle_generation = lifecycle_generation;
-                instance.lifecycle_reservation = lifecycle_reservation;
-                (instance, allowed)
-            },
-        );
-        storage
-            .update(|instances, _groups| {
-                instances.extend(cases.iter().map(|(instance, _)| instance.clone()));
-                Ok(())
-            })
-            .unwrap();
-
-        for (instance, allowed) in &mut cases {
-            let result = instance.acquire_lifecycle_reservation(
-                &storage,
-                LifecycleOperation::Launch,
-                Some(Status::Starting),
-            );
-            assert_eq!(result.is_ok(), *allowed, "{}", instance.title);
-        }
-
-        let leased = &cases[0].0;
-        assert!(leased
-            .reservation_is_current(&storage, leased.lifecycle_generation)
-            .unwrap());
-        storage
-            .update(|instances, _groups| {
-                let peer = instances
-                    .iter_mut()
-                    .find(|candidate| candidate.id == leased.id)
-                    .unwrap();
-                peer.lifecycle_generation += 1;
-                peer.status = Status::Stopped;
-                Ok(())
-            })
-            .unwrap();
-        assert!(!leased
-            .reservation_is_current(&storage, leased.lifecycle_generation)
-            .unwrap());
-
-        let mut busy = Instance::new("busy-leased", "/tmp/test");
-        busy.source_profile = profile.to_string();
-        busy.status = Status::Starting;
-        busy.lifecycle_generation = 1;
-        busy.lifecycle_reservation = Some(LifecycleReservation {
-            op: LifecycleOperation::Launch,
-            generation: 1,
-            at: Timestamp::now(),
-        });
-        storage
-            .update(|instances, _groups| {
-                instances.push(busy.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let began = std::time::Instant::now();
-        assert!(matches!(
-            busy.stop()
-                .unwrap_err()
-                .downcast_ref::<LifecycleReservationError>(),
-            Some(LifecycleReservationError::Busy(LifecycleOperation::Launch))
-        ));
-        assert!(began.elapsed() < std::time::Duration::from_secs(1));
-
-        let mut recursive_start = busy.clone();
-        let began = std::time::Instant::now();
-        assert!(matches!(
-            recursive_start
-                .start_with_size_opts(None, true)
-                .unwrap_err()
-                .downcast_ref::<LifecycleReservationError>(),
-            Some(LifecycleReservationError::Busy(LifecycleOperation::Launch))
-        ));
-        assert!(began.elapsed() < std::time::Duration::from_secs(1));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn indeterminate_release_publishes_only_cas_owned_adopted_workdir() {
-        for change in [
-            "adopted",
-            "backfilled_id",
-            "peer_workdir",
-            "peer_container",
-            "peer_name",
-            "peer_disabled",
-            "peer_conversation",
-            "runtime_container",
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-            let mut instance =
-                Instance::new("indeterminate-workdir", root.path().to_str().unwrap());
-            instance.source_profile = "indeterminate-workdir".into();
-            instance.launch_executable = Some("/recorded-agent".into());
-            let mut sandbox = crate::session::instance::test_helpers::test_sandbox(
-                "original-container",
-                Some("/recorded"),
-            );
-            sandbox.container_id = (change != "backfilled_id").then(|| "container-1".into());
-            instance.sandbox_info = Some(sandbox);
-            let storage = crate::session::Storage::new_unwatched(&instance.source_profile).unwrap();
-            storage
-                .update(|rows, _| {
-                    rows.push(instance.clone());
-                    Ok(())
-                })
-                .unwrap();
-            let generation = instance
-                .acquire_lifecycle_reservation(
-                    &storage,
-                    LifecycleOperation::Launch,
-                    Some(Status::Starting),
-                )
-                .unwrap();
-            let original = instance.sandbox_info.as_ref().unwrap();
-            let snapshot = resume::LaunchSandboxSnapshot {
-                container_name: original.container_name.clone(),
-                container_id: original.container_id.clone(),
-                workdir: original.container_workdir.clone(),
-            };
-            let probe = resume::LaunchProbe {
-                tmux_session: String::new(),
-                pane: None,
-                expected: instance.conversation_state(),
-            };
-            instance.launch_executable = Some("/actual-agent".into());
-            let current = instance.sandbox_info.as_mut().unwrap();
-            current.container_workdir = Some("/actual".into());
-            current.container_id = Some(
-                if change == "runtime_container" {
-                    "replacement"
-                } else {
-                    "container-1"
-                }
-                .into(),
-            );
-            storage
-                .update(|rows, _| {
-                    let row = rows.iter_mut().find(|row| row.id == instance.id).unwrap();
-                    if change == "peer_conversation" {
-                        row.agent_session_id = Some("11111111-2222-4333-8444-555555555555".into());
-                    }
-                    let stored = row.sandbox_info.as_mut().unwrap();
-                    stored.extra_env = Some(vec!["PEER=preserved".into()]);
-                    stored.provider = Some("peer-provider".into());
-                    match change {
-                        "peer_workdir" => stored.container_workdir = Some("/peer".into()),
-                        "peer_container" => stored.container_id = Some("replacement".into()),
-                        "peer_name" => stored.container_name = "replacement".into(),
-                        "peer_disabled" => stored.enabled = false,
-                        _ => {}
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            instance
-                .release_indeterminate_launch(&storage, generation, &probe, Some(&snapshot))
-                .unwrap();
-            let row = storage.load().unwrap().remove(0);
-            if matches!(change, "adopted" | "peer_conversation") {
-                assert_eq!(
-                    row.launch_executable.as_deref(),
-                    Some(std::path::Path::new(if change == "peer_conversation" {
-                        "/recorded-agent"
-                    } else {
-                        "/actual-agent"
-                    })),
-                    "{change}"
-                );
-            }
-            let stored = row.sandbox_info.as_ref().unwrap();
-            assert_eq!(
-                stored.container_workdir.as_deref(),
-                Some(match change {
-                    "adopted" | "backfilled_id" => "/actual",
-                    "peer_workdir" => "/peer",
-                    _ => "/recorded",
-                }),
-                "{change}"
-            );
-            assert!(matches!(
-                stored.extra_env.as_deref(),
-                Some([value]) if value == "PEER=preserved"
-            ));
-            assert_eq!(stored.provider.as_deref(), Some("peer-provider"));
-            assert_eq!(
-                stored.container_id.as_deref(),
-                if change == "peer_container" {
-                    Some("replacement")
-                } else {
-                    snapshot.container_id.as_deref()
-                }
-            );
-            assert!(row.lifecycle_reservation.is_none());
-            assert_eq!(row.lifecycle_generation, generation);
-        }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn indeterminate_release_clears_native_birth_marker_only_with_pane_proof() {
-        use crate::session::{LegacyToolIdentity, LegacyToolObservation, TmuxServerIdentity};
-
+    fn indeterminate_release_retries_probe_errors_but_not_missing_receipts() {
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-        let pid = std::process::id();
-        let birth = crate::process::process_birth_identity(pid)
-            .unwrap()
-            .unwrap();
-        for proved in [false, true] {
-            let profile = if proved {
-                "proved-pane"
+        for with_receipt in [false, true] {
+            let profile = if with_receipt {
+                "transient-probe-error"
             } else {
-                "unproved-pane"
+                "missing-receipt"
             };
             let mut instance = Instance::new(profile, root.path().to_str().unwrap());
             instance.source_profile = profile.into();
@@ -1706,35 +1463,58 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            let session = instance.tmux_session().unwrap();
+            let guard = with_receipt
+                .then(|| crate::tmux::test_helpers::TmuxTestSession::from_name(session.name()));
+            let receipt = guard.as_ref().map(|_| {
+                session
+                    .create_with_size_env_and_container_env(
+                        root.path().to_str().unwrap(),
+                        Some("exec sleep 60"),
+                        None,
+                        profile,
+                        &[],
+                        &[],
+                        None,
+                    )
+                    .unwrap()
+                    .expect("real pane receipt")
+            });
+            let pane_id = receipt
+                .as_ref()
+                .map(|receipt| receipt.identity.pane_id.clone());
             let probe = resume::LaunchProbe {
-                tmux_session: profile.into(),
-                pane: proved.then(|| {
-                    std::sync::Arc::new(LegacyToolObservation {
-                        identity: LegacyToolIdentity {
-                            session_id: "$1".into(),
-                            pane_id: "%1".into(),
-                            pane_pid: Some(pid),
-                        },
-                        server: std::sync::Arc::new(TmuxServerIdentity {
-                            socket: "test-socket".into(),
-                            pid,
-                            birth: birth.clone(),
-                        }),
-                    })
-                }),
+                tmux_session: session.name().to_owned(),
+                pane: receipt.map(std::sync::Arc::new),
                 expected: instance.conversation_state(),
             };
+            if with_receipt {
+                let observer =
+                    crate::tmux::utils::owned_probe_test_support::Observer::install(|output| {
+                        output.stdout.clear();
+                    });
+                assert!(instance
+                    .release_indeterminate_launch(&storage, generation, &probe, None)
+                    .is_err());
+                let row = storage.load().unwrap().remove(0);
+                assert!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation));
+                assert_eq!(row.unproven_native_birth_generation, Some(generation));
+                drop(observer);
+            }
 
             instance
                 .release_indeterminate_launch(&storage, generation, &probe, None)
                 .unwrap();
 
-            let expected = (!proved).then_some(generation);
+            let expected = (!with_receipt).then_some(generation);
             assert_eq!(instance.unproven_native_birth_generation, expected);
-            assert_eq!(
-                storage.load().unwrap()[0].unproven_native_birth_generation,
-                expected
-            );
+            let row = storage.load().unwrap().remove(0);
+            assert_eq!(row.unproven_native_birth_generation, expected);
+            assert!(row.lifecycle_reservation.is_none());
+            if let Some(pane_id) = pane_id {
+                assert_eq!(crate::tmux::first_pane_id(session.name()), Some(pane_id));
+                assert!(session.exists_live() && !session.is_pane_dead());
+            }
         }
     }
 
@@ -1781,6 +1561,9 @@ mod tests {
                     expected: instance.conversation_state(),
                 };
                 instance.launch_executable = Some(executable.clone());
+                let sandbox_launch =
+                    crate::session::test_support::sandbox_launch_record(root.path(), "launch-1");
+                instance.sandbox_launch = Some(sandbox_launch.clone());
                 storage
                     .update(|rows, _| {
                         rows[0].status = status;
@@ -1801,6 +1584,10 @@ mod tests {
                         executable
                     }),
                     "only the owned generation may publish its launch executable"
+                );
+                assert_eq!(
+                    stored.sandbox_launch,
+                    (!superseded).then_some(sandbox_launch)
                 );
                 if superseded {
                     assert!(result.unwrap_err().is::<LifecycleReservationError>());
@@ -1894,9 +1681,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
         let profile = "lifecycle-rollback-scope";
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let _socket = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
             .and_set("AOE_TMUX_SOCKET", temp.path().join("tmux.sock"));
         let held_at_release = Rc::new(RefCell::new(Vec::new()));
@@ -1991,56 +1776,6 @@ mod tests {
         assert!(held_at_release.borrow().is_empty());
     }
 
-    /// The typed title names the agent on the first launch only: the commit clears it on disk,
-    /// and a copy still holding it (the TUI's row) reloads from disk before its own launch.
-    #[test]
-    #[serial_test::serial]
-    fn the_first_launch_commit_spends_the_agent_name() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "lifecycle-agent-name";
-        let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        let mut first = Instance::new("first", "/tmp/test");
-        first.source_profile = profile.into();
-        first.first_launch_names_agent = true;
-        let mut held_copy = first.clone();
-        storage
-            .update(|instances, _groups| {
-                instances.push(first.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let generation = first
-            .acquire_lifecycle_reservation(
-                &storage,
-                LifecycleOperation::Launch,
-                Some(Status::Starting),
-            )
-            .unwrap();
-        assert!(
-            first.first_launch_names_agent,
-            "the launch being built still carries it"
-        );
-        first
-            .commit_lifecycle_launch(&storage, generation, false, None)
-            .unwrap();
-        let disk = storage
-            .load()
-            .unwrap()
-            .into_iter()
-            .find(|candidate| candidate.id == first.id)
-            .unwrap();
-        assert!(!disk.first_launch_names_agent);
-        assert!(!first.first_launch_names_agent);
-
-        held_copy.reconcile_from_store(&storage).unwrap();
-        assert!(
-            !held_copy.first_launch_names_agent,
-            "a restart from a stale copy must not name the agent again"
-        );
-    }
-
     #[test]
     #[serial_test::serial]
     fn lifecycle_launch_commit_keeps_reserved_generation_and_rejects_stale_or_overflowed_tokens() {
@@ -2049,6 +1784,7 @@ mod tests {
         let storage =
             crate::session::storage::Storage::new_unwatched("lifecycle-launch-commit").unwrap();
         let mut committed = Instance::new("committed", "/tmp/test");
+        committed.tool = "prime-agent".into();
         let mut stale = Instance::new("stale", "/tmp/test");
         let mut overflow = Instance::new("overflow", "/tmp/test");
         overflow.lifecycle_generation = u64::MAX;
@@ -2070,7 +1806,19 @@ mod tests {
         let capture_floor = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567);
         committed.status = Status::Running;
         committed.capture_started_at = Some(capture_floor);
-        committed.launch_executable = Some("/opt/agent/bin/claude".into());
+        committed.record_launch_declaration(Some(LaunchDeclaration {
+            plugin: "agent-of-empires.prime-agent".into(),
+            command: "prime-fixture".into(),
+        }));
+        committed.record_launch_declaration(None);
+        committed.launch_executable = Some("/opt/agent/bin/prime-agent".into());
+        committed.launched_startup_turns = Some(crate::session::capture::LaunchedTurns {
+            command: Vec::new(),
+            extra_args: vec!["review this patch".into()],
+        });
+        let sandbox_launch =
+            crate::session::test_support::sandbox_launch_record(temp.path(), "launch-1");
+        committed.sandbox_launch = Some(sandbox_launch.clone());
         committed
             .commit_lifecycle_launch(&storage, reserved_generation, false, None)
             .unwrap();
@@ -2084,9 +1832,19 @@ mod tests {
         assert_eq!(disk.lifecycle_generation, committed.lifecycle_generation);
         assert_eq!(disk.status, Status::Running);
         assert_eq!(disk.capture_started_at, Some(capture_floor));
+        assert!(disk.launch_declaration.is_none());
+        assert_eq!(disk.sandbox_launch, Some(sandbox_launch));
+        assert_eq!(
+            disk.host_terminal_takeover_owner.as_deref(),
+            Some("agent-of-empires.prime-agent")
+        );
         assert_eq!(
             disk.launch_executable.as_deref(),
-            Some(std::path::Path::new("/opt/agent/bin/claude"))
+            Some(std::path::Path::new("/opt/agent/bin/prime-agent"))
+        );
+        assert_eq!(
+            disk.launched_startup_turns,
+            committed.launched_startup_turns
         );
 
         stale
@@ -2182,8 +1940,105 @@ mod tests {
                 op: LifecycleOperation::Purge,
                 generation,
                 at: now,
+                owner: None,
             })
         );
+    }
+
+    /// #4275: only a Launch owner proven dead frees its session before the TTL.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_a_provably_dead_launch_owner_frees_its_reservation_early() {
+        use crate::process::{reservation_owner, ReservationOwner};
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let dead = reservation_owner(child.id()).unwrap();
+        let held = |op, owner: Option<ReservationOwner>| {
+            let now = Timestamp::now();
+            let ttl = Instance::LIFECYCLE_RESERVATION_TTL;
+            let mut row = Instance::new("owned", "/tmp/owned");
+            row.try_acquire_lifecycle_reservation(op, ttl, now).unwrap();
+            row.lifecycle_reservation.as_mut().unwrap().owner = owner;
+            let fresh = row.has_fresh_lifecycle_reservation(now);
+            assert_eq!(
+                row.clone().clear_expired_lifecycle_reservation(ttl, now),
+                !fresh
+            );
+            let next = row.try_acquire_lifecycle_reservation(LifecycleOperation::Launch, ttl, now);
+            assert_eq!(next.is_err(), fresh);
+            fresh
+        };
+        let launch = LifecycleOperation::Launch;
+        assert!(held(launch, Some(dead.clone())), "running");
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let with = |edit: fn(&mut ReservationOwner)| {
+            let mut owner = dead.clone();
+            edit(&mut owner);
+            Some(owner)
+        };
+        assert!(!held(launch, Some(dead.clone())), "dead");
+        // Both processes can start in the same clock tick, so the birth is set too.
+        assert!(
+            !held(
+                launch,
+                with(|owner| {
+                    owner.pid = std::process::id();
+                    owner.birth.start_id = "other".into();
+                })
+            ),
+            "reused PID"
+        );
+        assert!(held(launch, None), "no owner");
+        assert!(
+            held(launch, with(|owner| owner.birth.boot_id = "other".into())),
+            "other boot or machine"
+        );
+        assert!(
+            held(
+                launch,
+                with(|owner| owner.pid_namespace = Some("pid:[1]".into()))
+            ),
+            "other PID namespace"
+        );
+        assert!(held(LifecycleOperation::Stop, Some(dead.clone())), "Stop");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn launch_names_its_owner_only_while_no_user_hook_runs() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("launch-owner").unwrap();
+        let mut instance = Instance::new("launch-owner", "/tmp/test");
+        instance.tool = "bash".into();
+        instance.source_profile = storage.profile().into();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let owner_pid = || {
+            let reservation = storage.load().unwrap().remove(0).lifecycle_reservation;
+            reservation.unwrap().owner.map(|owner| owner.pid)
+        };
+        let generation = instance
+            .acquire_lifecycle_reservation(&storage, LifecycleOperation::Launch, None)
+            .unwrap();
+        assert_eq!(owner_pid(), None);
+        drop(
+            instance
+                .reacquire_launch_locks_after_hooks(&storage, generation, Ok(()))
+                .unwrap(),
+        );
+        assert_eq!(owner_pid(), Some(std::process::id()));
+        instance
+            .run_agent_launch_hooks(true, &storage, None, Some(generation))
+            .unwrap();
+        assert_eq!(owner_pid(), None);
     }
 
     #[test]

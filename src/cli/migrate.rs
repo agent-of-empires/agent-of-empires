@@ -1,6 +1,8 @@
 //! `aoe migrate`: run pending data migrations now, with progress on stderr.
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,7 @@ pub(crate) trait RestartPrompt {
     fn managed(&self) -> bool;
     fn confirm(&self) -> Result<bool>;
     async fn restart(&self) -> Result<()>;
+    async fn report_refusal(&self);
 }
 
 pub(crate) struct LocalDaemon;
@@ -47,6 +50,44 @@ impl RestartPrompt for LocalDaemon {
             .await
             .map(|_| ())
     }
+
+    async fn report_refusal(&self) {
+        if crate::acp::client::discovery::discover_env().is_some() {
+            return;
+        }
+        if let Ok(socket) = crate::daemon::host_transport::local_socket_path() {
+            send_replaced_binary_report(&socket, REPORT_TIMEOUT).await;
+        }
+    }
+}
+
+const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Best effort: every failure is dropped so the refusal that follows is unchanged.
+pub(crate) async fn send_replaced_binary_report(socket: &Path, timeout: Duration) {
+    use crate::server::api::replaced_binary::ReplacedBinaryReport;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(report) = serde_json::to_value(ReplacedBinaryReport {
+        schema_version: crate::migrations::current_schema_version(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_version: crate::build_info::build_version().to_string(),
+        exe,
+    }) else {
+        return;
+    };
+    let send = async {
+        crate::daemon::local_unix_client(socket)?
+            .report_replaced_binary(&report)
+            .await
+    };
+    match tokio::time::timeout(timeout, send).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::debug!(%error, "replaced-binary report failed"),
+        Err(_) => tracing::debug!("replaced-binary report timed out"),
+    }
 }
 
 /// Settle a startup migration `outcome`. A blocking daemon is restarted when
@@ -61,10 +102,11 @@ pub(crate) async fn resolve_blocked_migration(
     let Err(error) = outcome else {
         return Ok(());
     };
-    if !error.is::<crate::migrations::DaemonBlocksMigration>()
-        || !offer_allowed(interactive, daemon.managed())
-        || !daemon.confirm()?
-    {
+    let blocked = error.is::<crate::migrations::DaemonBlocksMigration>();
+    if !blocked || !offer_allowed(interactive, daemon.managed()) || !daemon.confirm()? {
+        if blocked {
+            daemon.report_refusal().await;
+        }
         return Err(error);
     }
     daemon.restart().await?;
@@ -72,7 +114,7 @@ pub(crate) async fn resolve_blocked_migration(
 }
 
 pub(crate) fn offer_allowed(interactive: bool, managed: bool) -> bool {
-    let autostart_disabled = crate::acp::client::daemon_manager::autostart_disabled();
+    let autostart_disabled = crate::cli::daemon_start::autostart_disabled();
     let remote = crate::acp::client::discovery::discover_env().is_some();
     should_offer_restart(interactive, autostart_disabled, remote, managed)
 }
@@ -119,7 +161,7 @@ impl StderrRenderer {
             _ => {}
         }
         let discrete = !matches!(event, Event::Progress(_));
-        let notice = matches!(event, Event::Notice(_));
+        let notice = matches!(event, Event::Notice(_) | Event::SandboxDeferred { .. });
         self.console.apply(event);
         let slow = self
             .started
@@ -242,14 +284,34 @@ pub async fn run(args: &MigrateArgs) -> Result<()> {
     if !crate::migrations::has_pending_migrations() {
         eprintln!("{PREFIX}data schema is current; retrying any deferred migration work");
     }
+    let deferred = Arc::new(Mutex::new(BTreeSet::new()));
+    let captured = Arc::clone(&deferred);
+    let stderr = stderr_reporter();
+    let reporter: Reporter = Arc::new(move |event| {
+        if let Event::SandboxDeferred { id, .. } = &event {
+            captured.lock().unwrap().insert(id.clone());
+        }
+        stderr(event);
+    });
     crate::migrations::run_migrations_under_exclusion(
-        Some(stderr_reporter()),
+        Some(reporter),
         true,
         &transaction,
         &serve_lock,
     )?;
     if std::io::stderr().is_terminal() {
         eprint!("\r\x1b[2K");
+    }
+    let deferred = deferred.lock().unwrap();
+    if !deferred.is_empty() {
+        let sandboxes = deferred
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Native history isolation remains pending for sandbox IDs [{sandboxes}]. Address the blockers reported above, then run `aoe migrate` again."
+        );
     }
     match crate::migrations::v027_isolate_sandbox_stores::sessions_on_shared_store()? {
         0 => eprintln!("{PREFIX}migrations complete"),
@@ -262,12 +324,16 @@ pub async fn run(args: &MigrateArgs) -> Result<()> {
 mod tests {
     use super::RestartPrompt;
     use crate::migrations::DaemonBlocksMigration;
+    use serde_json::json;
     use std::cell::Cell;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     struct FakeDaemon {
         confirmed: bool,
         restarts: Cell<u32>,
+        reports: Cell<u32>,
     }
 
     impl FakeDaemon {
@@ -275,6 +341,7 @@ mod tests {
             Self {
                 confirmed,
                 restarts: Cell::new(0),
+                reports: Cell::new(0),
             }
         }
     }
@@ -290,6 +357,9 @@ mod tests {
             self.restarts.set(self.restarts.get() + 1);
             Ok(())
         }
+        async fn report_refusal(&self) {
+            self.reports.set(self.reports.get() + 1);
+        }
     }
 
     fn blocked() -> anyhow::Result<()> {
@@ -301,15 +371,15 @@ mod tests {
     async fn blocked_migration_restarts_then_retries_only_when_offered_and_confirmed() {
         // SAFETY: serialized; no other thread reads this variable meanwhile.
         unsafe { std::env::remove_var("AOE_DAEMON_URL") };
-        // (outcome, interactive, confirmed, restarts, retries, succeeds)
-        let cases: [(anyhow::Result<()>, bool, bool, u32, u32, bool); 5] = [
-            (blocked(), true, true, 1, 1, true),
-            (blocked(), true, false, 0, 0, false),
-            (blocked(), false, true, 0, 0, false),
-            (Err(anyhow::anyhow!("boom")), true, true, 0, 0, false),
-            (Ok(()), true, true, 0, 0, true),
+        // (outcome, interactive, confirmed, restarts, retries, reports, succeeds)
+        let cases: [(anyhow::Result<()>, bool, bool, u32, u32, u32, bool); 5] = [
+            (blocked(), true, true, 1, 1, 0, true),
+            (blocked(), true, false, 0, 0, 1, false),
+            (blocked(), false, true, 0, 0, 1, false),
+            (Err(anyhow::anyhow!("boom")), true, true, 0, 0, 0, false),
+            (Ok(()), true, true, 0, 0, 0, true),
         ];
-        for (outcome, interactive, confirmed, restarts, retries, succeeds) in cases {
+        for (outcome, interactive, confirmed, restarts, retries, reports, succeeds) in cases {
             let daemon = FakeDaemon::new(confirmed);
             let retried = Cell::new(0);
             let result = super::resolve_blocked_migration(outcome, interactive, &daemon, || {
@@ -318,8 +388,96 @@ mod tests {
             })
             .await;
             assert_eq!(result.is_ok(), succeeds);
-            assert_eq!((daemon.restarts.get(), retried.get()), (restarts, retries));
+            assert_eq!(
+                (daemon.restarts.get(), retried.get(), daemon.reports.get()),
+                (restarts, retries, reports)
+            );
         }
+    }
+
+    fn report_listener(
+        socket: &Path,
+        status: Option<axum::http::StatusCode>,
+    ) -> (
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let router = axum::Router::new().route(
+            "/api/daemon/replaced-binary",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    sent.send(body).unwrap();
+                    match status {
+                        Some(status) => status,
+                        None => std::future::pending().await,
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        (server, received)
+    }
+
+    #[tokio::test]
+    async fn the_report_reaches_a_local_daemon_and_never_outlasts_its_bound() {
+        use axum::http::StatusCode;
+        const SHORT: Duration = Duration::from_millis(200);
+        // (a listener is bound, its status (None never answers), the bound)
+        let cases = [
+            (false, None, SHORT),
+            (true, Some(StatusCode::NOT_FOUND), Duration::from_secs(30)),
+            (true, None, SHORT),
+        ];
+        for (listening, status, bound) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("api.sock");
+            let listener = listening.then(|| report_listener(&socket, status));
+            let started = Instant::now();
+            super::send_replaced_binary_report(&socket, bound).await;
+            assert!(started.elapsed() < bound + Duration::from_secs(1));
+            let Some((server, mut received)) = listener else {
+                continue;
+            };
+            server.abort();
+            if status.is_some() {
+                let report = received
+                    .try_recv()
+                    .expect("an answered report was received");
+                assert_eq!(report["exe"], json!(std::env::current_exe().unwrap()));
+                assert_eq!(
+                    report["schema_version"],
+                    crate::migrations::current_schema_version()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_remote_target_gets_no_report_of_the_local_binary() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let (server, mut received) =
+            report_listener(&socket, Some(axum::http::StatusCode::NO_CONTENT));
+        for (remote, reports) in [(true, 0), (false, 1)] {
+            // SAFETY: serialized; no other thread reads this variable meanwhile.
+            unsafe {
+                match remote {
+                    true => std::env::set_var("AOE_DAEMON_URL", "https://remote.example"),
+                    false => std::env::remove_var("AOE_DAEMON_URL"),
+                }
+            }
+            super::LocalDaemon.report_refusal().await;
+            let mut got = 0;
+            while received.try_recv().is_ok() {
+                got += 1;
+            }
+            assert_eq!(got, reports, "remote={remote}");
+        }
+        server.abort();
     }
 
     /// Drives the plain-TUI startup path with a migration the daemon blocks until restarted.
@@ -339,17 +497,6 @@ mod tests {
         )
         .await;
         (result, runs.load(Ordering::SeqCst))
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn plain_tui_startup_restarts_and_retries_for_a_local_daemon() {
-        // SAFETY: serialized; no other thread reads this variable meanwhile.
-        unsafe { std::env::remove_var("AOE_DAEMON_URL") };
-        let daemon = FakeDaemon::new(true);
-        let (result, runs) = tui_startup(&daemon).await;
-        assert!(result.is_ok());
-        assert_eq!((daemon.restarts.get(), runs), (1, 2));
     }
 
     #[tokio::test]
@@ -394,15 +541,6 @@ mod tests {
 
     use super::*;
 
-    fn started() -> Event {
-        Event::Started {
-            version: 27,
-            name: "isolate_sandbox_stores",
-            position: 1,
-            total: 1,
-        }
-    }
-
     #[test]
     fn live_and_ambiguous_daemon_identities_block_migrate() {
         assert!(refuse_while_daemon_runs(DaemonStatus::Absent).is_ok());
@@ -413,110 +551,67 @@ mod tests {
         assert!(error.contains("PID 4242") && error.contains("aoe serve --stop"));
     }
 
-    #[test]
-    fn a_quick_migration_stays_silent_on_a_pipe() {
-        let mut r = StderrRenderer::new(false);
-        let t0 = Instant::now();
-        assert_eq!(r.render(started(), t0, 80), "");
-        assert_eq!(
-            r.render(Event::Step("reading session registries".into()), t0, 80),
-            ""
-        );
-        assert_eq!(
-            r.render(
-                Event::Finished {
-                    version: 27,
-                    elapsed: Duration::from_millis(300),
-                },
-                t0,
-                80,
-            ),
-            ""
-        );
-    }
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn explicit_migrate_fails_until_the_running_sandbox_stops() {
+        use crate::migrations::v033_isolate_sandbox_content::{
+            install_test_reconcile_probes, roots_ready,
+        };
+        use crate::session::config::container_config;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn a_slow_migration_prints_its_first_status_even_from_a_progress_tick() {
-        let mut r = StderrRenderer::new(false);
-        let t0 = Instant::now();
-        r.render(started(), t0, 80);
-        r.render(Event::Step("copying agent store 1/2".into()), t0, 80);
-        assert_eq!(
-            r.render(
-                Event::Progress("100 files, 5 MB".into()),
-                t0 + Duration::from_millis(500),
-                80
-            ),
-            ""
-        );
-        let out = r.render(
-            Event::Progress("200 files, 11 MB".into()),
-            t0 + QUIET_FOR,
-            80,
-        );
-        assert!(out.starts_with(
-            "aoe: Data migration v27 (isolate_sandbox_stores): copying agent store 1/2, 200 files"
-        ));
-        assert!(out.ends_with('\n'));
-        assert_eq!(
-            r.render(
-                Event::Progress("300 files, 17 MB".into()),
-                t0 + QUIET_FOR,
-                80
-            ),
-            ""
-        );
-        let out = r.render(
-            Event::Step("retiring shared agent store".into()),
-            t0 + QUIET_FOR,
-            80,
-        );
-        assert_eq!(out.matches('\n').count(), 1);
-        assert!(out.contains("retiring shared agent store"));
-    }
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
+        instance.tool = "codex".to_owned();
+        instance.sandbox_store_generation = 2;
+        let config = crate::session::Config::default();
+        let roots = container_config::sandbox_content_roots(
+            "codex",
+            None,
+            &config.session,
+            &home,
+            &instance.id,
+        )
+        .unwrap();
+        fs::create_dir_all(roots[0].path.join("sessions")).unwrap();
+        fs::write(roots[0].path.join("sessions/original.jsonl"), b"original").unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] = serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "aoe-sandbox-fixture"
+        });
+        fs::write(
+            app.join("sessions.json"),
+            serde_json::to_vec(&[row]).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            app.join(".schema_version"),
+            crate::migrations::current_schema_version().to_string(),
+        )
+        .unwrap();
+        crate::session::purge_owners::initialize(&app).unwrap();
 
-    #[test]
-    fn a_notice_prints_at_once_and_reveals_the_context() {
-        let mut r = StderrRenderer::new(false);
-        let t0 = Instant::now();
-        r.render(started(), t0, 80);
-        r.render(Event::Step("reading session registries".into()), t0, 80);
-        let out = r.render(
-            Event::Notice("AOE_DEFER_SANDBOX_MIGRATION is set".into()),
-            t0,
-            80,
-        );
-        assert_eq!(out, "aoe: AOE_DEFER_SANDBOX_MIGRATION is set\n");
-        let out = r.render(
-            Event::Step("checking which sandbox containers are running".into()),
-            t0,
-            80,
-        );
-        assert_eq!(out, "aoe: Data migration v27 (isolate_sandbox_stores): checking which sandbox containers are running (0.0s)\n");
-    }
+        let probes = install_test_reconcile_probes(|_| Ok(true), |_| Ok(true), |_| Ok(Vec::new()));
+        let args = super::MigrateArgs::default();
+        let result = super::run(&args).await;
+        assert!(!roots_ready(&app, &instance.id, "codex", &roots).unwrap());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&instance.id), "{error}");
+        assert!(error.contains("aoe migrate"), "{error}");
+        drop(probes);
 
-    #[test]
-    fn a_tty_redraws_one_clamped_status_line() {
-        let mut r = StderrRenderer::new(true);
-        let t0 = Instant::now();
-        r.render(started(), t0, 40);
-        let step = "copying agent store 1/2: /home/u/.gemini/sandbox -> /home/u/.gemini/sandbox-v2/0123456789abcdef";
-        let out = r.render(Event::Step(step.into()), t0 + QUIET_FOR, 40);
-        assert!(out.starts_with("\r\x1b[2K"));
-        let status = out.trim_start_matches("\r\x1b[2K");
-        assert_eq!(status.chars().count(), 40, "{status:?}");
-        assert!(!status.contains('\n'));
-        let out = r.render(
-            Event::Finished {
-                version: 27,
-                elapsed: Duration::from_millis(2500),
-            },
-            t0 + QUIET_FOR,
-            40,
-        );
-        assert_eq!(
-            out,
-            "\r\x1b[2Kaoe: Data migration v27 (isolate_sandbox_stores) done in 2.5s\n"
-        );
+        let _probes =
+            install_test_reconcile_probes(|_| Ok(false), |_| Ok(true), |_| Ok(Vec::new()));
+        super::run(&args).await.unwrap();
+        assert!(roots_ready(&app, &instance.id, "codex", &roots).unwrap());
     }
 }

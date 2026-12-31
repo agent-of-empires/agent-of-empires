@@ -1,75 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::time::Duration;
 
 use semver::Version;
-
-use crate::acp::agent_compat::{version_gate_for, ExpectedAgent, VersionGate};
-use crate::acp::agent_registry::AgentRegistry;
-use crate::session::Instance;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeStatus {
     Missing,
-    Version {
-        raw: String,
-        parsed: Version,
-        /// stdout only, what the spawn-side tokenizer sees; stderr is
-        /// folded into `raw`.
-        stdout_raw: String,
-    },
-    Unparseable {
-        raw: String,
-    },
-    Failed {
-        message: String,
-    },
-    TimedOut,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VersionWarningKind {
-    Missing,
-    BelowMinimum { installed: String },
+    Version { parsed: Version },
     Unparseable { raw: String },
     Failed { message: String },
     TimedOut,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VersionWarning {
-    pub gate: VersionGate,
-    pub kind: VersionWarningKind,
-}
-
-impl VersionWarning {
-    pub fn reason(&self) -> String {
-        match &self.kind {
-            VersionWarningKind::Missing => "not found on PATH".to_string(),
-            VersionWarningKind::BelowMinimum { installed } => format!(
-                "installed {installed}; requires >={}",
-                self.gate.min_version
-            ),
-            VersionWarningKind::Unparseable { raw } => {
-                format!("reported an unparseable version `{raw}`")
-            }
-            VersionWarningKind::Failed { message } => format!("version probe failed: {message}"),
-            VersionWarningKind::TimedOut => "version probe timed out".to_string(),
-        }
-    }
-
-    pub fn render(&self) -> String {
-        format!(
-            "warning: structured ACP adapter {} {}; aoe requires {} >= {}. Run: {}. Existing structured sessions using this adapter will fail until upgraded.",
-            self.gate.binary,
-            self.reason(),
-            self.gate.package_name,
-            self.gate.min_version,
-            self.gate.install_command,
-        )
-    }
 }
 
 pub fn extract_semver(raw: &str) -> Option<Version> {
@@ -86,19 +29,6 @@ pub fn extract_semver(raw: &str) -> Option<Version> {
         .next()
 }
 
-/// The spawn side's tokenizer (`path_copy_below_floor`): the first
-/// whitespace-delimited token that parses as strict semver once a
-/// leading `v` is stripped.
-pub fn whitespace_token_below_floor(raw: &str, min: Version) -> bool {
-    whitespace_token_semver(raw).is_some_and(|found| found < min)
-}
-
-pub fn whitespace_token_semver(raw: &str) -> Option<Version> {
-    raw.split_whitespace()
-        .filter_map(|tok| Version::parse(tok.trim_start_matches('v')).ok())
-        .next()
-}
-
 pub async fn probe_binary_version(binary: &str) -> ProbeStatus {
     match which::which(binary) {
         Ok(path) => probe_path_version(&path).await,
@@ -106,10 +36,116 @@ pub async fn probe_binary_version(binary: &str) -> ProbeStatus {
     }
 }
 
-/// Probe an explicit executable path.
-pub async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
+/// Whether the probe gets the host's `key`, as every default session does.
+fn forwards_env_key(key: &std::ffi::OsStr) -> bool {
+    use crate::session::environment::{host_env_key_inherited, HOST_BASE_ENV_KEYS};
+    HOST_BASE_ENV_KEYS.iter().any(|name| key == *name) || host_env_key_inherited(key, false)
+}
+
+/// Whether a wrapper may look for its copy in the folder `key` names.
+fn locates_copy(key: &str) -> bool {
+    key == "HOME"
+        || key.starts_with("XDG_")
+            && ["_HOME", "_DIR", "_DIRS"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix))
+}
+
+/// How the process that builds this starts a tool found on `PATH`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct PathLaunch {
+    pub path: Option<String>,
+    /// The `PATH` the tool gets, its own directory first. `None` when an entry is relative,
+    /// because it then depends on the session's folder.
+    pub search_path: Option<String>,
+    /// The session gets a variable the version probe doesn't: a plugin's default, or an
+    /// exported one on the allowlist.
+    pub env_beyond_probe: bool,
+    /// The variables that say where a wrapper may find its copy.
+    pub locations: BTreeMap<String, String>,
+}
+
+/// What the process that builds this runs for the registry's agents. The default, from a
+/// Daemon that didn't answer, knows nothing.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AcpLaunches {
+    /// By registry id.
+    pub path_tools: HashMap<String, PathLaunch>,
+    pub core_pins: CorePins,
+}
+
+/// The version of each adapter aoe installs, by binary. Empty with `AOE_ACP_ADAPTERS_DIR`
+/// set, because a prebuilt copy may be any version.
+pub type CorePins = HashMap<String, Version>;
+
+pub fn core_pins() -> CorePins {
+    use super::adapters::{pinned_npm_spec, prebuilt_dir, BUNDLED_ADAPTERS};
+    if prebuilt_dir().is_some() {
+        return CorePins::new();
+    }
+    BUNDLED_ADAPTERS
+        .iter()
+        .filter_map(|adapter| {
+            let spec = pinned_npm_spec(adapter.binary)?;
+            let version = Version::parse(spec.rsplit_once('@')?.1).ok()?;
+            Some((adapter.binary.to_string(), version))
+        })
+        .collect()
+}
+
+impl PathLaunch {
+    /// `None` for an adapter aoe installs, which never runs from `PATH`.
+    pub fn of(spec: &super::AgentSpec) -> Option<Self> {
+        use super::acp_client::{allowlisted_env_pairs_for, find_agent_binary};
+        if spec.adapter_ref().is_some() {
+            return None;
+        }
+        let plugin_defaults = spec
+            .plugin_env
+            .as_ref()
+            .is_some_and(|env| !env.defaults.is_empty());
+        let path = find_agent_binary(&spec.command);
+        Some(Self {
+            search_path: path
+                .as_deref()
+                .map(launch_search_path)
+                .filter(|value| std::env::split_paths(value).all(|entry| entry.is_absolute()))
+                .and_then(|value| value.into_string().ok()),
+            path: path.and_then(|path| path.into_os_string().into_string().ok()),
+            env_beyond_probe: plugin_defaults
+                || allowlisted_env_pairs_for(spec.env_allowlist.as_deref())
+                    .iter()
+                    .any(|(key, _)| !forwards_env_key(key.as_ref())),
+            locations: std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    let key = key.into_string().ok().filter(|key| locates_copy(key))?;
+                    Some((key, value.to_string_lossy().into_owned()))
+                })
+                .collect(),
+        })
+    }
+
+    /// The file alone can't tell: a wrapper at one path finds its helper through `PATH` or
+    /// a folder a variable names.
+    pub fn same_lookup(&self, other: &Self) -> bool {
+        self.search_path.is_some()
+            && (&self.path, &self.search_path, &self.locations)
+                == (&other.path, &other.search_path, &other.locations)
+    }
+}
+
+fn launch_search_path(binary: &std::path::Path) -> std::ffi::OsString {
+    let own_dir: Vec<_> = binary.parent().map(Into::into).into_iter().collect();
+    super::acp_client::prepend_path_dirs(&std::env::var_os("PATH").unwrap_or_default(), &own_dir)
+}
+
+async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
+    let session_env = std::env::vars_os().filter(|(key, _)| forwards_env_key(key));
     let child = tokio::process::Command::new(path)
         .arg("--version")
+        .env_clear()
+        .envs(session_env)
+        .env("PATH", launch_search_path(path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -125,10 +161,13 @@ pub async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
     };
     match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(output)) => {
-            let stdout_raw = String::from_utf8_lossy(&output.stdout).to_string();
-            let raw = format!("{}{}", stdout_raw, String::from_utf8_lossy(&output.stderr),)
-                .trim()
-                .to_string();
+            let raw = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .trim()
+            .to_string();
             if !output.status.success() {
                 return ProbeStatus::Failed {
                     message: if raw.is_empty() {
@@ -139,11 +178,7 @@ pub async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
                 };
             }
             match extract_semver(&raw) {
-                Some(parsed) => ProbeStatus::Version {
-                    raw,
-                    parsed,
-                    stdout_raw,
-                },
+                Some(parsed) => ProbeStatus::Version { parsed },
                 None => ProbeStatus::Unparseable { raw },
             }
         }
@@ -154,204 +189,38 @@ pub async fn probe_path_version(path: &std::path::Path) -> ProbeStatus {
     }
 }
 
-pub fn warning_for_probe(gate: VersionGate, probe: &ProbeStatus) -> Option<VersionWarning> {
-    match probe {
-        ProbeStatus::Missing => Some(VersionWarning {
-            gate,
-            kind: VersionWarningKind::Missing,
-        }),
-        ProbeStatus::Version { parsed, .. } => {
-            let min = Version::parse(gate.min_version).ok()?;
-            (parsed < &min).then(|| VersionWarning {
-                gate,
-                kind: VersionWarningKind::BelowMinimum {
-                    installed: parsed.to_string(),
-                },
-            })
-        }
-        ProbeStatus::Unparseable { raw } => Some(VersionWarning {
-            gate,
-            kind: VersionWarningKind::Unparseable { raw: raw.clone() },
-        }),
-        ProbeStatus::Failed { message } => Some(VersionWarning {
-            gate,
-            kind: VersionWarningKind::Failed {
-                message: message.clone(),
-            },
-        }),
-        ProbeStatus::TimedOut => Some(VersionWarning {
-            gate,
-            kind: VersionWarningKind::TimedOut,
-        }),
-    }
-}
-
-pub fn gates_needed_by_instances(instances: &[Instance]) -> Vec<VersionGate> {
-    let registry = AgentRegistry::with_defaults();
-    let mut seen = HashSet::new();
-    let mut gates = Vec::new();
-    // Only host-run structured sessions gate on the host toolchain.
-    for inst in instances
-        .iter()
-        .filter(|inst| inst.is_structured() && !inst.is_sandboxed())
-    {
-        let explicit_agent = inst.agent_name.as_deref().filter(|name| !name.is_empty());
-        let Some(spec) = explicit_agent
-            .and_then(|agent| registry.get(agent))
-            .or_else(|| {
-                explicit_agent
-                    .is_none()
-                    .then(|| registry.get(&inst.tool))
-                    .flatten()
-            })
-        else {
-            continue;
-        };
-        let expected = ExpectedAgent::from_command(&spec.command);
-        let Some(gate) = version_gate_for(expected) else {
-            continue;
-        };
-        if seen.insert(gate.expected) {
-            gates.push(gate);
-        }
-    }
-    gates
-}
-
-pub async fn warn_for_structured_sessions(instances: &[Instance], print_to_stderr: bool) {
-    let gates = gates_needed_by_instances(instances);
-    let mut printed = false;
-    for gate in gates {
-        let probe = probe_binary_version(gate.binary).await;
-        if let Some(warning) = warning_for_probe(gate, &probe) {
-            let message = warning.render();
-            if print_to_stderr {
-                eprintln!("{message}");
-                printed = true;
-            }
-            tracing::warn!(
-                target: "acp.preflight",
-                binary = warning.gate.binary,
-                package = warning.gate.package_name,
-                required = warning.gate.min_version,
-                reason = %warning.reason(),
-                "structured ACP adapter preflight failed"
-            );
-        }
-    }
-    if printed {
-        eprintln!();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::agent_compat::{CLAUDE_AGENT_ACP_MIN_VERSION, OPENCODE_MIN_VERSION};
-    use crate::session::View;
-
-    fn claude_gate() -> VersionGate {
-        version_gate_for(ExpectedAgent::ClaudeAgentAcp).unwrap()
-    }
-
-    /// A `ProbeStatus::Version` as the probe builds it from one raw line.
-    fn probed(raw: &str) -> ProbeStatus {
-        ProbeStatus::Version {
-            raw: raw.to_string(),
-            parsed: Version::parse(raw).unwrap(),
-            stdout_raw: raw.to_string(),
-        }
-    }
-
-    fn structured(name: &str, tool: &str) -> Instance {
-        let mut instance = Instance::new(name, &format!("/tmp/{name}"));
-        instance.view = View::Structured;
-        instance.tool = tool.to_string();
-        instance
-    }
-
-    #[test]
-    fn version_tokens_parse_like_spawn() {
-        // (raw output, parsed version)
-        let cases = [
-            ("0.55.0", Some("0.55.0")),
-            ("claude-agent-acp 0.55.0", Some("0.55.0")),
-            ("v1.16.0", Some("1.16.0")),
-            ("version=0.55.0-alpha.1", Some("0.55.0-alpha.1")),
-            ("not-semver", None),
-        ];
-        for (raw, want) in cases {
-            let got = extract_semver(raw).map(|v| v.to_string());
-            assert_eq!(got.as_deref(), want, "{raw:?}");
-        }
-
-        // `whitespace_token_below_floor` mirrors spawn parsing.
-        let min = Version::parse(CLAUDE_AGENT_ACP_MIN_VERSION).unwrap();
-        // (raw, below_floor)
-        let cases = [
-            ("0.37.0", true),
-            ("claude-agent-acp 0.37.0", true),
-            ("v0.37.0", true),
-            // A stale global install that used to clear the floor.
-            ("0.55.0", true),
-            ("0.102.0", true),
-            ("0.103.0", false),
-            ("version=0.37.0", false),
-            ("0.37.0-beta.1", true),
-            ("junk", false),
-            ("", false),
-        ];
-        for (raw, below) in cases {
-            assert_eq!(
-                whitespace_token_below_floor(raw, min.clone()),
-                below,
-                "{raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn warning_for_probe_flags_only_unusable_adapters() {
-        // (probe outcome, warning kind it raises)
-        let cases = [
-            (probed("0.0.1"), Some("below")),
-            (probed(CLAUDE_AGENT_ACP_MIN_VERSION), None),
-            (probed("999.0.0"), None),
-            (ProbeStatus::Missing, Some("missing")),
-            (
-                ProbeStatus::Unparseable {
-                    raw: "weird".to_string(),
-                },
-                Some("unparseable"),
-            ),
-            (ProbeStatus::TimedOut, Some("timed_out")),
-            (
-                ProbeStatus::Failed {
-                    message: "boom".to_string(),
-                },
-                Some("failed"),
-            ),
-        ];
-        for (status, want) in cases {
-            let got = warning_for_probe(claude_gate(), &status).map(|w| match w.kind {
-                VersionWarningKind::BelowMinimum { .. } => "below",
-                VersionWarningKind::Missing => "missing",
-                VersionWarningKind::Unparseable { .. } => "unparseable",
-                VersionWarningKind::Failed { .. } => "failed",
-                VersionWarningKind::TimedOut => "timed_out",
-            });
-            assert_eq!(got, want, "{status:?}");
-        }
-    }
+    #[cfg(unix)]
+    use crate::session::test_support::write_script;
 
     #[cfg(unix)]
     async fn probe_script(body: &str) -> ProbeStatus {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fake-agent");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&path, body);
         probe_path_version(&path).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_finds_the_adapters_helper_beside_it_first_as_a_session_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let (other, adapter) = (dir.path().join("other"), dir.path().join("adapter"));
+        for (bin, version) in [(&other, "1.0.0"), (&adapter, "2.0.0")] {
+            std::fs::create_dir(bin).unwrap();
+            write_script(&bin.join("helper"), &format!("echo {version}"));
+        }
+        write_script(&adapter.join("fake-agent"), "helper");
+        let path = std::env::join_paths([&other, &adapter]).unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+        assert_eq!(
+            probe_binary_version("fake-agent").await,
+            ProbeStatus::Version {
+                parsed: Version::new(2, 0, 0)
+            }
+        );
     }
 
     #[cfg(unix)]
@@ -361,27 +230,26 @@ mod tests {
         assert_eq!(
             status,
             ProbeStatus::Version {
-                raw: "fake 1.2.3".to_string(),
-                parsed: Version::new(1, 2, 3),
-                stdout_raw: String::new(),
+                parsed: Version::new(1, 2, 3)
             }
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn probe_path_version_reports_nonzero_exit_as_failed() {
-        let status = probe_script("echo 'broken install' >&2; exit 1").await;
+    async fn probe_path_version_forwards_only_a_default_sessions_env() {
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_TOKEN", "1.1.1"),
+            ("ACME_UNRELATED", "2.2.2"),
+            ("LANG", "3.3"),
+            ("XDG_DATA_HOME", "3"),
+        ]);
+        let status = probe_script("echo \"$AOE_TOKEN $ACME_UNRELATED $LANG.$XDG_DATA_HOME\"").await;
         assert_eq!(
             status,
-            ProbeStatus::Failed {
-                message: "broken install".to_string()
+            ProbeStatus::Version {
+                parsed: Version::new(3, 3, 3)
             }
-        );
-        let silent = probe_script("exit 1").await;
-        assert!(
-            matches!(&silent, ProbeStatus::Failed { message } if message.starts_with("exited with")),
-            "{silent:?}"
         );
     }
 
@@ -391,43 +259,5 @@ mod tests {
         // `exec` so dropping the child kills the sleep itself.
         let status = probe_script("while :; do :; done").await;
         assert_eq!(status, ProbeStatus::TimedOut);
-    }
-
-    #[test]
-    fn gates_needed_by_instances_scopes_to_host_structured_sessions_and_dedupes() {
-        let mut terminal = Instance::new("terminal", "/tmp/terminal");
-        terminal.tool = "claude".to_string();
-        let mut custom_agent = structured("custom", "claude");
-        custom_agent.agent_name = Some("custom-acp".to_string());
-        let mut sandboxed = structured("sandboxed", "opencode");
-        sandboxed.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "ghcr.io/agent-of-empires/aoe-sandbox:latest".to_string(),
-            container_name: "aoe-sandbox-sandboxe".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            container_workdir: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            workspace_root_identity: None,
-        });
-        assert!(gates_needed_by_instances(&[sandboxed.clone()]).is_empty());
-
-        let gates = gates_needed_by_instances(&[
-            sandboxed,
-            terminal,
-            structured("structured", "claude"),
-            structured("structured-2", "claude"),
-            structured("opencode", "opencode"),
-            custom_agent,
-        ]);
-
-        assert_eq!(gates.len(), 2);
-        assert!(gates
-            .iter()
-            .any(|g| g.min_version == CLAUDE_AGENT_ACP_MIN_VERSION));
-        assert!(gates.iter().any(|g| g.min_version == OPENCODE_MIN_VERSION));
     }
 }

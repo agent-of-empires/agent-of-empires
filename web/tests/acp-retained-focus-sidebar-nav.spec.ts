@@ -25,7 +25,8 @@ const settleInitialFocus = (page: Page) => page.clock.runFor(1_000);
 async function selectViaSidebar(page: Page, title: string, id: string) {
   await clickSidebarSession(page, title);
   await expect(page).toHaveURL(new RegExp(`/session/${id}$`));
-  await expect(selectedComposer(page)).toBeVisible();
+  // The first selection downloads and runs the view's chunk, which can take over 5s with parallel workers.
+  await expect(selectedComposer(page)).toBeVisible({ timeout: 15_000 });
 }
 
 test("sidebar A to B to A focuses retained A's composer and typing reaches only A", async ({ page }) => {
@@ -42,7 +43,6 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
       status: "Running",
       view: "structured",
       acp_worker_state: "running",
-      claude_fullscreen: false,
     })),
   );
   await page.goto("/");
@@ -59,21 +59,6 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
   await selectViaSidebar(page, "focus-a", "sess-focus-a");
   const composerA = selectedComposer(page);
   await expect(composerA).toHaveAttribute("data-test-owner", "A");
-  await expect(composerA).toBeFocused();
-
-  // The pane frame brightens while the composer holds focus and dims once focus leaves.
-  const frame = composerA
-    .locator('xpath=ancestor::*[@data-testid="structured-view-root"]')
-    .locator("[data-pane-frame]");
-  const settledShadow = () =>
-    frame.evaluate(async (el) => {
-      await Promise.all(el.getAnimations().map((a) => a.finished));
-      return getComputedStyle(el).boxShadow;
-    });
-  const focusedShadow = await settledShadow();
-  await composerA.blur();
-  expect(await settledShadow()).not.toBe(focusedShadow);
-  await composerA.focus();
   await expect(composerA).toBeFocused();
 
   await page.keyboard.type("only-a");

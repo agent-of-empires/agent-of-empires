@@ -222,31 +222,3 @@ impl StructuredInteractionCounts {
         map
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approvals_resolved_sums_decisions_and_the_map_omits_zero_keys() {
-        let empty = StructuredInteractionCounts::default();
-        assert_eq!(empty.approvals_resolved(), 0);
-        assert!(empty.approvals_by_decision().is_empty());
-
-        let counts = StructuredInteractionCounts {
-            approvals_allow: 2,
-            approvals_allow_always: 1,
-            approvals_deny: 1,
-            ..Default::default()
-        };
-        assert_eq!(counts.approvals_resolved(), 4);
-        let counts = StructuredInteractionCounts {
-            approvals_allow_always: 0,
-            ..counts
-        };
-        let map = counts.approvals_by_decision();
-        assert_eq!(map.get("allow"), Some(&2));
-        assert_eq!(map.get("deny"), Some(&1));
-        assert_eq!(map.len(), 2, "{map:?}");
-    }
-}

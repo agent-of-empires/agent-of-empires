@@ -21,6 +21,8 @@ use crate::harness::{
 
 const PARENT_ID: &str = "019342ab-1234-7def-8901-aaaaaaaaaaaa";
 const CHILD_ID: &str = "019342ab-1234-7def-8901-bbbbbbbbbbbb";
+/// A positional OMP word the fork's launch sends as a turn.
+const FORK_PROMPT: &str = "start on the fork bug";
 
 /// The declared plugin whose extension publishes the conversation id. A
 /// reserved-namespace id is what `--dev` admits without verification.
@@ -274,6 +276,7 @@ fn omp_fork_dispatches_the_native_flag_and_does_not_fork_again_on_restart() {
         "OmpChild",
         "--fork-from",
         "OmpParent",
+        "--extra-args=--thinking low 'start on the fork bug'",
     ]);
     let sessions = h.read_sessions();
     let child = session_by_title(&sessions, "OmpChild");
@@ -283,6 +286,15 @@ fn omp_fork_dispatches_the_native_flag_and_does_not_fork_again_on_restart() {
     h.run_cli_ok(&["session", "start", "OmpChild"]);
     let fork = &next_launch(&h, &mut seen);
     assert_eq!(flag_value(fork, "--fork"), Some(PARENT_ID));
+    // The parent's conversation never received this turn, so the fork sends it.
+    assert!(
+        fork.iter().any(|arg| arg == FORK_PROMPT),
+        "the first fork launch sends the new turn: {fork:?}"
+    );
+    assert!(
+        fork.windows(2).any(|pair| pair == ["--thinking", "low"]),
+        "flags survive the fork: {fork:?}"
+    );
     assert!(
         session_by_title(&h.read_sessions(), "OmpChild")
             .get("resume_intent")
@@ -311,6 +323,15 @@ fn omp_fork_dispatches_the_native_flag_and_does_not_fork_again_on_restart() {
         flag_value(restart, "--fork"),
         None,
         "a restarted child must not fork the parent again"
+    );
+    // The resumed conversation already received the turn the fork sent.
+    assert!(
+        !restart.iter().any(|arg| arg == FORK_PROMPT),
+        "the resumed child must not send its startup turn again: {restart:?}"
+    );
+    assert!(
+        restart.windows(2).any(|pair| pair == ["--thinking", "low"]),
+        "flags survive the restart: {restart:?}"
     );
 
     assert_eq!(

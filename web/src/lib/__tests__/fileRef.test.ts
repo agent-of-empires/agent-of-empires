@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  parseFileRef,
-  relativeDisplayPath,
-  resolveArtifactUrl,
-  resolveToRepoRelative,
-  type FileRefSession,
-} from "../fileRef";
+import { parseFileRef, resolveArtifactUrl, resolveToRepoRelative, type FileRefSession } from "../fileRef";
 
 const session = (over: Partial<FileRefSession> = {}): FileRefSession => ({
   id: "s1",
@@ -88,13 +82,4 @@ it.each<[string, string, FileRefSession, ReturnType<typeof resolveToRepoRelative
   ["a workspace repo", "/Users/me/web/src/app.ts", workspace, { relativePath: "src/app.ts", repoName: "web" }],
 ])("resolveToRepoRelative against %s", (_name, path, s, expected) => {
   expect(resolveToRepoRelative(path, s)).toEqual(expected);
-});
-
-it.each<[string, FileRefSession | null, string]>([
-  ["/Users/me/.aoe/worktrees/feat/src/hooks/mod.rs", session(), "src/hooks/mod.rs"],
-  ["/Users/me/api/src/h.ts", workspace, "api/src/h.ts"],
-  ["/etc/hosts", session(), "/etc/hosts"],
-  ["/Users/me/.aoe/worktrees/feat/src/app.ts", null, "/Users/me/.aoe/worktrees/feat/src/app.ts"],
-])("relativeDisplayPath(%j) is %j", (path, s, expected) => {
-  expect(relativeDisplayPath(path, s)).toBe(expected);
 });

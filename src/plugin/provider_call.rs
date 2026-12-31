@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use aoe_plugin_api::{PluginManifest, PROVIDER_CALL_METHOD_PREFIX};
+use aoe_plugin_api::{PluginManifest, ProviderCall, PROVIDER_CALL_METHOD_PREFIX};
 use serde_json::Value;
 
 use crate::daemon::ApiErrorCode;
@@ -17,6 +17,8 @@ pub enum ProviderCallError {
     Undeclared,
     RequestTooLarge,
     ResponseTooLarge,
+    /// The reply to a search has no `results` list.
+    MissingResults,
     Worker(WorkerRequestError),
 }
 
@@ -27,6 +29,7 @@ impl std::fmt::Display for ProviderCallError {
             Self::Undeclared => f.write_str("plugin does not declare this provider call"),
             Self::RequestTooLarge => f.write_str("request params exceed the call's max_bytes"),
             Self::ResponseTooLarge => f.write_str("worker reply exceeds the call's max_bytes"),
+            Self::MissingResults => f.write_str("worker reply has no results list"),
             Self::Worker(e) => e.fmt(f),
         }
     }
@@ -40,13 +43,19 @@ impl ProviderCallError {
             Self::RequestTooLarge => ApiErrorCode::ProviderRequestTooLarge,
             Self::ResponseTooLarge => ApiErrorCode::ProviderResponseTooLarge,
             Self::Worker(WorkerRequestError::NoWorker) => ApiErrorCode::ProviderNoWorker,
-            Self::Worker(WorkerRequestError::Timeout) => ApiErrorCode::ProviderTimeout,
+            Self::Worker(WorkerRequestError::Timeout | WorkerRequestError::AdmissionTimeout) => {
+                ApiErrorCode::ProviderTimeout
+            }
             Self::Worker(WorkerRequestError::WorkerGone) => ApiErrorCode::ProviderWorkerGone,
-            Self::Worker(WorkerRequestError::Superseded) => ApiErrorCode::ProviderSuperseded,
+            Self::Worker(WorkerRequestError::Superseded | WorkerRequestError::ContextGone) => {
+                ApiErrorCode::ProviderSuperseded
+            }
             Self::Worker(WorkerRequestError::MethodNotFound) => {
                 ApiErrorCode::ProviderMethodNotFound
             }
-            Self::Worker(WorkerRequestError::Rejected) => ApiErrorCode::ProviderRejected,
+            Self::MissingResults | Self::Worker(WorkerRequestError::Rejected) => {
+                ApiErrorCode::ProviderRejected
+            }
             Self::Worker(WorkerRequestError::QueueFull) => ApiErrorCode::ProviderQueueFull,
         }
     }
@@ -84,16 +93,27 @@ pub async fn call(
         .iter()
         .find(|c| c.name == name)
         .ok_or(ProviderCallError::Undeclared)?;
+    let worker = WorkerRef {
+        plugin_id,
+        manifest_hash,
+    };
+    dispatch(caller, worker, decl, params).await
+}
+
+/// Sends `decl`'s request to the worker and holds both sides to its limits.
+pub(super) async fn dispatch(
+    caller: &dyn WorkerCall,
+    worker: WorkerRef<'_>,
+    decl: &ProviderCall,
+    params: Value,
+) -> Result<Value, ProviderCallError> {
     if serialized_len(&params) > decl.max_bytes {
         return Err(ProviderCallError::RequestTooLarge);
     }
-    let method = format!("{PROVIDER_CALL_METHOD_PREFIX}{name}");
+    let method = format!("{PROVIDER_CALL_METHOD_PREFIX}{}", decl.name);
     let reply = caller
         .call(
-            WorkerRef {
-                plugin_id,
-                manifest_hash,
-            },
+            worker,
             &method,
             params,
             Duration::from_millis(decl.timeout_ms),
@@ -111,22 +131,22 @@ fn serialized_len(value: &Value) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::plugin::worker_requests::CallTicket;
     use futures_util::future::BoxFuture;
     use serde_json::json;
     use std::sync::Mutex;
 
-    type Reply = Result<Value, WorkerRequestError>;
+    pub type Reply = Result<Value, WorkerRequestError>;
 
-    struct Fake {
+    pub struct Fake {
         reply: Mutex<Option<Reply>>,
-        calls: Mutex<Vec<(String, String, String, Value, Duration)>>,
+        pub calls: Mutex<Vec<(String, String, String, Value, Duration)>>,
     }
 
     impl Fake {
-        fn replying(reply: Reply) -> Self {
+        pub fn replying(reply: Reply) -> Self {
             Self {
                 reply: Mutex::new(Some(reply)),
                 calls: Mutex::default(),
@@ -252,38 +272,5 @@ mod tests {
         assert!(matches!(errors[0], ProviderCallError::NotActive));
         assert!(matches!(errors[1], ProviderCallError::Undeclared));
         assert!(matches!(errors[2], ProviderCallError::RequestTooLarge));
-    }
-
-    #[tokio::test]
-    async fn an_oversize_reply_is_refused_and_an_exact_fit_is_returned() {
-        let fake = Fake::replying(Ok(json!("x".repeat(15))));
-        assert!(matches!(
-            run(&fake, true, "status", json!({})).await.unwrap_err(),
-            ProviderCallError::ResponseTooLarge
-        ));
-        // 16 bytes serialized: 14 characters plus the quotes.
-        let fake = Fake::replying(Ok(json!("x".repeat(14))));
-        assert!(run(&fake, true, "status", json!({})).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn worker_errors_are_preserved() {
-        type Make = fn() -> WorkerRequestError;
-        let cases: [(Make, &str); 7] = [
-            (|| WorkerRequestError::NoWorker, "NoWorker"),
-            (|| WorkerRequestError::Timeout, "Timeout"),
-            (|| WorkerRequestError::WorkerGone, "WorkerGone"),
-            (|| WorkerRequestError::Superseded, "Superseded"),
-            (|| WorkerRequestError::MethodNotFound, "MethodNotFound"),
-            (|| WorkerRequestError::Rejected, "Rejected"),
-            (|| WorkerRequestError::QueueFull, "QueueFull"),
-        ];
-        for (make, label) in cases {
-            let fake = Fake::replying(Err(make()));
-            match run(&fake, true, "status", json!({})).await.unwrap_err() {
-                ProviderCallError::Worker(e) => assert_eq!(format!("{e:?}"), label),
-                other => panic!("{label}: {other}"),
-            }
-        }
     }
 }

@@ -14,6 +14,7 @@ use crate::acp::event_sender::{EstablishmentDelivery, EventMetadata};
 use crate::acp::operation_effect::NativePromptResult;
 use crate::acp::protocol::AcpOriginalRequestResult;
 use crate::acp::state::Event;
+use crate::session::{ErrorEvidenceSource, ErrorOperation, OperationErrorEvidence};
 
 pub(super) const TABLE: &str = "acp_establishment_commit";
 
@@ -28,7 +29,7 @@ pub struct ReplayCommit {
 }
 
 impl ReplayCommit {
-    pub(crate) fn new(attempt: Arc<EstablishmentAttempt>, first: u64) -> Self {
+    pub fn new(attempt: Arc<EstablishmentAttempt>, first: u64) -> Self {
         Self {
             attempt,
             first,
@@ -39,11 +40,11 @@ impl ReplayCommit {
         }
     }
 
-    pub(crate) fn matches(&self, attempt: &EstablishmentAttempt) -> bool {
+    pub fn matches(&self, attempt: &EstablishmentAttempt) -> bool {
         self.attempt.as_ref() == attempt
     }
 
-    pub(crate) fn reject(&mut self) {
+    pub fn reject(&mut self) {
         self.failed = true;
     }
 
@@ -74,10 +75,17 @@ struct CommitData {
 }
 
 impl CommitData {
+    fn version_matches_receipt(&self) -> bool {
+        matches!(
+            (self.version, self.receipt.transcript_shared_with_cli),
+            (1, None) | (2, Some(_))
+        )
+    }
+
     fn decode(json: &str, session_id: &str) -> Result<Self> {
         let data: Self = serde_json::from_str(json).context(EstablishmentRefusal::Unconfirmed)?;
         anyhow::ensure!(
-            data.version == 1
+            data.version_matches_receipt()
                 && data.receipt.attempt.session_id == session_id
                 && data.first <= data.through
                 && match (data.first_seq, data.last_seq) {
@@ -103,7 +111,22 @@ impl CommitData {
 #[serde(rename_all = "snake_case")]
 enum PromptDiagnosticKind {
     RuntimeError,
+    TranscriptRecovery,
     RateLimit,
+}
+
+impl PromptDiagnosticKind {
+    fn accepts(self, key: NativePromptResult) -> bool {
+        match self {
+            Self::RuntimeError => key.outcome == AcpOriginalRequestResult::Failed,
+            // A successful ACP reply can omit a provider failure. Preserve the
+            // actual wire outcome and attach the recovered error separately.
+            Self::TranscriptRecovery => {
+                key.outcome == AcpOriginalRequestResult::Succeeded && !key.uncertain
+            }
+            Self::RateLimit => true,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -151,7 +174,7 @@ impl PromptCommit {
                     .diagnostic
                     .as_ref()
                     .is_none_or(|known| known.seq <= i64::MAX as u64
-                        && commit.key.outcome == AcpOriginalRequestResult::Failed
+                        && known.kind.accepts(commit.key)
                         && commit.stopped != Some(known.seq))
                 && commit.stopped.is_none_or(|seq| seq <= i64::MAX as u64),
             "invalid Native prompt commit"
@@ -194,11 +217,11 @@ impl PromptCommit {
 }
 
 /// Only the checked journal reader/writer constructs this witness.
-pub(crate) struct EstablishmentSeal(CommitData);
+pub struct EstablishmentSeal(CommitData);
 
 impl EstablishmentSeal {
-    pub(crate) fn matches(&self, receipt: &NativeEstablishmentReceipt) -> bool {
-        self.0.version == 1
+    pub fn matches(&self, receipt: &NativeEstablishmentReceipt) -> bool {
+        self.0.version_matches_receipt()
             && self.0.receipt == *receipt
             && self.0.receipt.same_store(receipt.store.as_ref())
             && receipt.owner.birth_fingerprint.is_some()
@@ -207,7 +230,7 @@ impl EstablishmentSeal {
             && receipt.session_id().is_some()
     }
 
-    pub(crate) fn clear_after_seq(&self) -> Result<u64> {
+    pub fn clear_after_seq(&self) -> Result<u64> {
         self.0
             .first_seq
             .and_then(|first| first.checked_sub(1))
@@ -233,7 +256,7 @@ struct AutonomousBoundary {
 /// One bounded original run fact on the existing establishment row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct AutonomousCommit {
+pub struct AutonomousCommit {
     version: u8,
     pub(super) identity: Arc<crate::acp::event_sender::NativeAutonomousIdentity>,
     pub(super) started: u64,
@@ -298,7 +321,7 @@ impl AutonomousCommit {
         }
     }
 
-    pub(super) fn activity(&self) -> super::control::ControlKnowledge<bool> {
+    pub fn activity(&self) -> super::control::ControlKnowledge<bool> {
         use super::control::ControlKnowledge::{Indeterminate, Known};
         match self.boundary {
             Some(AutonomousBoundary {
@@ -313,7 +336,7 @@ impl AutonomousCommit {
         }
     }
 
-    pub(crate) fn restore_state(&self, state: &mut crate::acp::state::AcpState) {
+    pub fn restore_state(&self, state: &mut crate::acp::state::AcpState) {
         state.restore_autonomous(
             &self.identity,
             self.activity() == super::control::ControlKnowledge::Known(true),
@@ -323,7 +346,7 @@ impl AutonomousCommit {
 }
 
 impl EventStore {
-    pub(crate) fn create_establishment_metadata(conn: &rusqlite::Connection) -> Result<()> {
+    pub fn create_establishment_metadata(conn: &rusqlite::Connection) -> Result<()> {
         conn.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS {TABLE} (
                 session_id TEXT PRIMARY KEY NOT NULL,
@@ -335,7 +358,7 @@ impl EventStore {
         .context("create private establishment commit metadata")
     }
 
-    pub(crate) fn validate_prompt_commit_schema(conn: &rusqlite::Connection) -> Result<()> {
+    pub fn validate_prompt_commit_schema(conn: &rusqlite::Connection) -> Result<()> {
         let shape: Option<(String, bool, i64)> = conn
             .query_row(
                 "SELECT type, \"notnull\", pk FROM pragma_table_info('acp_establishment_commit')
@@ -348,7 +371,7 @@ impl EventStore {
             shape.is_some_and(|(kind, required, key)| kind.eq_ignore_ascii_case("TEXT")
                 && !required
                 && key == 0),
-            "ACP prompt publication metadata requires migration56"
+            "ACP prompt publication schema is missing"
         );
         let mut statement = conn.prepare(
             "SELECT prompt_commit_json FROM acp_establishment_commit
@@ -360,7 +383,7 @@ impl EventStore {
         Ok(())
     }
 
-    pub(crate) fn validate_autonomous_commit_schema(conn: &rusqlite::Connection) -> Result<()> {
+    pub fn validate_autonomous_commit_schema(conn: &rusqlite::Connection) -> Result<()> {
         let shape: Option<(String, bool, i64)> = conn
             .query_row(
                 "SELECT type,\"notnull\",pk FROM pragma_table_info('acp_establishment_commit')
@@ -631,7 +654,16 @@ impl EventStore {
             return Ok(None);
         };
         let component = match event {
-            Event::PromptRuntimeError { .. } => {
+            Event::PromptRuntimeError {
+                evidence:
+                    Some(OperationErrorEvidence {
+                        source: ErrorEvidenceSource::TranscriptRecovery,
+                        operation: ErrorOperation::Prompt,
+                        ..
+                    }),
+                ..
+            } => PromptComponent::Diagnostic(PromptDiagnosticKind::TranscriptRecovery),
+            Event::PromptRuntimeError { .. } | Event::AgentStartupError { .. } => {
                 PromptComponent::Diagnostic(PromptDiagnosticKind::RuntimeError)
             }
             Event::RateLimit { .. } => PromptComponent::Diagnostic(PromptDiagnosticKind::RateLimit),
@@ -640,11 +672,12 @@ impl EventStore {
         };
         let key =
             NativePromptResult::from_metadata(metadata).ok_or(EstablishmentRefusal::Unconfirmed)?;
-        anyhow::ensure!(
-            !matches!(component, PromptComponent::Diagnostic(_))
-                || key.outcome == AcpOriginalRequestResult::Failed,
-            "successful Native result has an error diagnostic"
-        );
+        if let PromptComponent::Diagnostic(kind) = component {
+            anyhow::ensure!(
+                kind.accepts(key),
+                "Native prompt diagnostic conflicts with its original result"
+            );
+        }
         let sql_seq = i64::try_from(seq).context("ACP sequence exceeds SQLite range")?;
         let requested: Option<(bool, i64, Option<String>)> = tx
             .query_row(
@@ -736,7 +769,7 @@ impl EventStore {
     }
 
     /// Compare the complete private payload at insertion, before normal retention.
-    pub(crate) fn record_replay(
+    pub fn record_replay(
         &self,
         session_id: &str,
         seq: u64,
@@ -745,6 +778,18 @@ impl EventStore {
         ordinal: u64,
         replay: &mut ReplayCommit,
     ) -> Result<RecordDisposition> {
+        self.record_replay_stamped(session_id, seq, event, metadata, ordinal, replay)
+            .map(|(disposition, _)| disposition)
+    }
+    pub fn record_replay_stamped(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        metadata: &EventMetadata,
+        ordinal: u64,
+        replay: &mut ReplayCommit,
+    ) -> Result<(RecordDisposition, crate::time::Timestamp)> {
         let result = (|| {
             metadata.validate_for_event(event)?;
             anyhow::ensure!(
@@ -767,7 +812,7 @@ impl EventStore {
     }
 
     /// The caller holds the native session exclusion through certification and CAS.
-    pub(crate) fn seal_establishment(
+    pub fn seal_establishment(
         &self,
         replay: &ReplayCommit,
         delivery: &EstablishmentDelivery,
@@ -784,11 +829,12 @@ impl EventStore {
                 && replay.matches(&delivery.attempt)
                 && receipt.attempt.as_ref() == delivery.attempt.as_ref()
                 && replay.first == delivery.first
-                && replay.next == delivery.through,
+                && replay.next == delivery.through
+                && receipt.transcript_shared_with_cli.is_some(),
             EstablishmentRefusal::Unconfirmed
         );
         let data = CommitData {
-            version: 1,
+            version: 2,
             receipt: receipt.as_ref().clone(),
             first: replay.first,
             through: replay.next,
@@ -808,6 +854,7 @@ impl EventStore {
                 let mut conn = self.conn();
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut retired_autonomous = false;
                 if let Some(mut previous) =
                     Self::autonomous_commit(&tx, &receipt.attempt.session_id)?
                 {
@@ -823,6 +870,7 @@ impl EventStore {
                             disposition: AutonomousBoundaryDisposition::Retired,
                         });
                         Self::write_autonomous_commit(&tx, &receipt.attempt.session_id, &previous)?;
+                        retired_autonomous = true;
                     }
                 }
                 tx.execute(
@@ -833,13 +881,15 @@ impl EventStore {
                     params![receipt.attempt.session_id, serde_json::to_string(&seal.0)?],
                 )?;
                 tx.commit()?;
-                *cached = None;
+                if retired_autonomous {
+                    *cached = None;
+                }
                 Ok(())
             })?;
         Ok(seal)
     }
 
-    pub(crate) fn establishment_seal(
+    pub fn establishment_seal(
         &self,
         receipt: &NativeEstablishmentReceipt,
     ) -> Result<EstablishmentSeal> {
@@ -849,7 +899,7 @@ impl EventStore {
     }
 
     /// Pending Fresh borrows only its sealed predecessor's store, never its authority.
-    pub(crate) fn certified_attach_store(
+    pub fn certified_attach_store(
         &self,
         row: &crate::session::Instance,
         storage: &crate::session::Storage,
@@ -864,8 +914,8 @@ impl EventStore {
             .ok_or(EstablishmentRefusal::Unconfirmed)?;
         let sealed_attempt_id = match authority {
             AcpEstablishment::Applied { attempt_id } => *attempt_id,
-            AcpEstablishment::Pending { attempt }
-                if attempt.origin == EstablishmentOrigin::Fresh
+            AcpEstablishment::Pending { attempt, .. }
+                if attempt.origin == EstablishmentOrigin::LiveFresh
                     && attempt.target == EstablishmentTarget::New
                     && attempt.producer.is_some() =>
             {
@@ -892,7 +942,7 @@ impl EventStore {
             AcpEstablishment::Applied { .. } => {
                 receipt.current_applied_postimage(row, storage, owner)?;
             }
-            AcpEstablishment::Pending { attempt } => {
+            AcpEstablishment::Pending { attempt, .. } => {
                 anyhow::ensure!(
                     attempt.matches_pending_source(row, storage)?
                         && receipt.attempt.matches_physical_source(row, storage)?

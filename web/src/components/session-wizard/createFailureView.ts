@@ -7,7 +7,8 @@ export type FailureAction =
   | "choose_project"
   | "try_again"
   | "create_without_setup"
-  | "launch_with_current_image";
+  | "launch_with_current_image"
+  | "allow_hooks";
 
 export const FAILURE_ACTION_LABEL: Record<FailureAction, string> = {
   retry_runtime: "Retry",
@@ -17,6 +18,7 @@ export const FAILURE_ACTION_LABEL: Record<FailureAction, string> = {
   try_again: "Try again",
   create_without_setup: "Create without setup",
   launch_with_current_image: "Launch with current image",
+  allow_hooks: "Allow and launch",
 };
 
 export interface FailureView {
@@ -32,6 +34,8 @@ export interface FailureView {
   cue: string | null;
   /** The last create-progress output lines belong in the box. */
   showOutput: boolean;
+  /** A routine question rather than a failure: calm styling and no debug.log reference. */
+  question?: true;
 }
 
 const STEP: Record<CreateStage, string> = {
@@ -73,9 +77,10 @@ export function failureView(
   failure: CreateFailure,
   {
     sandboxEnabled,
+    sandboxRequired = false,
     runtimeDown,
     canSkipSetup = true,
-  }: { sandboxEnabled: boolean; runtimeDown: boolean; canSkipSetup?: boolean },
+  }: { sandboxEnabled: boolean; sandboxRequired?: boolean; runtimeDown: boolean; canSkipSetup?: boolean },
 ): FailureView {
   const base = {
     step: failure.stage ? STEP[failure.stage] : null,
@@ -83,7 +88,7 @@ export function failureView(
     showOutput: false,
   };
   // Only a Sandbox that is on can be turned off.
-  const withoutSandbox = sandboxEnabled ? ("launch_without_sandbox" as const) : null;
+  const withoutSandbox = sandboxEnabled && !sandboxRequired ? ("launch_without_sandbox" as const) : null;
   switch (failure.code) {
     case "sandbox_unavailable":
       return {
@@ -129,6 +134,18 @@ export function failureView(
         cue: null,
         showOutput: true,
       };
+    case "agent_hooks_not_approved":
+      return {
+        ...base,
+        title: "Allow agent hooks to launch",
+        step: "aoe adds hooks to your agent's settings so it can tell when a session needs you.",
+        detail: null,
+        primary: "allow_hooks",
+        secondary: null,
+        row: null,
+        cue: null,
+        question: true,
+      };
     case "working_dir_missing":
       return {
         ...base,
@@ -145,8 +162,8 @@ export function failureView(
         title: "The Session couldn't be created",
         primary: "try_again",
         secondary: inContainer ? withoutSandbox : null,
-        row: inContainer && withoutSandbox ? "sandbox" : null,
-        cue: inContainer && withoutSandbox ? "couldn't start" : null,
+        row: inContainer ? "sandbox" : null,
+        cue: inContainer ? "couldn't start" : null,
       };
     }
   }

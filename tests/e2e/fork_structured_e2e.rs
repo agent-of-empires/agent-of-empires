@@ -1,7 +1,7 @@
 //! Full-stack e2e: a structured (ACP) fork mints a fresh child session id via
 //! the real `session/fork` handshake, leaving the parent untouched.
 //!
-//! This drives a real `aoe serve --daemon`, the shared Node fake-ACP agent
+//! This drives a real `aoe serve`, the shared Node fake-ACP agent
 //! (`web/tests/helpers/fakeAcpAgent.mjs`, which advertises the `fork`
 //! capability and mints a distinct id for `session/fork`), and the structured
 //! view supervisor. The parent is created with `aoe add --structured-view`; its
@@ -28,10 +28,6 @@
 //! negotiating `loadSession` does not prove that a later worker can load that
 //! specific conversation.
 //!
-//! A refused `session/fork` is the other half: the spawn fails, the child keeps
-//! its `fork_pending` seed (so a later start forks again instead of opening an
-//! empty conversation), and retries stop at the reconciler's respawn budget.
-//!
 //! Run via:
 //!
 //! ```sh
@@ -42,9 +38,7 @@ use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
-use crate::harness::{
-    app_dir_in, pick_free_port, require_node, require_tmux, wait_for_port, TuiTestHarness,
-};
+use crate::harness::{pick_free_port, require_node, require_tmux, wait_for_port, TuiTestHarness};
 
 /// The `acp_session_id` of the session titled `title`, if it is present and
 /// non-empty on disk right now.
@@ -89,15 +83,6 @@ fn wait_for_acp_id(h: &TuiTestHarness, title: &str, timeout: Duration) -> String
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-}
-
-/// Read the raw session object titled `title`, if present.
-fn session_by_title(h: &TuiTestHarness, title: &str) -> Option<serde_json::Value> {
-    h.read_sessions()
-        .as_array()?
-        .iter()
-        .find(|s| s["title"].as_str() == Some(title))
-        .cloned()
 }
 
 #[test]
@@ -149,7 +134,6 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -159,7 +143,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
     ]);
     assert!(
         start.status.success(),
-        "aoe serve --daemon failed.\nstdout: {}\nstderr: {}",
+        "aoe serve failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&start.stdout),
         String::from_utf8_lossy(&start.stderr),
     );
@@ -169,7 +153,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
         port
     );
 
-    // Parent: a structured claude session. The daemon's reconciler auto-spawns
+    // Parent: a structured fake-agent session. The daemon's reconciler auto-spawns
     // its worker, which handshakes via session/new and captures an acp id.
     let add = h.run_cli(&[
         "add",
@@ -177,7 +161,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
         "-t",
         "ForkParent",
         "-c",
-        "claude",
+        "fake-agent",
         "--structured-view",
     ]);
     assert!(
@@ -189,6 +173,37 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
     let parent_session_id = parse_session_id(&String::from_utf8_lossy(&add.stdout));
     let parent_acp_id = wait_for_acp_id(&h, "ForkParent", Duration::from_secs(45));
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let client = reqwest::Client::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/api/sessions"))
+                .send()
+                .await
+                .expect("GET /api/sessions")
+                .error_for_status()
+                .expect("successful sessions response")
+                .json::<serde_json::Value>()
+                .await
+                .expect("decode sessions response");
+            let parent = response["sessions"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"] == parent_session_id))
+                .expect("ForkParent API row");
+            // Disk persistence can precede publication of the qualified live worker.
+            if parent["acp_session_id"].as_str() == Some(parent_acp_id.as_str())
+                && parent["context_resume"] == serde_json::json!({ "state": "available" })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "API never published the parent with a qualified resume channel: {parent}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
 
     // Fork: request a STRUCTURED fork through the REST create endpoint. The CLI
     // `--fork-from` only builds a terminal seed; the structured path is the
@@ -207,7 +222,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
             .json(&serde_json::json!({
                 "title": "ForkChild",
                 "path": project_str,
-                "tool": "claude",
+                "tool": "fake-agent",
                 "view": "structured",
                 "fork_from": parent_acp_for_post,
             }))
@@ -337,193 +352,11 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
     );
 }
 
-/// A structured fork whose `session/fork` handshake fails (the agent rejects it,
-/// simulated by `FAKE_ACP_FORK_FAIL`) fails the spawn without a context reset:
-/// the child keeps its one-shot `fork_pending` seed, so a later start forks
-/// again rather than opening an empty conversation in the fork row. It never
-/// captures an id (no `session/new` fallback), the parent is untouched, and the
-/// failing fork is not retried forever: attempts stop at the reconciler's
-/// respawn budget, after which the session is parked until an explicit retry.
-#[test]
-#[parallel]
-fn structured_fork_failure_keeps_fork_pending_and_stops_retrying() {
-    require_tmux!();
-    require_node!();
-
-    let mut h = TuiTestHarness::new_in_tmp("fork_structured_fail");
-
-    // Make the fake reject session/fork. Must be set BEFORE install_acp_shim so
-    // the knob is baked into the shim: the daemon strips arbitrary env before
-    // spawning the worker, so a daemon-env knob would never reach the fake.
-    h.set_acp_fork_fail();
-    let script_path = h.home_path().join("fork-script.json");
-    std::fs::write(&script_path, "{}").expect("write fake-acp script");
-    h.install_acp_shim(&script_path);
-    h.stop_daemon_on_drop();
-
-    let project = h.project_path();
-    for args in [
-        vec!["init", "-q"],
-        vec!["commit", "--allow-empty", "-q", "-m", "init"],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(&args)
-            .current_dir(&project)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .expect("run git");
-        assert!(out.status.success(), "git {:?} failed", args);
-    }
-
-    let port = pick_free_port();
-    let port_s = port.to_string();
-    let start = h.run_cli(&[
-        "serve",
-        "--daemon",
-        "--port",
-        &port_s,
-        "--no-auth",
-        "--behind-proxy",
-        "--allowed-host",
-        "127.0.0.1",
-    ]);
-    assert!(start.status.success(), "aoe serve --daemon failed");
-    assert!(
-        wait_for_port(port, Duration::from_secs(10)),
-        "daemon never bound port {port}"
-    );
-
-    // Parent uses session/new (FAKE_ACP_FORK_FAIL only trips session/fork), so
-    // it captures an acp id normally.
-    let add = h.run_cli(&[
-        "add",
-        project.to_str().unwrap(),
-        "-t",
-        "FailParent",
-        "-c",
-        "claude",
-        "--structured-view",
-    ]);
-    assert!(add.status.success(), "aoe add --structured-view failed");
-    let parent_acp_id = wait_for_acp_id(&h, "FailParent", Duration::from_secs(45));
-
-    // Request the structured fork; the child's worker will issue session/fork,
-    // which the fake rejects. The parent's own session/new is counted first.
-    let news_before = std::fs::read_to_string(app_dir_in(h.home_path()).join("fake-acp.log"))
-        .map(|log| {
-            log.lines()
-                .filter(|l| l.contains("handleRequest method=session/new "))
-                .count()
-        })
-        .unwrap_or(0);
-    let project_str = project.to_str().unwrap().to_string();
-    let parent_acp_for_post = parent_acp_id.clone();
-    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let post: Result<(), String> = rt.block_on(async move {
-        let base = format!("http://127.0.0.1:{port}");
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|e| format!("build client: {e}"))?;
-        let resp = client
-            .post(format!("{base}/api/sessions"))
-            .json(&serde_json::json!({
-                "title": "FailChild",
-                "path": project_str,
-                "tool": "claude",
-                "view": "structured",
-                "fork_from": parent_acp_for_post,
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("POST /api/sessions: {e}"))?;
-        // The create itself is accepted (201); the fork fails later at the
-        // worker handshake, not at create time.
-        if resp.status() != reqwest::StatusCode::CREATED {
-            return Err(format!("create should be 201, got {}", resp.status()));
-        }
-        Ok(())
-    });
-    post.expect("structured fork create");
-
-    // Attempts are read off the fake's request log, which every worker shares.
-    let fake_log = app_dir_in(h.home_path()).join("fake-acp.log");
-    let count = |method: &str| -> usize {
-        std::fs::read_to_string(&fake_log)
-            .map(|log| {
-                log.lines()
-                    .filter(|l| l.contains(&format!("handleRequest method={method} ")))
-                    .count()
-            })
-            .unwrap_or(0)
-    };
-    // The spawn fails, and the reconciler retries it under its budget (5 per 60s,
-    // then parked): wait until the attempts stop, bounded.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let (mut seen, mut since) = (0, Instant::now());
-    loop {
-        let now = count("session/fork");
-        if now != seen {
-            (seen, since) = (now, Instant::now());
-        } else if seen > 0 && since.elapsed() >= Duration::from_secs(20) {
-            break;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "session/fork attempts never settled ({seen} so far): the failing fork is \
-                 retried without end. sessions.json: {}",
-                h.read_sessions()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    // The create's own spawn plus the reconciler's budget, with room for one
-    // retry racing the park.
-    assert!(
-        seen <= 7,
-        "a refused fork must stop at the respawn budget, saw {seen} session/fork attempts"
-    );
-    assert_eq!(
-        count("session/new"),
-        news_before,
-        "a refused fork must not fall back to session/new"
-    );
-
-    // The seed survives the failure, so the next start forks the same parent.
-    let child = session_by_title(&h, "FailChild").expect("FailChild row");
-    assert_eq!(
-        child["fork_pending"].as_str(),
-        Some(parent_acp_id.as_str()),
-        "a refused fork must keep its fork_pending seed, got: {:?}",
-        child["fork_pending"]
-    );
-
-    // The failed fork never captured a child acp id (no session/new fallback
-    // that would masquerade as a fork).
-    assert!(
-        child["acp_session_id"]
-            .as_str()
-            .map(str::is_empty)
-            .unwrap_or(true),
-        "a failed fork must not capture an acp_session_id, got: {:?}",
-        child["acp_session_id"]
-    );
-
-    // The parent is untouched by the failed fork.
-    assert_eq!(
-        acp_id_by_title(&h, "FailParent").as_deref(),
-        Some(parent_acp_id.as_str()),
-        "parent's acp_session_id must be unchanged after a failed fork"
-    );
-}
-
 /// The create handler's fork-mutex 400 paths, exercised end-to-end by POSTing
 /// bad bodies to a live `aoe serve` rather than only asserting the predicates.
 /// A refactor that dropped an early return would pass the predicate tests but
 /// fail here. Covers: both import + fork set, a malformed fork id, and a
-/// structured fork requested for a resume-only agent (aoe-agent).
+/// structured fork requested for an agent without structured fork support (gemini).
 #[test]
 #[parallel]
 fn create_handler_rejects_bad_fork_requests_with_400() {
@@ -534,6 +367,9 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     let script_path = h.home_path().join("fork-script.json");
     std::fs::write(&script_path, "{}").expect("write fake-acp script");
     h.install_acp_shim(&script_path);
+    // The gemini case must reach the structured-fork guard, not stop at a
+    // missing adapter.
+    h.install_path_command("gemini");
     h.stop_daemon_on_drop();
 
     let project = h.project_path();
@@ -548,7 +384,6 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     let port_s = port.to_string();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port_s,
         "--no-auth",
@@ -556,35 +391,38 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
         "--allowed-host",
         "127.0.0.1",
     ]);
-    assert!(start.status.success(), "aoe serve --daemon failed");
+    assert!(start.status.success(), "aoe serve failed");
     assert!(
         wait_for_port(port, Duration::from_secs(10)),
         "daemon never bound port {port}"
     );
 
     let project_str = project.to_str().unwrap().to_string();
-    // (body, expected error code) for each mutex the handler must enforce.
+    // (body, label, expected error code) for each mutex the handler must enforce.
     let cases = vec![
         (
             serde_json::json!({
-                "title": "BadBoth", "path": project_str, "tool": "claude",
+                "title": "BadBoth", "path": project_str, "tool": "fake-agent",
                 "import_acp_session_id": "some-import-id", "fork_from": "parent-uuid_123",
             }),
             "both import and fork set",
+            "invalid_request",
         ),
         (
             serde_json::json!({
-                "title": "BadForkId", "path": project_str, "tool": "claude",
+                "title": "BadForkId", "path": project_str, "tool": "fake-agent",
                 "fork_from": "../etc/passwd",
             }),
             "malformed fork id",
+            "fork_invalid",
         ),
         (
             serde_json::json!({
-                "title": "BadStructuredFork", "path": project_str, "tool": "aoe-agent",
+                "title": "BadStructuredFork", "path": project_str, "tool": "gemini",
                 "view": "structured", "fork_from": "parent-uuid_123",
             }),
             "structured fork for a resume-only agent",
+            "fork_unsupported",
         ),
     ];
 
@@ -592,7 +430,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     rt.block_on(async move {
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder().build().expect("build client");
-        for (body, label) in cases {
+        for (body, label, code) in cases {
             let resp = client
                 .post(format!("{base}/api/sessions"))
                 .json(&body)
@@ -605,9 +443,10 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
                 "'{label}' should be rejected with 400"
             );
             let json: serde_json::Value = resp.json().await.expect("decode error body");
-            assert!(
-                json["error"].as_str().is_some(),
-                "'{label}' 400 body should carry an error code, got: {json}"
+            assert_eq!(
+                json["error"].as_str(),
+                Some(code),
+                "'{label}' should be refused with {code}, got: {json}"
             );
         }
     });

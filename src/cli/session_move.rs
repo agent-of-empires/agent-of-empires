@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use clap::Args;
 
-use crate::acp::client::require_daemon;
+use crate::cli::daemon_start::require_daemon;
 use crate::daemon::{
     AcpWorkerState, RenameSessionBody, RuntimeHealth, SessionResponse, RUNTIME_PROTOCOL_VERSION,
 };
@@ -59,6 +59,7 @@ pub async fn run(profile: &str, args: MoveArgs) -> Result<()> {
             group: None,
             profile: Some(target.to_string()),
             rename_branch: false,
+            cli: None,
         };
         if let Err(error) = client.rename_session(&row.id, &body, &info.epoch).await {
             let error = anyhow::Error::from(error).context(format!("Failed to move {}", row.id));
@@ -168,7 +169,6 @@ mod tests {
         row.profile = profile.into();
         row.status = "Stopped".into();
         row.agent_pane = PaneObservation {
-            physical: None,
             state: PanePresence::Absent,
             ..Default::default()
         };

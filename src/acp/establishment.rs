@@ -34,8 +34,8 @@ pub enum AuthorityPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityKey {
-    pub(crate) id: AttemptId,
-    pub(crate) phase: AuthorityPhase,
+    pub id: AttemptId,
+    pub phase: AuthorityPhase,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +47,7 @@ pub enum EstablishmentTarget {
 }
 
 impl EstablishmentTarget {
-    pub(crate) fn method(&self) -> &'static str {
+    pub fn method(&self) -> &'static str {
         match self {
             Self::New => "session/new",
             Self::Load { .. } => "session/load",
@@ -55,7 +55,7 @@ impl EstablishmentTarget {
         }
     }
 
-    pub(crate) fn accepts_request(&self, method: &str, request: &serde_json::Value) -> bool {
+    pub fn accepts_request(&self, method: &str, request: &serde_json::Value) -> bool {
         if method != self.method() {
             return false;
         }
@@ -68,7 +68,7 @@ impl EstablishmentTarget {
         }
     }
 
-    pub(crate) fn resulting_session_id<'a>(
+    pub fn resulting_session_id<'a>(
         &'a self,
         result: &'a serde_json::Value,
     ) -> Result<&'a str, EstablishmentRefusal> {
@@ -111,23 +111,57 @@ pub enum EstablishmentOrigin {
     Selection,
     Same,
     Fresh,
+    LiveFresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstablishmentAttempt {
-    pub(crate) id: AttemptId,
-    pub(crate) profile: String,
-    pub(crate) session_id: String,
-    pub(crate) created_at: crate::time::Timestamp,
-    pub(crate) source_context: NativeEventContext,
-    pub(crate) context: NativeEventContext,
-    pub(crate) generation: u64,
-    pub(crate) preimage: NativeBindingState,
-    pub(crate) destination: NativeBindingState,
-    pub(crate) target: EstablishmentTarget,
-    pub(crate) origin: EstablishmentOrigin,
-    pub(crate) producer: Option<Uuid>,
+    pub id: AttemptId,
+    pub profile: String,
+    pub session_id: String,
+    pub created_at: crate::time::Timestamp,
+    pub source_context: NativeEventContext,
+    pub context: NativeEventContext,
+    pub generation: u64,
+    pub preimage: NativeBindingState,
+    pub destination: NativeBindingState,
+    pub target: EstablishmentTarget,
+    pub origin: EstablishmentOrigin,
+    pub producer: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) switch_source: Option<Box<AgentSwitchSource>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentSwitchSource {
+    binding: NativeBindingState,
+    model: Option<String>,
+    mode: Option<String>,
+    effort: Option<String>,
+    load_capable: Option<bool>,
+    terminal_rebind_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<AgentSwitchSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentSwitchSettings {
+    model: Option<String>,
+    mode: Option<String>,
+    terminal_rebind_pending: bool,
+}
+
+impl AgentSwitchSettings {
+    fn matches(&self, row: &Instance) -> bool {
+        self.model == row.agent_model
+            && self.mode == row.acp_mode_id
+            && row.acp_effort.is_none()
+            && row.acp_load_session_capable.is_none()
+            && self.terminal_rebind_pending == row.terminal_rebind_pending
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,15 +175,28 @@ pub enum EstablishmentBlockReason {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstablishmentDispatch {
+    Unissued,
+    MayHaveIssued,
+    /// The exact runner that could issue this Load, retained with the attempt across Stop.
+    MayHaveIssuedBy(crate::acp::runner_lifecycle::RunnerIdentity),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AcpEstablishment {
     Pending {
         attempt: Box<EstablishmentAttempt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch: Option<EstablishmentDispatch>,
     },
     Blocked {
         attempt: Box<EstablishmentAttempt>,
         reason: EstablishmentBlockReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
     },
     Applied {
         attempt_id: AttemptId,
@@ -157,9 +204,16 @@ pub enum AcpEstablishment {
 }
 
 impl AcpEstablishment {
-    pub(crate) fn key(&self) -> AuthorityKey {
+    fn unissued(attempt: Box<EstablishmentAttempt>) -> Self {
+        Self::Pending {
+            attempt,
+            dispatch: Some(EstablishmentDispatch::Unissued),
+        }
+    }
+
+    pub fn key(&self) -> AuthorityKey {
         match self {
-            Self::Pending { attempt } => AuthorityKey {
+            Self::Pending { attempt, .. } => AuthorityKey {
                 id: attempt.id,
                 phase: AuthorityPhase::Pending,
             },
@@ -174,13 +228,13 @@ impl AcpEstablishment {
         }
     }
 
-    pub(crate) fn unresolved(&self) -> bool {
+    pub fn unresolved(&self) -> bool {
         !matches!(self, Self::Applied { .. })
     }
 
-    pub(crate) fn attempt(&self) -> Option<&EstablishmentAttempt> {
+    pub fn attempt(&self) -> Option<&EstablishmentAttempt> {
         match self {
-            Self::Pending { attempt } | Self::Blocked { attempt, .. } => Some(attempt),
+            Self::Pending { attempt, .. } | Self::Blocked { attempt, .. } => Some(attempt),
             Self::Applied { .. } => None,
         }
     }
@@ -189,13 +243,13 @@ impl AcpEstablishment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstablishmentExpected {
-    pub(crate) context: NativeEventContext,
-    pub(crate) choice: NativeBindingState,
-    pub(crate) authority: Option<AcpEstablishment>,
+    pub context: NativeEventContext,
+    pub choice: NativeBindingState,
+    pub authority: Option<AcpEstablishment>,
 }
 
 impl EstablishmentExpected {
-    pub(crate) fn capture(row: &Instance, storage: &Storage) -> anyhow::Result<Self> {
+    pub fn capture(row: &Instance, storage: &Storage) -> anyhow::Result<Self> {
         Ok(Self {
             context: NativeEventContext::capture(row, storage)?,
             choice: NativeBindingState::capture(row),
@@ -203,13 +257,13 @@ impl EstablishmentExpected {
         })
     }
 
-    pub(crate) fn matches(&self, row: &Instance, storage: &Storage) -> anyhow::Result<bool> {
+    pub fn matches(&self, row: &Instance, storage: &Storage) -> anyhow::Result<bool> {
         Ok(self.context == NativeEventContext::capture(row, storage)?
             && self.choice.matches(row)
             && self.authority == row.acp_establishment)
     }
 
-    pub(crate) fn revision(&self) -> anyhow::Result<EstablishmentRevision> {
+    pub fn revision(&self) -> anyhow::Result<EstablishmentRevision> {
         use sha2::Digest as _;
         struct Writer<'a>(&'a mut sha2::Sha256);
         impl std::io::Write for Writer<'_> {
@@ -241,12 +295,12 @@ pub struct EstablishmentRevision([u8; 32]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstablishmentRecoveryRequest {
-    pub(crate) revision: EstablishmentRevision,
-    pub(crate) action: EstablishmentRecoveryAction,
+    pub revision: EstablishmentRevision,
+    pub action: EstablishmentRecoveryAction,
 }
 
 impl EstablishmentRecoveryRequest {
-    pub(crate) fn resolve(
+    pub fn resolve(
         self,
         row: &Instance,
         storage: &Storage,
@@ -273,8 +327,8 @@ pub enum EstablishmentRecoveryAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstablishmentRecovery {
-    pub(crate) expected: EstablishmentExpected,
-    pub(crate) action: EstablishmentRecoveryAction,
+    pub expected: EstablishmentExpected,
+    pub action: EstablishmentRecoveryAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -288,62 +342,65 @@ pub enum NativeEstablishmentOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeReplayClosure {
-    pub(crate) notifications: u64,
-    pub(crate) closed: bool,
-    pub(crate) lost: bool,
+    pub notifications: u64,
+    pub closed: bool,
+    pub lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeEstablishmentReceipt {
-    pub(crate) attempt: std::sync::Arc<EstablishmentAttempt>,
-    pub(crate) owner: crate::acp::runner_lifecycle::RunnerIdentity,
-    pub(crate) store: Option<crate::session::ExecutionBinding>,
-    pub(crate) outcome: NativeEstablishmentOutcome,
-    pub(crate) replay: NativeReplayClosure,
+    pub attempt: std::sync::Arc<EstablishmentAttempt>,
+    pub owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    pub store: Option<crate::session::ExecutionBinding>,
+    /// Absent in receipts from before the launch recorded transcript sharing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_shared_with_cli: Option<bool>,
+    pub outcome: NativeEstablishmentOutcome,
+    pub replay: NativeReplayClosure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EstablishmentPostimage {
-    pub(crate) attempt_id: AttemptId,
-    pub(crate) context: NativeEventContext,
-    pub(crate) choice: NativeBindingState,
+    pub attempt_id: AttemptId,
+    pub context: NativeEventContext,
+    pub choice: NativeBindingState,
 }
 
 /// Frozen current-session observation permission, not a turn or request ACK.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeSessionPermission {
-    pub(crate) postimage: EstablishmentPostimage,
-    pub(crate) generation: u64,
-    pub(crate) profile_identity: (u64, u64),
-    pub(crate) owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    pub postimage: EstablishmentPostimage,
+    pub generation: u64,
+    pub profile_identity: (u64, u64),
+    pub owner: crate::acp::runner_lifecycle::RunnerIdentity,
 }
 
 /// Compact source evidence copied before native ingress can queue or await.
 /// Only the authenticated runner transport supplies this observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeSessionStamp {
-    pub(crate) context: NativeEventContext,
-    pub(crate) generation: u64,
-    pub(crate) profile_identity: (u64, u64),
+pub struct NativeSessionStamp {
+    pub context: NativeEventContext,
+    pub generation: u64,
+    pub profile_identity: (u64, u64),
 }
 
 /// Positive, pre-queue authority for one still-Pending original handshake.
 /// This is never interchangeable with an Applied current-session stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OriginalRequestStamp {
-    pub(crate) attempt_id: AttemptId,
-    pub(crate) context: NativeEventContext,
-    pub(crate) generation: u64,
-    pub(crate) profile_identity: (u64, u64),
+pub struct OriginalRequestStamp {
+    pub attempt_id: AttemptId,
+    pub context: NativeEventContext,
+    pub generation: u64,
+    pub profile_identity: (u64, u64),
 }
 
 impl OriginalRequestStamp {
-    pub(crate) fn capture(
+    pub fn capture(
         receipt: &NativeEstablishmentReceipt,
         row: &Instance,
         storage: &Storage,
@@ -386,12 +443,12 @@ pub struct NativeOperationId(Uuid);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeOperationCorrelation {
-    pub(crate) operation_id: NativeOperationId,
-    pub(crate) request_nonce: Option<Uuid>,
+    pub operation_id: NativeOperationId,
+    pub request_nonce: Option<Uuid>,
 }
 
 impl NativeOperationCorrelation {
-    pub(crate) fn new(request_nonce: Option<Uuid>) -> Self {
+    pub fn new(request_nonce: Option<Uuid>) -> Self {
         Self {
             operation_id: NativeOperationId(Uuid::new_v4()),
             request_nonce,
@@ -403,12 +460,12 @@ impl NativeOperationCorrelation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeOperationPermission {
-    pub(crate) correlation: NativeOperationCorrelation,
-    pub(crate) session: NativeSessionPermission,
+    pub correlation: NativeOperationCorrelation,
+    pub session: NativeSessionPermission,
 }
 
 impl NativeOperationPermission {
-    pub(crate) async fn capture_owned(
+    pub async fn capture_owned(
         receipt: &std::sync::Arc<NativeEstablishmentReceipt>,
         owner: crate::acp::runner_lifecycle::RunnerIdentity,
         correlation: NativeOperationCorrelation,
@@ -492,7 +549,7 @@ impl NativeOperationPermission {
         }
     }
 
-    pub(crate) fn matches(
+    pub fn matches(
         &self,
         receipt: &NativeEstablishmentReceipt,
         row: &Instance,
@@ -501,7 +558,7 @@ impl NativeOperationPermission {
         self.session.matches(receipt, row, storage)
     }
 
-    pub(crate) fn effect_guard<'a>(
+    pub fn effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
     ) -> anyhow::Result<(
@@ -511,7 +568,7 @@ impl NativeOperationPermission {
         self.session.effect_guard(receipt)
     }
 
-    pub(crate) fn try_effect_guard<'a>(
+    pub fn try_effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
     ) -> anyhow::Result<(
@@ -549,7 +606,7 @@ pub enum NativeRequestScope {
 }
 
 impl NativeRequestScope {
-    pub(crate) fn owner(&self) -> Option<crate::acp::runner_lifecycle::RunnerIdentity> {
+    pub fn owner(&self) -> Option<crate::acp::runner_lifecycle::RunnerIdentity> {
         match self {
             Self::Operation { permission } => Some(permission.session.owner),
             Self::Callback { permission } | Self::Session { permission } => Some(permission.owner),
@@ -558,7 +615,7 @@ impl NativeRequestScope {
         }
     }
 
-    pub(crate) fn correlation(&self) -> Option<NativeOperationCorrelation> {
+    pub fn correlation(&self) -> Option<NativeOperationCorrelation> {
         match self {
             Self::Operation { permission } => Some(permission.correlation),
             Self::Original { operation, .. } => *operation,
@@ -566,7 +623,7 @@ impl NativeRequestScope {
         }
     }
 
-    pub(crate) fn origin(
+    pub fn origin(
         &self,
         receipt: Option<&NativeEstablishmentReceipt>,
     ) -> Option<crate::acp::state::NativeEventOrigin> {
@@ -591,7 +648,7 @@ impl NativeRequestScope {
         })
     }
 
-    pub(crate) fn matches(
+    pub fn matches(
         &self,
         receipt: &NativeEstablishmentReceipt,
         row: &Instance,
@@ -631,7 +688,7 @@ impl NativeRequestScope {
     }
 
     /// A synchronous callback effect, never a human/protocol continuation.
-    pub(crate) fn effect_guard<'a>(
+    pub fn effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
     ) -> anyhow::Result<(
@@ -641,7 +698,7 @@ impl NativeRequestScope {
         self.lock_effect_guard(receipt, false)
     }
 
-    pub(crate) fn try_effect_guard<'a>(
+    pub fn try_effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
     ) -> anyhow::Result<(
@@ -712,11 +769,39 @@ impl NativeRequestScope {
 /// original receipt here prevents a later result from borrowing a successor's
 /// projection merely because the physical runner or native session id matches.
 #[derive(Debug, Clone)]
-pub(crate) struct NativeRequestContext {
-    pub(crate) scope: NativeRequestScope,
-    pub(crate) receipt: Option<std::sync::Arc<NativeEstablishmentReceipt>>,
+pub struct NativeRequestContext {
+    pub scope: NativeRequestScope,
+    pub receipt: Option<std::sync::Arc<NativeEstablishmentReceipt>>,
     observation: Option<NativeSessionEffectCache>,
     callback: Option<NativeCallbackContext>,
+    stop_terminal: Option<std::sync::Arc<SubmittedStopTerminal>>,
+}
+
+#[derive(Clone)]
+struct SubmittedStopTerminal {
+    claim: std::sync::Arc<super::acp_client::lifecycle::TerminalClaim>,
+    epoch: u64,
+    prompt: NativeOperationCorrelation,
+}
+
+impl std::fmt::Debug for SubmittedStopTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmittedStopTerminal")
+            .field("epoch", &self.epoch)
+            .field("prompt", &self.prompt)
+            .finish_non_exhaustive()
+    }
+}
+
+type NativeEffectGuard<'a> = (
+    crate::session::StorageFlock,
+    crate::process::worker_registry::RegistryGuard<'a>,
+);
+
+pub(super) struct StopTerminalGuard<'a> {
+    _effect: NativeEffectGuard<'a>,
+    pub origin: super::state::NativeEventOrigin,
+    pub prompt: NativeOperationCorrelation,
 }
 
 #[derive(Debug, Clone)]
@@ -727,21 +812,17 @@ struct NativeSessionEffectCache {
 
 /// Genuine original reverse-request authority, shared with the existing ingress.
 #[derive(Debug)]
-pub(crate) struct NativeCallbackOriginal {
-    pub(crate) attempt: std::sync::Arc<EstablishmentAttempt>,
-    pub(crate) owner: crate::acp::runner_lifecycle::RunnerIdentity,
-    pub(crate) store: Option<crate::session::ExecutionBinding>,
-    pub(crate) postimage: std::sync::OnceLock<std::sync::Arc<EstablishmentPostimage>>,
-    pub(crate) notification_scope:
+pub struct NativeCallbackOriginal {
+    pub attempt: std::sync::Arc<EstablishmentAttempt>,
+    pub owner: crate::acp::runner_lifecycle::RunnerIdentity,
+    pub store: Option<crate::session::ExecutionBinding>,
+    pub postimage: std::sync::OnceLock<std::sync::Arc<EstablishmentPostimage>>,
+    pub notification_scope:
         std::sync::Mutex<Option<(NativeSessionStamp, std::sync::Arc<NativeRequestContext>)>>,
 }
 
 impl NativeCallbackOriginal {
-    pub(crate) fn matches_original(
-        &self,
-        row: &Instance,
-        storage: &Storage,
-    ) -> anyhow::Result<bool> {
+    pub fn matches_original(&self, row: &Instance, storage: &Storage) -> anyhow::Result<bool> {
         row.ensure_startable()?;
         if !row.is_structured() || row.terminal_handoff.is_some() {
             return Ok(false);
@@ -762,7 +843,7 @@ impl NativeCallbackOriginal {
         Ok(pending || applied)
     }
 
-    pub(crate) fn check_owner(
+    pub fn check_owner(
         &self,
         registry: &crate::process::worker_registry::RegistryGuard<'_>,
     ) -> anyhow::Result<()> {
@@ -782,7 +863,7 @@ impl NativeCallbackOriginal {
 }
 
 #[derive(Debug)]
-pub(crate) struct NativeConstructorObservation {
+pub struct NativeConstructorObservation {
     original: std::sync::Arc<NativeCallbackOriginal>,
     fence: std::sync::Arc<crate::session::NativeInputFence>,
     origin: crate::acp::state::NativeEventOrigin,
@@ -790,7 +871,7 @@ pub(crate) struct NativeConstructorObservation {
 }
 
 impl NativeConstructorObservation {
-    pub(crate) fn capture(
+    pub fn capture(
         original: std::sync::Arc<NativeCallbackOriginal>,
         context: NativeEventContext,
         fence: std::sync::Arc<crate::session::NativeInputFence>,
@@ -812,7 +893,7 @@ impl NativeConstructorObservation {
         }))
     }
 
-    pub(crate) fn for_autonomous(
+    pub fn for_autonomous(
         &self,
         stamp: NativeSessionStamp,
         root_session_id: agent_client_protocol::v1::schema::SessionId,
@@ -835,11 +916,11 @@ impl NativeConstructorObservation {
         }))
     }
 
-    pub(crate) fn origin(&self) -> crate::acp::state::NativeEventOrigin {
+    pub fn origin(&self) -> crate::acp::state::NativeEventOrigin {
         self.origin
     }
 
-    pub(crate) fn try_publication_guard(
+    pub fn try_publication_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -848,7 +929,7 @@ impl NativeConstructorObservation {
         self.lock_publication_guard(true)
     }
 
-    pub(crate) fn publication_guard(
+    pub fn publication_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -933,6 +1014,8 @@ struct NativeCallbackContext {
 #[derive(Clone, Copy)]
 enum CallbackUse {
     Current,
+    CurrentAnswer,
+    OriginalAnswer,
     OriginalDecision,
     OriginalIo,
     OwnedResource,
@@ -947,23 +1030,44 @@ impl NativeCallbackContext {
         crate::session::StorageFlock,
         crate::process::worker_registry::RegistryGuard<'_>,
     )> {
-        let current = matches!(purpose, CallbackUse::Current);
+        let current = matches!(purpose, CallbackUse::Current | CallbackUse::CurrentAnswer);
+        let answer = matches!(
+            purpose,
+            CallbackUse::CurrentAnswer | CallbackUse::OriginalAnswer
+        );
         let new_io = matches!(purpose, CallbackUse::OriginalIo);
-        let original_decision = matches!(purpose, CallbackUse::OriginalDecision);
+        let original_decision = matches!(
+            purpose,
+            CallbackUse::OriginalDecision | CallbackUse::OriginalAnswer
+        );
         let project = |row: &Instance, storage: &Storage| {
             anyhow::ensure!(
                 self.original.matches_original(row, storage)?,
                 EstablishmentRefusal::Superseded
             );
+            // An answer owns an existing question, not a new effect at the
+            // current generation. Compare its context at the captured generation.
+            let matches_stamp = |context, generation, profile_identity| -> anyhow::Result<bool> {
+                Ok((generation == row.lifecycle_generation
+                    || (answer
+                        && generation < row.lifecycle_generation
+                        && !row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())))
+                    && profile_identity == storage.bound_profile_identity()?
+                    && context
+                        == NativeEventContext::capture_identity(
+                            &row.id,
+                            row.created_at,
+                            generation,
+                            storage,
+                        )?)
+            };
             if original_decision {
                 let stamp = self
                     .original_stamp
                     .ok_or(EstablishmentRefusal::Unconfirmed)?;
                 anyhow::ensure!(
                     stamp.attempt_id == self.original.attempt.id
-                        && stamp.context == NativeEventContext::capture(row, storage)?
-                        && stamp.generation == row.lifecycle_generation
-                        && stamp.profile_identity == storage.bound_profile_identity()?
+                        && matches_stamp(stamp.context, stamp.generation, stamp.profile_identity)?
                         && !matches!(
                             row.status,
                             crate::session::Status::Stopped | crate::session::Status::Deleting
@@ -1026,9 +1130,7 @@ impl NativeCallbackContext {
                 );
                 let stamp = self.stamp.ok_or(EstablishmentRefusal::Unconfirmed)?;
                 anyhow::ensure!(
-                    stamp.generation == row.lifecycle_generation
-                        && stamp.context == NativeEventContext::capture(row, storage)?
-                        && stamp.profile_identity == storage.bound_profile_identity()?,
+                    matches_stamp(stamp.context, stamp.generation, stamp.profile_identity)?,
                     EstablishmentRefusal::Superseded
                 );
             }
@@ -1038,10 +1140,15 @@ impl NativeCallbackContext {
             CallbackUse::Current | CallbackUse::OriginalDecision => {
                 self.fence.lock_observation_project(project, nonblocking)?
             }
-            CallbackUse::OriginalIo if !nonblocking => {
+            CallbackUse::OriginalIo | CallbackUse::CurrentAnswer | CallbackUse::OriginalAnswer
+                if !nonblocking =>
+            {
                 self.fence.lock_original_history_project(project)?
             }
-            CallbackUse::OriginalIo | CallbackUse::OwnedResource => {
+            CallbackUse::OriginalIo
+            | CallbackUse::OwnedResource
+            | CallbackUse::CurrentAnswer
+            | CallbackUse::OriginalAnswer => {
                 self.fence.try_lock_original_history_project(project)?
             }
         }
@@ -1055,7 +1162,7 @@ impl NativeCallbackContext {
 }
 
 impl NativeRequestContext {
-    pub(crate) fn new(
+    pub fn new(
         scope: NativeRequestScope,
         receipt: Option<std::sync::Arc<NativeEstablishmentReceipt>>,
     ) -> Self {
@@ -1064,10 +1171,11 @@ impl NativeRequestContext {
             receipt,
             observation: None,
             callback: None,
+            stop_terminal: None,
         }
     }
 
-    pub(crate) fn session_observation(
+    pub fn session_observation(
         receipt: std::sync::Arc<NativeEstablishmentReceipt>,
         original: std::sync::Arc<EstablishmentPostimage>,
         stamp: NativeSessionStamp,
@@ -1092,6 +1200,7 @@ impl NativeRequestContext {
             receipt: Some(receipt),
             observation: Some(NativeSessionEffectCache { fence, original }),
             callback: None,
+            stop_terminal: None,
         })
     }
 
@@ -1137,7 +1246,7 @@ impl NativeRequestContext {
     }
 
     /// Only the authenticated reverse ticket may call this constructor.
-    pub(crate) fn callback(
+    pub fn callback(
         original: std::sync::Arc<NativeCallbackOriginal>,
         stamp: Option<NativeSessionStamp>,
         original_stamp: Option<OriginalRequestStamp>,
@@ -1174,10 +1283,11 @@ impl NativeRequestContext {
                 target_session_id,
                 fence,
             }),
+            stop_terminal: None,
         })
     }
 
-    pub(crate) fn try_owned_resource_guard(
+    pub fn try_owned_resource_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -1189,7 +1299,7 @@ impl NativeRequestContext {
             .guard(CallbackUse::OwnedResource, true)
     }
 
-    pub(crate) fn original_io_guard(
+    pub fn original_io_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -1201,7 +1311,7 @@ impl NativeRequestContext {
             .guard(CallbackUse::OriginalIo, false)
     }
 
-    pub(crate) fn try_original_io_guard(
+    pub fn try_original_io_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -1213,13 +1323,13 @@ impl NativeRequestContext {
             .guard(CallbackUse::OriginalIo, true)
     }
 
-    pub(crate) fn is_original_decision(&self) -> bool {
+    pub fn is_original_decision(&self) -> bool {
         self.callback
             .as_ref()
             .is_some_and(|callback| callback.original_stamp.is_some())
     }
 
-    pub(crate) fn try_decision_guard(
+    pub fn try_decision_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -1228,7 +1338,26 @@ impl NativeRequestContext {
         self.decision_guard(true)
     }
 
-    pub(crate) fn decision_guard(
+    pub fn decision_guard(
+        &self,
+        nonblocking: bool,
+    ) -> anyhow::Result<(
+        crate::session::StorageFlock,
+        crate::process::worker_registry::RegistryGuard<'_>,
+    )> {
+        let callback = self
+            .callback
+            .as_ref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let purpose = if callback.original_stamp.is_some() {
+            CallbackUse::OriginalAnswer
+        } else {
+            CallbackUse::CurrentAnswer
+        };
+        callback.guard(purpose, nonblocking)
+    }
+
+    pub(super) fn decision_publication_guard(
         &self,
         nonblocking: bool,
     ) -> anyhow::Result<(
@@ -1247,7 +1376,7 @@ impl NativeRequestContext {
         callback.guard(purpose, nonblocking)
     }
 
-    pub(crate) fn same_callback_source(&self, other: &Self) -> bool {
+    pub fn same_callback_source(&self, other: &Self) -> bool {
         match (&self.callback, &other.callback) {
             (Some(left), Some(right)) => {
                 left.original.attempt.same_source(&right.original.attempt)
@@ -1270,7 +1399,7 @@ impl NativeRequestContext {
         }
     }
 
-    pub(crate) fn effect_guard(
+    pub fn effect_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -1289,7 +1418,119 @@ impl NativeRequestContext {
         self.scope.effect_guard(receipt)
     }
 
-    pub(crate) fn try_effect_guard(
+    /// The new command still needs current permission at its wire boundary.
+    /// Match it to the admitted turn without requiring its older row generation.
+    pub(crate) fn continues_turn(&self, original: &Self) -> bool {
+        let (
+            NativeRequestScope::Operation {
+                permission: command,
+            },
+            NativeRequestScope::Operation { permission: turn },
+            Some(command_receipt),
+            Some(turn_receipt),
+        ) = (
+            &self.scope,
+            &original.scope,
+            &self.receipt,
+            &original.receipt,
+        )
+        else {
+            return false;
+        };
+        let command = &command.session;
+        let turn = &turn.session;
+        command.generation >= turn.generation
+            && command.owner == turn.owner
+            && command.profile_identity == turn.profile_identity
+            && command.postimage.attempt_id == turn.postimage.attempt_id
+            && command.postimage.choice == turn.postimage.choice
+            && command_receipt.attempt.same_source(&turn_receipt.attempt)
+            && command_receipt.same_store(turn_receipt.store.as_ref())
+    }
+
+    /// Check custody of the same selected turn after an accepted stop write.
+    /// This does not authorize issuing an operation at a stale generation.
+    pub(crate) fn try_turn_continuation_guard(
+        &self,
+    ) -> anyhow::Result<(
+        crate::session::StorageFlock,
+        crate::process::worker_registry::RegistryGuard<'_>,
+    )> {
+        let NativeRequestScope::Operation { permission } = &self.scope else {
+            anyhow::bail!(EstablishmentRefusal::Unconfirmed);
+        };
+        let receipt = self
+            .receipt
+            .as_deref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        permission
+            .session
+            .lock_effect_guard(receipt, true, true)
+            .map(|(guard, _, _)| guard)
+    }
+
+    /// Bind one host terminal to the exact local turn after Stop was submitted.
+    /// The frozen operation scope still governs all wire writes.
+    pub(super) fn with_submitted_stop_terminal(
+        mut self,
+        original: &Self,
+        claim: std::sync::Arc<super::acp_client::lifecycle::TerminalClaim>,
+        epoch: u64,
+    ) -> Option<Self> {
+        let prompt = original.correlation()?;
+        if !self.continues_turn(original) || self.correlation()? == prompt {
+            return None;
+        }
+        self.stop_terminal = Some(std::sync::Arc::new(SubmittedStopTerminal {
+            claim,
+            epoch,
+            prompt,
+        }));
+        Some(self)
+    }
+
+    pub(super) fn is_submitted_stop_terminal(&self) -> bool {
+        self.stop_terminal.is_some()
+    }
+
+    /// A host terminal may follow its unchanged turn across an auxiliary
+    /// generation. The drain keeps both exclusions through the durable append.
+    pub(super) fn stop_terminal_guard(
+        &self,
+        nonblocking: bool,
+    ) -> anyhow::Result<StopTerminalGuard<'_>> {
+        let terminal = self
+            .stop_terminal
+            .as_ref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let NativeRequestScope::Operation { permission } = &self.scope else {
+            anyhow::bail!(EstablishmentRefusal::Unconfirmed);
+        };
+        let receipt = self
+            .receipt
+            .as_deref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let original = self.origin().ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let (effect, context, generation) =
+            permission
+                .session
+                .lock_effect_guard(receipt, nonblocking, true)?;
+        anyhow::ensure!(
+            terminal.claim.claimed_turn() == Some(terminal.epoch),
+            EstablishmentRefusal::Superseded
+        );
+        Ok(StopTerminalGuard {
+            _effect: effect,
+            origin: super::state::NativeEventOrigin {
+                context,
+                generation,
+                ..original
+            },
+            prompt: terminal.prompt,
+        })
+    }
+
+    pub fn try_effect_guard(
         &self,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
@@ -1308,7 +1549,7 @@ impl NativeRequestContext {
         self.scope.try_effect_guard(receipt)
     }
 
-    pub(crate) fn with_original_evidence(
+    pub fn with_original_evidence(
         &self,
         receipt: std::sync::Arc<NativeEstablishmentReceipt>,
     ) -> anyhow::Result<Self> {
@@ -1333,17 +1574,17 @@ impl NativeRequestContext {
         Ok(Self::new(self.scope.clone(), Some(receipt)))
     }
 
-    pub(crate) fn correlation(&self) -> Option<NativeOperationCorrelation> {
+    pub fn correlation(&self) -> Option<NativeOperationCorrelation> {
         self.scope.correlation()
     }
 
-    pub(crate) fn has_current_callback(&self) -> bool {
+    pub fn has_current_callback(&self) -> bool {
         self.callback
             .as_ref()
             .is_some_and(|callback| callback.stamp.is_some())
     }
 
-    pub(crate) fn origin(&self) -> Option<crate::acp::state::NativeEventOrigin> {
+    pub fn origin(&self) -> Option<crate::acp::state::NativeEventOrigin> {
         if let Some(callback) = &self.callback {
             return crate::acp::state::NativeEventOrigin::owned_attempt(
                 &callback.original.attempt,
@@ -1357,13 +1598,13 @@ impl NativeRequestContext {
 /// A resource START permission captured for that purpose at Native framing.
 /// This is not a callback ticket, public scope, or originating user operation.
 #[derive(Debug, Clone)]
-pub(crate) struct NativeResourceStartContext {
+pub struct NativeResourceStartContext {
     context: std::sync::Arc<NativeRequestContext>,
     session_id: agent_client_protocol::v1::schema::SessionId,
 }
 
 impl NativeResourceStartContext {
-    pub(crate) fn from_frame(
+    pub fn from_frame(
         context: std::sync::Arc<NativeRequestContext>,
         session_id: agent_client_protocol::v1::schema::SessionId,
     ) -> anyhow::Result<Self> {
@@ -1386,21 +1627,21 @@ impl NativeResourceStartContext {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum NativeResourceLocation {
+pub enum NativeResourceLocation {
     Host,
     Container { runtime: String, container: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeWorkflowSelector {
-    pub(crate) run_id: String,
-    pub(crate) transcript_dir: String,
+pub struct NativeWorkflowSelector {
+    pub run_id: String,
+    pub transcript_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum NativeResourceSelector {
+pub enum NativeResourceSelector {
     Agent {
         agent_id: String,
         tool_call_id: String,
@@ -1428,20 +1669,20 @@ pub(crate) enum NativeResourceSelector {
 /// Payload paths never enter public frame metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeResourceWitness {
-    pub(crate) allocation: Uuid,
-    pub(crate) selector: std::sync::Arc<NativeResourceSelector>,
-    pub(crate) origin: crate::acp::state::NativeEventOrigin,
-    pub(crate) profile: String,
-    pub(crate) session_id: String,
-    pub(crate) created_at: crate::time::Timestamp,
-    pub(crate) native_session_id: agent_client_protocol::v1::schema::SessionId,
-    pub(crate) postimage: std::sync::Arc<EstablishmentPostimage>,
-    pub(crate) admitted: NativeSessionStamp,
+pub struct NativeResourceWitness {
+    pub allocation: Uuid,
+    pub selector: std::sync::Arc<NativeResourceSelector>,
+    pub origin: crate::acp::state::NativeEventOrigin,
+    pub profile: String,
+    pub session_id: String,
+    pub created_at: crate::time::Timestamp,
+    pub native_session_id: agent_client_protocol::v1::schema::SessionId,
+    pub postimage: std::sync::Arc<EstablishmentPostimage>,
+    pub admitted: NativeSessionStamp,
 }
 
 impl NativeResourceWitness {
-    pub(crate) fn matches_agent_launch(
+    pub fn matches_agent_launch(
         &self,
         agent: &str,
         tool: &str,
@@ -1465,7 +1706,7 @@ impl NativeResourceWitness {
         }
     }
 
-    pub(crate) fn matches_task_launch(
+    pub fn matches_task_launch(
         &self,
         task: &str,
         tool: Option<&str>,
@@ -1504,7 +1745,7 @@ enum NativeResourceSource {
 
 /// Lives in the existing tracking allocation, not another resource registry.
 #[derive(Debug)]
-pub(crate) struct NativeResourceAuthority {
+pub struct NativeResourceAuthority {
     witness: Option<std::sync::Arc<NativeResourceWitness>>,
     selector: std::sync::Arc<NativeResourceSelector>,
     source: NativeResourceSource,
@@ -1514,7 +1755,7 @@ pub(crate) struct NativeResourceAuthority {
 }
 
 impl NativeResourceAuthority {
-    pub(crate) fn start(
+    pub fn start(
         start: std::sync::Arc<NativeResourceStartContext>,
         selector: NativeResourceSelector,
     ) -> anyhow::Result<std::sync::Arc<Self>> {
@@ -1544,7 +1785,7 @@ impl NativeResourceAuthority {
 
     /// Called at the existing map's real tracking-allocation insertion.
     /// Adoption retains the original logical resource ID, not a new operation.
-    pub(crate) fn for_tracking_allocation(
+    pub fn for_tracking_allocation(
         self: &std::sync::Arc<Self>,
         allocation: Uuid,
     ) -> anyhow::Result<std::sync::Arc<Self>> {
@@ -1610,7 +1851,7 @@ impl NativeResourceAuthority {
         }))
     }
 
-    pub(crate) fn adopt(
+    pub fn adopt(
         witness: std::sync::Arc<NativeResourceWitness>,
         receipt: &NativeEstablishmentReceipt,
     ) -> anyhow::Result<std::sync::Arc<Self>> {
@@ -1646,11 +1887,11 @@ impl NativeResourceAuthority {
         }))
     }
 
-    pub(crate) fn selector(&self) -> &NativeResourceSelector {
+    pub fn selector(&self) -> &NativeResourceSelector {
         &self.selector
     }
 
-    pub(crate) fn same_resource(&self, other: &Self) -> bool {
+    pub fn same_resource(&self, other: &Self) -> bool {
         let identity = |authority: &Self| {
             authority
                 .witness
@@ -1671,7 +1912,7 @@ impl NativeResourceAuthority {
         self.selector == other.selector && identity(self) == identity(other)
     }
 
-    pub(crate) fn witness(&self) -> Option<std::sync::Arc<NativeResourceWitness>> {
+    pub fn witness(&self) -> Option<std::sync::Arc<NativeResourceWitness>> {
         if self.started.load(std::sync::atomic::Ordering::Acquire) {
             self.witness.clone()
         } else {
@@ -1735,7 +1976,7 @@ impl NativeResourceAuthority {
 
     /// Guard actual tracking-state insertion too, without pretending IO began.
     /// Hold native exclusions before the existing allocation-map lock.
-    pub(crate) fn admit_tracking<T>(
+    pub fn admit_tracking<T>(
         &self,
         insert: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
@@ -1752,10 +1993,7 @@ impl NativeResourceAuthority {
 
     /// Invoke inside real blocking IO or at actual container command spawn.
     /// Only successful execution of that effect establishes Original custody.
-    pub(crate) fn with_read<T>(
-        &self,
-        effect: impl FnOnce() -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+    pub fn with_read<T>(&self, effect: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         self.witness
             .as_ref()
             .ok_or(EstablishmentRefusal::Unconfirmed)?;
@@ -1780,7 +2018,7 @@ impl NativeResourceAuthority {
         Ok(result)
     }
 
-    pub(crate) fn bind_workflow_root(&self, root: &std::path::Path) -> anyhow::Result<()> {
+    pub fn bind_workflow_root(&self, root: &std::path::Path) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
                 self.selector(),
@@ -1802,7 +2040,7 @@ impl NativeResourceAuthority {
     }
 
     /// Derive a bounded read-only child of the already-owned workflow journal.
-    pub(crate) fn workflow_child(
+    pub fn workflow_child(
         &self,
         agent_id: &str,
         output_file: &std::path::Path,
@@ -1876,7 +2114,7 @@ impl NativeResourceAuthority {
         }))
     }
 
-    pub(crate) fn check_transcript(
+    pub fn check_transcript(
         &self,
         source: &crate::acp::background_agent::TranscriptSource,
         path: &str,
@@ -1918,7 +2156,7 @@ impl NativeResourceAuthority {
         Ok(())
     }
 
-    pub(crate) fn progress_sender(
+    pub fn progress_sender(
         &self,
         events: &crate::acp::event_sender::EventSender,
     ) -> crate::acp::event_sender::EventSender {
@@ -1931,7 +2169,7 @@ impl NativeResourceAuthority {
         events.with_resource_reference(witness)
     }
 
-    pub(crate) fn start_sender(
+    pub fn start_sender(
         &self,
         events: &crate::acp::event_sender::EventSender,
     ) -> crate::acp::event_sender::EventSender {
@@ -1943,7 +2181,7 @@ impl NativeResourceAuthority {
 }
 
 impl NativeSessionPermission {
-    pub(crate) fn capture(
+    pub fn capture(
         receipt: &NativeEstablishmentReceipt,
         row: &Instance,
         storage: &Storage,
@@ -1958,7 +2196,7 @@ impl NativeSessionPermission {
         })
     }
 
-    pub(crate) fn capture_stamp(
+    pub fn capture_stamp(
         receipt: &NativeEstablishmentReceipt,
         postimage: &EstablishmentPostimage,
         row: &Instance,
@@ -1993,7 +2231,7 @@ impl NativeSessionPermission {
 
     /// Reconstruct only from authenticated, pre-queue native observation.
     /// The unchanged original postimage supplies choice, never a current row.
-    pub(crate) fn from_stamp(
+    pub fn from_stamp(
         receipt: &NativeEstablishmentReceipt,
         original: &EstablishmentPostimage,
         stamp: NativeSessionStamp,
@@ -2016,7 +2254,7 @@ impl NativeSessionPermission {
         })
     }
 
-    pub(crate) fn check_stamp_owner(
+    pub fn check_stamp_owner(
         receipt: &NativeEstablishmentReceipt,
         registry: &crate::process::worker_registry::RegistryGuard<'_>,
     ) -> anyhow::Result<()> {
@@ -2053,21 +2291,47 @@ impl NativeSessionPermission {
         Ok(())
     }
 
-    pub(crate) fn matches(
+    pub fn matches(
         &self,
         receipt: &NativeEstablishmentReceipt,
         row: &Instance,
         storage: &Storage,
     ) -> anyhow::Result<bool> {
         Self::admit_row(row)?;
-        Ok(self.generation == row.lifecycle_generation
-            && self.profile_identity == storage.bound_profile_identity()?
-            && self.postimage == receipt.current_applied_postimage(row, storage, &self.owner)?)
+        Ok(self
+            .matching_context(receipt, row, storage, false)?
+            .is_some())
+    }
+
+    fn matching_context(
+        &self,
+        receipt: &NativeEstablishmentReceipt,
+        row: &Instance,
+        storage: &Storage,
+        continue_turn: bool,
+    ) -> anyhow::Result<Option<NativeEventContext>> {
+        if self.profile_identity != storage.bound_profile_identity()?
+            || !(self.generation == row.lifecycle_generation
+                || continue_turn && self.generation < row.lifecycle_generation)
+        {
+            return Ok(None);
+        }
+        let mut current = receipt.current_applied_postimage(row, storage, &self.owner)?;
+        let context = current.context;
+        if self.generation < row.lifecycle_generation {
+            current.context = NativeEventContext::capture_identity(
+                &row.id,
+                row.created_at,
+                self.generation,
+                storage,
+            )?;
+        }
+        Ok((self.postimage == current).then_some(context))
     }
 
     /// Build the physical route from this permission's frozen generation and
     /// profile identity. Never derive a replacement permission after queueing.
-    pub(crate) fn effect_fence(
+    pub fn effect_fence(
         &self,
         receipt: &NativeEstablishmentReceipt,
     ) -> anyhow::Result<std::sync::Arc<crate::session::NativeInputFence>> {
@@ -2083,34 +2347,34 @@ impl NativeSessionPermission {
     }
 
     /// Synchronous effect boundary. Callers release both guards before awaits.
-    pub(crate) fn effect_guard<'a>(
+    pub fn effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
         crate::process::worker_registry::RegistryGuard<'a>,
     )> {
-        self.lock_effect_guard(receipt, false)
+        self.lock_effect_guard(receipt, false, false)
+            .map(|(guard, _, _)| guard)
     }
 
-    pub(crate) fn try_effect_guard<'a>(
+    pub fn try_effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
     ) -> anyhow::Result<(
         crate::session::StorageFlock,
         crate::process::worker_registry::RegistryGuard<'a>,
     )> {
-        self.lock_effect_guard(receipt, true)
+        self.lock_effect_guard(receipt, true, false)
+            .map(|(guard, _, _)| guard)
     }
 
     fn lock_effect_guard<'a>(
         &self,
         receipt: &'a NativeEstablishmentReceipt,
         nonblocking: bool,
-    ) -> anyhow::Result<(
-        crate::session::StorageFlock,
-        crate::process::worker_registry::RegistryGuard<'a>,
-    )> {
+        continue_turn: bool,
+    ) -> anyhow::Result<(NativeEffectGuard<'a>, NativeEventContext, u64)> {
         let storage = Storage::open_reference(&receipt.attempt.profile)?;
         let native = if nonblocking {
             storage
@@ -2124,15 +2388,15 @@ impl NativeSessionPermission {
             .into_iter()
             .find(|row| row.id == receipt.attempt.session_id)
             .ok_or(crate::session::SessionGone)?;
-        anyhow::ensure!(
-            self.matches(receipt, &row, &storage)?,
-            EstablishmentRefusal::Superseded
-        );
+        Self::admit_row(&row)?;
+        let context = self
+            .matching_context(receipt, &row, &storage, continue_turn)?
+            .ok_or(EstablishmentRefusal::Superseded)?;
         let registry =
             crate::process::worker_registry::try_registry_lock(&receipt.attempt.session_id)?
                 .ok_or(crate::process::worker_registry::RegistryBusy)?;
         self.check_owner(receipt, &registry)?;
-        Ok((native, registry))
+        Ok(((native, registry), context, row.lifecycle_generation))
     }
 
     fn check_owner(
@@ -2155,7 +2419,7 @@ impl NativeSessionPermission {
 }
 
 impl EstablishmentPostimage {
-    pub(crate) fn matches(&self, row: &Instance, storage: &Storage) -> anyhow::Result<bool> {
+    pub fn matches(&self, row: &Instance, storage: &Storage) -> anyhow::Result<bool> {
         Ok(self.context == NativeEventContext::capture(row, storage)?
             && self.choice.matches(row)
             && row.acp_establishment
@@ -2166,14 +2430,14 @@ impl EstablishmentPostimage {
 }
 
 impl NativeEstablishmentReceipt {
-    pub(crate) fn session_id(&self) -> Option<&str> {
+    pub fn session_id(&self) -> Option<&str> {
         match &self.outcome {
             NativeEstablishmentOutcome::Succeeded { session_id } => Some(session_id),
             NativeEstablishmentOutcome::Failed { .. } => None,
         }
     }
 
-    pub(crate) fn same_store(&self, other: Option<&crate::session::ExecutionBinding>) -> bool {
+    pub fn same_store(&self, other: Option<&crate::session::ExecutionBinding>) -> bool {
         self.store.as_ref() == other
             && self
                 .store
@@ -2186,7 +2450,7 @@ impl NativeEstablishmentReceipt {
     /// This pure predicate does not certify the receipt or physical custody.
     /// Callers must also prove the original seal/cache and current owner under
     /// their existing lifecycle and registry exclusions.
-    pub(crate) fn current_applied_postimage(
+    pub fn current_applied_postimage(
         &self,
         row: &Instance,
         storage: &Storage,
@@ -2213,10 +2477,7 @@ impl NativeEstablishmentReceipt {
         Ok(postimage)
     }
 
-    pub(crate) fn postimage(
-        &self,
-        context: NativeEventContext,
-    ) -> anyhow::Result<EstablishmentPostimage> {
+    pub fn postimage(&self, context: NativeEventContext) -> anyhow::Result<EstablishmentPostimage> {
         let sid = self.session_id().ok_or(EstablishmentRefusal::Unconfirmed)?;
         if let EstablishmentTarget::Load { session_id, .. } = &self.attempt.target {
             anyhow::ensure!(session_id == sid, EstablishmentRefusal::Superseded);
@@ -2234,6 +2495,7 @@ impl NativeEstablishmentReceipt {
             self.store.as_ref(),
             choice.sandboxed,
             matches!(self.attempt.target, EstablishmentTarget::Load { .. }),
+            self.transcript_shared_with_cli,
         );
         Ok(EstablishmentPostimage {
             attempt_id: self.attempt.id,
@@ -2245,30 +2507,37 @@ impl NativeEstablishmentReceipt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EstablishmentRefusal {
+    #[error("The agent is still starting. Your messages are saved. Try again in a moment.")]
+    FirstStartInProgress,
     #[error(
-        "Conversation establishment is unresolved; choose Retry same or Start fresh explicitly"
+        "We could not confirm which conversation can receive messages. Open this session in the web dashboard and choose Retry if it is offered, or Start fresh to continue in a new conversation."
     )]
     Unresolved,
-    #[error("No retained conversation or fresh-start consent was selected")]
+    #[error(
+        "We could not confirm a saved conversation. Your saved messages are unchanged. Open the web dashboard and choose Start fresh to begin without the earlier context."
+    )]
     NoSelection,
-    #[error("Conversation establishment choice changed")]
+    #[error("The conversation changed while this was running. Check the conversation before trying again.")]
     Superseded,
-    #[error("Conversation establishment or its replay is not durably confirmed")]
+    #[error(
+        "We could not confirm the conversation is ready. Check the session before trying again."
+    )]
     Unconfirmed,
 }
 
 impl EstablishmentAttempt {
-    pub(crate) fn same_source(&self, other: &Self) -> bool {
+    pub fn same_source(&self, other: &Self) -> bool {
         self.same_attempt(other) && self.producer == other.producer
     }
 
-    pub(crate) fn same_attempt(&self, other: &Self) -> bool {
+    pub fn same_attempt(&self, other: &Self) -> bool {
         self.id == other.id
             && self.profile == other.profile
             && self.session_id == other.session_id
             && self.created_at == other.created_at
             && self.source_context == other.source_context
             && self.preimage == other.preimage
+            && self.switch_source == other.switch_source
             && self.target == other.target
             && match (self.origin, other.origin) {
                 (EstablishmentOrigin::Creation { .. }, EstablishmentOrigin::Creation { .. }) => {
@@ -2276,6 +2545,34 @@ impl EstablishmentAttempt {
                 }
                 (left, right) => left == right,
             }
+    }
+
+    pub(super) fn is_provider_switch(&self) -> bool {
+        self.origin == EstablishmentOrigin::Selection
+            && self.switch_source.as_ref().is_some_and(|source| {
+                source.binding.agent_provider != self.destination.agent_provider
+            })
+    }
+
+    pub(super) fn is_agent_switch(&self) -> bool {
+        self.origin == EstablishmentOrigin::Fresh
+            && self
+                .switch_source
+                .as_ref()
+                .is_some_and(|source| source.binding.agent_name != self.destination.agent_name)
+    }
+
+    pub(super) fn can_retry_unissued(&self) -> bool {
+        self.switch_source.is_none()
+            && matches!(
+                self.origin,
+                EstablishmentOrigin::Selection
+                    | EstablishmentOrigin::Same
+                    | EstablishmentOrigin::Fresh
+                    | EstablishmentOrigin::Creation {
+                        stage: CreationStage::Admitted,
+                    }
+            )
     }
 
     fn awaits_creation_admission(&self) -> bool {
@@ -2288,7 +2585,18 @@ impl EstablishmentAttempt {
             )
     }
 
-    pub(crate) fn allows_effects(&self) -> bool {
+    fn awaits_explicit_retry(&self) -> bool {
+        self.producer.is_none()
+            && self.switch_source.is_none()
+            && matches!(
+                self.origin,
+                EstablishmentOrigin::Selection
+                    | EstablishmentOrigin::Same
+                    | EstablishmentOrigin::Fresh
+            )
+    }
+
+    pub fn allows_effects(&self) -> bool {
         !matches!(
             self.origin,
             EstablishmentOrigin::Creation {
@@ -2299,7 +2607,7 @@ impl EstablishmentAttempt {
         )
     }
 
-    pub(crate) fn matches_physical_source(
+    pub fn matches_physical_source(
         &self,
         row: &Instance,
         storage: &Storage,
@@ -2317,9 +2625,7 @@ impl EstablishmentAttempt {
     }
 
     /// Called off the async executor before the original RPC is emitted.
-    pub(crate) fn effect_fence(
-        &self,
-    ) -> anyhow::Result<std::sync::Arc<crate::session::NativeInputFence>> {
+    pub fn effect_fence(&self) -> anyhow::Result<std::sync::Arc<crate::session::NativeInputFence>> {
         anyhow::ensure!(
             self.producer.is_some() && self.allows_effects(),
             EstablishmentRefusal::Unconfirmed
@@ -2344,7 +2650,22 @@ impl EstablishmentAttempt {
             Some(storage.bound_profile_identity()?),
         )
     }
-    pub(crate) fn applied_fence(
+    /// Caller holds native lifecycle exclusion before making the establishment RPC possible.
+    pub(crate) fn persist_dispatch(
+        &self,
+        storage: &Storage,
+        owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+    ) -> anyhow::Result<()> {
+        storage.update_complete(|rows, _| {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == self.session_id)
+                .ok_or(crate::session::SessionGone)?;
+            row.claim_acp_dispatch(storage, self, owner)
+        })
+    }
+
+    pub fn applied_fence(
         &self,
         postimage: &EstablishmentPostimage,
     ) -> anyhow::Result<std::sync::Arc<crate::session::NativeInputFence>> {
@@ -2374,26 +2695,22 @@ impl EstablishmentAttempt {
     }
 
     /// Original source survives generation-only rebases; Current checks stay separate.
-    pub(crate) fn matches_pending_source(
+    pub fn matches_pending_source(
         &self,
         row: &Instance,
         storage: &Storage,
     ) -> anyhow::Result<bool> {
         Ok(
-            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt })
+            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt, .. })
             if self.same_source(attempt) && self.destination == attempt.destination)
                 && self.matches_physical_source(row, storage)?
                 && self.destination.matches(row),
         )
     }
 
-    pub(crate) fn matches_pending(
-        &self,
-        row: &Instance,
-        storage: &Storage,
-    ) -> anyhow::Result<bool> {
+    pub fn matches_pending(&self, row: &Instance, storage: &Storage) -> anyhow::Result<bool> {
         Ok(
-            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt })
+            matches!(&row.acp_establishment, Some(AcpEstablishment::Pending { attempt, .. })
                 if attempt.as_ref() == self)
                 && self.profile == storage.profile()
                 && self.session_id == row.id
@@ -2406,7 +2723,7 @@ impl EstablishmentAttempt {
 }
 
 /// Insert a genuinely absent app session and its initial native permission together.
-pub(crate) fn insert_created_instance(
+pub fn insert_created_instance(
     rows: &mut Vec<Instance>,
     row: &mut Instance,
     storage: &Storage,
@@ -2420,8 +2737,8 @@ pub(crate) fn insert_created_instance(
         EstablishmentRefusal::Superseded
     );
     if row.is_structured() {
-        row.arm_establishment(storage, true, None)?;
-        let Some(AcpEstablishment::Pending { attempt }) = row.acp_establishment.as_mut() else {
+        row.arm_establishment(storage, true, None, false)?;
+        let Some(AcpEstablishment::Pending { attempt, .. }) = row.acp_establishment.as_mut() else {
             unreachable!("absent-row creation was armed");
         };
         attempt.origin = EstablishmentOrigin::Creation {
@@ -2433,15 +2750,11 @@ pub(crate) fn insert_created_instance(
 }
 
 impl Instance {
-    pub(crate) fn require_resolved_acp_selection(&self) -> Result<(), EstablishmentRefusal> {
+    pub fn require_resolved_acp_selection(&self) -> Result<(), EstablishmentRefusal> {
         if !self.is_structured() {
             return Ok(());
         }
-        if self.launch_is_finalized()
-            && matches!(&self.acp_establishment,
-                Some(AcpEstablishment::Pending { attempt })
-                    if attempt.awaits_creation_admission())
-        {
+        if self.ready_acp_creation() {
             return Ok(());
         }
         if self
@@ -2454,7 +2767,56 @@ impl Instance {
         self.selected_acp_target().map(|_| ())
     }
 
-    pub(crate) fn selected_acp_target(&self) -> Result<EstablishmentTarget, EstablishmentRefusal> {
+    /// A finalized, unissued creation can be admitted to launch but cannot receive prompts yet.
+    pub fn ready_acp_creation(&self) -> bool {
+        self.is_structured()
+            && self.launch_is_finalized()
+            && matches!(&self.acp_establishment,
+                Some(AcpEstablishment::Pending {
+                    attempt,
+                    dispatch: Some(EstablishmentDispatch::Unissued),
+                }) if attempt.awaits_creation_admission())
+    }
+
+    /// The caller must still check that the exact admitted producer is live.
+    pub fn pending_acp_first_start(&self) -> Option<&EstablishmentAttempt> {
+        match &self.acp_establishment {
+            Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(_),
+            }) if matches!(
+                self.status,
+                crate::session::Status::Starting | crate::session::Status::Idle
+            ) && matches!(
+                attempt.origin,
+                EstablishmentOrigin::Creation {
+                    stage: CreationStage::Admitted
+                }
+            ) =>
+            {
+                Some(attempt)
+            }
+            _ => None,
+        }
+    }
+
+    /// An explicit launch may resume this unbound choice; prompt delivery may not.
+    pub fn prepared_acp_retry(&self) -> Option<&EstablishmentAttempt> {
+        match &self.acp_establishment {
+            Some(AcpEstablishment::Pending { attempt, dispatch })
+                if self.launch_is_finalized()
+                    && (attempt.awaits_explicit_retry()
+                        || (*dispatch == Some(EstablishmentDispatch::Unissued)
+                            && attempt.producer.is_some()
+                            && attempt.can_retry_unissued())) =>
+            {
+                Some(attempt)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn selected_acp_target(&self) -> Result<EstablishmentTarget, EstablishmentRefusal> {
         if let Some(parent) = self.fork_pending.as_ref().filter(|id| !id.is_empty()) {
             return Ok(EstablishmentTarget::Fork {
                 session_id: parent.clone(),
@@ -2544,30 +2906,56 @@ impl Instance {
 
     /// Caller owns the native CAS. Only the absent-row factory passes `creation`.
     /// A missing legacy selection never becomes permission to create a conversation.
-    pub(crate) fn arm_acp_establishment(
+    pub fn arm_acp_establishment(
         &mut self,
         storage: &Storage,
         recovery: Option<&EstablishmentRecovery>,
     ) -> anyhow::Result<EstablishmentAttempt> {
-        match self.acp_establishment.as_ref() {
-            Some(AcpEstablishment::Pending { attempt })
-                if recovery.is_none() && attempt.awaits_creation_admission() =>
+        if recovery.is_none() {
+            if let Some(attempt) = self
+                .prepared_acp_retry()
+                .filter(|attempt| attempt.producer.is_none())
             {
                 anyhow::ensure!(
-                    self.launch_is_finalized() && attempt.matches_pending(self, storage)?,
+                    attempt.matches_pending(self, storage)?,
                     EstablishmentRefusal::Superseded
                 );
-                let Some(AcpEstablishment::Pending { attempt }) = self.acp_establishment.as_mut()
+                return Ok(attempt.clone());
+            }
+        }
+        match self.acp_establishment.as_ref() {
+            Some(AcpEstablishment::Pending { attempt, .. })
+                if recovery.is_none() && self.ready_acp_creation() =>
+            {
+                anyhow::ensure!(
+                    attempt.matches_pending(self, storage)?,
+                    EstablishmentRefusal::Superseded
+                );
+                let Some(AcpEstablishment::Pending { attempt, .. }) =
+                    self.acp_establishment.as_mut()
                 else {
-                    unreachable!("checked pending creation");
+                    unreachable!("checked pending launch");
                 };
                 attempt.origin = EstablishmentOrigin::Creation {
                     stage: CreationStage::Admitted,
                 };
                 Ok(attempt.as_ref().clone())
             }
-            _ => self.arm_establishment(storage, false, recovery),
+            _ => self.arm_establishment(storage, false, recovery, true),
         }
+    }
+
+    /// Start a Structured conversation without replacing the saved Terminal conversation.
+    pub fn arm_acp_establishment_for_view_switch(
+        &mut self,
+        storage: &Storage,
+    ) -> anyhow::Result<()> {
+        let recovery = EstablishmentRecovery {
+            expected: EstablishmentExpected::capture(self, storage)?,
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        self.arm_establishment(storage, false, Some(&recovery), true)?;
+        Ok(())
     }
 
     fn arm_establishment(
@@ -2575,6 +2963,7 @@ impl Instance {
         storage: &Storage,
         creation: bool,
         recovery: Option<&EstablishmentRecovery>,
+        retain_terminal_conversation: bool,
     ) -> anyhow::Result<EstablishmentAttempt> {
         if let Some(recovery) = recovery {
             anyhow::ensure!(
@@ -2613,7 +3002,8 @@ impl Instance {
             || unissued_new
             || recovery.is_some_and(|r| r.action == EstablishmentRecoveryAction::Fresh);
         if fresh {
-            self.clear_acp_selection_for_fresh();
+            // An unissued retry keeps the original destination's Terminal context, if any.
+            self.clear_acp_selection_for_fresh(retain_terminal_conversation || unissued_new);
         }
         let target = if fresh {
             EstablishmentTarget::New
@@ -2659,24 +3049,275 @@ impl Instance {
                 }
             },
             producer: None,
+            switch_source: None,
         };
-        self.acp_establishment = Some(AcpEstablishment::Pending {
-            attempt: Box::new(attempt.clone()),
-        });
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
-    fn clear_acp_selection_for_fresh(&mut self) {
+    pub fn arm_acp_provider_switch(
+        &mut self,
+        storage: &Storage,
+        provider: &str,
+    ) -> anyhow::Result<EstablishmentAttempt> {
+        anyhow::ensure!(
+            self.agent_provider.as_deref() != Some(provider),
+            EstablishmentRefusal::Superseded
+        );
+        let source = Box::new(AgentSwitchSource {
+            binding: NativeBindingState::capture(self),
+            model: self.agent_model.clone(),
+            mode: self.acp_mode_id.clone(),
+            effort: self.acp_effort.clone(),
+            load_capable: self.acp_load_session_capable,
+            terminal_rebind_pending: self.terminal_rebind_pending,
+            destination: None,
+        });
+        self.agent_provider = Some(provider.to_owned());
+        self.agent_model = Some(Self::ACP_PROVIDER_DEFAULT_MODEL.to_owned());
+        let mut attempt = self.arm_acp_establishment(storage, None)?;
+        attempt.switch_source = Some(source);
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
+        Ok(attempt)
+    }
+
+    pub const ACP_PROVIDER_DEFAULT_MODEL: &str = "default";
+
+    pub fn unissued_acp_switch(&self) -> Option<&EstablishmentAttempt> {
+        match &self.acp_establishment {
+            Some(AcpEstablishment::Pending {
+                attempt,
+                dispatch: Some(EstablishmentDispatch::Unissued),
+            }) if attempt.is_provider_switch() || attempt.is_agent_switch() => Some(attempt),
+            _ => None,
+        }
+    }
+
+    pub fn restore_unissued_acp_switch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<bool> {
+        if self.unissued_acp_switch() != Some(expected) {
+            return Ok(false);
+        }
+        if expected.is_provider_switch() {
+            return self.restore_unissued_acp_provider_switch(storage, expected);
+        }
+        if !expected.matches_pending(self, storage)?
+            || !expected
+                .switch_source
+                .as_ref()
+                .and_then(|source| source.destination.as_ref())
+                .is_some_and(|destination| destination.matches(self))
+        {
+            return Ok(false);
+        }
+        self.restore_acp_establishment_preimage(storage, expected)
+    }
+
+    fn restore_unissued_acp_provider_switch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<bool> {
+        if self.unissued_acp_switch() != Some(expected)
+            || !expected.matches_pending(self, storage)?
+            || self.agent_model.as_deref() != Some(Self::ACP_PROVIDER_DEFAULT_MODEL)
+        {
+            return Ok(false);
+        }
+        let source = expected
+            .switch_source
+            .as_ref()
+            .expect("provider switch source");
+        let previous = &source.binding;
+        anyhow::ensure!(
+            previous
+                .authority
+                .is_none_or(|key| key.phase == AuthorityPhase::Applied),
+            EstablishmentRefusal::Superseded
+        );
+        self.agent_provider.clone_from(&previous.agent_provider);
+        self.agent_model.clone_from(&source.model);
+        self.acp_establishment = previous
+            .authority
+            .map(|key| AcpEstablishment::Applied { attempt_id: key.id });
+        anyhow::ensure!(previous.matches(self), EstablishmentRefusal::Superseded);
+        self.validate_acp_establishment(storage)?;
+        Ok(true)
+    }
+
+    pub fn arm_acp_agent_switch(
+        &mut self,
+        storage: &Storage,
+        target: &str,
+        model: Option<&str>,
+    ) -> anyhow::Result<EstablishmentAttempt> {
+        let resolved = !self
+            .acp_establishment
+            .as_ref()
+            .is_some_and(AcpEstablishment::unresolved)
+            && self.selected_acp_target().is_ok();
+        let switch_source = resolved.then(|| {
+            Box::new(AgentSwitchSource {
+                binding: NativeBindingState::capture(self),
+                model: self.agent_model.clone(),
+                mode: self.acp_mode_id.clone(),
+                effort: self.acp_effort.clone(),
+                load_capable: self.acp_load_session_capable,
+                terminal_rebind_pending: self.terminal_rebind_pending,
+                destination: Some(AgentSwitchSettings {
+                    model: model.map(str::to_owned),
+                    mode: self
+                        .acp_mode_id
+                        .as_ref()
+                        .filter(|_| self.yolo_mode)
+                        .cloned(),
+                    terminal_rebind_pending: true,
+                }),
+            })
+        });
+        self.agent_name = Some(target.to_owned());
+        self.agent_model = model.map(str::to_owned);
+        if !self.yolo_mode {
+            self.acp_mode_id = None;
+        }
+        self.acp_effort = None;
+        self.acp_load_session_capable = None;
+        self.terminal_rebind_pending = true;
+        let recovery = EstablishmentRecovery {
+            expected: EstablishmentExpected::capture(self, storage)?,
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        let mut attempt = self.arm_establishment(storage, false, Some(&recovery), false)?;
+        attempt.switch_source = switch_source;
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
+        Ok(attempt)
+    }
+
+    pub(super) fn release_unissued_acp_agent_switch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+        producer: Uuid,
+    ) -> anyhow::Result<()> {
+        // Admission can commit the producer before reporting cancellation. Allow that
+        // one change, not a lifecycle rebase or a different producer's admission.
+        let bound;
+        let expected = if expected.producer.is_none()
+            && self
+                .unissued_acp_switch()
+                .is_some_and(|attempt| attempt.producer == Some(producer))
+        {
+            bound = EstablishmentAttempt {
+                producer: Some(producer),
+                ..expected.clone()
+            };
+            &bound
+        } else {
+            expected
+        };
+        self.restore_unissued_acp_switch(storage, expected)
+            .map(|_| ())
+    }
+
+    /// Release the original selection before any Native establishment RPC, even after Stop rebases it.
+    pub fn release_unissued_acp_selection(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<()> {
+        if expected.is_provider_switch() {
+            return self
+                .restore_unissued_acp_provider_switch(storage, expected)
+                .map(|_| ());
+        }
+        let unissued = match self.acp_establishment.as_ref() {
+            Some(AcpEstablishment::Pending {
+                dispatch:
+                    Some(
+                        EstablishmentDispatch::MayHaveIssued
+                        | EstablishmentDispatch::MayHaveIssuedBy(_),
+                    ),
+                ..
+            }) => false,
+            Some(AcpEstablishment::Blocked {
+                attempt,
+                reason: EstablishmentBlockReason::NotIssued,
+                ..
+            }) => {
+                expected.same_source(attempt)
+                    && expected.destination.same_selection(&attempt.destination)
+                    && expected.matches_physical_source(self, storage)?
+                    && attempt.destination.matches(self)
+            }
+            _ => expected.matches_pending_source(self, storage)?,
+        };
+        if !unissued {
+            return Ok(());
+        }
+        if !expected.can_retry_unissued() {
+            return Ok(());
+        }
+        if expected.origin != EstablishmentOrigin::Selection {
+            let mut attempt = match self.acp_establishment.take() {
+                Some(
+                    AcpEstablishment::Pending { attempt, .. }
+                    | AcpEstablishment::Blocked { attempt, .. },
+                ) => attempt,
+                _ => unreachable!("matched unissued establishment"),
+            };
+            if matches!(attempt.origin, EstablishmentOrigin::Creation { .. }) {
+                attempt.origin = EstablishmentOrigin::Creation {
+                    stage: CreationStage::Ready,
+                };
+            }
+            attempt.producer = None;
+            attempt.destination.authority = Some(AuthorityKey {
+                id: attempt.id,
+                phase: AuthorityPhase::Pending,
+            });
+            self.acp_establishment = Some(AcpEstablishment::unissued(attempt));
+            return Ok(());
+        }
+        let previous = expected.preimage.authority;
+        anyhow::ensure!(
+            expected.preimage.selection_matches(self)
+                && previous.is_none_or(|key| key.phase == AuthorityPhase::Applied),
+            EstablishmentRefusal::Superseded
+        );
+        self.acp_establishment =
+            previous.map(|key| AcpEstablishment::Applied { attempt_id: key.id });
+        Ok(())
+    }
+
+    fn clear_acp_selection_for_fresh(&mut self, retain_terminal_conversation: bool) {
+        use crate::session::ResumeIntent;
+
         self.acp_session_id = None;
         self.fork_pending = None;
         self.import_pending = None;
-        self.set_agent_conversation(None, None, None);
+
+        // A pending Native New does not replace the saved Terminal conversation.
+        // On success the receipt's launch-time sharing policy decides whether it
+        // changes that conversation. Drop any explicit ACP selection meanwhile.
+        self.resume_intent = if retain_terminal_conversation
+            && self.agent_session_id.is_some()
+            && self.resume_intent != ResumeIntent::Cleared
+        {
+            ResumeIntent::Default
+        } else {
+            ResumeIntent::Cleared
+        };
+        if !retain_terminal_conversation {
+            self.set_agent_conversation(None, None, None);
+        }
         self.resume_binding = None;
         self.active_execution = None;
-        self.resume_intent = crate::session::ResumeIntent::Cleared;
     }
 
     /// Install one already captured proposal; never allocate another attempt id.
-    pub(crate) fn install_prepared_acp_fresh(
+    pub fn install_prepared_acp_fresh(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentExpected,
@@ -2696,17 +3337,15 @@ impl Instance {
                 && proposed.context == NativeEventContext::capture(self, storage)?
                 && proposed.source_context == proposed.context
                 && proposed.preimage == expected.choice
-                && proposed.origin == EstablishmentOrigin::Fresh
+                && proposed.origin == EstablishmentOrigin::LiveFresh
                 && proposed.target == EstablishmentTarget::New
                 && proposed.producer == Some(producer)
                 && matches!(self.acp_establishment,
                     Some(AcpEstablishment::Applied { attempt_id }) if attempt_id != proposed.id),
             EstablishmentRefusal::Superseded
         );
-        self.clear_acp_selection_for_fresh();
-        self.acp_establishment = Some(AcpEstablishment::Pending {
-            attempt: Box::new(proposed.clone()),
-        });
+        self.clear_acp_selection_for_fresh(true);
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(proposed.clone())));
         anyhow::ensure!(
             proposed.matches_pending(self, storage)?,
             EstablishmentRefusal::Superseded
@@ -2716,7 +3355,7 @@ impl Instance {
 
     /// Only the exact creating controller may finish setup; reservation expiry is
     /// not this transition. The caller commits this with its final setup fields.
-    pub(crate) fn finish_acp_creation(
+    pub fn finish_acp_creation(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
@@ -2736,14 +3375,12 @@ impl Instance {
         };
         let mut attempt = expected.clone();
         attempt.origin = EstablishmentOrigin::Creation { stage };
-        self.acp_establishment = Some(AcpEstablishment::Pending {
-            attempt: Box::new(attempt.clone()),
-        });
+        self.acp_establishment = Some(AcpEstablishment::unissued(Box::new(attempt.clone())));
         Ok(attempt)
     }
     /// A qualified terminal fallback discards the unused ACP creation permission
     /// before any terminal agent starts. It is never a reusable ACP New marker.
-    pub(crate) fn discard_acp_creation(
+    pub fn discard_acp_creation(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
@@ -2763,7 +3400,7 @@ impl Instance {
         Ok(())
     }
 
-    pub(crate) fn rebase_acp_generation(&mut self, storage: &Storage) -> anyhow::Result<()> {
+    pub fn rebase_acp_generation(&mut self, storage: &Storage) -> anyhow::Result<()> {
         let Some(expected) = self
             .acp_establishment
             .as_ref()
@@ -2779,7 +3416,8 @@ impl Instance {
         let context = NativeEventContext::capture(self, storage)?;
         match self.acp_establishment.as_mut() {
             Some(
-                AcpEstablishment::Pending { attempt } | AcpEstablishment::Blocked { attempt, .. },
+                AcpEstablishment::Pending { attempt, .. }
+                | AcpEstablishment::Blocked { attempt, .. },
             ) => {
                 attempt.context = context;
                 attempt.generation = self.lifecycle_generation;
@@ -2789,7 +3427,87 @@ impl Instance {
         Ok(())
     }
 
-    pub(crate) fn block_acp_establishment(
+    pub(super) fn matches_restored_acp_establishment(
+        &self,
+        attempt: &EstablishmentAttempt,
+    ) -> bool {
+        if let Some(source) = &attempt.switch_source {
+            source.binding.matches(self)
+                && self.agent_model == source.model
+                && self.acp_mode_id == source.mode
+                && self.acp_effort == source.effort
+                && self.acp_load_session_capable == source.load_capable
+                && self.terminal_rebind_pending == source.terminal_rebind_pending
+        } else {
+            attempt.origin == EstablishmentOrigin::LiveFresh && attempt.preimage.matches(self)
+        }
+    }
+
+    pub(super) fn restore_failed_acp_establishment(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+        reason: EstablishmentBlockReason,
+    ) -> anyhow::Result<bool> {
+        // Provider switches require the durable Unissued marker, not a later rejection.
+        if expected.is_provider_switch()
+            || (expected.is_agent_switch()
+                && !matches!(
+                    reason,
+                    EstablishmentBlockReason::Rejected | EstablishmentBlockReason::Unsupported
+                ))
+        {
+            return self.restore_unissued_acp_switch(storage, expected);
+        }
+        self.restore_acp_establishment_preimage(storage, expected)
+    }
+
+    fn restore_acp_establishment_preimage(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+    ) -> anyhow::Result<bool> {
+        let source = expected.switch_source.as_deref();
+        let previous = if let Some(source) = source {
+            &source.binding
+        } else if expected.origin == EstablishmentOrigin::LiveFresh {
+            &expected.preimage
+        } else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            expected.target == EstablishmentTarget::New
+                && expected.matches_pending(self, storage)?
+                && previous
+                    .authority
+                    .is_none_or(|key| key.phase == AuthorityPhase::Applied)
+                && previous.project_path == self.project_path
+                && previous.agent_provider == self.agent_provider
+                && previous.choice.tool == self.tool
+                && previous.sandboxed == self.is_sandboxed()
+                && (source.is_some() || previous.agent_name == self.agent_name),
+            EstablishmentRefusal::Superseded
+        );
+        self.adopt_conversation_state(previous.choice.clone());
+        self.acp_session_id.clone_from(&previous.acp_session_id);
+        self.fork_pending.clone_from(&previous.fork_pending);
+        self.import_pending = previous.import_pending;
+        self.acp_establishment = previous
+            .authority
+            .map(|key| AcpEstablishment::Applied { attempt_id: key.id });
+        if let Some(source) = source {
+            self.agent_name.clone_from(&previous.agent_name);
+            self.agent_model.clone_from(&source.model);
+            self.acp_mode_id.clone_from(&source.mode);
+            self.acp_effort.clone_from(&source.effort);
+            self.acp_load_session_capable = source.load_capable;
+            self.terminal_rebind_pending = source.terminal_rebind_pending;
+        }
+        self.validate_acp_establishment(storage)?;
+        Ok(true)
+    }
+
+    pub fn block_acp_establishment(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
@@ -2799,6 +3517,13 @@ impl Instance {
             expected.matches_pending(self, storage)?,
             EstablishmentRefusal::Superseded
         );
+        let dispatch_owner = match &self.acp_establishment {
+            Some(AcpEstablishment::Pending {
+                dispatch: Some(EstablishmentDispatch::MayHaveIssuedBy(owner)),
+                ..
+            }) => Some(*owner),
+            _ => None,
+        };
         let mut attempt = expected.clone();
         attempt.destination.authority = Some(AuthorityKey {
             id: attempt.id,
@@ -2807,11 +3532,12 @@ impl Instance {
         self.acp_establishment = Some(AcpEstablishment::Blocked {
             attempt: Box::new(attempt),
             reason,
+            dispatch_owner,
         });
         Ok(())
     }
 
-    pub(crate) fn bind_acp_producer(
+    pub fn bind_acp_producer(
         &mut self,
         storage: &Storage,
         expected: &EstablishmentAttempt,
@@ -2822,7 +3548,7 @@ impl Instance {
             EstablishmentRefusal::Superseded
         );
         anyhow::ensure!(expected.allows_effects(), EstablishmentRefusal::Unresolved);
-        let Some(AcpEstablishment::Pending { attempt }) = &mut self.acp_establishment else {
+        let Some(AcpEstablishment::Pending { attempt, .. }) = &mut self.acp_establishment else {
             unreachable!("checked Pending");
         };
         anyhow::ensure!(
@@ -2833,7 +3559,75 @@ impl Instance {
         Ok(attempt.as_ref().clone())
     }
 
-    pub(crate) fn commit_acp_establishment(
+    fn claim_acp_dispatch(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+        owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            expected.producer.is_some() && expected.matches_pending(self, storage)?,
+            EstablishmentRefusal::Superseded
+        );
+        let Some(AcpEstablishment::Pending { dispatch, .. }) = self.acp_establishment.as_mut()
+        else {
+            unreachable!("checked pending effect");
+        };
+        anyhow::ensure!(
+            !matches!(
+                *dispatch,
+                Some(
+                    EstablishmentDispatch::MayHaveIssued
+                        | EstablishmentDispatch::MayHaveIssuedBy(_)
+                )
+            ),
+            EstablishmentRefusal::Unconfirmed
+        );
+        *dispatch = Some(
+            owner
+                .filter(|owner| {
+                    owner.birth_fingerprint.is_some()
+                        && matches!(&expected.target, EstablishmentTarget::Load { .. })
+                })
+                .map_or(
+                    EstablishmentDispatch::MayHaveIssued,
+                    EstablishmentDispatch::MayHaveIssuedBy,
+                ),
+        );
+        Ok(())
+    }
+
+    /// The new launch owns its reservation. An old producer can no longer issue once this CAS wins.
+    pub(super) fn bind_acp_launch_producer(
+        &mut self,
+        storage: &Storage,
+        expected: &EstablishmentAttempt,
+        producer: Uuid,
+    ) -> anyhow::Result<EstablishmentAttempt> {
+        if expected.producer.is_none_or(|bound| bound == producer) {
+            return self.bind_acp_producer(storage, expected, producer);
+        }
+        anyhow::ensure!(
+            expected.can_retry_unissued()
+                && expected.matches_pending(self, storage)?
+                && matches!(
+                    self.acp_establishment,
+                    Some(AcpEstablishment::Pending {
+                        dispatch: Some(EstablishmentDispatch::Unissued),
+                        ..
+                    })
+                ),
+            EstablishmentRefusal::Unconfirmed
+        );
+        let Some(AcpEstablishment::Pending { attempt, .. }) = self.acp_establishment.as_mut()
+        else {
+            unreachable!("checked unissued effect");
+        };
+        attempt.producer = Some(producer);
+        Ok(attempt.as_ref().clone())
+    }
+
+    pub fn commit_acp_establishment(
         &mut self,
         storage: &Storage,
         receipt: &NativeEstablishmentReceipt,
@@ -2863,7 +3657,7 @@ impl Instance {
             return Ok(postimage);
         }
         let pending = match &self.acp_establishment {
-            Some(AcpEstablishment::Pending { attempt }) => attempt,
+            Some(AcpEstablishment::Pending { attempt, .. }) => attempt,
             _ => anyhow::bail!(EstablishmentRefusal::Superseded),
         };
         anyhow::ensure!(
@@ -2893,7 +3687,10 @@ impl Instance {
         Ok(postimage)
     }
 
-    pub(crate) fn validate_acp_establishment(&self, storage: &Storage) -> anyhow::Result<()> {
+    /// Validate stored metadata, not current runtime authority. A profile restored
+    /// to another directory retains its unresolved attempt without reauthorizing
+    /// it. Admission and effect fences still require the original physical binding.
+    pub fn validate_acp_establishment(&self, storage: &Storage) -> anyhow::Result<()> {
         let Some(authority) = &self.acp_establishment else {
             return Ok(());
         };
@@ -2915,7 +3712,6 @@ impl Instance {
                 && attempt.session_id == self.id
                 && attempt.created_at == self.created_at
                 && attempt.generation == self.lifecycle_generation
-                && attempt.context == NativeEventContext::capture(self, storage)?
                 && attempt.destination.matches(self)
                 && attempt.destination.authority == Some(authority.key())
                 && attempt
@@ -2990,21 +3786,324 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn unused_agent_switch_restores_the_source_route_and_selection() {
+        use super::*;
+        use crate::session::{Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("agent-switch-source", home.path().to_str().unwrap());
+        row.runtime = View::Structured;
+        row.status = Status::Idle;
+        row.agent_name = Some("claude".into());
+        row.agent_model = Some("source-model".into());
+        row.acp_effort = Some("high".into());
+        row.acp_session_id = Some("source-session".into());
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: AttemptId(Uuid::new_v4()),
+        });
+        let expected = EstablishmentExpected::capture(&row, &storage).unwrap();
+
+        let attempt = row
+            .arm_acp_agent_switch(&storage, "codex", Some("destination-model"))
+            .unwrap();
+        assert_eq!(row.agent_name.as_deref(), Some("codex"));
+        assert!(row.acp_session_id.is_none());
+        let serialized = serde_json::to_string(&row).unwrap();
+        let mut row: Instance = serde_json::from_str(&serialized).unwrap();
+        let mut changed = row.clone();
+        changed.agent_model = Some("newer-model".into());
+        assert!(!changed
+            .restore_unissued_acp_switch(&storage, &attempt)
+            .unwrap());
+        assert_eq!(changed.agent_model.as_deref(), Some("newer-model"));
+
+        let producer = Uuid::new_v4();
+        let bound = row.bind_acp_producer(&storage, &attempt, producer).unwrap();
+        assert!(!row.restore_unissued_acp_switch(&storage, &attempt).unwrap());
+        row.release_unissued_acp_agent_switch(&storage, &attempt, Uuid::new_v4())
+            .unwrap();
+        assert_eq!(row.unissued_acp_switch(), Some(&bound));
+
+        let mut issued = row.clone();
+        issued.claim_acp_dispatch(&storage, &bound, None).unwrap();
+        issued
+            .release_unissued_acp_agent_switch(&storage, &bound, producer)
+            .unwrap();
+        assert!(!issued
+            .restore_failed_acp_establishment(&storage, &bound, EstablishmentBlockReason::NotIssued)
+            .unwrap());
+        assert_eq!(issued.agent_name.as_deref(), Some("codex"));
+        assert!(issued.require_resolved_acp_selection().is_err());
+
+        row.release_unissued_acp_agent_switch(&storage, &attempt, producer)
+            .unwrap();
+        assert!(expected.matches(&row, &storage).unwrap());
+        assert_eq!(row.agent_model.as_deref(), Some("source-model"));
+        assert_eq!(row.acp_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn rejected_live_fresh_restores_the_original_selection_but_not_after_supersession() {
+        use super::*;
+        use crate::session::{Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("rejected-live-fresh", home.path().to_str().unwrap());
+        row.runtime = View::Structured;
+        row.status = Status::Idle;
+        row.acp_session_id = Some("original".into());
+        row.agent_session_id = Some("terminal-original".into());
+        row.resume_intent = crate::session::ResumeIntent::Use("original".into());
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: AttemptId(Uuid::new_v4()),
+        });
+        let expected = EstablishmentExpected::capture(&row, &storage).unwrap();
+        let recovery = EstablishmentRecovery {
+            expected: expected.clone(),
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        let mut proposal = row.clone();
+        let initial = proposal
+            .arm_acp_establishment(&storage, Some(&recovery))
+            .unwrap();
+        let producer = Uuid::new_v4();
+        let mut attempt = proposal
+            .bind_acp_producer(&storage, &initial, producer)
+            .unwrap();
+        attempt.origin = EstablishmentOrigin::LiveFresh;
+        row.install_prepared_acp_fresh(&storage, &expected, &attempt, producer)
+            .unwrap();
+        assert!(row.acp_session_id.is_none());
+        assert_eq!(
+            row.conversation_target().map(|(id, _, _)| id),
+            Some("terminal-original")
+        );
+        let mut superseded = row.clone();
+        superseded.lifecycle_generation += 1;
+        assert!(superseded
+            .restore_failed_acp_establishment(
+                &storage,
+                &attempt,
+                EstablishmentBlockReason::Rejected
+            )
+            .is_err());
+        assert!(superseded.acp_session_id.is_none());
+
+        assert!(row
+            .restore_failed_acp_establishment(
+                &storage,
+                &attempt,
+                EstablishmentBlockReason::Rejected
+            )
+            .unwrap());
+        assert!(expected.matches(&row, &storage).unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unissued_selection_survives_stop_rebase_but_cannot_release_another_attempt() {
+        use super::{AcpEstablishment, AttemptId, EstablishmentBlockReason};
+        use crate::session::{Instance, ResumeIntent, Status, Storage, View};
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("unissued-stop", home.path().to_str().unwrap());
+        row.runtime = View::Structured;
+        row.status = Status::Idle;
+        row.resume_intent = ResumeIntent::Use("retained".into());
+        let previous = AttemptId(uuid::Uuid::new_v4());
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: previous,
+        });
+        let original = row.arm_acp_establishment(&storage, None).unwrap();
+        let original = row
+            .bind_acp_producer(&storage, &original, uuid::Uuid::new_v4())
+            .unwrap();
+
+        row.status = Status::Stopped;
+        row.lifecycle_generation += 1;
+        row.rebase_acp_generation(&storage).unwrap();
+        let rebased = row
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .unwrap()
+            .clone();
+        assert_ne!(rebased.generation, original.generation);
+        let mut ambiguous = row.clone();
+        ambiguous
+            .block_acp_establishment(&storage, &rebased, EstablishmentBlockReason::OutcomeUnknown)
+            .unwrap();
+        ambiguous
+            .release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert!(ambiguous.require_resolved_acp_selection().is_err());
+
+        let mut not_issued = row.clone();
+        not_issued
+            .block_acp_establishment(&storage, &rebased, EstablishmentBlockReason::NotIssued)
+            .unwrap();
+        for candidate in [&mut row, &mut not_issued] {
+            candidate
+                .release_unissued_acp_selection(&storage, &original)
+                .unwrap();
+            assert_eq!(
+                candidate.acp_establishment,
+                Some(AcpEstablishment::Applied {
+                    attempt_id: previous
+                })
+            );
+            assert_eq!(candidate.status, Status::Stopped);
+            assert_eq!(
+                candidate.resume_intent,
+                ResumeIntent::Use("retained".into())
+            );
+        }
+        row.status = Status::Idle;
+        let replacement = row.arm_acp_establishment(&storage, None).unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert_eq!(
+            row.acp_establishment
+                .as_ref()
+                .and_then(AcpEstablishment::attempt),
+            Some(&replacement)
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn launch_retries_unissued_fresh_without_replacing_its_consent() {
+        use super::*;
+        use crate::session::{Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("fresh-retry", home.path().to_str().unwrap());
+        row.runtime = View::Structured;
+        row.status = Status::Idle;
+        row.acp_session_id = Some("old-conversation".into());
+        let recovery = EstablishmentRecovery {
+            expected: EstablishmentExpected::capture(&row, &storage).unwrap(),
+            action: EstablishmentRecoveryAction::Fresh,
+        };
+        let initial = row
+            .arm_acp_establishment(&storage, Some(&recovery))
+            .unwrap();
+        let mut after_failed_stop: Instance =
+            serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
+        assert_eq!(
+            after_failed_stop
+                .arm_acp_establishment(&storage, None)
+                .unwrap(),
+            initial
+        );
+
+        let original = row
+            .bind_acp_producer(&storage, &initial, Uuid::new_v4())
+            .unwrap();
+        assert!(row.arm_acp_establishment(&storage, None).is_err());
+        row.block_acp_establishment(&storage, &original, EstablishmentBlockReason::NotIssued)
+            .unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert!(row.require_resolved_acp_selection().is_err());
+        assert_eq!(row.prepared_acp_retry(), Some(&initial));
+        let resumed = row.arm_acp_establishment(&storage, None).unwrap();
+        assert_eq!(resumed, initial);
+        assert!(row.acp_session_id.is_none());
+        let replacement = row
+            .bind_acp_producer(&storage, &resumed, Uuid::new_v4())
+            .unwrap();
+        row.release_unissued_acp_selection(&storage, &original)
+            .unwrap();
+        assert!(replacement.matches_pending(&row, &storage).unwrap());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_a_durable_unissued_attempt_can_move_to_a_replacement_producer() {
+        use super::*;
+        use crate::session::{Status, View};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default").unwrap();
+        let mut row = Instance::new("durable-launch", home.path().to_str().unwrap());
+        row.source_profile = "default".into();
+        row.runtime = View::Structured;
+        row.status = Status::Idle;
+        row.acp_session_id = Some("retained".into());
+        let initial = row.arm_acp_establishment(&storage, None).unwrap();
+        let original = row
+            .bind_acp_producer(&storage, &initial, Uuid::new_v4())
+            .unwrap();
+        let replacement = Uuid::new_v4();
+        storage
+            .update_complete(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+        let read = || {
+            Storage::open_reference("default")
+                .unwrap()
+                .load_instances_complete()
+                .unwrap()
+                .remove(0)
+        };
+
+        let mut legacy = read();
+        let Some(AcpEstablishment::Pending { dispatch, .. }) = &mut legacy.acp_establishment else {
+            unreachable!("saved Pending attempt");
+        };
+        *dispatch = None;
+        let mut legacy: Instance =
+            serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(legacy.prepared_acp_retry().is_none());
+        assert!(legacy
+            .bind_acp_launch_producer(&storage, &original, replacement)
+            .is_err());
+
+        let _lifecycle = storage
+            .acquire_instance_lifecycle_lock(&original.session_id)
+            .unwrap();
+        let current = storage
+            .update_complete(|rows, _| {
+                assert_eq!(rows[0].prepared_acp_retry(), Some(&original));
+                rows[0].bind_acp_launch_producer(&storage, &original, replacement)
+            })
+            .unwrap();
+        assert_eq!(current.id, original.id);
+        assert_eq!(current.target, original.target);
+        assert!(original.persist_dispatch(&storage, None).is_err());
+        current.persist_dispatch(&storage, None).unwrap();
+        assert!(current.persist_dispatch(&storage, None).is_err());
+        let mut reopened = read();
+        assert!(reopened.prepared_acp_retry().is_none());
+        assert!(reopened
+            .bind_acp_launch_producer(&storage, &current, Uuid::new_v4())
+            .is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn deferred_creation_admits_its_first_original_once_without_replacing_consent() {
         use super::{
             insert_created_instance, AcpEstablishment, CreationStage, EstablishmentBlockReason,
-            EstablishmentOrigin,
+            EstablishmentDispatch, EstablishmentOrigin,
         };
         use crate::session::{Instance, ResumeIntent, Status, Storage, View};
 
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("deferred-creation", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         let mut rows = Vec::new();
         row.status = Status::Idle;
         insert_created_instance(&mut rows, &mut row, &storage).unwrap();
-        let Some(AcpEstablishment::Pending { attempt }) = row.acp_establishment.as_mut() else {
+        let Some(AcpEstablishment::Pending { attempt, .. }) = row.acp_establishment.as_mut() else {
             unreachable!("absent-row creation owns its initial permission");
         };
         attempt.origin = EstablishmentOrigin::Creation {
@@ -3026,6 +4125,7 @@ mod tests {
             "not-finalized",
             "new-generation",
             "different-selection",
+            "possibly-issued",
             "preparing",
             "already-admitted",
             "blocked",
@@ -3039,8 +4139,17 @@ mod tests {
                 "different-selection" => {
                     candidate.resume_intent = ResumeIntent::Use("another-conversation".into());
                 }
+                "possibly-issued" => {
+                    let Some(AcpEstablishment::Pending { dispatch, .. }) =
+                        candidate.acp_establishment.as_mut()
+                    else {
+                        unreachable!();
+                    };
+                    *dispatch = Some(EstablishmentDispatch::MayHaveIssued);
+                    assert!(candidate.require_resolved_acp_selection().is_err());
+                }
                 "preparing" | "already-admitted" => {
-                    let Some(AcpEstablishment::Pending { attempt }) =
+                    let Some(AcpEstablishment::Pending { attempt, .. }) =
                         candidate.acp_establishment.as_mut()
                     else {
                         unreachable!();
@@ -3079,6 +4188,18 @@ mod tests {
                     .bind_acp_producer(&storage, &bound, uuid::Uuid::new_v4())
                     .is_err());
                 assert!(candidate.arm_acp_establishment(&storage, None).is_err());
+
+                candidate
+                    .release_unissued_acp_selection(&storage, &bound)
+                    .unwrap();
+                candidate.require_resolved_acp_selection().unwrap();
+                let retry = candidate.arm_acp_establishment(&storage, None).unwrap();
+                let replacement = candidate
+                    .bind_acp_producer(&storage, &retry, uuid::Uuid::new_v4())
+                    .unwrap();
+                assert_eq!(replacement.id, bound.id);
+                assert_eq!(replacement.target, bound.target);
+                assert_ne!(replacement.producer, bound.producer);
             } else {
                 let before = candidate.acp_establishment.clone();
                 assert!(

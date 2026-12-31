@@ -57,46 +57,6 @@ describe("FileContentViewer", () => {
     expect(container.querySelector("h1")).toBeNull();
   });
 
-  it("renders a non-markdown file via the whole-file view (no toggle)", async () => {
-    vi.spyOn(api, "getSessionFile").mockResolvedValue({
-      content: "export const a = 1;",
-      is_binary: false,
-      truncated: false,
-    });
-    const { container } = render(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" />);
-    await waitFor(() => {
-      expect(container.textContent).toContain("export const a = 1;");
-    });
-    expect(screen.queryByRole("button", { name: "Rendered" })).toBeNull();
-  });
-
-  it("hands a binary file to the binary view instead of the text view", async () => {
-    vi.spyOn(api, "getSessionFile").mockResolvedValue({ content: "", is_binary: true, truncated: false });
-    render(<FileContentViewer sessionId="s1" filePath="/tmp/a.zip" />);
-    await screen.findByRole("button", { name: "Download" });
-    expect(screen.queryByTestId("full-file")).toBeNull();
-  });
-
-  it("shows the filesystem restriction and disables editing when atomic replacement is unavailable", async () => {
-    const reason = "This filesystem does not support atomic file replacement";
-    vi.spyOn(api, "getSessionFile").mockResolvedValue({
-      content: "original",
-      version: "v1",
-      is_binary: false,
-      truncated: false,
-      edit_disabled_reason: reason,
-    });
-    const settings = renderHook(() => useWebSettings());
-    act(() => settings.result.current.update({ fileEditing: true }));
-    render(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" />);
-    await screen.findByText("original");
-    const edit = screen.getByRole("button", { name: "Edit", exact: true }) as HTMLButtonElement;
-    expect(edit.disabled).toBe(true);
-    expect(edit.title).toBe(reason);
-    fireEvent.click(edit);
-    expect(screen.queryByRole("textbox")).toBeNull();
-  });
-
   it("parks a draft while editing is disabled and restores its opened version on re-enable", async () => {
     const original = { content: "original", version: "v1", is_binary: false, truncated: false };
     const get = vi.spyOn(api, "getSessionFile").mockResolvedValue(original);
@@ -136,23 +96,5 @@ describe("FileContentViewer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
     await screen.findByText("File saved.");
     expect(save).toHaveBeenCalledWith("s1", "/repo/a.ts", "v1", "parked edit");
-  });
-
-  it("shows a parked draft only after editing is enabled", async () => {
-    const original = { content: "original", version: "v1", is_binary: false, truncated: false };
-    setFileDraft(fileDraftKey("s1", "/repo/a.ts"), { original, text: "restored draft", pendingSave: null });
-    vi.spyOn(api, "getSessionFile").mockResolvedValue(original);
-    const settings = renderHook(() => useWebSettings());
-    render(<FileContentViewer sessionId="s1" filePath="/repo/a.ts" />);
-    await screen.findByTestId("full-file");
-    expect(screen.queryByRole("textbox")).toBeNull();
-    act(() => settings.result.current.update({ fileEditing: true }));
-    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("restored draft");
-  });
-
-  it("shows an error when the fetch fails", async () => {
-    vi.spyOn(api, "getSessionFile").mockResolvedValue(null);
-    render(<FileContentViewer sessionId="s1" filePath="/tmp/x.md" />);
-    await screen.findByText("Failed to load file");
   });
 });

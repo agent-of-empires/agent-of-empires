@@ -10,10 +10,64 @@ use crate::session::Instance;
 use crate::session::Storage;
 use std::collections::HashMap;
 use std::ffi::OsString;
+#[cfg(test)]
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
+
+#[cfg(test)]
+pub(crate) fn run_with_large_stack<F>(test: impl FnOnce() -> F + Send + 'static) -> F::Output
+where
+    F: Future,
+    F::Output: Send + 'static,
+{
+    // Direct calls to debug-mode daemon handlers share the test runtime's stack.
+    std::thread::Builder::new()
+        .name(std::thread::current().name().unwrap().to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(test)]
+pub(crate) fn install_blocked_marker_plugin() -> crate::plugin::TestRegistryGuard {
+    let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        r#"
+id = "acme.blocked"
+name = "Blocked"
+version = "1.0.0"
+api_version = 36
+[[agent_integrations]]
+tool = "blocked-helper"
+command = "blocked-helper"
+
+[agent_integrations.launch]
+ready_markers = ["ask anything"]
+blocked_markers = ["reached the concurrent session limit"]
+"#,
+    )
+    .unwrap();
+    crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+        manifest,
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Local,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    }])
+}
 
 /// Excludes environment changes; drop owned roots before this guard.
 pub struct RuntimeEnvGuard {
@@ -67,6 +121,23 @@ impl Drop for RuntimeEnvGuard {
 /// fields are stubbed because the helper's acp overlay reads them.
 pub fn build_test_app_state(prior: Vec<Instance>) -> Arc<AppState> {
     build_test_app_state_with_policy(prior, Vec::new(), Vec::new(), None)
+}
+
+/// Sandboxes the session, in memory and on disk, with a runtime that says its container is gone.
+#[cfg(all(test, unix))]
+pub(crate) async fn sandbox_without_its_container(
+    state: &Arc<AppState>,
+    home: &std::path::Path,
+    id: &str,
+) -> crate::session::test_support::EnvGuard {
+    for inst in state.instances.write().await.iter_mut() {
+        if inst.id == id {
+            let shared = crate::session::test_support::sandbox_needing_login(home, inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+        }
+    }
+    seed_native_rows_for_test(state).await;
+    crate::session::test_support::missing_container_runtime(home).0
 }
 
 /// Like [`build_test_app_state`] but with CityHall client mode on, so route
@@ -250,6 +321,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
     ));
     let supervisor = std::sync::Arc::new(
         customize(crate::acp::supervisor::Supervisor::with_capacity(sink, 1))
+            .without_adapter_installs()
             .with_native_admission(),
     );
     supervisor.hydrate_seqs(
@@ -274,6 +346,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
             event_store: event_store.clone(),
             control_cache: acp_control_cache.clone(),
         },
+        tokio_util::sync::CancellationToken::new(),
     ));
     let shutdown = session_service.work.shutdown.clone();
     let mut state = AppState {
@@ -283,10 +356,13 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         cityhall_mode: false,
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
+        profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(super::reload::CanonicalMetadata {
             default_profile: "test".into(),
             ..Default::default()
@@ -303,6 +379,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         token_manager: Arc::new(TokenManager::new(token, Duration::from_secs(3600))),
         login_manager: Arc::new(login::LoginManager::new(None)),
         mcp_session_secret: None,
+        mcp_oauth_proxy_secret: None,
         passkey_manager: Arc::new(super::passkeys::PasskeyManager::in_memory()),
         rate_limiter: Arc::new(RateLimiter::new()),
         behind_tunnel: false,
@@ -315,7 +392,10 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
+        plugin_prompts: Default::default(),
         create_progress: Default::default(),
+        pane_approvals: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -325,6 +405,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -348,12 +429,23 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         acp_control_cache,
         acp_supervisor: supervisor,
         plugin_host: None,
+        mcp_auth: Arc::new(
+            crate::server::mcp_auth::LoginManager::new(
+                &crate::session::get_app_dir().expect("app dir"),
+                None,
+            )
+            .expect("MCP login manager"),
+        ),
+        mcp_callback_base: None,
+        remote_serve_url: None,
         plugin_jobs: Arc::new(api::plugins::PluginJobRegistry::new()),
         push: None,
+        push_login_gate: tokio::sync::Mutex::new(()),
         push_enabled: false,
         web_config: crate::session::config::WebConfig::default(),
         mcp_config: crate::session::config::McpConfig::default(),
         web_presence: std::sync::Mutex::new(HashMap::new()),
+        unused: Default::default(),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),
@@ -361,7 +453,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
+        acp_worker_retirements: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown,
         file_watch,
         disk_changed: Arc::new(tokio::sync::Notify::new()),
@@ -396,8 +488,18 @@ pub async fn accept_runtime_read_cache_for_test(state: &Arc<AppState>) {
     .await;
 }
 
-#[cfg(test)]
-pub(crate) fn select_retained_for_test(row: &mut Instance) {
+/// Wait for work the daemon deferred, such as a dropped handoff's lifecycle release, so a
+/// following disk read and its epoch describe settled state.
+pub async fn drain_runtime_work_for_test(state: &Arc<AppState>) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.runtime.work.drain(),
+    )
+    .await
+    .expect("deferred runtime work did not settle within 10 seconds");
+}
+
+pub fn select_retained_for_test(row: &mut Instance) {
     assert!(row.acp_establishment.is_none());
     assert!(row.fork_pending.is_none() && row.import_pending != Some(true));
     let id = row
@@ -502,6 +604,23 @@ pub async fn has_disk_watch_handle(state: &Arc<AppState>, profile: &str) -> bool
 
 pub fn build_router_for_test(state: Arc<AppState>) -> axum::Router {
     super::router::build_router(state)
+}
+
+pub async fn token_auth_failures_for_test(state: &Arc<AppState>, ip: std::net::IpAddr) -> u32 {
+    state
+        .rate_limiter
+        .failure_count(ip, super::rate_limit::AuthBudget::Token)
+        .await
+}
+
+#[cfg(target_os = "linux")]
+pub fn serve_sandbox_mcp_socket_for_test(
+    state: Arc<AppState>,
+    dir: &Path,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let socket = super::plugin_mcp_socket::bind_in(dir)?
+        .ok_or_else(|| anyhow::anyhow!("another process answers on the socket"))?;
+    Ok(tokio::spawn(super::plugin_mcp_socket::serve(state, socket)))
 }
 
 pub async fn disk_watch_handle_count(state: &Arc<AppState>) -> usize {
@@ -626,32 +745,25 @@ pub(crate) fn install_blocking_before_session_hook(
     (ready, release)
 }
 
-/// A launcher that counts its calls and fails every launch.
 #[cfg(test)]
-pub(crate) fn counting_failing_launcher() -> (
-    crate::acp::supervisor::Launcher,
-    Arc<std::sync::atomic::AtomicUsize>,
-) {
-    let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counted = Arc::clone(&launches);
-    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "test launcher".into(),
-            ))
-        })
-    });
-    (launcher, launches)
-}
+pub(crate) use crate::acp::supervisor::test_support::counting_failing_launcher;
 
 /// A launcher that hands back a fake worker that accepts commands, keeping the
 /// event senders alive so the drains never see a close.
 #[cfg(test)]
 pub(crate) fn succeeding_launcher() -> crate::acp::supervisor::Launcher {
-    let senders: Arc<std::sync::Mutex<Vec<crate::acp::event_sender::EventSender>>> =
-        Default::default();
-    Arc::new(move |_config, id| {
+    succeeding_launcher_with_senders().0
+}
+
+#[cfg(test)]
+type WorkerSenders = Arc<std::sync::Mutex<Vec<crate::acp::event_sender::EventSender>>>;
+
+#[cfg(test)]
+pub(crate) fn succeeding_launcher_with_senders() -> (crate::acp::supervisor::Launcher, WorkerSenders)
+{
+    let launched: WorkerSenders = Default::default();
+    let senders = Arc::clone(&launched);
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, id| {
         let senders = Arc::clone(&senders);
         Box::pin(async move {
             let (client, tx, _cmds) =
@@ -659,9 +771,9 @@ pub(crate) fn succeeding_launcher() -> crate::acp::supervisor::Launcher {
             senders.lock().unwrap().push(tx);
             Ok(client)
         })
-    })
+    });
+    (launcher, launched)
 }
-
 /// Fail writes to this profile's sessions file while retaining readable rows.
 #[cfg(test)]
 pub(crate) fn fail_session_writes_for_test(profile: &str) -> impl Drop {
@@ -753,18 +865,36 @@ pub fn capture_log(f: impl FnOnce()) -> String {
 }
 #[cfg(test)]
 pub(crate) struct ManagedControlSession {
-    pub(crate) client: crate::acp::supervisor::test_support::managed::ManagedClient,
-    pub(crate) native: crate::acp::supervisor::test_support::managed::NativePeer,
+    pub(crate) client: crate::server::managed::ManagedClient,
+    pub(crate) native: crate::server::managed::NativePeer,
     pub(crate) state: Arc<super::AppState>,
     pub(crate) sid: String,
     prompts: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
-    observed_mode: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[cfg(test)]
 impl ManagedControlSession {
     pub(crate) fn id(&self) -> &str {
         &self.client.id
+    }
+
+    pub(crate) fn save_claude_transcript(&self) {
+        use crate::session::capture::store;
+        let receipt = self
+            .client
+            .original_request_context()
+            .unwrap()
+            .receipt
+            .unwrap();
+        let execution = receipt.store.as_ref().unwrap();
+        let path = store::transcript_path(
+            store::transcript_layout(&execution.agent).unwrap(),
+            &execution.stores[0],
+            execution.cwd.to_str().unwrap(),
+            &self.sid,
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"{\"type\":\"user\"}\n").unwrap();
     }
 
     pub(crate) async fn next_prompt(&mut self) -> serde_json::Value {
@@ -849,7 +979,8 @@ impl ManagedControlSession {
                     .next_event()
                     .await
                     .expect("managed drain stays alive");
-                if matches!(&event, crate::acp::Event::Stopped { reason: got } if got == reason) {
+                if matches!(&event, crate::acp::Event::Stopped { reason: got, .. } if got == reason)
+                {
                     break;
                 }
                 assert!(!matches!(
@@ -894,7 +1025,7 @@ impl ManagedControlSession {
 
 #[cfg(test)]
 pub(crate) async fn managed_control_session(
-    scope: &mut crate::acp::supervisor::test_support::managed::ManagedScope,
+    scope: &mut crate::server::managed::ManagedScope,
     label: &str,
     agent_key: &str,
     options: Option<serde_json::Value>,
@@ -903,13 +1034,52 @@ pub(crate) async fn managed_control_session(
 }
 
 #[cfg(test)]
+pub(crate) async fn managed_control_session_without_autonomous(
+    scope: &mut crate::server::managed::ManagedScope,
+    label: &str,
+) -> ManagedControlSession {
+    managed_control_session_with_features(
+        scope,
+        label,
+        "claude",
+        "claude",
+        None,
+        (false, false),
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn managed_control_session_as(
-    scope: &mut crate::acp::supervisor::test_support::managed::ManagedScope,
+    scope: &mut crate::server::managed::ManagedScope,
     label: &str,
     agent_key: &str,
     tool: &str,
     options: Option<serde_json::Value>,
     steering: bool,
+    native_store: Option<std::path::PathBuf>,
+) -> ManagedControlSession {
+    managed_control_session_with_features(
+        scope,
+        label,
+        agent_key,
+        tool,
+        options,
+        (steering, true),
+        native_store,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn managed_control_session_with_features(
+    scope: &mut crate::server::managed::ManagedScope,
+    label: &str,
+    agent_key: &str,
+    tool: &str,
+    options: Option<serde_json::Value>,
+    (steering, autonomous): (bool, bool),
     native_store: Option<std::path::PathBuf>,
 ) -> ManagedControlSession {
     let project = scope.tempdir();
@@ -923,8 +1093,6 @@ pub(crate) async fn managed_control_session_as(
     std::env::set_var("CLAUDE_CONFIG_DIR", &native_store);
     let sid = uuid::Uuid::new_v4().to_string();
     let response_sid = sid.clone();
-    let observed_mode = Arc::new(std::sync::Mutex::new(None));
-    let peer_mode = Arc::clone(&observed_mode);
     let (sent, prompts) = tokio::sync::mpsc::unbounded_channel();
     let mut config_options = options.unwrap_or_else(|| {
         serde_json::json!([{
@@ -948,17 +1116,20 @@ pub(crate) async fn managed_control_session_as(
         agent_key,
         tool,
         move |request| match request["method"].as_str().unwrap() {
-            "initialize" => Some(serde_json::json!({
-                "jsonrpc":"2.0", "id":request["id"],
-                "result":{
-                    "protocolVersion":1,
-                    "agentCapabilities":{"loadSession":true},
-                    "_meta":{
-                        "ompAutonomousTurns":{"version":1},
-                        "steering":{"supported":steering}
-                    }
+            "initialize" => {
+                let mut meta = serde_json::json!({"steering":{"supported":steering}});
+                if autonomous {
+                    meta["ompAutonomousTurns"] = serde_json::json!({"version":1});
                 }
-            })),
+                Some(serde_json::json!({
+                    "jsonrpc":"2.0", "id":request["id"],
+                    "result":{
+                        "protocolVersion":1,
+                        "agentCapabilities":{"loadSession":true},
+                        "_meta":meta
+                    }
+                }))
+            }
             "session/new" | "session/load" => {
                 let sid = if request["method"] == "session/new" {
                     serde_json::Value::String(response_sid.clone())
@@ -970,8 +1141,6 @@ pub(crate) async fn managed_control_session_as(
             }
             "session/set_mode" => {
                 modes["currentModeId"] = request["params"]["modeId"].clone();
-                *peer_mode.lock().unwrap() =
-                    request["params"]["modeId"].as_str().map(str::to_owned);
                 Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
             }
             "session/set_config_option" => {
@@ -1074,16 +1243,11 @@ pub(crate) async fn managed_control_session_as(
         state,
         sid,
         prompts,
-        observed_mode,
     }
 }
 
 #[cfg(test)]
 impl ManagedControlSession {
-    pub(crate) fn observed_mode(&self) -> Option<String> {
-        self.observed_mode.lock().unwrap().clone()
-    }
-
     pub(crate) async fn wait_control(
         &self,
         predicate: impl Fn(&crate::acp::state::AcpState) -> bool,
@@ -1317,9 +1481,11 @@ pub(crate) fn workspace_capturing_launcher() -> (
 pub(crate) fn unauthenticated_launcher() -> crate::acp::supervisor::Launcher {
     Arc::new(|_config, _id| {
         Box::pin(async {
-            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "ACP connection failed: Authentication required".into(),
-            ))
+            Err::<crate::acp::acp_client::AcpClient, _>(
+                crate::acp::acp_client::AcpError::AuthRequired(
+                    "Agent connection failed: Authentication required".into(),
+                ),
+            )
         })
     })
 }

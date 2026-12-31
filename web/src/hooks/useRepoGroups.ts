@@ -6,7 +6,7 @@ import { compareSortValues } from "../lib/pluginUi";
 import {
   compareNames,
   descending,
-  headerNewestMs,
+  headerTimeMs,
   type PluginSortContext,
   repoGroupLastActivityMs,
   repoGroupPluginSortValue,
@@ -126,8 +126,12 @@ export function useRepoGroups(
         return cmp || (ak !== bk ? (bk > ak ? 1 : -1) : a.repoPath.localeCompare(b.repoPath));
       }
       if (sort === "name") return compareNames(a.displayName, b.displayName) || a.repoPath.localeCompare(b.repoPath);
-      if (sort === "newest") {
-        const newest = (g: RepoGroup) => headerNewestMs(g.workspaces.flatMap((ws) => ws.sessions));
+      if (sort === "newest" || sort === "last_activity") {
+        const newest = (g: RepoGroup) =>
+          headerTimeMs(
+            g.workspaces.flatMap((ws) => ws.sessions),
+            sort,
+          );
         return descending(newest(a), newest(b)) || a.repoPath.localeCompare(b.repoPath);
       }
       const ar = headerRank.get(a.id);

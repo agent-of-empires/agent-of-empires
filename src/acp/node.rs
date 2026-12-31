@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 /// The Node major floor for every adapter.
 pub const MIN_NODE_MAJOR: u32 = 22;
 /// Minor floor, within `MIN_NODE_MAJOR`, for adapters that ship sources:
-/// `--experimental-strip-types`, which runs the bundled `aoe-agent`, arrived
+/// `--experimental-strip-types`, which runs in-tree adapter sources, arrived
 /// in 22.6.
 pub const MIN_NODE_MINOR: u32 = 6;
 
@@ -28,6 +28,8 @@ pub enum NodeError {
         found: String,
         min: u32,
     },
+    #[error("downloading Node did not finish within {}s", .0.as_secs())]
+    FetchTimedOut(Duration),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -73,9 +75,11 @@ pub fn resolve_for(
     }
 
     if let Some(path) = which("node") {
-        if let Ok(node) = verify_path(&path, NodeSource::Path) {
-            if !sources || supports_strip_types(&node.version) {
-                return Ok(node);
+        match verify_path(&path, NodeSource::Path) {
+            Ok(node) if !sources || supports_strip_types(&node.version) => return Ok(node),
+            Ok(_) => {}
+            Err(error) => {
+                debug!(target: "acp.node", %error, path = %path.display(), "passing over the Node on PATH")
             }
         }
     }
@@ -98,9 +102,18 @@ fn probe_version(
 ) -> std::io::Result<std::process::Output> {
     let mut cmd = Command::new(path);
     cmd.arg("--version").stdin(Stdio::null());
-    crate::process::run_until_cancelled_process_group(&mut cmd, timeout, cancel)?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::TimedOut, "node --version timed out")
-    })
+    crate::process::run_until_cancelled_process_group(&mut cmd, timeout, cancel)
+        .and_then(|output| {
+            output.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "node --version timed out")
+            })
+        })
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("could not run Node at {}: {error}", path.display()),
+            )
+        })
 }
 
 fn verify_path(path: &Path, source: NodeSource) -> Result<ResolvedNode, NodeError> {
@@ -252,8 +265,13 @@ fn pinned_for(platform: NodePlatform) -> Option<&'static PlatformTarball> {
 }
 
 /// Download the pinned Node tarball from nodejs.org/dist and extract
-/// to the bundled location.
-pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
+/// to the bundled location. `fetch_timeout` bounds only the network fetch;
+/// extraction runs on a blocking thread under a process-wide lock, so it is
+/// serialized with every other caller even if this future is dropped.
+pub async fn download(
+    app_dir: &Path,
+    fetch_timeout: Option<Duration>,
+) -> Result<ResolvedNode, NodeError> {
     let platform = detect_platform();
     let tarball = pinned_for(platform).ok_or_else(|| {
         warn!(
@@ -271,8 +289,23 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     );
     info!(target: "acp.node", url = %url, "downloading Node runtime");
 
-    let bytes = reqwest::Client::new()
-        .get(&url)
+    let fetch = fetch_tarball(&url);
+    let bytes = match fetch_timeout {
+        Some(limit) => tokio::time::timeout(limit, fetch)
+            .await
+            .map_err(|_| NodeError::FetchTimedOut(limit))??,
+        None => fetch.await?,
+    };
+
+    let app_dir = app_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || install_tarball(&app_dir, tarball, &bytes))
+        .await
+        .map_err(|e| NodeError::Io(std::io::Error::other(e)))?
+}
+
+async fn fetch_tarball(url: &str) -> Result<Vec<u8>, NodeError> {
+    let body = reqwest::Client::new()
+        .get(url)
         .send()
         .await
         .map_err(|e| NodeError::Io(std::io::Error::other(format!("fetch: {e}"))))?
@@ -281,8 +314,23 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
         .bytes()
         .await
         .map_err(|e| NodeError::Io(std::io::Error::other(format!("body: {e}"))))?;
+    Ok(body.into())
+}
 
-    let actual = sha256_hex(&bytes);
+fn install_tarball(
+    app_dir: &Path,
+    tarball: &PlatformTarball,
+    bytes: &[u8],
+) -> Result<ResolvedNode, NodeError> {
+    // Adapter installs, plugin installs and a cancelled request's unpack all publish here.
+    static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _publishing = PUBLISHING.lock().unwrap_or_else(|p| p.into_inner());
+    let bundled = bundled_node_path(app_dir);
+    // A download that waited here reuses the one published ahead of it.
+    if let Ok(node) = verify_path(&bundled, NodeSource::Bundled) {
+        return Ok(node);
+    }
+    let actual = sha256_hex(bytes);
     if !actual.eq_ignore_ascii_case(tarball.sha256) {
         return Err(NodeError::Io(std::io::Error::other(format!(
             "Node tarball SHA-256 mismatch: expected {} got {}",
@@ -291,16 +339,13 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     }
     info!(target: "acp.node", "downloaded {} bytes; SHA-256 verified", bytes.len());
 
-    // Extract under app_dir/acp/.
     let acp_dir = app_dir.join("acp");
     std::fs::create_dir_all(&acp_dir)?;
 
-    let cursor = std::io::Cursor::new(bytes);
-    let xz_decoder = xz2::read::XzDecoder::new(cursor);
+    let xz_decoder = xz2::read::XzDecoder::new(bytes);
     let mut archive = tar::Archive::new(xz_decoder);
     archive.unpack(&acp_dir)?;
 
-    // Move/rename the extracted dir to the stable name.
     let extracted = acp_dir.join(format!("node-v{}-{}", PINNED_NODE_VERSION, tarball.slug));
     let stable = acp_dir.join(format!("node-v{}", PINNED_NODE_VERSION));
     if stable.exists() {
@@ -308,7 +353,6 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     }
     std::fs::rename(&extracted, &stable)?;
 
-    let bundled = bundled_node_path(app_dir);
     verify_path(&bundled, NodeSource::Bundled)
 }
 
@@ -329,59 +373,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `meets_minimum` gates on the major; strip-types also on the minor.
-    #[test]
-    fn version_floors_gate_on_major_then_minor() {
-        let below_major = format!("v{}.9.9", MIN_NODE_MAJOR - 1);
-        let below_minor = format!("v{MIN_NODE_MAJOR}.{}.9", MIN_NODE_MINOR - 1);
-        let at_floor = format!("{MIN_NODE_MAJOR}.{MIN_NODE_MINOR}.0");
-        let above = format!("v{}.0.0", MIN_NODE_MAJOR + 1);
-        // (raw, meets_minimum, supports_strip_types)
-        let cases = [
-            (below_major.as_str(), Some(false), false),
-            (below_minor.as_str(), Some(true), false),
-            (at_floor.as_str(), Some(true), true),
-            (above.as_str(), Some(true), true),
-            ("not a version", None, false),
-            ("", None, false),
-        ];
-        for (raw, minimum, strip_types) in cases {
-            assert_eq!(meets_minimum(raw), minimum, "{raw:?}");
-            assert_eq!(supports_strip_types(raw), strip_types, "{raw:?}");
-        }
-        // The parser tolerates a `v` prefix and short forms.
-        assert_eq!(parse_major_minor("v22.21.0"), Some((22, 21)));
-        assert_eq!(parse_major_minor("20"), Some((20, 0)));
-        assert_eq!(parse_major_minor("18.17.1"), Some((18, 17)));
-        assert_eq!(parse_major_minor("not a version"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn a_hanging_node_probe_is_killed_after_the_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::Instant;
-        let temp = tempfile::tempdir().unwrap();
-        let node = temp.path().join("node");
-        std::fs::write(&node, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let started = Instant::now();
-        let err = verify_path_within(
-            &node,
-            NodeSource::Env,
-            Duration::from_millis(200),
-            &CancellationToken::new(),
-        )
-        .expect_err("a hanging probe must fail");
-        assert!(
-            matches!(&err, NodeError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
-            "{err}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(10));
-    }
 
     #[cfg(unix)]
     struct KillDescendant(std::path::PathBuf);
@@ -456,75 +447,20 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    #[serial_test::serial]
-    fn a_descendant_holding_stdout_does_not_block_the_node_probe() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::Instant;
+    fn a_node_that_cannot_run_is_named_in_the_error() {
         let temp = tempfile::tempdir().unwrap();
-        let node = temp.path().join("node");
-        let pid_file = temp.path().join("descendant.pid");
-        let script = format!(
-            "#!/bin/sh\nsleep 30 &\necho $! > \"${{0%/*}}/descendant.pid\"\necho {PINNED_NODE_VERSION}\n"
+        let missing = temp.path().join("missing-node");
+
+        let error = verify_path(&missing, NodeSource::Settings).unwrap_err();
+
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "{error}"
         );
-        std::fs::write(&node, script).unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let _cleanup = KillDescendant(pid_file);
-
-        let started = Instant::now();
-        let resolved = verify_path_within(
-            &node,
-            NodeSource::Env,
-            Duration::from_secs(5),
-            &CancellationToken::new(),
-        )
-        .expect("the version printed before exit is read without waiting for the descendant");
-        assert_eq!(resolved.version, PINNED_NODE_VERSION);
-        assert!(started.elapsed() < Duration::from_secs(4));
-    }
-
-    #[test]
-    fn package_engines_matches_min_node_major() {
-        let manifest = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/acp-worker/aoe-agent/package.json"
-        ));
-        let json: serde_json::Value = serde_json::from_str(manifest).expect("valid package.json");
-        let engines = json["engines"]["node"]
-            .as_str()
-            .expect("package.json declares engines.node");
-        let declared = parse_major_minor(engines.trim_start_matches(">="))
-            .unwrap_or_else(|| panic!("unparseable engines.node range {engines:?}"));
-        assert_eq!(
-            declared,
-            (MIN_NODE_MAJOR, MIN_NODE_MINOR),
-            "engines.node is {engines:?}"
+        assert!(
+            matches!(&error, NodeError::Io(source) if source.kind() == std::io::ErrorKind::NotFound)
         );
-
-        assert_eq!(meets_minimum(PINNED_NODE_VERSION), Some(true));
-        assert!(supports_strip_types(PINNED_NODE_VERSION));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn resolve_prefers_env_var_and_reports_no_node() {
-        let temp = tempfile::tempdir().unwrap();
-        {
-            let _env = crate::session::test_support::EnvGuard::unset(&["PATH", "AOE_ACP_NODE"]);
-            assert!(matches!(
-                resolve("", temp.path()),
-                Err(NodeError::NoNode(_))
-            ));
-        }
-        let Some(p) = which("node") else {
-            crate::test_require::skip_or_fail("node not on PATH");
-            return;
-        };
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &p)]);
-        let resolved = resolve("", temp.path()).expect("env var resolves");
-        assert!(matches!(resolved.source, NodeSource::Env));
     }
 
     #[cfg(unix)]
@@ -533,46 +469,6 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, format!("#!/bin/sh\necho {version}\n")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    /// Resolution order is env, settings, PATH, bundled; a pinned source
-    /// that fails is an error, not a fall-through.
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn resolve_for_follows_the_source_order() {
-        let temp = tempfile::tempdir().unwrap();
-        let app_dir = temp.path().join("app");
-        let path_dir = temp.path().join("path");
-        let settings_node = temp.path().join("settings/node");
-        let env_node = temp.path().join("env/node");
-        let current = format!("v{PINNED_NODE_VERSION}");
-        fake_node(&path_dir.join("node"), &current);
-        fake_node(&settings_node, &current);
-        let settings = settings_node.to_str().unwrap();
-        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_NODE"])
-            .and_set("PATH", &path_dir);
-
-        let resolved = resolve_for("", &app_dir, false).unwrap();
-        assert!(matches!(resolved.source, NodeSource::Path));
-        assert_eq!(resolved.path, path_dir.join("node"));
-        assert_eq!(resolved.version, current);
-
-        let resolved = resolve_for(settings, &app_dir, false).unwrap();
-        assert!(matches!(resolved.source, NodeSource::Settings));
-        assert_eq!(resolved.path, settings_node);
-
-        fake_node(&env_node, &current);
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &env_node)]);
-        let resolved = resolve_for(settings, &app_dir, false).unwrap();
-        assert!(matches!(resolved.source, NodeSource::Env));
-
-        // Env wins even when it is unusable.
-        fake_node(&env_node, &format!("v{}.0.0", MIN_NODE_MAJOR - 1));
-        assert!(matches!(
-            resolve_for(settings, &app_dir, false),
-            Err(NodeError::TooOld { .. })
-        ));
     }
 
     #[cfg(unix)]

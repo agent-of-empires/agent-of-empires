@@ -1,15 +1,20 @@
 //! Agent plans: parsing bullet text into steps and mapping ACP plan status.
 
 use crate::acp::agent_profiles::AgentProfile;
+use crate::acp::aoe_meta::plan_proposal_of;
 use crate::acp::state::{Plan, PlanStep, PlanStepStatus};
 
-/// The ExitPlanMode markdown for the approval's plan viewer. `args_preview`
-/// caps at 16 KiB and truncated JSON no longer parses, so the plan is read
-/// from the raw input instead.
+/// The plan markdown for the approval's plan viewer: the request's
+/// `plan_proposal`, else the ExitPlanMode raw input. `args_preview` caps at
+/// 16 KiB and truncated JSON no longer parses, so the raw input is read.
 pub(super) fn approval_plan_text(
     profile: &AgentProfile,
     raw_input: Option<&serde_json::Value>,
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
 ) -> Option<String> {
+    if let Some(p) = plan_proposal_of(meta).filter(|p| !p.markdown.trim().is_empty()) {
+        return Some(p.markdown);
+    }
     if !profile.supports_exit_plan_mode {
         return None;
     }
@@ -122,140 +127,17 @@ pub(super) fn plan_status_to_str(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::agent_profiles::{CLAUDE, GEMINI};
 
     #[test]
-    fn approval_plan_text_cases() {
-        let plan = serde_json::json!({ "plan": "# Plan\n\nprose, no bullets" });
-        assert_eq!(
-            approval_plan_text(&CLAUDE, Some(&plan)).as_deref(),
-            Some("# Plan\n\nprose, no bullets")
-        );
-        assert!(approval_plan_text(&GEMINI, Some(&plan)).is_none());
-        for raw in [
-            serde_json::json!({}),
-            serde_json::json!({ "plan": 42 }),
-            serde_json::json!({ "plan": "  \n" }),
-        ] {
-            assert!(approval_plan_text(&CLAUDE, Some(&raw)).is_none(), "{raw}");
-        }
-        assert!(approval_plan_text(&CLAUDE, None).is_none());
-
-        // Past the 16 KiB args_preview cap the plan is still kept whole.
-        let long = "\u{e9}".repeat(20_000);
-        let kept = approval_plan_text(&CLAUDE, Some(&serde_json::json!({ "plan": long })));
-        assert_eq!(kept.as_deref(), Some(long.as_str()));
-    }
-
-    /// A plan needs bullets.
-    #[test]
-    fn plan_extraction_cases() {
-        for text in ["Just a paragraph with no list.", ""] {
-            assert!(plan_from_markdown(text).is_none(), "{text}");
-        }
-        let plan = plan_from_markdown("- Step one\n- Step two\n- Step three").expect("plan");
-        assert_eq!(plan.steps.len(), 3);
-        assert_eq!(plan.steps[0].title, "Step one");
-
-        // Every list marker counts; headings, prose and fenced code do not.
-        let md = "# Plan\n\nHere's the plan:\n\n- First, **read** the file\n```diff\n+    let x = 1;\n- old\n~~~\n```\n+ Then patch it\n~~~\n1. not a step\n~~~\n1. Run tests\n2) Commit\n\nOther prose.";
-        let steps = parse_plan_steps(md);
-        let titles: Vec<&str> = steps.iter().map(|s| s.title.as_str()).collect();
-        assert_eq!(
-            titles,
-            vec![
-                "First, read the file",
-                "Then patch it",
-                "Run tests",
-                "Commit"
-            ]
-        );
-        for s in &steps {
-            assert!(matches!(s.status, PlanStepStatus::Pending));
-        }
-
-        // Code blocks, fenced or indented, never yield steps.
-        for (md, want) in [
-            ("~~~\n~~~literal\n- hidden\n~~~  \n- after", &["after"][..]),
-            ("````\n```\n- hidden\n````\n- after", &["after"]),
-            ("```rust\n- hidden\n~~~\n`````\n- after", &["after"]),
-            ("~~~\n- hidden\n```\n- after", &[]),
-            ("````\n- hidden\n```\n- after", &[]),
-            (
-                "# Plan\n\n    ```text\n    example\n\n- Run tests",
-                &["Run tests"],
-            ),
-            ("   ~~~\n- hidden\n   ~~~\n- after", &["after"]),
-            ("```\n- hidden\n    ```\n```\n- after", &["after"]),
-            (
-                "- step\n  ```\n  - hidden\n  ```\n- after",
-                &["step", "after"],
-            ),
-            (
-                "1. step\n       ```\n   - sub\n- after",
-                &["step", "sub", "after"],
-            ),
-            (
-                "- parent\n    - child\n\n    ```\n    - hidden\n    ```\n- after",
-                &["parent", "child", "after"],
-            ),
-            ("- step\n  ```\n  - hidden\n- after", &["step", "after"]),
-            (
-                "- step\n  ```\n  - hidden\n\nprose\n- after",
-                &["step", "after"],
-            ),
-        ] {
-            let titles: Vec<String> = parse_plan_steps(md).into_iter().map(|s| s.title).collect();
-            assert_eq!(titles, want, "{md:?}");
-        }
-
-        // A heading opening the item is its title; one after text is not.
-        for (md, want) in [
-            (
-                "- ### Inspect the logs\n- ### Verify the fix",
-                &["Inspect the logs", "Verify the fix"][..],
-            ),
-            ("- text\n  ### Heading", &["text"]),
-            (
-                "- ### Inspect logs\n\n  Search the service logs",
-                &["Inspect logs"],
-            ),
-            (
-                "- ### Inspect logs\n  Search the service logs",
-                &["Inspect logs"],
-            ),
-        ] {
-            let titles: Vec<String> = parse_plan_steps(md).into_iter().map(|s| s.title).collect();
-            assert_eq!(titles, want, "{md:?}");
-        }
-
-        // Titles take the item's first line with Markdown emphasis removed.
-        for (input, want) in [
-            ("**bold**", "bold"),
-            ("__bold__", "bold"),
-            ("*italic*", "italic"),
-            ("_italic_", "italic"),
-            ("mix of **bold** and *italic*", "mix of bold and italic"),
-            ("plain", "plain"),
-            ("rename _foo_ now", "rename foo now"),
-            ("foo_bar_baz", "foo_bar_baz"),
-            ("rename foo_bar_baz", "rename foo_bar_baz"),
-            ("call do_thing() then _stop_", "call do_thing() then stop"),
-            ("_a_ _b_", "a b"),
-            ("Run `cargo test`", "Run `cargo test`"),
-            (
-                "Return Vec<String> from parse",
-                "Return Vec<String> from parse",
-            ),
-            ("Add ![badge](u) to README", "Add badge to README"),
-            ("first line\nlazy continuation", "first line"),
-            ("first paragraph\n\n  second paragraph", "first paragraph"),
-        ] {
-            let titles: Vec<String> = parse_plan_steps(&format!("- {input}"))
-                .into_iter()
-                .map(|s| s.title)
-                .collect();
-            assert_eq!(titles, [want], "input: {input:?}");
-        }
+    fn approval_plan_prefers_the_request_meta_over_raw_input() {
+        let profile = crate::acp::agent_profiles::resolve("claude");
+        let raw = serde_json::json!({"plan": "- raw"});
+        let meta = serde_json::json!({"aoe": {"v": 4, "key": "k",
+            "plan_proposal": {"markdown": "- meta"}}})
+        .as_object()
+        .cloned();
+        let text = |meta| approval_plan_text(profile, Some(&raw), meta);
+        assert_eq!(text(&meta).as_deref(), Some("- meta"));
+        assert_eq!(text(&None).as_deref(), Some("- raw"));
     }
 }

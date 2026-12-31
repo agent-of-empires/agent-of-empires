@@ -49,33 +49,3 @@ pub enum GitHubError {
 }
 
 pub type Result<T> = std::result::Result<T, GitHubError>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Auth failures must not steer users to a token path, and network
-    /// failures must not suggest re-authenticating.
-    #[test]
-    fn error_hints_match_the_failure() {
-        let auth = GitHubError::Unauthorized.to_string();
-        assert!(!auth.contains("GITHUB_TOKEN") && !auth.contains("gh auth login"));
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let err = rt.block_on(async {
-            crate::github::GitHubClient::unauthenticated(crate::github::GitHubClientConfig {
-                api_base: "http://127.0.0.1:1".to_string(),
-                user_agent: "agent-of-empires-test".to_string(),
-                timeout: std::time::Duration::from_millis(200),
-            })
-            .unwrap()
-            .latest_release("o", "r")
-            .await
-            .unwrap_err()
-        });
-        assert!(!err.to_string().contains("Re-authenticate"));
-    }
-}

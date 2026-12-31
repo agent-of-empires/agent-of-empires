@@ -22,13 +22,23 @@ to a path the PR changes. The `main: review` ruleset enforces this by requiring
 code-owner review. The author or the approver squash-merges it. No PR needs
 @njbrake by default.
 
+A pin PR from the `Featured pins` workflow needs no approval when the plugin's
+repository requires one on its default branch: it merges itself once its
+required checks pass and each pinned tag hashes to its pin again. That approval
+is the review step, though an admin there can skip it; without that rule, or when
+a release's page asks for `web_images` or its manifest cannot be read, the pin PR
+gets a normal review here. To hold one that would merge itself, mark it draft
+or request changes before its checks finish, or close it to reject its releases;
+[releases](docs/development/releases.md#featured-plugin-pins) says what the
+merge checks and when.
+
 @Seluj78 may self-merge a PR without approval by labeling it `self-merge`
 once the `Self-merge guard` check passes: the title is `fix:`, `test:` or
 `docs:` (optionally scoped, never with `!`), CodeRabbit has reviewed the head,
 no review thread is open, no human has requested changes, and no changed path
 belongs to the `protected` or `release` team, is the root `Cargo.toml`,
-`Cargo.lock` or `flake.lock`, or configures CI, the guard or a review bot. For a
-labeled PR the check lists what is missing. CodeRabbit posts no review when an
+`aoe-core/Cargo.toml`, `Cargo.lock` or `flake.lock`, or configures CI, the guard
+or a review bot. For a labeled PR the check lists what is missing. CodeRabbit posts no review when an
 incremental review finds nothing, so its own summary comment naming the head
 counts as its review; past its follow-up commit cap, comment
 `@coderabbitai review`. Tessl is advisory: only its open threads block.
@@ -57,8 +67,9 @@ Required checks live in `main-ci-and-queue.json` because @Seluj78 bypasses
 Protected and release paths are owned by the `protected` and `release` teams, so
 changes there need those teams' approval. Dependency manifests and lockfiles
 (`web/`, `acp-worker/` and `website/` npm files, the root `Cargo.toml` and
-`Cargo.lock`, and `flake.lock`) belong to `maintainers`, so any maintainer can
-approve a Dependabot bump. Workspace member `Cargo.toml` files stay `protected`.
+`Cargo.lock`, `aoe-core/Cargo.toml`, and `flake.lock`) belong to `maintainers`, so
+any maintainer can approve a Dependabot bump. The `Cargo.toml` files of other
+workspace members stay `protected`.
 
 ## Reviewing
 

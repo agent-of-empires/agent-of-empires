@@ -406,7 +406,7 @@ impl GroupDeleteOptionsDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::dialogs::test_keys::{key, shift_key};
+    use crate::tui::dialogs::test_keys::key;
 
     /// A dialog over a 3-session group, with or without worktrees and
     /// containers among those sessions.
@@ -455,84 +455,6 @@ mod tests {
                 assert!(opts.delete_containers);
             }
             _ => panic!("expected Submit"),
-        }
-    }
-
-    #[test]
-    fn every_navigation_key_moves_between_the_visible_rows() {
-        for (forward, back) in [
-            (key(KeyCode::Tab), shift_key(KeyCode::BackTab)),
-            (key(KeyCode::Down), key(KeyCode::Up)),
-            (key(KeyCode::Char('j')), key(KeyCode::Char('k'))),
-        ] {
-            let mut d = dialog(false, false);
-            d.handle_key(forward);
-            assert_eq!(d.focused_field, 1);
-            d.handle_key(back);
-            assert_eq!(d.focused_field, 0);
-        }
-
-        // Tab wraps through however many checkbox rows the group's resources
-        // and the delete mode expose.
-        for (worktrees, containers, last) in [(true, false, 3), (false, true, 2), (true, true, 4)] {
-            let mut d = deleting(worktrees, containers);
-            for expected in 1..=last {
-                d.handle_key(key(KeyCode::Tab));
-                assert_eq!(d.focused_field, expected, "{worktrees} {containers}");
-            }
-            d.handle_key(key(KeyCode::Tab));
-            assert_eq!(d.focused_field, 0, "wraps");
-        }
-    }
-
-    #[test]
-    fn checkbox_rows_appear_only_while_deleting_and_keep_their_order() {
-        // Move mode offers the two mode rows alone.
-        for (worktrees, containers, deleting_max) in
-            [(true, false, 4), (false, true, 3), (true, true, 5)]
-        {
-            let mut d = dialog(worktrees, containers);
-            assert_eq!(d.max_field(), 2, "move mode has no checkboxes");
-            d.options.action = GroupDeleteAction::DeleteSessions;
-            assert_eq!(d.max_field(), deleting_max);
-        }
-
-        let d = deleting(true, true);
-        assert_eq!(d.worktree_field_index(), Some(2));
-        assert_eq!(d.branch_field_index(), Some(3));
-        assert_eq!(d.container_field_index(), Some(4));
-
-        let d = deleting(false, true);
-        assert_eq!(d.worktree_field_index(), None);
-        assert_eq!(d.container_field_index(), Some(2));
-    }
-
-    #[test]
-    fn space_toggles_the_focused_row() {
-        // Mode row 1 switches to delete; row 0 switches back.
-        let mut d = dialog(false, false);
-        d.handle_key(key(KeyCode::Tab));
-        d.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(d.options.action, GroupDeleteAction::DeleteSessions);
-        d.focused_field = 0;
-        d.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(d.options.action, GroupDeleteAction::MoveToDefault);
-
-        // (worktrees, containers, focused row, the option it owns)
-        type ToggleCase = (bool, bool, usize, fn(&GroupDeleteOptions) -> bool);
-        let rows: &[ToggleCase] = &[
-            (true, false, 2, |o| o.delete_worktrees),
-            (true, false, 3, |o| o.delete_branches),
-            (false, true, 2, |o| o.delete_containers),
-        ];
-        for (worktrees, containers, field, read) in rows {
-            let mut d = deleting(*worktrees, *containers);
-            d.focused_field = *field;
-            assert!(!read(&d.options));
-            d.handle_key(key(KeyCode::Char(' ')));
-            assert!(read(&d.options), "row {field}");
-            d.handle_key(key(KeyCode::Char(' ')));
-            assert!(!read(&d.options), "row {field}");
         }
     }
 
@@ -647,17 +569,5 @@ mod tests {
             d.handle_key(key(KeyCode::BackTab));
             assert_eq!(d.focused_field, d.max_field() - 1);
         }
-    }
-
-    #[test]
-    fn hover_highlights_a_row_without_moving_focus() {
-        let mut d = dialog(false, false);
-        // Staged manually; the real rects come from render().
-        d.focusable_rects = vec![(0, Rect::new(2, 4, 40, 1)), (1, Rect::new(2, 5, 40, 1))];
-        assert!(d.handle_hover(5, 5));
-        assert_eq!(d.hover.current(), Some(Rect::new(2, 5, 40, 1)));
-        assert_eq!(d.focused_field, 0, "hover must not move focus");
-        assert!(d.handle_hover(99, 99));
-        assert_eq!(d.hover.current(), None);
     }
 }

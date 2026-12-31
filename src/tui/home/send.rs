@@ -1,6 +1,10 @@
 //! Sending a message or a permission response to the selected session.
 
 use super::*;
+use crate::server::session_service::TerminalPromptBlocker;
+
+const AGENT_BLOCKED: &str = "The agent has a dialog open. Your message was kept as a draft. \
+    Dismiss the dialog in the terminal, then resend your message.";
 
 /// Why a send is refused when native interaction ends before delivery.
 pub(super) const NATIVE_UNAVAILABLE: &str = "Native interaction is unavailable.";
@@ -21,6 +25,8 @@ pub(super) enum Dropped {
     Refused(&'static str),
 }
 
+pub(super) const UNREADABLE_REPLY_CONFIG: &str = "AoE could not read its configuration, so it does not know which keys to send. Nothing was sent. Fix the config file, then try again.";
+
 /// Map a decision to its agent-defined keystroke sequence. Pure and
 /// tmux-free so the choice-to-field mapping is unit-testable without a
 /// real pane; `execute_permission_response` is the only caller.
@@ -36,30 +42,51 @@ pub(super) fn permission_response_tokens<'a>(
     }
 }
 
-/// Checks and types into the pane owned by the supplied native session.
-/// `Err` is the dialog text.
+/// Check the target pane once. Waiting for readiness would freeze the TUI.
 fn deliver_to_live_pane(
     inst: &crate::session::Instance,
     tmux: &crate::tmux::Session,
-    check_draft: bool,
+    is_agent: bool,
     message: &str,
     delay: u64,
+    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
 ) -> Result<(), String> {
     let failed = |e: anyhow::Error| format!("Failed to send message: {e}");
-    let pane = tmux
-        .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
-        .map_err(failed)?;
-    // Checked once: a wait here would freeze the TUI, and the person can see the pane.
-    if check_draft
-        && inst.input_line_in(tmux, &pane, &crate::tmux::TmuxCommandDeadline::new())
-            == crate::tmux::InputLine::Draft
-    {
-        return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
+    let resolved;
+    let pane = match pinned_pane {
+        Some(pane) => pane.pane_id.as_str(),
+        None => {
+            resolved = tmux
+                .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
+                .map_err(failed)?;
+            &resolved
+        }
+    };
+    let receipt = tmux.observe_input_pane(pane).map_err(failed)?;
+    if is_agent {
+        let markers = inst.blocked_markers();
+        let input = if markers.is_empty() {
+            inst.input_line_in(tmux, pane, &crate::tmux::TmuxCommandDeadline::new())
+        } else {
+            let capture = tmux.try_capture_pane_in(pane, 0).map_err(failed)?;
+            let screen = crate::tmux::utils::strip_ansi(&capture);
+            if TerminalPromptBlocker::declared(&markers, &screen).is_some() {
+                return Err(AGENT_BLOCKED.to_string());
+            }
+            inst.input_line_of(&capture)
+        };
+        if input == crate::tmux::InputLine::Draft {
+            return Err(crate::tmux::InputLine::BUSY_MESSAGE.to_string());
+        }
     }
     #[cfg(test)]
-    crate::tmux::test_helpers::after_input_check(&pane);
-    tmux.send_keys_to_pane(&pane, message, delay)
-        .map_err(failed)
+    crate::tmux::test_helpers::after_input_check(pane);
+    if let Some(pinned) = pinned_pane {
+        tmux.send_keys_to_agent_pane(pinned, &receipt, message, delay)
+    } else {
+        crate::tmux::Session::send_keys_to_observed_pane(&receipt, message, delay, || {})
+    }
+    .map_err(failed)
 }
 
 impl HomeView {
@@ -258,10 +285,11 @@ impl HomeView {
     pub(in crate::tui) fn finish_send(
         &mut self,
         session_id: &str,
-        terminal: &std::sync::Arc<crate::daemon::TerminalTarget>,
+        tmux_name: &str,
         target: live_send::LiveSendTarget,
         message: &str,
         lease: &crate::tui::session_feed::NativeLease,
+        recovery: Option<&crate::tui::session_feed::RecoveryPane>,
     ) {
         if !lease.is_valid() || !self.session_feed.native_interaction_available() {
             let why = if lease.is_valid() || lease.revoked() {
@@ -288,7 +316,8 @@ impl HomeView {
             self.refuse_send(session_id, target, &title, message, SESSION_GONE);
             return;
         };
-        let agent = matches!(target, live_send::LiveSendTarget::Agent);
+        // A recovered Send keeps the daemon's exact pane through the draft check and Enter.
+        let tmux_session = crate::tmux::Session::from_name(tmux_name);
         // Agent gets a tool-specific Enter delay so paste-burst-aware
         // agents (e.g. Codex) don't swallow the final Enter. Shells in
         // the paired terminal panes don't need the delay.
@@ -296,53 +325,42 @@ impl HomeView {
             live_send::LiveSendTarget::Agent => inst.send_keys_enter_delay(),
             live_send::LiveSendTarget::Terminal
             | live_send::LiveSendTarget::ContainerTerminal
-            | live_send::LiveSendTarget::Tool(_) => 0,
+            | live_send::LiveSendTarget::Tool(_)
+            | live_send::LiveSendTarget::Page(_) => 0,
         };
-        let delivered = (|| -> Result<(), String> {
-            let failed = |e: anyhow::Error| e.to_string();
-            if !lease
-                .target()
-                .is_some_and(|owned| std::sync::Arc::ptr_eq(owned, terminal))
-                || inst.lifecycle_generation != terminal.lifecycle_generation
-                || inst.effective_profile() != terminal.profile
-            {
-                return Err(crate::session::NativeInputError::Ownership.to_string());
+        // Rechecks the stored row and keeps a CLI or TUI archive out until the keys land.
+        let _input_lock = match &target {
+            live_send::LiveSendTarget::Agent => {
+                match inst.lock_for_input(recovery.map(|r| r.generation)) {
+                    Ok(lock) => Some(lock),
+                    Err(e) => {
+                        let refusal =
+                            match e.downcast_ref::<crate::session::LifecycleReservationError>() {
+                                Some(crate::session::LifecycleReservationError::Superseded) => {
+                                    "The agent changed before the message was sent. Try again."
+                                        .to_string()
+                                }
+                                _ => e.to_string(),
+                            };
+                        self.refuse_send(session_id, target, &inst.title, message, &refusal);
+                        return;
+                    }
+                }
             }
-            let physical = terminal
-                .physical
-                .clone()
-                .ok_or(crate::session::NativeInputError::Ownership)
-                .map_err(|e| e.to_string())?;
-            let fence = lease.input_fence(agent).map_err(failed)?;
-            let session = if agent {
-                inst.agent_input_session(&terminal.tmux_session, physical, true, Some(fence))
-                    .map_err(failed)?
-            } else {
-                crate::tmux::Session::from_observation(&terminal.tmux_session, physical)
-                    .with_native_input_fence(fence)
-            };
-            if !lease.is_valid() {
-                return Err(crate::session::NativeInputError::Ownership.to_string());
-            }
-            deliver_to_live_pane(&inst, &session, agent, message, delay)
-        })();
-        if let Err(refusal) = delivered {
+            _ => None,
+        };
+        if let Err(refusal) = deliver_to_live_pane(
+            &inst,
+            &tmux_session,
+            matches!(target, live_send::LiveSendTarget::Agent),
+            message,
+            delay,
+            recovery.map(|r| &r.identity),
+        ) {
             self.refuse_send(session_id, target, &inst.title, message, &refusal);
             return;
         }
-        #[cfg(test)]
-        post_send_test_hook::run(session_id);
-        if let Err(error) = self.session_feed.submit(
-            session_id.to_owned(),
-            crate::daemon::SessionMutation::InputRecency(crate::daemon::InputRecencyBody {
-                created_at: inst.created_at,
-                lifecycle_generation: terminal.lifecycle_generation,
-                profile: terminal.profile.clone(),
-                profile_identity: lease.preparation_profile_identity(),
-            }),
-        ) {
-            tracing::warn!(target: "tui.home", session_id, %error, "input recency request refused");
-        }
+        self.stamp_last_accessed(session_id);
     }
 
     /// Send the tmux keystrokes for a permission-prompt decision straight
@@ -372,35 +390,37 @@ impl HomeView {
         if inst.is_structured() {
             return;
         }
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&inst.tool)
-        } else {
-            crate::agents::execution_definition(&inst.tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new("Respond Failed", UNREADABLE_REPLY_CONFIG));
+            return;
+        }
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             return;
         };
         let Some(tokens) = permission_response_tokens(&response, choice) else {
             return;
         };
-        let delivered = (|| -> anyhow::Result<()> {
-            let pane = &inst.agent_pane;
-            anyhow::ensure!(
-                pane.state == crate::session::PanePresence::Alive,
-                crate::session::NativeInputError::Ownership
-            );
-            let name = pane
-                .tmux_session
-                .as_deref()
-                .ok_or(crate::session::NativeInputError::Ownership)?;
-            let physical = pane
-                .physical
-                .clone()
-                .ok_or(crate::session::NativeInputError::Ownership)?;
-            let session = inst.agent_input_session(name, physical, false, None)?;
-            session.send_key_tokens(tokens)
-        })();
-        if let Err(e) = delivered {
+        let tmux_session = match crate::tmux::Session::new(&inst.id, &inst.title) {
+            Ok(s) => s,
+            Err(e) => {
+                self.info_dialog = Some(InfoDialog::new(
+                    "Respond Failed",
+                    &format!("Failed to resolve session: {}", e),
+                ));
+                return;
+            }
+        };
+        let _input_lock = match inst.lock_for_input(None) {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.info_dialog = Some(InfoDialog::new("Respond Failed", &error.to_string()));
+                return;
+            }
+        };
+        if let Err(e) = tmux_session.send_key_tokens(tokens) {
             self.info_dialog = Some(InfoDialog::new(
                 "Respond Failed",
                 &format!("Failed to send response: {}", e),
@@ -435,7 +455,7 @@ impl HomeView {
         if inst.is_structured()
             || crate::plugin::agent_integration::replies_configured(inst)
             || !inst
-                .declared_agent()
+                .reply_declaration()
                 .is_some_and(|current| current.same_identity(agent))
         {
             self.info_dialog = Some(InfoDialog::new(
@@ -444,23 +464,15 @@ impl HomeView {
             ));
             return;
         }
-        let tmux = match (|| -> anyhow::Result<crate::tmux::Session> {
-            let pane = &inst.agent_pane;
-            anyhow::ensure!(
-                pane.state == crate::session::PanePresence::Alive,
-                crate::session::NativeInputError::Ownership
-            );
-            let name = pane
-                .tmux_session
-                .as_deref()
-                .ok_or(crate::session::NativeInputError::Ownership)?;
-            let physical = pane
-                .physical
-                .clone()
-                .ok_or(crate::session::NativeInputError::Ownership)?;
-            inst.agent_input_session(name, physical, false, None)
-        })() {
+        let tmux = match crate::tmux::Session::new(&inst.id, &inst.title) {
             Ok(session) => session,
+            Err(error) => {
+                self.info_dialog = Some(InfoDialog::new("Respond Failed", &error.to_string()));
+                return;
+            }
+        };
+        let _input_lock = match inst.lock_for_input(None) {
+            Ok(lock) => lock,
             Err(error) => {
                 self.info_dialog = Some(InfoDialog::new("Respond Failed", &error.to_string()));
                 return;
@@ -487,41 +499,6 @@ impl HomeView {
                     "The agent declaration changed or no longer permits this response.",
                 ));
             }
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) mod post_send_test_hook {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-
-    thread_local! {
-        static HOOKS: RefCell<HashMap<String, Box<dyn FnOnce()>>> = RefCell::new(HashMap::new());
-    }
-
-    pub(in crate::tui::home) struct Guard(String);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            HOOKS.with(|hooks| hooks.borrow_mut().remove(&self.0));
-        }
-    }
-
-    pub(in crate::tui::home) fn install(id: &str, hook: impl FnOnce() + 'static) -> Guard {
-        HOOKS.with(|hooks| {
-            assert!(hooks
-                .borrow_mut()
-                .insert(id.into(), Box::new(hook))
-                .is_none());
-        });
-        Guard(id.into())
-    }
-
-    pub(super) fn run(id: &str) {
-        let hook = HOOKS.with(|hooks| hooks.borrow_mut().remove(id));
-        if let Some(hook) = hook {
-            hook();
         }
     }
 }
@@ -634,6 +611,94 @@ mod deliver_to_live_pane_tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn blocked_agent_refuses_input_until_the_dialog_clears() {
+        crate::tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::server::test_support::install_blocked_marker_plugin();
+        let session = TmuxTestSession::new("blocked_send");
+        start_cat(&session);
+        let pane = split_pane(
+            session.name(),
+            "stty -echo; echo 'ask anything'; echo 'Reached the concurrent session limit'; \
+             exec cat",
+        );
+        crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        wait_for("blocked", "missing dialog", || {
+            pane_shows(&pane, "Reached the concurrent session limit")
+        });
+        let mut inst = crate::session::Instance::new("blocked-send", "/tmp");
+        inst.tool = "blocked-helper".into();
+        inst.command = "blocked-helper".into();
+        let tmux = crate::tmux::Session::from_name(session.name());
+        let identity = crate::tmux::test_helpers::observe_test_agent(session.name(), &pane);
+        let error =
+            deliver_to_live_pane(&inst, &tmux, true, "tui-check", 0, Some(&identity)).unwrap_err();
+        assert_eq!(error, AGENT_BLOCKED);
+        let input = crate::tmux::InputPane::Resolved(&pane);
+        input.send_literal("dismiss\n").unwrap();
+        wait_for("blocked", "missing answer", || pane_shows(&pane, "dismiss"));
+        assert!(!captured(&pane).contains("tui-check"));
+        input.send_literal("\x1b[2J\x1b[Hask anything\n").unwrap();
+        wait_for("dismiss", "dialog did not clear", || {
+            captured(&pane).trim() == "ask anything"
+        });
+        deliver_to_live_pane(&inst, &tmux, true, "tui-check", 0, Some(&identity)).unwrap();
+        wait_for("retry", "message not delivered", || {
+            pane_shows(&pane, "tui-check")
+        });
+        assert_eq!(captured(&pane).matches("tui-check").count(), 1);
+    }
+
+    #[test]
+    fn recovered_send_uses_the_receipt_pane_instead_of_the_default_target() {
+        crate::tmux::test_helpers::require_tmux!();
+        let session = TmuxTestSession::new("recovered_send");
+        start_cat(&session);
+        let first = only_pane_id(session.name());
+        let pinned = split_pane(session.name(), "exec cat");
+        crate::tmux::test_helpers::wait_for_pane_command(&pinned, "cat");
+        let inst = crate::session::Instance::new("recovered-send", "/tmp");
+        let tmux = crate::tmux::Session::from_name(session.name());
+        let identity = crate::tmux::test_helpers::observe_test_agent(session.name(), &pinned);
+
+        deliver_to_live_pane(&inst, &tmux, true, "original", 0, Some(&identity)).unwrap();
+        wait_for("receipt pane", "input not delivered", || {
+            pane_shows(&pinned, "original")
+        });
+        let pane = pinned.clone();
+        crate::tmux::test_helpers::on_input_checked(&pinned, move || {
+            assert!(crate::tmux::tmux_command()
+                .args(["respawn-pane", "-k", "-t", &pane, "exec cat"])
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        });
+        let error = deliver_to_live_pane(&inst, &tmux, true, "wrong-process", 0, Some(&identity))
+            .unwrap_err();
+        assert!(error.contains("confirmed agent process changed"), "{error}");
+        crate::tmux::InputPane::Resolved(&pinned)
+            .send_literal("same-pane-fence")
+            .unwrap();
+        wait_for("replacement", "replacement never echoed the fence", || {
+            pane_shows(&pinned, "same-pane-fence")
+        });
+        assert!(!pane_shows(&pinned, "wrong-process"));
+        assert!(crate::tmux::tmux_command()
+            .args(["kill-pane", "-t", &pinned])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(only_pane_id(session.name()), first);
+        assert!(
+            deliver_to_live_pane(&inst, &tmux, true, "replacement", 0, Some(&identity)).is_err()
+        );
+        let remaining = captured(&first);
+        assert!(!remaining.contains("original") && !remaining.contains("replacement"));
+    }
+
     /// The keys reach the pane the draft check read, or fail, even when the live target moves
     /// to another pane between the check and the send, or the checked pane moves to another
     /// session.
@@ -697,16 +762,9 @@ mod deliver_to_live_pane_tests {
                 }
             });
             let inst = crate::session::Instance::new("tui-send", "/tmp");
-            let physical = crate::tmux::utils::observe_checked_pane(
-                session.name(),
-                &checked,
-                &crate::tmux::TmuxCommandDeadline::new(),
-            )
-            .unwrap()
-            .unwrap();
-            let tmux = crate::tmux::Session::from_observation(session.name(), physical.into());
+            let tmux = crate::tmux::Session::from_name(session.name());
 
-            let sent = deliver_to_live_pane(&inst, &tmux, true, "hello", 0);
+            let sent = deliver_to_live_pane(&inst, &tmux, true, "hello", 0, None);
 
             match then {
                 Then::Unpin => {
@@ -727,7 +785,7 @@ mod deliver_to_live_pane_tests {
                 Then::MoveBeforeEnter => {
                     let err = sent.expect_err(case);
                     assert!(
-                        err.contains(&crate::session::NativeInputError::Ownership.to_string()),
+                        err.contains("did not submit") && err.contains(&checked),
                         "{case}: {err}"
                     );
                     wait_for(case, "never typed", || pane_shows(&checked, "hello"));

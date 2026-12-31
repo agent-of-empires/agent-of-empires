@@ -37,23 +37,6 @@ const SCHEMA = [
     },
     { profile_overridable: false },
   ),
-  ...[
-    ["split_terminal_height_percent", "Paired terminal share of the split (%)", 1, 99],
-    ["split_terminal_min_width", "Split only when at least this wide", 0, 1000],
-    ["split_terminal_min_height", "Split only when at least this tall", 0, 1000],
-    ["narrow_breakpoint", "Narrow layout below this width", 0, 1000],
-  ].map(([name, label, min, max]) =>
-    field(
-      "session",
-      name as string,
-      label as string,
-      { kind: "number", min: min as number, max: max as number },
-      {
-        tui_only: true,
-        profile_overridable: false,
-      },
-    ),
-  ),
   field("tmux", "status_bar", "Status Bar", { kind: "select", options: TMUX_MODES }),
   field("tmux", "mouse", "Mouse Support", { kind: "select", options: TMUX_MODES }),
   field(
@@ -64,19 +47,6 @@ const SCHEMA = [
     { profile_overridable: false },
   ),
   field("session", "snooze_duration_minutes", "Snooze Duration (minutes)", { kind: "number", min: 1, max: 43200 }),
-  field(
-    "session",
-    "session_id_poller_max_threads",
-    "Session-id poller threads",
-    { kind: "number", min: 0 },
-    {
-      profile_overridable: false,
-      advanced: true,
-      restart: true,
-      description: "Ceiling on concurrent session-id poller threads.",
-    },
-  ),
-  field("sound", "enabled", "Enabled", { kind: "toggle" }, { description: "Play sounds on agent state transitions." }),
   field("sound", "server_volume", "Server volume", { kind: "custom", id: "sound-volume" }),
   field("sound", "browser_volume", "Browser volume", { kind: "custom", id: "sound-volume" }),
   field("sound", "browser_scope", "Browser scope", {
@@ -91,6 +61,9 @@ const SCHEMA = [
 ];
 
 vi.mock("../../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
@@ -100,8 +73,8 @@ vi.mock("../../../lib/api", () => ({
   updateTheme: vi.fn(() => Promise.resolve("committed")),
   fetchThemes: vi.fn(() => Promise.resolve([])),
   setDefaultProfile: vi.fn(() => Promise.resolve(true)),
-  createProfile: vi.fn(() => Promise.resolve(true)),
-  renameProfile: vi.fn(() => Promise.resolve(true)),
+  createProfile: vi.fn(() => Promise.resolve({ ok: true })),
+  renameProfile: vi.fn(() => Promise.resolve({ ok: true })),
   deleteProfile: vi.fn(() => Promise.resolve(true)),
 }));
 
@@ -111,17 +84,6 @@ function renderTab(tab: string) {
 
 function selectByLabel(container: HTMLElement, label: string): HTMLSelectElement {
   return within(container).getByRole("combobox", { name: label }) as HTMLSelectElement;
-}
-
-function numberInputByLabel(container: HTMLElement, label: string): HTMLInputElement {
-  return within(container).getByRole("spinbutton", { name: label }) as HTMLInputElement;
-}
-
-// NumberField only accepts typing while focused and commits on blur.
-function commit(input: HTMLInputElement, value: string) {
-  fireEvent.focus(input);
-  fireEvent.change(input, { target: { value } });
-  fireEvent.blur(input);
 }
 
 function clickToggle(container: HTMLElement, label: string) {
@@ -144,7 +106,7 @@ describe("schema-driven settings field PATCH payloads", () => {
   });
 
   it("saves Sidebar Position for the selected profile and reloads the saved value after a failed edit", async () => {
-    const { container } = renderTab("session");
+    const { container } = renderTab("defaults");
     await screen.findByText("Sidebar Position");
     const select = selectByLabel(container, "Sidebar Position");
     await waitFor(() => expect(select.value).toBe("left"));
@@ -186,67 +148,6 @@ describe("schema-driven settings field PATCH payloads", () => {
     }
   });
 
-  it("edits paired terminal sizing in the Terminal UI group with sparse numeric patches", async () => {
-    const { container } = renderTab("session");
-    await screen.findByText("Snooze Duration (minutes)");
-    const fold = screen.getByRole("button", { name: /Terminal UI/ });
-    expect(screen.queryByText("Paired terminal share of the split (%)")).toBeNull();
-    fireEvent.click(fold);
-    for (const [name, label, min, max, value] of [
-      ["split_terminal_height_percent", "Paired terminal share of the split (%)", "1", "99", "30"],
-      ["split_terminal_min_width", "Split only when at least this wide", "0", "1000", "110"],
-      ["split_terminal_min_height", "Split only when at least this tall", "0", "1000", "35"],
-      ["narrow_breakpoint", "Narrow layout below this width", "0", "1000", "60"],
-    ]) {
-      const input = numberInputByLabel(container, label);
-      expect(input.min).toBe(min);
-      expect(input.max).toBe(max);
-      commit(input, value);
-      await waitFor(() =>
-        expect(api.updateSettings).toHaveBeenCalledWith({ session: { [name]: Number(value) } }, "main"),
-      );
-    }
-  });
-
-  it("session poller-thread ceiling is an advanced, global-only number that emits { session: { session_id_poller_max_threads } }", async () => {
-    const LABEL = "Session-id poller threads";
-    const { container } = renderTab("session");
-    await screen.findByText("Snooze Duration (minutes)");
-
-    expect(screen.queryByText(LABEL)).toBeNull();
-    const fold = Array.from(container.querySelectorAll("button[aria-expanded]")).find((b) =>
-      b.textContent?.includes("Advanced"),
-    ) as HTMLButtonElement;
-    expect(fold).toBeTruthy();
-    expect(fold.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(fold);
-    await screen.findByText(LABEL);
-
-    const input = numberInputByLabel(container, LABEL);
-    expect(input.min).toBe("0");
-    expect(input.max).toBe("");
-
-    commit(input, "120");
-
-    await waitFor(() =>
-      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith(
-        { session: { session_id_poller_max_threads: 120 } },
-        "main",
-      ),
-    );
-  });
-
-  it("sound Enabled toggle emits { sound: { enabled: true } }", async () => {
-    const { container } = renderTab("sound");
-    await screen.findByText("Enabled");
-
-    clickToggle(container, "Enabled");
-
-    await waitFor(() =>
-      expect(vi.mocked(api.updateSettings)).toHaveBeenCalledWith({ sound: { enabled: true } }, "main"),
-    );
-  });
-
   it("sound controls emit typed PATCH leaves for scope, an advanced event switch and both volumes", async () => {
     vi.mocked(api.fetchSettings).mockResolvedValue({
       tmux: {},
@@ -254,7 +155,7 @@ describe("schema-driven settings field PATCH payloads", () => {
       session: {},
       sound: { browser_idle_enabled: true },
     } as never);
-    const { container } = renderTab("sound");
+    const { container } = renderTab("notifications");
     await screen.findByText("Browser scope");
 
     fireEvent.change(selectByLabel(container, "Browser scope"), { target: { value: "hidden_tab" } });
@@ -263,7 +164,7 @@ describe("schema-driven settings field PATCH payloads", () => {
     );
 
     const fold = Array.from(container.querySelectorAll("button[aria-expanded]")).find((b) =>
-      b.textContent?.includes("Advanced"),
+      b.textContent?.includes("more setting"),
     ) as HTMLButtonElement;
     fireEvent.click(fold);
     await screen.findByText("Browser: Idle");

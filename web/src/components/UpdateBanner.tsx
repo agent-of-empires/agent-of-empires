@@ -4,10 +4,10 @@ import type { UpdateStatus } from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
 
 const COPIED_MS = 2000;
-const RESTART_COMMAND = "aoe serve --restart";
+export const RESTART_COMMAND = "aoe serve --restart";
 
 /** A command with a copy button; a failed copy selects the text so it can be copied by hand. */
-function CopyCommand({ command }: { command: string }) {
+export function CopyCommand({ command }: { command: string }) {
   const [result, setResult] = useState<"copied" | "failed" | null>(null);
   const codeRef = useRef<HTMLElement>(null);
 
@@ -65,7 +65,7 @@ function restartLine(): ReactNode {
     <>
       <span>then run</span>
       <CopyCommand command={RESTART_COMMAND} />
-      <span className="text-text-subtle">or restart it through your service manager</span>
+      <span className="text-meta text-text-secondary">or restart it through your service manager</span>
     </>
   );
 }
@@ -96,7 +96,7 @@ export function UpdateBanner({ status, onDismiss }: { status: UpdateStatus; onDi
     <div
       role="status"
       aria-label={`Update available: v${status.latest_version}`}
-      className="relative bg-brand-600/10 border-b border-brand-600/30 py-2 pl-4 pr-12 sm:px-12 flex justify-center text-xs text-brand-300 animate-fade-in"
+      className="relative bg-brand-600/10 border-b border-brand-600/30 py-2 pl-4 pr-12 sm:px-12 flex justify-center text-xs md:text-meta text-brand-300 animate-fade-in"
     >
       {/* Centered as one block (the padding is even from sm up, × sits in it), so a second line starts under the
           first line's text; full width and left-aligned on phones. */}

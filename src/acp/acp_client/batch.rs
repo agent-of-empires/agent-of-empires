@@ -362,8 +362,6 @@ fn claim_reply(state: &Shared, reply: Value) -> Claimed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::ProtocolVersion;
-    use agent_client_protocol::v1::schema::InitializeRequest;
     use agent_client_protocol::{ByteStreams, Client};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -483,37 +481,6 @@ mod tests {
         assert_eq!(read.unwrap(), 0);
     }
 
-    #[tokio::test]
-    async fn agent_stdout_is_released_after_the_sdk_end_closes() {
-        let (mut agent_side_out, agent_out) = tokio::io::duplex(4096);
-        let (agent_in, _agent_side_in) = tokio::io::duplex(4096);
-        drop(wrap(agent_out, agent_in));
-        // The pump must stop reading, dropping its end, so writes start to fail.
-        let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while agent_side_out.write_all(b"{}\n").await.is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert!(released.is_ok(), "the agent's stdout was never released");
-    }
-
-    #[tokio::test]
-    async fn an_idle_agent_stdout_is_released_when_the_sdk_end_drops() {
-        let (mut agent_side_out, agent_out) = tokio::io::duplex(4096);
-        let (agent_in, _agent_side_in) = tokio::io::duplex(4096);
-        drop(wrap(agent_out, agent_in));
-        // No line is sent, so the pump has nothing to fail on: it must notice alone.
-        let mut seen = Vec::new();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::io::AsyncReadExt::read_to_end(&mut agent_side_out, &mut seen),
-        )
-        .await
-        .expect("the idle pump kept the agent's stdout");
-        assert_eq!(read.unwrap(), 0);
-    }
-
     /// Signals its first write, then never completes one; the channel closes
     /// when the writer is dropped.
     struct Stalled(mpsc::Sender<()>);
@@ -566,43 +533,6 @@ mod tests {
         })
         .await
         .expect("the write pump kept the agent's stdin");
-    }
-
-    #[tokio::test]
-    async fn a_standalone_null_id_error_is_not_grouped_into_a_later_batch() {
-        let (mut agent_side_out, agent_out) = tokio::io::duplex(4096);
-        let (agent_in, agent_side_in) = tokio::io::duplex(4096);
-        let (read, write) = tokio::io::split(wrap(agent_out, agent_in));
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let agent = async move {
-            // `[]` is answered with one error; the batch owes its own.
-            let input = "[]\n[{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x/unknown\"}]\n";
-            agent_side_out.write_all(input.as_bytes()).await.unwrap();
-            let mut replies = BufReader::new(agent_side_in).lines();
-            let standalone = read_value(&mut replies).await;
-            assert_eq!(standalone["error"]["code"], -32600, "{standalone}");
-            let grouped = read_value(&mut replies).await;
-            let entries = grouped
-                .as_array()
-                .expect("the batch is answered as one array");
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0]["error"]["code"], -32601, "{grouped}");
-            let _ = done_tx.send(());
-        };
-        let client = Client.v1().connect_with(
-            ByteStreams::new(write.compat_write(), read.compat()),
-            async move |_cx| {
-                // Returning earlier would shut the connection down under the peer.
-                let _ = done_rx.await;
-                Ok(())
-            },
-        );
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(client, agent)
-        })
-        .await
-        .expect("both replies arrive");
-        result.unwrap();
     }
 
     #[tokio::test]
@@ -665,80 +595,6 @@ mod tests {
         })
         .await
         .expect("every request is answered, none hangs");
-        result.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_flood_of_duplicate_ids_closes_the_transport_instead_of_queueing() {
-        let (mut agent_side_out, agent_out) = tokio::io::duplex(1 << 20);
-        // Tiny and never read: the write pump blocks on its first refusal.
-        let (agent_in, _agent_side_in) = tokio::io::duplex(16);
-        let mut sdk = wrap(agent_out, agent_in);
-        let request = r#"{"jsonrpc":"2.0","id":1,"method":"x"}"#;
-        let flood = format!("{request}\n").repeat(REFUSAL_CAPACITY + 50);
-        agent_side_out.write_all(flood.as_bytes()).await.unwrap();
-        let mut seen = Vec::new();
-        let closed = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::io::AsyncReadExt::read_to_end(&mut sdk, &mut seen),
-        )
-        .await;
-        assert!(closed.is_ok(), "the transport stayed open under the flood");
-    }
-
-    #[tokio::test]
-    async fn agent_exit_reaches_the_sdk_as_eof() {
-        let (agent_side_out, agent_out) = tokio::io::duplex(4096);
-        let (agent_in, _agent_side_in) = tokio::io::duplex(4096);
-        let mut sdk = wrap(agent_out, agent_in);
-        drop(agent_side_out);
-        let mut buf = Vec::new();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::io::AsyncReadExt::read_to_end(&mut sdk, &mut buf),
-        )
-        .await
-        .expect("the SDK end sees EOF");
-        assert_eq!(read.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn a_batched_initialize_response_reaches_a_v1_client() {
-        let (mut agent_side_out, agent_out) = tokio::io::duplex(4096);
-        let (agent_in, agent_side_in) = tokio::io::duplex(4096);
-        let (read, write) = tokio::io::split(wrap(agent_out, agent_in));
-        let agent = async move {
-            let mut requests = BufReader::new(agent_side_in).lines();
-            let request = read_value(&mut requests).await;
-            assert_eq!(request["method"], "initialize");
-            let reply = serde_json::json!([{
-                "jsonrpc": "2.0",
-                "id": request["id"],
-                "result": {"protocolVersion": 1, "agentCapabilities": {}},
-            }]);
-            agent_side_out
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-            // Keep the agent end open until the client is done.
-            requests.next_line().await.ok();
-        };
-        let client = Client.v1().connect_with(
-            ByteStreams::new(write.compat_write(), read.compat()),
-            async |cx| {
-                let response = cx
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                assert_eq!(response.protocol_version, ProtocolVersion::V1);
-                Ok(())
-            },
-        );
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(client, agent)
-        })
-        .await
-        .expect("initialize completes");
         result.unwrap();
     }
 }

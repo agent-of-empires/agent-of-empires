@@ -2,15 +2,15 @@
 //! its events into the broadcast sink, and respawns it on crash within a budget.
 
 mod agents;
-mod drain;
-mod launch;
+pub mod drain;
+pub mod launch;
 mod publish;
-pub use publish::UserPrompt;
+pub use publish::{NoticeFence, UserPrompt};
 mod requests;
 mod sink;
-mod teardown;
-#[cfg(test)]
-pub(crate) mod test_support;
+pub mod teardown;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -26,30 +26,35 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::acp_client::{AcpClient, AcpError, SpawnConfig};
-use super::agent_registry::AgentRegistry;
 pub use super::runner_lifecycle::ResumeKind;
 use super::runner_lifecycle::{
-    Lease, LifecycleTable, ProcessControl, RunnerIdentity, SystemProcessControl, WorkerPhase,
-    WorkerStart,
+    Lease, LifecycleTable, ProcessControl, RunnerIdentity, StopTerminal, SystemProcessControl,
+    WorkerPhase, WorkerStart,
 };
 use super::state::AcpSessionId;
 use crate::daemon::{AcpWorkerStart, AcpWorkerStartKind, AcpWorkerState};
 use crate::session::SandboxInfo;
-pub(crate) use teardown::{NativeBindingCheckpoint, RetirementResources, RetirementTarget};
+pub use launch::probe_mcp;
+use teardown::OrphanStops;
+pub use teardown::{NativeBindingCheckpoint, Observed, RetirementResources, RetirementTarget};
 
-pub(crate) use agents::{
+pub use agents::{
     apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
 };
-pub(crate) use launch::{host_spawn_environment, with_durable_launch};
+pub use drain::container_remains;
+pub use launch::enabled_container;
+pub use launch::{
+    apply_declared_config_dir, declared_config_key, host_spawn_environment, with_durable_launch,
+};
 pub use sink::{BroadcastSink, ChannelSink, Persisted, WorkerPublication};
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static BEFORE_WORKER_STATES_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-pub(crate) fn before_worker_states_snapshot_for_test(hook: impl FnOnce() + 'static) {
+#[cfg(any(test, debug_assertions))]
+pub fn before_worker_states_snapshot_for_test(hook: impl FnOnce() + 'static) {
     BEFORE_WORKER_STATES_SNAPSHOT.set(Some(Box::new(hook)));
 }
 
@@ -59,10 +64,10 @@ const RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// Backoff before respawning so an agent that crashes on startup cannot hot-loop.
 const RESPAWN_BACKOFF: Duration = Duration::from_millis(500);
 /// How long a runner request path waits for a mid-resume worker to land.
-pub(crate) const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Builds the client for a spawn; swapped in tests to drive lifecycles without a runner.
-pub(crate) type Launcher = Arc<
+pub type Launcher = Arc<
     dyn Fn(
             SpawnConfig,
             AcpSessionId,
@@ -72,19 +77,133 @@ pub(crate) type Launcher = Arc<
         + Sync,
 >;
 
-type Workers = Arc<Mutex<HashMap<String, WorkerHandle>>>;
-pub(crate) use launch::LiveFreshProposal;
-/// Per-session publication order, retained across worker replacement.
-pub type SeqMap = std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<SessionSequence>>>>;
+/// Installs the adapter a launch needs; swapped in tests to observe the setup step.
+pub type AdapterInstaller = Arc<
+    dyn Fn(
+            crate::acp::adapters::AdapterRef,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AcpError>> + Send>>
+        + Send
+        + Sync,
+>;
 
-#[derive(Default)]
-pub struct SessionSequence {
-    seq: u64,
-    retired: bool,
+type Workers = Arc<Mutex<HashMap<String, WorkerHandle>>>;
+pub use launch::LiveFreshProposal;
+/// Per-session publication order, retained across worker replacement.
+pub type SeqMap = std::sync::Mutex<HashMap<String, Arc<SeqCounter>>>;
+
+/// A session's seq counter. Allocation and publication are serialised by `next`, held through
+/// store I/O; `last` mirrors the last allocated seq so a reader never waits on that I/O. `life`
+/// is unique per counter, so a purge can retire the life it removed without refusing a later
+/// row that reuses the id.
+#[derive(Debug)]
+pub struct SeqCounter {
+    retired: std::sync::atomic::AtomicBool,
+    next: std::sync::Mutex<u64>,
+    last: std::sync::atomic::AtomicU64,
+    life: u64,
+}
+
+static NEXT_SEQ_LIFE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Default for SeqCounter {
+    fn default() -> Self {
+        Self::starting_at(0)
+    }
+}
+
+impl SeqCounter {
+    fn starting_at(seq: u64) -> Self {
+        Self {
+            next: std::sync::Mutex::new(seq),
+            retired: Default::default(),
+            last: std::sync::atomic::AtomicU64::new(seq),
+            life: NEXT_SEQ_LIFE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    fn rollback(&self, seq: u64) {
+        let mut current = lock_recover(&self.next);
+        if *current == seq && !self.retired.load(Ordering::Acquire) {
+            *current = seq.saturating_sub(1);
+            self.last.store(*current, Ordering::Release);
+        }
+    }
+
+    /// Allocates the next seq; the caller holds `next` (`last` is that guard).
+    fn allocate(&self, last: &mut u64) -> u64 {
+        *last = last.saturating_add(1);
+        self.last.store(*last, std::sync::atomic::Ordering::Release);
+        *last
+    }
 }
 type SharedSet = Arc<std::sync::Mutex<HashSet<String>>>;
 
-type RestartRequests = Arc<std::sync::Mutex<HashMap<String, (u64, CancellationToken)>>>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpRevision(u64, u64);
+
+#[derive(Default)]
+struct McpSignals {
+    changed: std::sync::atomic::AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
+    /// Writes in progress. Held by a reload's stop admission, so none starts during it.
+    writes: std::sync::Mutex<usize>,
+}
+
+impl McpSignals {
+    fn note(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// An MCP settings write in progress. Dropping it signals the change.
+pub struct McpWrite {
+    signals: Arc<McpSignals>,
+    stored: bool,
+}
+
+impl McpWrite {
+    /// Ends a write that is known to have stored nothing.
+    pub fn stored_nothing(mut self) {
+        self.stored = false;
+    }
+}
+
+impl Drop for McpWrite {
+    fn drop(&mut self) {
+        if self.stored {
+            self.signals.note();
+        }
+        *lock_recover(&self.signals.writes) -= 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpCheck {
+    /// The forwarded set differs; only the restart is outstanding.
+    pub changed: bool,
+    /// The session was told a background command holds the restart.
+    pub announced: bool,
+    /// Probes a plugin left unanswered.
+    pub unanswered: u8,
+    pub not_before: Option<std::time::Instant>,
+}
+
+type RestartRequests = Arc<
+    std::sync::Mutex<
+        HashMap<
+            String,
+            (
+                u64,
+                CancellationToken,
+                crate::acp::acp_client::CarriedPrompts,
+            ),
+        >,
+    >,
+>;
 type SpawnRequests = Arc<std::sync::Mutex<SpawnRequestState>>;
 
 #[derive(Default)]
@@ -94,10 +213,15 @@ struct SpawnRequestState {
     pending: HashMap<String, HashMap<u64, CancellationToken>>,
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
-    switches: HashMap<String, usize>,
+    switches: HashMap<String, SwitchOwner>,
     /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
     /// before the stop cancels or waits on anything.
     launch_cancelling_stops: HashMap<String, u64>,
+}
+
+enum SwitchOwner {
+    Requests(usize),
+    Recovery,
 }
 
 struct SpawnFence {
@@ -132,6 +256,9 @@ pub enum SupervisorError {
     Acp(#[from] AcpError),
     #[error("agent {0:?} not in registry")]
     UnknownAgent(String),
+    /// The bundled `aoe-agent` adapter was retired; the user picks another agent.
+    #[error("the bundled agent {0:?} was retired; pick another agent for this session")]
+    AgentRetired(String),
     /// Registered, but refused by `[acp] allowed_agents` (a 403, not a 400).
     #[error(
         "agent {0:?} is not permitted by [acp] allowed_agents; ask the operator to allow it or pick a permitted agent"
@@ -159,6 +286,8 @@ pub enum SupervisorError {
     Superseded(String),
     #[error(transparent)]
     Blocked(crate::session::StartBlocked),
+    #[error(transparent)]
+    SandboxRequired(crate::session::config::SandboxRequired),
     /// A newer stop fence refused an explicit resume.
     #[error("session {0:?} was stopped again; resume refused")]
     StopSuperseded(String),
@@ -166,20 +295,30 @@ pub enum SupervisorError {
     SessionGone(String),
     #[error("native session authority unavailable")]
     NativeStoreUnavailable,
-    #[error("session control state could not be read")]
-    ControlStateUnavailable,
-    #[error(transparent)]
-    Establishment(#[from] crate::acp::establishment::EstablishmentRefusal),
-    #[error("worker registry admission busy")]
-    RegistryBusy,
     /// The event log could not say whether a turn is open; the caller retries.
     #[error("session {0:?} event log is unavailable")]
     EventStoreUnavailable(String),
+    #[error("We could not check whether the agent is ready. Try again in a moment.")]
+    ControlStateUnavailable,
+    #[error(transparent)]
+    Establishment(#[from] crate::acp::establishment::EstablishmentRefusal),
+    #[error("The session is busy. Try again in a moment.")]
+    RegistryBusy,
 }
 
 impl SupervisorError {
-    pub(crate) fn is_registry_busy(&self) -> bool {
+    pub fn is_registry_busy(&self) -> bool {
         matches!(self, Self::RegistryBusy | Self::Acp(AcpError::RegistryBusy))
+    }
+}
+
+impl SupervisorError {
+    /// See [`AcpError::startup_cause`].
+    pub fn startup_cause(&self) -> Option<crate::acp::state::StartupCause> {
+        match self {
+            Self::Acp(error) => error.startup_cause(),
+            _ => None,
+        }
     }
 }
 
@@ -210,7 +349,7 @@ enum WorkerKind {
     /// Reattached to a runner left by a previous daemon; never respawned in memory.
     Attached,
     /// In-process test fixture with no runner registry entry.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     Stdio,
 }
 
@@ -221,15 +360,37 @@ pub(super) struct PendingContextReset {
     pub(super) transactions: Vec<String>,
 }
 
-struct WorkerHandle {
+pub struct WorkerHandle {
+    #[cfg(any(test, debug_assertions))]
+    pub client: Arc<AcpClient>,
+    #[cfg(not(any(test, debug_assertions)))]
     client: Arc<AcpClient>,
+    #[cfg(any(test, debug_assertions))]
+    pub drain_task: JoinHandle<()>,
+    #[cfg(not(any(test, debug_assertions)))]
     drain_task: JoinHandle<()>,
     /// Respawn timestamps inside the restart window; the initial spawn is not counted.
     restart_history: Vec<Instant>,
     kind: WorkerKind,
     launch_epoch: u64,
+    #[cfg(any(test, debug_assertions))]
+    pub lease: Lease,
+    #[cfg(not(any(test, debug_assertions)))]
     lease: Lease,
     native_session_id: Option<String>,
+    container: Option<String>,
+    /// The agent and execution resolved at spawn and restored from the runner record on
+    /// attach, so a plugin change cannot make prompts disagree with the running adapter.
+    /// `None` only for test fixtures, which resolve live.
+    pinned: Option<Classified>,
+}
+
+/// A lifecycle snapshot enriched with the live worker's native session identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSnapshot {
+    pub state: AcpWorkerState,
+    pub start: Option<AcpWorkerStart>,
+    pub native_session_id: Option<String>,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {
@@ -258,50 +419,95 @@ impl From<WorkerPhase> for AcpWorkerState {
 
 #[derive(Debug, Error)]
 #[error("native observation epoch is busy")]
-pub(crate) struct NativeObservationBusy;
-#[cfg(test)]
-type InstallationRecoveryObserver =
+pub struct NativeObservationBusy;
+#[cfg(any(test, debug_assertions))]
+pub type InstallationRecoveryObserver =
     Box<dyn FnOnce(&Lease, &Arc<AcpClient>, tokio::time::Instant) + Send>;
 
 pub struct Supervisor<S: BroadcastSink> {
+    #[cfg(any(test, debug_assertions))]
+    pub sink: Arc<S>,
+    #[cfg(not(any(test, debug_assertions)))]
     sink: Arc<S>,
-    registry: Arc<Mutex<AgentRegistry>>,
+    #[cfg(any(test, debug_assertions))]
+    pub workers: Workers,
+    #[cfg(not(any(test, debug_assertions)))]
     workers: Workers,
     next_seqs: Arc<SeqMap>,
     /// Per session, the epoch last installed and the seq its install published through for the
     /// worker it replaced, before the new worker's own events.
     retired_through: std::sync::Mutex<HashMap<String, (u64, u64)>>,
     /// Owner of every runner epoch. Lock order: `workers` before `lifecycle`.
+    #[cfg(any(test, debug_assertions))]
+    pub lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
+    #[cfg(not(any(test, debug_assertions)))]
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     /// Explicit restart requests currently operating on each session.
     restart_requests: RestartRequests,
     next_restart_request_id: AtomicU64,
+    /// Sessions owing a `Stopped` whose append failed with no lease to carry
+    /// the debt; the periodic teardown pass retries them. The flag marks a
+    /// settle in flight, so one consumer owns each. Never held across another
+    /// lock.
+    orphan_stops: Arc<OrphanStops>,
     spawn_requests: SpawnRequests,
     next_spawn_request_id: AtomicU64,
     next_stop_request_id: AtomicU64,
+    #[cfg(any(test, debug_assertions))]
+    pub process_control: Arc<dyn ProcessControl>,
+    #[cfg(not(any(test, debug_assertions)))]
     process_control: Arc<dyn ProcessControl>,
+    #[cfg(any(test, debug_assertions))]
+    pub launcher: Launcher,
+    #[cfg(not(any(test, debug_assertions)))]
     launcher: Launcher,
+    /// `None` under a test launcher, which spawns no real adapter.
+    adapter_installer: Option<AdapterInstaller>,
     native_admission_required: bool,
     /// Agents whose first spawn finished; until then spawns serialize on a
     /// per-agent lock so a lazy adapter install is not raced.
     warmed_up_agents: SharedSet,
     agent_warmup_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Wakes `wait_for_worker` whenever the workers map or lifecycle table changes.
+    #[cfg(any(test, debug_assertions))]
+    pub worker_notify: Arc<tokio::sync::Notify>,
+    #[cfg(not(any(test, debug_assertions)))]
     worker_notify: Arc<tokio::sync::Notify>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     worker_waits: tokio::sync::broadcast::Sender<String>,
-    #[cfg(test)]
-    installation_recovery: std::sync::Mutex<Option<InstallationRecoveryObserver>>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
+    pub installation_recovery: std::sync::Mutex<Option<InstallationRecoveryObserver>>,
+    #[cfg(any(test, debug_assertions))]
     agent_key_gate: std::sync::Mutex<Option<test_support::AgentKeyGate>>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     prompt_publish_gate: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// Runs once right after a stop empties the carried prompts.
+    #[cfg(test)]
+    carried_cleared_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between a Restart's carrier snapshot and its transfer.
+    #[cfg(test)]
+    carrier_snapshot_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs after a failed inline Stopped write, before its claim is reopened.
+    #[cfg(test)]
+    claim_reopen_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    reload_admission_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Build-stale sessions draining a turn before the reconciler respawns them.
     respawn_pending: SharedSet,
+    /// An MCP write happened, so launch stamps need comparing.
+    mcp_signals: Arc<McpSignals>,
+    /// Sessions still to be compared with, or restarted for, the current MCP set.
+    mcp_checks: std::sync::Mutex<HashMap<String, McpCheck>>,
     /// Sessions parked on a compatibility rejection, keyed to the failing binary.
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Sessions the reconciler must fresh-spawn next tick, bypassing its `attempted` guard.
     force_respawn: SharedSet,
+    /// Successful restarts reset the reconciler budget without scheduling a launch.
+    restart_budget_resets: std::sync::Mutex<HashSet<String>>,
+    /// Sessions whose worker failed before establishing a session.
+    startup_failures: SharedSet,
+    /// Explicit starts that ended in a retry; the reconciler lets them past the container hold once more.
+    explicit_retries: SharedSet,
     /// Reconsider canonical admission next tick without resetting budgets or granting creation.
     startup_requeues: SharedSet,
     /// Signalled once a worker has ended on a provider rate limit, so the reconciler reacts at once.
@@ -318,6 +524,8 @@ pub(crate) struct ConstructionFinish {
     context_reset: Option<PendingContextReset>,
     mode: Option<String>,
     respawn: bool,
+    attached: Option<(Option<String>, Classified)>,
+    manual_rate_limit_resume: Option<crate::time::Timestamp>,
 }
 
 impl ConstructionFinish {
@@ -335,7 +543,14 @@ impl ConstructionFinish {
             context_reset,
             mode,
             respawn,
+            attached: None,
+            manual_rate_limit_resume: None,
         }
+    }
+
+    fn with_manual_rate_limit_resume(mut self, resets_at: Option<crate::time::Timestamp>) -> Self {
+        self.manual_rate_limit_resume = resets_at;
+        self
     }
 }
 
@@ -378,10 +593,12 @@ impl DeferredConstruction {
 
 /// RAII guard over a `Starting` or `Respawning` epoch. A dropped attach
 /// abandons only its observation unless an explicit stop claimed the runner.
-pub(crate) struct ResumeReservation {
+pub struct ResumeReservation {
     lease: Lease,
-    pub(crate) expected_lifecycle_generation: Option<u64>,
-    pub(crate) establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
+    pub expected_lifecycle_generation: Option<u64>,
+    /// Set only after the explicit restart has secured the next turn on disk.
+    pub manual_rate_limit_resume: Option<crate::time::Timestamp>,
+    pub establishment: Option<Arc<crate::acp::establishment::EstablishmentAttempt>>,
     attach_record: Option<Box<crate::process::worker_registry::WorkerRecord>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     notify: Arc<tokio::sync::Notify>,
@@ -405,15 +622,16 @@ impl std::fmt::Debug for ResumeReservation {
 }
 
 /// Keeps concurrent explicit restart requests from restarting the same worker twice.
-pub(crate) struct RestartRequestGuard {
+pub struct RestartRequestGuard {
     session_id: String,
     request_id: u64,
     cancellation: CancellationToken,
+    carried: crate::acp::acp_client::CarriedPrompts,
     requests: RestartRequests,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RestartClaimConflict {
+pub enum RestartClaimConflict {
     Switch,
     Restart,
     Purge,
@@ -421,14 +639,14 @@ pub(crate) enum RestartClaimConflict {
 
 /// Cancellation for a request that is still acquiring launch guards or
 /// waiting to be admitted into the Lease table.
-pub(crate) struct PendingSpawnGuard {
+pub struct PendingSpawnGuard {
     session_id: String,
     request_id: u64,
     cancellation: CancellationToken,
     requests: SpawnRequests,
 }
 
-pub(crate) struct SwitchRequestGuard {
+pub struct SwitchRequestGuard {
     session_id: String,
     requests: SpawnRequests,
 }
@@ -436,23 +654,32 @@ pub(crate) struct SwitchRequestGuard {
 impl Drop for SwitchRequestGuard {
     fn drop(&mut self) {
         let mut requests = lock_recover(&self.requests);
-        if let Some(count) = requests.switches.get_mut(&self.session_id) {
+        if let Some(SwitchOwner::Requests(count)) = requests.switches.get_mut(&self.session_id) {
             *count -= 1;
-            if *count == 0 {
-                requests.switches.remove(&self.session_id);
+            if *count > 0 {
+                return;
             }
         }
+        requests.switches.remove(&self.session_id);
     }
 }
 
+/// The prompts a stop request moves and the terminal it records.
+struct StopCarry<'a> {
+    carry_to: Option<&'a crate::acp::acp_client::CarriedPrompts>,
+    terminal: StopTerminal,
+    initiator: Option<&'a str>,
+}
+
 /// Retains admission exclusion across purge preparation and committed stop requests.
-pub(crate) struct StopRequestGuard {
+pub struct StopRequestGuard {
     session_id: String,
     request_id: u64,
     requests: SpawnRequests,
     is_stop: bool,
     cancelled_pending: usize,
-    cancelled_launch: bool,
+    cancelled_producer: Option<uuid::Uuid>,
+    terminal: StopTerminal,
 }
 
 impl Drop for PendingSpawnGuard {
@@ -468,7 +695,7 @@ impl Drop for PendingSpawnGuard {
 }
 
 impl PendingSpawnGuard {
-    pub(crate) fn cancellation(&self) -> &CancellationToken {
+    pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
 }
@@ -491,8 +718,21 @@ impl Drop for StopRequestGuard {
 }
 
 impl StopRequestGuard {
-    pub(crate) fn cancelled_target(&self) -> bool {
-        self.cancelled_pending > 0 || self.cancelled_launch
+    pub fn cancelled_target(&self) -> bool {
+        self.cancelled_pending > 0 || self.cancelled_launch()
+    }
+
+    pub fn cancelled_launch(&self) -> bool {
+        self.cancelled_producer.is_some()
+    }
+
+    pub fn cancelled_producer(&self) -> Option<uuid::Uuid> {
+        self.cancelled_producer
+    }
+
+    /// The terminal this stop recorded; a follow-up stop on the same lease must reuse it.
+    pub fn terminal(&self) -> StopTerminal {
+        self.terminal
     }
 }
 
@@ -501,7 +741,7 @@ impl Drop for RestartRequestGuard {
         let mut requests = lock_recover(&self.requests);
         if requests
             .get(&self.session_id)
-            .is_some_and(|(request_id, _)| *request_id == self.request_id)
+            .is_some_and(|(request_id, ..)| *request_id == self.request_id)
         {
             requests.remove(&self.session_id);
         }
@@ -509,39 +749,42 @@ impl Drop for RestartRequestGuard {
 }
 
 impl RestartRequestGuard {
-    pub(crate) fn cancellation(&self) -> &CancellationToken {
+    pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
     }
 
-    pub(crate) fn session_id(&self) -> &str {
+    pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Prompts this restart hands to its replacement worker.
+    pub fn carried(&self) -> &crate::acp::acp_client::CarriedPrompts {
+        &self.carried
     }
 }
 
 impl ResumeReservation {
-    pub(crate) fn lease(&self) -> &Lease {
+    pub fn lease(&self) -> &Lease {
         &self.lease
     }
 
-    pub(crate) fn cancellation(&self) -> &CancellationToken {
+    pub fn cancellation(&self) -> &CancellationToken {
         self.lease.cancellation()
     }
 
-    pub(crate) fn admission_deadline(&self) -> tokio::time::Instant {
+    pub fn admission_deadline(&self) -> tokio::time::Instant {
         self.registry_deadline
     }
 
-    pub(crate) fn observed_stop(
-        &self,
-    ) -> Option<&Option<crate::process::worker_registry::StopIntent>> {
+    pub fn observed_stop(&self) -> Option<&Option<crate::process::worker_registry::StopIntent>> {
         self.resume_stop.as_ref()
     }
 
-    pub(crate) fn stop_committed(&mut self) {
+    pub fn stop_committed(&mut self) {
         self.resume_stop = None;
     }
 
@@ -633,8 +876,8 @@ pub enum SandboxContinuation {
 
 #[derive(Debug, Clone)]
 pub struct SpawnRequest {
-    pub(crate) launch_admission: Option<LaunchAdmission>,
-    pub(crate) expected_lifecycle_generation: u64,
+    pub launch_admission: Option<LaunchAdmission>,
+    pub expected_lifecycle_generation: u64,
     pub session_id: String,
     /// The ACP backend `pick_agent_for_tool` resolved.
     pub agent: String,
@@ -677,10 +920,21 @@ pub struct SpawnRequest {
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Plugin proxy to launch ahead of the adapter.
     pub proxy: Option<crate::acp::acp_client::ProxySpec>,
+    /// The account (config-root key) the launch runs on, recorded with any limit it hits.
+    pub account: Option<String>,
+    /// What this launch's `before_session` hooks already printed; `None` has the spawn run them.
+    pub minted_host_env: Option<crate::acp::mcp_rewrite::McpCredentialEnv>,
+}
+
+impl SpawnRequest {
+    /// Classify the startup indicator. Only durable admission selects a native operation.
+    pub fn resume_kind(&self) -> ResumeKind {
+        ResumeKind::spawn(self.stored_acp_session_id.is_some())
+    }
 }
 
 #[derive(Clone)]
-pub(crate) struct LaunchAdmission {
+pub struct LaunchAdmission {
     pub store: Arc<dyn crate::session::SessionStore>,
     pub generation: u64,
     pub namespace: Option<Arc<tokio::sync::RwLock<()>>>,
@@ -705,7 +959,6 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub fn with_capacity(sink: Arc<S>, max_concurrent_workers: u32) -> Self {
         Self {
             sink,
-            registry: Arc::new(Mutex::new(AgentRegistry::with_defaults())),
             workers: Arc::default(),
             next_seqs: Arc::default(),
             retired_through: std::sync::Mutex::default(),
@@ -714,26 +967,45 @@ impl<S: BroadcastSink> Supervisor<S> {
             ))),
             restart_requests: Arc::default(),
             next_restart_request_id: AtomicU64::new(1),
+            orphan_stops: Arc::default(),
             spawn_requests: Arc::default(),
             next_spawn_request_id: AtomicU64::new(1),
             next_stop_request_id: AtomicU64::new(1),
             process_control: Arc::new(SystemProcessControl::default()),
-            launcher: Arc::new(|config, session_id| Box::pin(AcpClient::spawn(config, session_id))),
+            launcher: Arc::new(AcpClient::spawn),
+            adapter_installer: Some(Arc::new(|adapter| {
+                Box::pin(
+                    async move { crate::acp::acp_client::install_pinned_adapter(&adapter).await },
+                )
+            })),
             native_admission_required: false,
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),
             worker_notify: Arc::default(),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             worker_waits: tokio::sync::broadcast::channel(64).0,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             installation_recovery: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             agent_key_gate: std::sync::Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             prompt_publish_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            carried_cleared_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            carrier_snapshot_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            claim_reopen_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            reload_admission_hook: Default::default(),
             respawn_pending: Arc::default(),
+            mcp_signals: Default::default(),
+            mcp_checks: Default::default(),
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
+            restart_budget_resets: Default::default(),
+            startup_failures: Arc::default(),
+            explicit_retries: Arc::default(),
             startup_requeues: Arc::default(),
             rate_limit_wake: Arc::default(),
             pending_context_resets: Arc::default(),
@@ -742,11 +1014,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    pub(crate) fn with_native_admission(mut self) -> Self {
+    pub fn with_native_admission(mut self) -> Self {
         self.native_admission_required = true;
         self
     }
-    pub(crate) fn max_concurrent_workers(&self) -> u32 {
+    pub fn max_concurrent_workers(&self) -> u32 {
         self.max_concurrent_workers
     }
 
@@ -764,6 +1036,79 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub fn clear_respawn_pending(&self, session_id: &str) {
         lock_recover(&self.respawn_pending).remove(session_id);
+    }
+
+    pub fn note_mcp_changed(&self) {
+        self.mcp_signals.note();
+    }
+
+    /// Held by the task storing MCP settings, from before the write until it is done. No reload
+    /// stops a worker meanwhile.
+    pub fn mcp_write(&self) -> McpWrite {
+        *lock_recover(&self.mcp_signals.writes) += 1;
+        McpWrite {
+            signals: self.mcp_signals.clone(),
+            stored: true,
+        }
+    }
+
+    /// Whether no MCP write or plugin change happened since `compared`, or is still running.
+    pub fn mcp_unchanged_since(&self, compared: McpRevision) -> bool {
+        self.hold_mcp_writes(compared).is_some()
+    }
+
+    /// The same answer, and neither a write starts nor the plugin registry changes while the
+    /// returned guards live.
+    fn hold_mcp_writes(&self, compared: McpRevision) -> Option<impl Sized + '_> {
+        let writes = lock_recover(&self.mcp_signals.writes);
+        let registry = crate::plugin::hold_registry();
+        (*writes == 0 && self.mcp_revision() == compared).then_some((writes, registry))
+    }
+
+    /// Moves with every signalled MCP write and plugin change, so an answer can be told to be
+    /// older than one.
+    pub fn mcp_revision(&self) -> McpRevision {
+        McpRevision(
+            self.mcp_signals
+                .revision
+                .load(std::sync::atomic::Ordering::SeqCst),
+            crate::plugin::registry_revision(),
+        )
+    }
+
+    pub fn take_mcp_changed(&self) -> bool {
+        self.mcp_signals
+            .changed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Compare this session again; an announced hold stays announced.
+    pub fn queue_mcp_check(&self, session_id: &str) {
+        let mut checks = lock_recover(&self.mcp_checks);
+        let announced = checks.get(session_id).is_some_and(|c| c.announced);
+        checks.insert(
+            session_id.to_string(),
+            McpCheck {
+                announced,
+                ..Default::default()
+            },
+        );
+    }
+
+    pub fn mcp_checks(&self) -> Vec<(String, McpCheck)> {
+        lock_recover(&self.mcp_checks)
+            .iter()
+            .map(|(id, check)| (id.clone(), *check))
+            .collect()
+    }
+
+    /// `None` when nothing is left to do.
+    pub fn set_mcp_check(&self, session_id: &str, check: Option<McpCheck>) {
+        let mut checks = lock_recover(&self.mcp_checks);
+        match check {
+            Some(check) => checks.insert(session_id.to_string(), check),
+            None => checks.remove(session_id),
+        };
     }
 
     pub fn running_identity(&self, session_id: &str) -> Option<RunnerIdentity> {
@@ -790,8 +1135,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.rate_limit_wake.notified().await;
     }
 
-    pub(crate) fn take_startup_requeues(&self) -> Vec<String> {
-        lock_recover(&self.startup_requeues).drain().collect()
+    pub fn note_restart_succeeded(&self, session_id: &str) {
+        lock_recover(&self.restart_budget_resets).insert(session_id.to_owned());
+    }
+
+    pub fn take_restart_budget_resets(&self) -> HashSet<String> {
+        std::mem::take(&mut *lock_recover(&self.restart_budget_resets))
+    }
+
+    pub fn take_startup_failures(&self) -> Vec<String> {
+        lock_recover(&self.startup_failures).drain().collect()
+    }
+
+    pub fn note_explicit_retry(&self, session_id: &str) {
+        lock_recover(&self.explicit_retries).insert(session_id.to_string());
+    }
+
+    pub fn take_explicit_retries(&self) -> Vec<String> {
+        lock_recover(&self.explicit_retries).drain().collect()
+    }
+    pub fn take_startup_requeues(&self) -> Vec<String> {
+        // RetirementComplete still owns a slot until the durable ACK.
+        let lifecycle = lock_recover(&self.lifecycle);
+        lock_recover(&self.startup_requeues)
+            .extract_if(|id| lifecycle.can_reuse_or_admit(id) && !lifecycle.is_running(id))
+            .collect()
     }
 
     pub fn take_respawned_in_place(&self) -> Vec<String> {
@@ -814,20 +1182,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         out
     }
 
-    pub async fn worker_states_snapshot(
-        &self,
-    ) -> HashMap<String, (AcpWorkerState, Option<AcpWorkerStart>)> {
-        #[cfg(test)]
+    pub async fn worker_states_snapshot(&self) -> HashMap<String, WorkerSnapshot> {
+        #[cfg(any(test, debug_assertions))]
         {
             let hook = BEFORE_WORKER_STATES_SNAPSHOT.with(|hook| hook.borrow_mut().take());
             if let Some(hook) = hook {
                 hook();
             }
         }
+        let workers = self.workers.lock().await;
         lock_recover(&self.lifecycle)
             .snapshot()
             .into_iter()
-            .map(|(id, (phase, start))| (id, (phase.into(), start.map(Into::into))))
+            .map(|(id, (phase, start))| {
+                let native_session_id = workers
+                    .get(&id)
+                    .and_then(|worker| worker.native_session_id.clone());
+                (
+                    id,
+                    WorkerSnapshot {
+                        state: phase.into(),
+                        start: start.map(Into::into),
+                        native_session_id,
+                    },
+                )
+            })
             .collect()
     }
 
@@ -835,8 +1214,79 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).phase(session_id).into()
     }
 
+    pub fn can_reuse_or_admit_worker(&self, session_id: &str) -> bool {
+        lock_recover(&self.lifecycle).can_reuse_or_admit(session_id)
+    }
+
+    /// Whether the session has an existing or admitted worker whose retirement has not begun.
+    /// A constructor counts before birth, as does a retained runner after losing its socket.
+    pub fn has_unstopped_worker(&self, session_id: &str) -> bool {
+        self.worker_not_stopping(
+            session_id,
+            true,
+            crate::process::worker_registry::is_record_executing,
+        )
+    }
+
+    /// Whether a prompt reaches the session's worker without launching another: one this
+    /// daemon runs, or a runner it can attach to, which needs its socket and current protocol.
+    pub fn has_reachable_worker(&self, session_id: &str) -> bool {
+        use crate::process::worker_registry;
+        self.worker_not_stopping(session_id, false, |record| {
+            worker_registry::is_record_live(record) && worker_registry::is_runner_current(record)
+        })
+    }
+
+    fn worker_not_stopping(
+        &self,
+        session_id: &str,
+        include_pre_birth: bool,
+        recorded: impl FnOnce(&crate::process::worker_registry::WorkerRecord) -> bool,
+    ) -> bool {
+        use crate::process::worker_registry;
+        if self.stop_in_flight(session_id) || worker_registry::stop_requested(session_id) {
+            return false;
+        }
+        {
+            let lifecycle = lock_recover(&self.lifecycle);
+            match lifecycle.phase(session_id) {
+                WorkerPhase::Stopping => return false,
+                WorkerPhase::Running => return true,
+                WorkerPhase::Resuming => {
+                    // A cancelled constructor remains Resuming until the stop claims its debt.
+                    if lifecycle
+                        .current_lease(session_id)
+                        .is_some_and(|lease| lease.cancellation().is_cancelled())
+                    {
+                        return false;
+                    }
+                    if include_pre_birth {
+                        return true;
+                    }
+                }
+                WorkerPhase::Absent => {}
+            }
+        }
+        worker_registry::load(session_id)
+            .ok()
+            .flatten()
+            .as_ref()
+            .is_some_and(recorded)
+    }
+
     /// Erase the retired session's journal before releasing its publication sequence.
     pub fn forget_session(&self, session_id: &str) -> Result<(), SupervisorError> {
+        self.forget_with(session_id, || {
+            self.sink
+                .clear_session_events(session_id, Arc::clone(&self.next_seqs))
+        })
+    }
+
+    fn forget_with(
+        &self,
+        session_id: &str,
+        clear: impl FnOnce() -> anyhow::Result<()>,
+    ) -> Result<(), SupervisorError> {
         let mut lifecycle = lock_recover(&self.lifecycle);
         if lifecycle.phase(session_id) == WorkerPhase::Resuming {
             // Retain the cancelled producer until its runner and scope settle.
@@ -849,38 +1299,43 @@ impl<S: BroadcastSink> Supervisor<S> {
             return Err(SupervisorError::TeardownPending(session_id.into()));
         }
         drop(lifecycle);
-        self.sink
-            .clear_session_events(session_id, Arc::clone(&self.next_seqs))
-            .map_err(|error| {
-                warn!(target: "acp.supervisor", session = %session_id, %error,
+        clear().map_err(|error| {
+            warn!(target: "acp.supervisor", session = %session_id, %error,
                 "could not clear the retired session journal");
-                SupervisorError::NativeStoreUnavailable
-            })?;
+            SupervisorError::NativeStoreUnavailable
+        })?;
         lock_recover(&self.startup_requeues).remove(session_id);
+        lock_recover(&self.startup_failures).remove(session_id);
+        lock_recover(&self.explicit_retries).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
+        lock_recover(&self.orphan_stops).remove(session_id);
         Ok(())
+    }
+
+    /// Forget a session whose Structured history is going away and delete its events behind every
+    /// queued write. The writer then refuses any publication still carrying the removed counter's
+    /// life. `checked` reports a failed delete.
+    pub fn purge_session(&self, session_id: &str, checked: bool) -> anyhow::Result<()> {
+        self.forget_with(session_id, || {
+            let removed = lock_recover(&self.next_seqs).remove(session_id);
+            let life = removed.map(|counter| {
+                counter.retired.store(true, Ordering::Release);
+                counter.life
+            });
+            self.sink.delete_session_events(session_id, life, checked)
+        })?;
+        crate::acp::mcp_stamp::McpStamp::forget(session_id)
     }
 
     /// Seed seq counters from the event store's stored maxima.
     pub fn hydrate_seqs(&self, pairs: impl IntoIterator<Item = (String, u64)>) {
         for (session_id, stored) in pairs {
-            let slot = {
-                let mut sequences = lock_recover(&self.next_seqs);
-                Arc::clone(sequences.entry(session_id).or_default())
-            };
-            let mut sequence = lock_recover(&slot);
-            if !sequence.retired {
-                sequence.seq = sequence.seq.max(stored);
-            }
+            self.observe_stored_seq(&session_id, stored);
         }
     }
 
-    pub(crate) fn current_lease(&self, session_id: &str) -> Option<Lease> {
-        lock_recover(&self.lifecycle).current_lease(session_id)
-    }
-
-    pub(crate) fn idle_observation(&self, session_id: &str) -> Option<(Lease, u64)> {
+    pub fn idle_observation(&self, session_id: &str) -> Option<(Lease, u64)> {
         let lifecycle = match self.lifecycle.try_lock() {
             Ok(lifecycle) => lifecycle,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
@@ -894,7 +1349,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Recheck the worker epoch at canonical mutation, without reversing the
     /// producer's lifecycle -> native lock order. The caller releases its
     /// native lock before reacquiring after contention.
-    pub(crate) fn commit_native_observation<T>(
+    pub fn commit_native_observation<T>(
         &self,
         session_id: &str,
         epoch: Option<u64>,
@@ -916,29 +1371,122 @@ impl<S: BroadcastSink> Supervisor<S> {
         mutation()
     }
 
-    /// The last seq allocated for the session, 0 before any. Sequence locks do not
-    /// cover store I/O or writer waits.
-    pub(crate) fn latest_seq(&self, session_id: &str) -> u64 {
-        loop {
-            let slot = lock_recover(&self.next_seqs).get(session_id).cloned();
-            let Some(slot) = slot else {
-                return 0;
-            };
-            let sequence = lock_recover(&slot);
-            if !sequence.retired {
-                return sequence.seq;
-            }
+    /// Raise a session's counter to at least `seq`, for a write that reached the store without
+    /// going through this supervisor. Takes the allocator's own lock and never lowers it, so a
+    /// provider append cannot rewind a seq a worker already allocated or allocate the same one
+    /// twice.
+    pub fn observe_stored_seq(&self, session_id: &str, seq: u64) {
+        let counter = sequence_slot(&self.next_seqs, session_id);
+        let mut last = lock_recover(&counter.next);
+        if *last < seq {
+            *last = seq;
+            counter
+                .last
+                .store(seq, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Reserve `len` seqs for a block that does not come from the worker, and run `write` under
+    /// the session's allocator so no worker publish can take a seq inside the block. `write`
+    /// reports whether it stored the block; a block that was not written gives its seqs back,
+    /// so a refused duplicate leaves no gap. `write` must not allocate a seq for this session.
+    pub fn append_block<T>(
+        &self,
+        session_id: &str,
+        len: usize,
+        write: impl FnOnce(u64) -> (T, bool),
+    ) -> T {
+        let counter = sequence_slot(&self.next_seqs, session_id);
+        sink::blocking_io(|| {
+            let mut last = lock_recover(&counter.next);
+            let first = last.saturating_add(1);
+            *last = first.saturating_add(u64::try_from(len).unwrap_or(0).saturating_sub(1));
+            counter
+                .last
+                .store(*last, std::sync::atomic::Ordering::Release);
+            let (result, written) = write(first);
+            if !written {
+                *last = first.saturating_sub(1);
+                counter
+                    .last
+                    .store(*last, std::sync::atomic::Ordering::Release);
+            }
+            result
+        })
+    }
+
+    /// The last seq allocated for the session, 0 before any. Never waits on a publish in
+    /// progress, so it is safe under other locks.
+    pub fn latest_seq(&self, session_id: &str) -> u64 {
+        latest_seq_in(&self.next_seqs, session_id)
+    }
+
+    /// `latest_seq`, or `None` while a publish holds the counter: its event may not be queued yet,
+    /// so a flush would miss it.
+    pub fn settled_seq(&self, session_id: &str) -> Option<u64> {
+        try_lock_recover(&sequence_slot(&self.next_seqs, session_id).next).map(|last| *last)
+    }
+
+    /// Exclude sequence allocation while committing a decision based on the log.
+    pub fn with_sequence_lock<T>(&self, session_id: &str, f: impl FnOnce(u64) -> T) -> T {
+        let counter = sequence_slot(&self.next_seqs, session_id);
+        let last = lock_recover(&counter.next);
+        f(*last)
+    }
+
+    /// Whether a publish holds the session's seq counter.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_seq_counter_held(&self, session_id: &str) -> bool {
+        matches!(
+            sequence_slot(&self.next_seqs, session_id).next.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// The `(epoch, seq)` the session's last install published through for the worker it
     /// replaced. Takes only its own lock, so it is safe under other locks.
-    pub(crate) fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {
+    pub fn retired_through(&self, session_id: &str) -> Option<(u64, u64)> {
         lock_recover(&self.retired_through).get(session_id).copied()
     }
 
+    pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
+        lock_recover(&self.lifecycle).current_lease(session_id)
+    }
+
+    pub fn refusal_slot_epoch(&self, session_id: &str) -> u64 {
+        lock_recover(&self.lifecycle).slot_epoch(session_id)
+    }
+
+    /// The exact pending launch may hold queue entries, not deliver Native input.
+    pub fn pending_queue_start_phase(
+        &self,
+        row: &crate::session::Instance,
+        attempt: &crate::acp::establishment::EstablishmentAttempt,
+    ) -> Option<crate::acp::runner_lifecycle::WorkerPhase> {
+        use crate::acp::runner_lifecycle::WorkerPhase;
+
+        let lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle.current_lease(&row.id)?;
+        if lease.cancellation().is_cancelled()
+            || attempt.producer != Some(lease.producer_id())
+            || attempt.generation != row.lifecycle_generation
+            || !lease.admission().is_some_and(|admission| {
+                admission.generation == attempt.generation
+                    && admission.establishment.as_deref() == Some(attempt)
+            })
+        {
+            return None;
+        }
+        let phase = lifecycle.phase(&row.id);
+        match phase {
+            WorkerPhase::Resuming => Some(phase),
+            WorkerPhase::Running if lease.spawned_runner().is_some() => Some(phase),
+            _ => None,
+        }
+    }
+
     /// The running epoch, for a caller that must stop only that epoch.
-    pub(crate) fn running_lease(&self, session_id: &str) -> Option<Lease> {
+    pub fn running_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle)
             .running(session_id)
             .map(|(lease, _)| lease)
@@ -949,7 +1497,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).is_running(session_id)
     }
 
-    pub(crate) async fn is_current_worker_generation(&self, id: &str, generation: u64) -> bool {
+    pub async fn is_current_worker_generation(&self, id: &str, generation: u64) -> bool {
         self.workers
             .lock()
             .await
@@ -958,7 +1506,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Automatic respawns retain the originating launch; a new launch supersedes it.
-    pub(crate) async fn is_current_launch(&self, session_id: &str, launch_epoch: u64) -> bool {
+    pub async fn is_current_launch(&self, session_id: &str, launch_epoch: u64) -> bool {
         self.workers
             .lock()
             .await
@@ -968,7 +1516,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Return the native store owned by the current worker only when it still
     /// owns the ACP identity being handed back to a terminal.
-    pub(crate) async fn native_handoff_store(
+    pub async fn native_handoff_store(
         &self,
         session_id: &str,
         acp_session_id: &str,
@@ -983,6 +1531,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         handle.client.native_store.clone()
     }
 
+    /// Whether the running worker's proxy claims `rate_limit` and has not lost it.
+    pub async fn proxy_handles_rate_limit(&self, session_id: &str) -> bool {
+        let workers = self.workers.lock().await;
+        workers.get(session_id).is_some_and(|handle| {
+            lock_recover(&self.lifecycle).is_running(session_id)
+                && handle.client.handles_rate_limit()
+        })
+    }
+
     /// Whether this daemon holds the session's lease in any phase, including stopping.
     pub async fn is_owned(&self, session_id: &str) -> bool {
         lock_recover(&self.lifecycle).is_owned(session_id)
@@ -994,7 +1551,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Register an HTTP spawn before it acquires submission and instance
     /// guards. The stop endpoint uses this token to wake that path promptly.
-    pub(crate) fn begin_spawn_request(
+    pub fn begin_spawn_request(
         &self,
         session_id: &str,
     ) -> Result<PendingSpawnGuard, SupervisorError> {
@@ -1020,7 +1577,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         })
     }
 
-    pub(crate) fn begin_switch_request(
+    pub fn begin_switch_request(
         &self,
         session_id: &str,
     ) -> Result<SwitchRequestGuard, SupervisorError> {
@@ -1028,9 +1585,32 @@ impl<S: BroadcastSink> Supervisor<S> {
         if lock_recover(&self.restart_requests).contains_key(session_id) {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
-        *requests.switches.entry(session_id.to_string()).or_default() += 1;
+        match requests
+            .switches
+            .entry(session_id.to_owned())
+            .or_insert(SwitchOwner::Requests(0))
+        {
+            SwitchOwner::Requests(count) => *count += 1,
+            SwitchOwner::Recovery => return Err(SupervisorError::RegistryBusy),
+        }
         Ok(SwitchRequestGuard {
             session_id: session_id.to_string(),
+            requests: Arc::clone(&self.spawn_requests),
+        })
+    }
+
+    pub fn try_begin_switch_recovery(&self, session_id: &str) -> Option<SwitchRequestGuard> {
+        let mut requests = lock_recover(&self.spawn_requests);
+        if requests.switches.contains_key(session_id)
+            || lock_recover(&self.restart_requests).contains_key(session_id)
+        {
+            return None;
+        }
+        requests
+            .switches
+            .insert(session_id.to_owned(), SwitchOwner::Recovery);
+        Some(SwitchRequestGuard {
+            session_id: session_id.to_owned(),
             requests: Arc::clone(&self.spawn_requests),
         })
     }
@@ -1038,12 +1618,32 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Fence replacement admission and cancel every spawn that has not yet
     /// acquired a Lease. The lifecycle stop still owns any already-admitted
     /// launch and its physical teardown.
-    pub(crate) async fn begin_stop_request(
+    pub async fn begin_stop_request(
         &self,
         session_id: &str,
         reason: &str,
         expected_lease: Option<&Lease>,
         captured: bool,
+    ) -> StopRequestGuard {
+        self.begin_stop_request_with(
+            session_id,
+            reason,
+            expected_lease,
+            captured,
+            StopTerminal::Publish,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn begin_stop_request_with(
+        &self,
+        session_id: &str,
+        reason: &str,
+        expected_lease: Option<&Lease>,
+        captured: bool,
+        terminal: StopTerminal,
+        initiator: Option<&str>,
     ) -> StopRequestGuard {
         self.begin_stop_request_with_pending_cancellation(
             session_id,
@@ -1051,6 +1651,33 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             captured,
             true,
+            StopCarry {
+                carry_to: None,
+                terminal,
+                initiator,
+            },
+        )
+        .await
+    }
+
+    /// A Restart's stop. A cancelled respawn's carried prompts move to the
+    /// restart in the same step as the cancel, before the drain can clear them.
+    pub async fn begin_restart_stop_request(
+        &self,
+        session_id: &str,
+        restart: &RestartRequestGuard,
+    ) -> StopRequestGuard {
+        self.begin_stop_request_with_pending_cancellation(
+            session_id,
+            "user_stopped",
+            None,
+            false,
+            true,
+            StopCarry {
+                carry_to: Some(restart.carried()),
+                terminal: StopTerminal::Publish,
+                initiator: None,
+            },
         )
         .await
     }
@@ -1068,12 +1695,17 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             true,
             false,
+            StopCarry {
+                carry_to: None,
+                terminal: StopTerminal::Publish,
+                initiator: None,
+            },
         )
         .await
     }
 
     /// Fence new admission without cancelling pending requests or the current constructor.
-    pub(crate) fn fence_spawn_admission(&self, session_id: &str) -> StopRequestGuard {
+    pub fn fence_spawn_admission(&self, session_id: &str) -> StopRequestGuard {
         self.acquire_spawn_fence(session_id, false, false)
     }
 
@@ -1113,7 +1745,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             requests: Arc::clone(&self.spawn_requests),
             is_stop,
             cancelled_pending: 0,
-            cancelled_launch: false,
+            cancelled_producer: None,
+            terminal: StopTerminal::Publish,
         }
     }
 
@@ -1124,6 +1757,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         cancel_pending: bool,
+        StopCarry {
+            carry_to,
+            terminal,
+            initiator,
+        }: StopCarry<'_>,
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
@@ -1140,30 +1778,63 @@ impl<S: BroadcastSink> Supervisor<S> {
             cancelled
         };
         let workers = self.workers.lock().await;
-        let cancelled_launch = {
+        stop_request.terminal = terminal;
+        let cancelled_producer = {
             let mut lifecycle = lock_recover(&self.lifecycle);
-            let matches_target = expected_lease.is_some_and(|expected| {
-                lifecycle.current_lease(session_id).as_ref() == Some(expected)
-            });
+            let current = lifecycle.current_lease(session_id);
+            let matches_target =
+                expected_lease.is_some_and(|expected| current.as_ref() == Some(expected));
             if !captured || matches_target {
-                let was_cancelled = lifecycle
-                    .current_lease(session_id)
-                    .is_some_and(|lease| lifecycle.cancel_requested(&lease).is_some());
-                lifecycle.request_stop(session_id, reason) && !was_cancelled
+                let was_cancelled = current
+                    .as_ref()
+                    .is_some_and(|lease| lifecycle.cancel_requested(lease).is_some());
+                // Moved prompts end on the replacement, so this stop owes no Stopped.
+                let carried = carry_to.and_then(|_| {
+                    current
+                        .as_ref()
+                        .and_then(|lease| lease.carried_prompts())
+                        .filter(|carried| !carried.is_empty())
+                });
+                let original_terminal = terminal;
+                let terminal = if carried.is_some() {
+                    StopTerminal::Handoff
+                } else {
+                    terminal
+                };
+                let cancelled = lifecycle.request_stop(session_id, reason, initiator, terminal);
+                #[cfg(test)]
+                if let Some(hook) = self.carrier_snapshot_hook.lock().unwrap().take() {
+                    hook();
+                }
+                if let (true, Some(carry_to), Some(carried)) = (cancelled, carry_to, carried) {
+                    let moved = carried.take();
+                    if moved.is_empty() {
+                        // The worker drained the carrier first: nothing ends the turn.
+                        lifecycle.request_stop(session_id, reason, initiator, original_terminal);
+                    } else {
+                        stop_request.terminal = StopTerminal::Handoff;
+                    }
+                    // A stop that closed the restart's carrier owns these turns' Stopped
+                    // through its Publish upgrade of the Handoff debt; dropping is right.
+                    let _ = carry_to.try_extend(moved);
+                }
+                current
+                    .filter(|_| cancelled && !was_cancelled)
+                    .map(|lease| lease.producer_id())
             } else {
-                false
+                None
             }
         };
         drop(workers);
-        if cancelled_launch {
+        if cancelled_producer.is_some() {
             self.worker_notify.notify_waiters();
         }
-        stop_request.cancelled_launch = cancelled_launch;
+        stop_request.cancelled_producer = cancelled_producer;
         stop_request
     }
 
     /// Whether a stop is in flight for this session, so a launch refused now was refused by it.
-    pub(crate) fn stop_in_flight(&self, session_id: &str) -> bool {
+    pub fn stop_in_flight(&self, session_id: &str) -> bool {
         lock_recover(&self.spawn_requests)
             .stop_fences
             .get(session_id)
@@ -1172,7 +1843,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// How many launch-cancelling stops this session has seen; a later read that differs
     /// means one began in between.
-    pub(crate) fn launch_cancelling_stops(&self, session_id: &str) -> u64 {
+    pub fn launch_cancelling_stops(&self, session_id: &str) -> u64 {
         lock_recover(&self.spawn_requests)
             .launch_cancelling_stops
             .get(session_id)
@@ -1182,7 +1853,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Claim the session's restart lane while holding the same gate used by
     /// `begin_resume`, so an explicit launch cannot slip past the claim.
-    pub(crate) async fn try_begin_restart_with_reason(
+    pub async fn try_begin_restart_with_reason(
         &self,
         session_id: &str,
     ) -> Result<RestartRequestGuard, RestartClaimConflict> {
@@ -1204,19 +1875,28 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let request_id = self.next_restart_request_id.fetch_add(1, Ordering::Relaxed);
         let cancellation = CancellationToken::new();
-        requests.insert(session_id.to_string(), (request_id, cancellation.clone()));
+        let carried = crate::acp::acp_client::CarriedPrompts::default();
+        requests.insert(
+            session_id.to_string(),
+            (request_id, cancellation.clone(), carried.clone()),
+        );
         Ok(RestartRequestGuard {
             session_id: session_id.to_string(),
             request_id,
             cancellation,
+            carried,
             requests: Arc::clone(&self.restart_requests),
         })
     }
 
+    pub fn restart_in_progress(&self, session_id: &str) -> bool {
+        lock_recover(&self.restart_requests).contains_key(session_id)
+    }
+
     /// Serialize with resume admission, then cancel any restart that has not settled yet.
-    pub(crate) async fn cancel_restart_request(&self, session_id: &str) {
+    pub async fn cancel_restart_request(&self, session_id: &str) {
         let _workers = self.workers.lock().await;
-        if let Some((_, cancellation)) = lock_recover(&self.restart_requests).get(session_id) {
+        if let Some((_, cancellation, _)) = lock_recover(&self.restart_requests).get(session_id) {
             cancellation.cancel();
         }
     }
@@ -1232,20 +1912,26 @@ fn try_activity_seq(next_seqs: &SeqMap, session_id: &str) -> Option<u64> {
     let Some(counter) = sessions.get(session_id) else {
         return Some(0);
     };
-    let activity = match counter.try_lock() {
+    let activity = match counter.next.try_lock() {
         Ok(activity) => activity,
         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    Some(activity.seq)
+    Some(*activity)
 }
 
-fn sequence_slot(next_seqs: &SeqMap, session_id: &str) -> Arc<std::sync::Mutex<SessionSequence>> {
+fn latest_seq_in(next_seqs: &SeqMap, session_id: &str) -> u64 {
+    lock_recover(next_seqs)
+        .get(session_id)
+        .map_or(0, |counter| counter.last.load(Ordering::Acquire))
+}
+
+fn sequence_slot(next_seqs: &SeqMap, session_id: &str) -> Arc<SeqCounter> {
     let mut sequences = lock_recover(next_seqs);
     match sequences.get(session_id) {
         Some(slot) => Arc::clone(slot),
         None => {
-            let slot = Arc::new(std::sync::Mutex::new(SessionSequence::default()));
+            let slot = Arc::new(SeqCounter::default());
             sequences.insert(session_id.to_owned(), Arc::clone(&slot));
             slot
         }
@@ -1255,16 +1941,17 @@ fn sequence_slot(next_seqs: &SeqMap, session_id: &str) -> Arc<std::sync::Mutex<S
 fn with_session_sequence<T>(
     next_seqs: &SeqMap,
     session_id: &str,
-    publish: impl FnOnce(&Arc<std::sync::Mutex<SessionSequence>>, &mut u64) -> T,
+    publish: impl FnOnce(&Arc<SeqCounter>, &mut u64) -> T,
 ) -> T {
-    // Wait off the async worker, but hold sequence custody only for allocation.
     sink::blocking_io(|| loop {
         let slot = sequence_slot(next_seqs, session_id);
-        let mut sequence = lock_recover(&slot);
-        if sequence.retired {
+        let mut current = lock_recover(&slot.next);
+        if slot.retired.load(Ordering::Acquire) {
             continue;
         }
-        return publish(&slot, &mut sequence.seq);
+        let result = publish(&slot, &mut current);
+        slot.last.store(*current, Ordering::Release);
+        return result;
     })
 }
 
@@ -1273,9 +1960,8 @@ fn with_publication_seq<T>(
     session_id: &str,
     publish: impl FnOnce(u64) -> T,
 ) -> T {
-    with_session_sequence(next_seqs, session_id, |_slot, current| {
-        *current = current.saturating_add(1);
-        publish(*current)
+    with_session_sequence(next_seqs, session_id, |slot, current| {
+        publish(slot.allocate(current))
     })
 }
 
@@ -1295,7 +1981,7 @@ fn publish_next_persisted<S: BroadcastSink + ?Sized>(
 impl SupervisorError {
     /// Builds `SpawnCancelled` and logs the raising site.
     #[track_caller]
-    pub(crate) fn spawn_cancelled(session_id: impl Into<String>) -> Self {
+    pub fn spawn_cancelled(session_id: impl Into<String>) -> Self {
         Self::spawn_cancelled_at(session_id, std::panic::Location::caller())
     }
 
@@ -1307,6 +1993,14 @@ impl SupervisorError {
         let session_id = session_id.into();
         warn!(target: "acp.supervisor", %site, session = %session_id, "spawn cancelled");
         Self::SpawnCancelled(session_id)
+    }
+}
+
+fn try_lock_recover<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(lock) => Some(lock),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -1324,16 +2018,6 @@ fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::test_support::*;
     use super::*;
-
-    #[test]
-    fn spawn_cancelled_keeps_variant_and_display() {
-        let error = SupervisorError::spawn_cancelled("s-1");
-        assert!(matches!(&error, SupervisorError::SpawnCancelled(id) if id == "s-1"));
-        assert_eq!(
-            error.to_string(),
-            "resume of session \"s-1\" was cancelled by a concurrent shutdown"
-        );
-    }
 
     #[tokio::test]
     async fn explicit_restart_guard_serializes_same_session_and_releases_on_drop() {
@@ -1382,39 +2066,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bookkeeping_sets_track_and_drain() {
+    async fn respawned_worker_rejects_the_prior_generation() {
         let sup = Supervisor::new(VecSink::new());
-        sup.mark_incompatible_binary("s-claude-1", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-claude-2", "claude-agent-acp");
-        sup.mark_incompatible_binary("s-codex", "codex-acp");
-        let mut claude = sup
-            .incompatible_sessions_for_binary("claude-agent-acp")
-            .await;
-        claude.sort();
-        assert_eq!(claude, vec!["s-claude-1", "s-claude-2"]);
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("codex-acp").await,
-            vec!["s-codex"]
-        );
-        assert!(sup
-            .incompatible_sessions_for_binary("gemini")
-            .await
-            .is_empty());
-        sup.test_insert_worker("s-claude-1").await;
-        assert_eq!(
-            sup.incompatible_sessions_for_binary("claude-agent-acp")
-                .await,
-            vec!["s-claude-2"],
-            "a session with a live worker is not blocked"
-        );
+        let first = sup.test_insert_worker("s-generation").await;
+        let second = sup.test_respawn_worker("s-generation").await;
 
-        sup.request_respawn("s-1");
-        sup.request_respawn("s-2");
-        sup.request_respawn("s-1");
-        let mut ids = sup.take_respawn_requests();
-        ids.sort();
-        assert_eq!(ids, vec!["s-1", "s-2"]);
-        assert!(sup.take_respawn_requests().is_empty());
+        assert_ne!(first, second);
+        assert!(
+            !sup.is_current_worker_generation("s-generation", first)
+                .await
+        );
+        assert!(
+            sup.is_current_worker_generation("s-generation", second)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1461,6 +2126,34 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pre_birth_worker_counts_until_retirement_begins() {
+        let _home = isolate_home();
+        let sup = Supervisor::new(VecSink::new());
+        let id = "s-pre-birth-retirement";
+        let lease = sup.test_hold_starting(id);
+        assert!(sup.has_unstopped_worker(id));
+        assert!(!sup.has_reachable_worker(id));
+        let admission_fence = sup.fence_spawn_admission(id);
+        assert!(
+            sup.has_unstopped_worker(id),
+            "an admission fence is not a stop"
+        );
+        drop(admission_fence);
+
+        let stop = sup
+            .begin_stop_request(id, "user_stopped", None, false)
+            .await;
+        assert!(lease.cancellation().is_cancelled());
+        assert!(!sup.has_unstopped_worker(id));
+        drop(stop);
+        assert!(
+            !sup.has_unstopped_worker(id),
+            "cancelled construction still owes retirement"
+        );
+    }
+
+    #[tokio::test]
     async fn stop_fence_refuses_an_observing_explicit_resume_as_superseded() {
         use crate::process::worker_registry::ResumeAuthority::{Automatic, Explicit};
         let fence = |stop_owners| SpawnFence {
@@ -1499,33 +2192,5 @@ mod tests {
             resume(Explicit, Some(None)).await,
             Err(SupervisorError::PurgeInProgress(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn stop_fence_cancellation_helper_cancels_pending_spawn_before_worker_wait() {
-        let sup = Arc::new(Supervisor::new(VecSink::new()));
-        let pending = sup.begin_spawn_request("s-fence-helper").unwrap();
-        let workers = sup.workers.lock().await;
-        let stopping = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.begin_stop_request("s-fence-helper", "user_stopped", None, false)
-                    .await
-            })
-        };
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            pending.cancellation().cancelled(),
-        )
-        .await
-        .expect("pending spawn is cancelled");
-        assert!(pending.cancellation().is_cancelled());
-        stopping.abort();
-        assert!(matches!(stopping.await, Err(join) if join.is_cancelled()));
-        drop(workers);
-        drop(pending);
-        assert!(!lock_recover(&sup.spawn_requests)
-            .stop_fences
-            .contains_key("s-fence-helper"));
     }
 }

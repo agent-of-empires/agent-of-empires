@@ -7,17 +7,17 @@ use super::state::{Event, NativeEventOrigin};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativePromptResult {
-    pub(crate) request_id: i64,
-    pub(crate) origin: NativeEventOrigin,
-    pub(crate) correlation: NativeOperationCorrelation,
-    pub(crate) outcome: AcpOriginalRequestResult,
-    pub(crate) window_id: AcpPromptWindowId,
-    pub(crate) uncertain: bool,
+pub struct NativePromptResult {
+    pub request_id: i64,
+    pub origin: NativeEventOrigin,
+    pub correlation: NativeOperationCorrelation,
+    pub outcome: AcpOriginalRequestResult,
+    pub window_id: AcpPromptWindowId,
+    pub uncertain: bool,
 }
 
 impl NativePromptResult {
-    pub(crate) fn from_metadata(metadata: &EventMetadata) -> Option<Self> {
+    pub fn from_metadata(metadata: &EventMetadata) -> Option<Self> {
         let request_id = metadata.native_prompt_id?;
         let origin = metadata.native_origin?;
         let operation = metadata.operation?;
@@ -37,7 +37,7 @@ impl NativePromptResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ControlKind<'a> {
+pub enum ControlKind<'a> {
     Admission,
     Diagnostic,
     Stopped(&'a str),
@@ -45,6 +45,7 @@ pub(crate) enum ControlKind<'a> {
     Prompt,
     DiffPrompt,
     AgentWork,
+    TurnStart,
     Switched,
     Cleared,
     ContextReset,
@@ -57,17 +58,18 @@ pub(crate) enum ControlKind<'a> {
 }
 
 impl<'a> ControlKind<'a> {
-    pub(crate) fn from_event(event: &'a Event) -> Self {
+    pub fn from_event(event: &'a Event) -> Self {
         match event {
             Event::ThinkingStarted => Self::Admission,
             Event::PromptRuntimeError { .. } => Self::Diagnostic,
-            Event::Stopped { reason } => Self::Stopped(reason),
+            Event::Stopped { reason, .. } => Self::Stopped(reason),
             Event::RateLimit { .. } => Self::Quota,
             Event::UserPromptSent { .. } => Self::Prompt,
             Event::UserDiffCommentsPrompt { .. } => Self::DiffPrompt,
             Event::AgentMessageChunk { .. }
             | Event::AgentThoughtChunk { .. }
             | Event::ToolCallStarted { .. } => Self::AgentWork,
+            Event::TurnStarted { .. } => Self::TurnStart,
             Event::AgentSwitched { .. } => Self::Switched,
             Event::SessionCleared => Self::Cleared,
             Event::SessionContextReset { .. } => Self::ContextReset,
@@ -76,9 +78,9 @@ impl<'a> ControlKind<'a> {
             },
             Event::AgentStartupError { .. } => Self::StartupError,
             Event::RateLimitAutoResumed { manual, .. } => Self::Resumed { manual: *manual },
-            Event::BackgroundAgentLaunched { .. } | Event::BackgroundTaskStarted { .. } => {
-                Self::ResourceLaunch
-            }
+            Event::BackgroundAgentLaunched { .. }
+            | Event::BackgroundTaskStarted { .. }
+            | Event::MonitorTaskStarted { .. } => Self::ResourceLaunch,
             Event::BackgroundTaskFinished { .. } => Self::ResourceTrackingEnd,
             Event::BackgroundAgentCompleted {
                 status: crate::acp::state::BackgroundAgentStatus::Detached,
@@ -88,6 +90,10 @@ impl<'a> ControlKind<'a> {
             } if tools.is_empty() && result.is_none() => Self::ResourceTrackingEnd,
             _ => Self::Other,
         }
+    }
+
+    pub(super) fn is_submitted_stop_terminal(self) -> bool {
+        matches!(self, Self::Stopped("agent_unresponsive" | "user_forced"))
     }
 
     fn is_terminal(self) -> bool {
@@ -100,7 +106,7 @@ impl<'a> ControlKind<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ControlEffect {
+pub enum ControlEffect {
     Current,
     Outcome,
     Refusal,
@@ -114,7 +120,7 @@ pub(crate) enum ControlEffect {
 }
 
 impl ControlEffect {
-    pub(crate) fn applies_state(self) -> bool {
+    pub fn applies_state(self) -> bool {
         matches!(
             self,
             Self::Current | Self::Outcome | Self::Refusal | Self::HostBoundary
@@ -122,13 +128,13 @@ impl ControlEffect {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 enum Diagnostic {
     Native(NativePromptResult),
     Sdk(Option<NativeOperationCorrelation>),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct AutonomousControl {
     origin: crate::acp::state::NativeEventOrigin,
     run_id: uuid::Uuid,
@@ -138,8 +144,8 @@ struct AutonomousControl {
     parked: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct OperationEffects {
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct OperationEffects {
     active: Option<NativeOperationCorrelation>,
     last_admission: Option<NativeOperationCorrelation>,
     diagnostic: Option<Diagnostic>,
@@ -147,15 +153,15 @@ pub(crate) struct OperationEffects {
 }
 
 impl OperationEffects {
-    pub(crate) fn active(&self) -> Option<NativeOperationCorrelation> {
+    pub fn active(&self) -> Option<NativeOperationCorrelation> {
         self.active
     }
 
-    pub(crate) fn autonomous_open(&self) -> bool {
+    pub fn autonomous_open(&self) -> bool {
         self.autonomous.is_some_and(|control| control.active)
     }
 
-    pub(crate) fn restore_autonomous(
+    pub fn restore_autonomous(
         &mut self,
         identity: &crate::acp::event_sender::NativeAutonomousIdentity,
         active: bool,
@@ -170,11 +176,7 @@ impl OperationEffects {
         });
     }
 
-    pub(crate) fn apply(
-        &mut self,
-        kind: ControlKind<'_>,
-        metadata: &EventMetadata,
-    ) -> ControlEffect {
+    pub fn apply(&mut self, kind: ControlKind<'_>, metadata: &EventMetadata) -> ControlEffect {
         if let Some(autonomous) = metadata.native_autonomous.as_deref() {
             use crate::acp::control_protocol::NativeAutonomousPhase;
             if !autonomous.qualified {
@@ -232,7 +234,11 @@ impl OperationEffects {
                     metadata.scope,
                     EventScope::SessionCurrent | EventScope::OperationCurrent
                 )))
-            || (metadata.host_action && matches!(kind, ControlKind::Stopped("orphaned_at_restart")))
+            || (metadata.host_action
+                && matches!(
+                    kind,
+                    ControlKind::Stopped("orphaned_at_restart" | "runner_protocol_upgraded")
+                ))
             || (metadata.host_action
                 && matches!(kind, ControlKind::Stopped("rate_limited"))
                 && self.active.is_none()
@@ -249,6 +255,17 @@ impl OperationEffects {
         let correlation = metadata.operation.map(|operation| operation.correlation);
         let owns = correlation.is_some() && correlation == self.active;
         let foreign = correlation.is_some() && self.active.is_some() && !owns;
+
+        if kind == ControlKind::Quota
+            && metadata.legacy_idle_quota
+                == Some(crate::acp::event_sender::LegacyIdleQuota::HostPark)
+        {
+            return if self.active.is_none() && !self.autonomous_open() {
+                ControlEffect::Current
+            } else {
+                ControlEffect::Historical
+            };
+        }
 
         if metadata.host_action {
             if kind.changes_conversation() || matches!(kind, ControlKind::Stopped(_)) {
@@ -288,29 +305,60 @@ impl OperationEffects {
             };
         }
 
-        if matches!(kind, ControlKind::Quota) && metadata.native_origin.is_some() {
-            return if owns
-                && metadata.operation.is_some_and(|operation| {
-                    operation.outcome == Some(AcpOriginalRequestResult::Failed)
-                })
-                && matches!(
-                    metadata.prompt_observation,
-                    Some(AcpPromptObservation::Written { .. })
-                ) {
+        if kind == ControlKind::TurnStart && metadata.observes_native_idle_boundary() {
+            return if self.active.is_none() && !self.autonomous_open() {
                 ControlEffect::Current
-            } else if self.last_admission.is_none()
-                && metadata.operation.is_some_and(|operation| {
+            } else {
+                ControlEffect::Historical
+            };
+        }
+
+        if matches!(
+            kind,
+            ControlKind::Quota | ControlKind::Stopped("agent_idle" | "rate_limited")
+        ) && metadata.observes_native_idle_boundary()
+        {
+            // Inference can close the SDK's idle turn, never a written prompt or a Native run.
+            if self.active.is_some() || self.autonomous_open() {
+                return ControlEffect::Historical;
+            }
+            return match kind {
+                ControlKind::Quota => ControlEffect::Current,
+                _ => ControlEffect::Outcome,
+            };
+        }
+
+        if matches!(kind, ControlKind::Quota) && metadata.native_origin.is_some() {
+            // A proxy can report a rejected window before returning a successful
+            // RPC result. Such a quota needs the exact original Written result.
+            let qualified = NativePromptResult::from_metadata(metadata).is_some()
+                || (metadata.operation.is_some_and(|operation| {
                     operation.outcome == Some(AcpOriginalRequestResult::Failed)
-                })
-                && matches!(
+                }) && matches!(
                     metadata.prompt_observation,
                     Some(AcpPromptObservation::Written { .. })
-                )
-            {
+                ));
+            return if owns && qualified {
+                ControlEffect::Current
+            } else if self.last_admission.is_none() && qualified {
                 ControlEffect::Indeterminate
             } else {
                 ControlEffect::Historical
             };
+        }
+
+        if let Some(prompt) = metadata.stopped_prompt {
+            if metadata.scope != EventScope::OperationCurrent
+                || !kind.is_submitted_stop_terminal()
+                || self.active != Some(prompt)
+            {
+                return ControlEffect::Historical;
+            }
+            // The Stop's own correlation is not a Native result. It ends only
+            // the already admitted prompt named by the durable host terminal.
+            self.active = None;
+            self.diagnostic = None;
+            return ControlEffect::Outcome;
         }
 
         if kind.is_terminal() {

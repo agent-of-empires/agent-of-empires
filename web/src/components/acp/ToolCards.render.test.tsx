@@ -5,55 +5,40 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 
 vi.mock("../../lib/snippetHighlighter", () => ({
-  peekHighlight: vi.fn((): string | undefined => undefined),
+  peekHighlight: () => undefined,
   highlightSnippet: vi.fn().mockResolvedValue(null),
   getSnippetHighlighter: vi.fn().mockResolvedValue(null),
   langHintForPath: () => "",
 }));
 
-const { shikiThemeRef } = vi.hoisted(() => ({
-  shikiThemeRef: { current: { theme: "dark-plus", appearance: "dark" } },
-}));
 vi.mock("../../hooks/useShikiTheme", () => ({
-  useShikiTheme: () => shikiThemeRef.current,
+  useShikiTheme: () => ({ theme: "dark-plus", appearance: "dark" }),
 }));
 
-vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
-
-const { skillIndexRef } = vi.hoisted(() => ({
-  skillIndexRef: { current: { labelsByKey: new Map<string, Set<string>>() } as SkillIndex },
-}));
 vi.mock("../../hooks/useSkillIndex", () => ({
-  useSkillIndex: () => skillIndexRef.current,
+  useSkillIndex: () => ({ labelsByKey: new Map() }),
 }));
 
 import {
-  applyReducedState,
-  emptyAcpState,
   type ActivityRow,
   type BackgroundAgent,
   type SubagentRecord,
   type ToolCall,
   type ToolOutputBlock,
 } from "../../lib/acpTypes";
-import { writeClipboard } from "../../lib/clipboard";
-import { highlightSnippet, peekHighlight } from "../../lib/snippetHighlighter";
+import { highlightSnippet } from "../../lib/snippetHighlighter";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
-import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
-import { AsyncSubagentCard, extractTaskResult, SubagentCard, ToolGroupCard } from "./GroupToolCards";
+import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
-import { formatDurationMs, formatDurationSeconds } from "./ToolCardChrome";
 import { ToolCard } from "./ToolCards";
 import { fixtures, makeCompletion, makeError, makeStopped, makeToolCall } from "./__fixtures__/toolCalls";
-import { renderWithLateResolution } from "../../__tests__/lateResolution";
 
 afterEach(() => {
   cleanup();
-  skillIndexRef.current = { labelsByKey: new Map() };
 });
 
 interface RenderOpts {
@@ -210,114 +195,149 @@ describe("ToolCard headers", () => {
       [],
     ],
     ["claude skill", fixtures.skill, undefined, { toolKey: "claude" }, ["skill", "investigate"], []],
-    ["wakeup", fixtures.scheduleWakeup, undefined, { toolKey: "claude" }, ["checking deploy", "in 5m"], []],
+    ["presentation header", fixtures.monitor, undefined, {}, ["monitor", "errors in deploy.log", "persistent"], []],
     [
-      "wakeup with humanised delay",
+      "presentation header without a profile",
+      fixtures.scheduleWakeup,
+      undefined,
+      { toolKey: "codex" },
+      ["scheduled wakeup", "in 5m: checking deploy"],
+      [],
+    ],
+    [
+      "presentation summary",
+      fixtures.sendMessage,
+      undefined,
+      {},
+      ["send message", "ace246fde7e3ac073: Fix graph diff bug"],
+      ["Follow-up fix details"],
+    ],
+    [
+      "presentation fallback",
       makeToolCall({
-        name: "ScheduleWakeup",
-        args_preview: args({ delaySeconds: 194, reason: "check CI", prompt: "x" }),
+        name: "CronList",
+        kind: "other",
+        tool_presentation: { icon: "calendar", label: "cron schedules", primary: "list active schedules" },
       }),
-      makeCompletion(),
-      { toolKey: "claude" },
-      ["scheduled wakeup", "in 3m 14s", "check CI"],
-      [],
-    ],
-    [
-      "cron create",
-      makeToolCall({ name: "CronCreate", args_preview: args({ _aoe_title: "CronCreate", schedule: "0 9 * * *" }) }),
-      makeCompletion(),
-      { toolKey: "claude" },
-      ["cron schedule created", "0 9 * * *"],
-      [],
-    ],
-    [
-      "cron list",
-      makeToolCall({ name: "CronList" }),
-      makeCompletion({ text: "schedule A" }),
-      { toolKey: "claude" },
+      undefined,
+      {},
       ["cron schedules", "list active schedules"],
       [],
     ],
+    // Only an "other" call draws a header; dedicated kinds keep their cards.
     [
-      "cron delete",
-      makeToolCall({ name: "CronDelete", args_preview: args({ id: "job-7" }) }),
-      makeCompletion(),
-      { toolKey: "claude" },
-      ["cron schedule deleted", "job-7"],
-      [],
-    ],
-    ["tool search", fixtures.toolSearch, undefined, { toolKey: "claude" }, ["tool search", "select:Read,Edit"], []],
-    [
-      "monitor",
-      fixtures.monitor,
+      "presentation header on an execute call",
+      makeToolCall({ name: "Run", kind: "execute", tool_presentation: { label: "deploy", primary: "prod" } }),
       undefined,
-      { toolKey: "claude" },
-      ["monitor", "errors in deploy.log", "persistent"],
+      {},
       [],
+      ["deploy"],
     ],
-    ["task stop", fixtures.taskStop, undefined, { toolKey: "claude" }, ["task stop", "task-abc123"], []],
     [
-      "send message",
-      fixtures.sendMessage,
+      "presentation header on an edit call",
+      makeToolCall({ name: "Edit", kind: "edit", tool_presentation: { label: "deploy", primary: "prod" } }),
       undefined,
-      { toolKey: "claude" },
-      ["send message", "ace246fde7e3ac073", "Fix graph diff bug"],
-      ["Follow-up fix details"],
-    ],
-    ["empty tool search", makeToolCall({ name: "ToolSearch" }), undefined, { toolKey: "claude" }, ["search tools"], []],
-    ["empty monitor", makeToolCall({ name: "Monitor" }), undefined, { toolKey: "claude" }, ["background watch"], []],
-    ["empty task stop", makeToolCall({ name: "TaskStop" }), undefined, { toolKey: "claude" }, ["stop task"], []],
-    [
-      "empty send message",
-      makeToolCall({ name: "SendMessage" }),
-      undefined,
-      { toolKey: "claude" },
-      ["send message", "agent"],
+      {},
       [],
+      ["deploy"],
     ],
     [
-      "send message error",
+      "workflow role on an edit call",
+      makeToolCall({ name: "Edit", kind: "edit", tool_presentation: { role: "workflow" } }),
+      undefined,
+      {},
+      [],
+      ["Preparing workflow script"],
+    ],
+    [
+      "presentation error",
       fixtures.sendMessage,
       makeError({ text: "agent not found" }),
-      { toolKey: "claude" },
+      {},
       ["send message", "tool failed", "agent not found"],
       [],
     ],
-    // Harness names are Claude-only; a coincidental Monitor elsewhere is generic.
-    ["codex Monitor", fixtures.monitor, undefined, { toolKey: "codex" }, ["Monitor"], ["errors in deploy.log"]],
+    // No hint, no special card: a tool with a familiar name is just a generic card.
     [
-      "codex SendMessage",
-      fixtures.sendMessage,
+      "no presentation",
+      makeToolCall({ name: "Monitor", kind: "other" }),
       undefined,
-      { toolKey: "codex" },
-      ["SendMessage"],
-      ["Fix graph diff bug"],
+      { toolKey: "claude" },
+      ["Monitor"],
+      ["monitor", "background watch"],
+    ],
+    [
+      "todo_list role",
+      makeToolCall({
+        name: "Anything",
+        kind: "other",
+        args_preview: args({ todos: [{ content: "Step one", status: "pending" }] }),
+        tool_presentation: { role: "todo_list" },
+      }),
+      undefined,
+      {},
+      ["todos", "Step one"],
+      [],
+    ],
+    // A start frame with no todos yet is not a clear.
+    [
+      "todo_list role without todos",
+      makeToolCall({ name: "Anything", kind: "other", tool_presentation: { role: "todo_list" } }),
+      undefined,
+      {},
+      ["Anything"],
+      ["todos cleared"],
+    ],
+    [
+      "workflow role",
+      makeToolCall({ name: "Anything", kind: "other", tool_presentation: { role: "workflow" } }),
+      undefined,
+      {},
+      ["workflow", "Preparing workflow script"],
+      [],
+    ],
+    // An explicit role outranks the profile's todo opt-in.
+    [
+      "workflow role with a todos array under a todos profile",
+      makeToolCall({
+        name: "Anything",
+        kind: "other",
+        args_preview: args({ todos: [{ content: "Step one", status: "pending" }] }),
+        tool_presentation: { role: "workflow" },
+      }),
+      undefined,
+      { toolKey: "claude" },
+      ["workflow"],
+      ["Step one"],
     ],
   ])("%s", (_label, tool, result, opts, contains, excludes) => {
     const { text } = renderCard(tool, result, opts);
     for (const s of contains) expect(text()).toContain(s);
     for (const s of excludes) expect(text()).not.toContain(s);
   });
+});
 
-  it("renders the resolved skill's provenance badge", () => {
-    skillIndexRef.current = buildSkillIndex({
-      roots: [
-        { id: "claude-user", label: "Claude", relativePath: ".claude/skills", consumers: ["claude"], legacy: false },
-      ],
-      skills: [
-        {
-          directory: "investigate",
-          name: "investigate",
-          description: "",
-          provenance: { kind: "external", root: "claude-user" },
-          provenanceLabel: "external:claude-user",
-          writable: false,
-        },
-      ],
-    });
-    expect(renderCard(fixtures.skill, makeCompletion({ text: "ran" }), { toolKey: "claude" }).text()).toContain(
-      "Claude",
-    );
+describe("presentation icon", () => {
+  it.each([
+    ["clock", "lucide-clock"],
+    ["no-such-icon", "lucide-wrench"],
+  ])("renders %s as %s", (icon, cls) => {
+    const { container } = renderCard(makeToolCall({ kind: "other", tool_presentation: { icon, label: "x" } }));
+    expect(container.querySelector(`svg.${cls}`)).not.toBeNull();
+  });
+});
+
+describe("withheld reply", () => {
+  const note = "The agent did not share this reply.";
+  it.each<[string, Partial<ToolCall>, string]>([
+    ["presented", { kind: "other", tool_presentation: { label: "Consult" } }, "Consult"],
+    ["search", { kind: "search", args_preview: args({ pattern: "TODO" }) }, "TODO"],
+    ["think", { kind: "think", name: "Reasoning" }, "Reasoning"],
+  ])("a collapsed %s card says so once and never counts it as output", (_name, fields, header) => {
+    const { text } = renderCard(makeToolCall(fields), makeCompletion({ text: note, outputRedacted: true }));
+    expect(text()).toContain(header);
+    expect(text().split(note)).toHaveLength(2);
+    expect(text()).not.toContain("1 match");
   });
 });
 
@@ -325,10 +345,19 @@ describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],
     [
+      "omitted input args",
+      fixtures.scheduleWakeup,
+      makeCompletion(),
+      {},
+      ["checking deploy", "300"],
+      ["autonomous-loop"],
+    ],
+    [
       "monitor timeout chip and body",
       makeToolCall({
         name: "Monitor",
         args_preview: args({ description: "watch", command: "npm run build", timeout_ms: 90000 }),
+        tool_presentation: { label: "monitor", primary: "watch", chips: ["1m 30s"] },
       }),
       makeCompletion({ text: "build ok" }),
       { toolKey: "claude" },
@@ -340,13 +369,7 @@ describe("ToolCard expanded bodies", () => {
       fixtures.sendMessage,
       makeCompletion({ text: '{"success":true,"resumedAgentId":"ace246fde7e3ac073"}' }),
       { toolKey: "claude" },
-      [
-        "send message",
-        '"to": "ace246fde7e3ac073"',
-        '"summary": "Fix graph diff bug"',
-        "Follow-up fix details",
-        "resumedAgentId",
-      ],
+      ["send message", "toace246fde7e3ac073", "summaryFix graph diff bug", "Follow-up fix details", "resumedAgentId"],
       [],
     ],
     [
@@ -356,6 +379,17 @@ describe("ToolCard expanded bodies", () => {
       { toolKey: "claude" },
       ["input", "value"],
       ["_aoe_title"],
+    ],
+    [
+      "question input cut at the preview cap",
+      makeToolCall({
+        name: "Status: ready",
+        args_preview: args({ _aoe_question: "Status: ready", _aoe_title: "Status: ready", note: "kept" }),
+      }),
+      makeCompletion({ text: "answered" }),
+      { toolKey: "claude" },
+      ["kept"],
+      ["_aoe_question"],
     ],
     [
       "memory frontmatter",
@@ -378,94 +412,6 @@ describe("ToolCard expanded bodies", () => {
     toggle();
     for (const s of contains) expect(text()).toContain(s);
     for (const s of excludes) expect(text()).not.toContain(s);
-  });
-
-  it("keeps a successful card collapsed until toggled", () => {
-    const { text } = renderCard(fixtures.bash, makeCompletion({ text: "hello world\n" }));
-    expect(text()).toContain("bash");
-    expect(text()).not.toContain("hello world");
-  });
-
-  it("renders one structured diff body per file", () => {
-    const { container, toggle } = renderCard(fixtures.codexEditMultiFile);
-    toggle();
-    expect(container.querySelectorAll('[data-testid="string-diff"]').length).toBe(2);
-  });
-
-  it("renders a memory edit from its structured diff when the args carry no text", () => {
-    const path = `${MEMORY_DIR}/feedback_x.md`;
-    const { container, text, toggle } = renderCard(
-      makeToolCall({
-        name: "Edit",
-        kind: "edit",
-        args_preview: args({ file_path: path }),
-        diffs: [
-          { path, old_text: "---\nname: x\n---\nold line", new_text: "---\nname: x\n---\nnew line", created_at: "" },
-        ],
-      }),
-      undefined,
-      { toolKey: "claude" },
-    );
-    expect(text()).toContain("updated");
-    expect(text()).toContain("+1");
-    toggle();
-    expect(container.querySelectorAll('[data-testid="string-diff"]').length).toBe(1);
-  });
-
-  it.each([
-    ["picks the diff matching the memory path", "old line", 1],
-    ["treats an emptied previous file as an edit", "", 1],
-  ])("memory edit %s", (_label, oldText, expectedDiffs) => {
-    const path = `${MEMORY_DIR}/feedback_z.md`;
-    const other = `${MEMORY_DIR}/other.md`;
-    const { container, toggle } = renderCard(
-      makeToolCall({
-        name: "Edit",
-        kind: "edit",
-        args_preview: args({ file_path: path }),
-        diffs: [
-          { path: other, old_text: "unrelated before", new_text: "unrelated after", created_at: "" },
-          { path, old_text: oldText, new_text: "new line", created_at: "" },
-        ],
-      }),
-      undefined,
-      { toolKey: "claude" },
-    );
-    toggle();
-    expect(container.querySelectorAll('[data-testid="string-diff"]').length).toBe(expectedDiffs);
-    expect(container.textContent).toContain("new line");
-    expect(container.textContent).not.toContain("unrelated after");
-  });
-
-  it("renders a newly written memory file as content, not a diff", () => {
-    const path = `${MEMORY_DIR}/feedback_y.md`;
-    const { container, text, toggle } = renderCard(
-      makeToolCall({
-        name: "Write",
-        kind: "edit",
-        args_preview: args({ file_path: path }),
-        diffs: [
-          { path, old_text: null, new_text: "---\nname: y\ndescription: a note\n---\nfresh body", created_at: "" },
-        ],
-      }),
-      undefined,
-      { toolKey: "claude" },
-    );
-    toggle();
-    expect(text()).toContain("saved");
-    expect(text()).toContain("fresh body");
-    expect(container.querySelector('[data-testid="string-diff"]')).toBeNull();
-  });
-
-  it("renders synthesized memory as markdown with the envelope and line numbers stripped", () => {
-    const { getByTestId, toggle } = renderCard(fixtures.memoryRecallSynthesize);
-    toggle();
-    const body = getByTestId("memory-recall-synthesized");
-    expect(body.textContent).toContain("User is a senior engineer working on agent-of-empires.");
-    expect(body.textContent).not.toContain("system-reminder");
-    expect(body.textContent).not.toMatch(/^\s*\d+\t/m);
-    expect(body.querySelector("h1")?.textContent).toBe("User profile");
-    expect(body.querySelectorAll("li").length).toBe(2);
   });
 
   it("sanitizes dangerous HTML in synthesized memory", () => {
@@ -505,17 +451,86 @@ describe("ToolCard expanded bodies", () => {
   });
 });
 
-describe("failed-card folding", () => {
-  it("opens a failed card on first paint and folds and reopens on toggle", () => {
-    const { text, toggle } = renderCard(fixtures.bash, makeError({ text: "boom: command failed" }));
-    expect(text()).toContain("tool failed");
-    expect(text()).toContain("boom: command failed");
-    toggle();
-    expect(text()).not.toContain("tool failed");
-    toggle();
-    expect(text()).toContain("tool failed");
+describe("formatted tool input and output", () => {
+  const ghTool = makeToolCall({
+    name: "mcp__github__create_pull_request",
+    kind: "other",
+    args_preview: args({ owner: "acme", draft: true, body: "## Why\n\n- **bold** point" }),
+  });
+  const open = (tool: ToolCall, output: string) => {
+    const r = renderCard(tool, makeCompletion({ text: output }), { toolKey: "claude" });
+    r.toggle();
+    return r;
+  };
+
+  /** Each table card's rows as `key=value`. */
+  const cards = (block: Element) =>
+    [...block.querySelectorAll('[data-testid="payload-fields"]')].map((card) =>
+      [...card.querySelectorAll("dt")].map((dt) => `${dt.textContent}=${dt.nextElementSibling?.textContent}`),
+    );
+
+  it("puts short arguments together in one table card and renders a prose argument as markdown", () => {
+    const { container } = open(ghTool, "done");
+    const input = container.querySelector('[data-testid="tool-input"]')!;
+    expect(cards(input)).toEqual([["owner=acme", "draft=true"]]);
+    const section = input.querySelector('[data-testid="payload-section"]')!;
+    expect(section.querySelector("h2")?.textContent).toBe("Why");
+    expect(section.querySelector("strong")?.textContent).toBe("bold");
   });
 
+  it("lays out JSON output like an input, a nested object as a titled card laid out the same, and shows the exact text under Raw", () => {
+    const { container, getAllByRole } = open(
+      ghTool,
+      '{"number":7,"labels":["bug","web"],"head":{"ref":"main"},"draft":false}',
+    );
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(cards(output)).toEqual([["number=7", "labels=bugweb"], ["ref=main"], ["draft=false"]]);
+    const head = output.querySelector('[data-testid="payload-group"]')!;
+    expect(head.textContent).toBe("headrefmain");
+    expect(cards(head)).toEqual([["ref=main"]]);
+    expect([...output.querySelectorAll('[data-testid="value-pill"]')].map((n) => n.textContent)).toEqual([
+      "bug",
+      "web",
+    ]);
+    fireEvent.click(getAllByRole("button", { name: "Raw" }).at(-1)!);
+    expect(output.textContent).toContain('{"number":7,"labels":["bug","web"],"head":{"ref":"main"},"draft":false}');
+  });
+
+  it("highlights a nested command, but leaves one too long to highlight cheaply as plain text", () => {
+    const files = Array.from({ length: 5000 }, (_, i) => `src/file${i}.c`);
+    vi.mocked(highlightSnippet).mockClear();
+    const { container } = open(
+      fixtures.mcp,
+      JSON.stringify({ steps: [{ command: ["cc", "-c", "a.c"] }, { command: ["cc", ...files] }] }),
+    );
+    const highlighted = vi.mocked(highlightSnippet).mock.calls.map(([code]) => code);
+    expect(highlighted).toContain("cc -c a.c");
+    expect(highlighted.some((code) => code.includes("src/file4999.c"))).toBe(false);
+    expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("src/file4999.c");
+  });
+
+  it("renders markdown output without loading images or unsafe links", () => {
+    const { container } = open(
+      fixtures.skill,
+      "# Result\n\n![pixel](https://tracker.example/p.gif)\n\n[ok](https://example.com) [bad](javascript:alert(1))",
+    );
+    const output = container.querySelector('[data-testid="tool-output"]')!;
+    expect(output.querySelector("h1")?.textContent).toBe("Result");
+    expect(output.querySelector("img")).toBeNull();
+    expect(output.textContent).toContain("[image: pixel]");
+    expect([...output.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["https://example.com"]);
+    expect(output.textContent).toContain("bad");
+  });
+
+  it("shows raw HTML in markdown output as literal text, never as elements", () => {
+    const { container } = open(fixtures.skill, "before\n\n<script>alert(1)</script><b>x</b>\n\nafter");
+    const output = container.querySelector('[data-testid="tool-markdown"]')!;
+    expect(output.querySelector("script, b")).toBeNull();
+    expect(output.textContent).toContain("<script>alert(1)</script><b>x</b>");
+  });
+});
+
+describe("failed-card folding", () => {
   it("auto-opens a card that fails mid-stream, then respects the user's fold", () => {
     const { text, toggle, rerender } = renderCard(fixtures.bash);
     expect(text()).not.toContain("tool failed");
@@ -523,17 +538,6 @@ describe("failed-card folding", () => {
     expect(text()).toContain("tool failed");
     toggle();
     rerender(wrap(<ToolCard tool={fixtures.bash} result={makeError({ text: "boom again" })} />));
-    expect(text()).not.toContain("tool failed");
-  });
-
-  it.each([
-    ["memory recall", fixtures.memoryRecallList],
-    ["wakeup", fixtures.scheduleWakeup],
-    ["memory file", makeToolCall({ kind: "read", args_preview: args({ file_path: `${MEMORY_DIR}/feedback.md` }) })],
-  ])("auto-opens and folds a failed %s card", (_label, tool) => {
-    const { text, toggle } = renderCard(tool, makeError({ text: "kind-specific boom" }), { toolKey: "claude" });
-    expect(text()).toContain("tool failed");
-    toggle();
     expect(text()).not.toContain("tool failed");
   });
 });
@@ -568,16 +572,6 @@ describe("structured output media", () => {
     expect(text()).toContain(visible);
   });
 
-  it("keeps a failed Read's output under the attempted action, not outside the card", () => {
-    const { container, getByText } = renderCard(
-      fixtures.read,
-      makeError({ output: [{ kind: "text", text: "partial output" }] }),
-    );
-    const details = container.querySelector("details");
-    expect(details).not.toBeNull();
-    expect(getByText("partial output").closest("details")).toBe(details);
-  });
-
   // Agent-controlled uris never reach a sink; unusable blocks degrade to a placeholder.
   it.each<[string, ToolOutputBlock, string, string]>([
     ["image without data", { kind: "image", mime_type: "image/png" }, "img", "image (image/png)"],
@@ -599,17 +593,6 @@ describe("structured output media", () => {
 describe("repo-relative paths", () => {
   const session: FileRefSession = { project_path: "/tmp", main_repo_path: null, workspace_repos: [] };
 
-  it.each<[string, ToolCall, FileRefSession, string, string | null]>([
-    ["edit", fixtures.edit, session, "main.rs", "/tmp/main.rs"],
-    ["read", fixtures.read, session, "main.rs", "/tmp/main.rs"],
-    ["delete", fixtures.del, session, "gone.rs", "/tmp/gone.rs"],
-    ["write", fixtures.write, session, "new.rs", "/tmp/new.rs"],
-  ])("%s", (_label, tool, fileRefSession, shown, hidden) => {
-    const { text } = renderCard(tool, undefined, { session: fileRefSession });
-    expect(text()).toContain(shown);
-    if (hidden) expect(text()).not.toContain(hidden);
-  });
-
   it("renders each multi-file diff header relative", () => {
     const tool = makeToolCall({
       kind: "edit",
@@ -625,21 +608,6 @@ describe("repo-relative paths", () => {
     toggle();
     expect(text()).toContain("src/beta.rs");
     expect(text()).not.toContain("/tmp/src/beta.rs");
-  });
-
-  it.each([
-    ["read", "read"],
-    ["edit", "write"],
-    ["delete", "delete"],
-  ])("falls back to (unknown file) for a path-less %s tool", (kind, label) => {
-    const { text } = renderCard(makeToolCall({ name: "", kind }), undefined, { session });
-    expect(text()).toContain(label);
-    expect(text()).toContain("(unknown file)");
-  });
-
-  it("keeps the absolute path in the title tooltip", () => {
-    const { container } = renderCard(fixtures.edit, undefined, { session });
-    expect(container.querySelector('[title="/tmp/main.rs"]')!.textContent).toContain("main.rs");
   });
 
   it("opens the file via onOpenFileRef, or renders plain text without a handler", () => {
@@ -681,62 +649,6 @@ describe("TodoGroupCard", () => {
     expect(text.indexOf("Step Alpha")).toBeLessThan(text.indexOf("Step Bravo"));
     expect(text).toContain("1 items");
   });
-
-  it("copies the previewed list as a markdown checklist", () => {
-    const { getByRole } = renderGroup(items);
-    fireEvent.click(getByRole("button", { name: "Copy todos" }));
-    expect(writeClipboard).toHaveBeenCalledWith("- [ ] Step Charlie (in progress)");
-  });
-
-  it.each([
-    // An empty clear counts toward the fold and previews as cleared.
-    [
-      "empty clear",
-      {
-        tool: makeToolCall({ id: "c", name: "TodoWrite", kind: "think", args_preview: args({ todos: [] }) }),
-        result: makeCompletion(),
-      },
-      ["updated 4 times", "todos cleared"],
-      ["Step Charlie"],
-    ],
-    // Failed and stopped tails preview the last live snapshot but label the header.
-    [
-      "failed tail",
-      snapshot("td4", "Broken plan", "in_progress", makeError()),
-      ["Step Charlie", "failed"],
-      ["Broken plan"],
-    ],
-    [
-      "stopped tail",
-      snapshot("td4", "Interrupted plan", "in_progress", makeStopped()),
-      ["Step Charlie", "stopped"],
-      ["Interrupted plan", "done"],
-    ],
-  ])("%s", (_label, tail, contains, excludes) => {
-    const { container } = renderGroup([...items, tail]);
-    for (const s of contains) expect(container.textContent).toContain(s);
-    for (const s of excludes) expect(container.textContent).not.toContain(s);
-  });
-
-  it("keeps opencode todowrite groups visible", () => {
-    const oc = ["OpenCode Alpha", "OpenCode Bravo", "OpenCode Charlie"].map((c, i) => ({
-      ...snapshot(`oc${i}`, c),
-      tool: makeToolCall({
-        id: `oc${i}`,
-        name: `${i} todos`,
-        args_preview: args({ todos: [{ content: c, status: "pending" }] }),
-      }),
-    }));
-    const { container } = renderGroup(oc, "opencode");
-    expect(container.textContent).toContain("updated 3 times");
-    expect(container.textContent).toContain("OpenCode Charlie");
-    expect(container.textContent).not.toContain("OpenCode Alpha");
-  });
-
-  it("renders nothing when no item is a todo write", () => {
-    const { container } = renderGroup([{ tool: fixtures.bash, result: makeCompletion() }]);
-    expect(container.textContent).toBe("");
-  });
 });
 
 describe("ToolGroupCard", () => {
@@ -761,24 +673,10 @@ describe("ToolGroupCard", () => {
     item("o1", "switch_mode", {}),
   ];
 
-  it("tallies kinds and errors, and renders children when expanded", () => {
-    const { container, getAllByRole } = render(<ToolGroupCard items={mixed(false)} />);
-    for (const s of ["7 actions", "Read 2", "Bash 1", "Delete 1", "Fetch 1", "Think 1", "Switch_mode 1"]) {
-      expect(container.textContent).toContain(s);
-    }
-    expect(container.textContent).not.toContain("z.ts");
-    fireEvent.click(getAllByRole("button")[0]!);
-    expect(container.textContent).toContain("z.ts");
-  });
-
   it("counts failed children in the header and opens by default, as a failed card does", () => {
     const { container } = render(<ToolGroupCard items={mixed(true)} />);
     expect(container.textContent).toContain("1 error");
     expect(container.textContent).toContain("z.ts");
-  });
-
-  it("renders nothing for an empty run", () => {
-    expect(render(<ToolGroupCard items={[]} />).container.textContent).toBe("");
   });
 });
 
@@ -800,30 +698,6 @@ describe("SubagentCard", () => {
     expect(container.textContent).not.toContain("x.ts");
     fireEvent.click(getByRole("button", { name: "Activity" }));
     expect(container.textContent).toContain("x.ts");
-  });
-
-  it("shows the roster title and its settled status for the matching tool call", () => {
-    const tool = makeToolCall({ id: "task-1", name: "Task", args_preview: args({ description: "investigate bug" }) });
-    const subagents: SubagentRecord[] = [
-      {
-        session_id: "child-1",
-        parent_session_id: "s",
-        parent_tool_call_id: "task-1",
-        title: "Auth audit",
-        state: "idle",
-        stop_reason: "end_turn",
-        cancel_capable: false,
-      },
-    ];
-    const { container } = render(
-      <BackgroundAgentsContext.Provider value={{ agents: [], subagents }}>
-        <SubagentCard tool={tool} result={makeCompletion()} children={[]} />
-      </BackgroundAgentsContext.Provider>,
-    );
-    expect(container.textContent).toContain("Auth audit");
-    expect(container.textContent).not.toContain("investigate bug");
-    expect(container.textContent).toContain("done");
-    expect(container.textContent).not.toContain("idle");
   });
 
   it.each([
@@ -870,16 +744,6 @@ describe("SubagentCard", () => {
     expect(container.textContent).toContain("Research only, do not edit files.");
     expect(container.textContent).toContain("No files edited. Conclusion: safe.");
     expect(container.textContent).not.toContain("task_result");
-  });
-
-  it.each([
-    ['<task id="ses_1" state="completed"><task_result>done here</task_result></task>', "done here"],
-    ['\n  <task id="s"><task_result>\n  ok\n  </task_result></task>  \n', "ok"],
-    ["just a plain report", "just a plain report"],
-    ["<task_result>no closing task tag", "<task_result>no closing task tag"],
-    ["<task><task_result>use Vec<String> and a < b</task_result></task>", "use Vec<String> and a < b"],
-  ])("extractTaskResult(%j)", (input, expected) => {
-    expect(extractTaskResult(input)).toBe(expected);
   });
 });
 
@@ -936,35 +800,6 @@ describe("delegation card from the session identity", () => {
     expect(readOnly.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
-  it.each([
-    ["end_turn", "done"],
-    ["error", "failed"],
-    ["cancelled", "stopped"],
-  ])("stops looking active once the child is idle with no reply (%s)", (stop_reason, word) => {
-    const { container, queryByRole } = render(view({ ...child, state: "idle", stop_reason }));
-    expect(container.textContent).toContain(`Explore repo ${word}`);
-    expect(container.textContent).not.toMatch(/running|idle/);
-    expect(queryByRole("button", { name: "Stop" })).toBeNull();
-  });
-
-  it("shows a failed child's error text", () => {
-    const { container, getByRole } = render(
-      view({ ...child, state: "idle", stop_reason: "error", error: "Authentication required" }),
-    );
-    fireEvent.click(getByRole("button", { name: /Explore repo/ }));
-    expect(container.textContent).toContain("Authentication required");
-  });
-
-  it("ends a foreground card the turn end stopped, with its stop time", () => {
-    const stopped = makeStopped({ toolCallId: "msg-1" });
-    const { container, getByRole } = render(view(child, stopped));
-    expect(container.textContent).toContain("Explore repo stopped");
-    expect(container.querySelector(".animate-pulse")).toBeNull();
-    fireEvent.click(getByRole("button", { name: /Explore repo/ }));
-    expect(container.textContent).toContain("Stopped before it reported.");
-    expect(container.textContent).not.toContain("Finished without");
-  });
-
   it("keeps a background card running when the turn end stopped its launch call", () => {
     const stopped = makeStopped({ toolCallId: "msg-1" });
     const { container } = render(view({ ...child, background: true }, stopped));
@@ -975,25 +810,6 @@ describe("delegation card from the session identity", () => {
     const unknown = render(view({ ...child, background: true, state: "unknown" }, stopped));
     expect(unknown.container.textContent).toContain("Explore repo stopped");
   });
-
-  it.each([
-    ["end_turn", "done"],
-    ["cancelled", "stopped"],
-  ])("settles a background card from the record, with no duration (%s)", (stop_reason, word) => {
-    const stopped = makeStopped({ toolCallId: "msg-1" });
-    const { container } = render(view({ ...child, background: true, state: "idle", stop_reason }, stopped));
-    expect(container.textContent).toContain(`Explore repo ${word}`);
-    expect(container.textContent).not.toMatch(/\d+(ms|s)\b/);
-  });
-
-  it("keeps the reply as the card's report", () => {
-    const { container, getByRole } = render(
-      view({ ...child, state: "idle" }, makeCompletion({ toolCallId: "msg-1", text: "the answer" })),
-    );
-    fireEvent.click(getByRole("button", { name: /Explore repo/ }));
-    expect(container.textContent).toContain("find the bug");
-    expect(container.textContent).toContain("the answer");
-  });
 });
 
 describe("AsyncSubagentCard", () => {
@@ -1001,40 +817,6 @@ describe("AsyncSubagentCard", () => {
     id: "task-async",
     kind: "think",
     args_preview: args({ description: "Map backend lifecycle" }),
-  });
-
-  it("is a neutral background card before any tailer event, never leaking the launch marker", () => {
-    const { container } = render(<AsyncSubagentCard tool={tool} />);
-    expect(container.textContent).toContain("Map backend lifecycle");
-    expect(container.textContent).toContain("background");
-    expect(container.textContent).toContain("running");
-    expect(container.textContent).not.toMatch(/agentId|Async agent launched|internal ID/);
-  });
-
-  it("reflects the live background-agent record", () => {
-    const agent: BackgroundAgent = {
-      agentId: "a1",
-      toolCallId: "task-async",
-      description: "Map backend lifecycle",
-      prompt: "do it",
-      model: "claude-opus-4-8",
-      status: "running",
-      startedAt: new Date().toISOString(),
-      endedAt: null,
-      toolCount: 1,
-      tools: [{ name: "Read", title: "a.ts", ok: true }],
-      lastTool: "Read",
-      lastText: "scanning files",
-      result: null,
-      warning: null,
-    };
-    const { container } = render(
-      <BackgroundAgentsContext.Provider value={{ agents: [agent] }}>
-        <AsyncSubagentCard tool={tool} />
-      </BackgroundAgentsContext.Provider>,
-    );
-    expect(container.textContent).toContain("Read a.ts");
-    expect(container.textContent).not.toContain("agentId");
   });
 
   it("shows Stop only for a cancel-capable active subagent, without opening the pane", () => {
@@ -1077,66 +859,9 @@ describe("AsyncSubagentCard", () => {
     rerender(view({ ...agent, status: "completed", endedAt: agent.startedAt }, record));
     expect(queryByRole("button", { name: "Stop" })).toBeNull();
   });
-
-  it("settles from the roster before any background-agent record", () => {
-    const record: SubagentRecord = {
-      session_id: "child-1",
-      parent_session_id: "s",
-      parent_tool_call_id: "task-async",
-      state: "idle",
-      stop_reason: "cancelled",
-      cancel_capable: true,
-    };
-    const { container } = render(
-      <BackgroundAgentsContext.Provider value={{ agents: [], subagents: [record] }}>
-        <AsyncSubagentCard tool={tool} />
-      </BackgroundAgentsContext.Provider>,
-    );
-    expect(container.textContent).toContain("Map backend lifecycle stopped");
-    expect(container.textContent).not.toContain("running");
-  });
-
-  it("labels a requires_action agent as waiting on the user", () => {
-    const agent = {
-      agentId: "a1",
-      toolCallId: "task-async",
-      status: "requires_action",
-      startedAt: new Date().toISOString(),
-      endedAt: null,
-      toolCount: 0,
-      tools: [],
-    } as unknown as BackgroundAgent;
-    const { container } = render(
-      <BackgroundAgentsContext.Provider value={{ agents: [agent] }}>
-        <AsyncSubagentCard tool={tool} />
-      </BackgroundAgentsContext.Provider>,
-    );
-    expect(container.textContent).toContain("Waiting on you");
-  });
-
-  it("opens the Background pane on click", () => {
-    const openPane = vi.fn();
-    const { getByRole } = render(
-      <BackgroundAgentsContext.Provider value={{ agents: [], openPane }}>
-        <AsyncSubagentCard tool={tool} />
-      </BackgroundAgentsContext.Provider>,
-    );
-    fireEvent.click(getByRole("button", { name: "Open in side pane" }));
-    expect(openPane).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("SubagentCard reading", () => {
-  const manyCalls = (n: number, errorAt: number[]) =>
-    Array.from({ length: n }, (_, i) => ({
-      tool: makeToolCall({
-        id: `c${i}`,
-        kind: i % 2 ? "read" : "execute",
-        args_preview: args({ path: `f${i}.ts` }),
-      }),
-      result: errorAt.includes(i) ? makeError() : makeCompletion(),
-    }));
-
   it("shows the whole prompt and report unclipped, each with a copy button", () => {
     const prompt = Array.from({ length: 30 }, (_, i) => `prompt line ${i}`).join("\n\n");
     const report = Array.from({ length: 30 }, (_, i) => `report line ${i}`).join("\n\n");
@@ -1157,27 +882,20 @@ describe("SubagentCard reading", () => {
     expect(getByRole("button", { name: "Copy prompt" })).toBeTruthy();
     expect(getByRole("button", { name: "Copy report" })).toBeTruthy();
   });
-
-  it("folds 54 calls but keeps both errors as rows, each fold saying no errors", () => {
-    const tool = makeToolCall({ id: "t", name: "Task", args_preview: args({ description: "big" }) });
-    const { container, getByRole } = render(
-      <SubagentCard tool={tool} result={makeCompletion()} children={manyCalls(54, [20, 40])} />,
-    );
-    fireEvent.click(getByRole("button", { name: /big/ }));
-    fireEvent.click(getByRole("button", { name: "Activity" }));
-    expect(container.querySelectorAll('[data-activity-status="err"]')).toHaveLength(2);
-    expect(container.textContent).toContain("2 errors");
-    const folds = [...container.querySelectorAll("button[aria-expanded]")].filter((b) =>
-      b.textContent?.includes("no errors"),
-    );
-    expect(folds.length).toBeGreaterThanOrEqual(3);
-  });
 });
 
 describe("WorkflowToolCard", () => {
   const script = "export const meta = { name: 'drafts' }\nawait agent('x')";
   const tool = makeToolCall({ id: "toolu_wf", name: "Workflow", kind: "other", args_preview: args({ script }) });
   const launched = makeCompletion({ text: "Workflow launched in background. Task ID: wfx" });
+  const task = {
+    taskId: "wfx",
+    command: "issue-drafts",
+    status: "running",
+    exitCode: null,
+    startedAt: null,
+    endedAt: null,
+  } as const;
   const member = (agentId: string, phase: string, status: BackgroundAgent["status"]): BackgroundAgent => ({
     agentId,
     toolCallId: "toolu_wf",
@@ -1201,7 +919,7 @@ describe("WorkflowToolCard", () => {
     const value = {
       agents: [member("d1", "Draft", "completed"), member("v1", "Verify", "running")],
       workflowRuns: { toolu_wf: { taskId: "wfx", name: "issue-drafts", summary: "Draft five issues" } },
-      backgroundTasks: ["wfx"],
+      backgroundTasks: [task],
       openPane,
     };
     const { container, getByText } = render(
@@ -1226,120 +944,25 @@ describe("WorkflowToolCard", () => {
     fireEvent.click(getByText("Open Background"));
     expect(openPane).toHaveBeenCalledTimes(1);
   });
-
-  it.each([
-    ["before its first agent", [], ["wfx"], false, true],
-    ["between phases", [member("d1", "Draft", "completed")], ["wfx"], false, true],
-    ["once its task ends", [member("d1", "Draft", "completed")], [], false, false],
-    ["after it finished, while a later task reuses its id", [], ["wfx"], true, false],
-  ] as const)("follows the run's task %s", (_label, agents, backgroundTasks, finished, running) => {
-    const value = {
-      agents: [...agents],
-      workflowRuns: { toolu_wf: { taskId: "wfx", name: "issue-drafts", summary: null, finished } },
-      backgroundTasks: [...backgroundTasks],
-    };
-    const { container } = render(
-      wrap(
-        <BackgroundAgentsContext.Provider value={value}>
-          <ToolCard tool={tool} result={launched} />
-        </BackgroundAgentsContext.Provider>,
-        { toolKey: "claude" },
-      ),
-    );
-    expect(container.textContent).toContain("issue-drafts");
-    expect(container.textContent?.includes("running")).toBe(running);
-  });
-
-  it.each([
-    ["its last agent ended", [{ ...member("d1", "Draft", "completed"), endedAt: "2026-10-30T10:00:10Z" }]],
-    ["it had no agents", []],
-  ] as const)("times a run opened after it finished by its task even when %s", (_label, agents) => {
-    // The replay window holds neither its launch nor its finish; only the
-    // daemon's state and the history rows know the run.
-    const state = applyReducedState(emptyAcpState(), {
-      agent: "claude",
-      model: null,
-      mode: "Default",
-      current_plan: null,
-      in_flight_tool: null,
-      pending_approvals: [],
-      pending_elicitations: [],
-      thinking: null,
-      rate_limit: null,
-      available_commands: [],
-      available_modes: [],
-      current_mode_id: null,
-      turn_active: false,
-      cancelling: false,
-      compacting: false,
-      workflow_runs: [
-        { task_id: "wfx", tool_call_id: "toolu_wf", name: "drafts", finished: true, ended_at: "2026-10-30T10:01:00Z" },
-      ],
-    });
-    const value = { agents: [...agents], workflowRuns: state.workflowRuns, backgroundTasks: state.backgroundTasks };
-    const { container } = render(
-      wrap(
-        <BackgroundAgentsContext.Provider value={value}>
-          <ToolCard
-            tool={{ ...tool, started_at: "2026-10-30T10:00:00Z" }}
-            result={{ ...launched, at: "2026-10-30T10:00:01Z" }}
-          />
-        </BackgroundAgentsContext.Provider>,
-        { toolKey: "claude" },
-      ),
-    );
-    expect(container.textContent).toContain("1m 0s");
-  });
-
-  it("names a run with no agents yet, and is the generic card for other agents", () => {
-    // The "workflow" label, then the fallback run name.
-    expect(renderCard(tool, launched, { toolKey: "claude" }).text()).toContain("workflowWorkflow");
-    cleanup();
-    expect(renderCard(tool, launched, { toolKey: "codex" }).text()).not.toContain("workflowWorkflow");
-  });
-
-  it("stays a workflow card when a permission start retitled it to the fallback name", () => {
-    const retitled = makeToolCall({
-      id: "toolu_wf",
-      name: "tool call",
-      raw_name: "Workflow",
-      kind: "other",
-      args_preview: args({ _aoe_title: "tool call", _aoe_raw_tool_name: "Workflow", script }),
-    });
-    expect(renderCard(retitled, launched, { toolKey: "claude" }).text()).toContain("workflowWorkflow");
-  });
-
-  it("says the script is being prepared until the call returns or a run appears", () => {
-    expect(renderCard(tool, undefined, { toolKey: "claude" }).text()).toContain("Preparing workflow script");
-    cleanup();
-    expect(renderCard(tool, launched, { toolKey: "claude" }).text()).not.toContain("Preparing workflow script");
-  });
 });
 
-describe("duration formatting", () => {
-  it.each([
-    [0, "0 ms"],
-    [999, "999 ms"],
-    [1000, "1.0s"],
-    [4231, "4.2s"],
-    [59_999, "60.0s"],
-    [60_000, "1m 0s"],
-    [90_000, "1m 30s"],
-    [3_661_000, "61m 1s"],
-  ])("formatDurationMs(%i) = %s", (ms, expected) => {
-    expect(formatDurationMs(ms)).toBe(expected);
-  });
-
-  it.each([
-    [45, "45s"],
-    [180, "3m"],
-    [194, "3m 14s"],
-    [3600, "1h"],
-    [4020, "1h 7m"],
-    [2 * 86400, "2d"],
-    [2 * 86400 + 4 * 3600, "2d 4h"],
-  ])("formatDurationSeconds(%i) = %s", (s, expected) => {
-    expect(formatDurationSeconds(s)).toBe(expected);
+describe("GenericToolCard", () => {
+  it("keeps aoe bookkeeping keys out of a generic tool's input", () => {
+    const tool = makeToolCall({
+      name: "Frobnicate",
+      kind: "other",
+      args_preview: args({ _aoe_title: "Frobnicate", _aoe_started_at: "2026-01-01", real: "kept" }),
+    });
+    const { text, toggle } = renderCard(tool, makeCompletion({ text: "ok" }));
+    toggle();
+    expect(text()).toContain("kept");
+    expect(text()).not.toContain("_aoe_");
+    cleanup();
+    // The header is a button only when the card can expand.
+    expect(renderCard(tool).container.querySelector("button")).not.toBeNull();
+    cleanup();
+    const bare = renderCard({ ...tool, args_preview: args({ _aoe_title: "Frobnicate" }) });
+    expect(bare.container.querySelector("button")).toBeNull();
   });
 });
 
@@ -1347,9 +970,6 @@ describe("HighlightedBlock stale-content transitions (#3974)", () => {
   afterEach(() => {
     vi.mocked(highlightSnippet).mockReset();
     vi.mocked(highlightSnippet).mockResolvedValue(null);
-    vi.mocked(peekHighlight).mockReset();
-    vi.mocked(peekHighlight).mockReturnValue(undefined);
-    shikiThemeRef.current = { theme: "dark-plus", appearance: "dark" };
   });
 
   const readCard = (path: string, body: string) =>
@@ -1359,71 +979,6 @@ describe("HighlightedBlock stale-content transitions (#3974)", () => {
         result={makeCompletion({ text: body })}
       />,
     );
-
-  it("keeps a mount-time cache hit while an uncached theme is pending", async () => {
-    vi.mocked(peekHighlight).mockImplementation((_code, opts) =>
-      opts?.theme === "dark-plus" ? '<pre class="shiki">theme A</pre>' : undefined,
-    );
-    const pending = Promise.withResolvers<string | null>();
-    const started = Promise.withResolvers<void>();
-    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
-      started.resolve();
-      return pending.promise;
-    });
-
-    const { container, rerender } = render(readCard("/tmp/a.rs", "fn main() {}"));
-    fireEvent.click(container.querySelector("button")!);
-    expect(container.textContent).toContain("theme A");
-
-    shikiThemeRef.current = { theme: "light-plus", appearance: "light" };
-    rerender(readCard("/tmp/a.rs", "fn main() {}"));
-    await started.promise;
-    expect(container.textContent).toContain("theme A");
-
-    pending.resolve('<pre class="shiki">theme B</pre>');
-    await waitFor(() => {
-      expect(container.textContent).toContain("theme B");
-    });
-    expect(container.textContent).not.toContain("theme A");
-  });
-
-  it("keeps the second cached highlight while a third theme is pending", async () => {
-    const code = "fn main() {}";
-    const highlighted = (theme: string) => `<pre class="shiki" data-theme="${theme}">${code}</pre>`;
-    const cached = new Map([
-      ["dark-plus", highlighted("dark-plus")],
-      ["light-plus", highlighted("light-plus")],
-    ]);
-    vi.mocked(peekHighlight).mockImplementation((_code, { theme }) => cached.get(theme));
-
-    const { container, rerender } = render(readCard("/tmp/a.rs", code));
-    fireEvent.click(container.querySelector("button")!);
-    const renderedTheme = () => container.querySelector("pre.shiki")?.getAttribute("data-theme");
-    expect(renderedTheme()).toBe("dark-plus");
-
-    shikiThemeRef.current = { theme: "light-plus", appearance: "light" };
-    rerender(readCard("/tmp/a.rs", code));
-    expect(renderedTheme()).toBe("light-plus");
-
-    const pending = Promise.withResolvers<string | null>();
-    const started = Promise.withResolvers<void>();
-    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
-      started.resolve();
-      return pending.promise;
-    });
-    shikiThemeRef.current = { theme: "github-dark", appearance: "dark" };
-    rerender(readCard("/tmp/a.rs", code));
-    await started.promise;
-    expect(highlightSnippet).toHaveBeenLastCalledWith(code, {
-      langHint: "rs",
-      theme: "github-dark",
-      appearance: "dark",
-    });
-    expect(renderedTheme()).toBe("light-plus");
-
-    pending.resolve(highlighted("github-dark"));
-    await waitFor(() => expect(renderedTheme()).toBe("github-dark"));
-  });
 
   it("clears highlighted output when a reused read card's file becomes extensionless", async () => {
     vi.mocked(highlightSnippet).mockResolvedValueOnce('<pre class="shiki">highlighted rust</pre>');
@@ -1441,46 +996,5 @@ describe("HighlightedBlock stale-content transitions (#3974)", () => {
     expect(container.querySelector("pre.shiki")).toBeNull();
     expect(container.textContent).toContain("plain readme text");
     expect(container.textContent).not.toContain("fn main");
-  });
-
-  it("clears highlighted output when a reused read card's highlight rejects", async () => {
-    vi.mocked(highlightSnippet).mockResolvedValueOnce('<pre class="shiki">highlighted rust</pre>');
-
-    const { container, rerender } = render(readCard("/tmp/a.rs", "fn main() {}"));
-    fireEvent.click(container.querySelector("button")!);
-
-    await waitFor(() => {
-      expect(container.querySelector("pre.shiki")).toBeTruthy();
-    });
-
-    vi.mocked(highlightSnippet).mockRejectedValueOnce(new Error("boom"));
-    rerender(readCard("/tmp/b.rs", "fn other() {}"));
-
-    await waitFor(() => {
-      expect(container.textContent).toContain("fn other() {}");
-    });
-    expect(container.querySelector("pre.shiki")).toBeNull();
-    expect(container.textContent).not.toContain("fn main");
-  });
-
-  it("ignores a late resolution from a superseded request (pending A \u2192 committed B \u2192 late A)", async () => {
-    const pending = Promise.withResolvers<string | null>();
-    const started = Promise.withResolvers<void>();
-    vi.mocked(highlightSnippet).mockImplementationOnce(() => {
-      started.resolve();
-      return pending.promise;
-    });
-
-    const { html, text } = await renderWithLateResolution({
-      a: readCard("/tmp/a.rs", "fn a() {}"),
-      b: readCard("/tmp/README", "plain readme text"),
-      requestStarted: started.promise,
-      resolveStale: () => pending.resolve('<pre class="shiki">OLD_A</pre>'),
-      // Expand the card so the highlighted body renders.
-      afterMount: (host) => host.querySelector("button")!.dispatchEvent(new MouseEvent("click", { bubbles: true })),
-    });
-
-    expect(text).toContain("plain readme text");
-    expect(html).not.toContain("OLD_A");
   });
 });

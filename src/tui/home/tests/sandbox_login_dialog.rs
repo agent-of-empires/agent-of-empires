@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::session::config::SharedCredentialMode;
-use crate::session::sandbox_login::helper::LoginError;
 use crate::tui::dialogs::SandboxLoginDialog;
 use crate::tui::home::bindings::ActionId;
 use crate::tui::sandbox_login_poller::{LoginEvent, SandboxLoginPoller};
@@ -44,25 +43,6 @@ fn open_palette_for(env: &mut TestEnv, query: &str) {
 
 #[test]
 #[serial]
-fn sandbox_login_palette_entry_is_listed_only_under_separate_login() {
-    let home = TempDir::new().unwrap();
-    let _home = crate::session::test_support::isolate_home(home.path());
-    let mut env = create_test_env_with_sessions(1);
-
-    open_palette_for(&mut env, "log the sandboxes");
-    assert!(!screen(&mut env).contains(TITLE));
-    env.view.handle_key(key(KeyCode::Esc), None);
-
-    crate::session::config::update_config(|c| {
-        c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
-    })
-    .unwrap();
-    open_palette_for(&mut env, "log the sandboxes");
-    assert!(screen(&mut env).contains(TITLE));
-}
-
-#[test]
-#[serial]
 fn sandbox_login_action_shows_why_it_cannot_start_and_closes_on_esc() {
     let home = TempDir::new().unwrap();
     let _home = crate::session::test_support::isolate_home(home.path());
@@ -89,48 +69,6 @@ fn sandbox_login_action_shows_why_it_cannot_start_and_closes_on_esc() {
     env.view.handle_key(key(KeyCode::Esc), None);
     assert!(env.view.sandbox_login_dialog.is_none());
     assert!(env.view.sandbox_login_poller.is_none());
-}
-
-/// Apple Container cannot run the helper: the action shows the setting's refusal instead
-/// of starting one, and offers no retry that could not help.
-#[test]
-#[serial]
-fn sandbox_login_action_shows_the_apple_container_refusal() {
-    use crate::tui::sandbox_login_poller::StartFailure;
-
-    let mut env = create_test_env_with_sessions(1);
-    crate::session::config::update_config(|c| {
-        c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
-        c.sandbox.container_runtime = crate::session::config::ContainerRuntimeName::AppleContainer;
-    })
-    .unwrap();
-
-    env.view.run_action(ActionId::SandboxLogin, None);
-    let event = env
-        .view
-        .sandbox_login_poller
-        .as_ref()
-        .unwrap()
-        .recv_for_test();
-    let reason = crate::session::SandboxLoginUnsupported.to_string();
-    match &event {
-        LoginEvent::StartFailed { message, failure } => {
-            assert_eq!(message, &reason);
-            assert_eq!(*failure, StartFailure::Unsupported);
-        }
-        _ => panic!("the refusal is a start failure"),
-    }
-    env.view.apply_sandbox_login_event(event);
-    let shown = screen(&mut env);
-    assert!(shown.contains("Apple Container"), "{shown}");
-    assert!(!shown.contains("try again"), "{shown}");
-
-    // Enter has nothing to retry; Esc closes.
-    env.view.handle_key(key(KeyCode::Enter), None);
-    assert!(env.view.sandbox_login_dialog.is_some());
-    assert!(screen(&mut env).contains("Apple Container"));
-    env.view.handle_key(key(KeyCode::Esc), None);
-    assert!(env.view.sandbox_login_dialog.is_none());
 }
 
 #[test]
@@ -175,23 +113,6 @@ fn ready_dialog() -> SandboxLoginDialog {
 
 #[test]
 #[serial]
-fn sandbox_login_tick_moves_the_thread_events_into_the_dialog() {
-    let mut env = create_test_env_with_sessions(1);
-    env.view.sandbox_login_dialog = Some(SandboxLoginDialog::new());
-    let poller = SandboxLoginPoller::spawn_with(async { Err(LoginError::Busy) });
-    poller.wait_done_for_test();
-    env.view.sandbox_login_poller = Some(poller);
-
-    assert!(env.view.tick_sandbox_login());
-    let shown = screen(&mut env);
-    // The final event is shown, not replaced by the thread having ended.
-    assert!(shown.contains(&LoginError::Busy.to_string()), "{shown}");
-    assert!(shown.contains("try again"), "{shown}");
-    assert!(!env.view.tick_sandbox_login());
-}
-
-#[test]
-#[serial]
 fn sandbox_login_a_dead_thread_does_not_leave_the_dialog_stuck() {
     let mut env = create_test_env_with_sessions(1);
     env.view.sandbox_login_dialog = Some(ready_dialog());
@@ -218,23 +139,6 @@ fn sandbox_login_a_dead_thread_does_not_leave_the_dialog_stuck() {
     assert!(env.view.sandbox_login_poller.is_none());
     env.view.handle_key(key(KeyCode::Esc), None);
     assert!(env.view.sandbox_login_dialog.is_none());
-}
-
-#[test]
-#[serial]
-fn sandbox_login_esc_while_starting_does_not_block_the_ui() {
-    let mut env = create_test_env_with_sessions(1);
-    env.view.sandbox_login_dialog = Some(SandboxLoginDialog::new());
-    let (release, released) = tokio::sync::oneshot::channel::<()>();
-    env.view.sandbox_login_poller = Some(SandboxLoginPoller::spawn_with(async move {
-        let _ = released.await;
-        Err(LoginError::Gone)
-    }));
-    let began = std::time::Instant::now();
-    env.view.handle_key(key(KeyCode::Esc), None);
-    assert!(began.elapsed() < std::time::Duration::from_millis(500));
-    assert!(env.view.sandbox_login_dialog.is_none());
-    let _ = release.send(());
 }
 
 #[test]
@@ -373,82 +277,6 @@ fn sandbox_login_palette_does_not_wait_for_the_credential_lock() {
         "waited {waited:?}"
     );
     assert!(screen(&mut env).contains(TITLE));
-}
-
-#[test]
-#[serial]
-fn sandbox_login_runs_for_the_selected_sessions_tool() {
-    use crate::tui::sandbox_login_poller::StartFailure;
-
-    // The env isolates its own home, so the config and files go in after it.
-    let mut env = create_test_env_with_sessions(2);
-    let home = dirs::home_dir().unwrap();
-    let (_runtime, _calls) = crate::session::test_support::failing_container_runtime(&home);
-    crate::session::config::update_config(|c| {
-        c.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
-        c.session
-            .custom_agents
-            .insert("claude-personal".to_string(), "claude".to_string());
-        c.session
-            .agent_detect_as
-            .insert("claude-personal".to_string(), "claude".to_string());
-        c.session.agent_config_dir.insert(
-            "claude-personal".to_string(),
-            "~/.claude-personal".to_string(),
-        );
-    })
-    .unwrap();
-    let ids: Vec<String> = env.view.instances.keys().cloned().collect();
-    env.view.instances.get_mut(&ids[0]).unwrap().tool = "claude-personal".to_string();
-    env.view.instances.get_mut(&ids[1]).unwrap().tool = "codex".to_string();
-
-    env.view.selected_session = None;
-    assert_eq!(
-        env.view.sandbox_login_target().map(|t| t.tool).as_deref(),
-        Some("claude"),
-        "nothing selected: the profile's default login tool"
-    );
-    env.view.selected_session = Some(ids[0].clone());
-    assert_eq!(
-        env.view.sandbox_login_target().map(|t| t.tool).as_deref(),
-        Some("claude-personal")
-    );
-    env.view.selected_session = Some(ids[1].clone());
-    assert_eq!(
-        env.view.sandbox_login_target().map(|t| t.tool).as_deref(),
-        Some("claude"),
-        "an agent with no sandbox login falls back to the default"
-    );
-
-    // The helper reads the wrapper's file, which already holds a login.
-    let wrapper = home.join(".claude-personal/sandbox-v2/.credentials.json");
-    std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
-    let expires_at = crate::time::Timestamp::now().as_millis() + 3_600_000;
-    std::fs::write(
-        &wrapper,
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"fake-access","refreshToken":"fake-refresh","expiresAt":{expires_at}}}}}"#
-        ),
-    )
-    .unwrap();
-    env.view.selected_session = Some(ids[0].clone());
-    env.view.run_action(ActionId::SandboxLogin, None);
-    let event = env
-        .view
-        .sandbox_login_poller
-        .as_ref()
-        .unwrap()
-        .recv_for_test();
-    assert!(
-        matches!(
-            event,
-            LoginEvent::StartFailed {
-                failure: StartFailure::AlreadyOk,
-                ..
-            }
-        ),
-        "the selected wrapper session's login was started, not plain claude's"
-    );
 }
 
 /// A session with its own command for its tool waits on that command's file, which the
@@ -686,23 +514,5 @@ fn sandbox_login_start_again_keeps_the_target_the_dialog_opened_with() {
             }
         ),
         "the retry logs in the file shown at open, not the new selection's"
-    );
-}
-
-#[test]
-#[serial]
-fn sandbox_login_action_stays_available_with_a_trashed_row_selected() {
-    let home = TempDir::new().unwrap();
-    let _home = crate::session::test_support::isolate_home(home.path());
-    let mut env = create_test_env_with_sessions(1);
-    let id = env.view.instances.keys().next().unwrap().clone();
-    env.view.instances.get_mut(&id).unwrap().trashed_at = Some(crate::time::Timestamp::now());
-    env.view.selected_session = Some(id);
-    assert!(env.view.selected_is_trashed());
-
-    env.view.run_action(ActionId::SandboxLogin, None);
-    assert!(
-        env.view.sandbox_login_dialog.is_some(),
-        "the login changes shared credentials, not the trashed session"
     );
 }

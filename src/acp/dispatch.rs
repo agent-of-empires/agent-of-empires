@@ -22,6 +22,16 @@ pub enum PromptDispatch {
 
 pub use aoe_daemon_client::QueueReason;
 
+/// Durable outcome of a submitted ID after it leaves the queue or starts dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptReceipt {
+    /// The daemon began the handoff, but has no durable confirmation of its outcome.
+    DeliveryUnknown,
+    Delivered,
+    Cleared,
+}
+
 /// Worker-liveness inputs the endpoint already computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerLiveness {
@@ -46,7 +56,8 @@ pub fn decide(state: &AcpState, worker: WorkerLiveness) -> PromptDispatch {
             reason: QueueReason::WorkerDown,
         };
     }
-    if state.integration_lost.is_some() {
+    // Without a worker, a send launches one instead of reaching the one that lost its sign-in.
+    if state.integration_lost.is_some() || (worker.running && state.sign_in_required) {
         return PromptDispatch::Queued {
             reason: QueueReason::IntegrationLost,
         };
@@ -134,90 +145,67 @@ mod tests {
         );
     }
 
-    /// A queue holds for every reason a prompt would park, and for nothing a prompt would
-    /// go through: a steerable turn takes it, unless its first message is a solo command.
+    /// A worker that ended for want of a sign-in counts as running while its replacement backs off,
+    /// so neither a prompt nor the queue may reach it before a session is assigned.
     #[test]
-    fn a_queue_holds_exactly_when_its_first_message_would_park() {
-        const LIVE: (bool, bool, bool) = (true, false, false);
-        let lost = || {
-            let mut s = state((false, false, false, false));
-            s.integration_lost = Some(crate::acp::state::IntegrationLostReason::HoldOverflow);
-            s
+    fn a_missing_sign_in_holds_prompts_until_a_session_is_assigned() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+        use crate::acp::state::{
+            Event, NativeAvailabilityProjection, NativeEventSubject, NativeSubjectEvent,
+            StartupCause,
         };
-        for (label, s, live, solo, expected) in [
-            (
-                "turn active",
-                state((true, false, false, false)),
-                LIVE,
-                false,
-                Some(QueueReason::TurnActive),
-            ),
-            (
-                "cancelling",
-                state((true, false, true, false)),
-                LIVE,
-                false,
-                Some(QueueReason::Cancelling),
-            ),
-            (
-                "compacting",
-                state((true, false, false, true)),
-                LIVE,
-                false,
-                Some(QueueReason::Compacting),
-            ),
-            (
-                "worker down",
-                state((false, false, false, false)),
-                (false, false, false),
-                false,
-                Some(QueueReason::WorkerDown),
-            ),
-            (
-                "integration lost",
-                lost(),
-                LIVE,
-                false,
-                Some(QueueReason::IntegrationLost),
-            ),
-            (
-                "steerable turn",
-                state((true, true, false, false)),
-                LIVE,
-                false,
-                None,
-            ),
-            (
-                "steerable turn, solo first",
-                state((true, true, false, false)),
-                LIVE,
-                true,
-                Some(QueueReason::TurnActive),
-            ),
-            (
-                "idle",
-                state((false, false, false, false)),
-                LIVE,
-                false,
-                None,
-            ),
-            (
-                "rate-limit park, no turn",
-                state((false, false, false, false)),
-                (false, false, true),
-                false,
-                None,
-            ),
-            (
-                "idle-dormant",
-                state((false, false, false, false)),
-                (false, true, false),
-                false,
-                None,
-            ),
-        ] {
-            assert_eq!(queue_hold(&s, worker(live), solo), expected, "{label}");
+        let current = EventMetadata {
+            scope: EventScope::SessionCurrent,
+            ..EventMetadata::history()
+        };
+        let stopped = |reason: &str| Event::Stopped {
+            reason: reason.into(),
+            initiator: None,
+        };
+        let mut s = state((false, false, false, false));
+        let lost = [
+            Event::AgentStartupError {
+                message: "Authentication required".into(),
+                cause: Some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+                native_subject: None,
+            },
+            stopped("user_stopped"),
+            stopped("prompt_failed"),
+        ];
+        for (seq, event) in (1..).zip(lost) {
+            s.apply_scoped_event(seq, &event, &current).unwrap();
+            let held = PromptDispatch::Queued {
+                reason: QueueReason::IntegrationLost,
+            };
+            assert_eq!(decide(&s, worker((true, false, false))), held);
+            assert!(!s.accepts_queue_drain());
         }
+        let mut projection = NativeAvailabilityProjection::default();
+        projection.ready = true;
+        s.apply_native_availability(projection);
+        assert!(!s.accepts_queue_drain());
+        s.apply_native_availability(NativeAvailabilityProjection::default());
+
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+            connection_ready: true,
+            native_subject: Some(NativeEventSubject {
+                context: serde_json::from_value(serde_json::to_value([0_u8; 32]).unwrap()).unwrap(),
+                owner: None,
+                kind: NativeSubjectEvent::ChannelReady,
+            }),
+        };
+        s.apply_scoped_event(4, &assigned, &current).unwrap();
+        assert_eq!(
+            decide(&s, worker((true, false, false))),
+            PromptDispatch::Sent
+        );
+        assert!(!s.accepts_queue_drain());
+
+        // The reconciler checks queue drain after projecting live readiness.
+        s.apply_native_availability(projection);
+        assert!(s.accepts_queue_drain());
     }
 
     /// The decision table, keyed by the incident each row exists for.

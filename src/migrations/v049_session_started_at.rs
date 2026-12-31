@@ -1,4 +1,4 @@
-//! Registered `Instance.started_at`, retired by v066.
+//! Registered `Instance.started_at`, retired by v064.
 
 use anyhow::Result;
 

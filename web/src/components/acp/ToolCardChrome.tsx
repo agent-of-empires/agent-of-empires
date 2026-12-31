@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type CSSProperties,
@@ -23,6 +24,12 @@ import { useToolExpansionStore, useToolId, type ExpansionOverride } from "./Tool
 import { useToolDisplayMode } from "./ToolDisplayMode";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { WrapBar, WrapLines, WrapToggle, useWrapState } from "./WrapToggle";
+
+/** The daemon's sentence for a reply the agent did not share. */
+export function WithheldReply({ result }: { result?: ActivityRow }) {
+  if (!result?.outputRedacted) return null;
+  return <p className="px-3 pb-1 text-meta italic text-text-secondary">{result.text}</p>;
+}
 
 export interface ToolCardProps {
   tool: ToolCall;
@@ -53,21 +60,14 @@ export function isAcpBookkeepingKey(key: string): boolean {
     key === "_aoe_parent_tool_call_id" ||
     key === "_aoe_raw_tool_name" ||
     key === "_aoe_diffs" ||
+    key === "_aoe_tool_presentation" ||
+    key === "_aoe_question" ||
     key === "_aoe_partial_output"
   );
 }
 
 export function useToolArgs(tool: ToolCall) {
   return useMemo(() => parseJsonObject(tool.args_preview), [tool.args_preview]);
-}
-
-/** Pretty-printed args minus bookkeeping keys and `omit`; the raw preview when unparseable. */
-export function useInputJson(tool: ToolCall, args: Record<string, unknown> | null, omit?: string) {
-  return useMemo<string>(() => {
-    if (!args) return tool.args_preview;
-    const rest = Object.fromEntries(Object.entries(args).filter(([k]) => !isAcpBookkeepingKey(k) && k !== omit));
-    return JSON.stringify(rest, null, 2);
-  }, [args, tool.args_preview, omit]);
 }
 
 /** Earliest start to latest completion across a run of calls; open-ended while any runs. */
@@ -138,16 +138,16 @@ function StatusDot({ status, neutral }: { status: Status; neutral?: boolean }) {
 function StatusBadge({ status }: { status: Status }) {
   if (status === "running") {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] text-text-dim">
+      <span className="inline-flex items-center gap-1 text-[11px] md:text-meta text-text-dim">
         <span className="h-1.5 w-1.5 rounded-full bg-brand-400 animate-pulse" />
         running
       </span>
     );
   }
   if (status === "err") {
-    return <span className="text-[11px] text-status-error">failed</span>;
+    return <span className="text-[11px] md:text-meta text-status-error">failed</span>;
   }
-  return <span className="text-[11px] text-text-dim">{status === "stopped" ? "stopped" : "done"}</span>;
+  return <span className="text-[11px] md:text-meta text-text-dim">{status === "stopped" ? "stopped" : "done"}</span>;
 }
 
 interface CardChromeProps {
@@ -205,8 +205,8 @@ export function CardChrome({
       >
         <StatusDot status={status} neutral={showNeutral} />
         <span className="text-text-dim">{icon}</span>
-        <span className="text-[11px] uppercase tracking-wider text-text-dim">{label}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{primary}</span>
+        <span className="text-[11px] md:text-meta uppercase tracking-wider text-text-dim">{label}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-secondary">{primary}</span>
         {meta}
         {showToolDurations && startedAt && <DurationLabel startedAt={startedAt} endedAt={endedAt} />}
         {!showNeutral && <StatusBadge status={status} />}
@@ -240,7 +240,7 @@ function DurationLabel({ startedAt, endedAt }: { startedAt: string; endedAt?: st
     "counts from the agent's first tool_call frame, which can fire before the subprocess actually starts (upstream limitation)";
   return (
     <span
-      className="text-[11px] text-text-dim tabular-nums"
+      className="text-[11px] md:text-meta text-text-dim tabular-nums"
       title={running ? `running ${text}; ${caveat}` : `${text}; ${caveat}`}
     >
       {text}
@@ -273,7 +273,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
   const [wrapped, toggleWrap] = useWrapState();
   return (
     <div className="border-t border-surface-800 bg-surface-950 px-3 py-2">
-      <div className="mb-1 flex items-center justify-between text-[10px] uppercase tracking-wider text-text-dim">
+      <div className="mb-1 flex items-center justify-between text-[10px] md:text-meta uppercase tracking-wider text-text-dim">
         <span>{label}</span>
         <span className="flex items-center">
           <WrapToggle wrapped={wrapped} onToggle={toggleWrap} />
@@ -281,7 +281,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
         </span>
       </div>
       <pre
-        className={`font-mono text-[11px] ${label === "input" ? "text-text-muted" : "text-text-secondary"} ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
+        className={`font-mono text-[11px] md:text-meta ${label === "input" ? "text-text-muted" : "text-text-secondary"} ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
       >
         {wrapped ? <WrapLines text={text} /> : text}
       </pre>
@@ -291,7 +291,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
 
 export function PlaceholderLine({ children }: { children: React.ReactNode }) {
   return (
-    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-[11px] text-text-dim italic">
+    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-meta text-text-secondary italic">
       {children}
     </div>
   );
@@ -317,17 +317,36 @@ export function unwrapMarkdownFence(text: string): { text: string; lang: string 
   return { text: m[2] ?? "", lang: m[1] ?? null };
 }
 
+const HIGHLIGHT_MAX = 20_000;
+
 export function HighlightedBlock({
   text,
   language,
   maxLines = 20,
   unwrapFence = true,
+  label,
+  bare = false,
+  copyLabel,
+  copy = true,
+  onShowAll,
+  wrap,
 }: {
   text: string;
   language?: string;
   maxLines?: number;
   /** Adapters fence their output; a file's own fences are content. */
   unwrapFence?: boolean;
+  /** Title on the wrap bar, which then serves as the block's header. */
+  label?: React.ReactNode;
+  copyLabel?: string;
+  /** False where the surrounding header already copies the same text. */
+  copy?: boolean;
+  /** Called when the reader asks for the hidden lines, so a surrounding fold can open too. */
+  onShowAll?: () => void;
+  /** Starts wrapped or not regardless of the wrap setting; the reader can still flip it. */
+  wrap?: boolean;
+  /** Inside a block that draws its own divider and background. */
+  bare?: boolean;
 }) {
   // Keyed by the inputs that produced it, so a superseded request resolving
   // before its effect cleanup renders nothing. Theme is left out of the key so
@@ -335,7 +354,8 @@ export function HighlightedBlock({
   // NUL-delimited (as the escape sequence: a raw NUL byte in source makes git
   // treat the file as binary) so field concatenations cannot collide.
   const [showAll, setShowAll] = useState(false);
-  const [wrapped, toggleWrap] = useWrapState();
+  const [wrapped, toggleWrap] = useWrapState(wrap);
+  const rootRef = useRef<HTMLDivElement>(null);
   const shiki = useShikiTheme();
   const unwrapped = unwrapFence ? unwrapMarkdownFence(text) : { text, lang: null };
   const effectiveLang = unwrapped.lang ?? language;
@@ -343,16 +363,18 @@ export function HighlightedBlock({
   const limit = showAll ? 1_000_000 : maxLines;
   const shown = lines.length <= limit ? unwrapped.text : lines.slice(0, limit).join("\n");
   const truncated = Math.max(0, lines.length - limit);
-  const inputKey = `${effectiveLang ?? ""}\u0000${shown}`;
   // Shiki cannot highlight SGR escapes, so ANSI output renders styled spans instead.
   const ansi = hasAnsi(shown);
+  // Highlighting runs on the main thread: a huge text, such as one long command line, stays plain.
+  const highlightLang = shown.length <= HIGHLIGHT_MAX ? effectiveLang : undefined;
+  const inputKey = `${highlightLang ?? ""}\u0000${shown}`;
   // A cache hit renders highlighted on first paint, so a remounted block never flashes plain text.
   const cached = useMemo(
     () =>
-      !ansi && effectiveLang
-        ? peekHighlight(shown, { langHint: effectiveLang, theme: shiki.theme, appearance: shiki.appearance })
+      !ansi && highlightLang
+        ? peekHighlight(shown, { langHint: highlightLang, theme: shiki.theme, appearance: shiki.appearance })
         : undefined,
-    [ansi, effectiveLang, shown, shiki.theme, shiki.appearance],
+    [ansi, highlightLang, shown, shiki.theme, shiki.appearance],
   );
   // Kept in sync with cache hits so a later theme switch shows the latest rendered palette.
   const [result, setResult] = useState<{ key: string; html: string } | null>(() =>
@@ -365,12 +387,12 @@ export function HighlightedBlock({
   useEffect(() => {
     if (ansi) return;
     let cancelled = false;
-    if (!effectiveLang) return;
+    if (!highlightLang) return;
     if (cached !== undefined) return;
     (async () => {
       try {
         const out = await highlightSnippet(shown, {
-          langHint: effectiveLang,
+          langHint: highlightLang,
           theme: shiki.theme,
           appearance: shiki.appearance,
         });
@@ -383,23 +405,35 @@ export function HighlightedBlock({
     return () => {
       cancelled = true;
     };
-  }, [effectiveLang, shown, inputKey, shiki.theme, shiki.appearance, ansi, cached]);
+  }, [highlightLang, shown, inputKey, shiki.theme, shiki.appearance, ansi, cached]);
 
   const html = cached ?? (result && result.key === inputKey ? result.html : null);
+  // A titled bar already spaces the text from the top, like the other titled cards.
+  const pad = label === undefined ? "px-3 py-2" : "px-3 pb-2";
 
   return (
-    <div className="border-t border-surface-800 bg-surface-950">
-      <WrapBar wrapped={wrapped} onToggle={toggleWrap} copyText={unwrapped.text} />
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      className={bare ? "outline-none" : "border-t border-surface-800 bg-surface-950 outline-none"}
+    >
+      <WrapBar
+        wrapped={wrapped}
+        onToggle={toggleWrap}
+        copyText={copy ? unwrapped.text : undefined}
+        label={label}
+        copyLabel={copyLabel}
+      />
       {ansi ? (
-        <AnsiBlock text={shown} wrapped={wrapped} />
+        <AnsiBlock text={shown} wrapped={wrapped} pad={pad} />
       ) : html ? (
         <div
-          className={`px-3 py-2 text-xs [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0 ${wrapped ? "wrap-lines" : "overflow-x-auto"}`}
+          className={`${pad} text-xs md:text-meta [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0 ${wrapped ? "wrap-lines" : "overflow-x-auto"}`}
           dangerouslySetInnerHTML={{ __html: html }}
         />
       ) : (
         <pre
-          className={`px-3 py-2 text-xs font-mono text-text-secondary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
+          className={`${pad} text-xs md:text-meta font-mono text-text-secondary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
         >
           {wrapped ? <WrapLines text={shown} /> : shown}
         </pre>
@@ -407,8 +441,13 @@ export function HighlightedBlock({
       {truncated > 0 && (
         <button
           type="button"
-          onClick={() => setShowAll(true)}
-          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-[11px] text-text-dim hover:bg-surface-800"
+          onClick={(e) => {
+            // The button goes away once every line shows; keep focus in the block instead of dropping it on the page.
+            if (document.activeElement === e.currentTarget) rootRef.current?.focus({ preventScroll: true });
+            setShowAll(true);
+            onShowAll?.();
+          }}
+          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-meta text-text-secondary hover:bg-surface-800 pointer-coarse:min-h-11"
         >
           Show {truncated} more line{truncated === 1 ? "" : "s"}
         </button>
@@ -430,7 +469,7 @@ export function splitAnsiLines(segments: AnsiSegment[]): AnsiSegment[][] {
 }
 
 /** Terminal output is column-sensitive, so it scrolls unless the block is wrapped. */
-function AnsiBlock({ text, wrapped }: { text: string; wrapped: boolean }) {
+function AnsiBlock({ text, wrapped, pad }: { text: string; wrapped: boolean; pad: string }) {
   const segments = useMemo(() => parseAnsi(text), [text]);
   const lines = useMemo(() => (wrapped ? splitAnsiLines(segments) : null), [wrapped, segments]);
   const renderSegments = (segs: AnsiSegment[]) =>
@@ -455,7 +494,7 @@ function AnsiBlock({ text, wrapped }: { text: string; wrapped: boolean }) {
     });
   return (
     <pre
-      className={`px-3 py-2 text-xs font-mono text-text-primary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
+      className={`${pad} text-xs md:text-meta font-mono text-text-primary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
     >
       {lines
         ? lines.map((segs, i) => (

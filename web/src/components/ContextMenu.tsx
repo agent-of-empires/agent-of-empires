@@ -3,7 +3,6 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
-  useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
@@ -13,13 +12,13 @@ import {
 } from "react";
 import { Check } from "lucide-react";
 import { CloseButton } from "./Dialog";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import {
   BACKDROP,
   MENU,
   MENU_HEADING,
-  MENU_HEADING_TEXT,
   MENU_ITEM,
   MENU_ITEM_DANGER,
   MENU_PHONE,
@@ -27,14 +26,29 @@ import {
   SHEET,
   SHEET_HANDLE,
 } from "../lib/surfaces";
+import { isDragActive } from "../lib/menuBus";
 import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
-// How far the sheet's header must be dragged down to dismiss it.
-const SWIPE_CLOSE_PX = 72;
+
+/** The Escape that closed a menu stays that menu's until its keyup: its repeats reach nothing underneath. */
+function keepHeldEscape() {
+  const swallow = (e: globalThis.KeyboardEvent) => {
+    if (e.key !== "Escape" || !e.repeat) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  const release = (e: globalThis.KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    window.removeEventListener("keydown", swallow, true);
+    window.removeEventListener("keyup", release, true);
+  };
+  window.addEventListener("keydown", swallow, true);
+  window.addEventListener("keyup", release, true);
+}
+
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
-/** MENU_HEADING's type, for a heading row that sets its own padding. */
 
 export function ContextMenu({
   menu,
@@ -59,8 +73,7 @@ export function ContextMenu({
   role?: "menu";
   /** Accessible name of the sheet dialog. */
   label?: string;
-  /** Sticky title row, set as a menu heading when it is plain text; on the phone sheet it carries the grab
-   *  handle and a close button. */
+  /** Sticky title row; on the phone sheet it carries the grab handle and a close button. */
   heading?: ReactNode;
   /** Escape, the close button, and a swipe down on the sheet header close it. */
   onClose?: () => void;
@@ -80,6 +93,53 @@ export function ContextMenu({
     query?.addEventListener?.("change", onClose);
     return () => query?.removeEventListener?.("change", onClose);
   }, [sheetOnMobile, onClose]);
+  // The dialogs already open when the menu opened. Any other one is in front of it.
+  const [dialogsBehind] = useState(() => new Set(document.querySelectorAll('[aria-modal="true"]')));
+  // A desktop menu leaves focus where it was, so its own onKeyDown never sees Escape. Listen in
+  // the capture phase, so the key closes the menu and reaches nothing behind it.
+  // The openers have no Escape handler of their own: whoever is in front is decided here only.
+  useEffect(() => {
+    if (modal || !onClose) return;
+    const closeOnEscape = (e: globalThis.KeyboardEvent) => {
+      // A drag cancels first, also one a menu was opened over (Shift+F10).
+      if (e.key !== "Escape" || isDragActive()) return;
+      // A held key closes one surface only: each needs its own press. Stopped before the yields below,
+      // or the handler of a focused row would close this menu on the repeat.
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      // A surface in front of the menu takes Escape first: a dialog, even one that left focus behind (Help),
+      // an open dropdown, even after focus tabbed out of it (the terminal switcher), or the popover holding
+      // focus. A text field behind the menu, such as the sidebar filter, waits its turn.
+      const popover = e.target instanceof Element ? e.target.closest('[data-owns-escape="open"]') : null;
+      if (popover && popover !== menuRef.current && !popover.matches("input")) return;
+      const dropdowns = [...document.querySelectorAll('[role="menu"][data-owns-escape="open"]')];
+      if (dropdowns.some((d) => d !== menuRef.current)) return;
+      if ([...document.querySelectorAll('[aria-modal="true"]')].some((d) => !dialogsBehind.has(d))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // Some callers focus their opener on close; focus already outside the menu stays put.
+      const active = document.activeElement;
+      const inside = menuRef.current?.contains(active) ?? false;
+      const outside = active instanceof HTMLElement && active !== document.body && !inside;
+      keepHeldEscape();
+      if (!inside) {
+        onClose();
+        if (outside) active.focus({ preventScroll: true });
+        return;
+      }
+      // The focused item goes with the menu. Close it now, so a caller that knows its opener (the ⋯ of a
+      // session row) has focused it before the fallback.
+      flushSync(onClose);
+      const next = document.activeElement;
+      if (!next || next === document.body) returnFocusTo?.current?.focus({ preventScroll: true });
+    };
+    // On window, so it runs before the app shortcuts, which capture on document.
+    window.addEventListener("keydown", closeOnEscape, true);
+    return () => window.removeEventListener("keydown", closeOnEscape, true);
+  }, [modal, menuRef, onClose, returnFocusTo, dialogsBehind]);
   // Focus enters on open and goes back to the trigger on close, unless the closing click
   // already focused something else.
   useLayoutEffect(() => {
@@ -119,8 +179,11 @@ export function ContextMenu({
         // The browser's own menu never opens over this one.
         onContextMenu={(e) => e.preventDefault()}
         onKeyDown={(e) => {
-          if (e.key === "Escape" && onClose) {
+          // Only the sheet: the window listener above decides for a desktop menu, also when it leaves the key
+          // to a surface in front.
+          if (modal && e.key === "Escape" && onClose && !isDragActive()) {
             e.preventDefault();
+            keepHeldEscape();
             onClose();
           }
         }}
@@ -131,9 +194,7 @@ export function ContextMenu({
           <div {...swipe} className="sticky top-0 z-10 bg-surface-800 max-md:-mt-1 max-md:touch-none">
             {sheetOnMobile && <div className={`md:hidden mb-1 ${SHEET_HANDLE}`} aria-hidden="true" />}
             <div className="flex items-center gap-2 px-3 pt-1.5 pb-1 max-md:pt-0">
-              <div className="min-w-0 flex-1">
-                {typeof heading === "string" ? <span className={MENU_HEADING_TEXT}>{heading}</span> : heading}
-              </div>
+              <div className="min-w-0 flex-1">{heading}</div>
               {sheetOnMobile && onClose && (
                 <span className="md:hidden flex">
                   <CloseButton onClick={onClose} testId={`${testId}-close`} />
@@ -149,44 +210,14 @@ export function ContextMenu({
   );
 }
 
-/** Drags the sheet with a finger on its header and closes it past `SWIPE_CLOSE_PX`. */
-function useSwipeToClose(menuRef: RefObject<HTMLDivElement | null>, onClose: (() => void) | undefined) {
-  const startY = useRef<number | null>(null);
-  const offset = (dy: number, animate: boolean) => {
-    const el = menuRef.current;
-    if (!el) return;
-    el.style.transition = animate ? "transform 150ms ease-out" : "";
-    el.style.transform = dy > 0 ? `translateY(${dy}px)` : "";
-  };
-  if (!onClose) return {};
-  return {
-    onTouchStart: (e: React.TouchEvent) => {
-      startY.current = e.touches[0]?.clientY ?? null;
-    },
-    onTouchMove: (e: React.TouchEvent) => {
-      const y = e.touches[0]?.clientY;
-      if (startY.current == null || y == null) return;
-      offset(y - startY.current, false);
-    },
-    onTouchEnd: (e: React.TouchEvent) => {
-      const y = e.changedTouches[0]?.clientY;
-      const dy = startY.current == null || y == null ? 0 : y - startY.current;
-      startY.current = null;
-      if (dy > SWIPE_CLOSE_PX) onClose();
-      else offset(0, true);
-    },
-    onTouchCancel: () => {
-      startY.current = null;
-      offset(0, true);
-    },
-  };
-}
-
 /** One row of a menu. `role` and `checked` make it a menu item, or one of a set of choices with a check on
  *  the current one; icons take the menu's size whatever their own. */
 export function MenuItem({
   onClick,
+  href,
+  target,
   testId,
+  ariaLabel,
   icon,
   indent = false,
   danger = false,
@@ -202,8 +233,15 @@ export function MenuItem({
   className = "",
   children,
 }: {
-  onClick: (e: MouseEvent<HTMLButtonElement>) => void;
+  onClick: (e: MouseEvent<HTMLElement>) => void;
+  /** Makes the item a real link, which Back returns from and the browser can open in a new tab. Not while it is
+   *  unavailable. */
+  href?: string;
+  /** Where that link opens, for one that leaves the dashboard. */
+  target?: string;
   testId?: string;
+  /** Where the visible text leaves out what an icon shows. */
+  ariaLabel?: string;
   icon?: ReactNode;
   indent?: boolean;
   /** For an item that removes or stops something. */
@@ -230,21 +268,22 @@ export function MenuItem({
   const base = danger ? MENU_ITEM_DANGER : MENU_ITEM;
   const look = indent ? base.replace("px-3", "pl-6 pr-3") : base;
   const describedBy = [disabledBy, detail ? detailId : undefined].filter(Boolean).join(" ");
-  return (
-    <button
-      type="button"
-      onClick={disabledBy ? undefined : onClick}
-      data-testid={testId}
-      role={role}
-      aria-checked={checked}
-      disabled={disabled}
-      aria-disabled={disabledBy ? true : undefined}
-      tabIndex={tabIndex}
-      aria-expanded={ariaExpanded}
-      aria-controls={ariaControls}
-      aria-describedby={describedBy || undefined}
-      className={`${disabledBy ? `${look.replace("cursor-pointer", "cursor-not-allowed")} opacity-40` : look} ${className}`.trimEnd()}
-    >
+  const props = {
+    onClick: disabledBy ? undefined : onClick,
+    "data-testid": testId,
+    "aria-label": ariaLabel,
+    role,
+    "aria-checked": checked,
+    "aria-disabled": disabledBy ? true : undefined,
+    tabIndex,
+    "aria-expanded": ariaExpanded,
+    "aria-controls": ariaControls,
+    "aria-describedby": describedBy || undefined,
+    className:
+      `${disabledBy ? `${look.replace("cursor-pointer", "cursor-not-allowed")} opacity-40` : look} ${className}`.trimEnd(),
+  };
+  const content = (
+    <>
       {icon != null && (
         <span className="flex shrink-0 [&>*]:size-4 max-md:[&>*]:size-[18px]" aria-hidden="true">
           {icon}
@@ -254,14 +293,38 @@ export function MenuItem({
         <span className="block truncate">{children}</span>
         {/* Out of the name, so it reads once, as the description. */}
         {detail && (
-          <span id={detailId} aria-hidden="true" className="block truncate text-[12px] text-text-dim">
+          <span id={detailId} aria-hidden="true" className="block truncate text-meta text-text-secondary">
             {detail}
           </span>
         )}
       </span>
-      {trailing != null && <span className="shrink-0 font-mono text-[11px] text-text-dim">{trailing}</span>}
+      {trailing != null && (
+        <span className="shrink-0 font-mono text-[11px] md:text-meta text-text-dim">{trailing}</span>
+      )}
       {checked && <Check className="size-4 shrink-0 text-text-primary" strokeWidth={2} aria-hidden />}
+    </>
+  );
+  return href === undefined || disabled || disabledBy ? (
+    <button type="button" disabled={disabled} {...props}>
+      {content}
     </button>
+  ) : (
+    // The browser's own link menu, with "open in new tab", stays available inside a sheet.
+    <a
+      href={href}
+      target={target}
+      rel={target && "noopener noreferrer"}
+      onContextMenu={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        // A menu item answers Space too, which a link does not.
+        if (e.key !== " ") return;
+        e.preventDefault();
+        e.currentTarget.click();
+      }}
+      {...props}
+    >
+      {content}
+    </a>
   );
 }
 
@@ -283,10 +346,10 @@ export function MenuChoiceRow({ label, hint, children }: { label: string; hint?:
   return (
     <div className="px-3 py-1.5">
       <div className="flex items-center gap-2">
-        <span className="w-12 shrink-0 text-[12px] text-text-dim">{label}</span>
+        <span className="w-12 shrink-0 text-meta text-text-secondary">{label}</span>
         <div className="flex flex-1 flex-wrap items-center">{children}</div>
       </div>
-      {hint && <p className="mt-1 pl-14 text-[11px] text-text-dim">{hint}</p>}
+      {hint && <p className="mt-1 pl-14 text-meta text-text-secondary">{hint}</p>}
     </div>
   );
 }

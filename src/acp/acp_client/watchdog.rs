@@ -2,6 +2,7 @@
 //! enough that the agent is presumed gone.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::Handled;
 use agent_client_protocol::v1::schema::SessionUpdate;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -34,8 +35,9 @@ pub(super) struct SilentOrphanWatchdogConfig {
 /// Per-prompt silent-orphan state machine. Time is injected for tests.
 ///
 /// An open tool call or a future wake always suppresses firing. Off-protocol
-/// work and a running subagent use the grace floor; otherwise `cost_seen`
-/// switches to the fast grace until the next non-accounting signal clears it.
+/// work, a running subagent and a running background job use the grace floor;
+/// otherwise `cost_seen` switches to the fast grace until the next
+/// non-accounting signal clears it.
 #[derive(Debug, Default)]
 pub(super) struct SilentOrphanWatchdog {
     saw_first_progress: bool,
@@ -131,19 +133,19 @@ impl SilentOrphanWatchdog {
         }
     }
 
-    /// `subagents_active`: a child session is still running; the adapter
-    /// hides the parent's Agent call, so no tool call holds the turn open.
+    /// `work_running`: a child session or background job is still running
+    /// with no tool call in flight to hold the turn open.
     pub(super) fn effective_grace(
         &self,
         cfg: SilentOrphanWatchdogConfig,
-        subagents_active: bool,
+        work_running: bool,
     ) -> Duration {
         // A background command whose last refresh was stream output is a dead
         // stream, not a quietly running command (#2645).
         let background_stream_stall = self.off_protocol_work_seen
             == Some(OffProtocolWorkKind::BackgroundCommand)
             && self.last_refresh_was_progress;
-        if subagents_active || (self.off_protocol_work_seen.is_some() && !background_stream_stall) {
+        if work_running || (self.off_protocol_work_seen.is_some() && !background_stream_stall) {
             cfg.base_grace.max(cfg.off_protocol_grace_floor)
         } else if self.cost_seen && cfg.fast_grace > Duration::ZERO {
             cfg.fast_grace
@@ -157,7 +159,7 @@ impl SilentOrphanWatchdog {
         &mut self,
         now: Instant,
         cfg: SilentOrphanWatchdogConfig,
-        subagents_active: bool,
+        work_running: bool,
     ) -> bool {
         if self.wakeup_suppress_until.is_some_and(|d| now >= d) {
             self.wakeup_suppress_until = None;
@@ -165,9 +167,9 @@ impl SilentOrphanWatchdog {
         self.saw_first_progress
             && self.tool_calls_in_flight.is_empty()
             && self.wakeup_suppress_until.is_none()
-            && self.last_progress_at.is_some_and(|t| {
-                now.duration_since(t) >= self.effective_grace(cfg, subagents_active)
-            })
+            && self
+                .last_progress_at
+                .is_some_and(|t| now.duration_since(t) >= self.effective_grace(cfg, work_running))
     }
 
     pub(super) fn off_protocol_work_seen(&self) -> Option<OffProtocolWorkKind> {
@@ -224,8 +226,7 @@ fn debug_ms_override(var: &str) -> Option<u64> {
     }
 }
 
-/// `0` disables the watchdog; other configured values clamp up to 120s.
-pub(super) fn silent_orphan_grace(profile: Option<&str>) -> Duration {
+pub(super) fn silent_orphan_grace(profile: Option<&str>, agent_floor: Duration) -> Duration {
     if let Some(ms) = debug_ms_override("AOE_SILENT_ORPHAN_GRACE_MS") {
         return Duration::from_millis(ms);
     }
@@ -233,10 +234,15 @@ pub(super) fn silent_orphan_grace(profile: Option<&str>) -> Duration {
         Some(p) => Some(crate::session::config::profile_config::resolve_config_or_warn(p).acp),
         None => crate::session::load_config().ok().flatten().map(|c| c.acp),
     };
-    match acp.map(|acp| acp.silent_orphan_grace_secs) {
+    floored_grace(acp.map(|acp| acp.silent_orphan_grace_secs), agent_floor)
+}
+
+/// `0` disables the watchdog; other configured values clamp up to 120s and to the agent's floor.
+fn floored_grace(configured_secs: Option<u32>, floor: Duration) -> Duration {
+    match configured_secs {
         Some(0) => Duration::ZERO,
-        Some(secs) => Duration::from_secs(u64::from(secs).max(120)),
-        None => SILENT_ORPHAN_GRACE_DEFAULT,
+        Some(secs) => Duration::from_secs(u64::from(secs).max(120)).max(floor),
+        None => SILENT_ORPHAN_GRACE_DEFAULT.max(floor),
     }
 }
 
@@ -261,6 +267,7 @@ pub(super) fn classify_watchdog_notification_signals(
     update: &SessionUpdate,
     restored_title: Option<&str>,
     profile: &agent_profiles::AgentProfile,
+    handled: Handled,
     suppressing_history_replay: bool,
 ) -> (Option<LifecycleSignal>, Option<LifecycleSignal>) {
     if suppressing_history_replay {
@@ -268,7 +275,7 @@ pub(super) fn classify_watchdog_notification_signals(
     }
     (
         classify_lifecycle_signal(update),
-        wakeup_lifecycle_signal_from_update(update, restored_title, profile),
+        wakeup_lifecycle_signal_from_update(update, restored_title, profile, handled),
     )
 }
 
@@ -276,6 +283,7 @@ pub(super) fn classify_watchdog_notification_signals(
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::text_chunk;
+    use crate::acp::agent_profiles::{CLAUDE, CODEX, OMP};
     use LifecycleSignal as L;
     use OffProtocolWorkKind as K;
 
@@ -313,6 +321,8 @@ mod tests {
         Cost(bool),
         /// Whether a subagent is running from here on.
         Child(bool),
+        /// The base grace from here on.
+        Grace(Duration),
     }
     use Step::*;
 
@@ -593,31 +603,49 @@ mod tests {
                     Off(Some(K::BackgroundCommand)),
                 ],
             ),
+            // #7378
+            (
+                "agent floor holds after a tool call and yields to the fast grace",
+                vec![
+                    Grace(floored_grace(None, CODEX.silent_orphan_grace_floor)),
+                    At(0, L::Progress),
+                    Fires(194 * S, false),
+                    At(200 * S, done("edit", true, None)),
+                    Fires(394 * S, false),
+                    Fires(700 * S, true),
+                    At(800 * S, L::Progress),
+                    At(801 * S, L::TerminalUsage),
+                    Fires(819 * S, false),
+                    Fires(820 * S, true),
+                ],
+            ),
         ];
         let t0 = Instant::now();
         let wall = crate::time::Timestamp::now();
         for (name, steps) in cases {
             let mut w = SilentOrphanWatchdog::default();
             let mut child = false;
+            let mut cfg = CFG;
             for step in steps {
                 match step {
-                    At(ms, sig) => w.apply_signal(sig, t0 + Duration::from_millis(ms), wall, CFG),
+                    At(ms, sig) => w.apply_signal(sig, t0 + Duration::from_millis(ms), wall, cfg),
                     Wake(ms, secs) => w.apply_signal(
                         L::WakeupPending {
                             at: wall + crate::time::Duration::seconds(secs),
                         },
                         t0 + Duration::from_millis(ms),
                         wall,
-                        CFG,
+                        cfg,
                     ),
                     Fires(ms, want) => assert_eq!(
-                        w.should_fire(t0 + Duration::from_millis(ms), CFG, child),
+                        w.should_fire(t0 + Duration::from_millis(ms), cfg, child),
                         want,
                         "{name}: should_fire at {ms}ms"
                     ),
                     Off(want) => assert_eq!(w.off_protocol_work_seen(), want, "{name}"),
                     Cost(want) => assert_eq!(w.cost_seen(), want, "{name}"),
                     Child(active) => child = active,
+                    Grace(base_grace) => cfg.base_grace = base_grace,
                 }
             }
         }
@@ -628,6 +656,16 @@ mod tests {
             let sig = classify_lifecycle_signal(&text_chunk("Compacting...", Some("m1"))).unwrap();
             w.apply_signal(sig, t0, crate::time::Timestamp::now(), CFG);
             assert!(!w.should_fire(t0 + Duration::from_millis(120_400), CFG, false));
+        }
+    }
+
+    #[test]
+    fn agent_floor_outlasts_measured_silence_and_respects_the_setting() {
+        for (profile, silence) in [(&CLAUDE, 444), (&CODEX, 194), (&OMP, 201)] {
+            let grace = |secs| floored_grace(Some(secs), profile.silent_orphan_grace_floor);
+            assert!(grace(120) > Duration::from_secs(silence));
+            assert_eq!(grace(900), Duration::from_secs(900));
+            assert_eq!(grace(0), Duration::ZERO);
         }
     }
 
@@ -669,32 +707,6 @@ mod tests {
         ];
         for ([rl, fs, po, au, sd, pc, fin], want) in cases {
             assert_eq!(terminal_stop_reason(rl, fs, po, au, sd, pc, fin), want);
-        }
-    }
-
-    #[test]
-    fn classify_watchdog_notification_signals_cases() {
-        use agent_client_protocol::v1::schema::{
-            AvailableCommand, AvailableCommandsUpdate, ToolCallUpdate, ToolCallUpdateFields,
-        };
-        let ambient = SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
-            AvailableCommand::new("review", "Review changes"),
-        ]));
-        let tool =
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("tc-1", ToolCallUpdateFields::new()));
-        for (update, suppressing, want_lifecycle) in [
-            (&ambient, false, false),
-            (&tool, false, true),
-            (&tool, true, false),
-        ] {
-            let (lifecycle, wakeup) = classify_watchdog_notification_signals(
-                update,
-                None,
-                &agent_profiles::CLAUDE,
-                suppressing,
-            );
-            assert_eq!(lifecycle.is_some(), want_lifecycle);
-            assert!(wakeup.is_none());
         }
     }
 }

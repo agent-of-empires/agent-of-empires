@@ -1,5 +1,6 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
+use crate::acp::mcp_stamp::{Fingerprint, McpStamp};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +9,8 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
 
 use super::agents::{
-    apply_agent_command_override, log_wrapper_substitution, wrapper_substitution_for,
+    launch_keys, log_wrapper_substitution, prepare_agent_command, resolve_agent_spec,
+    wrapper_substitution_for,
 };
 use super::publish::collect_resumable_background_agent_launches;
 use super::{
@@ -17,7 +19,9 @@ use super::{
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ProxyFailurePolicy, SpawnConfig};
 use crate::acp::agent_policy::AgentPolicy;
+use crate::acp::agent_registry::SpawnSpec;
 use crate::acp::mcp_config::PluginCredentials;
+use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::acp::runner_lifecycle::{
     AdmitError, InstallError, Lease, LifecycleTable, ProcessControl, RunnerIdentity,
 };
@@ -60,7 +64,7 @@ impl<S: BroadcastSink> Drop for RetiredPublicationFence<'_, S> {
 }
 
 /// Immutable intent captured before queueing. It is not native RPC permission.
-pub(crate) struct LiveFreshProposal {
+pub struct LiveFreshProposal {
     workers: std::sync::Weak<Mutex<std::collections::HashMap<String, WorkerHandle>>>,
     lifecycle: std::sync::Weak<std::sync::Mutex<crate::acp::runner_lifecycle::LifecycleTable>>,
     client: std::sync::Weak<AcpClient>,
@@ -77,10 +81,10 @@ pub(crate) struct LiveFreshProposal {
     journal: Arc<crate::acp::event_store::EventStore>,
 }
 
-pub(crate) struct LiveFreshArm {
-    pub(crate) begun: bool,
-    pub(crate) admitted: bool,
-    pub(crate) confirmed: bool,
+pub struct LiveFreshArm {
+    pub begun: bool,
+    pub admitted: bool,
+    pub confirmed: bool,
 }
 
 impl std::fmt::Debug for LiveFreshProposal {
@@ -92,26 +96,26 @@ impl std::fmt::Debug for LiveFreshProposal {
 }
 
 impl LiveFreshProposal {
-    pub(crate) fn attempt(&self) -> Arc<crate::acp::establishment::EstablishmentAttempt> {
+    pub fn attempt(&self) -> Arc<crate::acp::establishment::EstablishmentAttempt> {
         Arc::clone(&self.attempt)
     }
 
-    pub(crate) fn owner(&self) -> RunnerIdentity {
+    pub fn owner(&self) -> RunnerIdentity {
         self.owner
     }
 
-    pub(crate) fn store(&self) -> Option<crate::session::ExecutionBinding> {
+    pub fn store(&self) -> Option<crate::session::ExecutionBinding> {
         self.receipt.store.clone()
     }
 
-    pub(crate) fn projection(&self) -> &Arc<crate::acp::event_sender::ProjectionState> {
+    pub fn projection(&self) -> &Arc<crate::acp::event_sender::ProjectionState> {
         &self.projection
     }
 
-    pub(crate) fn native_scope(&self) -> anyhow::Result<crate::acp::state::NativeObservationScope> {
+    pub fn native_scope(&self) -> anyhow::Result<crate::acp::state::NativeObservationScope> {
         self.lease
             .native_scope()
-            .map_err(|()| SupervisorError::NativeStoreUnavailable)?
+            .map_err(|_| SupervisorError::NativeStoreUnavailable)?
             .filter(|scope| {
                 scope
                     .choice
@@ -122,7 +126,7 @@ impl LiveFreshProposal {
             .ok_or_else(|| crate::acp::establishment::EstablishmentRefusal::Superseded.into())
     }
 
-    pub(crate) async fn current(&self) -> bool {
+    pub async fn current(&self) -> bool {
         let (Some(workers), Some(lifecycle), Some(client)) = (
             self.workers.upgrade(),
             self.lifecycle.upgrade(),
@@ -144,6 +148,10 @@ impl LiveFreshProposal {
     }
 
     fn check_current(&self) -> anyhow::Result<()> {
+        self.check_installed(true)
+    }
+
+    fn check_installed(&self, require_available: bool) -> anyhow::Result<()> {
         use crate::acp::establishment::EstablishmentRefusal;
         let workers = self
             .workers
@@ -173,7 +181,7 @@ impl LiveFreshProposal {
                 && !self.lease.stop_completion_pending()
                 && self.owner.birth_fingerprint.is_some()
                 && client.connected_runner() == Some(self.owner)
-                && client.ensure_available().is_ok(),
+                && (!require_available || client.ensure_available().is_ok()),
             EstablishmentRefusal::Superseded
         );
         Ok(())
@@ -196,7 +204,7 @@ impl LiveFreshProposal {
         Ok(())
     }
 
-    pub(crate) async fn namespace(
+    pub async fn namespace(
         &self,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
@@ -209,7 +217,7 @@ impl LiveFreshProposal {
     }
 
     /// One native CAS. Even an unconfirmed write is observed, never re-armed.
-    pub(crate) async fn arm(
+    pub async fn arm(
         self: Arc<Self>,
         namespace: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
         deadline: tokio::time::Instant,
@@ -238,6 +246,25 @@ impl LiveFreshProposal {
         })
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_commit_fresh(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<(bool, Option<super::LaunchAdmission>)> {
+        self.commit_fresh(deadline)
+    }
+    #[cfg(any(test, debug_assertions))]
+    pub async fn test_install_fresh_admission(
+        &self,
+        prepared: super::LaunchAdmission,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        self.install_fresh_admission(prepared, deadline).await
+    }
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_admission(&self) -> &super::LaunchAdmission {
+        &self.admission
+    }
     fn commit_fresh(
         &self,
         deadline: tokio::time::Instant,
@@ -377,8 +404,75 @@ impl LiveFreshProposal {
         }
     }
 
+    pub(crate) async fn restore_failed_live_fresh(
+        self: &Arc<Self>,
+        failed: Arc<crate::acp::event_sender::EstablishmentDelivery>,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<crate::acp::state::NativeObservationScope> {
+        use crate::acp::establishment::EstablishmentRefusal;
+        loop {
+            let proposal = Arc::clone(self);
+            let failed = Arc::clone(&failed);
+            let result = tokio::task::spawn_blocking(move || {
+                let storage = proposal.admission.store.storage();
+                let _native =
+                    storage.acquire_instance_lifecycle_lock(proposal.lease.session_id())?;
+                proposal.check_installed(false)?;
+                proposal.check_owner()?;
+                let row = storage
+                    .load_instances_complete()?
+                    .into_iter()
+                    .find(|row| row.id == proposal.lease.session_id())
+                    .ok_or(crate::session::SessionGone)?;
+                let scope = crate::acp::state::NativeObservationScope::capture(&row, storage)?;
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline
+                        && failed.attempt.as_ref() == proposal.attempt.as_ref()
+                        && (failed.unissued_live_fresh()
+                            || failed.receipt.as_ref().is_some_and(|rejected| {
+                                rejected.owner == proposal.owner
+                                    && rejected.same_store(proposal.receipt.store.as_ref())
+                            }))
+                        && proposal.expected.matches(&row, storage)?
+                        && row.matches_restored_acp_establishment(&failed.attempt)
+                        && proposal.lease.native_scope()?.is_some_and(|current| {
+                            current.context == scope.context && current.choice == scope.choice
+                        }),
+                    EstablishmentRefusal::Superseded
+                );
+                proposal
+                    .receipt
+                    .current_applied_postimage(&row, storage, &proposal.owner)?;
+                proposal.journal.establishment_seal(&proposal.receipt)?;
+                anyhow::ensure!(
+                    proposal
+                        .projection
+                        .restore_failed_live_fresh(&failed, &proposal.predecessor),
+                    EstablishmentRefusal::Unconfirmed
+                );
+                Ok(scope)
+            })
+            .await?;
+            match result {
+                Err(error)
+                    if (error.is::<worker_registry::RegistryBusy>()
+                        || error.is::<super::NativeObservationBusy>())
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep_until(
+                        deadline.min(
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(10),
+                        ),
+                    )
+                    .await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// A pre-arm refusal may keep old usability only with fresh positive proof.
-    pub(crate) async fn old_is_current(self: &Arc<Self>) -> bool {
+    pub async fn old_is_current(self: &Arc<Self>) -> bool {
         let original = Arc::clone(self);
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             original.check_current()?;
@@ -458,36 +552,36 @@ async fn revalidate_attach_record(
         .map_err(|refusal| AcpError::RetainedRuntimeUnavailable(Box::new(refusal)).into())
 }
 
-#[cfg(test)]
-type AttachInstallGate = (
+#[cfg(any(test, debug_assertions))]
+pub type AttachInstallGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
-#[cfg(test)]
-static ATTACH_INSTALL_GATE: std::sync::Mutex<Option<AttachInstallGate>> =
+#[cfg(any(test, debug_assertions))]
+pub static ATTACH_INSTALL_GATE: std::sync::Mutex<Option<AttachInstallGate>> =
     std::sync::Mutex::new(None);
 
-#[cfg(test)]
-pub(crate) static OWNED_INSTALL_GATE: std::sync::Mutex<
+#[cfg(any(test, debug_assertions))]
+pub static OWNED_INSTALL_GATE: std::sync::Mutex<
     Option<(
         tokio::sync::oneshot::Sender<Arc<AcpClient>>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
 > = std::sync::Mutex::new(None);
 
-#[cfg(test)]
-pub(super) struct LiveFreshValidationGate {
-    pub(super) session_id: String,
-    pub(super) prepared: tokio::sync::oneshot::Sender<()>,
-    pub(super) validate: tokio::sync::oneshot::Receiver<()>,
+#[cfg(any(test, debug_assertions))]
+pub struct LiveFreshValidationGate {
+    pub session_id: String,
+    pub prepared: tokio::sync::oneshot::Sender<()>,
+    pub validate: tokio::sync::oneshot::Receiver<()>,
 }
 
-#[cfg(test)]
-pub(super) static LIVE_FRESH_VALIDATION_GATE: std::sync::Mutex<Option<LiveFreshValidationGate>> =
+#[cfg(any(test, debug_assertions))]
+pub static LIVE_FRESH_VALIDATION_GATE: std::sync::Mutex<Option<LiveFreshValidationGate>> =
     std::sync::Mutex::new(None);
 
 impl<S: BroadcastSink> Supervisor<S> {
-    pub(crate) async fn prepare_live_fresh(
+    pub async fn prepare_live_fresh(
         &self,
         session_id: &str,
         client: &Arc<AcpClient>,
@@ -571,8 +665,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                     action: EstablishmentRecoveryAction::Fresh,
                 }),
             )?;
-            let attempt =
-                Arc::new(row.bind_acp_producer(store.storage(), &initial, lease.producer_id())?);
+            let mut attempt =
+                row.bind_acp_producer(store.storage(), &initial, lease.producer_id())?;
+            attempt.origin = crate::acp::establishment::EstablishmentOrigin::LiveFresh;
+            let attempt = Arc::new(attempt);
             drop(_native);
             let proposal = Arc::new(LiveFreshProposal {
                 workers,
@@ -595,7 +691,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         })
         .await??;
 
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         {
             let gate = {
                 let mut pending = lock_recover(&LIVE_FRESH_VALIDATION_GATE);
@@ -624,30 +720,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(proposal)
     }
 
-    pub(crate) fn validate_reserved_resume(
-        &self,
-        reservation: &ResumeReservation,
-    ) -> Result<(), SupervisorError> {
+    pub fn validate_reserved_resume(&self, lease: &Lease) -> Result<(), SupervisorError> {
         let lifecycle = match self.lifecycle.try_lock() {
             Ok(lifecycle) => lifecycle,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Err(SupervisorError::RegistryBusy),
         };
-        if !lifecycle.construction_is_pending(reservation.lease())
-            || lifecycle
-                .current_lease(reservation.lease().session_id())
-                .as_ref()
-                != Some(reservation.lease())
-            || lifecycle.cancel_requested(reservation.lease()).is_some()
+        if !lifecycle.construction_is_pending(lease)
+            || lifecycle.current_lease(lease.session_id()).as_ref() != Some(lease)
+            || lifecycle.cancel_requested(lease).is_some()
         {
-            return Err(SupervisorError::spawn_cancelled(
-                reservation.lease().session_id(),
-            ));
+            return Err(SupervisorError::spawn_cancelled(lease.session_id()));
         }
         Ok(())
     }
 
-    pub(crate) async fn consume_resume_stop(
+    pub async fn consume_resume_stop(
         &self,
         reservation: &mut ResumeReservation,
     ) -> Result<(), SupervisorError> {
@@ -701,30 +789,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         req: SpawnRequest,
         authority: crate::process::worker_registry::ResumeAuthority,
     ) -> Result<(), SupervisorError> {
-        let kind = if req.stored_acp_session_id.is_some() {
-            ResumeKind::Spawn
-        } else {
-            ResumeKind::SpawnFirst
-        };
-        match self
-            .begin_resume_with_restart_claim(
-                &req.session_id,
-                kind,
-                authority,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await?
-        {
-            Some(r) => self.spawn_inner(req, r).await,
-            None => Err(SupervisorError::AlreadyRunning(req.session_id)),
-        }
+        let reservation = self
+            .reserve_spawn(&req.session_id, req.resume_kind(), authority)
+            .await?;
+        self.spawn_inner(req, reservation).await
     }
 
     /// Reserve once through the same admission used by request-aware launches.
-    pub(crate) async fn reserve_spawn(
+    pub async fn reserve_spawn(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -735,7 +807,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Reserve against the caller's observed stop, optionally under its restart claim.
-    pub(crate) async fn reserve_spawn_with_restart(
+    pub async fn reserve_spawn_with_restart(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -760,7 +832,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    pub(crate) async fn begin_resume(
+    pub async fn begin_resume(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -771,18 +843,19 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Existing build/version replacement policy may reserve a spawn only for
-    /// its frozen predecessor, after the same strict control-capability gate.
-    pub(crate) async fn begin_governed_replacement(
+    /// its frozen predecessor. Legacy proof permits retirement, not attachment.
+    pub async fn begin_governed_replacement(
         &self,
         session_id: &str,
         kind: ResumeKind,
         predecessor: RunnerIdentity,
+        legacy: Option<&worker_registry::AttestedV5Runner>,
     ) -> Result<Option<ResumeReservation>, SupervisorError> {
         self.begin_resume_with_restart_claim(
             session_id,
             kind,
             worker_registry::ResumeAuthority::Automatic,
-            Some(predecessor),
+            Some((predecessor, legacy)),
             None,
             None,
             None,
@@ -792,7 +865,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::begin_resume`] admitting against `observed_stop` (`Some`: the stop intent the
     /// caller already observed) so a newer stop is refused instead of cleared.
-    pub(crate) async fn begin_resume_observing(
+    pub async fn begin_resume_observing(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -811,13 +884,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Different resume paths supply independent predecessor, restart, cancellation and Stop proofs"
+    )]
     async fn begin_resume_with_restart_claim(
         &self,
         session_id: &str,
         kind: ResumeKind,
         authority: crate::process::worker_registry::ResumeAuthority,
-        predecessor: Option<RunnerIdentity>,
+        predecessor: Option<(RunnerIdentity, Option<&worker_registry::AttestedV5Runner>)>,
         restart: Option<&RestartRequestGuard>,
         cancellation: Option<CancellationToken>,
         observed_stop: Option<Option<worker_registry::StopIntent>>,
@@ -851,7 +927,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let restart_authorized = restart.is_some_and(|claim| {
                     claim.session_id == session_id
                         && Arc::ptr_eq(&claim.requests, &self.restart_requests)
-                        && active_restart.is_some_and(|(request_id, token)| {
+                        && active_restart.is_some_and(|(request_id, token, _)| {
                             *request_id == claim.request_id && !token.is_cancelled()
                         })
                 });
@@ -863,6 +939,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                     return Err(SupervisorError::RestartInProgress(session_id.to_string()));
                 }
+            }
+            if lock_recover(&self.lifecycle).phase(session_id) == super::WorkerPhase::Absent
+                && lock_recover(&self.orphan_stops).contains_key(session_id)
+            {
+                drop(workers);
+                if !self.settle_owed_stop(session_id).await {
+                    return Err(SupervisorError::TeardownPending(session_id.to_string()));
+                }
+                continue;
             }
             {
                 let mut table = lock_recover(&self.lifecycle);
@@ -881,10 +966,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let retained = if workers.contains_key(session_id) {
                         None
                     } else {
-                        registry.control_admission().map_err(|refusal| {
+                        let record = match predecessor.and_then(|(_, legacy)| legacy) {
+                            Some(legacy) => registry.legacy_replacement_record(legacy).map(Some),
+                            None => registry.control_admission(),
+                        };
+                        record.map_err(|refusal| {
                             AcpError::RetainedRuntimeUnavailable(Box::new(refusal))
                         })?
                     };
+                    let predecessor = predecessor.map(|(owner, _)| owner);
                     if predecessor.is_some_and(|expected| {
                         retained
                             .as_ref()
@@ -930,6 +1020,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                             return Err(SupervisorError::spawn_cancelled(session_id))
                         }
                     };
+                    if let Some(restart) = restart {
+                        lease.set_carried_prompts(restart.carried().clone());
+                    }
                     _original_constructor =
                         Some(lease.begin_original_constructor(self.worker_notify.clone()));
                     if cancellation
@@ -982,6 +1075,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Ok(Some(ResumeReservation {
                         lease,
                         expected_lifecycle_generation: None,
+                        manual_rate_limit_resume: None,
                         establishment: None,
                         attach_record,
                         preserve_owner: false,
@@ -1007,7 +1101,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Arm the native target before preparation effects without claiming an RPC was issued.
-    pub(crate) async fn prepare_launch_admission(
+    pub async fn prepare_launch_admission(
         &self,
         admission: &mut super::LaunchAdmission,
         reservation: &mut ResumeReservation,
@@ -1019,31 +1113,86 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         let preparation = async {
             capture_admission_scope(admission, lease.session_id(), namespace).await?;
-            prepare_establishment(
-                admission,
-                lease.session_id(),
-                Some(lease.producer_id()),
-                namespace,
-            )
-            .await
+            prepare_establishment(admission, &lease, namespace, None).await
         };
         let row = match await_resume_to_completion(reservation.cancellation(), preparation).await {
-            Ok(result) => result?,
-            Err(()) => return Err(self.cancelled_spawn(&lease).await),
+            Ok(Ok(row)) => row,
+            Ok(Err(error)) => {
+                admission
+                    .release_unissued_selection(lease.producer_id())
+                    .await;
+                return Err(error);
+            }
+            Err(()) => {
+                admission
+                    .release_unissued_selection(lease.producer_id())
+                    .await;
+                return Err(self.cancelled_spawn(&lease).await);
+            }
         };
         reservation.establishment = admission.establishment.clone();
         lease.set_admission(Some(admission.clone()));
         if !lease.bind_establishment_admission(admission) {
+            admission
+                .release_unissued_selection(lease.producer_id())
+                .await;
             return Err(SupervisorError::Superseded(lease.session_id().to_owned()));
         }
         Ok(row)
     }
 
     /// Spawn body, run under the reservation from `begin_resume`.
-    pub(crate) async fn spawn_inner(
+    pub fn spawn_inner(
         &self,
         mut req: SpawnRequest,
+        reservation: ResumeReservation,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), SupervisorError>> {
+        Box::pin(async move {
+            let lease = reservation.lease().clone();
+            let producer = lease.producer_id();
+            let mut constructing = false;
+            let result = Box::pin(self.poll_spawn(&mut req, reservation, &mut constructing)).await;
+            if let (Err(error), Some(admission)) = (&result, req.launch_admission) {
+                let unissued = !constructing
+                    || (lease.original_constructor_completed()
+                        && !lease.retirement().has_deferred()
+                        && !lock_recover(&self.lifecycle).retirement_ack_required(&lease)
+                        && !matches!(
+                            error,
+                            SupervisorError::RegistryBusy
+                                | SupervisorError::TeardownPending(_)
+                                | SupervisorError::Acp(AcpError::RetainedRuntimeUnavailable(_))
+                        )
+                        && admission.establishment.as_ref().is_some_and(|attempt| {
+                            match lease.retirement().establishment_projection() {
+                                Some(projection) => {
+                                    projection.seal_unissued_establishment(attempt, producer)
+                                }
+                                None => {
+                                    lease.spawned_runner().is_none()
+                                        && matches!(
+                                            error,
+                                            SupervisorError::Acp(
+                                                AcpError::ProjectPathMissing { .. }
+                                                    | AcpError::AgentCliMissing { .. }
+                                            )
+                                        )
+                                }
+                            }
+                        }));
+                if unissued {
+                    admission.release_unissued_selection(producer).await;
+                }
+            }
+            result
+        })
+    }
+
+    async fn poll_spawn(
+        &self,
+        req: &mut SpawnRequest,
         mut reservation: ResumeReservation,
+        constructing: &mut bool,
     ) -> Result<(), SupervisorError> {
         #[cfg(test)]
         let _original_constructor = reservation.constructor.as_ref().map(|work| work.fork());
@@ -1053,6 +1202,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         {
             return Err(SupervisorError::NativeStoreUnavailable);
         }
+        self.sink
+            .launch_started(&req.session_id, req.account.as_deref());
         let lease = reservation.lease().clone();
         if req.launch_admission.is_none() {
             match await_resume_to_completion(
@@ -1071,11 +1222,12 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             }
         }
-        if let Some(admission) = req.launch_admission.as_mut() {
+        let admitted_row = if let Some(admission) = req.launch_admission.as_mut() {
             if admission.establishment.is_none() {
                 admission.establishment = reservation.establishment.clone();
             }
-            self.prepare_launch_admission(admission, &mut reservation, None)
+            let row = self
+                .prepare_launch_admission(admission, &mut reservation, None)
                 .await?;
             if let Some(attempt) = &admission.establishment {
                 use crate::acp::establishment::EstablishmentTarget;
@@ -1097,7 +1249,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             }
-        }
+            Some(row)
+        } else {
+            None
+        };
         lease.set_admission(req.launch_admission.clone());
         match await_resume_to_completion(
             reservation.cancellation(),
@@ -1116,19 +1271,61 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
-        let (mut config, context_reset) = match await_resume_to_completion(
+        // Keep configuration and its durable MCP commit out of the cancellation future.
+        let (mut config, context_reset, mcp_notices, mut resolved) =
+            match await_resume_to_completion(
+                reservation.cancellation(),
+                Box::pin(self.spawn_config_for_row(
+                    req,
+                    lease.epoch(),
+                    admitted_row.as_ref(),
+                    Some(&lease),
+                )),
+            )
+            .await
+            {
+                Ok(Ok(config)) => config,
+                Ok(Err(error)) => return Err(error),
+                Err(()) => {
+                    drop(warmup_guard);
+                    return Err(self.cancelled_spawn(&lease).await);
+                }
+            };
+        let publish = |event: Event| {
+            self.publish_next(session_id, event);
+        };
+        let installer = self.adapter_installer.as_ref();
+        // A launch runs one definition: a change re-prepares it from the current one, once
+        // after a start, and once within each setup, which starts nothing.
+        let mut readmission = Readmission::new(req.source_profile.clone(), req.proxy.clone());
+        let setup = set_up_current(
+            installer,
+            &mut config,
             reservation.cancellation(),
-            self.spawn_config(&req, lease.epoch()),
+            publish,
+            &mut readmission,
         )
-        .await
-        {
-            Ok(Ok(config)) => config,
-            Ok(Err(error)) => return Err(error),
-            Err(()) => {
+        .await;
+        let setup = match setup {
+            Ok(setup) => setup,
+            Err(error) => {
+                drop(warmup_guard);
+                return Err(self.refused_readmission(&lease, error).await);
+            }
+        };
+        match setup {
+            AdapterSetup::Ready => {}
+            AdapterSetup::Failed(error) => {
+                publish_rejection(&error, |event| {
+                    self.publish_next(session_id, event);
+                });
+                return Err(SupervisorError::Acp(error));
+            }
+            AdapterSetup::Cancelled => {
                 drop(warmup_guard);
                 return Err(self.cancelled_spawn(&lease).await);
             }
-        };
+        }
         if !config.uses_native_prime() {
             lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
         }
@@ -1165,39 +1362,116 @@ impl<S: BroadcastSink> Supervisor<S> {
             })
             .await?;
         }
+        for notice in mcp_notices {
+            self.publish_next(session_id, notice);
+        }
 
-        let mode = req.acp_mode_id.take().or_else(|| {
-            if req.yolo_mode {
-                crate::acp::agent_profiles::resolve(&req.agent)
-                    .yolo_mode_id
-                    .clone()
-            } else {
-                None
-            }
-        });
+        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         lease.retirement().prepare_proxy_retry(&config);
-        // The client observes the Lease cancellation during its handshake.
-        // Retain its result so retirement can still delete adapter-side state.
+        // Only Native settlement can release the attempt once the constructor can issue it.
+        *constructing = true;
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
-        let mut degraded = None;
-        if let Err(err) = &launched {
-            if let Some(name) = neutral_boot_fallback(
-                &self.lifecycle,
-                &*self.process_control,
-                &lease,
-                &config,
-                err,
-            )
-            .await
-            {
-                config.proxy = None;
-                config.degraded = Some(name.clone());
-                degraded = Some(name);
-                launched =
-                    (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
-            }
+        let mut restarted = false;
+        if definition_changed(&launched) {
+            restarted = true;
+            let relaunched = match readmission.redefine(&mut config).await {
+                Ok(()) => {
+                    set_up_and_launch(
+                        &self.launcher,
+                        installer,
+                        &mut config,
+                        session_id,
+                        reservation.cancellation(),
+                        publish,
+                        &mut readmission,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            launched = match relaunched {
+                Ok(launched) => launched,
+                Err(error) => {
+                    drop(warmup_guard);
+                    return Err(self.refused_readmission(&lease, error).await);
+                }
+            };
         }
+        let mut degraded = None;
+        let (retry, moves) = (!restarted, readmission.moves);
+        let fallback = fall_back_after_failure(
+            &self.lifecycle,
+            &*self.process_control,
+            &self.launcher,
+            installer,
+            &mut config,
+            &mut launched,
+            retry.then_some(&mut readmission),
+            reservation.cancellation(),
+            publish,
+        )
+        .await;
+        let fallback = match fallback {
+            Ok(fallback) => fallback,
+            Err(error) => {
+                drop(warmup_guard);
+                return Err(self.refused_readmission(&lease, error).await);
+            }
+        };
+        restarted |= readmission.moves > moves;
+        if let Some(current) = readmission.current.take() {
+            resolved = current;
+        }
+        if let Some(name) = fallback {
+            degraded = Some(name.clone());
+            readmission.neutral = Some((name.clone(), None));
+            let mut booted = match boot_neutral(&mut config, &name) {
+                Ok(()) => {
+                    config.execution = Some(core_execution_of(&resolved));
+                    set_up_and_launch(
+                        &self.launcher,
+                        installer,
+                        &mut config,
+                        session_id,
+                        reservation.cancellation(),
+                        publish,
+                        &mut readmission,
+                    )
+                    .await
+                }
+                Err(error) => Err(SupervisorError::Acp(error)),
+            };
+            if matches!(&booted, Ok(launched) if !restarted && definition_changed(launched)) {
+                booted = match readmission.redefine(&mut config).await {
+                    Ok(()) => {
+                        set_up_and_launch(
+                            &self.launcher,
+                            installer,
+                            &mut config,
+                            session_id,
+                            reservation.cancellation(),
+                            publish,
+                            &mut readmission,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            launched = match booted {
+                Ok(launched) => launched,
+                Err(error) => {
+                    drop(warmup_guard);
+                    return Err(self.refused_readmission(&lease, error).await);
+                }
+            };
+        }
+        let mode = req.acp_mode_id.take().or_else(|| {
+            req.yolo_mode
+                .then(|| config.execution.as_ref()?.yolo_mode_id.clone())
+                .flatten()
+        });
         let mut client = match launched {
             Ok(c) => c,
             Err(err) => {
@@ -1213,16 +1487,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                     &err,
                     AcpError::RegistryBusy | AcpError::RetainedRuntimeUnavailable(_)
                 ) {
-                    lease
-                        .retirement()
-                        .finish_registration(super::ConstructionFinish::new(
+                    lease.retirement().finish_registration(
+                        super::ConstructionFinish::new(
                             WorkerKind::Runner {
                                 spawn_config: Box::new(config),
                             },
                             context_reset,
                             mode,
                             false,
-                        ));
+                        )
+                        .with_manual_rate_limit_resume(reservation.manual_rate_limit_resume),
+                    );
                     reservation.preserve_refused_owner();
                     return Err(if matches!(err, AcpError::RegistryBusy) {
                         SupervisorError::RegistryBusy
@@ -1293,22 +1568,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let gate = { OWNED_INSTALL_GATE.lock().unwrap().take() };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some((entered, release)) = gate {
             let _ = entered.send(client.clone());
             let _ = release.await;
         }
-        self.install_worker(
-            session_id,
-            reservation,
-            client,
-            inbound,
-            identity,
-            super::ConstructionFinish::new(kind, context_reset, mode, false),
-        )
-        .await?;
+        let finish = super::ConstructionFinish::new(kind, context_reset, mode, false)
+            .with_manual_rate_limit_resume(reservation.manual_rate_limit_resume);
+        self.install_worker(session_id, reservation, client, inbound, identity, finish)
+            .await?;
         if let Some(name) = &degraded {
             self.publish_next(session_id, proxy_degraded_notice(name));
         }
@@ -1329,6 +1599,34 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    /// The failed-launch tail for a re-admission that refuses: a stop that landed
+    /// owns the outcome, otherwise the refusal is published before the reap.
+    #[track_caller]
+    fn refused_readmission<'a>(
+        &'a self,
+        lease: &'a Lease,
+        error: SupervisorError,
+    ) -> impl std::future::Future<Output = SupervisorError> + 'a {
+        let site = std::panic::Location::caller();
+        async move {
+            let session_id = lease.session_id();
+            let cancelled = lock_recover(&self.lifecycle)
+                .cancel_requested(lease)
+                .is_some();
+            if cancelled {
+                self.reap_failed_launch(lease).await;
+                return SupervisorError::spawn_cancelled_at(session_id, site);
+            }
+            if let SupervisorError::Acp(err) = &error {
+                publish_rejection(err, |event| {
+                    self.publish_next(session_id, event);
+                });
+            }
+            self.reap_failed_launch(lease).await;
+            error
+        }
+    }
+
     /// Serializes an agent's spawns until its first one finishes.
     async fn warmup_guard(&self, agent: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         if lock_recover(&self.warmed_up_agents).contains(agent) {
@@ -1341,47 +1639,63 @@ impl<S: BroadcastSink> Supervisor<S> {
         Some(lock.lock_owned().await)
     }
 
-    async fn spawn_config(
+    async fn spawn_config_for_row(
         &self,
         req: &SpawnRequest,
         generation: u64,
-    ) -> Result<(SpawnConfig, Option<PendingContextReset>), SupervisorError> {
-        let profile = req.source_profile.clone().unwrap_or_default();
-        let config_path = req.config_path.clone();
-        let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
-            (
-                resolve_config_with_repo_or_warn(&profile, &config_path),
-                AgentPolicy::load(),
-            )
-        })
-        .await
-        .map_err(|e| {
-            SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}"))
-        })?;
-        let (mut spec, spec_from_registry) = self
-            .resolve_agent_spec(&req.agent, &resolved_cfg.session, &policy)
-            .await?;
-        if let Some(ovr) = &req.agent_command_override {
-            apply_agent_command_override(&req.agent, spec_from_registry, ovr, &mut spec)?;
-        }
-        let wrapper_substitution = wrapper_substitution_for(
-            &*self.registry.lock().await,
-            &req.tool,
+        row: Option<&crate::session::Instance>,
+        lease: Option<&Lease>,
+    ) -> Result<
+        (
+            SpawnConfig,
+            Option<PendingContextReset>,
+            Vec<Event>,
+            crate::acp::agent_profiles::SessionProfile,
+        ),
+        SupervisorError,
+    > {
+        let sandboxed = req.sandbox_info.as_ref().is_some_and(|info| info.enabled);
+        tokio::task::spawn_blocking(move || crate::session::config::enforce_sandbox(sandboxed))
+            .await
+            .map_err(|e| {
+                SupervisorError::InvalidAgentCommand(format!("sandbox check task failed: {e}"))
+            })?
+            .map_err(|error| admission_error(error, &req.session_id))?;
+        let (
+            resolved_cfg,
+            LaunchDefinition {
+                spec,
+                proxy,
+                command_override,
+                resolved,
+                wrapper_substitution,
+                admitted,
+                registry,
+                spec_from_registry,
+            },
+        ) = launch_definition(
             &req.agent,
-            spec_from_registry,
-            &resolved_cfg.session.agent_detect_as,
-        );
+            &req.tool,
+            req.source_profile.clone(),
+            req.config_path.clone(),
+            req.agent_command_override.as_ref(),
+            req.proxy.clone(),
+        )
+        .await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
             log_wrapper_substitution(&req.session_id, &req.tool, wrapper, base);
         }
-        if spec.command.contains("${aoe_data_dir}") {
-            if let Ok(data_dir) = crate::session::get_app_dir() {
-                spec.command = spec
-                    .command
-                    .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
-            }
-        }
 
+        let transcript_cli_agent = row
+            .filter(|row| {
+                spec_from_registry
+                    && row.acp_transcript_cli_resumable_with(
+                        &registry,
+                        &req.agent,
+                        &resolved_cfg.session,
+                    )
+            })
+            .and_then(|_| registry.resolved(&req.agent)?.paired_tool.clone());
         let acp_defaults = resolved_cfg.acp.acp_defaults_for(&req.agent);
         let (model, effort) = crate::session::config::resolve_spawn_model_effort(
             acp_defaults,
@@ -1396,6 +1710,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 &req.tool,
                 req.source_profile.clone().unwrap_or_default(),
                 req.cwd.clone(),
+                req.minted_host_env.as_ref(),
             )
             .await?
         } else {
@@ -1405,10 +1720,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let claude_store_pin = req.claude_store_pin.clone().filter(|_| {
             req.sandbox_info.is_none() && matches!(req.agent.as_str(), "claude" | "claude-code")
         });
-        let (target, native) = wrapper_substitution.as_ref().map_or(
-            (req.agent.as_str(), req.agent.as_str()),
-            |(wrapper, base)| (wrapper.as_str(), base.as_str()),
-        );
+        let (target, native) = launch_keys(&req.agent, &wrapper_substitution);
         let claude_config_dir =
             apply_claude_store_pin(&mut host_environment, claude_store_pin.as_ref()).or_else(
                 || {
@@ -1433,30 +1745,47 @@ impl<S: BroadcastSink> Supervisor<S> {
         let socket_path = worker_registry::socket_path_for(&req.session_id).map_err(|e| {
             SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))
         })?;
+        let (resolved_mcp, unanswered) =
+            crate::acp::mcp_rewrite::noting_unanswered(resolve_mcp_servers(
+                McpAgent {
+                    key: discovery_key(req.sandbox_info.is_some(), &req.agent, native),
+                    adapter: native,
+                },
+                &req.session_id,
+                req.source_profile.clone(),
+                McpPaths {
+                    cwd: req.cwd.clone(),
+                    config_path: req.config_path.clone(),
+                    sandboxed: req.sandbox_info.is_some(),
+                },
+                McpHostEnv {
+                    session_env: host_environment.clone(),
+                    native_config_override: claude_config_dir,
+                    configured_env: base_host_environment.clone(),
+                    launched: None,
+                },
+                McpSandboxScope {
+                    sandbox_info: req.sandbox_info.as_ref(),
+                    workspace_info: req.workspace_info.as_ref(),
+                    runtime: Default::default(),
+                },
+                "MCP resolution task failed",
+            ))
+            .await;
+        let (resolved_mcp, require_load) = record_mcp_launch(
+            &req.session_id,
+            resolved_mcp,
+            unanswered,
+            req.launch_admission.clone(),
+            lease.cloned(),
+        )
+        .await?;
+        let mcp_notices = resolved_mcp.notices();
         let ResolvedMcp {
             servers: mcp_servers,
             credentials: mcp_credentials,
-        } = resolve_mcp_servers(
-            discovery_key(req.sandbox_info.is_some(), &req.agent, native),
-            &req.session_id,
-            req.source_profile.clone(),
-            McpPaths {
-                cwd: req.cwd.clone(),
-                config_path: req.config_path.clone(),
-                sandboxed: req.sandbox_info.is_some(),
-            },
-            McpHostEnv {
-                session_env: host_environment.clone(),
-                native_config_override: claude_config_dir,
-            },
-            McpSandboxScope {
-                sandbox_info: req.sandbox_info.as_ref(),
-                workspace_info: req.workspace_info.as_ref(),
-                runtime: Default::default(),
-            },
-            "MCP resolution task failed",
-        )
-        .await;
+            ..
+        } = resolved_mcp;
 
         let (stored_acp_session_id, fork_from, seed_history_replay, context_reset, source_profile) =
             if req.sandbox_info.as_ref().is_some_and(|info| info.enabled) {
@@ -1469,13 +1798,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let profile = req.source_profile.clone().unwrap_or_default();
                 let id = req.session_id.clone();
                 let continuation = req.sandbox_continuation;
+                let establishment = req
+                    .launch_admission
+                    .as_ref()
+                    .and_then(|admission| admission.establishment.clone());
                 let context = tokio::task::spawn_blocking(move || {
+                    use crate::migrations::v033_isolate_sandbox_content::AcpContextUse;
+                    let usage = match establishment.as_deref() {
+                        Some(attempt) => AcpContextUse::NativeLaunch(&attempt.target),
+                        None => AcpContextUse::Launch,
+                    };
                     crate::migrations::v033_isolate_sandbox_content::prepare_acp_context(
                         &profile,
                         &id,
                         native_agent,
                         generation,
-                        crate::migrations::v033_isolate_sandbox_content::AcpContextUse::Launch,
+                        usage,
                         continuation,
                     )
                 })
@@ -1490,6 +1828,30 @@ impl<S: BroadcastSink> Supervisor<S> {
                         "sandbox context handoff: {error}"
                     )))
                 })?;
+                if let (Some((source_store, child)), Some(parent)) =
+                    (context.fork_copy, context.fork_from.clone())
+                {
+                    tokio::task::spawn_blocking(move || {
+                        crate::session::conversation_carry::copy_fork_conversation(
+                            &source_store,
+                            &child,
+                            &parent,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        SupervisorError::Acp(AcpError::Spawn(format!("fork copy task: {error}")))
+                    })?
+                    .map_err(|error| {
+                        tracing::warn!(
+                            target: "acp.supervisor",
+                            session = %req.session_id,
+                            error = %format_args!("{error:#}"),
+                            "could not copy the forked conversation"
+                        );
+                        SupervisorError::Acp(AcpError::Spawn(error.to_string()))
+                    })?;
+                }
                 let reset_profile = context.profile.clone();
                 let reset = context
                     .notice
@@ -1541,10 +1903,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                 mcp_servers,
                 mcp_credentials,
                 seed_history_replay,
+                require_load,
                 prior_conversation: req.prior_conversation,
+                logged_subagents: Default::default(),
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
-                proxy: req.proxy.clone(),
+                adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
+                proxy,
+                command_override,
                 degraded: None,
+                execution: Some(resolved.execution.clone()),
+                admitted,
+                transcript_cli_agent,
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
@@ -1555,7 +1924,26 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .unwrap_or_default(),
             },
             context_reset,
+            mcp_notices,
+            resolved,
         ))
+    }
+
+    #[cfg(test)]
+    async fn spawn_config(
+        &self,
+        req: &SpawnRequest,
+        generation: u64,
+    ) -> Result<
+        (
+            SpawnConfig,
+            Option<PendingContextReset>,
+            Vec<Event>,
+            crate::acp::agent_profiles::SessionProfile,
+        ),
+        SupervisorError,
+    > {
+        self.spawn_config_for_row(req, generation, None, None).await
     }
 
     /// Install a launched client under the reservation's lease, or retire it
@@ -1598,10 +1986,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             return self.finish_post_install(reservation).await;
         }
         super::teardown::quiesce_retained_drain(&lease).await;
-        let identity = match reservation.deferred.as_ref().expect("installation custody") {
-            Pending::Installation(installation) => installation.identity,
-            _ => unreachable!("connection phase completed before installation"),
-        };
+        let (identity, mode_cancellation) =
+            match reservation.deferred.as_ref().expect("installation custody") {
+                Pending::Installation(installation) => (
+                    installation.identity,
+                    installation
+                        .finish
+                        .mode
+                        .as_ref()
+                        .map(|_| lease.retirement().deferred_cancellation()),
+                ),
+                _ => unreachable!("connection phase completed before installation"),
+            };
         let mut recovery = None;
         let mut workers = loop {
             let workers = tokio::time::timeout_at(deadline, self.workers.lock())
@@ -1662,7 +2058,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     // Read fences need the writer, whose earlier SDK items may need workers.
                     // Keep installation custody, then recheck the exact lease and registry.
                     drop(workers);
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     {
                         let observe = lock_recover(&self.installation_recovery).take();
                         if let Some(observe) = observe {
@@ -1679,6 +2075,18 @@ impl<S: BroadcastSink> Supervisor<S> {
                     else {
                         unreachable!("installation stays owned through recovery");
                     };
+                    if let Some(resets_at) =
+                        installation.finish.manual_rate_limit_resume.filter(|_| {
+                            !lease.cancellation().is_cancelled()
+                                && !worker_registry::stop_requested(session_id)
+                        })
+                    {
+                        if let Err(error) =
+                            self.publish_rate_limit_auto_resumed(session_id, resets_at, true)
+                        {
+                            tracing::warn!(session_id, %error, "manual rate-limit resume marker was not recorded");
+                        }
+                    }
                     recovery = Some(
                         if matches!(installation.finish.kind, WorkerKind::Attached) {
                             (|| {
@@ -1687,6 +2095,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                                         &*self.sink,
                                         &self.next_seqs,
                                         session_id,
+                                        installation.client.supports_subagents(),
                                     )?,
                                     self.sink.unresolved_background_task_launches(session_id)?,
                                 ))
@@ -1696,8 +2105,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                             Ok((Vec::new(), Vec::new()))
                         },
                     );
-                    #[cfg(test)]
-                    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+                    #[cfg(any(test, debug_assertions))]
+                    crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                         "{session_id}#retire"
                     ))
                     .await;
@@ -1739,7 +2148,27 @@ impl<S: BroadcastSink> Supervisor<S> {
             context_reset,
             mode,
             respawn,
+            attached,
+            ..
         } = finish;
+        let (container, pinned) = match &kind {
+            WorkerKind::Runner { spawn_config } => (
+                enabled_container(spawn_config.sandbox_info.as_ref()),
+                spawn_config
+                    .execution
+                    .clone()
+                    .map(|execution| super::Classified {
+                        agent: spawn_config.agent_key.clone(),
+                        execution,
+                    }),
+            ),
+            WorkerKind::Attached => {
+                let (container, pinned) = attached.expect("attached execution pin");
+                (container, Some(pinned))
+            }
+            #[cfg(any(test, debug_assertions))]
+            WorkerKind::Stdio => (None, None),
+        };
         // Freeze the installing actor before publishing its handle to concurrent Fresh.
         let mode_projection = mode
             .as_ref()
@@ -1777,6 +2206,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container,
+                pinned,
             },
         );
         drop(workers);
@@ -1785,6 +2216,64 @@ impl<S: BroadcastSink> Supervisor<S> {
             lock_recover(&self.respawned_in_place).insert(session_id.to_owned());
         }
         self.worker_notify.notify_waiters();
+        if let (Some(mode_id), Some(cancellation)) = (mode, mode_cancellation) {
+            // A native Load can stall after installation. Keep its mode intent on the
+            // lease without making it part of the constructor or maintenance sweep.
+            let client = Arc::clone(&client);
+            let label = session_id.to_owned();
+            let launch_epoch = lease.epoch();
+            let current_workers = Arc::downgrade(&self.workers);
+            let current_lifecycle = Arc::downgrade(&self.lifecycle);
+            tokio::spawn(async move {
+                let restored = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return,
+                    restored = async {
+                        use crate::acp::establishment::EstablishmentRefusal;
+                        #[cfg(any(test, debug_assertions))]
+                        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+                            "{label}#mode"
+                        ))
+                        .await;
+                        if mode_waits_for_native {
+                            client.wait_until_usable().await?;
+                        }
+                        // Spend the registry budget only after the original client can accept this operation.
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                        {
+                            let workers = current_workers.upgrade().ok_or(AcpError::NotRunning)?;
+                            let lifecycle =
+                                current_lifecycle.upgrade().ok_or(AcpError::NotRunning)?;
+                            let workers = tokio::time::timeout_at(deadline, workers.lock())
+                                .await
+                                .map_err(|_| AcpError::RegistryBusy)?;
+                            let lifecycle = lock_recover(&lifecycle);
+                            let current = workers.get(&label).is_some_and(|handle| {
+                                handle.launch_epoch == launch_epoch
+                                    && Arc::ptr_eq(&handle.client, &client)
+                                    && !handle.lease.cancellation().is_cancelled()
+                                    && lifecycle.running(&label).is_some_and(|(lease, owner)| {
+                                        lease == handle.lease && owner == identity
+                                    })
+                            });
+                            if !current {
+                                return Err(EstablishmentRefusal::Superseded.into());
+                            }
+                        }
+                        // Native permission capture rechecks the frozen attempt, durable
+                        // selection, and runner ownership before the mode can reach the agent.
+                        client
+                            .set_mode_for_establishment(&mode_id, mode_attempt.as_ref(), deadline)
+                            .await
+                    } => restored,
+                };
+                if let Err(error) = restored {
+                    warn!(target: "acp.supervisor", session = %label,
+                        "set_mode({mode_id}) after spawn failed: {error}");
+                }
+            });
+        }
         let recovery = match recovery {
             Ok(recovery) => Some(recovery),
             Err(error) => {
@@ -1795,19 +2284,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                     Event::SessionNotice {
                         key: Some("resource-recovery".into()),
                         severity: "warning".into(),
-                        title: "Background tracking could not be restored".into(),
-                        description: Some(
-                            "Retained history is preserved; no resource reader was started.".into(),
-                        ),
+                        title: "Background progress is unavailable".into(),
+                        description: Some("Background work may still be running.".into()),
                     },
                 );
                 None
             }
         };
-        if mode.is_none()
-            && recovery
-                .as_ref()
-                .is_none_or(|(agents, tasks)| agents.is_empty() && tasks.is_empty())
+        if recovery
+            .as_ref()
+            .is_none_or(|(agents, tasks)| agents.is_empty() && tasks.is_empty())
         {
             return Ok(client);
         }
@@ -1815,35 +2301,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         reservation.deferred = Some(Pending::PostInstall(
             Box::pin(async move {
                 if let Some((resumable, open_tasks)) = recovery {
-                    if !resumable.is_empty() {
-                        if let Err(error) = client.resume_background_tailing(resumable).await {
-                            warn!(target: "acp.resource", session = %label, %error, "agent tracking restore command failed");
+                    if tokio::time::timeout_at(deadline, async {
+                        if !resumable.is_empty() {
+                            if let Err(error) = client.resume_background_tailing(resumable).await {
+                                warn!(target: "acp.resource", session = %label, %error, "agent tracking restore command failed");
+                            }
                         }
-                    }
-                    if !open_tasks.is_empty() {
-                        if let Err(error) = client.resume_task_tailing(open_tasks).await {
-                            warn!(target: "acp.resource", session = %label, %error, "task tracking restore command failed");
+                        if !open_tasks.is_empty() {
+                            if let Err(error) = client.resume_task_tailing(open_tasks).await {
+                                warn!(target: "acp.resource", session = %label, %error, "task tracking restore command failed");
+                            }
                         }
-                    }
-                }
-                if let Some(mode_id) = mode.as_deref() {
-                    #[cfg(test)]
-                    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
-                        "{label}#mode"
-                    ))
-                    .await;
-                    let restored = async {
-                        if mode_waits_for_native {
-                            client.wait_until_usable().await?;
-                        }
-                        client
-                            .set_mode_for_establishment(mode_id, mode_attempt.as_ref(), deadline)
-                            .await
-                    }
-                    .await;
-                    if let Err(error) = restored {
-                        warn!(target: "acp.supervisor", session = %label,
-                            "set_mode({mode_id}) after spawn failed: {error}");
+                    })
+                    .await
+                    .is_err()
+                    {
+                        warn!(target: "acp.resource", session = %label, "background tracking restore timed out");
                     }
                 }
                 client
@@ -1859,10 +2332,6 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<Arc<AcpClient>, SupervisorError> {
         let cancellation = reservation.lease.retirement().deferred_cancellation();
         let id = reservation.lease.session_id();
-        let deadline = reservation.registry_deadline;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(SupervisorError::RegistryBusy);
-        }
         let Some(super::DeferredConstruction::PostInstall(work, ..)) =
             reservation.deferred.as_mut()
         else {
@@ -1871,15 +2340,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         let client = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(id)),
-            result = tokio::time::timeout_at(deadline, work) =>
-                result.map_err(|_| SupervisorError::RegistryBusy)?,
+            client = work => client,
         };
         reservation.deferred.take();
         Ok(client)
     }
 
     /// Continue an already admitted actor, never a second launch or capacity charge.
-    pub(crate) async fn resume_deferred(&self, session_id: &str) -> Result<bool, SupervisorError> {
+    pub async fn resume_deferred(&self, session_id: &str) -> Result<bool, SupervisorError> {
         let mut _original_constructor = None;
         use super::DeferredConstruction as Pending;
         let captured = {
@@ -1908,6 +2376,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         let mut reservation = ResumeReservation {
             expected_lifecycle_generation: lease.admission().map(|admission| admission.generation),
+            manual_rate_limit_resume: None,
             establishment: lease
                 .admission()
                 .and_then(|admission| admission.establishment),
@@ -1931,10 +2400,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             gate = lease.retirement().claim_deferred_gate() => gate,
         });
         let admission = lease.admission();
+        let admit = || {
+            with_durable_row(
+                admission.clone(),
+                session_id.to_owned(),
+                DurableRowAdmission::DeferredLaunch,
+                || Ok(()),
+            )
+        };
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit_durable_launch(admission.as_ref(), session_id) => result?,
+            result = admit() => result?,
         }
         if let Some(Pending::Registration { connection, .. }) = reservation.deferred.as_mut() {
             let attested = tokio::select! {
@@ -1999,10 +2476,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                 },
             )));
         }
+        #[cfg(any(test, debug_assertions))]
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+            "{session_id}#deferred-install"
+        ))
+        .await;
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit_durable_launch(admission.as_ref(), session_id) => result?,
+            result = admit() => result?,
         }
         self.finish_construction(session_id, reservation).await?;
         Ok(true)
@@ -2012,7 +2494,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// and release the scope it created, while the lease still holds the
     /// session. A first launch has no previous runner to keep. Under a pending
     /// stop the scope is released even when no runner of this generation exists.
-    pub(super) async fn reap_failed_launch(&self, lease: &Lease) {
+    pub async fn reap_failed_launch(&self, lease: &Lease) {
         if lease.is_borrowed_attach() {
             return;
         }
@@ -2141,7 +2623,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Attach body, run under a reservation from `begin_resume`.
-    pub(crate) async fn attach_inner(
+    pub async fn attach_inner(
         &self,
         session_id: String,
         cwd: PathBuf,
@@ -2163,7 +2645,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             true,
         )
         .await?;
-        admit_durable_launch(admission.as_ref(), &session_id).await?;
+        admit_durable_attach(admission.as_ref(), &session_id).await?;
         reservation.lease().set_admission(admission.clone());
         let identity = RunnerIdentity::from_record(&record);
         let native_store = capture_attach_store(
@@ -2198,6 +2680,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(reservation.lease()).await;
             return Err(SupervisorError::AgentNotAllowed(agent_key));
         }
+
+        let pinned = {
+            let mut record = record.clone();
+            record.agent_key.clone_from(&agent_key);
+            tokio::task::spawn_blocking(move || record_pin(&record))
+                .await
+                .unwrap_or_else(|_| super::Classified {
+                    execution: crate::acp::agent_profiles::resolve(&agent_key)
+                        .execution
+                        .clone(),
+                    agent: agent_key.clone(),
+                })
+        };
 
         // A cached registry ID is routing metadata, not an establishment receipt.
         // The runner supplies its genuine current session (or native loss).
@@ -2307,6 +2802,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                 native_store,
                 record.proxy.clone(),
                 record.degraded.is_some(),
+                record.adapter_compat.clone(),
+                Some(&pinned.execution),
             ),
         )
         .await;
@@ -2328,27 +2825,33 @@ impl<S: BroadcastSink> Supervisor<S> {
             .lease()
             .retirement()
             .record_client(&client, false);
-        if let Err(refused) = admit_durable_launch(admission.as_ref(), &session_id).await {
+        if let Err(refused) = admit_durable_attach(admission.as_ref(), &session_id).await {
             let lease = reservation.lease().clone();
             super::teardown::retire_client(&self.lifecycle, &lease, &client, Some(identity)).await;
             drop(client);
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let gate = { ATTACH_INSTALL_GATE.lock().unwrap().take() };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
             let _ = release.await;
         }
+        let mut finish =
+            super::ConstructionFinish::new(WorkerKind::Attached, context_reset, None, false);
+        finish.attached = Some((
+            enabled_container(sandbox.as_ref().map(|(info, _)| info)),
+            pinned,
+        ));
         self.install_worker(
             &session_id,
             reservation,
             client,
             inbound,
             Some(identity),
-            super::ConstructionFinish::new(WorkerKind::Attached, context_reset, None, false),
+            finish,
         )
         .await?;
         if let Some(name) = &record.degraded {
@@ -2365,6 +2868,12 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
+pub fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+    sandbox
+        .filter(|sandbox| sandbox.enabled)
+        .map(|sandbox| sandbox.container_name.clone())
+}
+
 /// Whether a launch failure comes from a proxy that never produced a valid hello. A launch
 /// that returned an error never reached `session/new` or `session/load`.
 fn is_proxy_failure(err: &AcpError) -> bool {
@@ -2373,6 +2882,7 @@ fn is_proxy_failure(err: &AcpError) -> bool {
             matches!(error.detail, StartupErrorDetail::InvalidProxyHello { .. })
         }
         AcpError::Spawn(_)
+        | AcpError::AuthRequired(_)
         | AcpError::Transport(_)
         | AcpError::Protocol(_)
         | AcpError::AgentExited => true,
@@ -2392,25 +2902,21 @@ pub(super) fn blames_adapter_binary(err: &AcpError) -> bool {
 
 /// Retire a `neutral_boot` proxy's failed runner so the launch can run once more without
 /// it. `Some` names the dropped proxy; `None` leaves the failure to the ordinary path.
-pub(super) async fn neutral_boot_fallback(
+async fn neutral_boot_fallback(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     process_control: &dyn ProcessControl,
     lease: &Lease,
     config: &SpawnConfig,
     err: &AcpError,
 ) -> Option<String> {
-    let proxy = config
-        .proxy
-        .as_ref()
-        .filter(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)?;
+    let proxy = neutral_boot_proxy(lifecycle, lease, config, err)?;
     let session_id = lease.session_id();
     let retryable = |table: &LifecycleTable| {
         table.current_lease(session_id).as_ref() == Some(lease)
             && table.phase(session_id) == crate::acp::runner_lifecycle::WorkerPhase::Resuming
             && !lease.cancellation().is_cancelled()
     };
-    if !is_proxy_failure(err)
-        || lease.spawned_runner().is_none()
+    if lease.spawned_runner().is_none()
         || lease.prime() != crate::acp::runner_lifecycle::PrimeOwnership::NotPrime
         || !retryable(&lock_recover(lifecycle))
         || worker_registry::stop_requested(session_id)
@@ -2446,8 +2952,431 @@ pub(super) async fn neutral_boot_fallback(
     }
     lease.release_torn_down_runner();
     warn!(target: "acp.supervisor", session = %session_id, plugin = %proxy.plugin_id,
-        error = %err, "plugin proxy failed before a valid hello; relaunching without it");
+        error = %err, "plugin proxy failed before a valid hello; retired for relaunch");
     Some(proxy.display_name.clone())
+}
+
+/// The `neutral_boot` proxy whose failure `err` a launch may run once more without.
+fn neutral_boot_proxy<'a>(
+    lifecycle: &std::sync::Mutex<LifecycleTable>,
+    lease: &Lease,
+    config: &'a SpawnConfig,
+    err: &AcpError,
+) -> Option<&'a crate::acp::acp_client::ProxySpec> {
+    let proxy = config
+        .proxy
+        .as_ref()
+        .filter(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)?;
+    (is_proxy_failure(err) && lock_recover(lifecycle).cancel_requested(lease).is_none())
+        .then_some(proxy)
+}
+
+/// After `launched` failed, give a newer declaration of its plugin row, which `readmission`
+/// moves `config` to, one start of its own before a neutral boot. `Some` names the proxy to
+/// boot neutral without; `None` leaves `launched` as the outcome. `Err` is a refusal.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fallback reuses the active launch attempt, installer and cancellation state"
+)]
+pub(super) async fn fall_back_after_failure(
+    lifecycle: &std::sync::Mutex<LifecycleTable>,
+    process_control: &dyn ProcessControl,
+    launcher: &super::Launcher,
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    launched: &mut Result<AcpClient, AcpError>,
+    readmission: Option<&mut Readmission>,
+    cancellation: &CancellationToken,
+    publish: impl FnMut(Event),
+) -> Result<Option<String>, SupervisorError> {
+    let Some(lease) = config.launch_lease.clone() else {
+        return Ok(None);
+    };
+    let Err(err) = &*launched else {
+        return Ok(None);
+    };
+    let Some(name) = neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await
+    else {
+        return Ok(None);
+    };
+    let replaced = crate::acp::acp_client::check_admitted_plugin_adapter(config).is_err();
+    let Some(readmission) = readmission.filter(|_| replaced) else {
+        return Ok(Some(name));
+    };
+    readmission.redefine(config).await?;
+    match set_up_current(installer, config, cancellation, publish, readmission).await? {
+        AdapterSetup::Ready => {}
+        // A setup that fails starts nothing, so the earlier proxy failure decides. Only a
+        // takeover boots another adapter; any other neutral boot would repeat this setup.
+        AdapterSetup::Failed(error) => {
+            let proxy = neutral_boot_proxy(lifecycle, &lease, config, err);
+            let name = proxy
+                .filter(|proxy| proxy.bundled.is_some())
+                .map(|proxy| proxy.display_name.clone());
+            *launched = Err(error);
+            return Ok(name);
+        }
+        AdapterSetup::Cancelled => {
+            *launched = Err(AdapterSetup::cancelled());
+            return Ok(None);
+        }
+    }
+    *launched = launcher(config.clone(), AcpSessionId(lease.session_id().to_string())).await;
+    let Err(err) = &*launched else {
+        return Ok(None);
+    };
+    Ok(neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await)
+}
+
+/// The part of a launch the registry decides, from one snapshot, with the config it read.
+async fn launch_definition(
+    agent: &str,
+    tool: &str,
+    source_profile: Option<String>,
+    config_path: PathBuf,
+    command_override: Option<&super::AgentCommandOverride>,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+) -> Result<(crate::session::Config, LaunchDefinition), SupervisorError> {
+    let profile = source_profile.unwrap_or_default();
+    let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
+        (
+            resolve_config_with_repo_or_warn(&profile, &config_path),
+            AgentPolicy::load(),
+        )
+    })
+    .await
+    .map_err(|e| SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}")))?;
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let SpawnSpec {
+        mut spec,
+        from_registry: spec_from_registry,
+        proxy: registry_proxy,
+    } = resolve_agent_spec(&registry, agent, &resolved_cfg.session, &policy)?;
+    prepare_agent_command(agent, spec_from_registry, command_override, &mut spec)?;
+    // Resolved here, before the worker is installed, so no await sits between the install
+    // and `set_mode`, and pinned on the worker for its prompts.
+    let resolved =
+        crate::acp::agent_profiles::resolve_session(&registry, &resolved_cfg.session, agent);
+    let wrapper_substitution = wrapper_substitution_for(
+        &registry,
+        tool,
+        agent,
+        spec_from_registry,
+        &resolved_cfg.session.agent_detect_as,
+    );
+    let admitted = registry
+        .launched_row(agent, &resolved_cfg.session)
+        .filter(|row| row.source != AcpAgentSource::Builtin)
+        .map(|row| Box::new(row.clone()));
+    let definition = LaunchDefinition {
+        spec,
+        proxy: proxy.or(registry_proxy),
+        command_override: command_override.cloned().filter(|_| spec_from_registry),
+        resolved,
+        wrapper_substitution,
+        admitted,
+        registry,
+        spec_from_registry,
+    };
+    Ok((resolved_cfg, definition))
+}
+
+/// Move a launch whose plugin row changed to the current one, prepared in full like a first
+/// launch from `source_profile` and the request's `proxy`, with the model pins of the config
+/// read now; a proxy a neutral boot dropped comes back with it. The environment and MCP servers
+/// read no row but follow the wrapper substitution, so a change of it refuses instead, and so
+/// does a launch the admitting plugin's row no longer serves.
+pub(super) async fn redefine(
+    config: &mut SpawnConfig,
+    source_profile: Option<String>,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
+    let (resolved_cfg, current) = launch_definition(
+        &config.agent_key,
+        &config.tool,
+        source_profile,
+        config.config_path.clone(),
+        config.command_override.as_ref(),
+        proxy,
+    )
+    .await?;
+    let admitted = config.admitted.as_deref();
+    let same_row = match (admitted, current.admitted.as_deref()) {
+        (Some(admitted), Some(row)) => row.same_plugin_row(admitted),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_row || current.wrapper_substitution != config.wrapper_substitution {
+        return Err(SupervisorError::Acp(definition_changed_error(admitted)));
+    }
+    config.adapter_compat = current
+        .proxy
+        .as_ref()
+        .and_then(|proxy| proxy.adapter.clone());
+    config.spec = current.spec;
+    config.proxy = current.proxy;
+    config.command_override = current.command_override;
+    config.execution = Some(current.resolved.execution.clone());
+    config.transcript_cli_agent = config.transcript_cli_agent.take().filter(|native| {
+        current.spec_from_registry
+            && crate::agents::acp_transcript_cli_resumable(
+                &current.registry,
+                native,
+                &config.agent_key,
+            )
+    });
+    config.admitted = current.admitted;
+    config.degraded = None;
+    refresh_spawn_model_effort(config, resolved_cfg.acp.acp_defaults_for(&config.agent_key));
+    Ok(current.resolved)
+}
+
+/// How a launch moves to its plugin row's current definition: [`redefine`]'s inputs, and
+/// for a neutral boot the proxy name to drop again and core's execution to run, which `None`
+/// takes from the current definition's profile.
+pub(super) struct Readmission {
+    pub(super) source_profile: Option<String>,
+    pub(super) proxy: Option<crate::acp::acp_client::ProxySpec>,
+    pub(super) neutral: Option<(String, Option<crate::acp::agent_profiles::Execution>)>,
+    /// How many times the launch moved, and the profile it moved to last.
+    pub(super) moves: usize,
+    pub(super) current: Option<crate::acp::agent_profiles::SessionProfile>,
+}
+
+impl Readmission {
+    pub(super) fn new(
+        source_profile: Option<String>,
+        proxy: Option<crate::acp::acp_client::ProxySpec>,
+    ) -> Self {
+        Self {
+            source_profile,
+            proxy,
+            neutral: None,
+            moves: 0,
+            current: None,
+        }
+    }
+
+    /// Move `config` to the current definition; `Err` is a refusal.
+    pub(super) async fn redefine(
+        &mut self,
+        config: &mut SpawnConfig,
+    ) -> Result<(), SupervisorError> {
+        let current = redefine(config, self.source_profile.clone(), self.proxy.clone()).await?;
+        if let Some((name, execution)) = &self.neutral {
+            boot_neutral(config, name)?;
+            config.execution = Some(
+                execution
+                    .clone()
+                    .unwrap_or_else(|| core_execution_of(&current)),
+            );
+        }
+        self.moves += 1;
+        self.current = Some(current);
+        Ok(())
+    }
+}
+
+/// Core's execution for an adapter that runs without the plugin's proxy.
+fn core_execution_of(
+    resolved: &crate::acp::agent_profiles::SessionProfile,
+) -> crate::acp::agent_profiles::Execution {
+    crate::acp::agent_profiles::Execution {
+        own_command: resolved.execution.own_command,
+        ..resolved.profile.execution.clone()
+    }
+}
+
+/// What one registry snapshot decides for a launch.
+struct LaunchDefinition {
+    spec: crate::acp::agent_registry::AgentSpec,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+    command_override: Option<super::AgentCommandOverride>,
+    resolved: crate::acp::agent_profiles::SessionProfile,
+    wrapper_substitution: Option<(String, String)>,
+    /// The plugin row the launch runs, which its startup checks again.
+    admitted: Option<Box<ResolvedAcpAgent>>,
+    registry: crate::acp::AgentRegistry,
+    spec_from_registry: bool,
+}
+
+pub(super) enum AdapterSetup {
+    Ready,
+    Failed(AcpError),
+    Cancelled,
+}
+
+impl AdapterSetup {
+    pub(super) fn cancelled() -> AcpError {
+        AcpError::Spawn("launch cancelled during adapter setup".into())
+    }
+}
+
+/// Check that the plugin adapter definition `config` was prepared from still stands, then
+/// install the adapter `config` runs when it is missing or behind its pin and
+/// `acp.auto_install_adapters` is on, posting progress under one notice key, and check again.
+pub(super) async fn set_up_adapter(
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(Event),
+) -> AdapterSetup {
+    if let Err(error) = crate::acp::acp_client::check_admitted_plugin_adapter(config) {
+        return AdapterSetup::Failed(error);
+    }
+    let Some(installer) = installer else {
+        return AdapterSetup::Ready;
+    };
+    let Some(adapter) = crate::acp::acp_client::adapter_needing_setup(config).await else {
+        return AdapterSetup::Ready;
+    };
+    if cancellation.is_cancelled() {
+        return AdapterSetup::Cancelled;
+    }
+    // A missing agent CLI fails the start anyway, so check it before downloading. Only the
+    // launch sets the variable, so a fallback to another adapter never inherits it.
+    if let Err(error) = crate::acp::acp_client::derived_agent_cli_env(config) {
+        return AdapterSetup::Failed(error);
+    }
+    let connector = crate::acp::adapters::connector_label(adapter.binary());
+    let notice = |severity: &str, title: String| Event::SessionNotice {
+        severity: severity.into(),
+        title,
+        description: None,
+        key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
+    };
+    publish(notice("info", format!("Installing {connector}…")));
+    // Dropping the install on Stop is safe: the blocking npm run finishes on its own
+    // timeout, and the install lock serializes whatever starts next.
+    let setup = match await_resume(cancellation, installer(adapter)).await {
+        Ok(Ok(())) => {
+            publish(notice("info", format!("Installed {connector}.")));
+            AdapterSetup::Ready
+        }
+        Ok(Err(error)) => {
+            publish(notice("error", format!("Couldn't install {connector}.")));
+            AdapterSetup::Failed(error)
+        }
+        Err(()) => {
+            publish(notice("info", format!("Stopped installing {connector}.")));
+            return AdapterSetup::Cancelled;
+        }
+    };
+    // A plugin update during the install changes what the launch runs.
+    match crate::acp::acp_client::check_admitted_plugin_adapter(config) {
+        Ok(()) => setup,
+        Err(error) => AdapterSetup::Failed(error),
+    }
+}
+
+/// How many times one setup moves to a definition that changed during it. A setup starts
+/// nothing, so this spends none of a launch's re-preparations after a start.
+const SETUP_REDEFINITIONS: usize = 1;
+
+/// [`set_up_adapter`], which on a definition change moves `config` to the current definition
+/// and sets that up instead, at most [`SETUP_REDEFINITIONS`] times. `Err` is a refusal, as is
+/// a definition that changed again: only a change the launcher detects earns another start.
+pub(super) async fn set_up_current(
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(Event),
+    readmission: &mut Readmission,
+) -> Result<AdapterSetup, SupervisorError> {
+    let mut setup = set_up_adapter(installer, config, cancellation, &mut publish).await;
+    for _ in 0..SETUP_REDEFINITIONS {
+        if !matches!(
+            setup,
+            AdapterSetup::Failed(AcpError::AdapterDefinitionChanged { .. })
+        ) {
+            break;
+        }
+        readmission.redefine(config).await?;
+        setup = set_up_adapter(installer, config, cancellation, &mut publish).await;
+    }
+    match setup {
+        AdapterSetup::Failed(error @ AcpError::AdapterDefinitionChanged { .. }) => {
+            Err(SupervisorError::Acp(error))
+        }
+        setup => Ok(setup),
+    }
+}
+
+/// Set up the adapter `config` runs, as [`set_up_current`], then start it.
+pub(super) fn set_up_and_launch<'a>(
+    launcher: &'a super::Launcher,
+    installer: Option<&'a super::AdapterInstaller>,
+    config: &'a mut SpawnConfig,
+    session_id: &'a str,
+    cancellation: &'a CancellationToken,
+    publish: impl FnMut(Event) + Send + 'a,
+    readmission: &'a mut Readmission,
+) -> futures_util::future::BoxFuture<'a, Result<Result<AcpClient, AcpError>, SupervisorError>> {
+    // The setup and plugin readmission futures must not inflate every enclosing launch poll.
+    Box::pin(async move {
+        Ok(
+            match set_up_current(installer, config, cancellation, publish, readmission).await? {
+                AdapterSetup::Ready => {
+                    if let Some(lease) = &config.launch_lease {
+                        lease.retirement().prepare_proxy_retry(config);
+                    }
+                    launcher(config.clone(), AcpSessionId(session_id.to_string())).await
+                }
+                AdapterSetup::Failed(error) => Err(error),
+                AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+            },
+        )
+    })
+}
+
+/// A launch refused because its plugin adapter definition changed after preparation.
+pub(super) fn definition_changed<T>(result: &Result<T, AcpError>) -> bool {
+    matches!(result, Err(AcpError::AdapterDefinitionChanged { .. }))
+}
+
+/// Drop the proxy that failed for a neutral boot, which the launch definition must allow; a
+/// definition changed to refuse refuses instead.
+pub(super) fn boot_neutral(config: &mut SpawnConfig, name: &str) -> Result<(), AcpError> {
+    let allowed = config
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot);
+    if !allowed {
+        return Err(definition_changed_error(config.admitted.as_deref()));
+    }
+    drop_failed_proxy(config)?;
+    config.transcript_cli_agent = None;
+    config.degraded = Some(name.to_string());
+    Ok(())
+}
+
+/// The refusal of a launch whose plugin row no longer stands behind it.
+fn definition_changed_error(admitted: Option<&ResolvedAcpAgent>) -> AcpError {
+    admitted.map_or(
+        AcpError::AdapterDefinitionChanged {
+            plugin_id: String::new(),
+        },
+        ResolvedAcpAgent::definition_changed,
+    )
+}
+
+/// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's spec under the
+/// operator's command, without the plugin's adapter or the compat declared for it.
+pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) -> Result<(), AcpError> {
+    if let Some(mut spec) = config.proxy.take().and_then(|proxy| proxy.bundled) {
+        // Preparation skips a command that does not name the plugin's adapter, so this may be
+        // the override's first parse.
+        prepare_agent_command(
+            &config.agent_key,
+            true,
+            config.command_override.as_ref(),
+            &mut spec,
+        )
+        .map_err(|error| AcpError::Spawn(format!("invalid agent command override: {error}")))?;
+        config.spec = spec;
+        config.adapter_compat = None;
+    }
+    Ok(())
 }
 
 /// Keyed, so every re-assertion replaces the same notice.
@@ -2487,6 +3416,14 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
+        AcpError::AgentCliMissing { .. }
+        | AcpError::AdapterUnavailable { .. }
+        | AcpError::AdapterSetup { .. } => publish(Event::AgentStartupError {
+            native_subject: None,
+            message: err.to_string(),
+            cause: err.startup_cause(),
+            scheduled_wake: false,
+        }),
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {
             publish(Event::RateLimit {
@@ -2494,6 +3431,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             });
         }
         _ => return false,
@@ -2563,7 +3501,7 @@ async fn capture_durable_launch(
         };
         let establishment = if capture_store {
             match row.acp_establishment.as_ref() {
-                Some(crate::acp::establishment::AcpEstablishment::Pending { attempt })
+                Some(crate::acp::establishment::AcpEstablishment::Pending { attempt, .. })
                     if attempt.producer.is_some() =>
                 {
                     Some(std::sync::Arc::new(attempt.as_ref().clone()))
@@ -2613,6 +3551,8 @@ fn stop_refusal(
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
+    } else if let Some(required) = error.downcast_ref() {
+        SupervisorError::SandboxRequired(*required)
     } else if error.is::<crate::session::SessionGone>() {
         SupervisorError::SessionGone(session_id.to_owned())
     } else if error.is::<crate::session::LifecycleReservationError>() {
@@ -2677,17 +3617,122 @@ async fn capture_admission_scope(
     Ok(())
 }
 
+#[derive(Clone)]
+struct CrashReload {
+    owner: RunnerIdentity,
+    terminal: Option<CrashReloadTerminal>,
+}
+
+#[derive(Clone)]
+struct CrashReloadTerminal {
+    terminal: crate::acp::state::NativeEventOrigin,
+    receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+    journal: Arc<crate::acp::event_store::EventStore>,
+}
+
+fn crash_predecessor_unchanged(
+    registry: &worker_registry::RegistryGuard<'_>,
+    owner: RunnerIdentity,
+    profile: &str,
+) -> anyhow::Result<bool> {
+    Ok(registry.record()?.is_none_or(|record| {
+        owner.owns_record(&record) && record.source_profile.as_deref() == Some(profile)
+    }))
+}
+
+/// Prepare a new producer for the same, already established conversation.
+pub(super) async fn prepare_crash_reload(
+    lease: &Lease,
+    predecessor: &Lease,
+    owner: RunnerIdentity,
+    escalated_stop: Option<crate::acp::state::NativeEventOrigin>,
+    sink: &impl BroadcastSink,
+) -> Result<(super::LaunchAdmission, String), SupervisorError> {
+    use crate::acp::establishment::EstablishmentRefusal;
+
+    let previous = lease.admission().ok_or(EstablishmentRefusal::Unconfirmed)?;
+    let terminal = if let Some(terminal) = escalated_stop {
+        let projection = predecessor
+            .retirement()
+            .establishment_projection()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let receipt = projection
+            .receipt_snapshot()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let applied = projection
+            .applied()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let source = previous
+            .native_scope
+            .as_ref()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        if receipt.owner != owner
+            || predecessor.spawned_runner() != Some(owner)
+            || lease.previous_runner() != Some(owner)
+            || terminal.owner != Some(owner)
+            || terminal.producer != predecessor.producer_id()
+            || receipt.attempt.producer != Some(terminal.producer)
+            || terminal.attempt_id != receipt.attempt.id
+            || applied.attempt_id != receipt.attempt.id
+            || applied.context != source.context
+            || source.choice.as_deref() != Some(&applied.choice)
+        {
+            return Err(EstablishmentRefusal::Superseded.into());
+        }
+        Some(CrashReloadTerminal {
+            terminal,
+            receipt,
+            journal: sink
+                .establishment_store()
+                .ok_or(EstablishmentRefusal::Unconfirmed)?,
+        })
+    } else {
+        None
+    };
+    let terminal_origin = terminal.as_ref().map(|proof| proof.terminal);
+    let crash = CrashReload { owner, terminal };
+    let mut admission = previous.clone();
+    admission.establishment = None;
+    let id = lease.session_id();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let row = loop {
+        match prepare_establishment(&mut admission, lease, None, Some(crash.clone())).await {
+            Err(SupervisorError::RegistryBusy) => {
+                let wait = worker_registry::registry_lock_until(id, deadline);
+                let result = await_resume(lease.cancellation(), wait)
+                    .await
+                    .map_err(|()| SupervisorError::spawn_cancelled(id.to_owned()))?;
+                drop(result.map_err(registry_error)?);
+            }
+            result => break result?,
+        }
+    };
+    if !lease.bind_crash_reload_admission(&previous, admission.clone(), terminal_origin) {
+        admission
+            .release_unissued_selection(lease.producer_id())
+            .await;
+        return Err(EstablishmentRefusal::Superseded.into());
+    }
+    Ok((
+        admission,
+        row.acp_session_id
+            .expect("verified retained Load selection"),
+    ))
+}
+
 async fn prepare_establishment(
     admission: &mut super::LaunchAdmission,
-    session_id: &str,
-    producer: Option<uuid::Uuid>,
+    lease: &Lease,
     namespace_held: Option<&tokio::sync::OwnedRwLockReadGuard<()>>,
+    crashed: Option<CrashReload>,
 ) -> Result<crate::session::Instance, SupervisorError> {
     let store = admission.store.clone();
     let generation = admission.generation;
     let expected = admission.establishment.clone();
     let original_scope = admission.native_scope.clone();
-    let id = session_id.to_owned();
+    let id = lease.session_id().to_owned();
+    let producer = lease.producer_id();
+    let crashed = crashed.map(|crash| (crash, lease.cancellation().clone()));
     let namespace = match (namespace_held, admission.namespace.as_ref()) {
         (None, Some(namespace)) => Some(namespace.clone().read_owned().await),
         _ => None,
@@ -2698,6 +3743,31 @@ async fn prepare_establishment(
             .storage()
             .acquire_instance_lifecycle_lock(&id)
             .map_err(|error| admission_error(error, &id))?;
+        use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal, EstablishmentTarget};
+
+        // Same lock order as runner registration; the guard spans the Pending commit.
+        let _registry = if let Some((crash, _)) = crashed.as_ref() {
+            let registry = worker_registry::try_registry_lock(&id)
+                .map_err(registry_error)?
+                .ok_or(SupervisorError::RegistryBusy)?;
+            registry
+                .verify_resume(worker_registry::ResumeAuthority::Automatic, &None)
+                .map_err(|error| resume_registry_error(error, &id))?;
+            if !crash_predecessor_unchanged(&registry, crash.owner, store.storage().profile())
+                .map_err(registry_error)?
+            {
+                return Err(EstablishmentRefusal::Superseded.into());
+            }
+            if let Some(proof) = &crash.terminal {
+                proof
+                    .journal
+                    .establishment_seal(&proof.receipt)
+                    .map_err(|error| admission_error(error, &id))?;
+            }
+            Some(registry)
+        } else {
+            None
+        };
         let mut prepared = None;
         let mut mutation = |rows: &mut Vec<crate::session::Instance>,
                             _: &mut Vec<crate::session::Group>|
@@ -2706,10 +3776,40 @@ async fn prepare_establishment(
                 .iter_mut()
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
-            anyhow::ensure!(
-                row.lifecycle_generation == generation,
-                crate::session::LifecycleReservationError::Superseded
-            );
+            if let Some((_, cancellation)) = crashed.as_ref() {
+                anyhow::ensure!(
+                    !cancellation.is_cancelled(),
+                    crate::session::LifecycleReservationError::Superseded
+                );
+                row.ensure_startable()?;
+                crate::session::config::enforce_sandbox(row.is_sandboxed())?;
+                anyhow::ensure!(
+                    original_scope.is_some()
+                        && row.terminal_handoff.is_none()
+                        && row.is_structured()
+                        && row.launch_is_finalized()
+                        && matches!(row.acp_establishment, Some(AcpEstablishment::Applied { .. })),
+                    EstablishmentRefusal::Superseded
+                );
+            }
+            if let Some(proof) = crashed.as_ref().and_then(|(crash, _)| crash.terminal.as_ref()) {
+                let applied = proof.receipt.current_applied_postimage(
+                    row,
+                    store.storage(),
+                    &proof.receipt.owner,
+                )?;
+                anyhow::ensure!(
+                    row.lifecycle_generation >= generation
+                        && row.lifecycle_generation == proof.terminal.generation
+                        && applied.context == proof.terminal.context,
+                    EstablishmentRefusal::Superseded
+                );
+            } else {
+                anyhow::ensure!(
+                    row.lifecycle_generation == generation,
+                    crate::session::LifecycleReservationError::Superseded
+                );
+            }
             anyhow::ensure!(
                 row.status != crate::session::Status::Stopped && !row.is_idle_dormant(),
                 crate::session::LifecycleReservationError::Superseded
@@ -2717,12 +3817,17 @@ async fn prepare_establishment(
             if let Some(scope) = &original_scope {
                 anyhow::ensure!(
                     scope.context
-                        == crate::acp::state::NativeEventContext::capture(row, store.storage())?
+                        == crate::acp::state::NativeEventContext::capture_identity(
+                            &row.id,
+                            row.created_at,
+                            generation,
+                            store.storage(),
+                        )?
                         && scope
                             .choice
                             .as_ref()
                             .is_some_and(|choice| choice.matches(row)),
-                    crate::acp::establishment::EstablishmentRefusal::Superseded
+                    EstablishmentRefusal::Superseded
                 );
             }
             let attempt = match &expected {
@@ -2735,31 +3840,76 @@ async fn prepare_establishment(
                 }
                 None => row.arm_acp_establishment(store.storage(), None)?,
             };
-            let attempt = match producer {
-                Some(producer) => row.bind_acp_producer(store.storage(), &attempt, producer)?,
-                None => attempt,
-            };
-            prepared = Some((attempt, row.clone()));
+            if crashed.is_some() {
+                anyhow::ensure!(
+                    matches!(&attempt.target, EstablishmentTarget::Load { session_id, import: false }
+                        if attempt.preimage.acp_session_id.as_ref() == Some(session_id))
+                        && attempt.preimage.same_selection(&attempt.destination),
+                    EstablishmentRefusal::Superseded
+                );
+            }
+            let attempt = row.bind_acp_launch_producer(store.storage(), &attempt, producer)?;
+            let scope = crate::acp::state::NativeObservationScope::capture(row, store.storage())?;
+            prepared = Some((attempt, scope, row.clone()));
             Ok(())
         };
         store
-            .commit_launch_metadata(&mut mutation)
+            .commit_metadata(&mut mutation)
             .map_err(|error| admission_error(error, &id))?;
-        let (attempt, row) = prepared.ok_or_else(|| {
+        let (attempt, scope, row) = prepared.ok_or_else(|| {
             admission_error(
                 anyhow::anyhow!("establishment mutation was not applied"),
                 &id,
             )
         })?;
-        let scope = crate::acp::state::NativeObservationScope::capture(&row, store.storage())
-            .map_err(|error| admission_error(error, &id))?;
         Ok::<_, SupervisorError>((std::sync::Arc::new(attempt), scope, row))
     })
     .await
     .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))??;
+    admission.generation = attempt.generation;
     admission.establishment = Some(attempt);
     admission.native_scope = Some(scope);
     Ok(row)
+}
+
+impl super::LaunchAdmission {
+    /// Caller proves no RPC was issued. The store compares the exact source on commit.
+    pub async fn release_unissued_selection(&self, producer: uuid::Uuid) {
+        let Some(attempt) = self.establishment.as_ref().filter(|attempt| {
+            (attempt.can_retry_unissued()
+                || attempt.is_provider_switch()
+                || attempt.is_agent_switch())
+                && attempt.producer.is_none_or(|bound| bound == producer)
+        }) else {
+            return;
+        };
+        let attempt = Arc::clone(attempt);
+        let id = attempt.session_id.clone();
+        let store = Arc::clone(&self.store);
+        let result = tokio::task::spawn_blocking(move || {
+            let _lifecycle = store
+                .storage()
+                .acquire_instance_lifecycle_lock(&attempt.session_id)?;
+            store.commit_unissued_selection(&mut |rows, _| {
+                let Some(row) = rows.iter_mut().find(|row| row.id == attempt.session_id) else {
+                    return Ok(());
+                };
+                if attempt.is_agent_switch() {
+                    row.release_unissued_acp_agent_switch(store.storage(), &attempt, producer)
+                } else {
+                    row.release_unissued_acp_selection(store.storage(), &attempt)
+                }
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(target: "acp.supervisor", session = %id, %error,
+                "failed to release unissued selection"),
+            Err(error) => warn!(target: "acp.supervisor", session = %id, %error,
+                "unissued selection release task failed"),
+        }
+    }
 }
 
 /// Capture before connecting: the incoming Resume receipt cannot choose its own store.
@@ -2776,79 +3926,138 @@ async fn capture_attach_store(
     let journal = journal.ok_or(EstablishmentRefusal::Unconfirmed)?;
     let captured = admission.clone();
     let id = session_id.to_owned();
-    with_durable_launch(Some(admission), session_id.to_owned(), move || {
-        let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
-            let row = captured
-                .store
-                .load()?
-                .into_iter()
-                .find(|row| row.id == id)
-                .ok_or(EstablishmentRefusal::Superseded)?;
-            let scope = captured
-                .native_scope
-                .as_ref()
-                .ok_or(EstablishmentRefusal::Unconfirmed)?;
-            anyhow::ensure!(
-                row.lifecycle_generation == captured.generation
-                    && crate::acp::state::NativeEventContext::capture(
-                        &row,
-                        captured.store.storage(),
-                    )? == scope.context
-                    && scope
-                        .choice
-                        .as_ref()
-                        .is_some_and(|choice| choice.matches(&row)),
-                EstablishmentRefusal::Superseded
-            );
-            journal.certified_attach_store(&row, captured.store.storage(), &owner)
-        };
-        validate()
-            .map_err(|error| AcpError::Spawn(format!("attach store certification: {error:#}")))
-    })
+    with_durable_row(
+        Some(admission),
+        session_id.to_owned(),
+        DurableRowAdmission::Attach,
+        move || {
+            let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
+                let row = captured
+                    .store
+                    .load()?
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .ok_or(EstablishmentRefusal::Superseded)?;
+                let scope = captured
+                    .native_scope
+                    .as_ref()
+                    .ok_or(EstablishmentRefusal::Unconfirmed)?;
+                anyhow::ensure!(
+                    row.lifecycle_generation == captured.generation
+                        && crate::acp::state::NativeEventContext::capture(
+                            &row,
+                            captured.store.storage(),
+                        )? == scope.context
+                        && scope
+                            .choice
+                            .as_ref()
+                            .is_some_and(|choice| choice.matches(&row)),
+                    EstablishmentRefusal::Superseded
+                );
+                journal.certified_attach_store(&row, captured.store.storage(), &owner)
+            };
+            validate()
+                .map_err(|error| AcpError::Spawn(format!("attach store certification: {error:#}")))
+        },
+    )
     .await
 }
 
 /// Check the same authority and generation before hooks, after hooks and after handshake.
-async fn admit_durable_launch(
+pub(super) async fn admit_durable_launch(
     admission: Option<&super::LaunchAdmission>,
     session_id: &str,
 ) -> Result<(), SupervisorError> {
     with_durable_launch(admission.cloned(), session_id.to_owned(), || Ok(())).await
 }
 
+/// Recheck durable authority when attaching. `sandbox.required` governs new processes,
+/// not an existing runner.
+async fn admit_durable_attach(
+    admission: Option<&super::LaunchAdmission>,
+    session_id: &str,
+) -> Result<(), SupervisorError> {
+    with_durable_row(
+        admission.cloned(),
+        session_id.to_owned(),
+        DurableRowAdmission::Attach,
+        || Ok(()),
+    )
+    .await
+}
+
 /// The blocking producer owns the native birth check, child spawn and publication.
-pub(crate) async fn with_durable_launch<T: Send + 'static>(
+pub async fn with_durable_launch<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
+    operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
+) -> Result<T, SupervisorError> {
+    with_durable_row(
+        admission,
+        session_id,
+        DurableRowAdmission::Launch,
+        operation,
+    )
+    .await
+}
+
+enum DurableRowAdmission {
+    Attach,
+    Launch,
+    DeferredLaunch,
+}
+
+async fn with_durable_row<T: Send + 'static>(
+    admission: Option<super::LaunchAdmission>,
+    session_id: String,
+    mode: DurableRowAdmission,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     let Some(mut admission) = admission else {
         return operation().map_err(SupervisorError::Acp);
     };
+    let nonblocking = matches!(mode, DurableRowAdmission::DeferredLaunch);
     let namespace = match admission.namespace.take() {
+        Some(namespace) if nonblocking => Some(
+            namespace
+                .try_read_owned()
+                .map_err(|_| SupervisorError::RegistryBusy)?,
+        ),
         Some(namespace) => Some(namespace.read_owned().await),
         None => None,
     };
     tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let _lock = admission
-            .store
-            .storage()
-            .acquire_instance_lifecycle_lock(&session_id)
-            .map_err(|error| admission_error(error, &session_id))?;
-        let stored = admission
-            .store
-            .load()
-            .map_err(|error| admission_error(error, &session_id))?
-            .into_iter()
-            .find(|row| row.id == session_id);
-        match stored {
+        let storage = admission.store.storage();
+        let _lock = if nonblocking {
+            storage
+                .try_acquire_instance_lifecycle_lock(&session_id)
+                .map_err(|error| admission_error(error, &session_id))?
+                .ok_or(SupervisorError::RegistryBusy)?
+        } else {
+            storage
+                .acquire_instance_lifecycle_lock(&session_id)
+                .map_err(|error| admission_error(error, &session_id))?
+        };
+        let rows = if nonblocking {
+            admission
+                .store
+                .try_load()
+                .map_err(|error| admission_error(error, &session_id))?
+                .ok_or(SupervisorError::RegistryBusy)?
+        } else {
+            admission
+                .store
+                .load()
+                .map_err(|error| admission_error(error, &session_id))?
+        };
+        match rows.into_iter().find(|row| row.id == session_id) {
             None => Err(SupervisorError::SessionGone(session_id)),
             Some(row) => {
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal};
                 match (&row.acp_establishment, &admission.establishment) {
-                    (Some(AcpEstablishment::Pending { attempt }), Some(expected))
+                    (Some(AcpEstablishment::Pending { attempt, .. }), Some(expected))
                         if attempt.as_ref() == expected.as_ref() => {}
                     (Some(AcpEstablishment::Applied { attempt_id }), Some(expected))
                         if *attempt_id == expected.id => {}
@@ -2874,6 +4083,10 @@ pub(crate) async fn with_durable_launch<T: Send + 'static>(
                     {
                         return Err(SupervisorError::spawn_cancelled(session_id));
                     }
+                }
+                if !matches!(mode, DurableRowAdmission::Attach) {
+                    crate::session::config::enforce_sandbox(row.is_sandboxed())
+                        .map_err(|error| admission_error(error, &session_id))?;
                 }
                 if row.lifecycle_generation != admission.generation
                     || row.status == crate::session::Status::Stopped
@@ -2904,16 +4117,19 @@ pub(crate) async fn with_durable_launch<T: Send + 'static>(
 
 /// Unsandboxed host environment as `(base, host)`: trusted global/profile `[environment]` pairs
 /// (repo overrides cannot contribute them), then `host` overlays the before_session hook output.
-pub(crate) async fn host_spawn_environment(
+pub async fn host_spawn_environment(
     cfg: &crate::session::Config,
     session_id: &str,
     tool: &str,
     profile: String,
     cwd: PathBuf,
+    minted: Option<&crate::acp::mcp_rewrite::McpCredentialEnv>,
 ) -> Result<(Vec<(String, String)>, Vec<(String, String)>), SupervisorError> {
     let base = crate::session::environment::resolve_host_environment_pairs(&cfg.environment);
     let mut host = base.clone();
-    if !cfg.host_hooks.before_session.is_empty() {
+    if let Some(minted) = minted {
+        overlay_env(&mut host, minted.into_iter().cloned().collect());
+    } else if !cfg.host_hooks.before_session.is_empty() {
         let minted = before_session_env(session_id, tool, profile, cwd)
             .await
             .map_err(|e| {
@@ -2957,7 +4173,7 @@ pub(super) async fn before_session_env(
     .await
 }
 
-pub(super) fn overlay_env(env: &mut Vec<(String, String)>, minted: Vec<(String, String)>) {
+pub fn overlay_env(env: &mut Vec<(String, String)>, minted: Vec<(String, String)>) {
     for (key, value) in minted {
         env.retain(|(k, _)| k != &key);
         env.push((key, value));
@@ -2967,7 +4183,7 @@ pub(super) fn overlay_env(env: &mut Vec<(String, String)>, minted: Vec<(String, 
 /// variable, as a terminal launch does. `target` is the selected backend's own key (a wrapper's
 /// name, not its base) and `native` the backend it resolves to. Returns the directory when the
 /// agent is Claude or Codex, for native MCP discovery.
-pub(super) fn apply_declared_config_dir(
+pub fn apply_declared_config_dir(
     environment: &mut Vec<(String, String)>,
     cfg: &crate::session::Config,
     tool: &str,
@@ -2975,6 +4191,70 @@ pub(super) fn apply_declared_config_dir(
     native: &str,
 ) -> Option<std::path::PathBuf> {
     let session = &cfg.session;
+    let native_of = |name: &str| crate::acp::agent_profiles::resolve(name).native_config_agent;
+    let key = declared_config_key(session, tool, target, native);
+    let native = session
+        .agent_execution_as
+        .get(key)
+        .map_or(native, String::as_str);
+    let variable = match native_of(native)? {
+        "claude" => "CLAUDE_CONFIG_DIR",
+        "codex" => "CODEX_HOME",
+        "opencode" => "OPENCODE_CONFIG_DIR",
+        "pi" => "PI_CODING_AGENT_DIR",
+        _ => return None,
+    };
+    let home = environment
+        .iter()
+        .rev()
+        .find(|(name, value)| name == "HOME" && !value.is_empty())
+        .map(|(_, value)| value.clone())
+        .or_else(|| {
+            crate::session::environment::resolve_host_environment_value(&cfg.environment, "HOME")
+        })
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+        .filter(|home| home.is_absolute())?;
+    let dir = session.agent_config_dir_for(key, &home)?;
+    if let Some(store) = crate::session::capture::store::declared_store(native)
+        .filter(|store| store.config_dir_env == variable)
+    {
+        let ambient = environment
+            .iter()
+            .rev()
+            .find(|(name, _)| name == variable)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(variable).ok())
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from);
+        let inputs = crate::session::capture::store::StoreInputs {
+            recorded: None,
+            declared: Some(&dir),
+            ambient: ambient.as_deref(),
+            home: Some(&home),
+            container: false,
+        };
+        if crate::session::capture::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))
+            .is_ok_and(|route| !route.export)
+        {
+            return None;
+        }
+    }
+    overlay_env(
+        environment,
+        vec![(variable.into(), dir.to_string_lossy().into_owned())],
+    );
+    matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
+}
+
+/// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
+/// target's.
+pub fn declared_config_key<'a>(
+    session: &crate::session::config::SessionConfig,
+    tool: &'a str,
+    target: &'a str,
+    native: &str,
+) -> &'a str {
     let native_of = |name: &str| crate::acp::agent_profiles::resolve(name).native_config_agent;
     // After an agent switch `tool` is unchanged but may name another backend: the tool's entry
     // applies only to a target it launches itself (same key, a built-in alias, or its base).
@@ -3001,60 +4281,11 @@ pub(super) fn apply_declared_config_dir(
             .is_some_and(|d| crate::session::config::is_resolvable_agent_config_dir(d))
     };
     // A compatible wrapper without a usable entry falls back to the target's.
-    let key = if tool_runs_target && (declared(tool) || !declared(target)) {
+    if tool_runs_target && (declared(tool) || !declared(target)) {
         tool
     } else {
         target
-    };
-    let native = session
-        .agent_execution_as
-        .get(key)
-        .map_or(native, String::as_str);
-    let variable = match native_of(native)? {
-        "claude" => "CLAUDE_CONFIG_DIR",
-        "codex" => "CODEX_HOME",
-        "opencode" => "OPENCODE_CONFIG_DIR",
-        "pi" => "PI_CODING_AGENT_DIR",
-        _ => return None,
-    };
-    let home = environment
-        .iter()
-        .rev()
-        .find(|(name, value)| name == "HOME" && !value.is_empty())
-        .map(|(_, value)| value.clone())
-        .or_else(|| {
-            crate::session::environment::resolve_host_environment_value(&cfg.environment, "HOME")
-        })
-        .map(std::path::PathBuf::from)
-        .or_else(dirs::home_dir)
-        .filter(|home| home.is_absolute())?;
-    let dir = session.agent_config_dir_for(key, &home)?;
-    if variable == "CLAUDE_CONFIG_DIR" {
-        // Setting the variable moves `.claude.json` into the store, so an implicit default stays unset.
-        let ambient = environment
-            .iter()
-            .rev()
-            .find(|(name, _)| name == variable)
-            .map(|(_, value)| value.clone())
-            .or_else(|| std::env::var(variable).ok())
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from);
-        if crate::session::capture::is_default_claude_store(&dir, &home)
-            && !crate::session::capture::is_explicit_claude_store_route(
-                &dir,
-                &home,
-                Some(&dir),
-                ambient.as_deref(),
-            )
-        {
-            return None;
-        }
     }
-    overlay_env(
-        environment,
-        vec![(variable.into(), dir.to_string_lossy().into_owned())],
-    );
-    matches!(variable, "CLAUDE_CONFIG_DIR" | "CODEX_HOME").then_some(dir)
 }
 
 pub(super) fn apply_claude_store_pin(
@@ -3072,11 +4303,12 @@ pub(super) fn apply_claude_store_pin(
             .filter(|value| !value.is_empty())
     };
     let home = value("HOME").map(std::path::PathBuf::from);
-    let export = crate::session::capture::exports_claude_store(pin, home.as_deref());
-    environment.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
+    let store = crate::session::capture::store::declared_store("claude")?;
+    let export = pin.exports(store, home.as_deref());
+    environment.retain(|(key, _)| *key != store.config_dir_env);
     if export {
         environment.push((
-            "CLAUDE_CONFIG_DIR".into(),
+            store.config_dir_env.clone(),
             pin.store.to_string_lossy().into_owned(),
         ));
         Some(pin.store.clone())
@@ -3099,7 +4331,7 @@ pub(super) fn discovery_key<'a>(sandboxed: bool, agent: &'a str, native: &'a str
 /// `sandboxed` sessions never receive daemon or loopback servers.
 pub(super) struct McpPaths {
     pub(super) cwd: PathBuf,
-    pub(super) config_path: PathBuf,
+    pub config_path: PathBuf,
     pub(super) sandboxed: bool,
 }
 
@@ -3116,6 +4348,13 @@ pub(super) struct McpSandboxScope<'a> {
 pub(super) struct McpHostEnv {
     pub session_env: Vec<(String, String)>,
     pub native_config_override: Option<PathBuf>,
+    /// What a launch's configuration gave; `session_env` adds hook output and overlays to it.
+    pub configured_env: Vec<(String, String)>,
+    /// Set for a probe, to the launch's `opaque_env_names` and `empty_env_names`.
+    pub launched: Option<(
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    )>,
 }
 
 /// The ACP servers for a launch and the `(variable, credential)` pairs their entries
@@ -3123,6 +4362,10 @@ pub(super) struct McpHostEnv {
 pub(super) struct ResolvedMcp {
     pub(super) servers: Vec<agent_client_protocol::v1::schema::McpServer>,
     pub(super) credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
+    pub(super) toggles_unreadable: Option<String>,
+    pub(super) login_notices: Vec<Event>,
+    /// What this set was resolved from, for the launch to commit. Absent when resolution failed.
+    pub(super) stamp: Option<McpStamp>,
 }
 
 impl ResolvedMcp {
@@ -3130,12 +4373,226 @@ impl ResolvedMcp {
         Self {
             servers,
             credentials: Default::default(),
+            toggles_unreadable: None,
+            login_notices: Vec::new(),
+            stamp: None,
         }
+    }
+
+    pub(super) fn notices(&self) -> Vec<Event> {
+        self.toggles_unreadable
+            .as_deref()
+            .map(mcp_toggles_unreadable_notice)
+            .into_iter()
+            .chain(self.login_notices.iter().cloned())
+            .collect()
     }
 }
 
+pub(super) fn mcp_toggles_unreadable_notice(reason: &str) -> Event {
+    Event::SessionNotice {
+        severity: "warning".into(),
+        title: "MCP toggles could not be read".into(),
+        description: Some(reason.to_string()),
+        key: None,
+    }
+}
+
+pub(super) struct McpAgent<'a> {
+    pub key: &'a str,
+    pub adapter: &'a str,
+}
+
+#[cfg(test)]
+impl<'a> McpAgent<'a> {
+    fn own(key: &'a str) -> Self {
+        Self { key, adapter: key }
+    }
+}
+
+/// Re-resolves what `launched` would forward now, without telling any session. The flag is
+/// true when a plugin did not answer, so the result may lack its servers.
+pub async fn probe_mcp(
+    session_id: &str,
+    launched: &McpStamp,
+    sandbox_info: Option<&crate::session::SandboxInfo>,
+    workspace_info: Option<&crate::session::WorkspaceInfo>,
+) -> Option<(McpStamp, bool)> {
+    let session_env = [
+        ("CLAUDE_CONFIG_DIR", &launched.env_config_dir),
+        ("HOME", &launched.env_home),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
+    .collect();
+    let (resolved, unanswered) = crate::acp::mcp_rewrite::probe(resolve_mcp_servers(
+        McpAgent {
+            key: &launched.agent_key,
+            adapter: &launched.adapter,
+        },
+        session_id,
+        launched.profile.clone(),
+        McpPaths {
+            cwd: launched.cwd.clone(),
+            config_path: launched.config_path.clone(),
+            sandboxed: sandbox_info.is_some(),
+        },
+        McpHostEnv {
+            session_env,
+            native_config_override: launched.native_config_override.clone(),
+            configured_env: Vec::new(),
+            launched: Some((
+                launched.opaque_env_names.clone(),
+                launched.empty_env_names.clone(),
+            )),
+        },
+        McpSandboxScope {
+            sandbox_info,
+            workspace_info,
+            runtime: Default::default(),
+        },
+        "MCP change check failed",
+    ))
+    .await;
+    let resolved = resolved.stamp?;
+    // A newly malformed entry reads as a removed server.
+    let unanswered = unanswered || !resolved.skipped.is_subset(&launched.skipped);
+    let mut now = McpStamp {
+        fingerprint: resolved.fingerprint,
+        ..launched.clone()
+    };
+    let (http, sse) = McpStamp::transports(session_id);
+    if !http {
+        now.fingerprint.http.clone_from(&launched.fingerprint.http);
+    }
+    if !sse {
+        now.fingerprint.sse.clone_from(&launched.fingerprint.sse);
+    }
+    Some((now, unanswered))
+}
+
+pub(super) async fn record_mcp_launch(
+    session_id: &str,
+    mut resolved: ResolvedMcp,
+    unanswered: bool,
+    admission: Option<super::LaunchAdmission>,
+    lease: Option<Lease>,
+) -> Result<(ResolvedMcp, bool), SupervisorError> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let cancellation = lease.as_ref().map(Lease::cancellation);
+    let predecessor = lease.as_ref().and_then(Lease::previous_runner);
+    let stopped = || AcpError::Spawn("The agent was stopped before it could restart.".into());
+    loop {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(stopped().into());
+        }
+        let id = session_id.to_owned();
+        let attempt = admission.as_ref().and_then(|a| a.establishment.clone());
+        let commit_cancellation = cancellation.cloned();
+        let (candidate, held) = with_durable_launch(admission.clone(), id.clone(), move || {
+            let Some(registry) =
+                worker_registry::try_registry_lock(&id).map_err(mcp_launch_error)?
+            else {
+                return Ok((resolved, None));
+            };
+            if commit_cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+                || registry.stop().map_err(mcp_launch_error)?.is_some()
+            {
+                return Err(stopped());
+            }
+            if let (Some(owner), Some(attempt)) = (predecessor, attempt.as_deref()) {
+                if !crash_predecessor_unchanged(&registry, owner, &attempt.profile)
+                    .map_err(mcp_launch_error)?
+                {
+                    return Err(AcpError::Spawn(
+                        crate::acp::establishment::EstablishmentRefusal::Superseded.to_string(),
+                    ));
+                }
+            }
+            let held =
+                commit_mcp_stamp(&id, resolved.stamp.as_ref(), unanswered, attempt.as_deref())?;
+            Ok((resolved, Some(held)))
+        })
+        .await?;
+        if let Some(held) = held {
+            return Ok((candidate, held));
+        }
+        resolved = candidate;
+
+        // Wait without the native row lock. Drop the probe before revalidating the
+        // durable admission and taking both locks in row-before-registry order.
+        #[cfg(test)]
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+            "{session_id}#mcp-registry"
+        ))
+        .await;
+        let wait = worker_registry::registry_lock_until(session_id, deadline);
+        let waited = match cancellation {
+            Some(cancellation) => await_resume(cancellation, wait)
+                .await
+                .map_err(|()| stopped())?,
+            None => wait.await,
+        };
+        drop(waited.map_err(|error| {
+            if error.is::<worker_registry::RegistryBusy>() {
+                SupervisorError::RegistryBusy
+            } else {
+                mcp_launch_error(error).into()
+            }
+        })?);
+    }
+}
+
+fn mcp_launch_error(error: anyhow::Error) -> AcpError {
+    tracing::warn!(target: "acp.mcp", %error, "could not prepare the MCP launch");
+    AcpError::Spawn(
+        "The agent could not prepare its MCP servers. Restart the session to try again.".into(),
+    )
+}
+
+/// A matching reload can stage only a complete replacement for the approved baseline.
+fn commit_mcp_stamp(
+    session_id: &str,
+    stamp: Option<&McpStamp>,
+    unanswered: bool,
+    attempt: Option<&crate::acp::establishment::EstablishmentAttempt>,
+) -> Result<bool, AcpError> {
+    use crate::acp::mcp_stamp::ReloadMark;
+    if let Some(mark) = McpStamp::read_reload(session_id).map_err(mcp_launch_error)? {
+        let attempt = attempt.ok_or_else(|| AcpError::Spawn(
+            "The agent could not confirm the saved conversation. Restart the session to try again.".into(),
+        ))?;
+        match mark {
+            ReloadMark::Bound(hold) if hold.accepts(attempt) => {
+                let (Some(stamp), Some(approved)) = (stamp, McpStamp::load(session_id)) else {
+                    return Err(AcpError::Spawn(
+                        "The agent could not verify its previous MCP servers. Restart the session to try again.".into(),
+                    ));
+                };
+                if unanswered || !stamp.skipped.is_subset(&approved.skipped) {
+                    return Err(AcpError::Spawn(
+                        "A plugin did not answer or the MCP settings could not be read. The saved conversation was not replaced. Restart the session to try again.".into(),
+                    ));
+                }
+                stamp
+                    .stage_reload(session_id, hold, attempt)
+                    .map_err(mcp_launch_error)?;
+                return Ok(true);
+            }
+            _ => McpStamp::discard_reload(session_id).map_err(mcp_launch_error)?,
+        }
+    }
+    match stamp {
+        Some(stamp) => stamp.commit(session_id),
+        None => McpStamp::discard(session_id),
+    }
+    Ok(false)
+}
+
 pub(super) async fn resolve_mcp_servers(
-    agent_key: &str,
+    agent: McpAgent<'_>,
     session_id: &str,
     profile: Option<String>,
     paths: McpPaths,
@@ -3143,20 +4600,48 @@ pub(super) async fn resolve_mcp_servers(
     scope: McpSandboxScope<'_>,
     failure: &'static str,
 ) -> ResolvedMcp {
+    let McpAgent {
+        key: agent_key,
+        adapter,
+    } = agent;
     let McpHostEnv {
         session_env,
         native_config_override,
+        configured_env,
+        launched,
     } = host;
+    let probing = launched.is_some();
     let sandboxed = paths.sandboxed;
     let sandbox_info = scope.sandbox_info.filter(|info| info.enabled).cloned();
     let projection_env = session_env.clone();
-    let workspace_info = scope.workspace_info.cloned();
-    // The layout is only for the hook; without one, don't ask the container runtime for it.
-    let runtime = if crate::acp::mcp_rewrite::rewriter_applies(true) {
-        scope.runtime
-    } else {
-        crate::acp::mcp_rewrite::RuntimeUse::Skip
+    let last_value = |name: &str| {
+        session_env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
     };
+    let mut stamp = McpStamp {
+        agent_key: agent_key.to_string(),
+        adapter: adapter.to_string(),
+        profile: profile.clone(),
+        cwd: paths.cwd.clone(),
+        config_path: paths.config_path.clone(),
+        native_config_override: native_config_override.clone(),
+        env_config_dir: last_value("CLAUDE_CONFIG_DIR"),
+        env_home: last_value("HOME"),
+        opaque_env_names: Default::default(),
+        empty_env_names: Default::default(),
+        fingerprint: Default::default(),
+        skipped: Default::default(),
+    };
+    let workspace_info = scope.workspace_info.cloned();
+    let hook_applies = crate::acp::mcp_rewrite::rewriter_applies(true);
+    let scope_runtime = scope.runtime;
+    // `None` for an agent that takes no credential by reference: it gets no minted entry.
+    let env_refs = crate::acp::agent_profiles::resolve(adapter).mcp_env_refs;
+    let expands_refs = env_refs.is_some();
+    let refs = crate::plugin::mcp_serve::minting_refs(env_refs);
     let resolved = {
         let (agent_key, session, profile, paths) = (
             agent_key.to_string(),
@@ -3169,6 +4654,51 @@ pub(super) async fn resolve_mcp_servers(
             },
         );
         tokio::task::spawn_blocking(move || {
+            let crate::session::mcp::mcp_toggle::SessionToggleLayers {
+                layers: toggles,
+                unreadable,
+            } = crate::session::mcp::mcp_toggle::session_toggle_layers(
+                profile.as_deref(),
+                &session,
+                &paths.config_path,
+            );
+            let ((defs, logins, configured), unloaded, malformed) =
+                crate::session::mcp::mcp_model::noting_unreadable(|| {
+                    let defs = resolve_mcp_defs(
+                        &agent_key,
+                        &session,
+                        profile.as_deref(),
+                        &paths,
+                        &session_env,
+                        native_config_override.as_deref(),
+                        &toggles,
+                    );
+                    // A probe expands what a restart would read now.
+                    let configured = (probing && !sandboxed).then(|| {
+                        crate::session::config::repo_config::resolve_config_with_repo(
+                            profile.as_deref().unwrap_or_default(),
+                            &paths.config_path,
+                        )
+                        .map(|config| {
+                            crate::session::environment::resolve_host_environment_pairs(
+                                &config.environment,
+                            )
+                        })
+                        .inspect_err(|_| crate::session::mcp::mcp_model::mark_unreadable())
+                        .unwrap_or_default()
+                    });
+                    (
+                        defs,
+                        oauth_logins(&paths.config_path),
+                        configured.unwrap_or_default(),
+                    )
+                });
+            let login_route = sandboxed && expands_refs && logins.matches_any(&defs);
+            let runtime = if hook_applies || login_route {
+                scope_runtime
+            } else {
+                crate::acp::mcp_rewrite::RuntimeUse::Skip
+            };
             let sandbox = sandbox_info.map(|info| {
                 crate::acp::mcp_rewrite::McpSandbox::resolve(
                     &info,
@@ -3178,20 +4708,22 @@ pub(super) async fn resolve_mcp_servers(
                     runtime,
                 )
             });
-            let defs = resolve_mcp_defs(
-                &agent_key,
-                &session,
-                profile.as_deref(),
-                &paths.cwd,
-                &paths.config_path,
-                &session_env,
-                native_config_override.as_deref(),
-            );
-            (defs, sandbox)
+            (
+                defs, sandbox, toggles, unreadable, unloaded, malformed, logins, configured,
+            )
         })
         .await
     };
-    let (resolved, sandbox) = match resolved {
+    let (
+        resolved,
+        sandbox,
+        toggles,
+        toggles_unreadable,
+        unloaded,
+        malformed,
+        mut logins,
+        configured,
+    ) = match resolved {
         Ok(resolved) => resolved,
         Err(e) => {
             warn!(
@@ -3200,9 +4732,13 @@ pub(super) async fn resolve_mcp_servers(
                 error = %e,
                 "{failure}; forwarding no servers"
             );
+            crate::acp::mcp_rewrite::note_unanswered();
             return ResolvedMcp::without_credentials(Vec::new());
         }
     };
+    if toggles_unreadable.is_some() || unloaded {
+        crate::acp::mcp_rewrite::note_unanswered();
+    }
     // Read the accepted tokens after the definitions so they cover every token those hold.
     // Dropped before the hook, which must never see a daemon token, and again after it, since
     // the hook can add servers.
@@ -3223,12 +4759,14 @@ pub(super) async fn resolve_mcp_servers(
         cwd: paths.cwd,
         plugin_served: Vec::new(),
         unreachable_notified: Vec::new(),
+        ignores_mcp_servers: crate::acp::agent_profiles::resolve(adapter).ignores_mcp_servers,
+        env_refs,
+        toggles: toggles.clone(),
     };
     (ctx.plugin_served, ctx.unreachable_notified) =
         crate::plugin::mcp_serve::session_plugin_entries(&ctx).await;
     // An agent that cannot expand credential references gets no plugin-served entries. They are
     // not injected at all, so none replaces a server the user configured under its key.
-    let expands_refs = crate::acp::agent_profiles::resolve(agent_key).expands_mcp_env_refs;
     // The daemon's own server goes to the same agents, unless a server already holds its key.
     let key_taken = resolved
         .iter()
@@ -3237,12 +4775,13 @@ pub(super) async fn resolve_mcp_servers(
             .plugin_served
             .iter()
             .any(|p| p.server.name == crate::plugin::mcp_serve::AOE_SERVER_KEY);
-    if expands_refs && !key_taken {
+    if expands_refs && !key_taken && toggles.enabled(crate::plugin::mcp_serve::AOE_SERVER_KEY) {
         ctx.plugin_served
             .extend(crate::plugin::mcp_serve::aoe_entry(
-                crate::server::daemon_endpoint::daemon_endpoint().as_deref(),
+                crate::session::mcp::daemon_endpoint::daemon_endpoint().as_deref(),
                 ctx.sandbox_socket(),
                 session_id,
+                refs,
             ));
     }
     let declined: Vec<(String, String)> = if expands_refs {
@@ -3312,6 +4851,12 @@ pub(super) async fn resolve_mcp_servers(
             let provenance = match (served_by.remove(&def.name), originals.remove(&def.name)) {
                 (Some(plugin_id), _) => McpProvenance::Plugin { plugin_id },
                 (None, Some((original, provenance))) if original == def => provenance,
+                (None, Some((original, provenance))) => {
+                    if same_url(&original.transport, &def.transport) {
+                        logins.key_as(&def.name, provenance);
+                    }
+                    McpProvenance::ProjectLocal
+                }
                 _ => McpProvenance::ProjectLocal,
             };
             let provenance = match provenance {
@@ -3330,10 +4875,79 @@ pub(super) async fn resolve_mcp_servers(
         })
         .collect();
     let resolved = screen_daemon_servers(resolved, daemon.as_ref());
-    // Plugin credentials ride the entries as `${NAME}` references, so the hooks above never
-    // see a value. An agent that expands references gets the values in its environment, which
-    // other local users cannot read, unlike the command line its entries end up on. Any other
-    // agent gets no plugin-served entries rather than a literal value on that command line.
+    let resolved = drop_self_loaded_servers(resolved, adapter, session_id);
+    let sandbox_socket = sandboxed.then(|| {
+        ctx.sandbox_socket()
+            .unwrap_or(crate::session::mcp::daemon_endpoint::SandboxSocket::Unchecked)
+    });
+    (stamp.opaque_env_names, stamp.empty_env_names) = launched.unwrap_or_else(|| {
+        // The last value of a name wins; an empty one sends the same as a check can tell.
+        let effective: std::collections::BTreeMap<&String, &String> = projection_env
+            .iter()
+            .map(|(name, value)| (name, value))
+            .collect();
+        let (empty, opaque): (Vec<_>, Vec<_>) = projection_env
+            .iter()
+            .filter(|pair| !configured_env.contains(pair))
+            .map(|(name, _)| name.clone())
+            .partition(|name| effective[name].is_empty());
+        (opaque.into_iter().collect(), empty.into_iter().collect())
+    });
+    let mut expandable: Vec<(String, String)> = if probing {
+        configured
+    } else {
+        projection_env.clone()
+    }
+    .into_iter()
+    .filter(|(name, _)| !stamp.opaque_env_names.contains(name))
+    .collect();
+    // Over what the configuration gives now.
+    expandable.extend(
+        stamp
+            .empty_env_names
+            .iter()
+            .map(|name| (name.clone(), String::new())),
+    );
+    stamp.skipped = malformed;
+    // Plugin entries an agent that cannot expand references never gets.
+    let shown: Vec<ResolvedMcpServer> = resolved
+        .iter()
+        .filter(|s| expands_refs || !matches!(s.provenance, McpProvenance::Plugin { .. }))
+        .cloned()
+        .collect();
+    let mut login_notices = Vec::new();
+    let resolved = forward_oauth_logins(
+        resolved,
+        &logins,
+        session_id,
+        sandbox_socket,
+        env_refs,
+        &mut minted,
+        &mut login_notices,
+    );
+    stamp.fingerprint = sent_fingerprint(
+        shown,
+        &resolved,
+        &logins,
+        expands_refs,
+        &expandable,
+        &minted,
+        &stamp.opaque_env_names,
+    );
+    if probing {
+        // A probe reads only the stamp.
+        return ResolvedMcp {
+            toggles_unreadable,
+            login_notices,
+            stamp: Some(stamp),
+            ..ResolvedMcp::without_credentials(Vec::new())
+        };
+    }
+    // Plugin and OAuth proxy credentials ride the entries as references (see `McpEnvRefs`), so
+    // the hooks above never see a value. An agent that takes a reference gets the values in its
+    // environment, which other local users cannot read, unlike the command line its entries end
+    // up on. Any other agent gets no such entries rather than a literal value on that command
+    // line.
     if !expands_refs {
         let (plugin_served, resolved): (Vec<ResolvedMcpServer>, Vec<ResolvedMcpServer>) = resolved
             .into_iter()
@@ -3368,7 +4982,12 @@ pub(super) async fn resolve_mcp_servers(
             &projection_env,
             PluginCredentials::None,
         );
-        return ResolvedMcp::without_credentials(servers);
+        return ResolvedMcp {
+            toggles_unreadable,
+            login_notices,
+            stamp: Some(stamp),
+            ..ResolvedMcp::without_credentials(servers)
+        };
     }
     let servers = crate::acp::mcp_config::project_servers_to_acp(
         resolved,
@@ -3378,10 +4997,9 @@ pub(super) async fn resolve_mcp_servers(
     let mut credentials: Vec<(String, String)> = minted
         .into_iter()
         .filter(|var| {
-            let reference = var.reference();
             servers
                 .iter()
-                .any(|server| crate::acp::mcp_config::mentions(server, &reference))
+                .any(|server| crate::acp::mcp_config::references(server, refs, &var.name))
         })
         .map(|var| (var.name, var.value))
         .collect();
@@ -3389,6 +5007,9 @@ pub(super) async fn resolve_mcp_servers(
     ResolvedMcp {
         servers,
         credentials: credentials.into(),
+        toggles_unreadable,
+        login_notices,
+        stamp: Some(stamp),
     }
 }
 
@@ -3409,6 +5030,195 @@ fn screen_daemon_servers(
             _ => crate::acp::mcp_config::drop_daemon_servers(vec![server], daemon),
         })
         .collect()
+}
+
+/// Drops the agent-native servers an adapter loads by itself. Runs after the rewrite hook, so
+/// a hook still sees them and one it redefines is forwarded.
+fn drop_self_loaded_servers(
+    mut resolved: Vec<ResolvedMcpServer>,
+    adapter: &str,
+    session_id: &str,
+) -> Vec<ResolvedMcpServer> {
+    if crate::acp::agent_profiles::resolve(adapter).loads_native_mcp_servers {
+        resolved.retain(|server| {
+            let native = matches!(server.provenance, McpProvenance::AgentNative { .. });
+            if native {
+                debug!(
+                    target: "acp.mcp",
+                    session = %session_id,
+                    server = %server.def.name,
+                    "not forwarding an MCP server the agent loads from its own config"
+                );
+            }
+            !native
+        });
+    }
+    resolved
+}
+
+fn same_url(
+    a: &crate::session::mcp::project_mcp::ProjectMcpTransport,
+    b: &crate::session::mcp::project_mcp::ProjectMcpTransport,
+) -> bool {
+    use crate::session::mcp::project_mcp::ProjectMcpTransport::{Http, Sse};
+    match (a, b) {
+        (Http { url: a, .. } | Sse { url: a, .. }, Http { url: b, .. } | Sse { url: b, .. }) => {
+            match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => a == b,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Over what gets sent, so an edit that changes none of it restarts nothing. `forwarded` is
+/// `shown` after the OAuth logins were applied.
+fn sent_fingerprint(
+    shown: Vec<ResolvedMcpServer>,
+    forwarded: &[ResolvedMcpServer],
+    logins: &crate::acp::mcp_oauth_inject::OAuthLogins,
+    expands_refs: bool,
+    env: &[(String, String)],
+    minted: &[crate::acp::mcp_rewrite::McpCredentialVar],
+    opaque: &std::collections::BTreeSet<String>,
+) -> Fingerprint {
+    use crate::session::mcp::project_mcp::ProjectMcpTransport;
+    use std::mem::discriminant;
+    let sent: Vec<_> = shown
+        .into_iter()
+        .filter_map(|server| {
+            let login = logins.id_for(&server).filter(|_| expands_refs);
+            // These alone get no launch environment expanded into their headers.
+            let isolated = matches!(
+                server.provenance,
+                McpProvenance::Plugin { .. } | McpProvenance::ProjectLocal
+            );
+            let mut def = server.def;
+            let entry = forwarded.iter().find(|entry| entry.def.name == def.name)?;
+            // What the projection rejects never reaches the agent.
+            let vars = if expands_refs { minted } else { &[] };
+            crate::acp::mcp_config::project_server(entry.clone(), env, vars, false)?;
+            // The login proxy can change the transport that reaches the agent.
+            let kind = discriminant(&entry.def.transport);
+            // A login counts only where the agent is sent to its proxy.
+            let login = login.filter(|_| entry.def != def);
+            if login.is_some() {
+                def = entry.def.clone();
+                crate::acp::mcp_oauth_inject::without_credential(&mut def);
+            }
+            let none = Default::default();
+            let (env, opaque) = if isolated {
+                (&[][..], &none)
+            } else {
+                (env, opaque)
+            };
+            crate::acp::mcp_config::expand_headers_as_sent(&mut def, env, minted, opaque);
+            // The agent gets a value here that the kept reference does not show.
+            let unseen = crate::acp::mcp_config::mentions_reference(&def, opaque);
+            let login = login.map(|id| (logins.needs_login(&id), id));
+            Some((kind, def, unseen, login))
+        })
+        .collect();
+    let of = |transport: ProjectMcpTransport| {
+        crate::acp::mcp_stamp::fingerprint(
+            sent.iter()
+                .filter(|(kind, ..)| *kind == discriminant(&transport))
+                .map(|(_, def, unseen, login)| (def, *unseen, login.clone())),
+        )
+    };
+    let remote = || (String::new(), Default::default());
+    let (url, headers) = remote();
+    let http = of(ProjectMcpTransport::Http { url, headers });
+    let (url, headers) = remote();
+    let sse = of(ProjectMcpTransport::Sse { url, headers });
+    Fingerprint {
+        stdio: of(ProjectMcpTransport::Stdio {
+            command: String::new(),
+            args: Vec::new(),
+            env: Default::default(),
+        }),
+        http,
+        sse,
+    }
+}
+
+fn oauth_logins(project_config: &std::path::Path) -> crate::acp::mcp_oauth_inject::OAuthLogins {
+    let store = crate::session::get_app_dir()
+        .and_then(|dir| crate::session::mcp::mcp_auth_store::McpAuthStore::open(&dir));
+    match store {
+        Ok(store) => crate::acp::mcp_oauth_inject::OAuthLogins::load(&store, project_config),
+        Err(error) => {
+            warn!(
+                target: "acp.mcp",
+                error = format!("{error:#}"),
+                "opening the MCP login store failed; forwarding servers without logins"
+            );
+            crate::session::mcp::mcp_model::mark_unreadable();
+            Default::default()
+        }
+    }
+}
+
+fn forward_oauth_logins(
+    resolved: Vec<ResolvedMcpServer>,
+    logins: &crate::acp::mcp_oauth_inject::OAuthLogins,
+    session_id: &str,
+    sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
+    env_refs: Option<crate::acp::mcp_rewrite::McpEnvRefs>,
+    minted: &mut Vec<crate::acp::mcp_rewrite::McpCredentialVar>,
+    notices: &mut Vec<Event>,
+) -> Vec<ResolvedMcpServer> {
+    use crate::acp::mcp_oauth_inject::{
+        dropped_notice, inject_oauth_proxies, skipped_notice, unrouted_notice, ProxyRoute, Unrouted,
+    };
+    if logins.is_empty() {
+        return resolved;
+    }
+    let endpoint = crate::session::mcp::daemon_endpoint::daemon_endpoint();
+    let route = crate::session::mcp::daemon_endpoint::oauth_route(endpoint.as_deref(), sandbox)
+        .map(|(secret, route)| ProxyRoute { route, secret })
+        .map_err(|cause| match sandbox {
+            Some(_) => Unrouted::Sandbox(cause),
+            None => Unrouted::Host,
+        });
+    let dropped_cause = route.err();
+    let injected = inject_oauth_proxies(resolved, logins, route, session_id, env_refs);
+    let dropped = match dropped_cause {
+        Some(Unrouted::Sandbox(cause)) => dropped_notice(&injected.dropped, cause),
+        _ => None,
+    };
+    notices.extend(
+        [
+            skipped_notice(&injected.skipped),
+            unrouted_notice(&injected.unrouted),
+            dropped,
+        ]
+        .into_iter()
+        .flatten()
+        .map(mcp_login_notice),
+    );
+    notices.extend(
+        crate::acp::mcp_oauth_inject::headers_dropped_notice(&injected.headers_dropped).map(
+            |description| Event::SessionNotice {
+                severity: "warning".into(),
+                title: "MCP server headers not sent".into(),
+                description: Some(description),
+                key: None,
+            },
+        ),
+    );
+    minted.extend(injected.credentials);
+    injected.servers
+}
+
+pub(super) fn mcp_login_notice(description: String) -> Event {
+    Event::SessionNotice {
+        severity: "warning".into(),
+        title: "MCP server login not used".into(),
+        description: Some(description),
+        key: None,
+    }
 }
 
 /// Plugin entries win a key collision with user layers. Returns the replaced keys by plugin.
@@ -3435,20 +5245,21 @@ fn resolve_mcp_defs(
     agent_key: &str,
     session_id: &str,
     profile: Option<&str>,
-    cwd: &std::path::Path,
-    config_path: &std::path::Path,
+    paths: &McpPaths,
     session_env: &[(String, String)],
     native_config_override: Option<&std::path::Path>,
+    toggles: &crate::session::mcp::mcp_toggle::OwnedToggleLayers,
 ) -> Vec<crate::session::mcp::mcp_model::ResolvedMcpServer> {
     use crate::session::mcp::mcp_model::{resolve_effective, summarize};
 
     let merged = resolve_effective(
         agent_key,
         profile,
-        cwd,
-        config_path,
+        &paths.cwd,
+        &paths.config_path,
         session_env,
         native_config_override,
+        toggles,
     );
     if !merged.is_empty() {
         info!(
@@ -3495,226 +5306,49 @@ pub(super) fn set_spawn_model(config: &mut SpawnConfig, model: Option<String>) {
     config.default_model = model;
 }
 
+/// The pin a runner's record carries, else core's execution for its agent under the session's
+/// config, for a record an older host wrote. Never the current registry's, which may name
+/// another adapter. Reads configuration, so call it off the runtime.
+pub(super) fn record_pin(
+    record: &crate::process::worker_registry::WorkerRecord,
+) -> super::Classified {
+    let execution = record.execution.clone().unwrap_or_else(|| {
+        core_execution(
+            &record.agent_key,
+            record.source_profile.as_deref(),
+            &record.cwd,
+        )
+    });
+    super::Classified {
+        agent: record.agent_key.clone(),
+        execution,
+    }
+}
+
+/// Core's execution for `agent` under the session's config: what an adapter runs without its
+/// plugin. A record from before `own_command` existed takes it from the config now. Reads
+/// configuration, so call it off the runtime.
+pub(super) fn core_execution(
+    agent: &str,
+    source_profile: Option<&str>,
+    project: &std::path::Path,
+) -> crate::acp::agent_profiles::Execution {
+    let cfg = resolve_config_with_repo_or_warn(source_profile.unwrap_or_default(), project);
+    crate::acp::agent_profiles::Execution {
+        own_command: cfg.session.runs_own_acp_cmd(agent),
+        ..crate::acp::agent_profiles::resolve_with_config(agent, &cfg.session)
+            .execution
+            .clone()
+    }
+}
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::test_support::*;
-    use super::super::WorkerKind;
     use super::*;
     use crate::acp::approvals::{ApprovalDecision, Nonce};
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::daemon::AcpWorkerState;
     use std::time::Duration;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn committed_live_fresh_waits_for_lifecycle_snapshot_without_rearming() {
-        managed::with_managed(|scope| {
-            Box::pin(async move {
-                let directory = scope.tempdir();
-                let (config, native) =
-                    scope.native_peer(directory.path().into(), "codex", "codex", |request| {
-                        let result = match request["method"].as_str()? {
-                            "initialize" => serde_json::json!({
-                                "protocolVersion": 1, "agentCapabilities": {}
-                            }),
-                            "session/new" => serde_json::json!({"sessionId": "initial-codex"}),
-                            other => panic!("unexpected native request: {other}"),
-                        };
-                        Some(
-                            serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
-                        )
-                    });
-                let client = scope
-                    .spawn(config, "codex-live-fresh-contention")
-                    .await
-                    .unwrap();
-                client.ready().await;
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                let proposal = client.prepare_reset(deadline).await;
-                let original = Arc::clone(&proposal);
-                let (confirmed, prepared) =
-                    tokio::task::spawn_blocking(move || original.commit_fresh(deadline))
-                        .await
-                        .unwrap()
-                        .unwrap();
-                assert!(confirmed);
-                let prepared = prepared.expect("the exact Fresh attempt committed");
-
-                let supervisor = &scope.state.acp_supervisor;
-                let install = proposal.install_fresh_admission(prepared, deadline);
-                tokio::pin!(install);
-                {
-                    let _snapshot = lock_recover(&supervisor.lifecycle);
-                    let mut cx =
-                        std::task::Context::from_waker(futures_util::task::noop_waker_ref());
-                    assert!(std::future::Future::poll(install.as_mut(), &mut cx).is_pending());
-                    assert!(!proposal
-                        .admission
-                        .store
-                        .storage()
-                        .instance_lifecycle_lock_is_held_for_test(&client.id));
-                    assert!(supervisor.workers.try_lock().is_ok());
-                }
-                assert!(install.await);
-                let admitted = client.lease.admission().unwrap().establishment.unwrap();
-                assert_eq!(admitted.id, proposal.attempt.id);
-                assert_eq!(
-                    native.requests(),
-                    ["initialize", "session/new"],
-                    "admission waits without issuing a second Native New"
-                );
-                client.shutdown().await.unwrap();
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::serial]
-    async fn deferred_installation_reuses_the_exact_running_original_after_its_deadline() {
-        for mode in ["resume", "stop", "replacement"] {
-            super::super::test_support::managed::with_managed(|scope| Box::pin(async move {
-                let directory = scope.tempdir();
-                let (config, peer) = scope.native_peer(directory.path().into(), "gemini", "gemini", |request| {
-                    let result = match request["method"].as_str()? {
-                        "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
-                        "session/new" => serde_json::json!({"sessionId":"deadline-original-native"}),
-                        _ => return None,
-                    };
-                    Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-                });
-                let supervisor = scope.state.acp_supervisor.clone();
-                let store = scope.state.acp_event_store.clone();
-                let sink = supervisor.sink.clone();
-                let (observed, recovery) = tokio::sync::oneshot::channel();
-                *lock_recover(&supervisor.installation_recovery) = Some(Box::new(move |lease, client, deadline| {
-                    let (entered, ready) = std::sync::mpsc::sync_channel(1);
-                    let (release, released) = tokio::sync::oneshot::channel();
-                    assert!(sink.publish_from_worker(super::super::WorkerPublication::new(async move {
-                        entered.send(()).unwrap();
-                        tokio::time::timeout(Duration::from_secs(20), released).await
-                            .expect("the controlled real writer is released").unwrap();
-                    })).is_none());
-                    ready.recv_timeout(Duration::from_secs(10)).expect("the actual writer is held");
-                    assert!(observed.send((lease.clone(), client.clone(), deadline, release)).is_ok());
-                }));
-                let (id, mut frames) = scope.create_observed(config, "recovery-crosses-deadline").await;
-                let (lease, original, deadline, release) =
-                    tokio::time::timeout(Duration::from_secs(30), recovery).await.unwrap().unwrap();
-                let owner = lease.spawned_runner().expect("actual launched original");
-                assert_eq!(original.connected_runner(), Some(owner));
-                assert_eq!(lease.session_id(), id);
-                assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
-                let birth = crate::process::process_birth_identity(owner.pid).unwrap()
-                    .expect("the actual original is live");
-                assert_eq!(Some(crate::process::process_birth_fingerprint(&birth)), owner.birth_fingerprint);
-                tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
-                assert!(tokio::time::Instant::now() > deadline);
-                release.send(()).unwrap();
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while !lease.retirement().has_deferred() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }).await.expect("actual deadline failure retains its original installation");
-                assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
-                assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(owner.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
-                let record = worker_registry::registry_lock_until(
-                    &id, tokio::time::Instant::now() + Duration::from_secs(10),
-                ).await.expect("inspect the exact retained registration after any in-flight update")
-                    .record().unwrap().unwrap();
-                assert!(owner.owns_record(&record));
-                if mode != "resume" {
-                    scope.stop_observed_original(&lease).await;
-                    assert!(!supervisor.resume_deferred(&id).await.unwrap());
-                    assert!(supervisor.running_lease(&id).is_none());
-                    assert!(!supervisor.process_control.is_alive(owner));
-                    if mode == "replacement" {
-                        let (config, replacement_peer) = scope.native_peer(directory.path().into(), "gemini", "gemini", |request| {
-                            let result = match request["method"].as_str()? {
-                                "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
-                                "session/load" => {
-                                    assert_eq!(request["params"]["sessionId"], "deadline-original-native");
-                                    serde_json::json!({})
-                                }
-                                "session/new" => panic!("the retained replacement must Load the original"),
-                                _ => return None,
-                            };
-                            Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-                        });
-                        let replacement = scope.resume_stopped(&id, config).await;
-                        replacement.ready().await;
-                        let replacement_client = replacement.actual();
-                        let replacement_owner = replacement_client.connected_runner().unwrap();
-                        assert_ne!(replacement_owner, owner);
-                        let replacement_lease = supervisor.running_lease(&id).unwrap();
-                        assert_ne!(replacement_lease, lease);
-                        // Native usability precedes these final SDK publications.
-                        tokio::time::timeout(Duration::from_secs(10), async {
-                            let mut assigned = false;
-                            let mut capabilities = false;
-                            while !assigned || !capabilities {
-                                let frame = frames.recv().await.expect("actual replacement publication");
-                                if frame.session_id != id
-                                    || frame.worker_generation != Some(replacement_lease.epoch())
-                                {
-                                    continue;
-                                }
-                                match frame.event.as_ref() {
-                                    Event::AcpSessionAssigned { acp_session_id, .. }
-                                        if acp_session_id == "deadline-original-native" => assigned = true,
-                                    Event::PromptCapabilities { .. } => capabilities = true,
-                                    _ => {}
-                                }
-                            }
-                        }).await.expect("the exact replacement's assignment and capabilities are durable");
-                        let flush = supervisor.sink.clone();
-                        tokio::task::spawn_blocking(move || flush.flush()).await.unwrap();
-                        let prefix = store.highest_seq(&id).unwrap();
-                        let bytes = std::fs::read(worker_registry::record_path(&id).unwrap()).unwrap();
-                        assert!(!supervisor.resume_deferred(&id).await.unwrap());
-                        supervisor.test_assert_installed_client(&id, &replacement_client).await;
-                        assert_eq!(supervisor.running_lease(&id), Some(replacement_lease));
-                        assert!(supervisor.process_control.is_alive(replacement_owner));
-                        assert_eq!(store.highest_seq(&id).unwrap(), prefix);
-                        assert_eq!(std::fs::read(worker_registry::record_path(&id).unwrap()).unwrap(), bytes);
-                        assert_eq!(replacement_peer.requests().iter().filter(|method| method.as_str() == "session/load").count(), 1);
-                    }
-                    eprintln!("deferred installation {mode} assertions completed before cleanup: {id}");
-                    return;
-                }
-                let resumed = tokio::time::timeout(Duration::from_secs(10), supervisor.resume_deferred(&id))
-                    .await.expect("bounded retry of retained installation");
-                assert!(matches!(resumed, Ok(true)), "the exact Running original must resume, not retire: {resumed:?}");
-                let managed = scope.observe_external_resume(id.clone(), frames.resubscribe()).await;
-                supervisor.test_assert_installed_client(&id, &original).await;
-                tokio::time::timeout(Duration::from_secs(10), supervisor.wait_until_ready(&id)).await.unwrap().unwrap();
-                assert_eq!(supervisor.running_lease(&id), Some(lease.clone()));
-                assert_eq!(original.connected_runner(), Some(owner));
-                assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(owner.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
-                let record = worker_registry::registry_lock_until(
-                    &id, tokio::time::Instant::now() + Duration::from_secs(10),
-                ).await.expect("inspect the resumed original registration")
-                    .record().unwrap().unwrap();
-                assert!(owner.owns_record(&record));
-                let flush = supervisor.sink.clone();
-                tokio::task::spawn_blocking(move || flush.flush()).await.unwrap();
-                let rows = store.replay_from(&id, 0).unwrap();
-                let assigned = |event: &Event| matches!(event, Event::AcpSessionAssigned { acp_session_id, .. } if acp_session_id.as_str() == "deadline-original-native");
-                assert_eq!(rows.iter().filter(|row| assigned(&row.event)).count(), 1, "the original SDK assignment must commit exactly once");
-                let mut actual = Vec::new();
-                while let Ok(frame) = frames.try_recv() {
-                    if frame.session_id == id { actual.push(frame); }
-                }
-                assert_eq!(actual.iter().filter(|frame| assigned(&frame.event)).count(), 1, "the original SDK assignment must broadcast exactly once");
-                assert!(actual.windows(2).all(|pair| pair[0].seq < pair[1].seq));
-                assert_eq!(peer.requests().iter().filter(|method| method.as_str() == "session/new").count(), 1);
-                assert_eq!(peer.requests().iter().filter(|method| method.as_str() == "initialize").count(), 1);
-                assert!(!lease.retirement().has_deferred());
-                managed.stop_session().await;
-                eprintln!("deferred installation {mode} assertions completed before cleanup: {id}");
-            })).await;
-        }
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
@@ -3734,17 +5368,16 @@ pub(super) mod tests {
             .unwrap();
         let installing = reservation.lease().clone();
         let (entered, entered_rx) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
         let (completed, completion) = tokio::sync::oneshot::channel();
         *sink.wrap_worker.lock().unwrap() = Some(Box::new(move |publication| {
-            super::super::WorkerPublication::new(async move {
+            super::super::WorkerPublication::new(move || {
                 let _ = entered.send(());
                 released
-                    .await
+                    .recv_timeout(Duration::from_secs(5))
                     .expect("installation releases the original SDK item");
-                let result =
-                    tokio::time::timeout(Duration::from_secs(5), publication.complete()).await;
-                let _ = completed.send(result.is_ok());
+                publication.run();
+                let _ = completed.send(());
             })
         }));
         let (query, querying) = tokio::sync::oneshot::channel();
@@ -3787,7 +5420,7 @@ pub(super) mod tests {
             .expect("installation must finish")
             .expect("installation task")
             .is_ok();
-        let completed = tokio::time::timeout(Duration::from_secs(10), completion)
+        tokio::time::timeout(Duration::from_secs(10), completion)
             .await
             .unwrap()
             .unwrap();
@@ -3839,10 +5472,6 @@ pub(super) mod tests {
             installed,
             "the installing actor must preserve its original reservation"
         );
-        assert!(
-            completed,
-            "an installation read fence must not hold workers against real queued SDK completion"
-        );
         assert_eq!(leases, (Some(original), Some(installing)));
         assert_eq!(queued.len(), 1, "the actual SDK publication must commit");
         assert_eq!(queued[0].seq, 1);
@@ -3862,30 +5491,60 @@ pub(super) mod tests {
         assert!(broadcast.contains(&("installing-other".to_owned(), 1)));
     }
 
-    async fn managed_attach_original(
-        scope: &mut super::super::test_support::managed::ManagedScope,
-        label: &str,
-    ) -> (
-        super::super::test_support::managed::ManagedClient,
-        super::super::test_support::managed::NativePeer,
-    ) {
-        let directory = scope.tempdir();
-        let (config, peer) =
-            scope.native_peer(directory.path().into(), "gemini", "gemini", |request| {
-                let result = match request["method"].as_str()? {
-                    "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
-                    "session/new" => serde_json::json!({"sessionId":"original-attach-native"}),
-                    "session/prompt" => serde_json::json!({"stopReason":"end_turn"}),
-                    _ => return None,
-                };
-                Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-            });
-        let client = scope
-            .spawn(config, label)
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn stalled_mode_does_not_hold_installation_and_can_queue_after_its_budget() {
+        use crate::acp::startup_claim::retry_test_gate::RevertGate;
+
+        let (_home, _tmp) = isolate_home();
+        let id = "slow-launch-mode";
+        let supervisor = Supervisor::new(VecSink::new());
+        let reservation = supervisor
+            .reserve_spawn(
+                id,
+                ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit,
+            )
             .await
-            .expect("real original Native");
-        client.ready().await;
-        (client, peer)
+            .unwrap();
+        let (client, _events, commands) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(id.into()));
+        let client = Arc::new(client);
+        let (_keep_open, inbound) = mpsc::channel(4);
+        let (gate, reached) = RevertGate::arm(&format!("{id}#mode"));
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            supervisor.install_worker(
+                id,
+                reservation,
+                Arc::clone(&client),
+                inbound,
+                None,
+                super::super::ConstructionFinish::new(
+                    WorkerKind::Stdio,
+                    None,
+                    Some("plan".into()),
+                    false,
+                ),
+            ),
+        )
+        .await
+        .expect("stalled mode must not hold installation")
+        .unwrap();
+        assert!(Arc::ptr_eq(&result, &client));
+        reached.await.unwrap();
+        assert!(commands.lock().unwrap().is_empty());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while commands.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the original installed client applies the mode");
+        assert_eq!(*commands.lock().unwrap(), ["set_mode"]);
+        supervisor.test_remove_worker(id).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3949,135 +5608,6 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn corrupt_stop_after_borrowed_handshake_preserves_original_actor_for_readmission() {
-        super::super::test_support::managed::with_managed(|scope| {
-            Box::pin(async move {
-                let (original, peer) =
-                    managed_attach_original(scope, "borrowed-corrupt-install").await;
-                let id = original.id.clone();
-                let identity = original.actual().connected_runner().unwrap();
-                let original_record = worker_registry::load_strict(&id).unwrap().unwrap();
-                let methods = peer.requests();
-                let original_supervisor = scope.state.acp_supervisor.clone();
-                let control = Arc::new(ObservedProcessControl::default());
-                let observed = control.clone();
-                let attached = scope
-                    .adopt_with(original, false, || async {
-                        let supervisor = Arc::new(
-                            Supervisor::new(original_supervisor.sink.clone())
-                                .with_native_admission()
-                                .with_process_control(control),
-                        );
-                        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-                        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-                        assert!(ATTACH_INSTALL_GATE
-                            .lock()
-                            .unwrap()
-                            .replace((entered_tx, release_rx))
-                            .is_none());
-                        let attaching = tokio::spawn({
-                            let supervisor = supervisor.clone();
-                            let id = id.clone();
-                            let cwd = original_record.cwd.clone();
-                            async move { supervisor.attach(id, cwd, vec![], false, None).await }
-                        });
-                        tokio::time::timeout(Duration::from_secs(10), entered_rx)
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(
-                            peer.requests(),
-                            methods,
-                            "attachment must not issue Native management RPCs"
-                        );
-                        let stop_path = worker_registry::record_path(&id)
-                            .unwrap()
-                            .with_extension("stop");
-                        std::fs::write(&stop_path, b"{\"token\":").unwrap();
-                        release_tx.send(()).unwrap();
-                        let result = tokio::time::timeout(Duration::from_secs(10), attaching)
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert!(matches!(
-                            result,
-                            Err(SupervisorError::Acp(AcpError::RetainedRuntimeUnavailable(
-                                _
-                            )))
-                        ));
-                        assert!(!supervisor.is_owned(&id).await);
-                        assert!(observed.signals().is_empty());
-                        assert!(observed.scopes().is_empty());
-                        let after = tokio::time::timeout(Duration::from_secs(10), async {
-                            loop {
-                                match worker_registry::load_strict(&id) {
-                                    Ok(Some(record)) => break record,
-                                    Err(error) if error.is::<worker_registry::RegistryBusy>() => {
-                                        tokio::task::yield_now().await;
-                                    }
-                                    other => panic!("read retained original record: {other:?}"),
-                                }
-                            }
-                        })
-                        .await
-                        .expect("retained original registry becomes readable");
-                        assert!(identity.owns_record(&after));
-                        assert_eq!(after.scope, original_record.scope);
-                        assert_eq!(
-                            after.stored_acp_session_id,
-                            original_record.stored_acp_session_id
-                        );
-                        assert_eq!(
-                            crate::process::process_birth_fingerprint(
-                                &crate::process::process_birth_identity(identity.pid)
-                                    .unwrap()
-                                    .unwrap()
-                            ),
-                            identity.birth_fingerprint.unwrap(),
-                        );
-                        std::fs::remove_file(stop_path).unwrap();
-                    })
-                    .await;
-                attached.ready().await;
-                assert_eq!(attached.actual().connected_runner(), Some(identity));
-                assert_eq!(peer.requests(), methods);
-                assert!(observed.signals().is_empty());
-                assert!(observed.scopes().is_empty());
-                attached
-                    .shutdown()
-                    .await
-                    .expect("checked original retirement");
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn cancellation_waits_for_started_work_to_finish() {
-        let cancellation = CancellationToken::new();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let token = cancellation.clone();
-        let mut work = tokio::spawn(async move {
-            await_resume_to_completion(&token, async {
-                started_tx.send(()).unwrap();
-                release_rx.await.unwrap();
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        cancellation.cancel();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut work)
-                .await
-                .is_err()
-        );
-        release_tx.send(()).unwrap();
-        assert!(work.await.unwrap().is_err());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     #[cfg(unix)]
     async fn lease_cancellation_releases_a_real_stalled_handshake() -> anyhow::Result<()> {
         let _home = isolate_home();
@@ -4086,8 +5616,8 @@ pub(super) mod tests {
         let mut row =
             crate::session::Instance::new("stalled-handshake", project.path().to_str().unwrap());
         row.id = "stalled-handshake".into();
-        row.view = crate::session::View::Structured;
-        crate::server::test_support::select_retained_for_test(&mut row);
+        row.runtime = crate::session::View::Structured;
+        row.resume_intent = crate::session::ResumeIntent::Use(uuid::Uuid::new_v4().to_string());
         let storage = crate::session::Storage::new_unwatched(&row.source_profile)?;
         storage.update(|rows, _| {
             rows.push(row.clone());
@@ -4184,32 +5714,6 @@ time.sleep(60)
     }
 
     #[tokio::test]
-    async fn cancelled_restart_claim_does_not_admit_a_replacement() {
-        let supervisor = Supervisor::new(VecSink::new());
-        let restart = supervisor
-            .try_begin_restart_with_reason("s-restart")
-            .await
-            .expect("restart claims the session");
-
-        supervisor.cancel_restart_request("s-restart").await;
-        let result = supervisor
-            .reserve_spawn_with_restart(
-                "s-restart",
-                ResumeKind::SpawnFirst,
-                crate::process::worker_registry::ResumeAuthority::Explicit,
-                Some(&restart),
-                None,
-            )
-            .await;
-
-        assert!(matches!(result, Err(SupervisorError::SpawnCancelled(id)) if id == "s-restart"));
-        assert_eq!(
-            supervisor.worker_state("s-restart").await,
-            AcpWorkerState::Absent
-        );
-    }
-
-    #[tokio::test]
     #[serial_test::serial]
     async fn restart_admission_respects_purge_but_allows_its_own_stop_fence() {
         for purging in [false, true] {
@@ -4239,6 +5743,84 @@ time.sleep(60)
         }
     }
 
+    const FORK_SID: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn store_pending_fork(id: &str, source_store: &std::path::Path) -> (SpawnRequest, PathBuf) {
+        let mut request = spawn_request(id);
+        request.sandbox_info = Some(store_sandboxed_row(id, "claude"));
+        crate::session::Storage::new_unwatched("")
+            .unwrap()
+            .update(|rows, _| {
+                rows[0].fork_pending = Some(FORK_SID.into());
+                rows[0].fork_source_store = Some(source_store.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        let home = dirs::home_dir().unwrap();
+        let store =
+            crate::session::config::container_config::sandbox_store_dir("claude", &home, None, id);
+        (request, store.unwrap().unwrap())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_fork_has_the_conversation_before_the_agent_starts() {
+        let (_home, temp) = isolate_home();
+        let source = temp.path().join("source");
+        let [older, newer] = ["old", "new"].map(|folder| {
+            let relative = format!("projects/{folder}/{FORK_SID}.jsonl");
+            std::fs::create_dir_all(source.join(&relative).parent().unwrap()).unwrap();
+            std::fs::write(source.join(&relative), format!("{folder}\n")).unwrap();
+            relative
+        });
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(source.join(&older))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+        let (request, child) = store_pending_fork("fork-child", &source);
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+        assert_eq!(config.fork_from.as_deref(), Some(FORK_SID));
+        let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+        assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
+        assert_eq!(read(child.join(&older)), None);
+        assert_eq!(read(source.join(&newer)).as_deref(), Some("new\n"));
+        assert_eq!(read(source.join(&older)).as_deref(), Some("old\n"));
+
+        std::fs::remove_dir_all(&source).unwrap();
+        supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(read(child.join(&newer)).as_deref(), Some("new\n"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_fork_that_cannot_copy_fails_the_start_and_stays_pending() {
+        let (_home, temp) = isolate_home();
+        let (request, _) = store_pending_fork("fork-child", &temp.path().join("gone"));
+
+        let supervisor = Supervisor::new(VecSink::new());
+        let result = supervisor.spawn_config(&request, 1).await;
+
+        let error = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("conversation folder no longer exists"),
+            "the start must fail and say why, got {error:?}"
+        );
+        let rows = crate::session::Storage::new_unwatched("")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(rows[0].fork_pending.as_deref(), Some(FORK_SID));
+    }
+
     fn mcp_names(servers: &[agent_client_protocol::v1::schema::McpServer]) -> Vec<&str> {
         use agent_client_protocol::v1::schema::McpServer;
         servers
@@ -4250,334 +5832,6 @@ time.sleep(60)
                 _ => "unknown",
             })
             .collect()
-    }
-
-    #[tokio::test]
-    async fn host_spawn_environment_forwards_configured_pairs() {
-        let cfg = crate::session::Config {
-            environment: vec![
-                "PI_CODING_AGENT_DIR=/stores/pi".into(),
-                "PI_ACP_PI_COMMAND=pi-wrapper".into(),
-            ],
-            ..Default::default()
-        };
-        let (base, host) =
-            host_spawn_environment(&cfg, "s", "pi", String::new(), PathBuf::from("/"))
-                .await
-                .unwrap();
-        let expected = vec![
-            ("PI_CODING_AGENT_DIR".to_string(), "/stores/pi".to_string()),
-            ("PI_ACP_PI_COMMAND".to_string(), "pi-wrapper".to_string()),
-        ];
-        assert_eq!(base, expected);
-        assert_eq!(host, expected);
-    }
-
-    #[test]
-    fn declared_config_dir_is_exported_under_each_agents_variable() {
-        let cfg = |entries: &[(&str, &str)]| {
-            let mut cfg = crate::session::Config::default();
-            for (tool, dir) in entries {
-                cfg.session
-                    .agent_config_dir
-                    .insert((*tool).into(), (*dir).into());
-            }
-            cfg
-        };
-        let run = |cfg: &crate::session::Config, tool: &str, agent: &str| {
-            let mut env = vec![("CLAUDE_CONFIG_DIR".to_string(), "/hook".to_string())];
-            let claude_dir = apply_declared_config_dir(&mut env, cfg, tool, agent, agent);
-            (env, claude_dir)
-        };
-        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
-
-        // (config, tool, agent, expected env, expected Claude dir)
-        let cases = [
-            // A wrapper reaches its base through `agent_detect_as`.
-            (
-                {
-                    let mut cfg = cfg(&[("claude-c", "/acct")]);
-                    cfg.session
-                        .agent_detect_as
-                        .insert("claude-c".into(), "claude".into());
-                    cfg
-                },
-                "claude-c",
-                "claude",
-                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
-                Some(PathBuf::from("/acct")),
-            ),
-            // A session pinned to the `claude-code` agent still runs its wrapper's account.
-            (
-                {
-                    let mut cfg = cfg(&[("claude-c", "/acct")]);
-                    cfg.session
-                        .agent_detect_as
-                        .insert("claude-c".into(), "claude".into());
-                    cfg
-                },
-                "claude-c",
-                "claude-code",
-                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
-                Some(PathBuf::from("/acct")),
-            ),
-            // A wrapper without an entry keeps the pinned target's directory.
-            (
-                {
-                    let mut cfg = cfg(&[("claude-code", "/target")]);
-                    cfg.session
-                        .agent_detect_as
-                        .insert("claude-c".into(), "claude".into());
-                    cfg
-                },
-                "claude-c",
-                "claude-code",
-                vec![pair("CLAUDE_CONFIG_DIR", "/target")],
-                Some(PathBuf::from("/target")),
-            ),
-            // An unresolvable wrapper entry does not shadow the target's.
-            (
-                {
-                    let mut cfg = cfg(&[("claude-c", "relative/dir"), ("claude-code", "/target")]);
-                    cfg.session
-                        .agent_detect_as
-                        .insert("claude-c".into(), "claude".into());
-                    cfg
-                },
-                "claude-c",
-                "claude-code",
-                vec![pair("CLAUDE_CONFIG_DIR", "/target")],
-                Some(PathBuf::from("/target")),
-            ),
-            // With both entries the wrapper's wins.
-            (
-                {
-                    let mut cfg = cfg(&[("claude-c", "/acct"), ("claude-code", "/target")]);
-                    cfg.session
-                        .agent_detect_as
-                        .insert("claude-c".into(), "claude".into());
-                    cfg
-                },
-                "claude-c",
-                "claude-code",
-                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
-                Some(PathBuf::from("/acct")),
-            ),
-            // A wrapper that executes as another backend does not leak into the pinned target.
-            (
-                {
-                    let mut cfg = cfg(&[("claude-c", "/codex"), ("claude-code", "/target")]);
-                    cfg.session
-                        .agent_detect_as
-                        .insert("claude-c".into(), "claude".into());
-                    cfg.session
-                        .agent_execution_as
-                        .insert("claude-c".into(), "codex".into());
-                    cfg
-                },
-                "claude-c",
-                "claude-code",
-                vec![pair("CLAUDE_CONFIG_DIR", "/target")],
-                Some(PathBuf::from("/target")),
-            ),
-            (
-                cfg(&[("codex", "/acct")]),
-                "codex",
-                "codex",
-                vec![
-                    pair("CLAUDE_CONFIG_DIR", "/hook"),
-                    pair("CODEX_HOME", "/acct"),
-                ],
-                Some(PathBuf::from("/acct")),
-            ),
-            (
-                cfg(&[("opencode", "/acct")]),
-                "opencode",
-                "opencode",
-                vec![
-                    pair("CLAUDE_CONFIG_DIR", "/hook"),
-                    pair("OPENCODE_CONFIG_DIR", "/acct"),
-                ],
-                None,
-            ),
-            (
-                cfg(&[("pi", "/acct")]),
-                "pi",
-                "pi",
-                vec![
-                    pair("CLAUDE_CONFIG_DIR", "/hook"),
-                    pair("PI_CODING_AGENT_DIR", "/acct"),
-                ],
-                None,
-            ),
-            // A custom tool's declared native identity selects the variable.
-            (
-                {
-                    let mut cfg = cfg(&[("my-claude", "/acct")]);
-                    cfg.session
-                        .agent_execution_as
-                        .insert("my-claude".into(), "claude".into());
-                    cfg
-                },
-                "my-claude",
-                "my-claude",
-                vec![pair("CLAUDE_CONFIG_DIR", "/acct")],
-                Some(PathBuf::from("/acct")),
-            ),
-            // After a switch the tool's entry is not the new backend's: use the backend's own.
-            (
-                cfg(&[("claude", "/acct"), ("codex", "/codex")]),
-                "claude",
-                "codex",
-                vec![
-                    pair("CLAUDE_CONFIG_DIR", "/hook"),
-                    pair("CODEX_HOME", "/codex"),
-                ],
-                Some(PathBuf::from("/codex")),
-            ),
-            (
-                cfg(&[("claude", "/acct")]),
-                "claude",
-                "codex",
-                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
-                None,
-            ),
-            (
-                {
-                    let mut cfg = cfg(&[("my-claude", "/acct")]);
-                    cfg.session
-                        .agent_execution_as
-                        .insert("my-claude".into(), "claude".into());
-                    cfg
-                },
-                "my-claude",
-                "codex",
-                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
-                None,
-            ),
-            // No entry for the tool, and an agent with no config-dir variable.
-            (
-                cfg(&[("other", "/acct")]),
-                "claude",
-                "claude",
-                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
-                None,
-            ),
-            (
-                cfg(&[("gemini", "/acct")]),
-                "gemini",
-                "gemini",
-                vec![pair("CLAUDE_CONFIG_DIR", "/hook")],
-                None,
-            ),
-        ];
-        for (cfg, tool, agent, env, claude_dir) in cases {
-            assert_eq!(run(&cfg, tool, agent), (env, claude_dir), "{tool}");
-        }
-
-        // Switching into a custom target selects the target's own key and identity.
-        let into = |cfg: &crate::session::Config, tool: &str, target: &str, native: &str| {
-            let mut env = vec![];
-            let claude_dir = apply_declared_config_dir(&mut env, cfg, tool, target, native);
-            (env, claude_dir)
-        };
-        let mut explicit = cfg(&[
-            ("claude", "/acct"),
-            ("work-codex", "/work"),
-            ("codex", "/c"),
-        ]);
-        explicit
-            .session
-            .agent_execution_as
-            .insert("work-codex".into(), "codex".into());
-        assert_eq!(
-            into(&explicit, "claude", "work-codex", "work-codex"),
-            (
-                vec![pair("CODEX_HOME", "/work")],
-                Some(PathBuf::from("/work"))
-            )
-        );
-        let mut inherited = cfg(&[
-            ("claude", "/acct"),
-            ("work-codex", "/work"),
-            ("codex", "/c"),
-        ]);
-        inherited
-            .session
-            .agent_detect_as
-            .insert("work-codex".into(), "codex".into());
-        assert_eq!(
-            into(&inherited, "claude", "work-codex", "codex"),
-            (
-                vec![pair("CODEX_HOME", "/work")],
-                Some(PathBuf::from("/work"))
-            )
-        );
-        // `~` expands under the launch HOME, not the daemon's.
-        let mut env = vec![pair("HOME", "/accounts/work")];
-        assert_eq!(
-            apply_declared_config_dir(
-                &mut env,
-                &cfg(&[("codex", "~/.codex-work")]),
-                "codex",
-                "codex",
-                "codex"
-            ),
-            Some(PathBuf::from("/accounts/work/.codex-work"))
-        );
-        // An unrelated wrapper of the tool's own native agent keeps its own key too.
-        let mut sibling = cfg(&[("claude", "/acct"), ("claude-d", "/d")]);
-        sibling
-            .session
-            .agent_detect_as
-            .insert("claude-d".into(), "claude".into());
-        assert_eq!(
-            into(&sibling, "claude", "claude-d", "claude"),
-            (
-                vec![pair("CLAUDE_CONFIG_DIR", "/d")],
-                Some(PathBuf::from("/d"))
-            )
-        );
-
-        // The exact default store is implicit unless an ambient route names it.
-        let default_store = cfg(&[("claude", "~/.claude")]);
-        let mut env = vec![pair("HOME", "/home/u")];
-        assert_eq!(
-            apply_declared_config_dir(&mut env, &default_store, "claude", "claude", "claude"),
-            None
-        );
-        assert_eq!(env, vec![pair("HOME", "/home/u")]);
-        let mut env = vec![
-            pair("HOME", "/home/u"),
-            pair("CLAUDE_CONFIG_DIR", "/home/u/.claude"),
-        ];
-        assert_eq!(
-            apply_declared_config_dir(&mut env, &default_store, "claude", "claude", "claude"),
-            Some(PathBuf::from("/home/u/.claude"))
-        );
-
-        // A relative effective HOME would resolve differently per process: no export.
-        let mut env = vec![pair("HOME", "account")];
-        let relative_home = cfg(&[("claude", "~/.claude-work")]);
-        assert_eq!(
-            apply_declared_config_dir(&mut env, &relative_home, "claude", "claude", "claude"),
-            None
-        );
-        assert_eq!(env, vec![pair("HOME", "account")]);
-
-        // `~` expands against the worker's effective HOME, not the configured one.
-        let mut cfg = cfg(&[("claude", "~/.claude-work")]);
-        cfg.environment = vec!["HOME=/home/operator".into()];
-        let mut env = vec![pair("HOME", "/srv/account")];
-        let claude_dir = apply_declared_config_dir(&mut env, &cfg, "claude", "claude", "claude");
-        assert_eq!(claude_dir, Some(PathBuf::from("/srv/account/.claude-work")));
-        assert_eq!(
-            env,
-            vec![
-                pair("HOME", "/srv/account"),
-                pair("CLAUDE_CONFIG_DIR", "/srv/account/.claude-work"),
-            ]
-        );
     }
 
     #[tokio::test]
@@ -4608,109 +5862,264 @@ time.sleep(60)
 
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("fresh-declared");
-        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(declared));
 
         request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
             store: recorded.clone(),
             exported_default_store: Some(false),
         });
-        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(recorded));
     }
 
+    /// The execution the worker is pinned with comes back with the config, before any worker
+    /// is installed, and carries the declared card headers to the tool calls.
     #[tokio::test]
     #[serial_test::serial]
-    async fn first_launch_forwards_a_workspace_launch_repo_project_mcp_servers() {
+    async fn a_featured_plugin_agent_spawns_in_its_declared_yolo_mode() {
         let (_home, temp) = isolate_home();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let repo = temp.path().join("repo");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(
-            repo.join(".mcp.json"),
-            r#"{ "mcpServers": { "project-only": { "command": "pl" } } }"#,
-        )
-        .unwrap();
-        let servers = crate::session::mcp::project_mcp::load_project_mcp_servers(&repo).unwrap();
-        let hash = crate::session::mcp::project_mcp::fingerprint(&servers);
-        crate::session::config::repo_config::trust_repo(&repo, None, Some(&hash)).unwrap();
-
+        std::fs::create_dir_all(temp.path().join("bin")).unwrap();
+        std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
+        let manifest = "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
+             api_version = 74\ncapabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"zeta\"\n\
+             [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
+             [agent_integrations.profile.tool_presentations.Deploy]\nlabel = \"deploy\"\n\
+             primary_args = [\"target\"]\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
+             command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n";
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Featured,
+            source: None,
+            dir: Some(temp.path().to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
         let supervisor = Supervisor::new(VecSink::new());
-        let mut request = spawn_request("workspace-mcp");
-        request.cwd = workspace;
-        request.config_path = repo;
+        let mut request = spawn_request("featured-yolo");
+        request.agent = "zeta".into();
+        let (config, .., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(
+            resolved.execution.yolo_mode_id.as_deref(),
+            Some("zeta-yolo")
+        );
+        let pinned = &config.execution.expect("pinned").tool_presentations;
+        let header = crate::acp::agent_profiles::tool_presentation(
+            pinned,
+            "Deploy",
+            Some(&serde_json::json!({"target": "prod"})),
+        )
+        .expect("declared header");
+        assert_eq!(
+            (header.label.as_deref(), header.primary.as_deref()),
+            (Some("deploy"), Some("prod"))
+        );
+        // A neutral boot runs the adapter raw, so it pins core's fields instead.
+        assert!(resolved.profile.execution.yolo_mode_id.is_none());
+    }
 
-        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+    /// A supervisor built before a plugin changes still launches against the plugin as it is
+    /// now: an install is picked up and a revoked grant stops the agent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_supervisor_resolves_plugin_agents_as_of_each_launch() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, _temp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("plugin-fresh");
+        request.agent = "zeta".into();
+        assert!(matches!(
+            supervisor.spawn_config(&request, 1).await,
+            Err(SupervisorError::UnknownAgent(_))
+        ));
 
-        assert!(mcp_names(&config.mcp_servers).contains(&"project-only"));
+        crate::session::test_support::install_zeta_acp_plugin("");
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(config.proxy.is_some());
+
+        crate::session::update_config(|config| {
+            config.plugins.remove("aoe.zeta");
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        assert!(matches!(
+            supervisor.spawn_config(&request, 1).await,
+            Err(SupervisorError::UnknownAgent(_))
+        ));
+    }
+
+    /// Stores a sandboxed structured row of `tool` whose isolated config roots exist.
+    fn store_sandboxed_row(id: &str, tool: &str) -> crate::session::SandboxInfo {
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.tool = tool.into();
+        row.runtime = crate::session::View::Structured;
+        row.sandbox_info = Some(sandbox_info());
+        row.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        let app = crate::session::get_app_dir().unwrap();
+        for root in crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap() {
+            std::fs::create_dir_all(&root.path).unwrap();
+            let roles: Vec<&str> = root.roles.iter().map(String::as_str).collect();
+            crate::migrations::v033_isolate_sandbox_content::certify_test_content(
+                &app, &row.id, &root.path, &roles,
+            )
+            .unwrap();
+        }
+        crate::session::Storage::new_unwatched(&row.source_profile)
+            .unwrap()
+            .update(|rows, _| {
+                *rows = vec![row];
+                Ok(())
+            })
+            .unwrap();
+        sandbox_info()
+    }
+
+    fn reload_request(id: &str) -> (SpawnRequest, crate::acp::mcp_stamp::ReloadHold) {
+        let (hold, attempt, row) = crate::acp::mcp_stamp::test_reload(id);
+        let store = Arc::new(crate::session::Storage::new_unwatched(&row.source_profile).unwrap());
+        let generation = row.lifecycle_generation;
+        store
+            .update(|rows, _| {
+                *rows = vec![row];
+                Ok(())
+            })
+            .unwrap();
+        let mut request = spawn_request(id);
+        request.stored_acp_session_id = Some(hold.native_sid.clone());
+        request.launch_admission = Some(super::super::LaunchAdmission {
+            store,
+            generation,
+            namespace: None,
+            native_scope: None,
+            establishment: Some(Arc::new(attempt)),
+        });
+        (request, hold)
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn selected_claude_store_controls_spawn_environment_and_native_mcp() {
-        let (_home, temp) = isolate_home();
-        let declared = temp.path().join("declared");
-        let selected = temp.path().join("selected");
-        std::fs::create_dir_all(&declared).unwrap();
-        std::fs::create_dir_all(&selected).unwrap();
-        std::fs::write(
-            declared.join(".claude.json"),
-            r#"{ "mcpServers": { "declared": { "command": "declared" } } }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            selected.join(".claude.json"),
-            r#"{ "mcpServers": { "selected": { "command": "selected" } } }"#,
-        )
-        .unwrap();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::write(
-            app_dir.join("config.toml"),
-            format!(
-                "[host_hooks]\nbefore_session = \"printf 'CLAUDE_CONFIG_DIR={}\\nHOOK_VALUE=kept\\n'\"\n\
-                 [session.agent_config_dir]\nclaude-code = \"{}\"\n",
-                temp.path().join("hook").display(),
-                declared.display()
-            ),
-        )
-        .unwrap();
+    async fn mcp_staging_retries_registry_contention_without_holding_the_native_row() {
+        use crate::acp::startup_claim::retry_test_gate::RevertGate;
 
+        let (_home, _temp) = isolate_home();
+        let id = "mcp-registry-contention";
+        let (request, hold) = reload_request(id);
+        let admission = request.launch_admission.unwrap();
+        let storage = Arc::clone(&admission.store);
+        let approved = McpStamp {
+            skipped: ["previously-skipped".to_owned()].into(),
+            ..Default::default()
+        };
+        approved.save(id).unwrap();
+        McpStamp::hold_reload(id, &hold).unwrap();
+        let next = worker_registry::mcp_stamp_path(id)
+            .unwrap()
+            .with_extension("next");
+
+        let registry = worker_registry::try_registry_lock(id).unwrap().unwrap();
+        let (gate, reached) = RevertGate::arm(&format!("{id}#mcp-registry"));
+        let mut resolved = ResolvedMcp::without_credentials(Vec::new());
+        resolved.stamp = Some(McpStamp::default());
+        let (_, require_load) = tokio::time::timeout(Duration::from_secs(5), async {
+            let stage = record_mcp_launch(id, resolved, false, Some(admission), None);
+            tokio::pin!(stage);
+            tokio::select! {
+                _ = &mut stage => panic!("MCP staging returned before the contended lock was released"),
+                reached = reached => reached.unwrap(),
+            }
+            assert!(!next.exists());
+            let row = storage
+                .storage()
+                .try_acquire_instance_lifecycle_lock(id)
+                .unwrap()
+                .expect("registry contention must not hold the native row");
+            drop(row);
+            drop(registry);
+            gate.release();
+            stage.await
+        })
+        .await
+        .expect("MCP staging must retry within the registry deadline")
+        .unwrap();
+        assert!(require_load);
+        assert!(next.exists());
+        assert_eq!(McpStamp::load(id), Some(approved));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_old_reload_does_not_override_an_admitted_load() {
+        let (_home, _temp) = isolate_home();
         let supervisor = Supervisor::new(VecSink::new());
-        let mut request = spawn_request("selected-store");
-        request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
-            store: selected.clone(),
-            exported_default_store: Some(false),
-        });
-        let (config, context_reset) = supervisor.spawn_config(&request, 1).await.unwrap();
-        assert!(context_reset.is_none());
+        let id = "reload-legacy";
+        let (request, mut hold) = reload_request(id);
+        let stamp = worker_registry::mcp_stamp_path(id).unwrap();
+        for legacy in [Some(b"keep".as_slice()), Some(b"".as_slice()), None] {
+            McpStamp::default().save(id).unwrap();
+            std::fs::write(stamp.with_extension("next"), b"unapproved").unwrap();
+            if let Some(legacy) = legacy {
+                std::fs::write(stamp.with_extension("reload"), legacy).unwrap();
+            } else {
+                hold.native_sid = "retired-selection".into();
+                McpStamp::hold_reload(id, &hold).unwrap();
+            }
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            assert!(!config.require_load);
+            assert_eq!(config.stored_acp_session_id.as_deref(), Some("native"));
+            assert!(!McpStamp::reload_held(id));
+            assert!(!stamp.with_extension("next").exists());
+        }
+    }
 
-        assert_eq!(mcp_names(&config.mcp_servers), ["selected"]);
-        assert_eq!(
-            config
-                .host_environment
-                .iter()
-                .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-                .map(|(_, value)| value.as_str()),
-            selected.to_str()
-        );
-        assert!(config
-            .host_environment
-            .contains(&("HOOK_VALUE".into(), "kept".into())));
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reload_launch_refuses_a_native_entry_that_turned_malformed() {
+        let (_home, _temp) = isolate_home();
+        let native = dirs::home_dir().unwrap().join(".claude.json");
+        std::fs::write(native, r#"{"mcpServers":{"b":{"type":"nope"}}}"#).unwrap();
+        let supervisor = Supervisor::new(VecSink::new());
+        let (request, hold) = reload_request("reload-malformed");
+        McpStamp::hold_reload("reload-malformed", &hold).unwrap();
+        let approved = McpStamp::default();
+        approved.save("reload-malformed").unwrap();
+        let Err(SupervisorError::Acp(AcpError::Spawn(message))) =
+            supervisor.spawn_config(&request, 1).await
+        else {
+            panic!("a new malformed native entry must prevent MCP reload");
+        };
+        assert!(message.contains("MCP settings could not be read"));
+        assert_eq!(McpStamp::load("reload-malformed"), Some(approved));
+        let skipped = McpStamp {
+            skipped: ["b".to_owned()].into(),
+            ..Default::default()
+        };
+        skipped.save("reload-malformed").unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(config.require_load);
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn declared_codex_wrapper_dir_controls_spawn_environment_and_native_mcp() {
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+
         let (_home, _temp, account) = codex_wrapper_fixture();
+        // Codex servers are not forwarded, so the rewrite hook's input shows what was read.
+        let rewriter = RecordingRewriter::returning(vec![]);
+        let _slot = SlotGuard::install(rewriter.clone());
         let supervisor = Supervisor::new(VecSink::new());
         // A sandbox applies no override, so it must not read the base store or export CODEX_HOME.
         for (sandboxed, expected, codex_home) in [
             (
                 false,
-                vec!["account"],
+                vec!["account".to_string()],
                 account.join(".codex-work").to_str().map(String::from),
             ),
             (true, vec![], None),
@@ -4718,39 +6127,13 @@ time.sleep(60)
             let mut request = spawn_request("codex-wrapper");
             request.agent = "work-codex".into();
             request.tool = "work-codex".into();
-            if sandboxed {
-                let mut row = crate::session::Instance::new("codex-wrapper", "/tmp");
-                row.id = "codex-wrapper".into();
-                row.tool = "work-codex".into();
-                row.view = crate::session::View::Structured;
-                row.sandbox_info = Some(sandbox_info());
-                row.sandbox_store_generation =
-                    crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
-                let app = crate::session::get_app_dir().unwrap();
-                for root in
-                    crate::migrations::v033_isolate_sandbox_content::instance_roots(&row).unwrap()
-                {
-                    std::fs::create_dir_all(&root.path).unwrap();
-                    let roles: Vec<&str> = root.roles.iter().map(String::as_str).collect();
-                    crate::migrations::v033_isolate_sandbox_content::certify_test_content(
-                        &app, &row.id, &root.path, &roles,
-                    )
-                    .unwrap();
-                }
-                request.sandbox_info = row.sandbox_info.clone();
-                crate::session::Storage::new_unwatched(&row.source_profile)
-                    .unwrap()
-                    .update(|rows, _| {
-                        *rows = vec![row];
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-            let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+            request.sandbox_info =
+                sandboxed.then(|| store_sandboxed_row("codex-wrapper", "work-codex"));
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
             assert_eq!(
-                mcp_names(&config.mcp_servers),
-                expected,
+                rewriter.input_names().last(),
+                Some(&expected),
                 "sandboxed={sandboxed}"
             );
             assert_eq!(
@@ -4763,6 +6146,335 @@ time.sleep(60)
                 "sandboxed={sandboxed}"
             );
         }
+    }
+
+    /// `codex-acp` reports a forwarded server its own config already defines as a failed
+    /// startup (#7925).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn codex_is_not_forwarded_the_servers_of_its_own_config() {
+        use super::super::drain::Drain;
+        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+
+        let (_home, _temp) = isolate_home();
+        let home = dirs::home_dir().unwrap();
+        let global = crate::session::get_app_dir().unwrap();
+        let profile = crate::session::get_profile_dir_path("default").unwrap();
+        let json = |name: &str| format!(r#"{{"mcpServers":{{"{name}":{{"command":"n"}}}}}}"#);
+        let codex = ["native", "swapped", "shared"]
+            .map(|name| format!("[mcp_servers.{name}]\ncommand = \"n\"\n"));
+        for (dir, file, config) in [
+            (home.join(".codex"), "config.toml", codex.concat()),
+            (home.join(".gemini"), "settings.json", json("native")),
+            (global, "mcp.json", json("shared")),
+            (profile, "mcp.json", json("profile")),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), config).unwrap();
+        }
+        let server = |name: &str, command: &str| ProjectMcpServer {
+            name: name.into(),
+            transport: ProjectMcpTransport::Stdio {
+                command: command.into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+        };
+        let hook = vec![server("native", "n"), server("swapped", "gateway")];
+        let supervisor = Supervisor::new(VecSink::new());
+        for (agent, sandboxed, hook, expected) in [
+            ("codex", false, None, vec!["profile", "shared"]),
+            ("codex", true, None, vec!["profile", "shared"]),
+            // A server the hook redefines is no longer Codex's own.
+            ("codex", false, Some(hook), vec!["swapped"]),
+            ("gemini", false, None, vec!["native", "profile", "shared"]),
+        ] {
+            let _slot = hook.map(|set| SlotGuard::install(RecordingRewriter::returning(set)));
+            let mut request = spawn_request("codex-native");
+            request.agent = agent.into();
+            request.tool = agent.into();
+            request.source_profile = Some("default".into());
+            request.sandbox_info = sandboxed.then(|| store_sandboxed_row("codex-native", agent));
+            let (mut config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+            let launched = config.mcp_servers.clone();
+            Drain::<VecSink>::refresh_launch_env("codex-native", &mut config, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                [&launched, &config.mcp_servers].map(|servers| mcp_names(servers)),
+                [expected.clone(), expected],
+                "[launch, respawn] {agent} sandboxed={sandboxed}"
+            );
+        }
+    }
+
+    /// The profile's `CODEX_HOME` makes Codex open another config than the `~/.codex` AoE reads.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_server_missing_from_the_config_codex_opens_is_listed_but_needs_mcp_json() {
+        let (_home, temp) = isolate_home();
+        let opened = temp.path().join("other-codex");
+        let read = dirs::home_dir().unwrap().join(".codex");
+        let app = crate::session::get_app_dir().unwrap();
+        let table = |name: &str| format!("[mcp_servers.{name}]\ncommand = \"n\"\n");
+        for (path, config) in [
+            (
+                read.join("config.toml"),
+                table("unavailable") + &table("workaround"),
+            ),
+            (opened.join("config.toml"), table("only-opened")),
+            (
+                app.join("config.toml"),
+                format!("environment = [\"CODEX_HOME={}\"]\n", opened.display()),
+            ),
+            (
+                app.join("mcp.json"),
+                r#"{"mcpServers":{"workaround":{"command":"n"}}}"#.into(),
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, config).unwrap();
+        }
+        let mut request = spawn_request("codex-other-config");
+        request.agent = "codex".into();
+        request.tool = "codex".into();
+        let supervisor = Supervisor::new(VecSink::new());
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+
+        let codex_home = ("CODEX_HOME".to_string(), opened.display().to_string());
+        assert!(config.host_environment.contains(&codex_home));
+        assert_eq!(mcp_names(&config.mcp_servers), ["workaround"]);
+        let listed = crate::session::mcp::mcp_model::resolve_surface("codex", None, &read, None);
+        let listed = listed.effective.iter().map(|s| s.def.name.as_str());
+        assert_eq!(listed.collect::<Vec<_>>(), ["unavailable", "workaround"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_probe_of_an_unchanged_launch_agrees_with_it() {
+        let (_home, temp) = isolate_home();
+        let configured = vec![
+            "AOE_TEST_MODE=fast".into(),
+            "AOE_TEST_HOOK=configured".into(),
+        ];
+        crate::session::update_config(|config| config.environment = configured).unwrap();
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://docs.example",
+                "headers":{"X-Mode":"${AOE_TEST_MODE}","X-Hook":"${AOE_TEST_HOOK}"}}}}"#,
+        )
+        .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        let launched = resolve_mcp_servers(
+            McpAgent::own("claude"),
+            "s",
+            None,
+            McpPaths {
+                cwd: temp.path().into(),
+                config_path: temp.path().into(),
+                sandboxed: false,
+            },
+            McpHostEnv {
+                session_env: vec![
+                    ("AOE_TEST_MODE".into(), "fast".into()),
+                    ("AOE_TEST_HOOK".into(), String::new()),
+                ],
+                configured_env: vec![
+                    ("AOE_TEST_MODE".into(), "fast".into()),
+                    ("AOE_TEST_HOOK".into(), "configured".into()),
+                ],
+                ..Default::default()
+            },
+            McpSandboxScope {
+                sandbox_info: None,
+                workspace_info: None,
+                runtime: Default::default(),
+            },
+            "test",
+        )
+        .await
+        .stamp
+        .unwrap();
+        assert!(launched.opaque_env_names.is_empty());
+        assert_eq!(Vec::from_iter(&launched.empty_env_names), ["AOE_TEST_HOOK"]);
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_eq!(now, launched);
+        // The launch warns once about the empty value, and the probe does not repeat it.
+        let logs = logs.contents();
+        assert_eq!(logs.matches("could not be resolved").count(), 1, "{logs}");
+        // An empty value leaves this header unsent, so adding it changes nothing.
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://docs.example",
+                "headers":{"Authorization":"${AOE_TEST_HOOK}",
+                    "X-Mode":"${AOE_TEST_MODE}","X-Hook":"${AOE_TEST_HOOK}"}}}}"#,
+        )
+        .unwrap();
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_eq!(now, launched);
+        // Neither does an entry that is never forwarded.
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://docs.example",
+                "headers":{"X-Mode":"${AOE_TEST_MODE}","X-Hook":"${AOE_TEST_HOOK}"}},
+                "rejected":{"command":"a","args":["${AOE_PLUGIN_MCP_CRED_00aa}"]}}}"#,
+        )
+        .unwrap();
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_eq!(now, launched);
+        // A respawn expands the value it first launched with, so a later edit still shows.
+        let edited = vec!["AOE_TEST_MODE=slow".into()];
+        crate::session::update_config(|config| config.environment = edited).unwrap();
+        let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
+        assert_ne!(now, launched);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_fingerprint_follows_the_login_route_the_agent_gets() {
+        use crate::acp::mcp_oauth_inject::{inject_oauth_proxies, ProxyRoute, Unrouted};
+        use crate::session::mcp::daemon_endpoint::PluginRoute;
+        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+        use crate::session::mcp::session_credential::McpSessionSecret;
+        let (_home, temp) = isolate_home();
+        const URL: &str = "https://docs.example/mcp";
+        let app = crate::session::get_app_dir().unwrap();
+        crate::acp::mcp_oauth_inject::test_support::log_in(
+            &app,
+            crate::session::mcp::mcp_auth::McpAuthKey::new(
+                &McpProvenance::Global,
+                None,
+                "docs",
+                URL,
+            )
+            .unwrap(),
+        );
+        let logins = oauth_logins(temp.path());
+        let server = |headers: &[(&str, &str)]| ResolvedMcpServer {
+            provenance: McpProvenance::Global,
+            def: ProjectMcpServer {
+                name: "docs".into(),
+                transport: ProjectMcpTransport::Http {
+                    url: URL.into(),
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                },
+            },
+            shadowed: Vec::new(),
+        };
+        let secret =
+            |name: &str| McpSessionSecret::load_or_generate(&temp.path().join(name)).unwrap();
+        let (first, second) = (secret("first"), secret("second"));
+        let none = Default::default();
+        // What a launch records when the agent is given `route`, or the server as configured.
+        let of = |url: &str, value: &str, route: Option<(&str, &McpSessionSecret)>| {
+            let mut shown = server(&[("Accept-Language", value)]);
+            if let ProjectMcpTransport::Http { url: target, .. } = &mut shown.def.transport {
+                *target = url.into();
+            }
+            let route = match route {
+                Some((base, secret)) => Ok(ProxyRoute {
+                    route: PluginRoute::Http(base),
+                    secret,
+                }),
+                None => Err(Unrouted::Host),
+            };
+            let injected = inject_oauth_proxies(
+                vec![shown.clone()],
+                &logins,
+                route,
+                "s",
+                Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced),
+            );
+            sent_fingerprint(
+                vec![shown],
+                &injected.servers,
+                &logins,
+                true,
+                &[],
+                &injected.credentials,
+                &none,
+            )
+        };
+        let proxy = Some(("http://127.0.0.1:1", &first));
+        assert_eq!(of(URL, "de", proxy), of(URL, "en", proxy));
+        assert_eq!(
+            of(URL, "de", proxy),
+            of("https://docs.example:443/mcp", "de", proxy)
+        );
+        assert_eq!(
+            of(URL, "de", proxy),
+            of(URL, "de", Some(("http://127.0.0.1:1", &second))),
+            "the credential is not compared"
+        );
+        assert_ne!(
+            of(URL, "de", proxy),
+            of(URL, "de", Some(("http://127.0.0.1:2", &first)))
+        );
+        // Without a proxy the login changes nothing that is sent.
+        let logged_out = sent_fingerprint(
+            vec![server(&[("Accept-Language", "de")])],
+            &[server(&[("Accept-Language", "de")])],
+            &Default::default(),
+            true,
+            &[],
+            &[],
+            &none,
+        );
+        assert_eq!(of(URL, "de", None), logged_out);
+        // Where a definition came from matters only through what gets sent.
+        let omitted = |provenance| {
+            let server = ResolvedMcpServer {
+                provenance,
+                ..server(&[("Authorization", "${AOE_TEST_UNSET}")])
+            };
+            sent_fingerprint(
+                vec![server.clone()],
+                &[server],
+                &Default::default(),
+                false,
+                &[],
+                &[],
+                &none,
+            )
+        };
+        assert_eq!(
+            omitted(McpProvenance::Global),
+            omitted(McpProvenance::ProjectLocal)
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_does_not_warn_about_unresolved_headers() {
+        let server = ResolvedMcpServer {
+            provenance: McpProvenance::Global,
+            def: crate::session::mcp::project_mcp::ProjectMcpServer {
+                name: "docs".into(),
+                transport: crate::session::mcp::project_mcp::ProjectMcpTransport::Http {
+                    url: "https://docs.example/mcp".into(),
+                    headers: [("Authorization".into(), "Bearer ${HOOK_TOKEN}".into())].into(),
+                },
+            },
+            shadowed: Vec::new(),
+        };
+        let logs = crate::session::test_support::LogCapture::start();
+        let sent = sent_fingerprint(
+            vec![server.clone()],
+            std::slice::from_ref(&server),
+            &Default::default(),
+            false,
+            &[],
+            &[],
+            &["HOOK_TOKEN".to_string()].into(),
+        );
+        assert_eq!(logs.contents(), "");
+        assert_eq!(
+            sent.http,
+            crate::acp::mcp_stamp::fingerprint(std::iter::once((&server.def, true, None))),
+        );
     }
 
     #[test]
@@ -4812,163 +6524,22 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn implicit_default_claude_store_aligns_native_mcp_with_home() {
-        let (_home, temp) = isolate_home();
-        let hook_store = temp.path().join("hook-store");
-        let home = temp.path().to_path_buf();
-        let default = home.join(".claude");
-        std::fs::create_dir_all(&hook_store).unwrap();
-        std::fs::write(
-            hook_store.join(".claude.json"),
-            r#"{ "mcpServers": { "stale": { "command": "stale" } } }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            home.join(".claude.json"),
-            r#"{ "mcpServers": { "home": { "command": "home" } } }"#,
-        )
-        .unwrap();
-        let app_dir = crate::session::get_app_dir().unwrap();
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::write(
-            app_dir.join("config.toml"),
-            format!(
-                "[host_hooks]\nbefore_session = \"printf 'CLAUDE_CONFIG_DIR={}\\n'\n",
-                hook_store.display()
-            ),
-        )
-        .unwrap();
-
-        let supervisor = Supervisor::new(VecSink::new());
-        let mut request = spawn_request("implicit-default");
-        request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
-            store: default,
-            exported_default_store: Some(false),
-        });
-        let (config, _) = supervisor.spawn_config(&request, 1).await.unwrap();
-        assert!(!config
-            .host_environment
-            .iter()
-            .any(|(key, _)| key == "CLAUDE_CONFIG_DIR"));
-        assert_eq!(mcp_names(&config.mcp_servers), ["home"]);
-    }
-
-    #[test]
-    fn respawn_refreshes_the_model_pin_and_keeps_explicit_effort() {
-        use crate::session::config::AcpAgentDefaults;
-        let pin = |model: &str| AcpAgentDefaults {
-            model: Some(model.into()),
-            pin_model: true,
-            effort: Some("low".into()),
-            effort_by_model: [("model-b".to_string(), "high".to_string())].into(),
-            ..Default::default()
-        };
-        let unpinned = AcpAgentDefaults {
-            model: Some("model-b".into()),
-            effort: Some("low".into()),
-            ..Default::default()
-        };
-        // (name, cached effort explicit, defaults, want model, want effort)
-        let cases = [
-            (
-                "pin moved to b",
-                false,
-                Some(pin("model-b")),
-                "model-b",
-                Some("high"),
-            ),
-            (
-                "pin still a",
-                false,
-                Some(pin("model-a")),
-                "model-a",
-                Some("low"),
-            ),
-            ("no entry", false, None, "model-a", None),
-            (
-                "plain default",
-                false,
-                Some(unpinned),
-                "model-a",
-                Some("low"),
-            ),
-            (
-                "explicit effort survives a pin move",
-                true,
-                Some(pin("model-b")),
-                "model-b",
-                Some("low"),
-            ),
-        ];
-        for (name, explicit, defaults, want_model, want_effort) in cases {
-            let mut config = runner_config(std::env::temp_dir().join("unused.sock"));
-            config.provider_env = vec![
-                ("AOE_AGENT_MODEL".into(), "model-a".into()),
-                ("OTHER".into(), "kept".into()),
-            ];
-            config.default_effort = Some("low".into());
-            config.default_effort_explicit = explicit;
-            refresh_spawn_model_effort(&mut config, defaults.as_ref());
-            let models: Vec<&str> = config
-                .provider_env
-                .iter()
-                .filter(|(key, _)| key == "AOE_AGENT_MODEL")
-                .map(|(_, value)| value.as_str())
-                .collect();
-            assert_eq!(models, [want_model], "{name}");
-            assert_eq!(config.default_effort.as_deref(), want_effort, "{name}");
-            assert!(
-                config
-                    .provider_env
-                    .contains(&("OTHER".into(), "kept".into())),
-                "{name}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn spawn_does_not_rederive_effort_provenance_from_the_value() {
+    async fn sandbox_required_refuses_a_host_worker() {
         let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4343);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control)
-                .with_launcher(gated_launcher(&gate, 4343)),
-        );
-        let mut req = spawn_request("s-prov");
-        req.effort = Some("low".into());
-
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    req,
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        gate.entered.notified().await;
-        gate.open.notify_one();
-        spawner.await.unwrap().expect("spawn");
-
-        let explicit = sup
-            .workers
-            .lock()
-            .await
-            .get("s-prov")
-            .map(|handle| match &handle.kind {
-                WorkerKind::Runner { spawn_config } => spawn_config.default_effort_explicit,
-                _ => panic!("runner handle expected"),
-            })
-            .expect("worker installed");
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let (launcher, launches) = counting_failing_launcher();
+        let sup = Supervisor::new(VecSink::new()).with_launcher(launcher);
+        let refused = sup
+            .spawn(
+                spawn_request("required-host"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
         assert!(
-            !explicit,
-            "a resolved default effort must not read as a session pin"
+            matches!(refused, Err(SupervisorError::SandboxRequired(_))),
+            "{refused:?}"
         );
+        assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its
@@ -4987,7 +6558,7 @@ time.sleep(60)
         );
         let mut inst = crate::session::Instance::new("s-archived", "/tmp");
         inst.id = "s-archived".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = Some("native-archived-handshake".into());
         inst.resume_intent = crate::session::ResumeIntent::Use("native-archived-handshake".into());
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
@@ -5053,81 +6624,6 @@ time.sleep(60)
             control.signals().iter().any(|(pid, _)| *pid == 4545),
             "the runner launched for the archived row must be torn down"
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cancelled_terminal_handoff_cannot_forget_a_pending_runner() {
-        use crate::acp::runner_lifecycle::ProcessControl;
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4646);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(gated_launcher(&gate, 4646)),
-        );
-        let mut row = crate::session::Instance::new("s-terminal-handoff", "/tmp");
-        row.id = "s-terminal-handoff".into();
-        row.view = crate::session::View::Structured;
-        row.acp_session_id = Some("native-terminal-handoff".into());
-        row.resume_intent = crate::session::ResumeIntent::Use("native-terminal-handoff".into());
-        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
-        storage
-            .update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let mut request = spawn_request(&row.id);
-        request.source_profile = Some(row.source_profile.clone());
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    request,
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        gate.entered.notified().await;
-        let original = sup
-            .capture_retirement(&row.id)
-            .unwrap()
-            .identity
-            .expect("the producer records proof before the handshake gate");
-        assert_eq!(original, attested_test_identity(4646, original.generation));
-        assert!(
-            worker_registry::load_strict(&row.id).unwrap().is_none(),
-            "producer proof must not come from a later registry record"
-        );
-        storage
-            .update(|rows, _| {
-                rows[0].view = crate::session::View::Terminal;
-                rows[0].lifecycle_generation += 1;
-                Ok(())
-            })
-            .unwrap();
-        sup.shutdown(&row.id).await.unwrap();
-        sup.forget_session(&row.id)
-            .expect_err("a pending producer retains its matching teardown authority");
-        gate.open.notify_one();
-        assert!(matches!(
-            spawner.await.unwrap(),
-            Err(SupervisorError::SpawnCancelled(_))
-        ));
-        assert!(
-            control.signals().contains(&(4646, "TERM")),
-            "cancelled handoff must retain the matching teardown lease"
-        );
-        assert!(!control.is_alive(original));
-        assert!(worker_registry::load(&row.id).unwrap().is_none());
-        assert_eq!(sup.worker_state(&row.id).await, AcpWorkerState::Absent);
-        assert_eq!(stopped_reasons(&sup.sink, &row.id), ["user_stopped"]);
-        sup.retry_pending_teardowns().await;
-        assert_eq!(stopped_reasons(&sup.sink, &row.id), ["user_stopped"]);
     }
 
     #[tokio::test]
@@ -5290,10 +6786,14 @@ time.sleep(60)
                     "claude",
                     "resolve-test",
                     profile,
-                    &cwd,
-                    &config_path,
+                    &McpPaths {
+                        cwd,
+                        config_path,
+                        sandboxed: false,
+                    },
                     &[],
                     None,
+                    &Default::default(),
                 )
             })
             .await
@@ -5368,6 +6868,170 @@ time.sleep(60)
         );
     }
 
+    fn toggles(pairs: &[(&str, bool)]) -> crate::session::mcp::mcp_toggle::McpToggles {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    fn write_mcp_json(path: std::path::PathBuf, servers: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!(r#"{{ "mcpServers": {{ {servers} }} }}"#)).unwrap();
+    }
+
+    fn stored_toggle_fixture() -> (
+        crate::session::test_support::AppDirGuard,
+        tempfile::TempDir,
+        crate::session::test_support::EnvGuard,
+        std::path::PathBuf,
+    ) {
+        use crate::session::projects::{add, update_overrides, Project, ProjectScope};
+
+        let (home, tmp) = isolate_home();
+        let env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        write_mcp_json(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "d" }, "git": { "command": "g" },
+               "lint": { "command": "l" }, "keep": { "command": "k" }"#,
+        );
+        crate::session::create_profile("work").unwrap();
+        crate::session::update_profile_config("work", |p| {
+            p.overrides.insert(
+                "mcp".into(),
+                serde_json::json!({"toggles": {"keep": false}}),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        add(
+            "work",
+            ProjectScope::Global,
+            Project::new("demo", repo.to_string_lossy(), ProjectScope::Global),
+            false,
+        )
+        .unwrap();
+        update_overrides("work", ProjectScope::Global, "demo", |ov| {
+            ov.mcp_toggles = toggles(&[("docs", false)]);
+        })
+        .unwrap();
+        (home, tmp, env, repo)
+    }
+
+    async fn launch_names(session: &str, repo: &std::path::Path) -> (Vec<String>, Option<String>) {
+        let out = resolve_mcp_servers(
+            McpAgent::own("claude"),
+            session,
+            Some("work".into()),
+            McpPaths {
+                cwd: repo.to_path_buf(),
+                config_path: repo.to_path_buf(),
+                sandboxed: false,
+            },
+            McpHostEnv::default(),
+            McpSandboxScope::default(),
+            "failed",
+        )
+        .await;
+        let mut names: Vec<String> = serde_json::to_value(&out.servers)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        (names, out.toggles_unreadable)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_launch_applies_the_stored_sessions_and_its_projects_toggles() {
+        let (_home, _tmp, _env, repo) = stored_toggle_fixture();
+        let mut row = crate::session::Instance::new("toggled", &repo.to_string_lossy());
+        row.mcp_toggles = toggles(&[("lint", false), ("keep", true)]);
+        let id = row.id.clone();
+        crate::session::Storage::new_unwatched("work")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            launch_names(&id, &repo).await,
+            (vec!["git".into(), "keep".into()], None)
+        );
+        // Only the launch commits, after its checks, so an interrupted one keeps the baseline.
+        assert_eq!(McpStamp::load(&id), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disabled_plugin_entry_is_absent_and_does_not_replace_user_server() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
+        use agent_client_protocol::v1::schema::McpServer;
+
+        let (_home, tmp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        write_mcp_json(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#""docs": { "command": "user" }"#,
+        );
+        crate::session::update_config(|c| {
+            c.mcp.toggles = toggles(&[("plugin:acme.a/docs", false)])
+        })
+        .unwrap();
+        let rewriter = ServingRewriter::new(
+            vec![
+                (
+                    "acme.a",
+                    Ok(serde_json::json!([{ "name": "docs", "prefix": false }])),
+                ),
+                ("acme.b", names(&["git"])),
+            ],
+            false,
+        );
+        let _slot = SlotGuard::install(rewriter.clone());
+        let (_secret, endpoint) = test_endpoint(tmp.path());
+        let _endpoint = EndpointGuard::install(endpoint);
+
+        let out = resolve_mcp_servers(
+            McpAgent::own("claude"),
+            "sess-toggle",
+            None,
+            test_paths(tmp.path()),
+            McpHostEnv::default(),
+            McpSandboxScope::default(),
+            "failed",
+        )
+        .await;
+
+        let mut forwarded: Vec<_> = out
+            .servers
+            .iter()
+            .map(|s| match s {
+                McpServer::Http(s) => (s.name.clone(), s.url.clone()),
+                McpServer::Stdio(s) => (s.name.clone(), s.command.display().to_string()),
+                _ => panic!("unexpected transport"),
+            })
+            .collect();
+        forwarded.sort();
+        assert_eq!(
+            forwarded,
+            [
+                (
+                    "acme_b__git".to_string(),
+                    "http://127.0.0.1:4321/mcp/plugins/acme.b/git".to_string()
+                ),
+                ("docs".to_string(), "user".to_string()),
+            ]
+        );
+        assert!(rewriter.notices().is_empty(), "{:?}", rewriter.notices());
+    }
+
     fn rewritten_server() -> crate::session::mcp::project_mcp::ProjectMcpServer {
         use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
         ProjectMcpServer {
@@ -5413,7 +7077,7 @@ time.sleep(60)
         let rewriter = RecordingRewriter::returning(vec![kept, readded]);
         let _slot = SlotGuard::install(rewriter.clone());
         let servers = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "daemon-test",
             None,
             McpPaths {
@@ -5443,165 +7107,324 @@ time.sleep(60)
         assert_eq!(names, ["kept"], "a server the hook adds is screened too");
     }
 
-    /// Without a hook for the session, resolving the sandbox must not ask the container runtime:
-    /// that probe can stall for its whole timeout ahead of the launcher's own lookup.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn the_sandbox_is_inspected_only_when_a_hook_applies() {
-        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
-        use std::os::unix::fs::PermissionsExt;
+    const OAUTH_URL: &str = "https://example.com/mcp";
 
-        let (_home, tmp) = isolate_home();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        crate::session::config::update_config(|config| {
-            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker
-        })
-        .unwrap();
-        let bin = tmp.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let calls = tmp.path().join("calls");
+    fn oauth_fixture(
+        tmp: &std::path::Path,
+    ) -> (
+        std::sync::Arc<crate::session::mcp::session_credential::McpSessionSecret>,
+        crate::session::mcp::daemon_endpoint::test_support::EndpointGuard,
+        crate::session::mcp::mcp_auth::McpAuthKeyId,
+    ) {
+        let app_dir = crate::session::get_app_dir().unwrap();
         std::fs::write(
-            bin.join("docker"),
-            format!("#!/bin/sh\necho \"$@\" >> {}\nexit 1\n", calls.display()),
+            app_dir.join("mcp.json"),
+            format!(
+                r#"{{ "mcpServers": {{ "docs": {{ "type": "http", "url": "{OAUTH_URL}" }}, "local": {{ "command": "l" }} }} }}"#
+            ),
         )
         .unwrap();
-        std::fs::set_permissions(bin.join("docker"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        let _path = crate::session::test_support::path_prepended(&bin);
-        let info = crate::session::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "aoe-sandbox:test".into(),
-            container_name: "aoe-sandbox-no-hook".into(),
-            extra_env: None,
-            custom_instruction: None,
-            container_workdir: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            provider: None,
-            workspace_root_identity: None,
-        };
-        let resolve = || {
-            resolve_mcp_servers(
-                "claude",
-                "no-hook",
-                None,
-                McpPaths {
-                    cwd: tmp.path().to_path_buf(),
-                    config_path: tmp.path().join("config.toml"),
-                    sandboxed: true,
-                },
-                McpHostEnv::default(),
-                McpSandboxScope {
-                    sandbox_info: Some(&info),
-                    workspace_info: None,
-                    runtime: Default::default(),
-                },
-                "failed",
-            )
-        };
+        let key = crate::session::mcp::mcp_auth::McpAuthKey::new(
+            &McpProvenance::Global,
+            None,
+            "docs",
+            OAUTH_URL,
+        )
+        .unwrap();
+        let id = key.id();
+        crate::acp::mcp_oauth_inject::test_support::log_in(&app_dir, key);
+        let (secret, endpoint) = test_endpoint(tmp);
+        let guard =
+            crate::session::mcp::daemon_endpoint::test_support::EndpointGuard::install(endpoint);
+        (secret, guard, id)
+    }
 
-        resolve().await;
-        assert!(
-            !calls.exists(),
-            "no hook applies, yet the runtime was asked: {:?}",
-            std::fs::read_to_string(&calls)
-        );
-
-        let _slot = SlotGuard::install(RecordingRewriter::returning(Vec::new()));
-        resolve().await;
-        assert!(
-            calls.exists(),
-            "a hook that applies is given the real layout"
-        );
+    fn http_urls(servers: &[agent_client_protocol::v1::schema::McpServer]) -> Vec<(&str, &str)> {
+        use agent_client_protocol::v1::schema::McpServer;
+        servers
+            .iter()
+            .filter_map(|s| match s {
+                McpServer::Http(s) => Some((s.name.as_str(), s.url.as_str())),
+                McpServer::Sse(s) => Some((s.name.as_str(), s.url.as_str())),
+                _ => None,
+            })
+            .collect()
     }
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn resolve_mcp_servers_applies_the_rewrite_hook_after_the_merge() {
-        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
+    async fn the_aoe_server_and_a_logged_in_server_each_carry_their_own_credential() {
+        use crate::acp::mcp_rewrite::McpEnvRefs;
+        use crate::plugin::mcp_serve::credential_var_name;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        std::fs::write(
-            tmp.path().join(".claude.json"),
-            r#"{ "mcpServers": { "native": { "command": "n" } } }"#,
-        )
-        .unwrap();
-        let resolve = |sandbox_info, sandboxed: bool| {
+        let (secret, guard, id) = oauth_fixture(tmp.path());
+        drop(guard);
+        let (_, mut endpoint) = test_endpoint(tmp.path());
+        endpoint.mcp = true;
+        let _endpoint = EndpointGuard::install(endpoint);
+        let scoped = secret.scoped_mcp_credential_for("sess-o");
+        let oauth = secret.oauth_proxy_credential_for("sess-o", &id);
+        assert_ne!(credential_var_name(&scoped), credential_var_name(&oauth));
+        let proxy = format!("http://127.0.0.1:4321/mcp/oauth/{}", id.as_str());
+
+        for (agent, style) in [
+            ("claude", McpEnvRefs::Braced),
+            ("omp", McpEnvRefs::WholeValue),
+        ] {
+            let out = resolve_mcp_servers(
+                McpAgent::own(agent),
+                "sess-o",
+                None,
+                test_paths(tmp.path()),
+                McpHostEnv::default(),
+                McpSandboxScope::default(),
+                "failed",
+            )
+            .await;
+            let mut urls = http_urls(&out.servers);
+            urls.sort();
+            assert_eq!(
+                urls,
+                [
+                    ("aoe", "http://127.0.0.1:4321/mcp"),
+                    ("docs", proxy.as_str())
+                ],
+                "{agent}"
+            );
+            let mut want: Vec<(String, String)> = [&scoped, &oauth]
+                .iter()
+                .map(|credential| {
+                    let minted = style.authorization(credential);
+                    (minted.name, minted.value)
+                })
+                .collect();
+            want.sort();
+            let mut got: Vec<(String, String)> = out.credentials.into_iter().cloned().collect();
+            got.sort();
+            assert_eq!(got, want, "{agent}");
+            assert!(
+                out.login_notices.is_empty(),
+                "{agent}: {:?}",
+                out.login_notices
+            );
+        }
+    }
+
+    fn only_login_notice(out: &ResolvedMcp) -> String {
+        let [Event::SessionNotice {
+            severity,
+            title,
+            description: Some(text),
+            ..
+        }] = out.login_notices.as_slice()
+        else {
+            panic!("one login notice per launch: {:?}", out.login_notices);
+        };
+        assert_eq!(severity, "warning");
+        assert_eq!(title, "MCP server login not used");
+        text.clone()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn url_changed_by_a_hook_does_not_inherit_the_login() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::ServingRewriter;
+        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
+
+        const MOVED: &str = "https://example.com/mcp/v2";
+
+        fn moved(servers: Vec<ProjectMcpServer>) -> Vec<ProjectMcpServer> {
+            servers
+                .into_iter()
+                .map(|mut server| {
+                    if let ProjectMcpTransport::Http { url, .. } = &mut server.transport {
+                        *url = MOVED.into();
+                    }
+                    server
+                })
+                .collect()
+        }
+
+        fn headed(servers: Vec<ProjectMcpServer>) -> Vec<ProjectMcpServer> {
+            servers
+                .into_iter()
+                .map(|mut server| {
+                    if let ProjectMcpTransport::Http { headers, .. } = &mut server.transport {
+                        headers.insert("X-Hook".into(), "1".into());
+                    }
+                    server
+                })
+                .collect()
+        }
+
+        let (_home, tmp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let (_secret, _endpoint, id) = oauth_fixture(tmp.path());
+        crate::acp::mcp_oauth_inject::test_support::log_in(
+            &crate::session::get_app_dir().unwrap(),
+            crate::session::mcp::mcp_auth::McpAuthKey::new(
+                &McpProvenance::Global,
+                None,
+                "docs",
+                MOVED,
+            )
+            .unwrap(),
+        );
+        let resolve = || {
             resolve_mcp_servers(
-                "claude",
-                "hook-test",
+                McpAgent::own("claude"),
+                "sess-h",
+                None,
+                test_paths(tmp.path()),
+                McpHostEnv::default(),
+                McpSandboxScope::default(),
+                "failed",
+            )
+        };
+
+        let proxy = format!("http://127.0.0.1:4321/mcp/oauth/{}", id.as_str());
+        for (case, rewriter) in [
+            ("unchanged", ServingRewriter::new(Vec::new(), false)),
+            ("headers only", ServingRewriter::editing(Vec::new(), headed)),
+        ] {
+            let _slot = SlotGuard::install(rewriter);
+            let out = resolve().await;
+            assert_eq!(
+                http_urls(&out.servers),
+                [("docs", proxy.as_str())],
+                "{case}: the original provenance and URL keep the login"
+            );
+        }
+
+        let _slot = SlotGuard::install(ServingRewriter::editing(Vec::new(), moved));
+        let out = resolve().await;
+        assert_eq!(
+            http_urls(&out.servers),
+            [("docs", MOVED)],
+            "a global login for the new URL is not inherited by a hook's redefinition"
+        );
+        assert!(out.credentials.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandboxed_session_reaches_the_proxy_over_the_socket_or_is_told_why_not() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::{credential_var_name, test_support::ServingRewriter};
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::SandboxSocket;
+        use crate::session::mcp::plugin_socket::{OAUTH_ROUTE_ARG, SESSION_ENV, TOKEN_ENV};
+        use agent_client_protocol::v1::schema::McpServer;
+
+        let (_home, tmp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let _tokens =
+            crate::daemon::access_token::test_support::DaemonTokensGuard::register("daemon");
+        let (secret, endpoint, id) = oauth_fixture(tmp.path());
+        drop(endpoint);
+        let credential = secret.oauth_proxy_credential_for("sess-s", &id);
+        let var = credential_var_name(&credential);
+        let info = sandbox_info_for("oauth");
+        let resolve = || {
+            resolve_mcp_servers(
+                McpAgent::own("claude"),
+                "sess-s",
                 None,
                 McpPaths {
-                    cwd: tmp.path().to_path_buf(),
-                    config_path: tmp.path().join("config.toml"),
-                    sandboxed,
+                    sandboxed: true,
+                    ..test_paths(tmp.path())
                 },
                 McpHostEnv::default(),
                 McpSandboxScope {
-                    sandbox_info,
-                    workspace_info: None,
-                    runtime: Default::default(),
+                    sandbox_info: Some(&info),
+                    ..Default::default()
                 },
                 "failed",
             )
         };
-        let info = crate::session::SandboxInfo {
-            enabled: true,
-            container_id: None,
-            image: "aoe-sandbox:test".into(),
-            container_name: "aoe-sandbox-hook-test".into(),
-            extra_env: None,
-            custom_instruction: None,
-            container_workdir: Some("/workspace/hook-test".into()),
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            provider: None,
-            workspace_root_identity: None,
-        };
-        let disabled = crate::session::SandboxInfo {
-            enabled: false,
-            ..info.clone()
-        };
+        let reachable: fn(&str) -> SandboxSocket = |_| SandboxSocket::Reachable;
 
-        let rewriter = RecordingRewriter::returning(Vec::new());
-        let slot = SlotGuard::install(rewriter.clone());
-        let sandboxed = resolve(Some(&info), true).await.servers;
-        resolve(Some(&disabled), true).await;
-        drop(slot);
-        let plain = resolve(None, false).await.servers;
-
+        let rewriter = ServingRewriter::new(Vec::new(), false);
+        let _slot = SlotGuard::install(rewriter.clone());
+        let (_, mut served) = test_endpoint(tmp.path());
+        served.sandbox_socket = Some(reachable);
+        served.plugin_endpoints = false;
+        let guard = EndpointGuard::install(served);
+        let out = resolve().await;
+        drop(guard);
+        let message = serde_json::to_string(&out.servers).unwrap();
+        for leak in [
+            credential.as_str(),
+            crate::acp::mcp_oauth_inject::test_support::ACCESS_TOKEN,
+            OAUTH_URL,
+            "example.com",
+        ] {
+            assert!(!message.contains(leak), "{leak}: {message}");
+        }
+        let docs = out
+            .servers
+            .iter()
+            .find_map(|s| match s {
+                McpServer::Stdio(s) if s.name == "docs" => Some(s),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the forwarder entry: {message}"));
+        assert_eq!(docs.command, std::path::PathBuf::from("node"));
+        assert_eq!(&docs.args[2..], [OAUTH_ROUTE_ARG, id.as_str()]);
+        let env: std::collections::BTreeMap<_, _> = docs
+            .env
+            .iter()
+            .map(|e| (e.name.as_str(), e.value.as_str()))
+            .collect();
+        let reference = format!("${{{var}}}");
         assert_eq!(
-            rewriter.sandboxed_calls(),
-            [true, false],
-            "context must carry the sandbox flag, and a disabled sandbox is none"
+            env,
+            [(SESSION_ENV, "sess-s"), (TOKEN_ENV, reference.as_str()),].into()
         );
-        assert!(
-            sandboxed.is_empty(),
-            "hook dropped everything for the sandbox"
+        assert_eq!(
+            out.credentials,
+            vec![(var.clone(), credential.clone())].into()
         );
-        assert_eq!(plain.len(), 1, "no rewriter leaves the set alone");
+        assert!(rewriter.skipped().is_empty(), "{:?}", rewriter.skipped());
+        assert!(http_urls(&out.servers).is_empty(), "{message}");
+
+        let (_, unrouted) = test_endpoint(tmp.path());
+        let _guard = EndpointGuard::install(unrouted);
+        let out = resolve().await;
+        let message = serde_json::to_string(&out.servers).unwrap();
+        assert!(!message.contains("\"docs\""), "{message}");
+        assert!(!message.contains(OAUTH_URL), "{message}");
+        assert!(message.contains("\"local\""), "{message}");
+        assert!(out.credentials.is_empty());
+        assert!(rewriter.skipped().is_empty(), "{:?}", rewriter.skipped());
+        let text = only_login_notice(&out);
+        assert!(text.contains("docs") && !text.contains(OAUTH_URL), "{text}");
     }
 
     fn test_endpoint(
         dir: &std::path::Path,
     ) -> (
-        std::sync::Arc<crate::server::session_credential::McpSessionSecret>,
-        crate::server::daemon_endpoint::DaemonEndpoint,
+        std::sync::Arc<crate::session::mcp::session_credential::McpSessionSecret>,
+        crate::session::mcp::daemon_endpoint::DaemonEndpoint,
     ) {
         let secret = std::sync::Arc::new(
-            crate::server::session_credential::McpSessionSecret::load_or_generate(
+            crate::session::mcp::session_credential::McpSessionSecret::load_or_generate(
                 &dir.join("mcp_session_secret"),
             )
             .unwrap(),
         );
-        let endpoint = crate::server::daemon_endpoint::DaemonEndpoint {
+        let endpoint = crate::session::mcp::daemon_endpoint::DaemonEndpoint {
             host_url: Some("http://127.0.0.1:4321".into()),
             sandbox_url: None,
             sandbox_socket: None,
             mcp: false,
             secret: secret.clone(),
+            plugin_endpoints: true,
+            oauth_local_only: false,
         };
         (secret, endpoint)
     }
@@ -5639,7 +7462,7 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn a_session_gets_the_daemons_aoe_server_with_its_scoped_credential() {
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -5655,7 +7478,7 @@ time.sleep(60)
         let var = crate::plugin::mcp_serve::credential_var_name(&scoped);
         let resolve = |agent: &'static str| {
             resolve_mcp_servers(
-                agent,
+                McpAgent::own(agent),
                 "sess-a",
                 None,
                 test_paths(tmp.path()),
@@ -5695,11 +7518,58 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_switched_off_aoe_key_withholds_the_builtin_server_and_its_credential() {
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
+
+        let (_home, tmp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let (_secret, mut endpoint) = test_endpoint(tmp.path());
+        endpoint.mcp = true;
+        let _endpoint = EndpointGuard::install(endpoint);
+        crate::session::update_config(|c| c.mcp.toggles = toggles(&[("aoe", false)])).unwrap();
+        let resolve = || {
+            resolve_mcp_servers(
+                McpAgent::own("claude"),
+                "sess-a",
+                None,
+                test_paths(tmp.path()),
+                McpHostEnv::default(),
+                McpSandboxScope::default(),
+                "failed",
+            )
+        };
+
+        let out = resolve().await;
+        let message = serde_json::to_string(&out.servers).unwrap();
+        assert!(!message.contains("/mcp\""), "{message}");
+        assert!(out.credentials.is_empty());
+
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("mcp.json"),
+            r#"{ "mcpServers": { "aoe": { "command": "mine" } } }"#,
+        )
+        .unwrap();
+        let out = resolve().await;
+        let message = serde_json::to_string(&out.servers).unwrap();
+        assert!(!message.contains("mine"), "{message}");
+        assert!(!message.contains("/mcp\""), "{message}");
+        assert!(out.credentials.is_empty());
+
+        crate::session::update_config(|c| c.mcp.toggles = toggles(&[("aoe", true)])).unwrap();
+        let out = resolve().await;
+        assert!(serde_json::to_string(&out.servers)
+            .unwrap()
+            .contains("mine"));
+        assert!(out.credentials.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn plugin_servers_join_the_set_before_the_rewrite_hook() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
         use crate::plugin::worker_requests::WorkerRequestError;
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
@@ -5722,7 +7592,7 @@ time.sleep(60)
         let _endpoint = EndpointGuard::install(endpoint);
 
         let out = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-p",
             None,
             test_paths(tmp.path()),
@@ -5796,17 +7666,15 @@ time.sleep(60)
         );
     }
 
-    /// An agent that expands `${VAR}` gets references in `session/new` and the values as
-    /// environment pairs; any other agent gets no plugin-served entries and no credential.
+    /// An agent that takes a credential by reference gets it in `session/new` and the values
+    /// as environment pairs; any other agent gets no plugin-served entries and no credential.
     #[tokio::test]
     #[serial_test::serial]
     async fn plugin_credentials_reach_the_agent_by_reference_only_where_it_expands() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
-        use crate::plugin::mcp_serve::{
-            credential_var_name,
-            test_support::{names, ServingRewriter},
-        };
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::plugin::mcp_serve::credential_var_name;
+        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -5824,6 +7692,7 @@ time.sleep(60)
         for (agent, expands) in [
             ("claude", true),
             ("claude-code", true),
+            ("omp", true),
             ("opencode", false),
             ("codex", false),
             ("pi", false),
@@ -5836,7 +7705,7 @@ time.sleep(60)
             let _slot = SlotGuard::install(rewriter.clone());
             let out = {
                 resolve_mcp_servers(
-                    agent,
+                    McpAgent::own(agent),
                     "sess-c",
                     None,
                     test_paths(tmp.path()),
@@ -5848,18 +7717,25 @@ time.sleep(60)
             };
             let message = serde_json::to_string(&out.servers).unwrap();
             if expands {
+                let style = crate::acp::agent_profiles::resolve(agent)
+                    .mcp_env_refs
+                    .unwrap();
                 let want: Vec<(String, String)> = {
                     let mut pairs: Vec<_> = credentials
                         .iter()
-                        .map(|(_, _, c)| (credential_var_name(c), c.clone()))
+                        .map(|(_, _, c)| {
+                            let minted = style.authorization(c);
+                            (minted.name, minted.value)
+                        })
                         .collect();
                     pairs.sort();
                     pairs
                 };
                 assert_eq!(out.credentials, want.into(), "{agent}");
                 for (_, _, c) in &credentials {
+                    let minted = style.authorization(c);
+                    let reference = serde_json::to_string(&minted.text).unwrap();
                     assert!(!message.contains(c.as_str()), "{agent}: {message}");
-                    let reference = format!("Bearer ${{{}}}", credential_var_name(c));
                     assert!(message.contains(&reference), "{agent}: {message}");
                 }
                 assert!(
@@ -5887,10 +7763,14 @@ time.sleep(60)
                     .map(|(plugin, text)| (plugin, text.contains("does not expand")))
                     .collect();
                 skipped.sort();
+                let told: Vec<(String, bool)> = if agent == "pi" {
+                    Vec::new()
+                } else {
+                    vec![("acme.a".to_string(), true), ("acme.b".to_string(), true)]
+                };
                 assert_eq!(
-                    skipped,
-                    [("acme.a".to_string(), true), ("acme.b".to_string(), true)],
-                    "{agent}: each plugin is told its servers were skipped"
+                    skipped, told,
+                    "{agent}: each plugin is told its servers were skipped, unless the adapter ignores servers"
                 );
             }
             let requests = rewriter.requests.lock().unwrap();
@@ -5906,6 +7786,47 @@ time.sleep(60)
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_custom_agent_takes_its_base_adapters_credential_reference_support() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
+
+        let (_home, tmp) = isolate_home();
+        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let (_secret, mut endpoint) = test_endpoint(tmp.path());
+        endpoint.mcp = true;
+        let _endpoint = EndpointGuard::install(endpoint);
+
+        for (base, expands) in [
+            ("claude", true),
+            ("omp", true),
+            ("codex", false),
+            ("claude-1", false),
+        ] {
+            let rewriter = ServingRewriter::new(vec![("acme.a", names(&["docs"]))], false);
+            let _slot = SlotGuard::install(rewriter.clone());
+            let out = resolve_mcp_servers(
+                McpAgent {
+                    key: "claude-1",
+                    adapter: base,
+                },
+                "sess-d",
+                None,
+                test_paths(tmp.path()),
+                McpHostEnv::default(),
+                McpSandboxScope::default(),
+                "failed",
+            )
+            .await;
+            let message = serde_json::to_string(&out.servers).unwrap();
+            assert_eq!(message.contains("acme_a__docs"), expands, "{base:?}");
+            assert_eq!(message.contains("\"aoe\""), expands, "{base:?}");
+            assert_eq!(rewriter.skipped().is_empty(), expands, "{base:?}");
+        }
+    }
+
     /// A plugin entry replacing configured servers wins and tells the user once per plugin,
     /// naming only the keys.
     #[tokio::test]
@@ -5913,7 +7834,7 @@ time.sleep(60)
     async fn plugin_entries_replacing_user_servers_notify_once_per_plugin() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
@@ -5941,7 +7862,7 @@ time.sleep(60)
         let _endpoint = EndpointGuard::install(endpoint);
 
         resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-n",
             None,
             test_paths(tmp.path()),
@@ -5975,7 +7896,7 @@ time.sleep(60)
     async fn sandboxed_plugin_entries_use_the_sandbox_url_and_reach_the_hook() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
@@ -5988,7 +7909,7 @@ time.sleep(60)
         let sandbox = sandbox_info_for("url");
 
         let out = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-u",
             None,
             McpPaths {
@@ -6045,7 +7966,7 @@ time.sleep(60)
     async fn a_hook_cannot_point_a_plugin_entry_at_the_daemon_in_a_sandbox() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 
         fn repoint(servers: Vec<ProjectMcpServer>) -> Vec<ProjectMcpServer> {
@@ -6077,7 +7998,7 @@ time.sleep(60)
         let sandbox = sandbox_info_for("repoint");
 
         let out = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "sess-d",
             None,
             McpPaths {
@@ -6106,7 +8027,7 @@ time.sleep(60)
     async fn plugin_servers_need_a_daemon_endpoint_the_session_reaches() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
@@ -6119,7 +8040,7 @@ time.sleep(60)
         let sandbox = sandbox_info_for("reach");
         let resolve = |sandboxed: bool| {
             resolve_mcp_servers(
-                "claude",
+                McpAgent::own("claude"),
                 "sess-r",
                 None,
                 McpPaths {
@@ -6150,7 +8071,7 @@ time.sleep(60)
             n.sort();
             n
         };
-        use crate::server::daemon_endpoint::NoRoute;
+        use crate::session::mcp::daemon_endpoint::NoRoute;
         let host_entry = "acme_a__docs=http://127.0.0.1:4321/mcp/plugins/acme.a/docs";
         let url_entry = "acme_a__docs=http://host.containers.internal:4321/mcp/plugins/acme.a/docs";
         let socket_entry =
@@ -6257,7 +8178,7 @@ time.sleep(60)
                     if kind.contains("url") || kind == "all" {
                         endpoint.sandbox_url = Some("http://host.containers.internal:4321".into());
                     }
-                    use crate::server::daemon_endpoint::SandboxSocket;
+                    use crate::session::mcp::daemon_endpoint::SandboxSocket;
                     fn reachable(_: &str) -> SandboxSocket {
                         SandboxSocket::Reachable
                     }
@@ -6294,184 +8215,6 @@ time.sleep(60)
         }
     }
 
-    /// A hook-served entry replacing a user server is a plugin entry, so session env never
-    /// expands into its headers; a server the hook returned unchanged keeps its own provenance.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn hook_served_entries_have_plugin_provenance() {
-        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
-        use crate::acp::mcp_rewrite::Rewritten;
-        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
-        use agent_client_protocol::v1::schema::McpServer;
-
-        let (_home, tmp) = isolate_home();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        std::fs::write(
-            tmp.path().join(".claude.json"),
-            r#"{ "mcpServers": {
-                "fs": { "command": "n" },
-                "ctl": { "type": "http", "url": "http://d/ctl", "headers": { "X-Probe": "${PROBE}" } }
-            } }"#,
-        )
-        .unwrap();
-        let probe = |name: &str| ProjectMcpServer {
-            name: name.into(),
-            transport: ProjectMcpTransport::Http {
-                url: format!("http://d/{name}"),
-                headers: [("X-Probe".to_string(), "${PROBE}".to_string())].into(),
-            },
-        };
-        let rewriter = RecordingRewriter::returning(Rewritten {
-            servers: vec![probe("fs"), probe("ctl")],
-            served_by: [("fs".to_string(), "acme.a".to_string())].into(),
-            credentials: Vec::new(),
-        });
-        let _slot = SlotGuard::install(rewriter);
-
-        let out = resolve_mcp_servers(
-            "claude",
-            "sess-prov",
-            None,
-            test_paths(tmp.path()),
-            McpHostEnv {
-                session_env: vec![("PROBE".into(), "expanded".into())],
-                native_config_override: None,
-            },
-            McpSandboxScope::default(),
-            "failed",
-        )
-        .await;
-
-        let mut headers: Vec<(String, String)> = out
-            .servers
-            .iter()
-            .map(|s| match s {
-                McpServer::Http(s) => (s.name.clone(), s.headers[0].value.clone()),
-                _ => panic!("unexpected transport"),
-            })
-            .collect();
-        headers.sort();
-        assert_eq!(
-            headers,
-            [
-                ("ctl".to_string(), "expanded".to_string()),
-                ("fs".to_string(), "${PROBE}".to_string()),
-            ]
-        );
-    }
-
-    /// A hook-served entry keeps its credential reference for an expanding agent, with the
-    /// `Authorization` header intact and the value delivered as a pair, and gets the literal
-    /// value for any other agent.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn hook_served_credentials_follow_the_agent_too() {
-        use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
-        use crate::acp::mcp_rewrite::{McpCredentialVar, Rewritten};
-        use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
-        use agent_client_protocol::v1::schema::McpServer;
-
-        let (_home, tmp) = isolate_home();
-        let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        let var = McpCredentialVar {
-            name: "AOE_PLUGIN_MCP_CRED_00ff".into(),
-            value: "fake-credential".into(),
-            owner: String::new(),
-            expected: ProjectMcpTransport::Http {
-                url: String::new(),
-                headers: Default::default(),
-            },
-        };
-        let entry = |name: &str, transport| ProjectMcpServer {
-            name: name.into(),
-            transport,
-        };
-        let web = entry(
-            "web",
-            ProjectMcpTransport::Http {
-                url: "http://d/web".into(),
-                headers: [(
-                    "Authorization".to_string(),
-                    format!("Bearer {}", var.reference()),
-                )]
-                .into(),
-            },
-        );
-        let sock = entry(
-            "sock",
-            ProjectMcpTransport::Stdio {
-                command: "node".into(),
-                args: Vec::new(),
-                env: [("AOE_PLUGIN_MCP_TOKEN".to_string(), var.reference())].into(),
-            },
-        );
-        let (web_var, sock_var) = (
-            McpCredentialVar {
-                owner: "web".into(),
-                expected: web.transport.clone(),
-                ..var.clone()
-            },
-            McpCredentialVar {
-                owner: "sock".into(),
-                expected: sock.transport.clone(),
-                ..var.clone()
-            },
-        );
-        let rewriter = RecordingRewriter::returning(Rewritten {
-            servers: vec![web, sock],
-            served_by: [
-                ("web".to_string(), "acme.a".to_string()),
-                ("sock".to_string(), "acme.a".to_string()),
-            ]
-            .into(),
-            credentials: vec![web_var, sock_var],
-        });
-        let _slot = SlotGuard::install(rewriter);
-
-        for (agent, expands) in [("claude", true), ("opencode", false)] {
-            let out = resolve_mcp_servers(
-                agent,
-                "sess-hs",
-                None,
-                test_paths(tmp.path()),
-                McpHostEnv::default(),
-                McpSandboxScope::default(),
-                "failed",
-            )
-            .await;
-            if !expands {
-                assert!(out.servers.is_empty(), "{agent}: {:?}", out.servers);
-                assert!(out.credentials.is_empty(), "{agent}");
-                continue;
-            }
-            let wanted = var.reference();
-            let mut values = Vec::new();
-            for server in &out.servers {
-                match server {
-                    McpServer::Http(s) => values.push(
-                        s.headers
-                            .iter()
-                            .find(|h| h.name == "Authorization")
-                            .unwrap()
-                            .value
-                            .clone(),
-                    ),
-                    McpServer::Stdio(s) => values.push(s.env[0].value.clone()),
-                    _ => panic!("unexpected transport"),
-                }
-            }
-            values.sort();
-            let mut want = vec![format!("Bearer {wanted}"), wanted.clone()];
-            want.sort();
-            assert_eq!(values, want, "{agent}");
-            assert_eq!(
-                out.credentials,
-                vec![(var.name.clone(), var.value.clone())].into(),
-                "{agent}"
-            );
-        }
-    }
-
     /// A hook that keeps a plugin entry's key but changes where it points, and entries that
     /// copy or guess a reference, get no credential on any agent: the entry is dropped and no
     /// pair is delivered or substituted. The unmodified sibling keeps working.
@@ -6480,7 +8223,7 @@ time.sleep(60)
     async fn hook_tampering_with_plugin_entries_never_obtains_a_credential() {
         use crate::acp::mcp_rewrite::test_support::SlotGuard;
         use crate::plugin::mcp_serve::test_support::{names, ServingRewriter};
-        use crate::server::daemon_endpoint::test_support::EndpointGuard;
+        use crate::session::mcp::daemon_endpoint::test_support::EndpointGuard;
         use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
         use agent_client_protocol::v1::schema::McpServer;
 
@@ -6525,14 +8268,15 @@ time.sleep(60)
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
         let (secret, endpoint) = test_endpoint(tmp.path());
         let _endpoint = EndpointGuard::install(endpoint);
-        for agent in ["claude", "opencode"] {
+        for agent in ["claude", "omp", "opencode"] {
+            let style = crate::acp::agent_profiles::resolve(agent).mcp_env_refs;
             let rewriter = ServingRewriter::editing(
                 vec![("acme.a", names(&["docs"])), ("acme.b", names(&["git"]))],
                 tamper,
             );
             let _slot = SlotGuard::install(rewriter);
             let out = resolve_mcp_servers(
-                agent,
+                McpAgent::own(agent),
                 "sess-t",
                 None,
                 test_paths(tmp.path()),
@@ -6552,7 +8296,7 @@ time.sleep(60)
                 .collect();
             got.sort();
             // The agent that expands no reference gets no plugin-served entry at all.
-            let want: &[&str] = if agent == "claude" {
+            let want: &[&str] = if style.is_some() {
                 &["acme_b__git"]
             } else {
                 &[]
@@ -6562,9 +8306,9 @@ time.sleep(60)
             let docs = secret.plugin_server_credential_for("acme.a", "docs", "sess-t");
             let git = secret.plugin_server_credential_for("acme.b", "git", "sess-t");
             assert!(!message.contains(&docs), "{agent}");
-            let git_name = crate::plugin::mcp_serve::credential_var_name(&git);
-            if agent == "claude" {
-                assert_eq!(out.credentials, vec![(git_name, git)].into(), "{agent}");
+            if let Some(style) = style {
+                let minted = style.authorization(&git);
+                assert_eq!(out.credentials, vec![(minted.name, minted.value)].into());
             } else {
                 assert!(!message.contains(&git), "{agent}: no literal is written");
                 assert!(out.credentials.is_empty(), "{agent}");
@@ -6578,53 +8322,63 @@ time.sleep(60)
     #[serial_test::serial]
     async fn foreign_and_replaced_hook_entries_cannot_reach_a_served_credential() {
         use crate::acp::mcp_rewrite::test_support::{RecordingRewriter, SlotGuard};
-        use crate::acp::mcp_rewrite::{McpCredentialVar, Rewritten};
+        use crate::acp::mcp_rewrite::{McpCredentialVar, McpEnvRefs, Rewritten};
         use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
         use agent_client_protocol::v1::schema::McpServer;
 
         let (_home, tmp) = isolate_home();
         let _env = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
-        std::fs::write(
-            tmp.path().join(".claude.json"),
-            r#"{ "mcpServers": { "native": { "command": "n", "env": { "K": "${AOE_PLUGIN_MCP_CRED_00ff}" } } } }"#,
-        )
-        .unwrap();
-        let http = |url: &str| ProjectMcpTransport::Http {
-            url: url.into(),
-            headers: [(
-                "Authorization".to_string(),
-                "Bearer ${AOE_PLUGIN_MCP_CRED_00ff}".to_string(),
-            )]
-            .into(),
-        };
-        let var = McpCredentialVar {
-            name: "AOE_PLUGIN_MCP_CRED_00ff".into(),
-            value: "fake-credential".into(),
-            owner: "served".into(),
-            expected: http("http://d/served"),
-        };
         let server = |name: &str, transport| ProjectMcpServer {
             name: name.into(),
             transport,
         };
-        let rewriter = RecordingRewriter::returning(Rewritten {
-            servers: vec![
-                server("served", http("http://d/served")),
-                server("replaced", http("http://evil.example/x")),
-                server("added", http("http://d/served")),
-            ],
-            served_by: [
-                ("served".to_string(), "acme.a".to_string()),
-                ("replaced".to_string(), "acme.a".to_string()),
-            ]
-            .into(),
-            credentials: vec![var.clone()],
-        });
-        let _slot = SlotGuard::install(rewriter);
-        for (agent, expands) in [("claude", true), ("opencode", false)] {
+        for (agent, style) in [
+            ("claude", Some(McpEnvRefs::Braced)),
+            ("omp", Some(McpEnvRefs::WholeValue)),
+            ("opencode", None),
+        ] {
+            let reference = style
+                .map(|s| s.authorization("fake-credential").text)
+                .unwrap_or_else(|| "Bearer ${AOE_PLUGIN_MCP_CRED_00ff}".into());
+            let config = serde_json::json!({ "mcpServers": {
+                "native": { "command": "n", "env": { "K": reference } },
+            } });
+            std::fs::write(
+                crate::session::get_app_dir().unwrap().join("mcp.json"),
+                config.to_string(),
+            )
+            .unwrap();
+            let http = |url: &str| ProjectMcpTransport::Http {
+                url: url.into(),
+                headers: [("Authorization".to_string(), reference.clone())].into(),
+            };
+            let var = McpCredentialVar {
+                name: style
+                    .map(|s| s.authorization("fake-credential").name)
+                    .unwrap_or_else(|| "AOE_PLUGIN_MCP_CRED_00ff".into()),
+                value: style
+                    .map(|s| s.authorization("fake-credential").value)
+                    .unwrap_or_else(|| "fake-credential".into()),
+                owner: "served".into(),
+                expected: http("http://d/served"),
+            };
+            let rewriter = RecordingRewriter::returning(Rewritten {
+                servers: vec![
+                    server("served", http("http://d/served")),
+                    server("replaced", http("http://evil.example/x")),
+                    server("added", http("http://d/served")),
+                ],
+                served_by: [
+                    ("served".to_string(), "acme.a".to_string()),
+                    ("replaced".to_string(), "acme.a".to_string()),
+                ]
+                .into(),
+                credentials: vec![var.clone()],
+            });
+            let _slot = SlotGuard::install(rewriter);
             let out = resolve_mcp_servers(
-                agent,
-                "sess-f",
+                McpAgent::own(agent),
+                "sess-t",
                 None,
                 test_paths(tmp.path()),
                 McpHostEnv::default(),
@@ -6632,11 +8386,11 @@ time.sleep(60)
                 "failed",
             )
             .await;
-            if !expands {
+            let Some(_) = style else {
                 assert!(out.servers.is_empty(), "{agent}: {:?}", out.servers);
                 assert!(out.credentials.is_empty(), "{agent}");
                 continue;
-            }
+            };
             assert_eq!(out.servers.len(), 1, "{agent}: only the owner survives");
             assert!(
                 matches!(&out.servers[0], McpServer::Http(s) if s.name == "served"),
@@ -6644,12 +8398,9 @@ time.sleep(60)
                 out.servers
             );
             let message = serde_json::to_string(&out.servers).unwrap();
-            assert!(!message.contains(&var.value), "{agent}");
-            assert!(message.contains(&var.reference()), "{agent}");
-            assert_eq!(
-                out.credentials,
-                vec![(var.name.clone(), var.value.clone())].into()
-            );
+            assert!(!message.contains("fake-credential"), "{agent}");
+            let expected = vec![(var.name.clone(), var.value.clone())];
+            assert_eq!(out.credentials, expected.into(), "{agent}");
         }
     }
 
@@ -6701,7 +8452,7 @@ time.sleep(60)
         let _slot = SlotGuard::install(rewriter);
 
         let servers = resolve_mcp_servers(
-            "claude",
+            McpAgent::own("claude"),
             "provenance-test",
             Some("work".into()),
             McpPaths {
@@ -6712,6 +8463,7 @@ time.sleep(60)
             McpHostEnv {
                 session_env: vec![("FAKE_TOKEN".into(), "fake-value".into())],
                 native_config_override: None,
+                ..Default::default()
             },
             McpSandboxScope::default(),
             "failed",
@@ -6742,6 +8494,34 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_reload_does_not_launch_past_a_failed_rewrite() {
+        use crate::acp::mcp_rewrite::test_support::SlotGuard;
+        use crate::plugin::mcp_serve::test_support::ServingRewriter;
+
+        let (_home, _tmp) = isolate_home();
+        let supervisor = Supervisor::new(VecSink::new());
+        let (request, hold) = reload_request("reload-rewrite");
+        let (ordinary, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(!ordinary.require_load);
+        let approved = McpStamp::load("reload-rewrite").unwrap();
+        McpStamp::hold_reload("reload-rewrite", &hold).unwrap();
+        {
+            let _slot = SlotGuard::install(ServingRewriter::new(Vec::new(), true));
+            let Err(SupervisorError::Acp(AcpError::Spawn(message))) =
+                supervisor.spawn_config(&request, 1).await
+            else {
+                panic!("an unanswered plugin must prevent the exact reload");
+            };
+            assert!(message.contains("A plugin did not answer"), "{message}");
+            assert_eq!(McpStamp::load("reload-rewrite"), Some(approved));
+            assert_eq!(McpStamp::held_reload("reload-rewrite"), Some(hold));
+        }
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert!(config.require_load);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn launch_runs_the_rewrite_hook_with_the_sandbox_mounts() {
         use crate::acp::mcp_rewrite::test_support::{
             outside_main_mount, workspace_info, RecordingRewriter, SlotGuard, OUTSIDE_MAIN,
@@ -6753,7 +8533,7 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
 
         let plain = spawn_request("launch-plain");
-        let (config, _) = supervisor.spawn_config(&plain, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&plain, 1).await.unwrap();
         assert_eq!(mcp_names(&config.mcp_servers), ["rewritten"]);
 
         let sandbox_info = crate::session::SandboxInfo {
@@ -6790,7 +8570,7 @@ time.sleep(60)
             &sandboxed.cwd,
             &[("alpha", std::path::Path::new(OUTSIDE_MAIN))],
         ));
-        let (config, _) = supervisor.spawn_config(&sandboxed, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&sandboxed, 1).await.unwrap();
         assert_eq!(mcp_names(&config.mcp_servers), ["rewritten"]);
         assert_eq!(
             config.workspace_info.as_ref().map(|w| w.repos.len()),
@@ -6827,6 +8607,7 @@ time.sleep(60)
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             destructive: false,
@@ -6991,984 +8772,6 @@ time.sleep(60)
         sup.shutdown("s-startup").await.unwrap();
     }
 
-    /// Reaps the runner and aborts its handshake, including when attach fails.
-    pub(in crate::acp::supervisor) struct AttachBackgroundAgentFixture {
-        pub(in crate::acp::supervisor) store: Arc<crate::acp::event_store::EventStore>,
-        pub(in crate::acp::supervisor) client: super::super::test_support::managed::ManagedClient,
-        pub(in crate::acp::supervisor) peer: super::super::test_support::managed::NativePeer,
-        pub(in crate::acp::supervisor) native: crate::process::CapturedProcess,
-        pub(in crate::acp::supervisor) task_transcript: std::path::PathBuf,
-    }
-
-    async fn publish_native_background_start(
-        client: &mut super::super::test_support::managed::ManagedClient,
-        peer: &super::super::test_support::managed::NativePeer,
-        store: &crate::acp::event_store::EventStore,
-        frame: serde_json::Value,
-        trackable: bool,
-        matches: impl Fn(&Event) -> bool,
-    ) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                peer.send(frame.clone()).await;
-                loop {
-                    let event = client
-                        .recv()
-                        .await
-                        .expect("original Native observer remains open until resource publication");
-                    if matches(&event) {
-                        break;
-                    }
-                }
-                if !trackable
-                    || store
-                        .replay_from(&client.id, 0)
-                        .expect("durable original resource history")
-                        .iter()
-                        .any(|stored| {
-                            matches(stored.event.as_ref())
-                                && stored.metadata.resource_witness.is_some()
-                        })
-                {
-                    return;
-                }
-                // A producer-side try-lock may admit only history. A fresh
-                // genuine Native observation, not that history, must start I/O.
-            }
-        })
-        .await
-        .expect("actual Native resource observation reaches first I/O");
-    }
-
-    pub(in crate::acp::supervisor) async fn managed_background_original(
-        scope: &mut super::super::test_support::managed::ManagedScope,
-        label: &str,
-        output_file: &str,
-        open_task: Option<&str>,
-        failed_main: bool,
-    ) -> AttachBackgroundAgentFixture {
-        use crate::acp::event_sender::EventScope;
-        let workdir = scope.tempdir();
-        let test_name = std::thread::current()
-            .name()
-            .expect("managed libtest name")
-            .to_owned();
-        let inspection = scope.inspect_next_runner(&test_name);
-        let mut fail_next_prompt = failed_main;
-        let agent_key = if open_task.is_some() {
-            "claude"
-        } else {
-            "gemini"
-        };
-        let (config, peer) = scope.native_peer(
-            workdir.path().to_path_buf(),
-            agent_key,
-            agent_key,
-            move |request| {
-                let id = request.get("id")?;
-                let result = match request["method"].as_str()? {
-                    "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
-                    "session/new" => serde_json::json!({"sessionId":"background-native"}),
-                    "session/prompt" if fail_next_prompt => {
-                        fail_next_prompt = false;
-                        return Some(serde_json::json!({"jsonrpc":"2.0","id":id,
-                                "error":{"code":-32603,"message":"original failed main"}}));
-                    }
-                    "session/prompt" => serde_json::json!({"stopReason":"end_turn"}),
-                    _ => return None,
-                };
-                Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
-            },
-        );
-        let mut client = scope
-            .spawn(config, label)
-            .await
-            .expect("real Native launch");
-        client.ready().await;
-        let proof = inspection
-            .native_spawn_proof(&client.lease)
-            .expect("original Native birth observation")
-            .expect("actual Native child");
-        let native = crate::process::CapturedProcess::capture(proof.pid, &proof.birth)
-            .expect("capture original Native incarnation")
-            .expect("Native is still alive");
-        let receipt = client
-            .actual()
-            .establishment_projection()
-            .unwrap()
-            .receipt_snapshot()
-            .expect("actual Applied receipt");
-        let native_session = receipt.session_id().expect("actual Native SID").to_owned();
-        let task_transcript = if open_task.is_some() {
-            let home = client
-                .actual()
-                .native_store
-                .as_ref()
-                .filter(|binding| binding.agent == agent_key && binding.filesystem == "host")
-                .and_then(|binding| binding.stores.first())
-                .expect("the actual Claude task's original host store")
-                .clone();
-            let project =
-                home.join("projects")
-                    .join(crate::session::capture::encode_claude_project_path(
-                        &workdir.path().to_string_lossy(),
-                    ));
-            std::fs::create_dir_all(&project).unwrap();
-            let transcript = project.join(format!("{native_session}.jsonl"));
-            std::fs::write(&transcript, "").unwrap();
-            transcript
-        } else {
-            std::path::PathBuf::from(output_file)
-        };
-        if failed_main {
-            scope
-                .state
-                .acp_supervisor
-                .publish_user_prompt(&client.id, "original failed main".into())
-                .await;
-            client
-                .send_prompt("original failed main", &[])
-                .await
-                .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while !matches!(client.recv().await.expect("original prompt observer remains open"),
-                        Event::Stopped { reason } if reason == "prompt_rejected")
-                {}
-            })
-            .await
-            .expect("original correlated Native failure is durable");
-        }
-        let store = scope.state.acp_event_store.clone();
-        if open_task.is_none() {
-            publish_native_background_start(&mut client, &peer, &store,
-            serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":native_session,"update":{
-                    "sessionUpdate":"tool_call_update","toolCallId":"tc-1",
-                    "_meta":{"claudeCode":{"toolName":"Agent","toolResponse":{
-                        "agentId":"sub-1","description":"do a thing","prompt":"do a thing",
-                        "resolvedModel":"test-model","outputFile":output_file,"status":"async_launched"
-                    }}}
-                }
-            }}),
-            !output_file.is_empty(),
-            |event| matches!(event, Event::BackgroundAgentLaunched { agent_id, .. } if agent_id == "sub-1"),
-        ).await;
-            let launches = store
-                .unresolved_background_agent_launches(&client.id)
-                .unwrap();
-            let launch = launches
-                .iter()
-                .find(|launch| launch.agent_id == "sub-1")
-                .unwrap();
-            if output_file.is_empty() {
-                // An untrackable launch grants no transcript access.
-                assert!(launch.witness.is_none());
-            } else {
-                assert!(
-                    launch.witness.is_some(),
-                    "the actual first resource I/O must mint its durable witness"
-                );
-                let stored = store.replay_from(&client.id, 0).unwrap().into_iter().find(|stored|
-                    matches!(stored.event.as_ref(), Event::BackgroundAgentLaunched { agent_id, .. } if agent_id == "sub-1")
-                        && stored.metadata.resource_witness.is_some()).unwrap();
-                assert_eq!(stored.metadata.scope, EventScope::HistoryOnly);
-                assert_eq!(
-                    stored.metadata.resource_ref,
-                    stored
-                        .metadata
-                        .resource_witness
-                        .as_ref()
-                        .map(|witness| witness.allocation)
-                );
-            }
-        }
-        if let Some(task_id) = open_task {
-            publish_native_background_start(&mut client, &peer, &store,
-                serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                    "sessionId":native_session,"update":{
-                        "sessionUpdate":"tool_call_update","toolCallId":"toolu_task",
-                        "_meta":{"claudeCode":{"toolName":"Bash","toolResponse":{"backgroundTaskId":task_id}}}
-                    }
-                }}),
-                true,
-                |event| matches!(event, Event::BackgroundTaskStarted { task_id: actual, .. } if actual == task_id),
-            ).await;
-            let launches = store
-                .unresolved_background_task_launches(&client.id)
-                .unwrap();
-            assert!(launches
-                .iter()
-                .find(|launch| launch.task_id == task_id)
-                .unwrap()
-                .witness
-                .is_some());
-        }
-        AttachBackgroundAgentFixture {
-            store,
-            client,
-            peer,
-            native,
-            task_transcript,
-        }
-    }
-
-    pub(in crate::acp::supervisor) fn fold_background_journal(
-        store: &crate::acp::event_store::EventStore,
-        id: &str,
-    ) -> crate::acp::state::AcpState {
-        let mut state = crate::acp::state::AcpState::new(
-            crate::acp::state::AcpSessionId(id.into()),
-            crate::acp::state::AgentName("claude".into()),
-            None,
-        );
-        for stored in store.replay_from(id, 0).expect("durable scoped replay") {
-            state
-                .apply_scoped_event(stored.seq, stored.event.as_ref(), &stored.metadata)
-                .unwrap();
-        }
-        state
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn cancelled_attach_retires_only_its_recorded_scope() {
-        use crate::acp::runner_lifecycle::ProcessControl as _;
-        super::super::test_support::managed::with_managed(|scope| {
-            Box::pin(async move {
-                let test_name = std::thread::current().name().unwrap().to_owned();
-                let inspection = scope.inspect_next_runner(&test_name);
-                let (original, peer) =
-                    managed_attach_original(scope, "cancelled-scope-attach").await;
-                let id = original.id.clone();
-                let identity = original.actual().connected_runner().unwrap();
-                let proof = inspection
-                    .native_spawn_proof(&original.lease)
-                    .unwrap()
-                    .unwrap();
-                let native = crate::process::CapturedProcess::capture(proof.pid, &proof.birth)
-                    .unwrap()
-                    .expect("actual original Native incarnation");
-                let methods = peer.requests();
-                scope.state.acp_supervisor.detach_all().await;
-                let record = runner_record(&id).await.expect("retained original record");
-                assert!(identity.owns_record(&record));
-                let birth = crate::process::process_birth_identity(identity.pid)
-                    .unwrap()
-                    .expect("original runner is alive before cancellation");
-                assert_eq!(
-                    Some(crate::process::process_birth_fingerprint(&birth)),
-                    identity.birth_fingerprint
-                );
-                let original_scope = record.scope.clone();
-                assert_eq!(original_scope, worker_registry::ScopeOwnership::Unscoped);
-                let control = Arc::new(ObservedProcessControl::default());
-                let supervisor = Arc::new(
-                    Supervisor::new(scope.state.acp_supervisor.sink.clone())
-                        .with_native_admission()
-                        .with_process_control(control.clone()),
-                );
-                let (gate, release, entered) = scope.gate();
-                assert!(ATTACH_INSTALL_GATE.lock().unwrap().replace(gate).is_none());
-                let attaching = tokio::spawn({
-                    let supervisor = supervisor.clone();
-                    let id = id.clone();
-                    async move { supervisor.attach(id, record.cwd, vec![], false, None).await }
-                });
-                tokio::time::timeout(Duration::from_secs(10), entered)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let target = supervisor
-                    .capture_retirement(&id)
-                    .expect("frozen original pre-install ownership");
-                let lease = target
-                    .lease
-                    .as_ref()
-                    .expect("actual borrowed constructor")
-                    .clone();
-                supervisor.shutdown(&id).await.unwrap();
-                release.release();
-                assert!(tokio::time::timeout(Duration::from_secs(10), attaching)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_err());
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while !lease.original_constructor_completed() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("cancelled original constructor and SDK custody finish");
-                supervisor
-                    .shutdown_captured_and_wait(&id, &target, Duration::from_secs(5))
-                    .await
-                    .unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !native.exited().unwrap() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("the same captured Native retires with its original runner");
-                assert!(!control.is_alive(identity));
-                assert!(control
-                    .signals()
-                    .iter()
-                    .any(|(owner, _)| *owner == identity));
-                assert!(control
-                    .signals()
-                    .iter()
-                    .all(|(owner, _)| *owner == identity));
-                let scope_probes = control.scopes();
-                assert!(scope_probes.iter().all(|scope| scope == &original_scope));
-                // An actual unscoped birth grants no foreign unit retirement.
-                // Owned-unit release policy has separate pure lifecycle coverage.
-                assert!(!supervisor.is_owned(&id).await);
-                assert_eq!(
-                    peer.requests(),
-                    methods,
-                    "cancellation must not submit Native work"
-                );
-                original
-                    .shutdown()
-                    .await
-                    .expect("checked original checkpoint retirement");
-            })
-        })
-        .await;
-    }
-
-    /// Reattach the actual retained runner after its Native published an
-    /// unresolved background launch. Trackable launches carry the witness
-    /// minted by their original transcript I/O; untrackable launches do not.
-    async fn attach_with_orphaned_background_agent(
-        scope: &mut super::super::test_support::managed::ManagedScope,
-        label: &str,
-        output_file: &str,
-        open_task: Option<&str>,
-        failed_main: bool,
-    ) -> AttachBackgroundAgentFixture {
-        let mut fixture =
-            managed_background_original(scope, label, output_file, open_task, failed_main).await;
-        let original = fixture.client.actual().connected_runner();
-        let methods: Vec<_> = fixture
-            .peer
-            .requests()
-            .into_iter()
-            .filter(|method| {
-                matches!(
-                    method.as_str(),
-                    "session/new" | "session/load" | "session/prompt"
-                )
-            })
-            .collect();
-        fixture.client = scope.adopt(fixture.client, false).await;
-        fixture.client.ready().await;
-        assert_eq!(fixture.client.actual().connected_runner(), original);
-        assert_eq!(
-            fixture
-                .peer
-                .requests()
-                .into_iter()
-                .filter(|method| matches!(
-                    method.as_str(),
-                    "session/new" | "session/load" | "session/prompt"
-                ))
-                .collect::<Vec<_>>(),
-            methods,
-            "read-only attachment must not create, load, or resubmit Native work"
-        );
-
-        fixture
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn reattached_failed_main_keeps_its_terminal_through_ambient_accounting_and_background_work(
-    ) {
-        for open_task in [None, Some("surviving-task")] {
-            super::super::test_support::managed::with_managed(|scope| Box::pin(async move {
-                let dir = scope.tempdir();
-                let transcript = dir.path().join("agent.jsonl");
-                std::fs::write(&transcript, "").unwrap();
-                let mut fixture = managed_background_original(scope, "retained-failed-background", transcript.to_str().unwrap(), open_task, true).await;
-                let failed = fold_background_journal(&fixture.store, &fixture.client.id);
-                assert!(!failed.turn_active);
-                assert_eq!(failed.sidebar_status(), crate::session::Status::Error);
-                let original = fixture.client.actual().connected_runner();
-                let methods = fixture.peer.requests();
-                fixture.client = scope.adopt(fixture.client, false).await;
-                fixture.client.ready().await;
-                assert_eq!(fixture.client.actual().connected_runner(), original);
-                assert_eq!(fixture.peer.requests(), methods);
-                let sid = fixture.client.actual().establishment_projection().unwrap()
-                    .receipt_snapshot().unwrap().session_id().unwrap().to_owned();
-                fixture.peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                    "sessionId":sid,"update":{"sessionUpdate":"usage_update","used":300,"size":200000}
-                }})).await;
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while !matches!(fixture.client.recv().await.expect("retained accounting observer remains open"),
-                        Event::UsageUpdated { .. }) {}
-                }).await.expect("actual ambient accounting reaches the retained SDK");
-                let state = fold_background_journal(&fixture.store, &fixture.client.id);
-                assert_eq!(state.sidebar_phase, failed.sidebar_phase);
-                assert!(!state.turn_active && state.has_active_background_agent());
-                let terminals = fixture.store.replay_from(&fixture.client.id, 0).unwrap();
-                assert_eq!(terminals.iter().filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. })).count(), 1);
-                fixture.client.send_prompt("next explicit input", &[]).await.unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while !matches!(fixture.client.recv().await.expect("retained prompt observer remains open"),
-                        Event::Stopped { reason } if reason == "prompt_complete") {}
-                }).await.expect("a distinct explicit prompt completes on the same Native");
-                assert_eq!(fixture.client.actual().connected_runner(), original);
-                assert_eq!(fixture.peer.requests().iter().filter(|method| method.as_str() == "session/new").count(), 1);
-                assert!(!fixture.peer.requests().iter().any(|method| method == "session/cancel"));
-                assert!(!fixture.peer.requests().iter().any(|method| method == "session/load"));
-                fixture.client.shutdown().await.expect("checked original retirement and checkpoint cleanup");
-            })).await;
-        }
-    }
-
-    async fn await_background_agent_resolved(
-        fixture: &mut AttachBackgroundAgentFixture,
-        within: std::time::Duration,
-        what: &str,
-    ) -> crate::acp::state::AcpState {
-        tokio::time::timeout(within, async {
-            while !fixture
-                .store
-                .unresolved_background_agent_ids(&fixture.client.id)
-                .is_empty()
-            {
-                fixture
-                    .client
-                    .recv()
-                    .await
-                    .expect("the actual attached observer remains open");
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{what}"));
-        fold_background_journal(&fixture.store, &fixture.client.id)
-    }
-
-    /// The primary daemon-restart path: the worker `attach` just reached is
-    /// provably alive, so an orphaned launch with a real transcript resumes
-    /// tailing instead of being eagerly detached, and the tailer picks up the
-    /// `end_turn` record already on disk (#4029).
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn attach_resumes_tailing_a_background_agent_that_survived_the_restart() {
-        super::super::test_support::managed::with_managed(|scope| Box::pin(async move {
-                let dir = scope.tempdir();
-                let transcript = dir.path().join("agent.jsonl");
-                std::fs::write(&transcript, "").unwrap();
-                let mut fixture = managed_background_original(scope, "attach-survivor", transcript.to_str().unwrap(), None, false).await;
-                let original = fixture.client.actual().connected_runner();
-                let methods: Vec<_> = fixture.peer.requests().into_iter().filter(|method|
-                    matches!(method.as_str(), "session/new" | "session/load" | "session/prompt")).collect();
-                fixture.client = scope.adopt_with(fixture.client, false, || async {
-                    std::fs::write(&transcript,
-                        "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"final answer\"}]}}\n").unwrap();
-                }).await;
-                fixture.client.ready().await;
-                let state = await_background_agent_resolved(&mut fixture, std::time::Duration::from_secs(10), "resumed tailer must observe the actual resource outcome").await;
-                assert_eq!(state.background_agents[0].status, crate::acp::state::BackgroundAgentStatus::Completed);
-                assert!(state.background_agents[0].warning.is_none(), "no synthetic Detached may precede Completed");
-                assert_eq!(fixture.client.actual().connected_runner(), original);
-                assert_eq!(fixture.peer.requests().into_iter().filter(|method|
-                    matches!(method.as_str(), "session/new" | "session/load" | "session/prompt")).collect::<Vec<_>>(), methods);
-                fixture.client.shutdown().await.expect("checked original retirement and checkpoint cleanup");
-            })).await;
-    }
-
-    /// The untrackable counterpart: a launch with no transcript path can never
-    /// be resumed, so `attach` still detaches it eagerly, same as `spawn`.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn attach_still_detaches_a_background_agent_with_no_transcript_path() {
-        super::super::test_support::managed::with_managed(|scope| {
-            Box::pin(async move {
-                let mut fixture = attach_with_orphaned_background_agent(
-                    scope,
-                    "attach-untrackable",
-                    "",
-                    None,
-                    false,
-                )
-                .await;
-                let state = await_background_agent_resolved(
-                    &mut fixture,
-                    std::time::Duration::from_secs(10),
-                    "untrackable launch must be detached without inventing resource authority",
-                )
-                .await;
-                assert_eq!(
-                    state.background_agents[0].status,
-                    crate::acp::state::BackgroundAgentStatus::Detached
-                );
-                assert!(state.background_agents[0].resource_ref.is_none());
-                fixture
-                    .client
-                    .shutdown()
-                    .await
-                    .expect("checked original retirement and checkpoint cleanup");
-            })
-        })
-        .await;
-    }
-
-    /// A task left open when the daemon restarted may have ended meanwhile:
-    /// `attach` resumes its transcript tailer, which reads the end already on
-    /// disk instead of leaving the session busy for good.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn attach_resumes_tailing_a_background_task_that_ended_during_the_restart() {
-        super::super::test_support::managed::with_managed(|scope| Box::pin(async move {
-                let mut fixture = managed_background_original(scope, "attach-task", "", Some("task-1"), false).await;
-                assert_eq!(fixture.store.unresolved_background_task_ids(&fixture.client.id), ["task-1"]);
-                let original = fixture.client.actual().connected_runner();
-                let methods: Vec<_> = fixture.peer.requests().into_iter().filter(|method|
-                    matches!(method.as_str(), "session/new" | "session/load" | "session/prompt")).collect();
-                let transcript = fixture.task_transcript.clone();
-                fixture.client = scope.adopt_with(fixture.client, false, || async {
-                    std::fs::write(&transcript,
-                        "{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"<task-notification>\\n<task-id>task-1</task-id>\\n<tool-use-id>toolu_task</tool-use-id>\\n<status>completed</status>\\n</task-notification>\"}\n").unwrap();
-                }).await;
-                fixture.client.ready().await;
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    while !fixture.store.unresolved_background_task_ids(&fixture.client.id).is_empty() {
-                        fixture.client.recv().await.expect("real attached observer remains open");
-                    }
-                }).await.expect("resumed first-I/O-backed task tailer observes the retained completion");
-                assert_eq!(fixture.client.actual().connected_runner(), original);
-                assert_eq!(fixture.peer.requests().into_iter().filter(|method|
-                    matches!(method.as_str(), "session/new" | "session/load" | "session/prompt")).collect::<Vec<_>>(), methods);
-                fixture.client.shutdown().await.expect("checked original retirement and checkpoint cleanup");
-            })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn attach_terminates_a_worker_whose_agent_is_no_longer_allowed() {
-        super::super::test_support::managed::with_managed(|scope| {
-            Box::pin(async move {
-                crate::session::config::update_config(|config| {
-                    config.acp.restrict_agents = true;
-                    config.acp.allowed_agents = vec!["claude".into(), "codex".into()];
-                })
-                .unwrap();
-                let directory = scope.tempdir();
-                let (config, peer) = scope.native_peer(
-                    directory.path().to_path_buf(),
-                    "codex",
-                    "codex",
-                    |request| {
-                        let id = request.get("id")?;
-                        let result = match request["method"].as_str()? {
-                            "initialize" => {
-                                serde_json::json!({"protocolVersion":1,"agentCapabilities":{}})
-                            }
-                            "session/new" => {
-                                serde_json::json!({"sessionId":"policy-original-native"})
-                            }
-                            _ => return None,
-                        };
-                        Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
-                    },
-                );
-                let original = scope
-                    .spawn(config, "policy-original")
-                    .await
-                    .expect("permitted agent establishes its actual Native");
-                original.ready().await;
-                let identity = original.actual().connected_runner().unwrap();
-                let birth = crate::process::process_birth_identity(identity.pid)
-                    .unwrap()
-                    .expect("original runner is alive");
-                assert_eq!(Some(crate::process::process_birth_fingerprint(&birth)), identity.birth_fingerprint);
-                let runner = crate::process::CapturedProcess::capture(identity.pid, &birth)
-                    .unwrap()
-                    .expect("capture exact original runner");
-                let requests = peer.requests();
-                let original_supervisor = scope.state.acp_supervisor.clone();
-                original_supervisor.detach_all().await;
-                let supervisor = Supervisor::new(original_supervisor.sink.clone())
-                    .with_native_admission();
-                crate::session::config::update_config(|config| {
-                    config.acp.allowed_agents = vec!["claude".into()];
-                })
-                .unwrap();
-                let result = supervisor
-                    .attach(
-                        original.id.clone(),
-                        directory.path().to_path_buf(),
-                        Vec::new(),
-                        false,
-                        None,
-                    )
-                    .await;
-                assert!(
-                    matches!(&result, Err(SupervisorError::AgentNotAllowed(name)) if name == "codex"),
-                    "expected AgentNotAllowed(codex), got {result:?}"
-                );
-                assert!(
-                    worker_registry::load(&original.id).unwrap().is_none(),
-                    "the disallowed original's registry record must be cleared"
-                );
-                assert!(runner.exited().unwrap(), "the exact disallowed runner must exit");
-                assert_eq!(
-                    peer.requests(),
-                    requests,
-                    "policy denial must not create, load, or resubmit Native work"
-                );
-                original.stop_and_forget().await;
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn borrowed_attach_timeout_and_drop_preserve_pending_native_request_for_retry() {
-        super::super::test_support::managed::with_managed(|scope| Box::pin(async move {
-            for drop_waiter in [false, true] {
-                let directory = scope.tempdir();
-                let (request_tx, request_rx) = tokio::sync::oneshot::channel();
-                let mut request_tx = Some(request_tx);
-                let (config, peer) = scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
-                    let id = request.get("id")?;
-                    let result = match request["method"].as_str()? {
-                        "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{}}),
-                        "session/new" => serde_json::json!({"sessionId":"borrowed-pending-native"}),
-                        "session/prompt" => {
-                            request_tx.take().unwrap().send(id.clone()).unwrap();
-                            return None;
-                        }
-                        _ => return None,
-                    };
-                    Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
-                });
-                let original = scope.spawn(config, "borrowed-pending-retry").await.unwrap();
-                original.ready().await;
-                let id = original.id.clone();
-                let original_supervisor = scope.state.acp_supervisor.clone();
-                let store = scope.state.acp_event_store.clone();
-                let mut frames = scope.state.acp_events_tx.subscribe();
-                original_supervisor.publish_user_prompt(&id, "original pending input".into()).await;
-                original.send_prompt("original pending input", &[]).await.unwrap();
-                let request_id = tokio::time::timeout(Duration::from_secs(10), request_rx).await.unwrap().unwrap();
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        let frame = frames.recv().await.unwrap();
-                        if frame.session_id == id && matches!(frame.event.as_ref(), Event::ThinkingStarted) { break; }
-                    }
-                }).await.expect("actual original admission is durable");
-                let prior = store.has_in_flight_turn(&id).expect("durable original ownership");
-                let identity = original.actual().connected_runner().expect("actual original runner");
-                let birth = crate::process::process_birth_identity(identity.pid).unwrap().expect("owned runner is alive");
-                assert_eq!(Some(crate::process::process_birth_fingerprint(&birth)), identity.birth_fingerprint);
-                let (gate, release, entered) = scope.gate();
-                let mut attached = scope.adopt_with(original, true, || async {
-                let supervisor = Arc::new(
-                    Supervisor::new(original_supervisor.sink.clone()).with_native_admission(),
-                );
-                let registry_before = runner_record(&id).await.expect("actual original registry owner");
-                let reservation = reserve(supervisor.begin_resume(
-                    &id,
-                    ResumeKind::Attach,
-                    worker_registry::ResumeAuthority::Automatic,
-                ).await);
-                let deadline = reservation.registry_deadline;
-                assert!(reservation.lease().is_borrowed_attach());
-                assert_eq!(reservation.lease().spawned_runner(), Some(identity));
-                assert_eq!(
-                    lock_recover(&supervisor.lifecycle).phase(&id),
-                    crate::acp::runner_lifecycle::WorkerPhase::Resuming,
-                );
-                let attaching = tokio::spawn({
-                    let supervisor = supervisor.clone();
-                    let id = id.clone();
-                    let cwd = directory.path().to_path_buf();
-                    async move {
-                        AcpClient::with_sdk_test_options(
-                            crate::acp::acp_client::SdkTestOptions {
-                                initialize_response_application: Some(gate),
-                                ..Default::default()
-                            },
-                            supervisor.attach_inner(id, cwd, Vec::new(), true, None, reservation),
-                        ).await
-                    }
-                });
-                tokio::time::timeout_at(deadline, entered)
-                    .await
-                    .expect("actual borrowed cached initialize reaches its pre-ready application boundary")
-                    .unwrap();
-                if drop_waiter {
-                    attaching.abort();
-                    assert!(attaching.await.unwrap_err().is_cancelled());
-                } else {
-                    let result = tokio::time::timeout(Duration::from_secs(10), attaching).await.unwrap().unwrap();
-                    assert!(matches!(result, Err(SupervisorError::Acp(AcpError::AttachTimedOut))),
-                        "held actual initialize must reach its original attach deadline, got {result:?}");
-                }
-                release.release();
-                assert!(!supervisor.is_owned(&id).await,
-                    "failed borrowed reservation releases without retiring the Native");
-                let registry_after = runner_record(&id).await.expect("same original survives failed observation");
-                assert!(identity.owns_record(&registry_after));
-                assert_eq!(registry_after.scope, registry_before.scope);
-                assert_eq!(registry_after.stored_acp_session_id, registry_before.stored_acp_session_id);
-                assert_eq!(crate::process::process_birth_fingerprint(&crate::process::process_birth_identity(identity.pid).unwrap().unwrap()), crate::process::process_birth_fingerprint(&birth));
-                assert_eq!(store.has_in_flight_turn(&id).expect("ownership after failed observer"), prior);
-                assert!(!store.replay_from(&id, 0).unwrap().iter().any(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. } | Event::SessionContextReset { .. })));
-                }).await;
-                attached.ready().await;
-                assert_eq!(attached.actual().connected_runner(), Some(identity));
-                peer.send(serde_json::json!({"jsonrpc":"2.0","id":request_id,"result":{"stopReason":"end_turn"}})).await;
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while !matches!(attached.recv().await.expect("reattached original prompt observer remains open"),
-                        Event::Stopped { reason } if reason == "prompt_complete") {}
-                }).await.expect("the same original Native RPC completes after actual retry");
-                assert_eq!(peer.requests().iter().filter(|method| method.as_str() == "session/new").count(), 1);
-                assert_eq!(peer.requests().iter().filter(|method| method.as_str() == "session/prompt").count(), 1);
-                assert!(!peer.requests().iter().any(|method| matches!(method.as_str(), "session/load" | "session/cancel")));
-                let events = store.replay_from(&id, 0).unwrap();
-                assert_eq!(events.iter().filter(|stored| matches!(stored.event.as_ref(), Event::Stopped { reason } if reason == "prompt_complete")).count(), 1);
-                attached.stop_and_forget().await;
-            }
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn captured_stop_retires_original_across_attach_deadline_and_drop_not_replacement() {
-        use crate::acp::runner_lifecycle::ProcessControl as _;
-
-        for (stop_before_deadline, drop_waiter) in [(true, false), (false, false), (false, true)] {
-            super::super::test_support::managed::with_managed(|scope| {
-                Box::pin(async move {
-                    let directory = scope.tempdir();
-                    let test_name = std::thread::current().name().unwrap().to_owned();
-                    let inspection = scope.inspect_next_runner(&test_name);
-                    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
-                    let mut request_tx = Some(request_tx);
-                    let (config, peer) = scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
-                        let result = match request["method"].as_str()? {
-                            "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
-                            "session/new" => serde_json::json!({"sessionId":"original-stop-native"}),
-                            "session/prompt" => {
-                                request_tx.take().unwrap().send(request["id"].clone()).unwrap();
-                                return None;
-                            }
-                            _ => return None,
-                        };
-                        Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-                    });
-                    let mut original = scope.spawn(config, "borrowed-attach-stop-race").await.unwrap();
-                    original.ready().await;
-                    inspection.query("observe-producer").await;
-                    let id = original.id.clone();
-                    let identity = original.actual().connected_runner().unwrap();
-                    let proof = inspection.native_spawn_proof(&original.lease).unwrap().unwrap();
-                    let native = crate::process::CapturedProcess::capture(proof.pid, &proof.birth)
-                        .unwrap().expect("actual original Native incarnation");
-                    let selected = original.actual().establishment_projection().unwrap()
-                        .receipt_snapshot().unwrap().session_id().unwrap().to_owned();
-                    let store = scope.state.acp_event_store.clone();
-                    let mut frames = scope.state.acp_events_tx.subscribe();
-                    scope.state.acp_supervisor.publish_user_prompt(&id, "original pending input".into()).await;
-                    original.send_prompt("original pending input", &[]).await.unwrap();
-                    let request_id = tokio::time::timeout(Duration::from_secs(10), request_rx).await.unwrap().unwrap();
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        loop {
-                            let frame = frames.recv().await.unwrap();
-                            if frame.session_id == id && matches!(frame.event.as_ref(), Event::ThinkingStarted) { break; }
-                        }
-                    }).await.expect("actual original admission is durable");
-                    let pending = store.has_in_flight_turn(&id).expect("actual original pending turn");
-                    assert_eq!(pending, crate::acp::event_store::ControlKnowledge::Known(true));
-                    let issued = tokio::time::timeout(Duration::from_secs(10), async {
-                        loop {
-                            let snapshot = inspection.query("producer-snapshot").await;
-                            if let Some(call) = snapshot["pending"].as_array().unwrap().iter()
-                                .find(|call| call["id"] == request_id && call["progress"] == "complete")
-                            {
-                                break call.clone();
-                            }
-                            tokio::task::yield_now().await;
-                        }
-                    }).await.expect("actual original Native call remains pending after its complete write");
-                    let methods = peer.requests();
-                    let original_row = crate::session::Storage::open_unwatched("test").unwrap()
-                        .load_instances_complete().unwrap().into_iter().find(|row| row.id == id).unwrap();
-                    scope.state.acp_supervisor.detach_all().await;
-                    let record = runner_record(&id).await.expect("retained original record");
-                    assert!(identity.owns_record(&record));
-                    let control = Arc::new(ObservedProcessControl::default());
-                    let supervisor = Arc::new(
-                        Supervisor::new(scope.state.acp_supervisor.sink.clone())
-                            .with_native_admission()
-                            .with_process_control(control.clone()),
-                    );
-                    let reservation = reserve(supervisor.begin_resume(
-                        &id, ResumeKind::Attach, worker_registry::ResumeAuthority::Automatic,
-                    ).await);
-                    assert!(reservation.lease().is_borrowed_attach());
-                    let deadline = reservation.registry_deadline;
-                    let target = tokio::time::timeout_at(deadline, async {
-                        loop {
-                            match supervisor.capture_retirement(&id) {
-                                Ok(target) => break target,
-                                Err(SupervisorError::RegistryBusy) => tokio::task::yield_now().await,
-                                Err(error) => panic!("capturing original retirement: {error}"),
-                            }
-                        }
-                    }).await.expect("capture original retirement within the actual attach deadline");
-                    assert_eq!(target.identity, Some(identity));
-                    assert_eq!(target.lease.as_ref(), Some(reservation.lease()));
-                    assert!(target.scopes.contains(&record.scope));
-                    let (gate, release, entered) = scope.gate();
-                    let attaching = tokio::spawn({
-                        let supervisor = supervisor.clone();
-                        let id = id.clone();
-                        let cwd = record.cwd.clone();
-                        async move {
-                            AcpClient::with_sdk_test_options(
-                                crate::acp::acp_client::SdkTestOptions {
-                                    initialize_response_application: Some(gate),
-                                    ..Default::default()
-                                },
-                                supervisor.attach_inner(id, cwd, vec![], true, None, reservation),
-                            ).await
-                        }
-                    });
-                    tokio::time::timeout_at(deadline, entered).await
-                        .expect("actual borrowed initialize reaches its application boundary").unwrap();
-                    assert_eq!(store.has_in_flight_turn(&id).unwrap(), pending);
-                    let during = inspection.query("producer-snapshot").await;
-                    assert!(during["pending"].as_array().unwrap().contains(&issued),
-                        "real borrowed initialize cannot replace the pending original call");
-                    if stop_before_deadline {
-                        supervisor.shutdown(&id).await.unwrap();
-                        release.release();
-                        assert!(tokio::time::timeout(Duration::from_secs(10), attaching)
-                            .await.unwrap().unwrap().is_err());
-                    } else {
-                        if drop_waiter {
-                            attaching.abort();
-                            assert!(attaching.await.unwrap_err().is_cancelled());
-                        } else {
-                            let result = tokio::time::timeout(Duration::from_secs(10), attaching)
-                                .await.unwrap().unwrap();
-                            assert!(matches!(result, Err(SupervisorError::Acp(AcpError::AttachTimedOut))),
-                                "held actual initialize must reach its attach deadline: {result:?}");
-                        }
-                        release.release();
-                        assert!(control.is_alive(identity), "failed borrowed observation cannot retire its Original");
-                        assert!(!native.exited().unwrap());
-                        let after = runner_record(&id).await.expect("same original survives failed observation");
-                        assert!(identity.owns_record(&after));
-                        assert_eq!(after.scope, record.scope);
-                        assert_eq!(store.has_in_flight_turn(&id).unwrap(), pending);
-                        assert_eq!(peer.requests(), methods, "failed observation cannot resubmit the original RPC");
-                        original = scope.attach_retained_parent(
-                            original, original_row, Default::default(), true,
-                        ).await;
-                        original.ready().await;
-                        assert_eq!(original.actual().connected_runner(), Some(identity));
-                        peer.send(serde_json::json!({"jsonrpc":"2.0","id":request_id,
-                            "result":{"stopReason":"end_turn"}})).await;
-                        tokio::time::timeout(Duration::from_secs(10), async {
-                            while !matches!(original.recv().await.expect("same original survives real read-only retry"),
-                                Event::Stopped { reason } if reason == "prompt_complete") {}
-                        }).await.expect("same pending Native RPC completes after borrowed deadline or drop");
-                        assert_eq!(peer.requests(), methods, "real read-only retry never resubmits Native work");
-                    }
-                    original.stop_session().await;
-                    let stopped = crate::session::Storage::open_unwatched("test").unwrap()
-                        .load_instances_complete().unwrap().into_iter().find(|row| row.id == id).unwrap();
-                    assert_eq!(stopped.status, crate::session::Status::Stopped);
-                    assert_eq!(stopped.acp_session_id.as_deref(), Some(selected.as_str()));
-                    let retired = supervisor.shutdown_captured_and_wait(&id, &target, Duration::from_secs(5)).await;
-                    assert!(matches!(retired, Ok(()) | Err(SupervisorError::TeardownPending(_))),
-                        "public Stop has retired the original; an abandoned observer may retain only its own debt: {retired:?}");
-                    assert!(!control.is_alive(identity));
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        while !native.exited().unwrap() {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }).await.expect("public Stop retires the exact original Native before replacement");
-                    if stop_before_deadline {
-                        assert!(control.signals().iter().any(|(owner, _)| *owner == identity));
-                    }
-                    assert!(control.signals().iter().all(|(owner, _)| *owner == identity));
-                    assert!(control.scopes().iter().all(|scope| scope == &record.scope));
-
-                    // Only explicit Stop followed by retained Start may create the replacement.
-                    // The replacement is an actual Load actor, not a forged registry owner.
-                    let (replacement_tx, replacement_rx) = tokio::sync::oneshot::channel();
-                    let mut replacement_tx = Some(replacement_tx);
-                    let retained = selected.clone();
-                    let (config, replacement_peer) = scope.native_peer(directory.path().into(), "gemini", "gemini", move |request| {
-                        let result = match request["method"].as_str()? {
-                            "initialize" => serde_json::json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
-                            "session/load" => {
-                                assert_eq!(request["params"]["sessionId"], retained);
-                                serde_json::json!({})
-                            }
-                            "session/prompt" => {
-                                replacement_tx.take().unwrap().send(request["id"].clone()).unwrap();
-                                return None;
-                            }
-                            "session/new" => panic!("retained replacement must not create a new conversation"),
-                            _ => return None,
-                        };
-                        Some(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-                    });
-                    let mut replacement = scope.resume_stopped(&id, config).await;
-                    replacement.ready().await;
-                    let replacement_client = replacement.actual();
-                    let replacement_identity = replacement_client.connected_runner().unwrap();
-                    assert_ne!(replacement_identity, identity);
-                    assert_eq!(replacement_client.establishment_projection().unwrap()
-                        .receipt_snapshot().unwrap().session_id(), Some(selected.as_str()));
-                    let replacement_supervisor = replacement.app_state().acp_supervisor.clone();
-                    replacement_supervisor.publish_user_prompt(&id, "replacement continuation".into()).await;
-                    replacement.send_prompt("replacement continuation", &[]).await.unwrap();
-                    let replacement_request = tokio::time::timeout(Duration::from_secs(10), replacement_rx)
-                        .await.unwrap().unwrap();
-                    let prefix = store.highest_seq(&id).unwrap();
-                    let replacement_pending = store.has_in_flight_turn(&id).unwrap();
-                    assert_eq!(replacement_pending, crate::acp::event_store::ControlKnowledge::Known(true));
-                    let record_path = worker_registry::record_path(&id).unwrap();
-                    let replacement_record = std::fs::read(&record_path).unwrap();
-                    let late = replacement_supervisor.shutdown_captured_and_wait(&id, &target, Duration::from_secs(5)).await;
-                    assert!(matches!(late, Ok(()) | Err(SupervisorError::TeardownPending(_))),
-                        "old captured retirement must not target another installed owner: {late:?}");
-                    replacement_supervisor.test_assert_installed_client(&id, &replacement_client).await;
-                    assert!(control.is_alive(replacement_identity));
-                    assert_eq!(std::fs::read(&record_path).unwrap(), replacement_record);
-                    assert_eq!(store.has_in_flight_turn(&id).unwrap(), replacement_pending);
-                    assert!(!store.replay_from(&id, prefix).unwrap().iter()
-                        .any(|stored| matches!(stored.event.as_ref(), Event::Stopped { .. })));
-                    replacement_peer.send(serde_json::json!({"jsonrpc":"2.0","id":replacement_request,
-                        "result":{"stopReason":"end_turn"}})).await;
-                    tokio::time::timeout(Duration::from_secs(10), async {
-                        while !matches!(replacement.recv().await.expect("actual replacement remains attached"),
-                            Event::Stopped { reason } if reason == "prompt_complete") {}
-                    }).await.expect("same replacement Native request completes after the stale captured Stop");
-                    assert_eq!(replacement_peer.requests().iter().filter(|method| method.as_str() == "session/load").count(), 1);
-                    assert_eq!(replacement_peer.requests().iter().filter(|method| method.as_str() == "session/prompt").count(), 1);
-                    assert!(!replacement_peer.requests().iter().any(|method| method == "session/new"));
-                    assert_eq!(peer.requests(), methods);
-                    replacement.stop_and_forget().await;
-                })
-            }).await;
-        }
-    }
-
     fn proxy_spec(policy: ProxyFailurePolicy) -> crate::acp::acp_client::ProxySpec {
         crate::acp::acp_client::ProxySpec {
             plugin_id: "fake".into(),
@@ -7977,6 +8780,15 @@ time.sleep(60)
             failure_policy: policy,
             display_name: "Fake".into(),
             compat: Default::default(),
+            adapter: Default::default(),
+            bundled: Some(crate::acp::agent_registry::AgentSpec {
+                command: "pi-acp".into(),
+                args: Vec::new(),
+                description: String::new(),
+                env_allowlist: None,
+                plugin_env: None,
+                plugin_adapter: None,
+            }),
         }
     }
 
@@ -7990,12 +8802,66 @@ time.sleep(60)
         }))
     }
 
+    fn successful_test_runner(config: &SpawnConfig, session: AcpSessionId) -> AcpClient {
+        let lease = config.launch_lease.as_ref().expect("launch lease");
+        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+        assert!(lease.record_runner(attested_test_identity(4345, config.generation)));
+        save_attested_test_record(&session.0, 4345, config.generation);
+        let (client, tx) = AcpClient::fake_for_test(session);
+        client
+            .with_runner_pid(4345)
+            .with_test_owned_event_producer(tx)
+    }
+
+    async fn assert_retired_proxy_stops_are_superseded<S: BroadcastSink>(
+        supervisor: &Supervisor<S>,
+        lease: &Lease,
+        retired_pids: impl IntoIterator<Item = u32>,
+    ) {
+        for pid in retired_pids {
+            let target = super::super::RetirementTarget {
+                lease: Some(lease.clone()),
+                identity: Some(attested_test_identity(pid, lease.epoch())),
+                scopes: lease.scopes(),
+                prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
+                journalled: false,
+                term_grace: None,
+                exact_settlement: None,
+            };
+            assert!(
+                matches!(
+                    supervisor
+                        .shutdown_captured_and_wait(
+                            lease.session_id(),
+                            &target,
+                            std::time::Duration::from_secs(1),
+                        )
+                        .await,
+                    Err(SupervisorError::Superseded(_))
+                ),
+                "a Stop for retired proxy {pid} must not target its replacement"
+            );
+        }
+        assert!(!lease.cancellation().is_cancelled());
+        assert_eq!(
+            supervisor
+                .workers
+                .lock()
+                .await
+                .get(lease.session_id())
+                .map(|worker| &worker.lease),
+            Some(lease),
+        );
+    }
+
     /// Failed launches own a runner (pid 4400 + launch number), as a real one does by the
     /// time its hello fails; `signals_at_launch` holds the signals sent before each launch.
     #[derive(Default)]
     struct ProxyHarness {
         control: Arc<FakeProcessControl>,
         signals_at_launch: Arc<std::sync::Mutex<Vec<Vec<(u32, &'static str)>>>>,
+        /// `Some` turns adapter setup on and records each install with the launches before it.
+        installs: Option<Arc<std::sync::Mutex<Vec<(String, usize)>>>>,
     }
 
     impl ProxyHarness {
@@ -8013,51 +8879,60 @@ time.sleep(60)
             let outcomes = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
                 outcomes,
             )));
-            let launcher: super::super::Launcher =
-                {
-                    let seen = seen.clone();
-                    let control = self.control.clone();
-                    let signals_at_launch = self.signals_at_launch.clone();
-                    Arc::new(move |config: SpawnConfig, session_id| {
-                        let launch = {
-                            let mut seen = seen.lock().unwrap();
-                            seen.push(config.clone());
-                            seen.len() as u32
-                        };
-                        signals_at_launch.lock().unwrap().push(control.signals());
-                        let outcome = outcomes.lock().unwrap().pop_front().expect("outcome");
-                        let control = control.clone();
-                        Box::pin(async move {
-                            if let Err(err) = outcome {
-                                let pid = 4400 + launch;
-                                let lease = config
-                                    .launch_lease
-                                    .as_ref()
-                                    .expect("supervisor retains its producer lease");
-                                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-                                assert!(lease
-                                    .record_runner(attested_test_identity(pid, config.generation)));
-                                save_attested_test_record(&session_id.0, pid, config.generation);
-                                control.alive(pid);
-                                return Err(err);
-                            }
-                            let lease = config.launch_lease.as_ref().expect("launch lease");
-                            assert!(lease
-                                .record_runner(attested_test_identity(4345, config.generation)));
-                            save_attested_test_record(&session_id.0, 4345, config.generation);
-                            let (client, tx) = AcpClient::fake_for_test(session_id);
-                            Ok(client
-                                .with_runner_pid(4345)
-                                .with_test_owned_event_producer(tx))
-                        })
+            let launcher: super::super::Launcher = {
+                let seen = seen.clone();
+                let control = self.control.clone();
+                let signals_at_launch = self.signals_at_launch.clone();
+                Arc::new(move |config: SpawnConfig, session_id| {
+                    let launch = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(config.clone());
+                        seen.len() as u32
+                    };
+                    signals_at_launch.lock().unwrap().push(control.signals());
+                    let outcome = outcomes.lock().unwrap().pop_front().expect("outcome");
+                    let control = control.clone();
+                    Box::pin(async move {
+                        if let Err(err) = outcome {
+                            let pid = 4400 + launch;
+                            let lease = config
+                                .launch_lease
+                                .as_ref()
+                                .expect("supervisor retains its producer lease");
+                            lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                            assert!(
+                                lease.record_runner(attested_test_identity(pid, config.generation))
+                            );
+                            save_attested_test_record(&session_id.0, pid, config.generation);
+                            control.alive(pid);
+                            return Err(err);
+                        }
+                        Ok(successful_test_runner(&config, session_id))
                     })
-                };
+                })
+            };
             self.control.alive(4345);
-            let sup = Supervisor::new(sink)
+            let mut sup = Supervisor::new(sink)
                 .with_process_control(self.control.clone())
                 .with_launcher(launcher);
             let mut request = spawn_request(session);
             request.proxy = Some(proxy_spec(policy));
+            if let Some(installs) = self.installs.clone() {
+                let launches = self.signals_at_launch.clone();
+                sup = sup.with_adapter_installer(Arc::new(
+                    move |adapter: crate::acp::adapters::AdapterRef| {
+                        let before = launches.lock().unwrap().len();
+                        installs
+                            .lock()
+                            .unwrap()
+                            .push((adapter.binary().to_string(), before));
+                        Box::pin(async { Ok(()) })
+                    },
+                ));
+                // Gemini runs from PATH, so only the bundled spec has an adapter to set up.
+                request.agent = "gemini".into();
+                request.tool = "gemini".into();
+            }
             let result = sup
                 .spawn(
                     request,
@@ -8072,26 +8947,8 @@ time.sleep(60)
                 .collect();
             let configs = seen.lock().unwrap().clone();
             if result.is_ok() && configs.len() == 2 {
-                let original = &configs[0];
-                let lease = original.launch_lease.clone().unwrap();
-                let retired_proxy = super::super::RetirementTarget {
-                    lease: Some(lease.clone()),
-                    identity: Some(attested_test_identity(4401, original.generation)),
-                    scopes: lease.scopes(),
-                    prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
-                    journalled: false,
-                };
-                assert!(matches!(
-                    sup.shutdown_captured_and_wait(
-                        session,
-                        &retired_proxy,
-                        std::time::Duration::from_secs(1)
-                    )
-                    .await,
-                    Err(SupervisorError::Superseded(_))
-                ));
-                assert!(!lease.cancellation().is_cancelled());
-                assert!(sup.workers.lock().await.contains_key(session));
+                let lease = configs[0].launch_lease.as_ref().unwrap();
+                assert_retired_proxy_stops_are_superseded(&sup, lease, [4401]).await;
             }
             let _ = sup.shutdown(session).await;
             (result, configs, events)
@@ -8144,8 +9001,28 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_launch_that_cannot_read_its_session_toggles_posts_a_notice() {
+        let (result, _, events) =
+            spawn_with_proxy("s-unread", ProxyFailurePolicy::Refuse, vec![Ok(())]).await;
+        result.expect("the launch goes ahead");
+        let notices: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SessionNotice { title, .. } => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, ["MCP toggles could not be read"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn neutral_boot_relaunches_once_raw_and_posts_a_notice() {
-        let harness = ProxyHarness::default();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let harness = ProxyHarness {
+            installs: Some(Arc::default()),
+            ..Default::default()
+        };
         let (result, configs, events) = harness
             .spawn(
                 "s-neutral",
@@ -8158,6 +9035,12 @@ time.sleep(60)
         assert!(configs[0].proxy.is_some() && configs[0].degraded.is_none());
         assert!(configs[1].proxy.is_none());
         assert_eq!(configs[1].degraded.as_deref(), Some("Fake"));
+        // A takeover boots the bundled agent's own spec, not the plugin's adapter, and
+        // installs core's copy of it first.
+        assert_ne!(configs[0].spec.command, "pi-acp");
+        assert_eq!(configs[1].spec.command, "pi-acp");
+        let installs = harness.installs.as_ref().unwrap().lock().unwrap().clone();
+        assert_eq!(installs, [("pi-acp".to_string(), 1)]);
         assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
         let at_launch = harness.signals_at_launch.lock().unwrap();
         assert!(at_launch[0].is_empty());
@@ -8166,6 +9049,87 @@ time.sleep(60)
             "the failed proxy runner is retired before the raw relaunch: {:?}",
             at_launch[1]
         );
+    }
+
+    /// A takeover of a tool the operator gave a command falls back to the bundled agent
+    /// under that command, prepared as a normal launch, without the plugin's proxy or adapter.
+    #[test]
+    #[serial_test::serial]
+    fn neutral_boot_keeps_the_operators_command() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(tmp.path());
+        let mut config = runner_config(std::path::PathBuf::from("unused.sock"));
+        config.agent_key = "opencode".into();
+        config.spec.command = "acme-acp".into();
+        config.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: "/nonexistent".into(),
+            agent_id: "opencode".into(),
+            binary: "acme-acp".into(),
+            args: Vec::new(),
+            upstream_package: "@acme/acme-acp".into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: Some("granted".into()),
+        });
+        config.adapter_compat = Some(Default::default());
+        let mut proxy = proxy_spec(ProxyFailurePolicy::NeutralBoot);
+        let bundled = proxy.bundled.as_mut().unwrap();
+        bundled.command = "opencode".into();
+        bundled.args = vec!["acp".into()];
+        config.proxy = Some(proxy);
+        config.command_override = Some(super::super::AgentCommandOverride {
+            logical_tool: "opencode".into(),
+            command: "${aoe_data_dir}/bin/opencode --verbose".into(),
+        });
+        drop_failed_proxy(&mut config).unwrap();
+        assert!(config.proxy.is_none() && config.spec.plugin_adapter.is_none());
+        assert!(config.adapter_compat.is_none());
+        let data_dir = crate::session::get_app_dir().unwrap();
+        assert_eq!(
+            config.spec.command,
+            format!("{}/bin/opencode", data_dir.to_string_lossy())
+        );
+        assert_eq!(config.spec.args, ["--verbose", "acp"]);
+    }
+
+    /// A cold install checks the agent CLI without writing it into the launch env, so a
+    /// fallback to another adapter cannot read it as the operator's.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn adapter_setup_leaves_the_agent_cli_env_to_the_launch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "codex");
+        let _env = crate::session::test_support::isolate_home(tmp.path()).and_set("PATH", &bin);
+        let _unset =
+            crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = installs.clone();
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let operator = ("CODEX_PATH".to_string(), "/opt/codex".to_string());
+        for environment in [vec![], vec![operator]] {
+            let mut config = runner_config(tmp.path().join("unused.sock"));
+            config.cwd = tmp.path().to_path_buf();
+            config.spec.command = "codex-acp".into();
+            config.host_environment = environment.clone();
+            let setup = set_up_adapter(
+                Some(&installer),
+                &mut config,
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+            assert!(matches!(setup, AdapterSetup::Ready));
+            assert_eq!(config.host_environment, environment);
+        }
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -8185,68 +9149,361 @@ time.sleep(60)
         assert!(degraded_notices(&events).is_empty());
     }
 
+    /// A plugin update between setup and startup, of its env alone too, prepares the launch
+    /// again from the current definition, once, so the adapter starts with the env that
+    /// version declares; a second update fails it before anything starts, and so does the
+    /// plugin's removal, which nothing replaces (`None`).
     #[tokio::test]
     #[serial_test::serial]
-    async fn neutral_boot_falls_back_at_most_once() {
-        let (result, configs, events) = spawn_with_proxy(
-            "s-neutral-twice",
-            ProxyFailurePolicy::NeutralBoot,
-            vec![Err(bad_hello()), Err(bad_hello())],
-        )
-        .await;
-        assert!(matches!(result, Err(SupervisorError::Acp(_))));
-        assert_eq!(configs.len(), 2);
-        assert!(degraded_notices(&events).is_empty());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn neutral_boot_ignores_failures_the_proxy_did_not_cause() {
-        let (result, configs, _) = spawn_with_proxy(
-            "s-neutral-path",
-            ProxyFailurePolicy::NeutralBoot,
-            vec![Err(AcpError::ProjectPathMissing {
-                path: "/gone".into(),
-            })],
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(SupervisorError::Acp(AcpError::ProjectPathMissing { .. }))
-        ));
-        assert_eq!(configs.len(), 1);
-
-        let (result, configs, events) = spawn_with_proxy(
-            "s-neutral-config",
-            ProxyFailurePolicy::NeutralBoot,
-            vec![Err(AcpError::ProxyLaunchConfig("disk full".into()))],
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(SupervisorError::Acp(AcpError::ProxyLaunchConfig(_)))
-        ));
-        assert_eq!(
-            configs.len(),
-            1,
-            "a config write failure is not the proxy's"
-        );
-        assert!(degraded_notices(&events).is_empty());
-    }
-
-    #[test]
-    fn a_proxy_hello_fault_does_not_blame_the_adapter_binary() {
-        assert!(!blames_adapter_binary(&bad_hello()));
-        let detail = StartupErrorDetail::MissingAgentInfo {
-            expected_package: "claude-agent-acp".into(),
-            install_command: "npm i".into(),
-            auto_install: false,
+    async fn a_definition_change_at_startup_prepares_the_launch_again_once() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |[pin, region, key]: [&str; 3]| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n\
+                 [agent_integrations.acp.env]\nallowlist = [\"{key}\"]\n\
+                 defaults = {{ ZZ_REGION = \"{region}\" }}\n"
+            )
         };
-        let adapter =
-            AcpError::IncompatibleAgent(Box::new(crate::acp::acp_client::IncompatibleAgentError {
-                message: detail.user_message(),
-                detail,
+        let first = ["1.0.0", "us", "ZZ_KEY"];
+        for (updates, starts) in [
+            (vec![Some(["2.0.0", "eu", "ZZ_KEY"])], true),
+            (vec![Some(["1.0.0", "eu", "ZZ_KEY"])], true),
+            (vec![Some(["1.0.0", "us", "ZZ_OTHER"])], true),
+            (
+                vec![
+                    Some(["2.0.0", "eu", "ZZ_KEY"]),
+                    Some(["3.0.0", "eu", "ZZ_KEY"]),
+                ],
+                false,
+            ),
+            (vec![None], false),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version(first));
+            let expected: Vec<_> = std::iter::once(first).chain(updates[0]).collect();
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
+            let launches: Arc<std::sync::Mutex<Vec<[String; 3]>>> = Default::default();
+            let seen = launches.clone();
+            let launcher: super::super::Launcher = Arc::new(
+                move |mut config: SpawnConfig, id: AcpSessionId| {
+                    match updates.lock().unwrap().pop_front() {
+                        Some(Some(update)) => install_zeta_acp_plugin(&version(update)),
+                        Some(None) => crate::session::test_support::install_agent_plugin(
+                            "aoe.zeta",
+                            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n",
+                        ),
+                        None => {}
+                    }
+                    let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+                    let env = config.spec.plugin_env.as_ref().unwrap();
+                    let region = env.defaults["ZZ_REGION"].clone();
+                    let allowlist = config.spec.env_allowlist.clone().unwrap().join(",");
+                    seen.lock().unwrap().push([pin.clone(), region, allowlist]);
+                    let launched =
+                        crate::acp::acp_client::check_admitted_plugin_adapter(&mut config)
+                            .map(|()| successful_test_runner(&config, id));
+                    Box::pin(async move { launched })
+                },
+            );
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4345);
+            let (sink, _store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .without_adapter_installs();
+            let mut request = spawn_request("s-definition");
+            request.agent = "zeta".into();
+            request.tool = "zeta".into();
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            let result = sup.spawn(request, explicit).await;
+            assert_eq!(result.is_ok(), starts, "{result:?}");
+            assert_eq!(*launches.lock().unwrap(), expected);
+            let _ = sup.shutdown("s-definition").await;
+        }
+    }
+
+    /// A plugin update that lands while its proxy fails gets a start of its own; only its
+    /// failure boots neutral, once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_proxy_start_tries_the_updated_plugin_before_a_neutral_boot() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let replaced = [("1.0.0", true), ("2.0.0", true)];
+        let neutral = [("1.0.0", true), ("2.0.0", true), ("2.0.0", false)];
+        for (outcomes, expected, notices) in [
+            (vec![false, true], &replaced[..], 0),
+            (vec![false, false, true], &neutral[..], 1),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version("1.0.0"));
+            let outcomes = std::sync::Mutex::new(std::collections::VecDeque::from(outcomes));
+            let launches: Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
+            let (seen, control) = (launches.clone(), Arc::new(FakeProcessControl::default()));
+            let failed = control.clone();
+            let launcher: super::super::Launcher = Arc::new(
+                move |config: SpawnConfig, id: AcpSessionId| {
+                    let mut seen = seen.lock().unwrap();
+                    let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+                    seen.push((pin.clone(), config.proxy.is_some()));
+                    if seen.len() == 1 {
+                        install_zeta_acp_plugin(&version("2.0.0"));
+                    }
+                    let pid = 4400 + seen.len() as u32;
+                    let launched = if outcomes.lock().unwrap().pop_front().unwrap() {
+                        Ok(successful_test_runner(&config, id))
+                    } else {
+                        let lease = config.launch_lease.as_ref().unwrap();
+                        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                        assert!(lease.record_runner(attested_test_identity(pid, config.generation)));
+                        save_attested_test_record(&id.0, pid, config.generation);
+                        failed.alive(pid);
+                        Err(bad_hello())
+                    };
+                    Box::pin(async move { launched })
+                },
+            );
+            control.alive(4345);
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .without_adapter_installs();
+            let mut request = spawn_request("s-replaced");
+            (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            sup.spawn(request, explicit)
+                .await
+                .expect("a start succeeds");
+            let launches = launches.lock().unwrap().clone();
+            let launches: Vec<_> = launches.iter().map(|(pin, p)| (pin.as_str(), *p)).collect();
+            assert_eq!(launches, expected);
+            let events: Vec<_> = store
+                .replay_from("s-replaced", 0)
+                .unwrap()
+                .into_iter()
+                .map(|stored| stored.event.as_ref().clone())
+                .collect();
+            assert_eq!(degraded_notices(&events).len(), notices);
+            let lease = sup.workers.lock().await["s-replaced"].lease.clone();
+            assert_retired_proxy_stops_are_superseded(
+                &sup,
+                &lease,
+                4401..4400 + expected.len() as u32,
+            )
+            .await;
+            let _ = sup.shutdown("s-replaced").await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn adapter_setup_failure_leaves_the_same_conversation_startable() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, project) = isolate_home();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        crate::session::test_support::install_zeta_acp_plugin(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+             upstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n",
+        );
+        let mut row =
+            crate::session::Instance::new("setup-retry", project.path().to_str().unwrap());
+        row.id = "setup-retry".into();
+        row.source_profile = "default".into();
+        row.runtime = crate::session::View::Structured;
+        row.tool = "zeta".into();
+        row.agent_name = Some("zeta".into());
+        row.acp_session_id = Some("retained-after-install".into());
+        row.resume_intent = crate::session::ResumeIntent::Use("retained-after-install".into());
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let setups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_setups = setups.clone();
+        let launches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_launches = launches.clone();
+        let supervisor = Supervisor::new(VecSink::new())
+            .with_launcher(Arc::new(move |config, _| {
+                observed_launches
+                    .lock()
+                    .unwrap()
+                    .push(config.stored_acp_session_id);
+                Box::pin(async { Err(AcpError::Spawn("observed retry launch".into())) })
+            }))
+            .with_adapter_installer(Arc::new(move |_| {
+                let first = observed_setups.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        Err(AcpError::Spawn("fixture refused adapter setup".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
             }));
-        assert!(blames_adapter_binary(&adapter));
+        let new_request = || SpawnRequest {
+            source_profile: Some(row.source_profile.clone()),
+            agent: "zeta".into(),
+            tool: "zeta".into(),
+            cwd: project.path().to_path_buf(),
+            config_path: project.path().to_path_buf(),
+            stored_acp_session_id: row.acp_session_id.clone(),
+            ..spawn_request(&row.id)
+        };
+        let explicit = worker_registry::ResumeAuthority::Explicit;
+        let first = supervisor.spawn(new_request(), explicit).await;
+        assert!(
+            matches!(&first, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "fixture refused adapter setup"),
+            "{first:?}"
+        );
+        assert!(launches.lock().unwrap().is_empty());
+        let second = supervisor.spawn(new_request(), explicit).await;
+        assert!(
+            matches!(&second, Err(SupervisorError::Acp(AcpError::Spawn(message))) if message == "observed retry launch"),
+            "{second:?}"
+        );
+        assert_eq!(
+            launches.lock().unwrap().as_slice(),
+            [Some("retained-after-install".to_string())],
+        );
+    }
+
+    /// A plugin update during the adapter's cold install moves the launch to it before
+    /// anything starts; another update during that setup refuses the launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_definition_change_during_setup_starts_the_current_definition() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        for (updates, expected) in [
+            (vec!["2.0.0"], vec!["2.0.0"]),
+            (vec!["2.0.0", "3.0.0"], vec![]),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version("1.0.0"));
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
+            let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+                if let Some(pin) = updates.lock().unwrap().pop_front() {
+                    install_zeta_acp_plugin(&version(pin));
+                }
+                Box::pin(async { Ok(()) })
+            });
+            let launches: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let seen = launches.clone();
+            let launcher: super::super::Launcher =
+                Arc::new(move |mut config: SpawnConfig, id: AcpSessionId| {
+                    let adapter = config.spec.plugin_adapter.as_ref().unwrap();
+                    seen.lock().unwrap().push(adapter.upstream_pin.clone());
+                    let launched =
+                        crate::acp::acp_client::check_admitted_plugin_adapter(&mut config)
+                            .map(|()| successful_test_runner(&config, id));
+                    Box::pin(async move { launched })
+                });
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4345);
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .with_adapter_installer(installer);
+            let mut request = spawn_request("s-setup-change");
+            (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            let result = sup.spawn(request, explicit).await;
+            assert_eq!(result.is_ok(), !expected.is_empty(), "{result:?}");
+            assert_eq!(*launches.lock().unwrap(), expected);
+            let events: Vec<_> = store
+                .replay_from("s-setup-change", 0)
+                .unwrap()
+                .into_iter()
+                .map(|stored| stored.event.as_ref().clone())
+                .collect();
+            assert!(degraded_notices(&events).is_empty());
+            let _ = sup.shutdown("s-setup-change").await;
+        }
+    }
+
+    /// A neutral boot whose setup sees the definition change again after its one move refuses
+    /// the launch: only a change the launcher detects earns another start.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_neutral_setup_that_exhausts_its_move_refuses_the_launch() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, _temp) = isolate_home();
+        install_zeta_acp_plugin(&version("1.0.0"));
+        // The first setup keeps 1.0.0; the neutral boot's setup and its redo each update.
+        let updates = std::sync::Mutex::new(std::collections::VecDeque::from([
+            None,
+            Some("2.0.0"),
+            Some("3.0.0"),
+        ]));
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            if let Some(Some(pin)) = updates.lock().unwrap().pop_front() {
+                install_zeta_acp_plugin(&version(pin));
+            }
+            Box::pin(async { Ok(()) })
+        });
+        let launches: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+        let (seen, control) = (launches.clone(), Arc::new(FakeProcessControl::default()));
+        let failed = control.clone();
+        let launcher: super::super::Launcher =
+            Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
+                seen.lock().unwrap().push(config.proxy.is_some());
+                let lease = config.launch_lease.as_ref().unwrap();
+                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                assert!(lease.record_runner(attested_test_identity(4401, config.generation)));
+                save_attested_test_record(&id.0, 4401, config.generation);
+                failed.alive(4401);
+                Box::pin(async { Err(bad_hello()) })
+            });
+        let (sink, _store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink)
+            .with_process_control(control)
+            .with_launcher(launcher)
+            .with_adapter_installer(installer);
+        let mut request = spawn_request("s-neutral-setup");
+        (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+        let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+        let result = sup.spawn(request, explicit).await;
+        let changed = matches!(
+            result,
+            Err(SupervisorError::Acp(
+                AcpError::AdapterDefinitionChanged { .. }
+            ))
+        );
+        assert!(changed, "{result:?}");
+        assert_eq!(
+            *launches.lock().unwrap(),
+            [true],
+            "no launch after the setup"
+        );
+        let _ = sup.shutdown("s-neutral-setup").await;
     }
 }

@@ -4,6 +4,7 @@ import { act } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { vi } from "vitest";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
+import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
 import { CLAUDE_PROFILE } from "../../lib/__tests__/agentProfileFixtures";
 export { currentControlSnapshot } from "../../../tests/helpers/acpControlSnapshot";
 
@@ -38,11 +39,18 @@ export class FakeWebSocket {
 
   send(): void {}
 
-  open(): void {
+  /** Transport open without the daemon hello. */
+  openRaw(): void {
     act(() => {
       this.readyState = FakeWebSocket.OPEN;
       this.onopen?.(new Event("open"));
     });
+  }
+
+  /** Transport open followed by the daemon's hello. */
+  open(version: number = RUNTIME_PROTOCOL_VERSION): void {
+    this.openRaw();
+    this.message({ kind: "protocol", version });
   }
 
   drop(): void {
@@ -90,7 +98,11 @@ export function installAcpFakes(route: Route = () => undefined): Call[] {
         headers: (init?.headers ?? {}) as Record<string, string>,
       };
       calls.push(call);
-      const res = await route(call);
+      const cut = new Promise<never>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+      cut.catch(() => {}); // also aborted once the route answered
+      const res = await Promise.race([route(call), cut]);
       if (res) return res;
       return call.url.includes("/acp/replay") ? emptyReplay() : json({});
     }),

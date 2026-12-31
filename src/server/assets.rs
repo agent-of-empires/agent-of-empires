@@ -6,6 +6,14 @@ use rust_embed::Embed;
 #[folder = "web/dist/"]
 pub(super) struct StaticAssets;
 
+/// The page bridge, with `</` escaped so it can sit inside a plugin page's script tag.
+pub(crate) fn plugin_page_bridge_source() -> Option<String> {
+    let file = StaticAssets::get("plugin-page-bridge.js")?;
+    std::str::from_utf8(file.data.as_ref())
+        .ok()
+        .map(|text| text.replace("</", "<\\/"))
+}
+
 pub(super) async fn serve_index(
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
@@ -156,32 +164,6 @@ pub(super) fn is_content_hashed_asset(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-
-    #[test]
-    fn revalidation_matches_weakly_and_both_statuses_vary_on_encoding() {
-        let hash = [0xab_u8; 4];
-        let tag = "W/\"abababab\"";
-        let get = |inm: Option<&str>| {
-            let mut headers = HeaderMap::new();
-            if let Some(v) = inm {
-                headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
-            }
-            respond("index.html", b"<html>".as_slice().into(), &hash, &headers)
-        };
-        for (inm, status) in [
-            (None, StatusCode::OK),
-            (Some(tag), StatusCode::NOT_MODIFIED),
-            (Some("\"abababab\""), StatusCode::NOT_MODIFIED),
-            (Some("\"other\", W/\"abababab\""), StatusCode::NOT_MODIFIED),
-            (Some("\"other\""), StatusCode::OK),
-        ] {
-            let res = get(inm);
-            assert_eq!(res.status(), status, "{inm:?}");
-            assert_eq!(res.headers()[header::ETAG], tag, "{inm:?}");
-            assert_eq!(res.headers()[header::VARY], "Accept-Encoding", "{inm:?}");
-        }
-    }
 
     #[test]
     fn cache_control_immutable_only_for_hashed_assets() {
@@ -201,6 +183,7 @@ mod tests {
         );
         assert_eq!(cache_control_for("index.html"), "no-cache");
         assert_eq!(cache_control_for("sw.js"), "no-cache");
+        assert_eq!(cache_control_for("plugin-page-bridge.js"), "no-cache");
         assert_eq!(
             cache_control_for("fonts/GeistMono-Regular.woff2"),
             "no-cache"

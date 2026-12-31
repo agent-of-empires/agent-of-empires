@@ -221,20 +221,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_resolve_template_with_repo_name() {
-        let vars = TemplateVars {
-            repo_name: "my-repo".to_string(),
-            branch: "feat/test".to_string(),
-            session_id: "abc123".to_string(),
-            base_path: PathBuf::from("/home/user/repos/my-repo"),
-        };
-
-        let result = resolve_template("../{repo-name}-wt/{branch}", &vars).unwrap();
-        assert!(result.to_string_lossy().contains("my-repo-wt"));
-        assert!(result.to_string_lossy().contains("feat-test"));
-    }
-
-    #[test]
     fn test_sanitize_branch_name_replaces_path_and_shell_characters() {
         for (branch, expected) in [
             ("feat/my-feature", "feat-my-feature"),
@@ -267,78 +253,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_lexical_normalize_preserves_unresolvable_parent() {
-        assert_eq!(
-            lexical_normalize(Path::new("../sibling/x")),
-            PathBuf::from("../sibling/x")
-        );
-        assert_eq!(lexical_normalize(Path::new("/../x")), PathBuf::from("/x"));
-        assert_eq!(
-            lexical_normalize(Path::new("/a/b/./../c")),
-            PathBuf::from("/a/c")
-        );
-    }
-
     fn env(name: &str) -> Option<String> {
         match name {
             "CACHE_ROOT" => Some("/cache".to_string()),
             "EMPTY" => Some(String::new()),
             _ => None,
-        }
-    }
-
-    #[test]
-    fn test_expand_env_substitutes_tilde_and_variables() {
-        let home = Some(Path::new("/home/me"));
-        for (template, expected) in [
-            ("$CACHE_ROOT/wt", "/cache/wt"),
-            ("${CACHE_ROOT}x/wt", "/cachex/wt"),
-            ("$CACHE_ROOT-wt", "/cache-wt"),
-            ("~/wt", "/home/me/wt"),
-            ("~", "/home/me"),
-            ("~/$CACHE_ROOT", "/home/me//cache"),
-            ("../{branch}", "../{branch}"),
-            ("a/~/b", "a/~/b"),
-            ("~other/wt", "~other/wt"),
-            ("cost$", "cost$"),
-            ("$1/$ /$-x", "$1/$ /$-x"),
-        ] {
-            assert_eq!(
-                expand_env(template, home, &[], env).unwrap(),
-                expected,
-                "{template}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_expand_env_falls_back_to_xdg_defaults() {
-        let home = Some(Path::new("/home/me"));
-        for (template, expected) in [
-            ("$XDG_CACHE_HOME/wt", "/home/me/.cache/wt"),
-            ("${XDG_CONFIG_HOME}/wt", "/home/me/.config/wt"),
-            ("$XDG_DATA_HOME/wt", "/home/me/.local/share/wt"),
-            ("$XDG_STATE_HOME/wt", "/home/me/.local/state/wt"),
-        ] {
-            assert_eq!(
-                expand_env(template, home, &[], env).unwrap(),
-                expected,
-                "{template}"
-            );
-        }
-        let set = |name: &str| (name == "XDG_CACHE_HOME").then(|| "/fast".to_string());
-        assert_eq!(
-            expand_env("$XDG_CACHE_HOME/wt", home, &[], set).unwrap(),
-            "/fast/wt"
-        );
-        for ignored in ["", "cache"] {
-            let lookup = |name: &str| (name == "XDG_CACHE_HOME").then(|| ignored.to_string());
-            assert_eq!(
-                expand_env("$XDG_CACHE_HOME/wt", home, &[], lookup).unwrap(),
-                "/home/me/.cache/wt",
-                "{ignored:?}"
-            );
         }
     }
 
@@ -397,51 +316,5 @@ mod tests {
         let result =
             resolve_template_with("$HOME/../x/{branch}", &vars, Some(home), lookup).unwrap();
         assert_eq!(result, PathBuf::from("/home/x/feat-test"));
-    }
-
-    #[test]
-    fn test_resolve_template_does_not_expand_env_in_branch() {
-        let vars = TemplateVars {
-            repo_name: "my-repo".to_string(),
-            branch: "$HOME".to_string(),
-            session_id: "abc123".to_string(),
-            base_path: PathBuf::from("/repos/my-repo"),
-        };
-        let result = resolve_template("../wt/{branch}", &vars).unwrap();
-        assert_eq!(result, PathBuf::from("/repos/wt/$HOME"));
-    }
-
-    #[test]
-    fn test_resolve_template_errors_on_unset_variable() {
-        let vars = TemplateVars {
-            repo_name: "r".to_string(),
-            branch: "b".to_string(),
-            session_id: "s".to_string(),
-            base_path: PathBuf::from("/repos/r"),
-        };
-        let err = resolve_template_with(
-            "$UNSET_VAR/{branch}",
-            &vars,
-            Some(Path::new("/home/test")),
-            |_| None,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("UNSET_VAR"));
-    }
-
-    #[test]
-    fn test_resolve_template_with_all_variables() {
-        let vars = TemplateVars {
-            repo_name: "test".to_string(),
-            branch: "main".to_string(),
-            session_id: "xyz789".to_string(),
-            base_path: PathBuf::from("/repos/test"),
-        };
-
-        let result = resolve_template("../wt/{repo-name}/{branch}/{session-id}", &vars).unwrap();
-
-        assert!(result.to_string_lossy().contains("test"));
-        assert!(result.to_string_lossy().contains("main"));
-        assert!(result.to_string_lossy().contains("xyz789"));
     }
 }

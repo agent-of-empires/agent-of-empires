@@ -20,6 +20,9 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  AgentExtensionDecision,
+  AgentExtensionOffer,
+  McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
   SettingsFieldDescriptor,
@@ -31,14 +34,28 @@ import type {
   SuggestionPresetEntry,
   SuggestionsSnapshot,
 } from "./types";
-import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import {
+  PROMPT_ORIGIN_HEADERS,
+  type AcpAttachment,
+  type ConfigOptionDescriptor,
+  type PromptAttachmentInput,
+} from "./acpTypes";
+import type { FreeTextOptions } from "./agentProfile";
+import type { LivePaneControl } from "./liveControl";
+import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
+import { HOME_OWNER } from "./panes";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
-import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
+
+const asPayload = (value: unknown): Payload | null =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Payload) : null;
+
+const readPayload = (res: Response): Promise<Payload | null> => res.json().then(asPayload, () => null);
 
 interface Reply {
   ok: boolean;
@@ -183,6 +200,29 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T | null> 
 
 // --- Sessions ---
 
+/**
+ * `GET /api/sessions/{id}/surfaces`: what this Session's runtime can serve a Client.
+ * Each capability is `worker` where the Daemon carries it, `plugin` where the agent's
+ * integration observes or answers it, and `none` where nothing does.
+ */
+export interface SessionSurfaces {
+  runtime: "pane" | "worker";
+  /** Absent on a worker runtime, whose agent is a piped adapter with no terminal. */
+  terminal: { keys: boolean; live_send: string; attachment: string } | null;
+  structured: {
+    transcript: "worker" | "plugin" | "none";
+    prompt: "worker" | "plugin" | "none";
+    plan: "worker" | "plugin" | "none";
+    approvals: "control" | "plugin" | "none";
+    keys: boolean;
+  };
+}
+
+/** Read-only, so it also works under `--read-only`. Null when the read failed. */
+export function fetchSessionSurfaces(id: string, signal?: AbortSignal): Promise<SessionSurfaces | null> {
+  return fetchJson<SessionSurfaces>(`/api/sessions/${encodeURIComponent(id)}/surfaces`, { signal });
+}
+
 export interface RuntimeCursor {
   epoch: string;
   revision: bigint;
@@ -205,7 +245,7 @@ export type SessionSettingOutcome =
 /** The one grouping and sort every Client shows, owned by the Daemon. */
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: "custom" | "newest" | "last_activity" | "name";
   /** The Client kind that last changed the grouping or the sort. */
   changed_by?: "tui" | "web";
   /** The label of a plugin sort a web dashboard applies in place of `sort`. */
@@ -227,8 +267,12 @@ export interface SessionsEnvelope {
   sidebar_view?: SidebarView;
   /** Each profile's Group paths in the Custom order of its Group headers. */
   group_order?: Record<string, string[]>;
+  /** Each profile's hidden Groups with no hidden Group above them, those without Sessions included. */
+  hidden_groups?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
+  /** The Daemon couldn't read everything, so a Session missing here may still exist. */
+  incomplete?: boolean;
   cursor: RuntimeCursor;
 }
 
@@ -347,7 +391,7 @@ export type WriteResult =
 export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
 
 // A write that never answers would hold polls off its value forever; past this it counts as failed.
-const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+export const WRITE_RECEIPT_DEADLINE_MS = 15_000;
 
 function writeResult(res: Response): WriteResult {
   if (res.ok) {
@@ -435,19 +479,13 @@ export async function ensureSession(id: string, signal?: AbortSignal): Promise<E
       method: "POST",
       signal,
     });
-    const body = await res.json().catch(() => ({}));
+    const body = await readPayload(res);
+    const message = stringField(body, "message");
     if (!res.ok) {
-      return {
-        ok: false,
-        error: typeof body.error === "string" ? body.error : undefined,
-        message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
-      };
+      return { ok: false, error: stringField(body, "error"), message: message ?? `Server error (${res.status})` };
     }
-    return {
-      ok: true,
-      status: body.status as "alive" | "restarted" | undefined,
-      message: typeof body.message === "string" ? body.message : undefined,
-    };
+    const status = body?.status;
+    return { ok: true, status: status === "alive" || status === "restarted" ? status : undefined, message };
   } catch (e) {
     if ((e as { name?: string }).name === "AbortError") {
       return { ok: false, error: "aborted" };
@@ -481,13 +519,13 @@ export async function ensureTerminal(
         signal,
       });
       if (res.ok) return { ok: true };
-      const body = await res.json().catch(() => ({}));
+      const body = await readPayload(res);
       if (signal?.aborted) return { ok: false, error: "aborted" };
-      launching = body.error === "lifecycle_busy" && body.operation === "launch";
+      launching = body?.error === "lifecycle_busy" && body.operation === "launch";
       result = {
         ok: false,
-        error: typeof body.error === "string" ? body.error : undefined,
-        message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
+        error: stringField(body, "error"),
+        message: stringField(body, "message") ?? `Server error (${res.status})`,
       };
     } catch (e) {
       if (signal?.aborted) return { ok: false, error: "aborted" };
@@ -499,6 +537,40 @@ export async function ensureTerminal(
     if (signal?.aborted) return { ok: false, error: "aborted" };
     if (Date.now() >= deadline) return result;
   }
+}
+
+// Starts without an answer yet. The Daemon finishes one whose tab is gone, so none is aborted and a close waits for it.
+const homeStarts = new Map<number, Promise<EnsureSessionResult>>();
+
+/** Starts shell `index` of the home terminal, or finds the running one. */
+export function ensureHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  const start = homeStarts.get(index) ?? startHomeTerminal(index).finally(() => homeStarts.delete(index));
+  homeStarts.set(index, start);
+  return start;
+}
+
+async function startHomeTerminal(index: number): Promise<EnsureSessionResult> {
+  try {
+    const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST" });
+    const body = await readPayload(res);
+    if (res.ok) {
+      rememberHomeShell(index, body?.input_pane);
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: stringField(body, "error"),
+      message: stringField(body, "message") ?? `Server error (${res.status})`,
+    };
+  } catch (e) {
+    return { ok: false, message: e instanceof Error ? e.message : "Network error" };
+  }
+}
+
+/** The home terminal's running shells, or null when the Daemon didn't say. */
+export async function fetchHomeTerminals(): Promise<number[] | null> {
+  const body = await fetchJson<{ running?: unknown }>("/api/home-terminal");
+  return Array.isArray(body?.running) ? body.running.filter((i): i is number => typeof i === "number") : null;
 }
 
 function fileToBase64(blob: Blob): Promise<string> {
@@ -527,33 +599,67 @@ export async function loadStoredAttachment(a: AcpAttachment): Promise<PromptAtta
   }
 }
 
-/**
- * Upload a clipboard image pasted into the live terminal. The host writes it
- * into the session worktree and returns the path the tmux pane can read, so
- * the CLI agent (e.g. Claude Code) attaches it. Returns null on any failure.
- * See #2678.
- */
-export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
+const PASTE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+/** An image the Daemon did not store: over its size limit, not a format it accepts, or any other failure. */
+export class PasteImageError extends Error {
+  readonly reason: "too_large" | "unsupported" | "failed";
+  constructor(reason: PasteImageError["reason"]) {
+    super(`image upload ${reason}`);
+    this.reason = reason;
+  }
+}
+
+/** Returns the image path visible to the receiving terminal, or null if upload admission was revoked. */
+export async function pasteImage(
+  id: string,
+  file: File,
+  surface: LivePaneControl["surface"],
+  canUpload: () => boolean,
+): Promise<string | null> {
+  if (!canUpload()) return null;
+  // Refused before it is read and encoded; the Daemon's MAX_PASTE_IMAGE_BYTES still decides.
+  if (file.size > PASTE_IMAGE_MAX_BYTES) throw new PasteImageError("too_large");
+  let reply: Reply;
   try {
-    if (!canUpload()) return null;
     const data = await fileToBase64(file);
     if (!canUpload()) return null;
-    const body = await fetchJson<Payload>(
-      `/api/sessions/${id}/paste-image`,
-      jsonInit("POST", { mime_type: file.type, data }),
-    );
-    return stringField(body, "path") ?? null;
+    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data, surface }));
   } catch {
-    return null;
+    throw new PasteImageError("failed");
   }
+  const path = reply.ok ? stringField(reply.payload, "path") : undefined;
+  if (path !== undefined) return path;
+  if (reply.status === 413) throw new PasteImageError("too_large");
+  // The Daemon's 400s for an encoded file are an empty one or bytes that are not an accepted image.
+  throw new PasteImageError(reply.status === 400 ? "unsupported" : "failed");
 }
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
  *  is the primary terminal shared with the native TUI and cannot be killed
  *  from the web UI (the server rejects it); closing that tab only hides it. */
-export async function killTerminal(id: string, index: number): Promise<boolean> {
+export function killTerminal(id: string, index: number): Promise<boolean> {
+  if (id !== HOME_OWNER) return fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+  const kill = homeKills.get(index) ?? killHomeTerminal(index).finally(() => homeKills.delete(index));
+  homeKills.set(index, kill);
+  return kill;
+}
+
+// Closes without an answer yet. A second one shares it: a later answer of its own could close a new tab with the number.
+const homeKills = new Map<number, Promise<boolean>>();
+
+/** Ends shell `index` of the home terminal. One that ended needs no request. */
+async function killHomeTerminal(index: number): Promise<boolean> {
   try {
-    return await fetchOk(`/api/sessions/${id}/terminal?index=${index}`, { method: "DELETE" });
+    await homeStarts.get(index);
+    const pane = homeShellPane(index);
+    if (pane !== null) {
+      const init = jsonInit("DELETE", { input_pane: JSON.parse(pane) as unknown });
+      const signal = AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS);
+      if (!(await fetchOk(`/api/home-terminal?index=${index}`, { ...init, signal }))) return false;
+    }
+    homeShellClosed(index);
+    return true;
   } catch {
     return false;
   }
@@ -627,11 +733,8 @@ export function sessionRawFileUrl(id: string, filePath: string): string {
 // --- Settings ---
 
 /** Sections and fields come from the server schema (`SchemaSettings`, generated), so a name the
- *  server lacks fails to compile. `app_state`, `hooks` and plugin sections are outside the schema. */
+ *  server lacks fails to compile. `hooks` and plugin sections are outside the schema. */
 export type SettingsResponse = SchemaSettings & {
-  app_state?: {
-    has_seen_web_tour?: boolean;
-  };
   hooks?: HooksOverride;
 } & { [K in `plugin:${string}`]?: Record<string, unknown> };
 
@@ -663,9 +766,9 @@ export function fetchSystemHealth(): Promise<SystemHealth | null> {
 
 /** Settings as they apply: the served profile's overrides over the
  *  machine-wide values, or `profile`'s when named. */
-export function fetchSettings(profile?: string): Promise<SettingsResponse | null> {
+export function fetchSettings(profile?: string, signal?: AbortSignal): Promise<SettingsResponse | null> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return fetchJson<SettingsResponse>(`/api/settings${params}`);
+  return fetchJson<SettingsResponse>(`/api/settings${params}`, signal && { signal });
 }
 
 /** The machine-wide layer alone, for editors that show or set the value a
@@ -720,8 +823,8 @@ export async function fetchCityHallBundle(): Promise<string> {
   if (!res.ok) {
     // The failure body is JSON (`{error, message}`); fall back to the status
     // when it is not, e.g. the 403 CityHall client mode returns.
-    const detail = await res.json().catch(() => null);
-    throw new Error(detail?.message ?? `Export failed (HTTP ${res.status})`);
+    const detail = await readPayload(res);
+    throw new Error(stringField(detail, "message") ?? `Export failed (HTTP ${res.status})`);
   }
   return res.text();
 }
@@ -738,8 +841,8 @@ export interface LogsSnapshot {
 export async function fetchLogs(lines: number, signal?: AbortSignal): Promise<LogsSnapshot> {
   const res = await fetch(`/api/system/logs?lines=${lines}`, { signal });
   if (!res.ok) {
-    const detail = await res.json().catch(() => null);
-    throw new Error(detail?.message ?? `Could not load logs (HTTP ${res.status})`);
+    const detail = await readPayload(res);
+    throw new Error(stringField(detail, "message") ?? `Could not load logs (HTTP ${res.status})`);
   }
   return (await res.json()) as LogsSnapshot;
 }
@@ -758,14 +861,34 @@ const SETUP_REQUEST_TIMEOUT_MS = 15_000;
  *  hand-written per-field JSX. */
 export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
   if (!schemaPromise) {
-    schemaPromise = fetchJson<SettingsFieldDescriptor[]>("/api/settings/schema", {
-      signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
-    }).then((s) => {
+    const read: Promise<SettingsFieldDescriptor[] | null> = fetchJson<SettingsFieldDescriptor[]>(
+      "/api/settings/schema",
+      { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) },
+    ).then((s) => {
+      // A refresh overtook this read, so its schema may be out of date.
+      if (schemaPromise !== read) return getSettingsSchema();
       if (!s) schemaPromise = null;
+      else for (const listener of schemaListeners) listener(s);
       return s;
     });
+    schemaPromise = read;
   }
   return schemaPromise;
+}
+
+const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
+
+/** Calls `listener` when a schema fetch succeeds, so a caller whose own fetch failed hears about a later retry.
+ *  Returns the unsubscribe. */
+export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
+  schemaListeners.add(listener);
+  return () => schemaListeners.delete(listener);
+}
+
+/** Reads the schema again: turning a plugin on, off or to another version changes the settings it holds. */
+export function refreshSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
+  schemaPromise = null;
+  return getSettingsSchema();
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
@@ -797,6 +920,8 @@ export interface PluginView {
   ui_contributions: { slot: string; id: string }[];
   granted: boolean;
   needs_reapproval: boolean;
+  /** The installed commit or file hash, null when none is recorded. A reinstall can change it but not `version`. */
+  revision: string | null;
 }
 
 export interface PluginListResponse {
@@ -954,6 +1079,8 @@ export async function fetchPluginDetails(source: string): Promise<PluginDetailRe
 export interface PluginUpdateUiView {
   slot: string;
   id: string;
+  /** The command a page's terminal view runs on the host. */
+  terminal?: string;
 }
 
 /** One changelog item between the installed and target version: a release's
@@ -980,13 +1107,40 @@ export interface PluginAgentKey {
   value: string;
 }
 
+export type PluginAgentYolo =
+  | { kind: "flag"; flag: string }
+  | { kind: "always" }
+  | { kind: "env"; key: string; value: string }
+  | { kind: "either_generation"; legacy_help_flag?: string; legacy: PluginAgentYolo; current: PluginAgentYolo };
+
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
+  oneshot_flag_takes_prompt?: boolean;
   instruction_flag?: string;
   model_flag?: string;
-  yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
+  session_name_flag?: string;
+  oneshot_cheap_model?: string;
+  resume_command?: string;
+  managed_argv?: {
+    value_options?: string[];
+    switches?: string[];
+    forbidden_subcommands?: string[];
+    selector_flags?: string[];
+    hook_disabling?: string[];
+    hook_disabling_unless?: { option: string; contains: string }[];
+  };
+  startup_turns?: {
+    value_options?: string[];
+    optional_value_options?: string[];
+    switches?: string[];
+  };
+  fork?: { args: string };
+  yolo?: PluginAgentYolo;
   container_env?: Record<string, string>;
+  /** Environment the launch adds on the host and in a sandbox, templated over
+   *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */
+  env?: Record<string, string>;
   install_hint?: string;
   host_only?: boolean;
   send_keys_enter_delay_ms?: number;
@@ -1012,21 +1166,71 @@ export interface PluginAgentProfile {
   skills?: boolean;
   subagent_tool_names?: string[];
   mcp_prefixes?: string[];
+  mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
-  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
+  free_text_options?: FreeTextOptions | null;
+  clear_aliases?: string[];
+  compact_aliases?: string[];
+  clear_requires_driven_reset?: boolean | null;
+  yolo_mode_id?: string | null;
+  legacy_mode_fallback?: boolean | null;
+  use_agent_wording?: boolean | null;
+  sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
+  startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
+  startup_banner?: { gate?: string | null; lines: string[] } | null;
+}
+
+export interface PluginAcpDeclaration {
+  id: string;
+  aliases?: string[];
+  display_name: string;
+  proxy: { command: string };
+  adapter?: {
+    upstream_package: string;
+    upstream_pin: string;
+    package_dir: string;
+    agent_cli?: { binary: string; env: string; display_name?: string };
+    binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
+  };
+  adapter_args?: string[];
+  structured_fork?: boolean;
+  env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
+  compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
+  profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
+  failure_policy: "neutral_boot" | "refuse";
+  transcript_shared_with_cli?: boolean;
+}
+
+export interface PluginAgentPaneRule {
+  status: "running" | "waiting" | "idle" | "error";
+  contains?: string;
+  regex?: string;
+}
+
+export interface PluginAgentSandboxMount {
+  host_dir: string;
+  container_dir: string;
+  copy_files?: string[];
+  copy_dirs?: string[];
+  preserve_files?: string[];
+  follow_imports_in?: string[];
+  home_seed_files?: { name: string; seed: string }[];
 }
 
 export interface PluginAgentIntegration {
   tool: string;
+  acp?: PluginAcpDeclaration;
   command?: string;
   provider_versions?: string[];
   replies?: boolean;
   launch?: PluginAgentLaunch;
-  detection?: { mode: "native_only" };
+  detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
+  sandbox_mounts?: PluginAgentSandboxMount[];
 }
 
 /** Structured disclosure for a capability-expanding plugin update, mirroring the
@@ -1046,6 +1250,8 @@ export interface PluginUpdateConsent {
   sandbox_report_dir: string;
   runtime_change: string | null;
   trust_downgrade: boolean;
+  /** Files the plugin runs that were edited since the last approval; the update discards the edits. */
+  replaced_files: string[];
   fingerprint: string;
   stays_active_if_declined: boolean;
   changelog: PluginUpdateChangelog;
@@ -1263,6 +1469,8 @@ export type PluginUiSlot =
  *  `slot`; the dashboard renders it (no plugin code runs here). */
 export interface PluginUiEntry {
   plugin_id: string;
+  /** The plugin's manifest display name, resolved by the Daemon when present. */
+  plugin_name?: string;
   slot: PluginUiSlot;
   id: string;
   session_id?: string;
@@ -1299,6 +1507,44 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** The page's plugin answers the command palette's search. Absent on older daemons. */
+  search?: boolean;
+  /** The worker that answers it now, which another start names differently. Absent while none can. */
+  search_worker?: string;
+  /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
+  placement?: "header" | "sidebar";
+  /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
+  split_view?: boolean;
+  /** The page may load `https:` images, as a featured plugin's may. Absent on older daemons. */
+  web_images?: boolean;
+  /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
+  hidden?: boolean;
+  /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
+  revision?: string | null;
+}
+
+/** What a page's plugin found, best first; the Daemon has checked and cut it. */
+export interface PluginSearchResults {
+  /** How many the plugin has, which can be more than `results`. */
+  total: number;
+  results: {
+    title: string;
+    /** The page's `?link=` value. */
+    link: string;
+    detail?: string;
+    meta?: string;
+    status?: { text: string; tone?: PluginUiTone; icon?: string };
+    at?: string;
+  }[];
+}
+
+/** Null when the plugin gave no answer. */
+export function searchPluginPage(
+  pageUrl: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<PluginSearchResults | null> {
+  return fetchJson<PluginSearchResults>(`${pageUrl}/search?q=${encodeURIComponent(query)}`, { signal });
 }
 
 export interface PluginUiState {
@@ -1308,11 +1554,18 @@ export interface PluginUiState {
   pages?: PluginPage[];
   /** Mutation counter per plugin, then per scope (session id, or `""` for global). Absent on older daemons. */
   revisions?: Record<string, Record<string, number>>;
+  /** Changes when the active plugin registry changes, even without new entries. Absent on older daemons. */
+  registry_revision?: number;
+  /** Changes when the effective configuration changes, even without new entries. Absent on older daemons. */
+  config_revision?: number;
 }
 
 /** A plugin's sessions in its worker's `sessions.list` row shape; null unless it declares `session.read`. */
-export function fetchPluginSessions(pluginId: string): Promise<{ sessions: Record<string, unknown>[] } | null> {
-  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/sessions`);
+export function fetchPluginSessions(
+  pluginId: string,
+  init?: RequestInit,
+): Promise<{ sessions: Record<string, unknown>[] } | null> {
+  return fetchJson(`/api/plugins/${encodeURIComponent(pluginId)}/sessions`, init);
 }
 
 /** The host's aggregated UI-state snapshot. Returns an empty state (not null)
@@ -1334,10 +1587,12 @@ export function fetchPluginPane(
   });
 }
 
-/** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
-export async function mintPluginPageTicket(url: string): Promise<boolean> {
+/** The address to frame a page's `url` at, or null when refused. With token sign-in it carries a one-time ticket; with device binding the ticket rides an HttpOnly cookie. */
+export async function mintPluginPageTicket(url: string): Promise<string | null> {
   const reply = await send(`${url}/ticket`, { method: "POST" }).catch(() => null);
-  return reply?.ok ?? false;
+  if (!reply?.ok) return null;
+  const ticket = stringField(reply.payload, "ticket");
+  return ticket ? `${url}?ticket=${ticket}` : url;
 }
 
 export async function setPluginEnabled(id: string, enabled: boolean): Promise<PluginToggleResult> {
@@ -1380,10 +1635,11 @@ export async function invokePluginAction(
   params: Record<string, unknown> = {},
 ): Promise<PluginActionAccepted | null> {
   try {
-    const res = await fetch(
-      `/api/plugins/${encodeURIComponent(pluginId)}/action`,
-      jsonInit("POST", { method, params, session_id: sessionId ?? null }),
-    );
+    // The Daemon answers without waiting for the worker, so a slow action never runs into this.
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/action`, {
+      ...jsonInit("POST", { method, params, session_id: sessionId ?? null }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
     if (!res.ok) return null;
     const payload = (await res.json().catch(() => null)) as Payload | null;
     // A missing baseline is a sentinel, not revision 0, which would wedge the spinner.
@@ -1391,6 +1647,28 @@ export async function invokePluginAction(
     return { baselineRevision: typeof revision === "number" ? revision : null };
   } catch {
     return null;
+  }
+}
+
+/** A declared call may run for 60 s; the rest is for moving up to 16 MiB each way. */
+const PLUGIN_WORKER_CALL_TIMEOUT_MS = 180_000;
+
+/** Calls a worker method the plugin's manifest lists in `provider_calls` and returns its reply. A failure carries
+ *  the Daemon's reason, or none when the Daemon gave no readable answer. */
+export async function callPluginWorker(
+  pluginId: string,
+  name: string,
+  params: Record<string, unknown>,
+): Promise<{ ok: true; result: unknown } | { ok: false; message?: string }> {
+  try {
+    const res = await fetch(`/api/plugins/${encodeURIComponent(pluginId)}/provider-calls/${encodeURIComponent(name)}`, {
+      ...jsonInit("POST", params),
+      signal: AbortSignal.timeout(PLUGIN_WORKER_CALL_TIMEOUT_MS),
+    });
+    if (res.ok) return { ok: true, result: await res.json() };
+    return { ok: false, message: stringField((await res.json()) as Payload | null, "message") };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -1416,9 +1694,13 @@ export async function invokePluginCommand(fqid: string, sessionId: string): Prom
 /** Save settings; the server puts each field in the layer `fetchSettings`
  *  reads it from: `profile` (default: the served one) where it may override,
  *  machine-wide otherwise. */
-export function updateSettings(updates: Record<string, unknown>, profile?: string): Promise<SaveOutcome> {
+export function updateSettings(
+  updates: Record<string, unknown>,
+  profile?: string,
+  signal?: AbortSignal,
+): Promise<SaveOutcome> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return announceOutcome(sendSave(`/api/settings${params}`, jsonInit("PATCH", updates)));
+  return announceOutcome(sendSave(`/api/settings${params}`, { ...jsonInit("PATCH", updates), signal }));
 }
 
 /** An Agent's default model for new Structured view Sessions in a profile, as the Daemon resolves it. */
@@ -1465,45 +1747,15 @@ export function updateMachineSettings(updates: Record<string, unknown>): Promise
   return announceOutcome(sendSave("/api/settings?layer=machine", jsonInit("PATCH", updates)));
 }
 
-/** Like `updateMachineSettings`, but reports a needed passphrase to the caller
- *  instead of raising the global elevation prompt. */
-export async function updateMachineSettingsInline(
-  updates: Record<string, unknown>,
-): Promise<SaveOutcome | "elevation_required"> {
-  const headers = { [INLINE_ELEVATION_HEADER]: "1", "X-Aoe-Write-Stamp": `${writeTab}.${++writeSeq}` };
-  const init = { ...jsonInit("PATCH", updates, headers), signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) };
-  const reply = await send("/api/settings?layer=machine", init).catch(() => null);
-  if (reply?.status === 403 && stringField(reply.payload, "error") === "elevation_required")
-    return "elevation_required";
-  const outcome = reply ? saveOutcome(reply) : "uncertain";
-  if (outcome !== "rejected") notifySettingsChanged();
-  return outcome;
-}
-
 /**
- * Sets the global theme (name and/or color mode). Dedicated endpoint, not
+ * Sets the global theme, the web's own theme and/or the color mode. Dedicated endpoint, not
  * `PATCH /api/settings`: the theme is a global preference but cosmetic, so it
  * must not trip the passphrase/elevation wall the general settings surface
  * carries. `rejected` on read-only servers (403); `uncertain` on a network
  * failure or 5xx, where the write may still have landed.
  */
-export function updateTheme(patch: { name?: string; color_mode?: string }): Promise<SaveOutcome> {
+export function updateTheme(patch: { name?: string; web_name?: string; color_mode?: string }): Promise<SaveOutcome> {
   return announceOutcome(sendSave("/api/theme", jsonInit("PATCH", patch)));
-}
-
-/**
- * Marks the first-run dashboard tour as seen for this server. Single-purpose
- * endpoint (not PATCH /api/settings) so the cosmetic flag stays off the
- * passphrase/elevation wall. Returns false on read-only servers (403) or
- * network failure; callers treat that as nonfatal and suppress the tour in
- * memory for the current page.
- */
-export async function markWebTourSeen(): Promise<boolean> {
-  try {
-    return await fetchOk("/api/app-state/web-tour-seen", { method: "POST" });
-  } catch {
-    return false;
-  }
 }
 
 // --- Tips ---
@@ -1520,6 +1772,8 @@ export interface TipsResponse {
   enabled: boolean;
   /** Web-eligible tips in catalog order, each flagged with its seen state. */
   tips: TipDto[];
+  /** Sessions ever created, across profiles. */
+  sessions_created: number;
 }
 
 /** Fetch the web-surface tips and whether tips are enabled. Null on failure so
@@ -1528,8 +1782,8 @@ export function fetchTips(): Promise<TipsResponse | null> {
   return fetchJson<TipsResponse>("/api/tips");
 }
 
-/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Mirrors
- *  {@link markWebTourSeen}: off the elevation wall, blocked on read-only. */
+/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Off the
+ *  elevation wall, blocked on read-only. */
 export async function markTipSeen(id: string): Promise<boolean> {
   try {
     return await fetchOk("/api/app-state/tip-seen", jsonInit("POST", { id }));
@@ -1618,12 +1872,22 @@ export async function markVolumeIgnoresGlobsAcknowledged(): Promise<boolean> {
 
 // --- Profile management ---
 
-export async function createProfile(name: string): Promise<boolean> {
+/** A Profile Create or rename: taken, or why not, as the Daemon said it (trimmed), its bare status, or no answer. */
+export type ProfileWrite = { ok: true } | { ok: false; message?: string; status?: number };
+
+async function profileWrite(url: string, init: RequestInit): Promise<ProfileWrite> {
   try {
-    return await fetchOk("/api/profiles", jsonInit("POST", { name }));
+    const reply = await send(url, init);
+    if (reply.ok) return { ok: true };
+    const message = stringField(reply.payload, "message")?.trim().slice(0, 200);
+    return { ok: false, message: message || undefined, status: reply.status };
   } catch {
-    return false;
+    return { ok: false };
   }
+}
+
+export function createProfile(name: string): Promise<ProfileWrite> {
+  return profileWrite("/api/profiles", jsonInit("POST", { name }));
 }
 
 export async function deleteProfile(name: string): Promise<boolean> {
@@ -1634,12 +1898,8 @@ export async function deleteProfile(name: string): Promise<boolean> {
   }
 }
 
-export async function renameProfile(name: string, newName: string): Promise<boolean> {
-  try {
-    return await fetchOk(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
-  } catch {
-    return false;
-  }
+export function renameProfile(name: string, newName: string): Promise<ProfileWrite> {
+  return profileWrite(`/api/profiles/${encodeURIComponent(name)}/rename`, jsonInit("PATCH", { new_name: newName }));
 }
 
 export function setDefaultProfile(name: string): Promise<boolean> {
@@ -1704,9 +1964,7 @@ export function fetchResolvedTheme(name: string): Promise<ResolvedTheme | null> 
   return fetchJson<ResolvedTheme>(`/api/themes/${encodeURIComponent(name)}`);
 }
 
-/** Fetch the resolved theme for the active profile's current
- *  selection. Server reads from profile_config so per-profile overrides
- *  land in the right place. */
+/** The theme the dashboard paints: its own (`theme.web_name`), else the one it shares with the terminal app. */
 export function fetchCurrentTheme(): Promise<ResolvedTheme | null> {
   return fetchJson<ResolvedTheme>("/api/theme/current");
 }
@@ -1723,6 +1981,18 @@ export async function fetchSound(event: string): Promise<ArrayBuffer | null> {
 }
 
 // --- About / server info ---
+
+export interface ReplacedBinaryStatus {
+  report_id: number;
+  app_version: string;
+  build_version: string;
+  schema_version: number;
+  daemon_build_version: string;
+  daemon_schema_version: number;
+  can_restart: boolean;
+  restarting: boolean;
+  restart_failure: string | null;
+}
 
 export interface ServerAbout {
   version: string;
@@ -1747,6 +2017,8 @@ export interface ServerAbout {
    *  web UI; cross-device since it lives in config.toml. */
   acp_show_tool_durations: boolean;
   acp_wrap_tool_output: boolean;
+  /** Resolved `acp.show_message_times`: whether the Structured view shows when each message was sent. */
+  acp_show_message_times: boolean;
   /** Active-profile event retention cap; 0 is unlimited. Also bounds client activity. */
   acp_replay_events: number;
   /** Resolved `acp.compaction_reminder` from the active profile's
@@ -1780,15 +2052,36 @@ export interface ServerAbout {
   };
   /** This daemon run's id; a create's retries send it back as `retry_origin`. */
   create_boot_id?: string;
+  /** The Daemon's OS from its build target, as Rust's `std::env::consts::OS` names it (`"linux"`, `"macos"`).
+   *  Optional so a mocked payload can leave it out. */
+  platform?: string;
+  replaced_binary?: ReplacedBinaryStatus | null;
+}
+
+export type RestartDaemonResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+const RESTART_REQUEST_DEADLINE_MS = 10_000;
+
+export async function restartDaemon(reportId: number): Promise<RestartDaemonResult> {
+  try {
+    const res = await fetch("/api/daemon/restart", {
+      ...jsonInit("POST", { report_id: reportId }),
+      signal: AbortSignal.timeout(RESTART_REQUEST_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
   return fetchJson<ServerAbout>("/api/about", { signal });
 }
 
-/** The current daemon run's id, read fresh right before a create's first send. */
-export async function fetchCreateBootId(): Promise<string | null> {
-  return (await fetchAbout())?.create_boot_id ?? null;
+/** The current daemon run and the Profile it serves, read fresh right before a create's first send. */
+export async function fetchCreateOrigin(): Promise<{ bootId: string | null; profile?: string }> {
+  const about = await fetchAbout();
+  return { bootId: about?.create_boot_id ?? null, profile: about?.profile };
 }
 
 export interface TelemetryStatus {
@@ -1806,12 +2099,31 @@ export function fetchTelemetryStatus(): Promise<TelemetryStatus | null> {
 /// Set the opt-in state. The daemon owns the anonymous install id; the
 /// browser never posts to the telemetry backend itself. Returns the updated
 /// status, or null on failure.
-export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
-  try {
-    return await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
-  } catch {
-    return null;
+export function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
+  const save = ++telemetryConsentSaves;
+  // One write at a time, in the order the user chose, so the Daemon keeps the latest choice.
+  const sent = telemetryConsentQueue.then(() => sendTelemetryConsent(enabled, save));
+  telemetryConsentQueue = sent;
+  return sent;
+}
+let telemetryConsentSaves = 0;
+let telemetryConsentQueue: Promise<unknown> = Promise.resolve();
+
+async function sendTelemetryConsent(enabled: boolean, save: number): Promise<TelemetryStatus | null> {
+  // Not timed out: an abandoned write can still commit at the Daemon after the next choice.
+  const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
+  if (status) {
+    notifyTelemetryConsent(status);
+    return status;
   }
+  // The newest save failed: show what the Daemon holds, which an earlier save may have set.
+  if (save === telemetryConsentSaves) {
+    void fetchTelemetryStatus().then((held) => {
+      // A save made during the read is newer than what it returned.
+      if (held && save === telemetryConsentSaves) notifyTelemetryConsent(held);
+    });
+  }
+  return null;
 }
 
 /// Allowlisted usage-signal names the daemon accepts on `/api/telemetry/seen`.
@@ -2177,24 +2489,38 @@ export async function acpTerminalCheck(
 
 /** Switch a session into terminal view. Without `conversation` the server picks. `expected` is the
  *  plan the user confirmed; the server refuses with `plan_changed` when it no longer holds. A body is
- *  sent only when `conversation` or `expected` is given. `code` is the `AoE-Error-Code` of a refusal. */
+ *  sent only when `conversation` or `expected` is given. Fresh recovery can require native
+ *  history preservation. Refusals include their typed headers. */
 export async function acpDisable(
   sessionId: string,
   conversation?: "continue" | "fresh",
   expected?: Pick<TerminalCheck, "context" | "reason">,
-): Promise<{ ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string }> {
+  preserveNativeHistory?: boolean,
+): Promise<
+  { ok: true; data: ViewSwitchResponse } | { ok: false; message?: string; code?: string; managedResumeCause?: string }
+> {
   try {
     const response = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/acp/disable", {
       method: "POST",
       ...((conversation || expected) && {
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation, expected }),
+        body: JSON.stringify({
+          conversation,
+          expected,
+          ...(preserveNativeHistory && { preserve_native_history: true }),
+        }),
       }),
     });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
     const message = (await response.text()).trim();
-    const code = response.headers.get("AoE-Error-Code") ?? undefined;
-    return { ok: false, ...(message && { message }), ...(code && { code }) };
+    const code = response.headers.get("AoE-Error-Code");
+    const managedResumeCause = response.headers.get("AoE-Managed-Resume-Cause");
+    return {
+      ok: false,
+      ...(message && { message }),
+      ...(code && { code }),
+      ...(managedResumeCause && { managedResumeCause }),
+    };
   } catch {
     return { ok: false };
   }
@@ -2232,6 +2558,7 @@ export interface ServerQueuedPrompt {
   id: string;
   seq: number;
   text: string;
+  held?: boolean;
   attachments?: ServerQueuedAttachmentRef[];
   created_at: string;
   origin_device?: string | null;
@@ -2246,13 +2573,42 @@ export interface QueueAttachmentUpload {
   dataB64: string;
 }
 
-const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
+const stringList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+
+type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
+
+/** The Daemon's own word that a removal changed nothing. A 500 without it can come from a proxy, with the request still running. */
+const removalNotSaved = (response: Response) =>
+  response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved";
+
+async function queueWrite<T>(
+  sessionId: string,
+  init: RequestInit,
+  read: (response: Response) => T | Promise<T> | undefined,
+): Promise<T | "unconfirmed" | "refused"> {
+  try {
+    const response = await fetch(queuePath(sessionId), init);
+    const result = read(response);
+    if (result !== undefined) return await result;
+    if ((response.status >= 400 && response.status < 500 && response.status !== 408) || removalNotSaved(response)) {
+      return "refused";
+    }
+  } catch {
+    // The request may have reached the Daemon.
+  }
+  return "unconfirmed";
+}
+
+/** Every answer the Daemon gives to an enqueue has an id; any other body says nothing about the queue. */
+async function enqueueReceipt<T extends { id: string }>(response: Response): Promise<T> {
+  const receipt = (await response.json()) as T | null;
+  if (typeof receipt?.id !== "string") throw new TypeError("not an enqueue receipt");
+  return receipt;
+}
 
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id so an optimistic row reconciles against the returned entry; re-posting the
- *  same id updates it in place rather than duplicating. Returns the stored entry
- *  (with its assigned `seq`), `{ id, delivered: true }` when the daemon already
- *  delivered that id (nothing is queued), or null on non-2xx. */
+ *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {
@@ -2261,47 +2617,142 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered: true } | null> {
-  return fetchJson<ServerQueuedPrompt | { id: string; delivered: true }>(
-    queuePath(sessionId),
-    jsonInit(
-      "POST",
-      {
-        id: prompt.id,
-        text: prompt.text,
-        origin_device: prompt.originDevice,
-        attachments: (prompt.attachments ?? []).map((a) => ({
-          kind: a.kind,
-          mime_type: a.mimeType,
-          data: a.dataB64,
-          name: a.name,
-        })),
-      },
-      { "X-Aoe-Prompt-Origin": "dashboard" },
-    ),
+  signal?: AbortSignal,
+) {
+  const request = jsonInit(
+    "POST",
+    {
+      id: prompt.id,
+      text: prompt.text,
+      origin_device: prompt.originDevice,
+      attachments: (prompt.attachments ?? []).map((a) => ({
+        kind: a.kind,
+        mime_type: a.mimeType,
+        data: a.dataB64,
+        name: a.name,
+      })),
+    },
+    PROMPT_ORIGIN_HEADERS,
+  );
+  request.signal = signal;
+  return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
+    sessionId,
+    request,
+    (response) => (response.status === 200 ? enqueueReceipt(response) : undefined),
   );
 }
 
 /** The session's server queue, ordered by `seq` (GET /queue), or `null` when the request fails or
  *  the body isn't an array, so a failure is never mistaken for an empty queue. */
 export async function listServerQueue(sessionId: string): Promise<ServerQueuedPrompt[] | null> {
-  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId));
+  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId), {
+    cache: "no-store",
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
   return Array.isArray(rows) ? rows : null;
 }
 
-/** Replace a queued prompt's text (PATCH /queue/{id}). */
-export async function editServerQueuedPrompt(sessionId: string, promptId: string, text: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+const isQueuedPromptGone = async (response: Response) =>
+  response.status === 404 && (await response.text()) === "queued prompt not found";
+
+/** Replace a queued prompt's text (PATCH /queue/{id}). "saved" and "gone" are the Daemon's own answers; a proxy can
+ *  give the same status class. */
+export async function editServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  text: string,
+): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), {
+      ...jsonInit("PATCH", { text }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    if (response.status === 204) return "saved";
+    // The Daemon's reason is plain text; a proxy's page is not one to show.
+    if (response.status === 409 && response.headers.get("Content-Type")?.startsWith("text/plain"))
+      return { conflict: (await response.text()).slice(0, 200) };
+    return (await isQueuedPromptGone(response)) ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
-/** Remove one queued prompt (DELETE /queue/{id}). */
-export async function removeServerQueuedPrompt(sessionId: string, promptId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
+/** Whether the Daemon itself refuses to change the queue: every code of a 403 it gives on these routes. */
+const refusesQueueChange = (response: Response) =>
+  response.status === 403 &&
+  ["read_only", "cityhall_mode", "access_policy_denied"].includes(response.headers.get("AoE-Error-Code") ?? "");
+
+/**
+ * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
+ * "refused": this dashboard may not remove rows, now or on a retry.
+ * "unanswered": anything else, as a status alone can come from a proxy while the request still runs, and a 401
+ * lasts only until the next sign-in.
+ */
+export async function removeServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  removal?: string,
+  signal?: AbortSignal,
+): Promise<"removed" | "gone" | "withdrawn" | "refused" | "failed" | "unanswered"> {
+  const query = removal === undefined ? "" : `?removal=${encodeURIComponent(removal)}`;
+  try {
+    const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
+    if (response.status === 204) return "removed";
+    if (await isQueuedPromptGone(response)) return "gone";
+    if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
+      return "withdrawn";
+    }
+    if (refusesQueueChange(response)) return "refused";
+    return removalNotSaved(response) ? "failed" : "unanswered";
+  } catch {
+    return "unanswered";
+  }
 }
 
-/** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), { method: "DELETE" });
+/**
+ * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
+ * them can take the row while it is queued; `cleared` says a removal took the row out of the queue.
+ * "refused": this dashboard may not change the queue. Anything else is to ask again, "no_route" too: a Daemon
+ * without the route answers 405, but so can a proxy.
+ */
+export async function keepServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  removals: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ queued: boolean; cleared: boolean } | "refused" | "no_route" | "failed"> {
+  try {
+    const init = { ...jsonInit("POST", { removals }), signal };
+    const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
+    if (refusesQueueChange(response)) return "refused";
+    if (response.status === 405) return "no_route";
+    if (response.status !== 200) return "failed";
+    const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
+    return typeof queued === "boolean" && typeof cleared === "boolean" ? { queued, cleared } : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+/** Retry an unconfirmed Clear once with its original scope. */
+export async function clearServerQueue(
+  sessionId: string,
+  ids: readonly string[],
+): Promise<QueueWriteOutcome | "unsupported"> {
+  // Legacy Daemons implement unscoped DELETE on this URL. Never fall back to it.
+  const request = jsonInit("PATCH", { remove_ids: ids });
+  const sendClear = () =>
+    queueWrite<"accepted" | "unsupported">(
+      sessionId,
+      { ...request, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) },
+      (response) => {
+        if (response.status === 405) return "unsupported";
+        if (response.status === 204) return "accepted";
+      },
+    );
+  const first = await sendClear();
+  if (first !== "unconfirmed") return first;
+  return (await sendClear()) === "accepted" ? "accepted" : "unconfirmed";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---
@@ -2350,10 +2801,22 @@ export interface AgentInstallInfo {
   /** Whether `install-agent` would accept a request now. */
   install_allowed: boolean;
   /** Why it wouldn't: read-only and CityHall dashboards also can't respawn. */
-  install_blocked: "read_only" | "cityhall" | "setting_off" | "container_not_running" | null;
+  install_blocked:
+    | "read_only"
+    | "cityhall"
+    | "setting_off"
+    | "container_not_running"
+    | "managed"
+    | "auto_install_off"
+    | "prebuilt"
+    | null;
   sandboxed: boolean;
   /** `<runtime> exec <container> npm install -g <pkg>` for a sandboxed npm adapter. */
   container_install_command: string | null;
+  /** How AoE supplies this Session's pinned adapter, whatever this dashboard may do; null for others. */
+  managed_by: "managed" | "auto_install_off" | "prebuilt" | null;
+  /** How to install AoE's copy of a pinned adapter while automatic installs are off. */
+  doctor_command: string | null;
 }
 
 export function fetchAgentInstallInfo(sessionId: string): Promise<AgentInstallInfo | null> {
@@ -2410,6 +2873,23 @@ export async function signOutAllDevices(): Promise<boolean> {
     return await fetchOk("/api/login/logout-all", { method: "POST" });
   } catch {
     return false;
+  }
+}
+
+/**
+ * `aoe hooks approve` from the dashboard. Resolves to null once approved, or the sentence to show;
+ * on `elevation_required` the passphrase prompt opens and the sentence asks for a retry.
+ */
+export async function approveAgentHooks(): Promise<string | null> {
+  try {
+    const res = await fetch("/api/hooks/approve", { method: "POST" });
+    if (res.ok) return null;
+    if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required")
+      return "Confirm your passphrase, then allow again.";
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${res.status}).`;
+  } catch {
+    return "Couldn't reach the server.";
   }
 }
 
@@ -2539,10 +3019,11 @@ export async function listImportableSessions(agent: string, profile?: string): P
 
 /** Error bodies may be JSON `{message}` or plain text. */
 function parseApiErrorText(text: string, status: number): string {
+  const fallback = `Server error (${status})`;
   try {
-    return JSON.parse(text).message || `Server error (${status})`;
+    return stringField(asPayload(JSON.parse(text)), "message") || fallback;
   } catch {
-    return text || `Server error (${status})`;
+    return text || fallback;
   }
 }
 
@@ -2575,18 +3056,7 @@ export async function createProject(body: {
 export async function deleteProject(name: string, target: ProjectTarget): Promise<{ ok: boolean; error?: string }> {
   try {
     const res = await fetch(`/api/projects/${encodeURIComponent(name)}?${projectQuery(target)}`, { method: "DELETE" });
-    if (!res.ok) {
-      const text = await res.text();
-      try {
-        const data = JSON.parse(text);
-        return {
-          ok: false,
-          error: data.message || `Server error (${res.status})`,
-        };
-      } catch {
-        return { ok: false, error: text || `Server error (${res.status})` };
-      }
-    }
+    if (!res.ok) return { ok: false, error: parseApiErrorText(await res.text(), res.status) };
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -2609,18 +3079,7 @@ export async function updateProject(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (!res.ok) {
-      const text = await res.text();
-      try {
-        const data = JSON.parse(text);
-        return {
-          ok: false,
-          error: data.message || `Server error (${res.status})`,
-        };
-      } catch {
-        return { ok: false, error: text || `Server error (${res.status})` };
-      }
-    }
+    if (!res.ok) return { ok: false, error: parseApiErrorText(await res.text(), res.status) };
     const project = (await res.json()) as ProjectInfo;
     return { ok: true, project };
   } catch (e) {
@@ -2732,8 +3191,53 @@ export async function reviewCreationTrust(
   }
 }
 
+/** The companion extension the Daemon offers the tool, if any. A failed read is no offer. */
+export async function fetchAgentExtensionOffer(query: {
+  tool: string;
+  profile: string;
+  path: string;
+  sandbox: boolean;
+}): Promise<{ ok: boolean; offer: AgentExtensionOffer | null; message?: string }> {
+  try {
+    const params = new URLSearchParams({
+      tool: query.tool,
+      profile: query.profile,
+      path: query.path,
+      sandbox: String(query.sandbox),
+    });
+    const reply = await send(`/api/plugins/agent-extensions/offer?${params.toString()}`, {
+      headers: ACCEPT_JSON,
+    });
+    if (!reply.ok || !reply.payload) {
+      return { ok: false, offer: null, message: stringField(reply.payload, "message") };
+    }
+    const offer = reply.payload.offer as AgentExtensionOffer | null | undefined;
+    return { ok: true, offer: offer ?? null };
+  } catch (e) {
+    return { ok: false, offer: null, message: networkError(e) };
+  }
+}
+
+/** Record the user's companion extension answer with the Daemon. */
+export async function decideAgentExtension(
+  decision: AgentExtensionDecision,
+): Promise<{ ok: boolean; code?: string; message?: string }> {
+  // The create waits on this answer, so one that never comes must count as failed.
+  const result = await okWithMessage("/api/plugins/agent-extensions/decision", {
+    ...jsonInit("POST", decision),
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
+  return { ok: result.ok, code: result.code, message: result.message };
+}
+
 // The Daemon's create stages; anything else from the wire is no stage.
-const CREATE_STAGES: readonly CreateStage[] = ["preparing", "starting_container", "running_hooks", "starting"];
+const CREATE_STAGES: readonly CreateStage[] = [
+  "preparing",
+  "pulling_image",
+  "starting_container",
+  "running_hooks",
+  "starting",
+];
 
 export async function createSession(body: CreateSessionRequest): Promise<{
   ok: boolean;
@@ -2750,7 +3254,7 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   failure?: CreateFailure;
 }> {
   try {
-    const res = await fetch("/api/sessions", jsonInit("POST", body));
+    const res = await fetch("/api/sessions", jsonInit("POST", body, PROMPT_ORIGIN_HEADERS));
     if (res.status === 409 && res.headers.get("aoe-error-code") === "creation_trust_changed") {
       return {
         ok: false,
@@ -2759,37 +3263,38 @@ export async function createSession(body: CreateSessionRequest): Promise<{
       };
     }
     if (res.ok) {
-      const session = await res.json();
+      const session = (await res.json()) as SessionResponse;
       // The linked item now shows as started in every mounted suggestions view.
       if (body.suggestion) notifySuggestionsChanged();
       return { ok: true, session };
     }
     const text = await res.text();
-    let data: { error?: unknown; message?: string; [k: string]: unknown } | null = null;
+    let data: Payload | null = null;
     try {
-      data = JSON.parse(text);
+      data = asPayload(JSON.parse(text));
     } catch {
-      // Not AoE's JSON; classified below.
+      // A proxy can answer with plain text.
     }
-    // Only AoE's typed error body is a verdict. A reverse proxy's timeout or bad-gateway
-    // page says only that the upstream reply went missing, and the create may still finish.
-    if (typeof data?.error !== "string" && (res.status === 408 || res.status >= 500)) {
+    const code = stringField(data, "error");
+    // Only a typed error is a verdict; a proxy failure can leave create running.
+    if (code === undefined && (res.status === 408 || res.status >= 500)) {
       return { ok: false, error: `No answer from the server (${res.status})`, network: true };
     }
     if (!data) return { ok: false, error: `Server error (${res.status}): ${text.slice(0, 200)}` };
-    if (data.error === "create_outcome_unknown") {
-      return { ok: false, error: data.message || "Whether the session was created is unknown.", outcomeUnknown: true };
+    const message = stringField(data, "message");
+    if (code === "create_outcome_unknown") {
+      return { ok: false, error: message || "Whether the session was created is unknown.", outcomeUnknown: true };
     }
-    if (data.error !== "hooks_need_trust") {
-      const message = data.message || `Server error (${res.status})`;
-      if (typeof data.error !== "string") return { ok: false, error: message };
+    if (code !== "hooks_need_trust") {
+      const error = message || `Server error (${res.status})`;
+      if (code === undefined) return { ok: false, error };
       const stage = CREATE_STAGES.find((known) => known === data.stage) ?? null;
-      const reference = typeof data.reference === "string" ? data.reference : res.headers.get("x-request-id");
-      return { ok: false, error: message, failure: { code: data.error, message, stage, reference } };
+      const reference = stringField(data, "reference") ?? res.headers.get("x-request-id");
+      return { ok: false, error, failure: { code, message: error, stage, reference } };
     }
     return {
       ok: false,
-      error: data.message || "Repository hooks require trust",
+      error: message || "Repository hooks require trust",
       hooksNeedTrust: {
         onCreate: stringList(data.on_create),
         onLaunch: stringList(data.on_launch),
@@ -2802,41 +3307,34 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   }
 }
 
-/** Progress of an in-flight create sent with `key`; null once it has finished. */
-export async function fetchCreateProgress(key: string): Promise<CreateProgress | null> {
+/** The Daemon's answer for a `Creating` row with no create behind it, as a restart leaves one. */
+export const CREATE_OUTCOME_UNKNOWN = "create_outcome_unknown";
+
+/** Progress of an in-flight create sent with `key`; null once it has finished, or before it
+ *  is registered. `untilNamed` holds the answer until the Daemon names the Session, for at
+ *  most 10s: an answer without `session_id` means ask again. */
+export async function fetchCreateProgress(
+  key: string,
+  untilNamed = false,
+): Promise<CreateProgress | typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const res = await fetch(`/api/sessions/create-progress/${encodeURIComponent(key)}`);
-    return res.ok ? ((await res.json()) as CreateProgress) : null;
+    const res = await fetch(
+      `/api/sessions/create-progress/${encodeURIComponent(key)}${untilNamed ? "?wait=session_id" : ""}`,
+    );
+    if (res.ok) return (await res.json()) as CreateProgress;
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
   } catch {
     return null;
   }
 }
 
-// --- Clone ---
-
-export async function cloneRepo(
-  url: string,
-  opts?: { destination?: string; shallow?: boolean; bare?: boolean },
-): Promise<{ ok: boolean; path?: string; error?: string }> {
+/** Whether a Creating row has a create behind it, for a row with no `idempotency_key` to poll. */
+export async function fetchCreationOutcome(sessionId: string): Promise<typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const body: Record<string, unknown> = { url };
-    if (opts?.destination) body.destination = opts.destination;
-    if (opts?.shallow) body.shallow = true;
-    if (opts?.bare) body.bare = true;
-    const res = await fetch("/api/git/clone", jsonInit("POST", body));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: data.message || `Clone failed (${res.status})`,
-      };
-    }
-    return { ok: true, path: data.path };
-  } catch (e) {
-    return {
-      ok: false,
-      error: `Network error: ${e instanceof Error ? e.message : "connection failed"}`,
-    };
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/creation`);
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
+  } catch {
+    return null;
   }
 }
 
@@ -2970,6 +3468,99 @@ export function removePasskey(credentialId: string): Promise<boolean> {
   return fetchOk(`/api/passkeys/${encodeURIComponent(credentialId)}`, { method: "DELETE" });
 }
 
+export interface NewDeviceCode {
+  id: string;
+  code: string;
+  address: string;
+  /** What the QR code holds. */
+  link: string;
+  /** Null from a Daemon built without the dashboard. */
+  qr_svg: string | null;
+  expires_in_secs: number;
+}
+
+export type DeviceCodeStatus =
+  | { state: "open"; expires_in_secs: number }
+  | {
+      state: "claimed";
+      number: number;
+      user_agent: string;
+      ip: string;
+      expires_in_secs: number;
+    }
+  | { state: "allowed" }
+  | { state: "signed_in" }
+  | { state: "too_many_guesses" };
+
+type DeviceCodeRefusal = { ok: false; code: string | null; error: string };
+
+/** For a question whose answer the screen cannot go on without: one that hangs is given up. */
+const withDeadline = (init: RequestInit): RequestInit => ({ ...init, signal: AbortSignal.timeout(10_000) });
+
+async function deviceCodeCall<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ ok: true; value: T } | DeviceCodeRefusal> {
+  try {
+    const res = await fetch(path, withDeadline(init));
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    if (res.ok && payload) return { ok: true, value: payload as T };
+    return {
+      ok: false,
+      code: res.headers.get("AoE-Error-Code") ?? stringField(payload, "error") ?? null,
+      error: rawMessage(payload) ?? `The Daemon answered ${res.status}`,
+    };
+  } catch {
+    return { ok: false, code: null, error: "Network error" };
+  }
+}
+
+/** Make a one-time code for a new device. Elevation-gated; a 403 pops the passphrase prompt (fetch interceptor). */
+export const createDeviceCode = () => deviceCodeCall<NewDeviceCode>("/api/login/device-codes", jsonInit("POST"));
+
+export const fetchDeviceCodeStatus = (id: string) =>
+  deviceCodeCall<DeviceCodeStatus>(`/api/login/device-codes/${encodeURIComponent(id)}`);
+
+/** Sign in the device that used the code. Elevation-gated, like making the code. */
+export const allowDevice = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}/allow`, jsonInit("POST"));
+
+export const closeDeviceCode = (id: string) =>
+  deviceCodeCall<unknown>(`/api/login/device-codes/${encodeURIComponent(id)}`, jsonInit("DELETE"));
+
+/** Use a code on the new device. The number shows on both devices, for the person to compare. */
+export function claimDeviceCode(code: string): Promise<{ ok: true; number: number } | { ok: false; error: string }> {
+  return withBindingSecret("Could not create device binding for this browser", async (secret) => {
+    const claimed = await deviceCodeCall<{ number: number }>(
+      "/api/login/device/claim",
+      jsonInit("POST", { code, device_binding_secret: secret }),
+    );
+    return claimed.ok
+      ? { ok: true as const, number: claimed.value.number }
+      : { ok: false as const, error: claimed.error };
+  });
+}
+
+/** Ask, on the new device, whether the code it used was allowed. Only with `finish` does an ok answer sign in, and then
+ *  every tab of this browser. A failure to reach the Daemon, as when a phone sleeps, keeps it waiting: only the Daemon's
+ *  own refusal ends the wait. */
+export function collectDeviceSignIn(
+  code: string,
+  finish: boolean,
+): Promise<{ ok: boolean; waiting?: boolean; error?: string }> {
+  return withBindingSecret("Could not access device binding for this browser", async (secret) => {
+    const reply = await send(
+      "/api/login/device/collect",
+      withDeadline(jsonInit("POST", { code, device_binding_secret: secret, finish })),
+    ).catch(() => null);
+    if (!reply) return { ok: false, waiting: true };
+    const { ok, status, payload } = reply;
+    if (status === 202) return { ok: false, waiting: true };
+    if (ok) return { ok: true };
+    return { ok: false, waiting: status >= 500, error: rawMessage(payload) ?? "The sign-in ended" };
+  });
+}
+
 /**
  * Re-verify the passphrase to open a fresh 15-minute elevation
  * window. Required before the acp/terminal can perform
@@ -3043,7 +3634,7 @@ export async function renameSession(id: string, title: string): Promise<SessionE
     const { outcome, ...session } = mutation.session as SessionResponse & { outcome?: Payload };
     const receipt = { session, cursor: mutation.cursor };
     if (!outcome) return { ok: false, message: "Session rename outcome is unavailable; its outcome may be unknown." };
-    const warnings = stringList(outcome.warnings).filter((warning): warning is string => typeof warning === "string");
+    const warnings = stringList(outcome.warnings);
     return warnings.length > 0 ? { ok: true, ...receipt, warnings } : { ok: true, ...receipt };
   } catch {
     return { ok: false };
@@ -3157,7 +3748,7 @@ export async function setWorktreeName(id: string, name: string, renameBranch: bo
     const { outcome, ...session } = mutation.session as SessionResponse & { outcome?: Payload };
     const receipt = { session, cursor: mutation.cursor };
     if (!outcome) return { ok: false, message: "Worktree edit outcome is unavailable; its outcome may be unknown." };
-    const warnings = stringList(outcome.warnings).filter((warning): warning is string => typeof warning === "string");
+    const warnings = stringList(outcome.warnings);
     return warnings.length > 0 ? { ok: true, ...receipt, warnings } : { ok: true, ...receipt };
   } catch {
     return { ok: false };
@@ -3258,6 +3849,100 @@ export async function updateSessionGroup(id: string, group: string): Promise<Ses
   }
 }
 
+/** A saved level: the daemon's mutation, or the re-read session and snapshot cursor when only a re-read confirmed it. */
+export type McpAccessSave = { mutation: SessionMutation };
+
+/** Set a session's own aoe tools reach (`inherit` clears it). A 403 `elevation_required`
+ *  pops the global passphrase prompt (handled by the fetch interceptor). A 5xx, an unreadable
+ *  success or a lost response may follow a committed write, so the session is re-read before
+ *  the save is called failed; a 4xx rejected it before anything was stored. */
+export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoice): Promise<McpAccessSave | null> {
+  let uncertain: boolean;
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-access`,
+      jsonInit("PATCH", { mcp_access: mcpAccess }),
+    );
+    const mutation = await sessionMutation(res);
+    if (mutation) return { mutation };
+    uncertain = res.ok || res.status >= 500;
+  } catch {
+    uncertain = true;
+  }
+  if (!uncertain) return null;
+  const sessions = await fetchSessions();
+  const row = sessions?.sessions.find((session) => session.id === id);
+  return sessions && row && (row.mcp_access ?? "inherit") === mcpAccess
+    ? { mutation: { session: row, cursor: sessions.cursor } }
+    : null;
+}
+
+/** A refusal carries the Daemon's code and message, e.g. `request_changed` when the Session
+ *  replaced its request or `not_found` when none is pending. */
+export type AccessAnswerResult =
+  | { ok: true; mutation: SessionMutation | null }
+  | { ok: false; code?: string; message?: string };
+
+/** Answer a Session's pending aoe access request; `request_id` is the id of the request shown, so a
+ *  request the Session replaced meanwhile is refused (409) instead of answered. Accepting needs a recent passphrase: a 403
+ *  `elevation_required` pops the global prompt (handled by the fetch interceptor).
+ *  `level` lowers an accepted escalation. */
+export async function answerAccessRequest(
+  id: string,
+  answer: { request_id: number; accept: boolean; level?: Exclude<McpAccessChoice, "inherit"> },
+): Promise<AccessAnswerResult> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/access-request`, jsonInit("POST", answer));
+    if (res.ok) return { ok: true, mutation: await sessionMutation(res) };
+    const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+    return { ok: false, code: res.headers.get("AoE-Error-Code") ?? body?.error, message: body?.message };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** How an answer to a plugin prompt ended. `gone`: no longer open (answered elsewhere, expired
+ *  or withdrawn). `elevation`: Allow needs the passphrase, which the fetch interceptor asks for.
+ *  `refused`: the daemon refused it, the prompt is still open. `unconfirmed`: no receipt came
+ *  back, so the daemon may have passed the answer on. */
+export type PluginPromptAnswer =
+  | { outcome: "answered"; mutation: SessionMutation | null }
+  | { outcome: "gone" | "elevation" | "refused" | "unconfirmed" };
+
+export async function answerPluginPrompt(id: string, promptId: number, accept: boolean): Promise<PluginPromptAnswer> {
+  let res: Response;
+  try {
+    res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/plugin-prompts/${encodeURIComponent(String(promptId))}`,
+      jsonInit("POST", { accept }),
+    );
+  } catch {
+    return { outcome: "unconfirmed" };
+  }
+  if (res.status === 404) return { outcome: "gone" };
+  if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required") return { outcome: "elevation" };
+  if (res.status >= 500) return { outcome: "unconfirmed" };
+  if (!res.ok) return { outcome: "refused" };
+  try {
+    return { outcome: "answered", mutation: await sessionMutation(res) };
+  } catch {
+    return { outcome: "answered", mutation: null };
+  }
+}
+
+/** End a link between two Sessions, from either side. */
+export async function removeSessionLink(id: string, peer: string): Promise<SessionMutation | null> {
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-links/${encodeURIComponent(peer)}`,
+      jsonInit("DELETE"),
+    );
+    return await sessionMutation(res);
+  } catch {
+    return null;
+  }
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)
@@ -3325,6 +4010,13 @@ export async function setSessionArchive(
     return null;
   }
 }
+
+/** Archives these unused Sessions. One used in the meantime is in neither list. */
+export const archiveUnusedSessions = (ids: string[]) =>
+  fetchJson<{ archived: string[]; failed: string[]; automatic: boolean }>(
+    "/api/sessions/archive-unused",
+    jsonInit("POST", { ids }),
+  );
 
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)
@@ -3439,12 +4131,8 @@ export async function startSession(id: string): Promise<StartSessionResult> {
   try {
     const res = await fetch(`/api/sessions/${id}/start`, { method: "POST" });
     if (res.ok) return { ok: true, session: (await res.json()) as SessionResponse };
-    const body = await res.json().catch(() => ({}));
-    return {
-      ok: false,
-      refused: isStartRefusal(typeof body.error === "string" ? body.error : undefined),
-      message: typeof body.message === "string" ? body.message : undefined,
-    };
+    const body = await readPayload(res);
+    return { ok: false, refused: isStartRefusal(stringField(body, "error")), message: stringField(body, "message") };
   } catch (e) {
     return { ok: false, refused: false, message: e instanceof Error ? e.message : "Network error" };
   }
@@ -3469,6 +4157,28 @@ export async function setSessionIgnored(id: string, ignored: boolean): Promise<S
     return await sessionUpdate(id, "ignored", jsonInit("PATCH", { ignored }));
   } catch {
     return null;
+  }
+}
+
+/** Hide or unhide a Session in the Hidden section. It still runs and takes sends, but goes quiet (CONTEXT.md **Hidden**). */
+export async function setSessionHidden(id: string, hidden: boolean): Promise<SessionResponse | null> {
+  try {
+    return await sessionUpdate(id, "hidden", jsonInit("PATCH", { hidden }));
+  } catch {
+    return null;
+  }
+}
+
+/** Hides or unhides the Group `path` in `profile`, with every Session under it. */
+export async function setGroupHidden(profile: string, path: string, hidden: boolean): Promise<boolean> {
+  try {
+    const res = await fetch("/api/groups/hide", {
+      ...jsonInit("PATCH", { group: { profile, path }, hidden }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 
@@ -3591,7 +4301,18 @@ export interface McpServerView {
   headerNames?: string[];
   provenance: string;
   shadowed?: string[];
+  loginId?: string;
+  loginAction?: McpLoginAction;
+  loginSupport?: "required" | "not_required" | "unknown";
+  loginSupportReason?: string;
+  /** On a kept server: what the global mcp.json holds under this name. */
+  globalEntry?: McpGlobalEntry | null;
 }
+
+/** Keeping a server is refused unless the global entry is absent or `same`. */
+export type McpGlobalEntry = "same" | "differs" | "bundle";
+
+export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
 export interface McpConflictView {
   name: string;
@@ -3599,45 +4320,76 @@ export interface McpConflictView {
   previous: string;
   current: string;
   fingerprint: string;
+  /** `global`, `profile:<name>` or `project-local` when that layer, not the native file, supplies this name. */
+  shadowedBy?: string | null;
+  globalEntry?: McpGlobalEntry | null;
 }
 
 export interface McpServersResponse {
   agent: string;
+  profile?: string | null;
   effective: McpServerView[];
   keptOnRemoval: McpServerView[];
+  disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
+  /** The native config file the drift is about; keep, drop and resolve send it back. */
+  nativeStore: string;
 }
 
-export function fetchMcpServers(agent?: string): Promise<McpServersResponse | null> {
-  const q = agent ? `?agent=${encodeURIComponent(agent)}` : "";
+export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
+  const params = [
+    agent ? `agent=${encodeURIComponent(agent)}` : "",
+    refresh ? "refresh=true" : "",
+    typeof refresh === "string" ? `only=${encodeURIComponent(refresh)}` : "",
+  ].filter(Boolean);
+  const q = params.length ? `?${params.join("&")}` : "";
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
-export type McpResolveResult = "applied" | "stale" | "error";
+/** A refusal the Daemon explains in a sentence for the user. */
+export interface McpRefusal {
+  refused: string;
+}
 
-export async function resolveMcpConflict(
-  name: string,
-  agent: string,
-  winner: "aoe" | "native",
-  fingerprint: string,
-): Promise<McpResolveResult> {
-  const url = mcpPath(name, "resolve");
+/** `elevation`: the passphrase prompt is up and nothing was changed. */
+async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | null> {
+  const code = res.headers.get("AoE-Error-Code");
+  if (code === "elevation_required") return "elevation";
+  if (code !== "mcp_server_exists" && code !== "mcp_choice_not_recorded") return null;
+  const body = (await res.json()) as { message: string };
+  return { refused: body.message };
+}
+
+export type McpResolveResult = "applied" | "stale" | "error" | "elevation" | McpRefusal;
+
+/** Resolve, keep and drop answer alike: a 409 without a code means the list is out of date. */
+async function mcpDriftAction(url: string, body: unknown): Promise<McpResolveResult> {
   try {
-    const res = await fetch(url, jsonInit("POST", { agent, winner, fingerprint }));
+    const res = await fetch(url, jsonInit("POST", body));
     if (res.ok) return "applied";
-    return res.status === 409 ? "stale" : "error";
+    return (await mcpRefusal(res)) ?? (res.status === 409 ? "stale" : "error");
   } catch {
     return "error";
   }
 }
 
-export async function keepMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent }));
+export function resolveMcpConflict(
+  name: string,
+  agent: string,
+  store: string,
+  winner: "aoe" | "native",
+  fingerprint: string,
+): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "resolve"), { agent, store, winner, fingerprint });
 }
 
-export async function dropMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent }));
+export function keepMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "keep"), { agent, store });
+}
+
+export function dropMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "drop"), { agent, store });
 }
 
 /** `value` omitted keeps the stored secret on edit. */
@@ -3670,6 +4422,157 @@ export function updateMcpServer(name: string, input: McpServerInput): Promise<Mc
 
 export function deleteMcpServer(name: string): Promise<McpMutationResult> {
   return mcpMutation(`/api/mcp/servers/${encodeURIComponent(name)}`, "DELETE");
+}
+
+export interface McpLoginSummary {
+  id: string;
+  server: string;
+  provenance: string;
+  project: string | null;
+  resource_origin: string;
+  needs_login: boolean;
+  expires_at: number | null;
+}
+
+export interface McpLoginRefusal {
+  ok: false;
+  status: number;
+  code: string | null;
+}
+
+export type McpLoginStartResult =
+  | { ok: true; attemptId: string; authorizationUrl: string; redirectMode: "daemon" | "paste" }
+  | McpLoginRefusal;
+export type McpLoginAttemptResult =
+  | { ok: true; status: "pending" | "logged_in" | "failed" | "expired" | "cancelled"; verified: boolean }
+  | McpLoginRefusal;
+export type McpLoginCompleteResult = { ok: true; verified: boolean } | McpLoginRefusal;
+export type McpLogoutResult = { ok: true; revocationFailed: boolean } | McpLoginRefusal;
+
+export async function fetchMcpLogins(): Promise<McpLoginSummary[] | null> {
+  const list = await fetchJson<{ logins?: unknown } | null>("/api/mcp/auth");
+  return list && Array.isArray(list.logins) ? (list.logins as McpLoginSummary[]) : null;
+}
+
+async function mcpLoginRequest(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: true; payload: Payload } | McpLoginRefusal> {
+  try {
+    const reply = await fetch(url, init);
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, payload };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, status: reply.status, code };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
+}
+
+export async function startMcpLogin(server: string, provenance?: string): Promise<McpLoginStartResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/start",
+    jsonInit("POST", { server, ...(provenance ? { provenance } : {}) }),
+  );
+  if (!reply.ok) return reply;
+  const attemptId = stringField(reply.payload, "attempt_id");
+  const authorizationUrl = stringField(reply.payload, "authorization_url");
+  if (!attemptId || !authorizationUrl) return { ok: false, status: 200, code: null };
+  const redirectMode = stringField(reply.payload, "redirect_mode") === "daemon" ? "daemon" : "paste";
+  return { ok: true, attemptId, authorizationUrl, redirectMode };
+}
+
+const ATTEMPT_STATES = new Set(["pending", "logged_in", "failed", "expired", "cancelled"]);
+
+export async function cancelMcpLoginAttempt(attemptId: string): Promise<void> {
+  await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "DELETE" });
+}
+
+export async function fetchMcpLoginAttempt(attemptId: string): Promise<McpLoginAttemptResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "GET" });
+  if (!reply.ok) return reply;
+  const status = stringField(reply.payload, "status");
+  if (!status || !ATTEMPT_STATES.has(status)) return { ok: false, status: 200, code: null };
+  return {
+    ok: true,
+    status: status as "pending" | "logged_in" | "failed" | "expired" | "cancelled",
+    verified: reply.payload.verified === true,
+  };
+}
+
+export async function completeMcpLogin(attemptId: string, redirectUrl: string): Promise<McpLoginCompleteResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/complete",
+    jsonInit("POST", { attempt_id: attemptId, redirect_url: redirectUrl }),
+  );
+  return reply.ok ? { ok: true, verified: reply.payload.verified === true } : reply;
+}
+
+export async function deleteMcpLogin(id: string): Promise<McpLogoutResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return reply.ok ? { ok: true, revocationFailed: reply.payload.revocation_failed === true } : reply;
+}
+
+export type McpToggleLayer = "global" | "profile" | "project" | "session";
+
+export type McpPluginListStatus = "offered" | "no_answer" | "not_running";
+
+export interface McpToggleRow {
+  key: string;
+  plugin_id: string | null;
+  builtin?: boolean;
+  enabled: boolean;
+  decided_by: McpToggleLayer | "default";
+  shadowed_by: string | null;
+  unknown: boolean;
+  plugin_status: McpPluginListStatus | null;
+  loses_collision?: boolean;
+  inherited?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+  stored?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+}
+
+export interface McpToggleList {
+  rows: McpToggleRow[];
+  plugins: { plugin_id: string; status: McpPluginListStatus }[];
+  layers_unreadable: boolean;
+}
+
+export interface McpToggleTarget {
+  profile?: string;
+  project?: string;
+  session?: string;
+}
+
+export type McpToggleWriteResult = { ok: true } | { ok: false; code: string | null; message: string };
+
+export async function fetchMcpToggles(target: McpToggleTarget): Promise<McpToggleList | null> {
+  const query = new URLSearchParams(
+    Object.entries(target).filter((entry): entry is [string, string] => !!entry[1]),
+  ).toString();
+  const list = await fetchJson<Partial<McpToggleList> | null>(`/api/mcp/toggles${query ? `?${query}` : ""}`);
+  return list && Array.isArray(list.rows) && Array.isArray(list.plugins)
+    ? { rows: list.rows, plugins: list.plugins, layers_unreadable: list.layers_unreadable === true }
+    : null;
+}
+
+export async function setMcpToggle(
+  layer: McpToggleLayer,
+  key: string,
+  enabled: boolean | null,
+  target: McpToggleTarget,
+): Promise<McpToggleWriteResult> {
+  try {
+    const reply = await fetch(`/api/mcp/toggles/${layer}`, jsonInit("PUT", { key, enabled, ...target }));
+    if (reply.ok) return { ok: true };
+    const payload = (await reply.json().catch(() => null)) as Payload | null;
+    return {
+      ok: false,
+      code: reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null,
+      message: stringField(payload, "message") ?? `Server error (${reply.status})`,
+    };
+  } catch (e) {
+    return { ok: false, code: null, message: networkError(e) };
+  }
 }
 
 // --- Skills (#3050) ---
@@ -3824,49 +4727,19 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
   );
 }
 
-// --- Setup wizard ---
-
-export type SetupStepKey = "theme_telemetry" | "agents" | "project" | "worktrees" | "sandbox" | "notifications";
-
-export interface SetupStep {
-  key: SetupStepKey;
-  required: boolean;
-  /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
-  configured: boolean;
-  /** The user kept this optional step's defaults in the wizard. */
-  confirmed: boolean;
-  skipped: boolean;
-}
+// --- First run ---
 
 export interface SetupStatus {
   finished: boolean;
-  /** The user left for the dashboard, so `/` stops redirecting to `/setup`. */
+  /** First run was skipped from the TUI welcome. */
   deferred: boolean;
-  banner_dismissed: boolean;
-  steps: SetupStep[];
-  tmux: boolean;
-  git: boolean;
-  access: { serve_mode: string; tunnel_url?: string };
+  /** Where the first session starts, from the TUI welcome. */
+  project_path?: string;
+  /** The served Profile has an Agent to start a session with. */
+  agent_installed: boolean;
 }
 
-export type SetupPatch = Partial<{
-  skip_step: SetupStepKey;
-  confirm_step: SetupStepKey;
-  unskip_step: SetupStepKey;
-  finished: boolean;
-  deferred: boolean;
-  banner_dismissed: boolean;
-}>;
-
-export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
-
-export interface RuntimeStatus {
-  kind: ContainerRuntimeKind;
-  installed: boolean;
-  running: boolean;
-  /** How to start it on the Daemon's platform. */
-  start_command: string;
-}
+export type SetupPatch = Partial<{ finished: boolean; deferred: boolean }>;
 
 export function fetchSetup(): Promise<SetupStatus | null> {
   return fetchJson<SetupStatus>("/api/setup", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
@@ -3879,9 +4752,6 @@ export function updateSetup(patch: SetupPatch): Promise<{ ok: boolean; message?:
   });
 }
 
-export function fetchSetupRuntimes(): Promise<RuntimeStatus[] | null> {
-  return fetchJson<RuntimeStatus[]>("/api/setup/runtimes");
-}
 // --- Suggested sessions ---
 
 export type SuggestionResult<T = undefined> = { ok: true; data: T } | { ok: false; error: string; stale: boolean };
@@ -3940,18 +4810,37 @@ export const runSuggestionFix = (providerId: string) =>
 /** Asks every provider to re-run its setup checks; results arrive on the next snapshot. */
 export const runSuggestionChecks = () => suggestionRequest("/api/suggestions/checks/run", "POST");
 
-export const dismissSuggestion = (providerId: string, id: string, dismissed: boolean) =>
-  suggestionMutation(`/api/suggestions/${dismissed ? "dismiss" : "undismiss"}`, "POST", {
+/** `scope` is `trigger` to hide only the published occurrence, `item` to hide it for good.
+ * `item` is left off, which older daemons read as their default. */
+export const dismissSuggestion = (providerId: string, id: string, scope: "item" | "trigger", trigger?: string) =>
+  suggestionMutation("/api/suggestions/dismiss", "POST", {
     provider_id: providerId,
     id,
+    ...(scope === "trigger" ? { scope, trigger } : {}),
   });
+
+/** Restores an item hidden by either scope. */
+export const restoreSuggestion = (providerId: string, id: string) =>
+  suggestionMutation("/api/suggestions/undismiss", "POST", { provider_id: providerId, id });
 
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });
 
-/** Turns auto start on for a kind (at most `cap` items per refresh) or off. */
-export const putSuggestionAutoStart = (providerId: string, criterion: string, enabled: boolean, cap?: number) =>
-  suggestionMutation("/api/suggestions/auto-start", "PUT", { provider_id: providerId, criterion, enabled, cap });
+/** Turns auto start on for a kind (at most `cap` items per refresh, `inFlight` running per Project) or off. */
+export const putSuggestionAutoStart = (
+  providerId: string,
+  criterion: string,
+  enabled: boolean,
+  cap?: number,
+  inFlight?: number,
+) =>
+  suggestionMutation("/api/suggestions/auto-start", "PUT", {
+    provider_id: providerId,
+    criterion,
+    enabled,
+    cap,
+    in_flight: inFlight,
+  });
 
 /** Resolves the wizard prefill. Creates nothing. */
 export const prepareSuggestion = (providerId: string, id: string) =>
@@ -4240,4 +5129,276 @@ export async function leaveSandboxLogin(lease: string): Promise<void> {
 export async function cancelSandboxLogin(loginId: string, lease?: string): Promise<void> {
   const query = lease ? `?lease=${encodeURIComponent(lease)}` : "";
   await fetchOk(`/api/sandbox/login/${encodeURIComponent(loginId)}${query}`, { method: "DELETE" });
+}
+
+export interface SpeechConnection {
+  provider: string;
+  address: string;
+  model: string;
+  signed_in: boolean;
+  /** Whether to send the words still being said about every second; a cloud provider hears each second once. */
+  live_drafts: boolean;
+}
+
+export interface SpeechCloudProvider {
+  id: string;
+  name: string;
+  /** Where the user gets a key. */
+  keys_at: string;
+  /** What it costs beyond other providers. */
+  note?: string;
+}
+
+export interface SpeechStatus {
+  connection: SpeechConnection | null;
+  /** A Speech server that answered on the Daemon's own computer. */
+  local_server: string | null;
+  cloud_providers: SpeechCloudProvider[];
+  /** Correction suggestions. Unset without an own server, where none are made. */
+  suggestions?: {
+    on: boolean;
+    waiting: number;
+    /** Known words of more than one word, such as "pull request". */
+    phrases: string[];
+  } | null;
+}
+
+export type SpeechSignIn =
+  | { kind: "key"; key: string }
+  | { kind: "basic"; user: string; password: string }
+  | { kind: "header"; name: string; value: string };
+
+export interface SpeechConnectRequest {
+  provider: string;
+  address?: string;
+  model?: string;
+  /** Left out, the Daemon keeps the saved one while provider and address stay the same. */
+  sign_in?: SpeechSignIn;
+}
+
+export type SpeechRefusal = { ok: false; code: string | null; message: string | null };
+export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seconds: number } | SpeechRefusal;
+
+/** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
+export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
+  try {
+    const reply = await fetch("/api/speech", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
+    if (reply.status === 403) return "refused";
+    return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSpeechModels(): Promise<string[] | null> {
+  return (await fetchJson<{ models: string[] }>("/api/speech/models"))?.models ?? null;
+}
+
+/** Tests the connection; the Daemon saves it only when it works. */
+export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
+  return askSpeech("/api/speech", jsonInit("PUT", request));
+}
+
+export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
+  return askSpeech("/api/speech", { method: "DELETE" });
+}
+
+/** The Daemon words what went wrong with speech, the same for every Client. */
+export function explainSpeech({ code, message }: SpeechRefusal): string {
+  if (code === "elevation_required") return "Confirm your passphrase, then try again.";
+  if (code === null) return "Could not reach the Daemon.";
+  return message ?? "That did not work.";
+}
+
+export interface SpeechWord {
+  word: string;
+  /** What is always replaced by it. */
+  heard: string[];
+}
+
+export interface SpeechWords {
+  /** Newest first. */
+  words: SpeechWord[];
+  /** How many of them go to the Speech server as hints: the ones used last. */
+  hinted: number;
+  /** Only in the answer to a save that changed something. */
+  saved?: SavedWord;
+}
+
+/** One save, to name it for Undo. `new` when it made the word. */
+export interface SavedWord {
+  id: string;
+  new: boolean;
+}
+
+async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechWords>("/api/speech/words", init);
+  if (!reply.ok || Array.isArray(reply.words)) return reply;
+  // An older Daemon answers an unknown path with the dashboard's page.
+  return { ok: false, code: "no_words", message: "This Daemon does not have My words." };
+}
+
+let lastAsked: Promise<unknown> = Promise.resolve();
+/** One at a time: each answer is the whole list, so a late one would bring an old list back. */
+function inTurn<T>(
+  ask: (init: RequestInit) => Promise<T>,
+  init: RequestInit,
+  deadline = SETUP_REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  // With a deadline, so that one without an answer cannot hold back the rest.
+  const asked = lastAsked.then(() => ask({ ...init, signal: AbortSignal.timeout(deadline) }));
+  lastAsked = asked;
+  return asked;
+}
+const askWordsInTurn = (init: RequestInit, deadline?: number) => inTurn(askWords, init, deadline);
+
+export const fetchSpeechWords = () => askWordsInTurn({});
+
+/** A change that depends on the list as it is once its turn comes. */
+type WordsChange = (words: SpeechWord[]) => RequestInit;
+
+/** Without an answer a change may still be saved, so `saved` looks for it in the list. */
+async function changeWords(change: RequestInit | WordsChange, saved: (words: SpeechWord[]) => boolean) {
+  const answer = await (typeof change === "function"
+    ? inTurn(async (init) => {
+        const now = await askWords(init);
+        return now.ok ? askWords({ ...change(now.words), ...init }) : now;
+      }, {})
+    : askWordsInTurn(change));
+  if (answer.ok || answer.code !== null) return answer;
+  // Shorter, since the user has waited for one deadline already.
+  const now = await askWordsInTurn({}, 5_000);
+  return now.ok && saved(now.words) ? now : answer;
+}
+
+/** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
+export const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+export const sameText = (a: string, b: string) => lower(a) === lower(b);
+/** The same for two fixes that the Daemon counts as one. */
+export const fixKey = ({ heard, wanted }: SpeechFix) => lower(`${heard}\n${wanted}`);
+
+/** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
+export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
+
+/** `replaces` is the word as it was before an edit, and `was` its texts: the Daemon keeps what others changed since. */
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string, was: string[] = []) =>
+  changeWords(jsonInit("PUT", { ...entry, replaces, ...(replaces && { was }) }), (words) => {
+    // The Daemon drops extra spaces, repeats and the word itself.
+    const word = cleanSpeechWord(entry.word);
+    const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
+    const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
+    // The new name can also be another word of the list, and then the rename was not saved.
+    if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
+    // After an edit, the texts another Client added stay beside these.
+    return words.some(
+      (known) =>
+        known.word === word &&
+        (replaces !== undefined || known.heard.length === kept.length) &&
+        kept.every((text) => known.heard.includes(text) || was.includes(text)) &&
+        !was.some((text) => !has(kept, text) && has(known.heard, text)),
+    );
+  });
+
+export const deleteSpeechWord = (word: string) =>
+  changeWords(jsonInit("DELETE", { word }), (words) => !words.some((known) => sameText(known.word, word)));
+
+/** What the server wrote, and what the user made of it. */
+export interface SpeechFix {
+  heard: string;
+  wanted: string;
+}
+
+const has = (texts: string[], text: string) => texts.some((other) => sameText(other, text));
+
+/** Adds the fix to its word, or as a new one. */
+export async function addSpeechFix({ heard, wanted }: SpeechFix) {
+  let sent = { word: wanted, heard: [heard] };
+  const result = await changeWords(
+    (words) => {
+      const before = words.find((known) => sameText(known.word, wanted));
+      // Only the capitals were fixed: the word in the list gets the user's.
+      if (before) sent = { word: sameText(heard, wanted) ? wanted : before.word, heard: [...before.heard, heard] };
+      return jsonInit("PUT", { ...sent, replaces: before?.word, was: before?.heard });
+    },
+    (words) => words.some((known) => sameText(known.word, wanted) && has(known.heard, heard)),
+  );
+  return { result, sent };
+}
+
+/** Takes back saves by their ids. */
+export async function undoSpeechWord(undo: string[]) {
+  const ask = (deadline?: number) => askWordsInTurn(jsonInit("DELETE", { undo }), deadline);
+  const answer = await ask();
+  // Without an answer it may be done already, and then the Daemon no longer knows the saves.
+  return answer.ok || answer.code !== null ? answer : ask(5_000);
+}
+
+export interface SpeechSuggestions {
+  on: boolean;
+  /** Made in at least two messages; `times` counts them. Most often first. */
+  waiting: (SpeechFix & { times: number })[];
+  dismissed: SpeechFix[];
+}
+
+async function askSuggestions(init: RequestInit): Promise<({ ok: true } & SpeechSuggestions) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechSuggestions>("/api/speech/suggestions", init);
+  if (!reply.ok || (Array.isArray(reply.waiting) && Array.isArray(reply.dismissed))) return reply;
+  return { ok: false, code: "no_suggestions", message: "This Daemon does not suggest words." };
+}
+
+export const fetchSpeechSuggestions = () => inTurn(askSuggestions, {});
+
+export const changeSpeechSuggestions = (change: { on: boolean } | { dismiss: SpeechFix } | { bring_back: SpeechFix }) =>
+  inTurn(askSuggestions, jsonInit("PATCH", change));
+
+/** The fixes in one sent message. A failure only means that they do not count. */
+export const sendSpeechFixes = (fixes: SpeechFix[]) =>
+  askSpeech<object>("/api/speech/suggestions", jsonInit("POST", { fixes }));
+
+export type SpeechText = { ok: true; text: string } | SpeechRefusal;
+
+/** The first hints that make a short header, since a proxy may refuse 8 KB. The Daemon uses 50 characters of each and
+ *  1,000 in all. */
+function hintHeader(hints: string[]): string {
+  let header = "";
+  for (const hint of hints) {
+    // Without half characters, as a cut label can end in: encoding throws on one.
+    const next = `${header}${header && "%0A"}${encodeURIComponent(hint.slice(0, 100).replace(/\p{Surrogate}/gu, ""))}`;
+    if (next.length > 4000) break;
+    header = next;
+  }
+  return header;
+}
+
+/** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
+export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
+  return askSpeech("/api/speech/transcriptions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "audio/wav",
+      "AoE-Speech-Hints": hintHeader(hints),
+      "AoE-Speech-Provider": provider,
+    },
+    body: wav,
+  });
+}
+
+async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
+  try {
+    const reply = await fetch(url, init);
+    const body: unknown = await reply.json().catch((error: Error) => {
+      // By name, since Safari's error for a body that is not JSON is no `SyntaxError` object.
+      if (error.name === "SyntaxError" || !reply.ok) return null;
+      // The deadline passed or the connection broke while the body was read.
+      throw error;
+    });
+    const payload = (body as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, ...(payload as unknown as T) };
+    // A 4xx is a refusal, whatever became of its body. A 5xx can come from a proxy after the Daemon did the work.
+    const unnamed = reply.status < 500 ? "refused" : null;
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? unnamed;
+    return { ok: false, code, message: stringField(payload, "message") ?? null };
+  } catch {
+    return { ok: false, code: null, message: null };
+  }
 }

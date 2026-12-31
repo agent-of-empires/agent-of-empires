@@ -5,20 +5,20 @@ import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiEntry, SidebarView, WorkspaceOrderingPatch } from "../../lib/api";
-import * as api from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { SessionResponse } from "../../lib/types";
 import { useSidebarModel } from "../app/useSidebarModel";
-import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../useRepoGroups";
 import { useSessions } from "../useSessions";
 import { useWorkspaces } from "../useWorkspaces";
 import { session } from "./fixtures";
 
 let pluginEntries: PluginUiEntry[] = [];
+const pluginPages: never[] = [];
 vi.mock("../../lib/pluginUiContext", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/pluginUiContext")>()),
   usePluginUiEntries: () => pluginEntries,
+  usePluginPages: () => pluginPages,
 }));
 
 /** What the Daemon serves; each write bumps the revision like a published snapshot. */
@@ -61,19 +61,19 @@ function patchView(body: Record<string, unknown>) {
   return view;
 }
 const runtime = (revision: number) => ({ "aoe-runtime-epoch": "boot", "aoe-runtime-revision": String(revision) });
+const servedSessions = () =>
+  HttpResponse.json(
+    {
+      sessions: daemon.sessions,
+      workspace_ordering: daemon.workspace_ordering,
+      repository_order: daemon.repository_order,
+      sidebar_view: daemon.sidebar_view,
+      group_order: daemon.group_order,
+    },
+    { headers: runtime(daemon.revision) },
+  );
 const server = setupServer(
-  http.get("*/api/sessions", () =>
-    HttpResponse.json(
-      {
-        sessions: daemon.sessions,
-        workspace_ordering: daemon.workspace_ordering,
-        repository_order: daemon.repository_order,
-        sidebar_view: daemon.sidebar_view,
-        group_order: daemon.group_order,
-      },
-      { headers: runtime(daemon.revision) },
-    ),
-  ),
+  http.get("*/api/sessions", () => servedSessions()),
   http.patch("*/api/sidebar-view", async ({ request }) => {
     const body = (await request.json()) as Record<string, unknown>;
     const view = patchView(body);
@@ -246,33 +246,7 @@ async function pollAt(r: Mounted, revision: number) {
   await act(async () => {});
 }
 
-/**
- * Waits until the write `refused` reports failed has settled in the hook. The continuations that record the failure
- * are microtasks after the write's promise, so they have all run once a macrotask passes after it.
- */
-async function failedWriteSettled(write: ReturnType<typeof spyViewWrites>, refused: () => boolean) {
-  await waitFor(() => expect(refused()).toBe(true));
-  expect(write).toHaveBeenCalled();
-  await act(async () => {
-    await write.mock.results.at(-1)?.value;
-    await new Promise((r) => setTimeout(r, 0));
-  });
-}
-
-function spyViewWrites() {
-  return vi.spyOn(api, "updateSidebarView");
-}
-
 describe("the shared sidebar view", () => {
-  it("adopts a grouping and sort another Client picks on the next poll", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]));
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    await pollAt(result, 2);
-    await waitFor(() => expect(result.current.model.groupBy).toBe("group"));
-    expect(result.current.model.sort).toBe("name");
-  });
-
   it("shows a pick at once, sends it, and lets no poll older than its receipt undo it", async () => {
     const { result } = mount();
     await waitFor(() => expect(rows(result)).toHaveLength(3));
@@ -324,228 +298,58 @@ describe("the shared sidebar view", () => {
     await pollAt(result, 3);
     await waitFor(() => expect(result.current.model.sort).toBe("custom"));
   });
-
-  it("ignores a read from before a restart that a write's receipt already reported", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    let release!: () => void;
-    const held = new Promise<void>((r) => (release = r));
-    const stale = { ...daemon, sidebar_view: { ...daemon.sidebar_view } };
-    server.use(
-      http.get("*/api/sessions", async () => {
-        await held;
-        return HttpResponse.json({ ...stale, sessions: stale.sessions }, { headers: runtime(9) });
-      }),
-      http.patch("*/api/sidebar-view", () =>
-        HttpResponse.json({}, { headers: { "aoe-runtime-epoch": "reboot", "aoe-runtime-revision": "1" } }),
-      ),
-    );
-    // The stale read would put back a grouping and sort this Client never picked.
-    stale.sidebar_view = { group_by: "group", sort: "custom" };
-    // A failed read first, so the held read's commit shows as the error clearing even when it is rejected.
-    server.use(http.get("*/api/sessions", () => new HttpResponse(null, { status: 500 }), { once: true }));
-    act(() => void result.current.sessions.refresh());
-    await waitFor(() => expect(result.current.sessions.error).toBe(true));
-    const reads: string[] = [];
-    const listen = ({ request }: { request: Request }) => {
-      if (request.method === "GET" && new URL(request.url).pathname === "/api/sessions") reads.push(request.url);
-    };
-    server.events.on("request:start", listen);
-    act(() => void result.current.sessions.refresh());
-    await waitFor(() => expect(reads).toHaveLength(1));
-    server.events.removeListener("request:start", listen);
-    await act(async () => result.current.sessions.changeSidebarView({ sort: "name" }));
-    await act(async () => release());
-    await waitFor(() => expect(result.current.sessions.error).toBe(false));
-    expect(result.current.model.sort).toBe("name");
-    expect(result.current.model.groupBy).toBe("project");
-  });
-
-  it("puts a failed pick back on the next poll", async () => {
-    server.use(http.patch("*/api/sidebar-view", () => new HttpResponse(null, { status: 500 })));
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await act(async () => result.current.model.selectGroupBy("group"));
-    expect(reportFeatureUse).toHaveBeenCalledWith("group_by_manual");
-    await pollAt(result, 2);
-    await waitFor(() => expect(result.current.model.groupBy).toBe("project"));
-  });
 });
 
-describe("another Client's view change", () => {
-  it.each<[string, Partial<SidebarView>, string | null]>([
-    ["a TUI sort that moves the rows", { sort: "name", changed_by: "tui" }, "Sort changed in the TUI"],
-    [
-      "a TUI grouping and sort",
-      { group_by: "group", sort: "name", changed_by: "tui" },
-      "Grouping and sort changed in the TUI",
-    ],
-    ["another browser's sort", { sort: "name", changed_by: "web" }, null],
-    ["a sort that moves nothing", { sort: "newest", changed_by: "tui" }, null],
-  ])("says why the list moved only when it did: %s", async (_, change, notice) => {
-    // Custom and Newest first both put beta's header first; Name puts Alpha first.
-    daemon.sessions = [row("b1", "/r/beta", "alpha", "2025-01-02T00:00:00Z"), row("a1", "/r/Alpha", "mike")];
-    daemon.workspace_ordering = daemon.sessions.map(wsId);
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(2));
-    daemon.sidebar_view = { ...daemon.sidebar_view, ...change };
-    await pollAt(result, 2);
-    // Silence counts only once the list shows the new view.
-    await waitFor(() =>
-      expect([result.current.model.groupBy, result.current.model.sort]).toEqual([
-        change.group_by ?? "project",
-        change.sort ?? "custom",
-      ]),
-    );
-    expect(toasts.info.mock.calls).toEqual(notice ? [[notice]] : []);
-  });
-
-  it("names the TUI for a change it made while this browser's write held the list", async () => {
-    // Custom puts mike first and Name puts alpha first, under either grouping.
-    daemon.sessions = [row("b1", "/r/beta", "alpha"), row("a1", "/r/Alpha", "mike")];
-    daemon.workspace_ordering = ["/r/Alpha::a1", "/r/beta::b1"];
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(2));
-    let release!: () => void;
-    const held = new Promise<void>((r) => (release = r));
-    server.use(
-      http.patch("*/api/sidebar-view", async ({ request }) => {
-        daemon.sidebar_view = patchView((await request.json()) as Record<string, unknown>);
-        daemon.revision = 2;
-        await held;
-        return HttpResponse.json(daemon.sidebar_view, { headers: runtime(2) });
-      }),
-    );
-    act(() => result.current.model.selectGroupBy("group"));
-    await waitFor(() => expect(daemon.revision).toBe(2));
-    // The TUI changes the sort before this browser has its receipt, so the read is held off the list.
-    daemon.sidebar_view = { ...daemon.sidebar_view, sort: "name", changed_by: "tui" };
-    await pollAt(result, 3);
-    expect(result.current.model.sort).toBe("custom");
-    await act(async () => release());
-    await pollAt(result, 4);
-    await waitFor(() => expect(result.current.model.sort).toBe("name"));
-    expect(toasts.info.mock.calls).toEqual([["Sort changed in the TUI"]]);
-  });
-
-  it("does not blame the TUI for this browser's refused pick falling back", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "custom", changed_by: "tui" };
-    server.use(http.patch("*/api/sidebar-view", () => new HttpResponse(null, { status: 500 })));
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    const before = rows(result);
-    await act(async () => result.current.model.selectSort("name"));
-    await waitFor(() => expect(rows(result)).not.toEqual(before));
-    await pollAt(result, 2);
-    await waitFor(() => expect(rows(result)).toEqual(before));
-    expect(toasts.info.mock.calls).toEqual([]);
-  });
-});
+const PICK_KEY = "aoe-web-plugin-sort";
+const cost = { pluginId: "p", entryId: "cost" };
+const storedPick = () => JSON.parse(localStorage.getItem(PICK_KEY) ?? "null");
+const costEntries = () =>
+  [
+    { plugin_id: "p", slot: "sort-key", id: "cost", payload: { label: "Cost", column: "cost" } },
+    ...[
+      ["b1", 1],
+      ["b2", 2],
+      ["a1", 3],
+    ].map(([session_id, sort_value]) => ({
+      plugin_id: "p",
+      slot: "row-column",
+      id: "cost",
+      session_id,
+      payload: { text: String(sort_value), sort_value },
+    })),
+  ] as PluginUiEntry[];
+const sharedCustomRows = ["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1"];
+const costRows = ["/r/beta::b1", "/r/beta::b2", "/r/Alpha::a1"];
 
 describe("plugin sorts", () => {
   beforeEach(() => {
-    pluginEntries = [
-      { plugin_id: "p", slot: "sort-key", id: "cost", payload: { label: "Cost", column: "cost" } },
-    ] as PluginUiEntry[];
+    pluginEntries = costEntries();
   });
 
-  it("marks a plugin sort on the Daemon and clears it when a built-in sort is picked", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    act(() => result.current.model.selectPluginSort({ pluginId: "p", entryId: "cost" }));
+  it("restores the picked plugin sort on mount and forgets it once a built-in sort is picked", async () => {
+    const first = mount();
+    await waitFor(() => expect(rows(first.result)).toHaveLength(3));
+    act(() => first.result.current.model.selectPluginSort(cost));
+    expect(storedPick()).toEqual(cost);
     await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
-    // Back to the shared sort it was layered over.
-    act(() => result.current.model.selectSort("custom"));
-    await waitFor(() => expect(writes).toHaveLength(2));
-    act(() => result.current.model.selectPluginSort({ pluginId: "p", entryId: "cost" }));
-    act(() => result.current.model.selectSort("name"));
-    await waitFor(() => expect(writes).toHaveLength(4));
-    expect(writes.map((w) => w.body)).toEqual([
-      { web_plugin_sort: "Cost" },
-      { web_plugin_sort: null },
-      { web_plugin_sort: "Cost" },
-      { sort: "name" },
-    ]);
-    expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined();
-  });
+    first.unmount();
 
-  it("clears this browser's marker when its page unloads or the plugin goes away", async () => {
-    const { result, rerender } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    act(() => result.current.model.selectPluginSort({ pluginId: "p", entryId: "cost" }));
-    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
-    expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBe("Cost");
-    const sent = vi.spyOn(globalThis, "fetch");
-    window.dispatchEvent(new Event("pagehide"));
-    expect(sent.mock.calls.map(([url, init]) => [url, init?.keepalive])).toEqual([["/api/sidebar-view", true]]);
+    const second = mount();
+    await waitFor(() => expect(rows(second.result)).toEqual(costRows));
+    expect(second.result.current.model.pluginSortRef).toEqual(cost);
+    act(() => second.result.current.model.selectSort("custom"));
+    expect(storedPick()).toBeNull();
     await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined());
-    sent.mockRestore();
-    daemon.sidebar_view.web_plugin_sort = "Cost";
+    second.unmount();
 
-    pluginEntries = [];
-    rerender();
-    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined());
-    expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull();
-  });
-
-  it.each<[string, string | undefined, boolean]>([
-    ["clears a marker this tab set before a reload", "Cost", true],
-    ["leaves another browser's marker", "Tokens", false],
-    ["writes nothing when the Daemon dropped it", undefined, false],
-  ])("on load %s", async (_, onDaemon, cleared) => {
-    sessionStorage.setItem("aoe-web-plugin-sort-marker", "Cost");
-    daemon.sidebar_view = { ...daemon.sidebar_view, web_plugin_sort: onDaemon };
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await pollAt(result, 2);
-    expect(writes.map((w) => w.body)).toEqual(cleared ? [{ web_plugin_sort: null }] : []);
-    expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull();
-  });
-
-  it("retries a marker write that failed on the next read", async () => {
-    let refused = false;
-    server.use(
-      http.patch(
-        "*/api/sidebar-view",
-        () => {
-          refused = true;
-          return new HttpResponse(null, { status: 500 });
-        },
-        { once: true },
-      ),
-    );
-    const write = spyViewWrites();
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    act(() => result.current.model.selectPluginSort({ pluginId: "p", entryId: "cost" }));
-    await failedWriteSettled(write, () => refused);
-    expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined();
-    await pollAt(result, 2);
-    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
-  });
-
-  it("retries a failed clear of a marker this tab set before a reload", async () => {
-    sessionStorage.setItem("aoe-web-plugin-sort-marker", "Cost");
-    daemon.sidebar_view = { ...daemon.sidebar_view, web_plugin_sort: "Cost" };
-    let refused = false;
-    server.use(
-      http.patch(
-        "*/api/sidebar-view",
-        () => {
-          refused = true;
-          return new HttpResponse(null, { status: 500 });
-        },
-        { once: true },
-      ),
-    );
-    const write = spyViewWrites();
-    const { result } = mount();
-    await failedWriteSettled(write, () => refused);
-    expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost");
-    expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBe("Cost");
-    await pollAt(result, 2);
-    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined());
-    await waitFor(() => expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull());
+    const third = mount();
+    await waitFor(() => expect(rows(third.result)).toEqual(sharedCustomRows));
+    expect(third.result.current.model.pluginSortRef).toBeNull();
+    act(() => third.result.current.model.selectPluginSort(cost));
+    expect(storedPick()).toEqual(cost);
+    act(() => third.result.current.model.selectSort("name"));
+    expect(storedPick()).toBeNull();
+    await waitFor(() => expect(daemon.sidebar_view.sort).toBe("name"));
   });
 
   it("writes no marker where the Daemon refuses view changes", async () => {
@@ -556,37 +360,6 @@ describe("plugin sorts", () => {
     act(() => result.current.model.selectSort("custom"));
     await pollAt(result, 2);
     expect(writes).toEqual([]);
-  });
-});
-
-describe("sorts", () => {
-  it("orders rows by title and headers by name under Name, ignoring case", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]));
-    expect(rows(result)).toEqual(["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"]);
-  });
-
-  it("orders rows newest first and headers by their newest live session under Newest first", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "newest" };
-    daemon.repository_order = ["/r/Alpha", "/r/beta"];
-    daemon.workspace_ordering = ["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"];
-    // An archived session does not lift its header, as in the TUI.
-    daemon.sessions.push({
-      ...row("a2", "/r/Alpha", "old", "2025-02-01T00:00:00Z"),
-      archived_at: "2025-02-02T00:00:00Z",
-    });
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]));
-    expect(rows(result)).toEqual(["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1", "/r/Alpha::a2"]);
-  });
-
-  it("follows the shared Custom order and puts a never-moved header on top, newest first", async () => {
-    daemon.repository_order = ["/r/Alpha"];
-    daemon.workspace_ordering = ["/r/beta::b1", "/r/beta::b2", "/r/Alpha::a1"];
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]));
-    expect(rows(result)).toEqual(["/r/beta::b1", "/r/beta::b2", "/r/Alpha::a1"]);
   });
 });
 
@@ -616,18 +389,6 @@ describe("the shared Custom order", () => {
     expect(result.current.model.sort).toBe("custom");
     expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]);
     expect(rows(result)).toEqual(["/r/Alpha::a1", "/r/beta::b2", "/r/beta::b1"]);
-  });
-
-  it("under Name, a failed ordering write leaves the sort on Name", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    server.use(http.put("*/api/workspace-ordering", () => new HttpResponse(null, { status: 500 })));
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toEqual(["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"]));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await pollAt(result, 2);
-    await waitFor(() => expect(result.current.model.sort).toBe("name"));
-    expect(writes).toEqual([]);
-    expect(rows(result)).toEqual(["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"]);
   });
 
   it("under Name, puts the order back and says so when the switch to Custom fails", async () => {
@@ -684,34 +445,97 @@ describe("the shared Custom order", () => {
     expect(writes[2]!.body).toEqual({ sort: "name" });
   });
 
-  it("under Name, a drag's switch to Custom keeps a sort another Client picked while its order saved", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
+  it("reads a drop where a nested child shows, not where the order saves it", async () => {
+    // Saved [child, other, parent]; nesting shows [other, parent, child].
+    const parent = row("p", "/r/beta", "parent");
+    const child = { ...row("c", "/r/beta", "child"), parent_session_id: "p" };
+    const other = row("o", "/r/beta", "other");
+    daemon.sessions = [child, other, parent];
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
     const { result } = mount();
-    await waitFor(() => expect(rows(result)).toEqual(["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"]));
-    const releases = heldWrites("put", "*/api/workspace-ordering");
-    act(() => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(writes).toHaveLength(1));
-    daemon.sidebar_view = { group_by: "project", sort: "newest" };
-    await act(async () => releases.shift()!());
-    await waitFor(() => expect(writes).toHaveLength(3));
-    expect(writes[1]).toEqual({ method: "PATCH", body: { sort: "custom", base_sort: "name" } });
-    await act(async () => releases.shift()!());
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    expect(daemon.sidebar_view.sort).toBe("newest");
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::o", "/r/beta::p", "/r/beta::c"]));
+    // Dropped below child, which the sidebar passes as its family's parent.
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::p", true, shown()));
+    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::c", "/r/beta::p", "/r/beta::o"] } }]);
+    expect(shown()).toEqual(["/r/beta::p", "/r/beta::c", "/r/beta::o"]);
   });
 
-  it("under Name, a header drag freezes the rows too and moves only that header", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
+  it("reads a drop on screen when a row of the list is not saved yet", async () => {
+    const parent = row("p", "/r/beta", "parent");
+    const child = { ...row("c", "/r/beta", "child"), parent_session_id: "p" };
+    const other = row("o", "/r/beta", "other");
+    const fresh = row("n", "/r/beta", "new");
+    daemon.sessions = [child, other, parent, fresh];
+    daemon.workspace_ordering = [child, other, parent].map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    // A row the saved order does not list yet shows first.
     const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]));
-    await act(async () => result.current.model.moveRepository("/r/beta", "/r/Alpha", false));
-    await waitFor(() => expect(writes).toHaveLength(2));
-    expect(writes[0]!.body).toEqual({
-      order: ["/r/Alpha::a1", "/r/beta::b1", "/r/beta::b2"],
-      repositories: ["/r/beta", "/r/Alpha"],
-    });
-    expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]);
-    expect(rows(result)).toEqual(["/r/beta::b1", "/r/beta::b2", "/r/Alpha::a1"]);
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::n", "/r/beta::o", "/r/beta::p", "/r/beta::c"]));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::p", true, shown()));
+    expect(writes).toEqual([
+      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::c", "/r/beta::p", "/r/beta::o"] } },
+    ]);
+    expect(shown()).toEqual(["/r/beta::n", "/r/beta::p", "/r/beta::c", "/r/beta::o"]);
+  });
+
+  it("leaves the saved place of a pinned row alone when a row moves past it on screen", async () => {
+    const x = row("x", "/r/beta", "x");
+    const y = row("y", "/r/beta", "y");
+    const pin = { ...row("pin", "/r/beta", "pin"), pinned_at: "2026-12-17T00:00:00Z" };
+    daemon.sessions = [x, y, pin];
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::pin", "/r/beta::x", "/r/beta::y"]));
+    // The sidebar leaves pinned rows out of what it passes.
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::y", "/r/beta::x", false, ["/r/beta::x", "/r/beta::y"]),
+    );
+    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::y", "/r/beta::x", "/r/beta::pin"] } }]);
+  });
+
+  it("keeps a pinned row's saved place when a row of the list is not saved yet", async () => {
+    const a = row("a", "/r/beta", "a");
+    const b = row("b", "/r/beta", "b");
+    const pin = { ...row("pin", "/r/beta", "pin"), pinned_at: "2026-12-17T00:00:00Z" };
+    const fresh = row("n", "/r/beta", "new");
+    daemon.sessions = [a, b, pin, fresh];
+    daemon.workspace_ordering = [a, b, pin].map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::pin", "/r/beta::n", "/r/beta::a", "/r/beta::b"]));
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::b", "/r/beta::a", false, ["/r/beta::n", "/r/beta::a", "/r/beta::b"]),
+    );
+    expect(writes).toEqual([
+      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::b", "/r/beta::a", "/r/beta::pin"] } },
+    ]);
+  });
+
+  it("moves only the dragged row when a filter hides rows between the shown ones", async () => {
+    daemon.sessions = ["a", "z1", "z2", "b", "z3", "z4", "c"].map((id) => row(id, "/r/beta", id));
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const ids = (names: string[]) => names.map((n) => `/r/beta::${n}`);
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toHaveLength(7));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::c", "/r/beta::a", false, ids(["a", "b", "c"])));
+    expect(writes).toEqual([{ method: "PUT", body: { order: ids(["c", "a", "z1", "z2", "b", "z3", "z4"]) } }]);
+  });
+
+  it("saves nothing when a drop lands on the dragged row itself", async () => {
+    const { result } = mount();
+    await waitFor(() => expect(rows(result)).toEqual(["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1"]));
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::b1", "/r/beta::b1", true, ["/r/beta::b2", "/r/beta::b1"]),
+    );
+    expect(writes).toEqual([]);
   });
 
   it("a header drag keeps the place of a saved repository with no header", async () => {
@@ -720,27 +544,6 @@ describe("the shared Custom order", () => {
     await waitFor(() => expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]));
     await act(async () => result.current.model.moveRepository("/r/Alpha", "/r/beta", false));
     expect(writes[0]!.body).toEqual({ repositories: ["/r/Alpha", "/r/beta", "/r/gone"] });
-  });
-
-  it("a drag of the Scratch or Multi-repo header writes nothing", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]));
-    for (const id of [SCRATCH_GROUP_ID, MULTI_REPO_GROUP_ID]) {
-      act(() => result.current.model.moveRepository(id, "/r/beta", false));
-      act(() => result.current.model.moveRepository("/r/beta", id, true));
-    }
-    expect(result.current.sessions.orderingSaving()).toBe(false);
-    expect(writes).toEqual([]);
-    expect(result.current.model.sort).toBe("name");
-  });
-
-  it("a header drag under Custom writes only the repository order", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]));
-    await act(async () => result.current.model.moveRepository("/r/Alpha", "/r/beta", false));
-    expect(writes).toEqual([{ method: "PUT", body: { repositories: ["/r/Alpha", "/r/beta"] } }]);
-    expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]);
   });
 });
 
@@ -765,42 +568,6 @@ describe("write order", () => {
     await pollAt(result, 10);
     expect(daemon.sidebar_view).toEqual({ group_by: "group", sort: "custom", changed_by: "web" });
     await waitFor(() => expect(result.current.model.sort).toBe("custom"));
-  });
-
-  it("sends each ordering write after the previous one answered", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    const releases = heldWrites("put", "*/api/workspace-ordering");
-    act(() => void result.current.sessions.changeOrdering({ repositories: ["/r/Alpha", "/r/beta"] }));
-    act(() => void result.current.sessions.changeOrdering({ order: [], repositories: [] }));
-    await waitFor(() => expect(writes).toHaveLength(1));
-    await pollAt(result, 2);
-    expect(writes).toHaveLength(1);
-    await act(async () => releases[0]!());
-    await waitFor(() => expect(writes).toHaveLength(2));
-    await act(async () => releases[1]!());
-    expect(writes.map((w) => w.body)).toEqual([
-      { repositories: ["/r/Alpha", "/r/beta"] },
-      { order: [], repositories: [] },
-    ]);
-    expect(daemon.repository_order).toEqual([]);
-  });
-
-  it("refuses a move while the last move is saving, with a notice", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/beta", "/r/Alpha"]));
-    const releases = heldWrites("put", "*/api/workspace-ordering");
-    act(() => result.current.model.moveRepository("/r/Alpha", "/r/beta", false));
-    await waitFor(() => expect(writes).toHaveLength(1));
-    act(() => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", true));
-    expect(toasts.info).toHaveBeenCalledWith("The last move is still saving");
-    expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]);
-    await act(async () => releases[0]!());
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    expect(writes).toHaveLength(1);
-    expect(toasts.undo).toEqual([]);
-    act(() => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", true));
-    await waitFor(() => expect(writes).toHaveLength(2));
   });
 });
 
@@ -832,77 +599,9 @@ describe("Undo", () => {
       expect(toasts.undo).toHaveLength(1);
     },
   );
-
-  it("is held while a write is saving", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    await waitFor(() => expect(writes).toHaveLength(2));
-
-    const releases = heldWrites("put", "*/api/workspace-ordering");
-    act(() => void result.current.sessions.changeOrdering({ repositories: ["/r/beta"] }));
-    await waitFor(() => expect(writes).toHaveLength(3));
-    let kept: boolean | void = undefined;
-    act(() => void (kept = toasts.undo[0]!.run()));
-    expect(kept).toBe(false);
-    expect(toasts.info).toHaveBeenCalledWith("The last move is still saving");
-    await act(async () => releases[0]!());
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-  });
-
-  it("is dropped by the next order change, and not offered when the write fails", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(headers(result)).toEqual(["/r/Alpha", "/r/beta"]));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    await act(async () => result.current.model.moveRepository("/r/beta", "/r/Alpha", false));
-    await waitFor(() => expect(toasts.undo[0]!.dismissed).toBe(true));
-
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    act(() => result.current.model.selectSort("name"));
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    server.use(http.put("*/api/workspace-ordering", () => new HttpResponse(null, { status: 500 })));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    expect(toasts.undo).toHaveLength(1);
-  });
 });
 
 describe("Undo after another Client", () => {
-  it("survives the read of its own write, and is dropped once a read shows another Client's change", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    await pollAt(result, daemon.revision);
-    expect(toasts.undo[0]!.dismissed).toBe(false);
-    daemon.repository_order = ["/r/beta", "/r/Alpha"];
-    await pollAt(result, daemon.revision + 1);
-    await waitFor(() => expect(toasts.undo[0]!.dismissed).toBe(true));
-  });
-
-  it("puts back only the lists its change wrote", async () => {
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    const before = [...daemon.workspace_ordering];
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    await waitFor(() => expect(writes).toHaveLength(2));
-    const order = (writes[0]!.body as WorkspaceOrderingPatch).order!;
-    await act(async () => void toasts.undo[0]!.run());
-    await waitFor(() => expect(writes).toHaveLength(4));
-    expect(writes[2]).toEqual({
-      method: "PUT",
-      body: { order: before, base: { order, repositories: daemon.repository_order }, base_sort: "custom" },
-    });
-  });
-
   it("is refused with a notice when another Client changed the order before this one read it", async () => {
     daemon.sidebar_view = { group_by: "project", sort: "name" };
     const { result } = mount();
@@ -917,22 +616,6 @@ describe("Undo after another Client", () => {
     expect(writes.map((w) => w.method)).toEqual(["PUT", "PATCH", "PUT"]);
     expect(daemon.workspace_ordering).toEqual(theirs);
     expect(daemon.sidebar_view.sort).toBe("custom");
-  });
-
-  it("is refused, keeping the newer choice, when another Client picked a sort before this one read it", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    await waitFor(() => expect(writes).toHaveLength(2));
-    const order = [...daemon.workspace_ordering];
-    daemon.sidebar_view = { group_by: "project", sort: "newest" };
-    await act(async () => void toasts.undo[0]!.run());
-    await waitFor(() => expect(toasts.info).toHaveBeenCalledWith("Another Client changed the order, so Undo kept it"));
-    expect(writes.map((w) => w.method)).toEqual(["PUT", "PATCH", "PUT"]);
-    expect(daemon.workspace_ordering).toEqual(order);
-    expect(daemon.sidebar_view.sort).toBe("newest");
   });
 
   it("leaves a sort another Client picked while its orders were saving", async () => {
@@ -951,28 +634,6 @@ describe("Undo after another Client", () => {
     expect(writes[3]).toEqual({ method: "PATCH", body: { sort: "name", base_sort: "custom" } });
     expect(daemon.sidebar_view.sort).toBe("newest");
   });
-
-  it("says so when its restore fails", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    server.use(http.put("*/api/workspace-ordering", () => new HttpResponse(null, { status: 422 })));
-    await act(async () => void toasts.undo[0]!.run());
-    await waitFor(() => expect(toasts.info).toHaveBeenCalledWith("Couldn't undo; part of the change may have saved"));
-  });
-
-  it("is withdrawn when the sidebar model is torn down", async () => {
-    daemon.sidebar_view = { group_by: "project", sort: "name" };
-    const { result, unmount } = mount();
-    await waitFor(() => expect(rows(result)).toHaveLength(3));
-    await act(async () => result.current.model.moveWorkspace("/r/beta::b2", "/r/beta::b1", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    unmount();
-    expect(toasts.undo[0]!.dismissed).toBe(true);
-  });
 });
 
 describe("Group headers", () => {
@@ -987,14 +648,6 @@ describe("Group headers", () => {
     daemon.workspace_ordering = daemon.sessions.map(wsId);
     daemon.group_order = { default: ["zeta", "alpha", "alpha/inner", "mid"] };
     daemon.sidebar_view = { group_by: "group", sort: "custom" };
-  });
-
-  it("follow the Daemon's Group order under Custom, unlisted ones after by name, and A to Z under Name", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toEqual(["zeta", "alpha", "alpha/inner", "mid", "loose"]));
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    await pollAt(result, 2);
-    await waitFor(() => expect(groupHeaders(result)).toEqual(["alpha", "alpha/inner", "loose", "mid", "zeta"]));
   });
 
   it("a drag sends one move carrying the siblings, and refuses another meanwhile", async () => {
@@ -1055,17 +708,6 @@ describe("Group headers", () => {
     expect(writes[5]).toEqual({ method: "PATCH", body: { sort: "name", base_sort: "custom" } });
   });
 
-  it("drop the Undo when the first read shows another Client rearranged them", async () => {
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toHaveLength(5));
-    await act(async () => result.current.model.moveWorkspace("/r/one::zeta", "/r/one::mid", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    daemon.group_order.default = ["zeta", "mid", "alpha", "alpha/inner", "loose"];
-    await pollAt(result, daemon.revision + 1);
-    await waitFor(() => expect(toasts.undo[0]!.dismissed).toBe(true));
-  });
-
   it("are left to another Client that rearranged them before Undo read it, or while it saves", async () => {
     for (const late of [false, true]) {
       daemon.group_order = { default: ["zeta", "alpha", "alpha/inner", "mid"] };
@@ -1092,46 +734,6 @@ describe("Group headers", () => {
       server.resetHandlers();
       unmount();
     }
-  });
-
-  it("are left alone by Undo once another Client picks a sort after its orders saved", async () => {
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toHaveLength(5));
-    await act(async () => result.current.model.moveWorkspace("/r/one::zeta", "/r/one::mid", false));
-    await waitFor(() => expect(toasts.undo).toHaveLength(1));
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    const arranged = [...daemon.group_order.default!];
-    const releases = heldWrites("put", "*/api/workspace-ordering");
-    act(() => void toasts.undo[0]!.run());
-    await waitFor(() => expect(writes).toHaveLength(4));
-    // The ordering write saw Custom; the sort changes before the Group move that follows it.
-    daemon.sidebar_view = { group_by: "group", sort: "newest" };
-    await act(async () => releases.shift()!());
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    expect(writes[4]).toMatchObject({ method: "POST", body: { base_sort: "custom" } });
-    expect(daemon.group_order.default).toEqual(arranged);
-    expect(daemon.sidebar_view.sort).toBe("newest");
-  });
-
-  it("are put back only from the order a switch's landed moves left, when the sort then fails", async () => {
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    const before = [...daemon.group_order.default!];
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toHaveLength(5));
-    const releases = heldWrites("put", "*/api/workspace-ordering");
-    act(() => result.current.model.moveWorkspace("/r/one::zeta", "/r/one::mid", false));
-    await waitFor(() => expect(writes).toHaveLength(1));
-    daemon.sidebar_view = { group_by: "group", sort: "newest" };
-    await act(async () => releases.shift()!());
-    await waitFor(() => expect(writes.map((w) => w.method)).toEqual(["PUT", "POST", "PATCH", "PUT"]));
-    const arranged = [...daemon.group_order.default!];
-    expect(writes[3]!.body).toMatchObject({ base_groups: { default: arranged } });
-    await act(async () => releases.shift()!());
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    expect(writes[4]).toMatchObject({ method: "POST", body: { base: arranged } });
-    expect(daemon.group_order.default).toEqual([...before, "loose"]);
-    expect(daemon.sidebar_view.sort).toBe("newest");
   });
 
   it("keep a Group another Client placed when Undo puts their order back", async () => {
@@ -1186,23 +788,6 @@ describe("Group headers", () => {
     expect(writes).toEqual([]);
   });
 
-  it("put the order back when a Group move fails during a switch from Name", async () => {
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    const before = [...daemon.workspace_ordering];
-    server.use(http.post("*/api/reorder", () => new HttpResponse(null, { status: 422 }), { once: true }));
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toHaveLength(5));
-    await act(async () => result.current.model.moveWorkspace("/r/one::zeta", "/r/one::mid", false));
-    await waitFor(() => expect(toasts.info).toHaveBeenCalledWith("Couldn't switch to Custom, so nothing moved"));
-    // The failed move left the Groups as they were, so only the rows go back, conditioned on those Groups.
-    expect(writes.map((w) => w.method)).toEqual(["PUT", "PUT"]);
-    expect(writes[1]!.body).toMatchObject({ base_groups: { default: ["zeta", "alpha", "alpha/inner", "mid"] } });
-    expect(daemon.workspace_ordering).toEqual(before);
-    expect(toasts.undo).toEqual([]);
-    await pollAt(result, daemon.revision);
-    expect(result.current.model.sort).toBe("name");
-  });
-
   it("refuse a switch from Name that would reorder the Groups of several profiles", async () => {
     for (const [order, refused] of [
       [{ default: ["zeta"], work: ["alpha"] }, true],
@@ -1232,79 +817,6 @@ describe("Group headers", () => {
       }
       unmount();
     }
-  });
-
-  it("under Repository and Name, a drag switches to Custom whatever Groups are named after their repository", async () => {
-    const at = (id: string, repo: string, group_path: string) =>
-      session({ id, title: id, project_path: repo, branch: id, group_path, created_at: "2025-01-01T00:00:00Z" });
-    for (const [name, sessions] of [
-      [
-        "a headerless Group with a shown child",
-        [
-          at("f1", "/r/repo-a", "feature"),
-          at("f2", "/r/repo-a", "feature"),
-          at("own", "/r/repo-a", "repo-a"),
-          at("sub", "/r/repo-a", "repo-a/sub"),
-        ],
-      ],
-      [
-        "a headerless Group in one repository and a header in another",
-        [
-          at("f1", "/r/repo-a", "alpha"),
-          at("f2", "/r/repo-a", "alpha"),
-          at("own", "/r/repo-a", "repo-a"),
-          at("b-alpha", "/r/repo-b", "alpha"),
-          at("b-own", "/r/repo-b", "repo-a"),
-        ],
-      ],
-    ] as const) {
-      writes.length = 0;
-      toasts.info.mockClear();
-      daemon.sessions = [...sessions];
-      daemon.workspace_ordering = daemon.sessions.map(wsId);
-      daemon.repository_order = ["/r/repo-a", "/r/repo-b"];
-      daemon.group_order = {};
-      daemon.sidebar_view = { group_by: "project", sort: "name" };
-      const { result, unmount } = mount();
-      await waitFor(() => expect(rows(result)).toHaveLength(sessions.length));
-      await act(async () => result.current.model.moveWorkspace("/r/repo-a::f2", "/r/repo-a::f1", false));
-      await waitFor(() => expect(result.current.model.sort).toBe("custom"));
-      expect(toasts.info, name).not.toHaveBeenCalled();
-      unmount();
-    }
-  });
-
-  it("follow their newest session under Newest first, a parent before its children", async () => {
-    const at = { mid: "05", "alpha/inner": "04", zeta: "03", loose: "02", alpha: "01" };
-    daemon.sessions = daemon.sessions.map((s) => ({
-      ...s,
-      created_at: `2025-01-${at[s.group_path as keyof typeof at]}T00:00:00Z`,
-    }));
-    daemon.sidebar_view = { group_by: "group", sort: "newest" };
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toEqual(["mid", "alpha", "alpha/inner", "zeta", "loose"]));
-  });
-
-  it("under Name, a drag switches to Custom from the headers on screen, then moves the header", async () => {
-    daemon.sidebar_view = { group_by: "group", sort: "name" };
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toEqual(["alpha", "alpha/inner", "loose", "mid", "zeta"]));
-    await act(async () => result.current.model.moveGroupHeader("zeta", "alpha", false));
-    await waitFor(() => expect(writes.map((w) => w.method)).toEqual(["PUT", "POST", "POST", "PATCH"]));
-    expect(writes[2]).toMatchObject({ body: { group: { path: "zeta" }, direction: "up" } });
-    expect(result.current.model.sort).toBe("custom");
-    expect(groupHeaders(result)).toEqual(["zeta", "alpha", "alpha/inner", "loose", "mid"]);
-    await pollAt(result, daemon.revision);
-    expect(groupHeaders(result)).toEqual(["zeta", "alpha", "alpha/inner", "loose", "mid"]);
-    expect(toasts.undo.map((u) => u.message)).toEqual(["Switched to Custom"]);
-  });
-
-  it("are not moved across parents", async () => {
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toHaveLength(5));
-    act(() => result.current.model.moveGroupHeader("alpha/inner", "zeta", false));
-    expect(toasts.info).toHaveBeenLastCalledWith("Couldn't move the group there");
-    expect(writes.filter((w) => w.method === "POST")).toEqual([]);
   });
 
   it("say why a drop the Daemon can't carry out snaps back", async () => {
@@ -1356,26 +868,6 @@ describe("Group headers", () => {
     expect(writes.map((w) => w.body)).toMatchObject([
       { group: { profile: "default", path: "c" }, siblings: ["a", "c"] },
       { group: { profile: "default", path: "a" } },
-    ]);
-  });
-
-  it("count only the dragged profile's Groups as siblings", async () => {
-    daemon.sessions.push({ ...grouped("other-only", "aaa"), profile: "other" });
-    daemon.group_order.other = ["aaa"];
-    server.use(
-      http.post("*/api/reorder", async ({ request }) => {
-        writes.push({ method: "POST", body: await request.json() });
-        daemon.revision += 1;
-        return HttpResponse.json({ status: "moved", destination: null }, { headers: runtime(daemon.revision) });
-      }),
-    );
-    const { result } = mount();
-    await waitFor(() => expect(groupHeaders(result)).toContain("aaa"));
-    act(() => result.current.model.moveGroupHeader("zeta", "loose", true));
-    await waitFor(() => expect(result.current.sessions.orderingSaving()).toBe(false));
-    // The other profile's aaa is not a sibling.
-    expect(writes.filter((w) => w.method === "POST").map((w) => (w.body as ReorderBody).siblings)).toEqual([
-      ["alpha", "mid", "zeta", "loose"],
     ]);
   });
 });

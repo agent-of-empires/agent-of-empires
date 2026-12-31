@@ -5,11 +5,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionResponse, Workspace } from "../lib/types";
 import { useSidebarTriage } from "./useSidebarTriage";
-import { setSessionArchive, setSessionUnread } from "../lib/api";
+import { setSessionArchive, setSessionHidden, setSessionPin, setSessionUnread } from "../lib/api";
 import { reportFeatureUse } from "../lib/featureUse";
 
 vi.mock("../lib/api", () => ({
   setSessionArchive: vi.fn(),
+  setSessionHidden: vi.fn(),
   setSessionPin: vi.fn(),
   setSessionSnooze: vi.fn(),
   setSessionUnread: vi.fn(),
@@ -41,55 +42,6 @@ beforeEach(() => {
 });
 
 describe("useSidebarTriage pending actions", () => {
-  it("keeps archive and unread pending on separate slices of one workspace", async () => {
-    const { result } = renderHook(() => useSidebarTriage(slices));
-
-    await act(async () => {
-      result.current.archiveToggle(archivedSlice, true);
-      result.current.unreadToggle(unreadSlice, true);
-    });
-
-    expect(result.current.optimisticFor(archivedSlice)).toMatchObject({ archived: true, unread: null, sessionId: "a" });
-    expect(result.current.optimisticFor(unreadSlice)).toMatchObject({ archived: null, unread: true, sessionId: "b" });
-  });
-
-  it("keeps both pending actions when the slices recombine into one row", async () => {
-    const held = () => {
-      let resolve!: (value: SessionResponse) => void;
-      const promise = new Promise<SessionResponse>((r) => (resolve = r));
-      return { promise, resolve };
-    };
-    const archiveCall = held();
-    const unreadCall = held();
-    vi.mocked(setSessionArchive).mockReturnValue(archiveCall.promise);
-    vi.mocked(setSessionUnread).mockReturnValue(unreadCall.promise);
-    // The Repository grouping shows the workspace as one row again.
-    const combined: Workspace = { ...archivedSlice, sessions: [...archivedSlice.sessions, ...unreadSlice.sessions] };
-    const { result, rerender } = renderHook(
-      ({ workspaces }: { workspaces: Workspace[] }) => useSidebarTriage(workspaces),
-      {
-        initialProps: { workspaces: slices },
-      },
-    );
-
-    act(() => {
-      result.current.archiveToggle(archivedSlice, true);
-      result.current.unreadToggle(unreadSlice, true);
-    });
-    rerender({ workspaces: [combined] });
-    expect(vi.mocked(reportFeatureUse).mock.calls).toEqual([["archive_toggle"], ["unread_toggle"]]);
-
-    const row = result.current.optimisticFor(combined);
-    expect(row).toMatchObject({ archived: true, unread: true });
-    expect(row.bySession?.get("a")?.archived).toBe(true);
-    expect(row.bySession?.get("b")?.unread).toBe(true);
-
-    await act(async () => {
-      archiveCall.resolve(accepted);
-      unreadCall.resolve(accepted);
-    });
-  });
-
   it("reverts a failed action without clearing the other session's pending action", async () => {
     vi.mocked(setSessionArchive).mockResolvedValue(null);
     const { result } = renderHook(() => useSidebarTriage(slices));
@@ -102,5 +54,41 @@ describe("useSidebarTriage pending actions", () => {
     expect(result.current.optimisticFor(archivedSlice).archived).toBeNull();
     expect(result.current.optimisticFor(unreadSlice).unread).toBe(true);
     expect(result.current.optimisticFor(unreadSlice).archived).toBeNull();
+  });
+
+  it.each([
+    ["drops a pending pin once Hide, which unpins, succeeds", accepted, false, null],
+    ["keeps a pending pin when Hide fails", null, false, true],
+    ["keeps a pin made while Hide was in flight", accepted, true, true],
+  ])("%s", async (_name, row, pinAgain, expected) => {
+    vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    let answerHide!: (row: SessionResponse | null) => void;
+    vi.mocked(setSessionHidden).mockReturnValue(new Promise((resolve) => (answerHide = resolve)));
+    const { result } = renderHook(() => useSidebarTriage(slices));
+
+    await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => result.current.hideToggle(archivedSlice.sessions[0]!));
+    if (pinAgain) await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => answerHide(row));
+
+    expect(result.current.optimisticFor(archivedSlice).pinned).toBe(expected);
+  });
+
+  it.each([
+    ["first", [null, accepted]],
+    ["second", [accepted, null]],
+  ])("drops a pending pin when the %s of two overlapping Hides fails", async (_name, rows) => {
+    vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    const answers: ((row: SessionResponse | null) => void)[] = [];
+    vi.mocked(setSessionHidden).mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    const { result } = renderHook(() => useSidebarTriage(slices));
+
+    await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => {
+      for (const _ of rows) result.current.hideToggle(archivedSlice.sessions[0]!);
+    });
+    for (const [i, row] of rows.entries()) await act(async () => answers[i]!(row));
+
+    expect(result.current.optimisticFor(archivedSlice).pinned).toBeNull();
   });
 });

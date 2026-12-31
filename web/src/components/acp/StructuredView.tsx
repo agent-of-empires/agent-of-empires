@@ -1,7 +1,7 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
@@ -15,39 +15,68 @@ import {
   canSubmitPromptIntent,
   nativeInputAvailable,
   visibleSessionNotices,
+  type ElicitationResolution,
 } from "../../lib/acpTypes";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
-import { isNewSessionStarting, notRunningCopy } from "./startupWait";
+import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
+import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
+import type {
+  AccessRequest,
+  McpAccessChoice,
+  PendingApprovalSummary,
+  PluginPrompt,
+  PoolExhausted,
+} from "../../lib/types";
+import type { SessionMutation } from "../../lib/api";
+import { AccessRequestCard } from "./AccessRequestCard";
+import { PluginPromptCard } from "./PluginPromptCard";
 import { ApprovalCard } from "./ApprovalCard";
+import { PaneApprovals } from "./PaneApprovals";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
+import { UrlElicitationCard } from "./UrlElicitationCard";
 import { AttentionChime } from "./AttentionChime";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
 import { Composer } from "./Composer";
-import { AuthStatusHint } from "./ComposerControls";
+import { ScheduledPromptRows } from "./ScheduledPrompts";
+import { useScheduledPrompts } from "./useScheduledPrompts";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
-import type { NewSessionLike } from "./ContainerGoneBanner";
+import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
+import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
+import { sessionState, type SessionState } from "./sessionState";
+import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
+import { useSandboxRequired } from "../../hooks/useSandboxRequired";
+import { useRespawnSession } from "../../hooks/useRespawnSession";
+import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
+import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
-import { StartupErrorScreen } from "./StartupErrorScreen";
+import { AdapterCard } from "./AdapterCard";
+import { adapterFix } from "./adapterProtocol";
+import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
-import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
+import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
+import { NeedsYouBar } from "./NeedsYouBar";
+import { PROMPT_BAR_CLEARANCE, PromptBar } from "./PromptBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
+import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
@@ -67,6 +96,22 @@ interface Props {
   rateLimitAutoResume?: boolean;
   /** `SessionResponse.rate_limit_failover_to`: the account the daemon is moving this limited session to. */
   rateLimitFailoverTo?: string;
+  /** `SessionResponse.hidden`: a hidden session's requests do not chime. */
+  hidden?: boolean;
+  /** `SessionResponse.rate_limit_pool_exhausted`: set while no other account is free. */
+  rateLimitPoolExhausted?: PoolExhausted;
+  /** `SessionResponse.access_request`: what the session asked its user for. */
+  accessRequest?: AccessRequest;
+  /** Title of the session `accessRequest` links to. */
+  accessPeerTitle?: string;
+  /** The aoe tools reach of the session `accessRequest` links to or adopts. */
+  accessPeerLevel?: McpAccessChoice;
+  /** `SessionResponse.plugin_prompts`: what plugin tools asked the session's user. */
+  pluginPrompts?: PluginPrompt[];
+  /** Title of a listed session, for sessions a plugin prompt names. */
+  sessionTitle?: (id: string) => string | undefined;
+  /** Applies a session the Daemon returned for an answer given here. */
+  onSessionMutation?: (mutation: SessionMutation) => void;
   /** The profile's Structured view settings; null where Settings can't be edited. */
   settingsHref?: string | null;
   /** The profile's Agent defaults row; null where Settings can't be edited. */
@@ -81,6 +126,8 @@ interface Props {
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
+  /** A durable Session stop from the list row. */
+  sessionStopped?: boolean;
   acpProvider: string | null;
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
@@ -101,12 +148,27 @@ interface Props {
   serverReadOnly?: boolean;
   /** Opens the switch-view confirmation; omitted on a read-only server. */
   onSwitchToTerminal?: () => void;
+  /**
+   * A pane runtime whose plugin feeds the transcript: cards and history without the worker's
+   * chrome. The Daemon queues every prompt to a pane, so there is no composer to draw here.
+   */
+  feedOnly?: boolean;
+  /**
+   * A pane Session's approval, which the Daemon publishes on the row and answers
+   * through the agent's plugin. A pane has no control stream, so only its own fed
+   * surface draws the card; a worker's row carries the same list for the cards the
+   * stream answers.
+   */
+  paneApprovals?: PendingApprovalSummary[];
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
   canRestartAgent?: boolean;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSessionLike?: NewSessionLike;
+  /** `SessionResponse.initial_prompt_error`: why the initial prompt was not sent. */
+  initialPromptError?: string | null;
+  initialPromptErrorCode?: string | null;
 }
 
 const STARTER_PROMPTS = [
@@ -126,6 +188,8 @@ export function StructuredView(props: Props) {
     onOpenFileRef,
     fileRefSession,
   } = props;
+  const inView = props.active ?? true;
+  useEffect(() => (inView ? openTranscript(sessionId) : undefined), [inView, sessionId]);
   const [showClearedTurns, setShowClearedTurns] = useState(false);
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (
@@ -187,7 +251,7 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
   return (
     <div
       data-testid="structured-view-root"
-      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
+      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary"
       style={
         {
           ...structuredViewRootStyle(active ? keyboardHeight : 0),
@@ -196,13 +260,10 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
         } as React.CSSProperties
       }
     >
-      {/* Same frame as the terminal pane: bright while focus is inside, faint otherwise. */}
       <div
         aria-hidden="true"
         data-pane-frame
-        className={`pointer-events-none absolute inset-0 z-10 ring-inset transition-shadow ${
-          coarse ? "" : "ring-1 ring-surface-700/40 group-focus-within/pane:ring-terminal-active"
-        }`}
+        className={`pointer-events-none absolute inset-0 z-20 ring-inset ${coarse ? "" : "ring-1 ring-surface-700/40"}`}
       />
       {children}
     </div>
@@ -229,16 +290,20 @@ function AcpChrome({
   onToggleToolDensity,
 }: ChromeProps) {
   const { sessionId, acpWorkerState, acpAgent } = view;
+  const feedOnly = !!view.feedOnly;
   const { state, status } = ctx;
   const agentName = useAgentDisplayNames();
-  const startingAgent = isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
-    ? agentName(state.agent ?? acpAgent)
-    : null;
-  const notRunning = notRunningCopy(state, agentName(state.agent ?? acpAgent));
+  const startingAgent =
+    !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
+      ? agentName(state.agent ?? acpAgent)
+      : null;
+  const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.readOnly || !!view.trashedAt || !!view.archivedAt;
+  const recovery = state.recovery ?? state.recoveryNotice;
   const nativeReady = status === "open" && nativeInputAvailable(state);
-  const canDecide = (nonce: string) => !readOnly && status === "open" && canDecideRequest(state, nonce);
+  const canDecide = (nonce: string) =>
+    !readOnly && !view.serverReadOnly && status === "open" && canDecideRequest(state, nonce);
   // Rows before the latest `/clear` divider are the hidden history.
   const hiddenCount = lastClearIndex(state.activity);
   const [primerPrefill, setPrimerPrefill] = useState<Prefill>(null);
@@ -246,6 +311,49 @@ function AcpChrome({
   const exhaustedWithoutLimit = state.rateLimitRetriesExhausted === true && !state.rateLimit;
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
+  const serverDown = useServerDown();
+  // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
+  const workerDown =
+    (state.workerStopped || acpWorkerState === "absent") &&
+    !state.workerRestarting &&
+    !state.workerIdleStopped &&
+    !state.rateLimitParked;
+  const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
+  // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
+  // clears it, and so does a startup error arriving or clearing, as its card or banner reports that failure.
+  const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
+  // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
+  const [offlineCardInView, setOfflineCardInView] = useState(true);
+  // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
+  const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
+  const session = sessionState({
+    agent: agentName(state.agent ?? acpAgent),
+    incompatible: !nativeReady && state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
+    // A send would start the Session, which rebuilds the container without Recreate's warning.
+    containerGone:
+      !nativeReady && state.startupError && state.startupCause?.kind === "container_missing"
+        ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
+        : null,
+    readOnly: !!view.serverReadOnly,
+    conversationUnresolved:
+      !nativeReady && (recovery !== null || (state.establishmentRevision !== null && !state.promptWakeEligible)),
+    serverDown,
+    // The app's Daemon-down banner speaks for every Session while it shows.
+    offline: !serverDown && connectionRetriesExhausted(ctx),
+    waitingFor: startingAgent,
+    workerStarting,
+    workerDown,
+    hostRefused,
+    stopped:
+      pickWorkerStoppedVariant({
+        workerStopped: state.workerStopped,
+        startupError: state.startupError,
+        trashedAt: view.trashedAt,
+        archivedAt: view.archivedAt,
+        snoozedUntil: view.snoozedUntil,
+        workerStopping: acpWorkerState === "stopping",
+      }) === "generic",
+  });
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const {
     viewportRef,
@@ -253,7 +361,9 @@ function AcpChrome({
     messagesContentRef,
     atBottom,
     isCoarse,
+    keyboardOpen,
     scrollToBottom,
+    scrollToMessage,
     requestEarlierHistory,
   } = useTranscriptScroll({
     sessionId,
@@ -265,29 +375,26 @@ function AcpChrome({
     hasEverOpened: ctx.hasEverOpened,
     localInflight: state.inflightPromptIds.length > 0,
   });
+  const focusAfterLeaving = useCallback(
+    () => focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse),
+    [sessionId, viewportRef, isCoarse],
+  );
+  // Jump to latest goes away at the end, and Start once refused, each with its focus.
+  const keepFocus = useCallback(
+    (button: HTMLButtonElement) => () => {
+      if (document.activeElement === button) focusAfterLeaving();
+    },
+    [focusAfterLeaving],
+  );
 
-  // Structured compatibility diagnostics do not override a current healthy native receipt.
-  if (state.incompatibleAgent && !nativeReady && !state.recovery && !state.recoveryNotice) {
-    return (
-      <div className="flex h-full flex-col bg-surface-900 text-text-primary">
-        <StartupErrorScreen
-          detail={state.incompatibleAgent}
-          sessionId={sessionId}
-          isSandboxed={view.isSandboxed}
-          recreateContainer={view.recreateContainer}
-          onSwitchToTerminal={view.onSwitchToTerminal}
-        />
-      </div>
-    );
-  }
   return (
     <StructuredViewRoot active={view.active}>
-      {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
-      <div data-phone-banners className="max-md:mt-[var(--phone-overlay-top,0px)] max-md:empty:mt-0">
+      <div>
         {view.selected !== false && (
           <AttentionChime
+            muted={view.hidden}
             sessionId={sessionId}
-            approvals={state.pendingApprovals.length}
+            approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0) + (view.pluginPrompts?.length ?? 0)}
             elicitations={state.pendingElicitations.length}
           />
         )}
@@ -303,8 +410,9 @@ function AcpChrome({
             reconnecting={ctx.reconnecting}
             retryCount={ctx.retryCount}
             maxRetries={ctx.maxRetries}
-            manualReconnect={ctx.manualReconnect}
             newSessionStarting={startingAgent !== null}
+            reconnectHere={session.reconnectInStrip ? ctx.manualReconnect : null}
+            offlineCardInView={session.card === "offline" && offlineCardInView}
           />
         )}
 
@@ -313,6 +421,7 @@ function AcpChrome({
           tool={view.tool}
           state={state}
           acpWorkerState={acpWorkerState}
+          sessionStopped={view.sessionStopped}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
           snoozedUntil={view.snoozedUntil}
@@ -321,34 +430,54 @@ function AcpChrome({
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
           canRestart={!!view.canRestartAgent}
-          onStartupRestarted={ctx.markRestartStarted}
+          onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
-          readOnly={readOnly}
-          recoveryCurrent={status === "open" && !state.lagged && state.nativeSnapshotSeq !== null}
+          readOnly={readOnly || !!view.serverReadOnly || feedOnly}
+          recoveryCurrent={status === "open" && !state.lagged && state.recoverySnapshotSeq !== null}
           onAttach={scrollToBottom}
-          onRestarted={ctx.manualReconnect}
+          onRecoveryRestarted={ctx.manualReconnect}
           onRetryOperation={() => {
             if (!ctx.beginOperationRetry()) return;
             setComposerCollapsed(false);
           }}
-          recreateContainer={view.recreateContainer}
-          newSession={view.newSessionLike}
         />
+        {view.initialPromptError && (
+          <div className={`${TRANSCRIPT_COLUMN} px-4 py-2`}>
+            <PromptBlockedNote
+              label="Initial prompt not sent"
+              code={view.initialPromptErrorCode}
+              message={view.initialPromptError}
+            />
+          </div>
+        )}
       </div>
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
         <div className="relative flex min-h-0 flex-1 flex-col">
           <ThreadPrimitive.Viewport
             autoScroll={false}
+            scrollToBottomOnInitialize={false}
+            scrollToBottomOnRunStart={false}
             ref={viewportRef}
             data-testid="acp-viewport"
+            {...(feedOnly ? { "data-focus-fallback": "transcript" } : {})}
             tabIndex={0}
-            className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
+            className={`flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] ${PROMPT_BAR_CLEARANCE}`}
           >
+            {/* A phone's keyboard leaves too little of the conversation to cover any. */}
+            {!keyboardOpen && (
+              <PromptBar viewportRef={viewportRef} contentRef={messagesContentRef} onGo={scrollToMessage} />
+            )}
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (
                 <ThreadPrimitive.Empty>
-                  <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  {feedOnly ? (
+                    <div data-testid="acp-empty-fed" className="mt-12 text-center text-sm text-text-muted">
+                      Nothing from this agent's conversation yet.
+                    </div>
+                  ) : (
+                    <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  )}
                 </ThreadPrimitive.Empty>
               )}
 
@@ -373,18 +502,32 @@ function AcpChrome({
                     onClick={requestEarlierHistory}
                     disabled={ctx.loadingEarlierHistory}
                     data-testid="acp-load-earlier"
-                    className="h-8 rounded-md border border-surface-700 bg-surface-800 px-3 text-xs text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
+                    className="h-8 rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
                   >
                     {ctx.loadingEarlierHistory ? "Loading…" : "Load earlier messages"}
                   </button>
                 </div>
               )}
 
-              <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+              <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
+                <PutBackLabelledPromptContext.Provider value={ctx.putBackLabelledPrompt}>
+                  <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                </PutBackLabelledPromptContext.Provider>
+              </DismissLabelledPromptContext.Provider>
+              <SendResultStatus
+                rows={state.optimisticRows}
+                serverRows={state.activity}
+                error={state.interactionError}
+              />
 
               <ThreadPrimitive.If running>
-                {/* A turn parked on an approval or question is waiting on the user, not stalled. */}
-                {state.pendingElicitations.length === 0 && state.pendingApprovals.length === 0 ? (
+                {/* A turn parked on an approval, question or prompt card is waiting on the user, not
+                    stalled; a stop in progress still shows, with its Force stop. */}
+                {state.cancelling ||
+                (state.pendingElicitations.length === 0 &&
+                  state.pendingApprovals.length === 0 &&
+                  !view.accessRequest &&
+                  !view.pluginPrompts?.length) ? (
                   <div className="mt-3 ml-1">
                     <WorkingSpinner
                       thinking={state.thinking}
@@ -399,35 +542,132 @@ function AcpChrome({
                 ) : null}
               </ThreadPrimitive.If>
 
+              {/* A pane's own fed surface draws its published approval; a worker's row
+                  carries the same list for the cards the control stream answers. Kept
+                  mounted with nothing pending so the last card can hand focus on. */}
+              {feedOnly ? (
+                <PaneApprovals
+                  sessionId={view.sessionId}
+                  approvals={view.paneApprovals ?? []}
+                  readOnly={readOnly || !!view.serverReadOnly}
+                  focusFallback={viewportRef}
+                />
+              ) : null}
+              {view.accessRequest && (
+                <AccessRequestCard
+                  key={view.accessRequest.id}
+                  sessionId={sessionId}
+                  request={view.accessRequest}
+                  peerTitle={view.accessPeerTitle}
+                  peerLevel={view.accessPeerLevel}
+                  onSessionMutation={view.onSessionMutation}
+                />
+              )}
+
+              {view.pluginPrompts?.map((prompt) => (
+                <PluginPromptCard
+                  key={prompt.id}
+                  sessionId={sessionId}
+                  prompt={prompt}
+                  sessionTitle={view.sessionTitle}
+                  onSessionMutation={view.onSessionMutation}
+                />
+              ))}
+
               {state.pendingApprovals.map((approval) => (
                 <ApprovalCard
                   key={approval.nonce}
                   approval={approval}
                   canDecide={canDecide(approval.nonce)}
                   onResolve={(decision, optionId) => {
-                    if (!canDecide(approval.nonce)) return Promise.reject(new Error("Decision authority unavailable"));
+                    if (!canDecide(approval.nonce))
+                      return Promise.reject(
+                        new Error("The agent is not ready for an answer. Try again when it is ready."),
+                      );
                     return ctx.resolveApproval(approval.nonce, decision, optionId);
                   }}
                 />
               ))}
 
-              {state.pendingElicitations.map((elicitation) => (
-                <fieldset key={elicitation.nonce} disabled={!canDecide(elicitation.nonce)} className="contents">
-                  <AskUserQuestionCard
-                    elicitation={elicitation}
-                    canDecide={canDecide(elicitation.nonce)}
-                    onResolve={(resolution) => {
-                      if (!canDecide(elicitation.nonce))
-                        return Promise.reject(new Error("Decision authority unavailable"));
-                      return ctx.resolveElicitation(elicitation.nonce, resolution);
-                    }}
-                  />
-                </fieldset>
-              ))}
+              {state.pendingElicitations.map((elicitation) => {
+                const allowed = canDecide(elicitation.nonce);
+                const onResolve = (resolution: ElicitationResolution) => {
+                  if (!allowed)
+                    return Promise.reject(
+                      new Error("The agent is not ready for an answer. Try again when it is ready."),
+                    );
+                  return ctx.resolveElicitation(elicitation.nonce, resolution);
+                };
+                switch (elicitation.mode) {
+                  case "form":
+                    return (
+                      <AskUserQuestionCard
+                        key={elicitation.nonce}
+                        elicitation={elicitation}
+                        canDecide={allowed}
+                        onResolve={onResolve}
+                      />
+                    );
+                  case "url":
+                    return (
+                      <fieldset key={elicitation.nonce} className="contents" disabled={!allowed}>
+                        <UrlElicitationCard
+                          elicitation={elicitation}
+                          stale={!ctx.snapshotSeen || !allowed}
+                          onResolve={onResolve}
+                        />
+                      </fieldset>
+                    );
+                }
+              })}
+
+              {start.state === "failed" && start.error && <StartFailedLine error={start.error} />}
+              {session.card === "adapter" && !recovery && state.incompatibleAgent && (
+                <AdapterCard
+                  detail={state.incompatibleAgent}
+                  sessionId={sessionId}
+                  isSandboxed={view.isSandboxed}
+                  recreateContainer={view.recreateContainer}
+                  onSwitchToTerminal={view.onSwitchToTerminal}
+                  // The composer stays mounted through recovery, so nothing else takes focus when the card goes.
+                  onLeaveWithFocus={focusAfterLeaving}
+                />
+              )}
+              {session.card === "container-gone" && !recovery && state.startupError && (
+                <ContainerGoneCard
+                  sessionId={sessionId}
+                  message={state.startupError}
+                  canRestart={!!view.canRestartAgent}
+                  recreateContainer={view.recreateContainer}
+                  newSession={view.newSessionLike}
+                  onRestore={view.onRestore}
+                  // As a Retry does, so the startup line replaces the card until the Agent starts or fails again.
+                  onRecreated={() => ctx.markRestartStarted(state.restartEpoch, state.startupError ?? "")}
+                />
+              )}
+              {session.card === "offline" && (
+                <OfflineCard
+                  hasEverOpened={ctx.hasEverOpened}
+                  reconnect={ctx.manualReconnect}
+                  onInView={setOfflineCardInView}
+                />
+              )}
+              {session.card === "stopped" && !recovery && (
+                <StoppedCard
+                  start={start}
+                  agent={agentName(state.agent ?? acpAgent)}
+                  restartFailure={state.restartFailure}
+                  canRestart={!!view.canRestartAgent}
+                  canSend={!view.serverReadOnly && !serverDown && status === "open" && canSubmitPromptIntent(state)}
+                  hostRefused={hostRefused}
+                  startRef={keepFocus}
+                />
+              )}
             </div>
           </ThreadPrimitive.Viewport>
-          {isCoarse && !atBottom && (
+          {!atBottom && (
             <button
+              ref={keepFocus}
               type="button"
               onClick={scrollToBottom}
               data-testid="acp-jump-to-bottom"
@@ -443,31 +683,23 @@ function AcpChrome({
 
         {/* Always mounted: the scroll observers need it even for a read-only session. */}
         <div ref={belowViewportRef}>
-          {view.readOnly && !view.trashedAt && !view.archivedAt && state.authStatus && (
-            <div className="flex items-center border-t border-surface-700 px-4 py-2 text-xs">
-              <AuthStatusHint
-                authStatus={state.authStatus}
-                signIn={{
-                  sessionId,
-                  agent: state.agent ?? acpAgent ?? view.tool,
-                  agentName: agentName(state.agent ?? acpAgent ?? view.tool),
-                  sandboxed: !!view.isSandboxed,
-                  canRestart: false,
-                }}
-              />
-            </div>
-          )}
-          {!readOnly && (
+          {!readOnly && !feedOnly && (
             <ComposerDock
               view={view}
               ctx={ctx}
+              canDecide={canDecide}
               primerPrefill={primerPrefill}
               setPrimerPrefill={setPrimerPrefill}
               collapsible={composerCollapsible}
               collapsed={composerCollapsed}
               onToggleCollapsed={() => setComposerCollapsed((v) => !v)}
+              onExpand={() => setComposerCollapsed(false)}
               startingAgent={startingAgent}
               agent={agentName(state.agent ?? acpAgent)}
+              session={session}
+              workerDown={workerDown}
+              workerStarting={workerStarting}
+              onQueueEmptiedWithFocus={focusAfterLeaving}
             />
           )}
         </div>
@@ -481,25 +713,37 @@ function AcpChrome({
 function ComposerDock({
   view,
   ctx,
+  canDecide,
   primerPrefill,
   setPrimerPrefill,
   collapsible,
   collapsed,
   onToggleCollapsed,
+  onExpand,
   startingAgent,
   agent,
+  session,
+  workerDown,
+  workerStarting,
+  onQueueEmptiedWithFocus,
 }: {
   view: Props;
   ctx: AcpContext;
+  canDecide: (nonce: string) => boolean;
   primerPrefill: Prefill;
   setPrimerPrefill: (prefill: Prefill) => void;
   collapsible: boolean;
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  onExpand: () => void;
   /** Set while a new Session starts, as for the startup line. */
   startingAgent: string | null;
   /** The Session's Agent by display name. */
   agent: string;
+  session: SessionState;
+  workerDown: boolean;
+  workerStarting: boolean;
+  onQueueEmptiedWithFocus: () => void;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
@@ -520,94 +764,126 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
-  // A send would start the Session, which rebuilds the container without Recreate's warning.
-  const blockedReason =
-    state.startupError && state.startupCause?.kind === "container_missing"
-      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
-      : null;
+  const scheduled = useScheduledPrompts(sessionId, view.active !== false);
+  const serverDown = useServerDown();
+  const { reason } = session;
+  const blockedReason = reason?.blocking ? reason.text : null;
+  const canSubmit = !blockedReason && status === "open" && canSubmitPromptIntent(state);
+  // The composer's Send is off for an unconfirmed Clear, so the other ways to send are off too.
+  const clearPaused = ctx.queueClearState !== null && ctx.queueClearState !== "pending";
+  // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
+  // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
+  const focusComposer = () => {
+    if (collapsible) onExpand();
+    requestAnimationFrame(() =>
+      document.getElementById(`conversation-composer-${sessionId}`)?.querySelector("textarea")?.focus(),
+    );
+  };
   return (
     <>
-      <UsageLimitSection
-        sessionId={sessionId}
-        currentTool={view.tool ?? ""}
-        authStatus={state.authStatus}
-        agent={state.agent ?? acpAgent}
-        rateLimit={state.rateLimit}
-        autoResume={view.rateLimitAutoResume}
-        failoverTo={view.rateLimitFailoverTo}
-        retriesExhausted={state.rateLimitRetriesExhausted === true}
-        settingsHref={view.settingsHref ?? null}
-        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
-      />
+      {/* A wide window has no line above the message box, so its distance to a notice comes from here. A dialog in
+          here covers the page and takes no room. */}
+      <div className="md:has-[>:not([role=dialog])]:pb-3">
+        <UsageLimitSection
+          sessionId={sessionId}
+          sessionTitle={view.sessionTitle?.(sessionId)}
+          currentTool={view.tool ?? ""}
+          authStatus={state.authStatus}
+          agent={state.agent ?? acpAgent}
+          rateLimit={state.rateLimit}
+          autoResume={view.rateLimitAutoResume}
+          failoverTo={view.rateLimitFailoverTo}
+          poolExhausted={view.rateLimitPoolExhausted}
+          retriesExhausted={state.rateLimitRetriesExhausted === true}
+          settingsHref={view.settingsHref ?? null}
+          onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
+        />
 
-      <QueuedPromptsStrip
-        queued={state.queuedPrompts}
-        onRemove={ctx.removeQueuedPrompt}
-        onEdit={ctx.editQueuedPrompt}
-        onClear={ctx.clearQueue}
-        onSendNow={ctx.sendQueuedNow}
-        canSendNow={ctx.canSendQueuedNow}
-        reason={queuedReason({
-          agent,
-          online: status === "open",
-          anyPending: state.queuedPrompts.some((q) => q.pending),
-          waitingFor: startingAgent,
-          rateLimitParked: state.rateLimitParked === true,
-          rateLimit: state.rateLimit,
-          rateLimitAutoResume: view.rateLimitAutoResume,
-          // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
-          workerDown:
-            (state.workerStopped || acpWorkerState === "absent") && !state.workerRestarting && !state.workerIdleStopped,
-          workerStarting: state.workerRestarting || acpWorkerState === "resuming",
-          cancelling: state.cancelling,
-          compacting: state.compacting,
-          turnActive: state.turnActive,
-          steerable: !ctx.sendNowInterruptsTurn,
-          firstText: state.queuedPrompts[0]?.text,
-          soloAliases,
-        })}
-        onStartAndSend={view.onStartSession}
-        onStopTurn={ctx.stopTurn}
-        blockedReason={blockedReason}
-        soloAliases={soloAliases}
-        agent={agent}
-      />
+        <QueuedPromptsStrip
+          queued={state.queuedPrompts}
+          onRemove={ctx.removeQueuedPrompt}
+          onEdit={ctx.editQueuedPrompt}
+          onClear={ctx.clearQueue}
+          clearing={ctx.queueClearState !== null}
+          unresolvedRemovals={state.unresolvedRemovals}
+          onSendNow={ctx.sendQueuedNow}
+          canSendNow={ctx.canSendQueuedNow}
+          reason={queuedReason({
+            agent,
+            online: status === "open",
+            anyPending: state.queuedPrompts.some((q) => q.pending && !q.waiting),
+            waitingFor: startingAgent,
+            rateLimitParked: state.rateLimitParked === true,
+            rateLimit: state.rateLimit,
+            rateLimitAutoResume: view.rateLimitAutoResume,
+            workerDown,
+            workerStarting,
+            cancelling: state.cancelling,
+            compacting: state.compacting,
+            turnActive: state.turnActive,
+            steerable: !ctx.sendNowInterruptsTurn,
+            firstText: state.queuedPrompts[0]?.text,
+            soloAliases,
+          })}
+          onStartAndSend={view.onStartSession}
+          onStopTurn={ctx.stopTurn}
+          blockedReason={blockedReason}
+          soloAliases={soloAliases}
+          agent={agent}
+          onEmptiedWithFocus={onQueueEmptiedWithFocus}
+        />
 
-      <RejectedPromptsStrip
-        rejected={state.rejectedPrompts}
-        onRetry={ctx.retryRejectedPrompt}
-        onDismiss={ctx.dismissRejectedPrompt}
-        disabled={
-          !!blockedReason || status !== "open" || !canSubmitPromptIntent(state) || Boolean(state.integrationLost)
-        }
-      />
+        <ScheduledPromptRows
+          {...scheduled}
+          turnActive={state.turnActive}
+          readOnly={!!blockedReason}
+          rateLimitParked={state.rateLimitParked === true}
+          sendingPaused={clearPaused}
+        />
 
-      <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
+        <RejectedPromptsStrip
+          rejected={state.rejectedPrompts}
+          onRetry={ctx.retryRejectedPrompt}
+          onDismiss={ctx.dismissRejectedPrompt}
+          disabled={!canSubmit || clearPaused || Boolean(state.integrationLost)}
+        />
 
-      <ModeSwitchFailedNotice failure={state.modeSwitchFailed} onDismiss={ctx.dismissModeSwitchFailed} />
+        <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
 
-      <ConfigOptionSwitchFailedNotice
-        failure={state.configOptionSwitchFailed}
-        configOptions={state.configOptions}
-        onDismiss={ctx.dismissConfigOptionSwitchFailed}
-      />
+        <ModeSwitchFailedNotice failure={state.modeSwitchFailed} onDismiss={ctx.dismissModeSwitchFailed} />
 
-      <ContextPrimerBanner
-        sessionId={sessionId}
-        available={state.contextPrimerAvailable}
-        onInsertPrimer={(text) =>
-          setPrimerPrefill({ id: `primer-${state.contextPrimerAvailable?.resetSeq ?? 0}-${Date.now()}`, text })
-        }
-        onDismiss={ctx.dismissPrimer}
-      />
+        <ConfigOptionSwitchFailedNotice
+          failure={state.configOptionSwitchFailed}
+          configOptions={state.configOptions}
+          onDismiss={ctx.dismissConfigOptionSwitchFailed}
+        />
 
-      {!blockedReason && (
-        <CompactionReminderBanner
-          state={state}
-          onCompact={async () => {
-            await ctx.sendPrompt("/compact");
-          }}
-          onDismiss={ctx.dismissCompactionReminder}
+        <ContextPrimerBanner
+          sessionId={sessionId}
+          available={state.contextPrimerAvailable}
+          onInsertPrimer={(text) =>
+            setPrimerPrefill({ id: `primer-${state.contextPrimerAvailable?.resetSeq ?? 0}-${Date.now()}`, text })
+          }
+          onDismiss={ctx.dismissPrimer}
+        />
+
+        {canSubmit && !clearPaused && !ctx.operationRetryActive && (
+          <CompactionReminderBanner
+            state={state}
+            onCompact={() => ctx.sendPrompt("/compact")}
+            onDismiss={ctx.dismissCompactionReminder}
+          />
+        )}
+      </div>
+
+      {collapsible && (
+        <NeedsYouBar
+          ctx={ctx}
+          canDecide={canDecide}
+          onKeepPlanning={focusComposer}
+          onEmptied={() =>
+            document.querySelector<HTMLElement>(`[aria-controls="conversation-composer-${sessionId}"]`)?.focus()
+          }
         />
       )}
 
@@ -647,6 +923,8 @@ function ComposerDock({
           currentProvider={acpProvider}
           waitingFor={startingAgent}
           blockedReason={blockedReason}
+          sendReason={reason && !reason.blocking ? reason.text : null}
+          serverDown={serverDown}
           connecting={connecting}
           availableModes={state.availableModes}
           currentModeId={state.currentModeId}
@@ -658,11 +936,11 @@ function ComposerDock({
           authStatus={state.authStatus}
           signIn={{
             sessionId,
-            agent: signInAgent,
             agentName: agentName(signInAgent),
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
-            canRestart: !!view.canRestartAgent,
+            canRestart: !!view.canRestartAgent && !state.recovery && !state.recoveryNotice,
+            unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
           connected={status === "open" && nativeInputAvailable(state)}
@@ -674,19 +952,26 @@ function ComposerDock({
           }
           canForceEndTurn={ctx.canForceEndTurn}
           stopTurn={ctx.stopTurn}
-          canSubmit={status === "open" && canSubmitPromptIntent(state)}
+          canSubmit={canSubmit}
           turnActive={state.turnActive}
-          enqueuePrompt={ctx.sendPrompt}
+          enqueuePrompt={ctx.submitComposition}
+          queueClearState={ctx.queueClearState}
+          resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}
           pendingAttachments={ctx.pendingAttachments}
+          composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
+          clearSentAttachments={ctx.clearSentAttachments}
           operationRetryActive={ctx.operationRetryActive}
           compositionControlRef={ctx.compositionControlRef}
           attachmentReadGenerationRef={ctx.attachmentReadGenerationRef}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
+          scheduled={scheduled}
           modelDefault={modelDefault}
+          dictationOff={collapsible && collapsed}
+          sessionTitle={view.sessionTitle?.(sessionId)}
         />
       </CollapsibleRegion>
     </>
@@ -709,7 +994,7 @@ function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<
             key={p}
             type="button"
             onClick={() => void onPick(p)}
-            className="rounded-full border border-surface-700 bg-surface-800/60 px-3 py-1 text-xs text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary"
+            className="rounded-full border border-surface-700 bg-surface-800/60 px-3 py-1 text-xs md:text-meta text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary"
           >
             {p}
           </button>
@@ -743,7 +1028,7 @@ function ClearedTurnsBanner({
       <span className="flex-1 text-left">
         {expanded ? "Hide" : "Show"} {hiddenCount} earlier turn
         {hiddenCount === 1 ? "" : "s"}
-        <span className="text-text-dim"> (cleared, not in the model's memory)</span>
+        <span className="text-meta text-text-secondary"> (cleared, not in the model's memory)</span>
       </span>
     </button>
   );

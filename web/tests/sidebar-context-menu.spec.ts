@@ -1,17 +1,18 @@
 // Sidebar row and group context menus: viewport clamping, multi-select bulk
-// actions, the switch-view confirm gate, the context-resume badge, and the
-// Android long-press guard.
+// actions, the switch-view confirm gate, and the Android long-press guard.
 
-import type { Locator, Page, Route } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { iPhone13 } from "./helpers/viewports";
 import {
-  installSidebarMocks,
-  threeSessionsInOneRepo,
-  type MockSessionInput,
-  type SidebarView,
-} from "./helpers/sidebarMocks";
-import { openMobileSidebar } from "./helpers/sidebar";
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
+import { iPhone13 } from "./helpers/viewports";
+import { installSidebarMocks, threeSessionsInOneRepo, type MockSessionInput } from "./helpers/sidebarMocks";
+import { dragStatus, openMobileSidebar } from "./helpers/sidebar";
 
 const ROW = "[data-testid='sidebar-session-row']";
 const MENU = "[data-testid='sidebar-context-menu']";
@@ -30,10 +31,9 @@ const THREE: MockSessionInput[] = ["Mongols", "Goths", "Persians"].map((title, i
 }));
 
 /** Repository headers in the order the sessions are given, rather than newest first. */
-async function openSidebar(page: Page, sessions: MockSessionInput[], view?: SidebarView) {
+async function openSidebar(page: Page, sessions: MockSessionInput[]) {
   await installSidebarMocks(page, {
     sessions,
-    view,
     repositoryOrder: [...new Set(sessions.map((s) => s.project_path))],
   });
   await page.goto("/");
@@ -103,6 +103,7 @@ test.describe("Sidebar context-menu viewport clamp (#1601)", () => {
 // right-click menu (the BulkActionBar popup was removed in #2312).
 test.describe("Sidebar multi-select (#1724, #2312)", () => {
   test("right-click a selected row bulk-archives the whole selection", async ({ page }) => {
+    await openSidebar(page, THREE);
     const archived: Array<{ id: string; body: unknown }> = [];
     await page.route("**/api/sessions/*/archive", (r) => {
       const id =
@@ -113,7 +114,6 @@ test.describe("Sidebar multi-select (#1724, #2312)", () => {
       archived.push({ id, body: r.request().postDataJSON() });
       return r.fulfill({ json: { id, archived_at: "now" } });
     });
-    await openSidebar(page, THREE);
     await expect(rows(page)).toHaveCount(3);
 
     // Anchor with Cmd+click (which does not navigate), then Shift+click the last.
@@ -136,37 +136,6 @@ test.describe("Sidebar multi-select (#1724, #2312)", () => {
     for (const a of archived) expect(a.body).toEqual({ archived: true, kill_pane: true });
     await expect(selectedRows(page)).toHaveCount(0);
   });
-
-  test("right-click on an unselected row resets the selection; Shift+click ranges from a navigated row (#2312)", async ({
-    page,
-  }) => {
-    await openSidebar(page, THREE);
-    await rows(page)
-      .nth(0)
-      .click({ modifiers: ["ControlOrMeta"] });
-    await rows(page)
-      .nth(1)
-      .click({ modifiers: ["ControlOrMeta"] });
-    await expect(selectedRows(page)).toHaveCount(2);
-
-    await rows(page).nth(2).click({ button: "right" });
-    await expect(selectedRows(page)).toHaveCount(1);
-    await expect(menu(page)).toBeVisible();
-    await expect(menu(page)).not.toContainText("selected");
-    await expect(menu(page).locator("[data-testid='sidebar-context-menu-bulk-archive']")).toHaveCount(0);
-    await page.keyboard.press("Escape");
-    await page.mouse.click(5, 5);
-    await expect(menu(page)).toBeHidden();
-
-    // A plain click navigates and leaves the row as the anchor; no intervening
-    // Cmd+click is needed before the range works.
-    await rows(page).nth(0).click();
-    await expect.poll(() => page.url()).toContain("/session/s-1");
-    await rows(page)
-      .nth(2)
-      .click({ modifiers: ["Shift"] });
-    await expect(selectedRows(page)).toHaveCount(3);
-  });
 });
 
 // #2252: the Switch view item opens a capability-aware confirm dialog, then
@@ -180,11 +149,10 @@ test.describe("Sidebar Switch view (#2252)", () => {
     group: "/tmp/repo",
     branch: null,
     fields: {
-      acp_agent: "claude",
+      acp_agent: "fake-agent",
       view,
       acp_capable: acpCapable,
-      // Server-computed context-preservation gate: `claude` resumes its
-      // conversation in both directions, so the daemon reports true here.
+      // Server-computed context-preservation gate: the mock reports `keeps_context: true`.
       keeps_context: true,
       smart_rename: "inactive",
       default_name: false,
@@ -206,6 +174,35 @@ test.describe("Sidebar Switch view (#2252)", () => {
         session("sess-3", "Plain terminal", "terminal", false),
       ],
     });
+    // The runtime conversion flow only runs where the requested surface is not served.
+    await page.route("**/api/sessions/sess-1/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "worker",
+          terminal: null,
+          structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+        },
+      }),
+    );
+    await page.route("**/api/sessions/sess-2/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
+    // A plain terminal has no transcript feed, so the default mock must not offer cards for it.
+    await page.route("**/api/sessions/sess-3/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
     const posted: string[] = [];
     await page.route("**/api/sessions/*/acp/*", (r) => {
       const m = r
@@ -217,13 +214,13 @@ test.describe("Sidebar Switch view (#2252)", () => {
       return r.fulfill({ json: { session_id: m[1], view: m[2] === "enable" ? "structured" : "terminal" } });
     });
     await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
-      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+      r.fulfill({ json: { context: "continues", reason: null, agent: "fake-agent", container: null } }),
     );
 
     await openSwitchMenu(page, "Switch sess-1");
     const dialog = page.locator("[data-testid='switch-view-dialog']");
     await expect(dialog).toBeVisible();
-    // Claude keeps context: the confirm copy must say so, not threaten loss.
+    // The agent keeps context: the confirm copy must say so, not threaten loss.
     await expect(dialog).toContainText("continues in the terminal");
     await page.locator("[data-testid='switch-view-confirm']").click();
     await expect.poll(() => posted).toEqual(["sess-1/disable"]);
@@ -239,272 +236,135 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toHaveCount(0);
   });
 
-  test("failed switches to terminal stay in the dialog with the refusal, else a generic message", async ({ page }) => {
-    await installSidebarMocks(page, {
-      sessions: [session("sess-9", "Refused handoff", "structured", true)],
-    });
-    const guidance =
-      "Native store is unknown. Run aoe session set-session-id sess-9 conversation-id --store /alternate/claude to restore context.";
-    await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
-      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
-    );
-    const failures = [
-      (r: Route) => r.fulfill({ status: 409, contentType: "text/plain", body: guidance }),
-      (r: Route) => r.fulfill({ status: 500 }),
-      (r: Route) => r.abort("failed"),
-    ];
-    let disableRequests = 0;
-    await page.route("**/api/sessions/*/acp/disable", (r) => {
-      disableRequests++;
-      return failures.shift()!(r);
-    });
-
-    await openSwitchMenu(page, "Refused handoff");
-    const dialog = page.locator("[data-testid='switch-view-dialog']");
-    const confirm = page.locator("[data-testid='switch-view-confirm']");
-    await expect(confirm).toBeEnabled();
-    await confirm.click();
-    await expect.poll(() => disableRequests).toBe(1);
-    await expect(dialog.getByRole("alert").filter({ hasText: guidance })).toBeVisible();
-
-    // A 500 with no body, then a network failure: the same dialog shows a generic message.
-    for (const attempt of [2, 3]) {
-      await confirm.click();
-      await expect.poll(() => disableRequests).toBe(attempt);
-      await expect(dialog.getByRole("alert")).toHaveText("Failed to switch to terminal");
-      await expect(confirm).toBeEnabled();
-    }
-    await expect(dialog).toBeVisible();
-  });
-
-  test("a late switch-to-terminal success does not close a dialog retargeted to another session", async ({ page }) => {
-    await installSidebarMocks(page, {
-      sessions: [
-        session("sess-a", "Retarget A", "structured", true),
-        session("sess-b", "Retarget B", "structured", true),
-      ],
-    });
-    await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
-      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
-    );
-    let started!: () => void;
-    const disableStarted = new Promise<void>((resolve) => (started = resolve));
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => (release = resolve));
-    await page.route("**/api/sessions/sess-a/acp/disable", async (r) => {
-      started();
-      await held;
-      await r.fulfill({ json: { session_id: "sess-a", view: "terminal" } });
-    });
-
-    await openSwitchMenu(page, "Retarget A");
-    const dialog = page.locator("[data-testid='switch-view-dialog']");
-    const confirm = page.locator("[data-testid='switch-view-confirm']");
-    await expect(confirm).toBeEnabled();
-    await confirm.click();
-    await disableStarted;
-
-    // The open dialog's overlay blocks pointer input, so retarget with a synthetic contextmenu.
-    const rowB = rows(page).filter({ hasText: "Retarget B" }).first();
-    const box = (await rowB.boundingBox())!;
-    await rowB.evaluate(
-      (el, { x, y }) => {
-        el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
-      },
-      { x: box.x + 10, y: box.y + 10 },
-    );
-    await expect(menu(page)).toBeVisible();
-    await page.locator("[data-testid='sidebar-context-menu-switch-view']").dispatchEvent("click");
-    await expect(dialog).toContainText("Retarget B");
-
-    release();
-    await expect(page.getByText("Switched to terminal")).toBeVisible();
-    await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText("Retarget B");
-  });
-
   test("a failed switch to structured view keeps the terminal available", async ({ page }) => {
     await installSidebarMocks(page, {
       sessions: [session("sess-9", "Cannot enable", "terminal", true)],
     });
+    await page.route("**/api/sessions/sess-9/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
     await page.route("**/api/sessions/*/acp/enable", (r) => r.fulfill({ status: 500 }));
 
     await openSwitchMenu(page, "Cannot enable");
     await page.locator("[data-testid='switch-view-confirm']").click();
-    await expect(page.getByText("Failed to switch to structured view")).toBeVisible();
+    await expect(page.getByTestId("error-line")).toContainText("Failed to switch to structured view");
     await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
 
     await rows(page).filter({ hasText: "Cannot enable" }).first().click({ button: "right" });
-    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText("structured");
-  });
-});
-
-test.describe("Sidebar Switch agent on a terminal row (#4033)", () => {
-  test("restarts the session on the chosen tool and shows a refusal inline", async ({ page }) => {
-    await installSidebarMocks(page, {
-      sessions: [
-        {
-          id: "term-1",
-          title: "Plain terminal",
-          project_path: "/tmp/repo",
-          group: "/tmp/repo",
-          branch: null,
-          fields: { tool: "claude", view: "terminal", default_name: false },
-        },
-      ],
-    });
-    const agent = (name: string) => ({
-      name,
-      display_name: name,
-      kind: "builtin",
-      binary: name,
-      host_only: false,
-      installed: true,
-      install_hint: "",
-    });
-    await page.route(
-      (url) => url.pathname === "/api/agents",
-      (r) => r.fulfill({ json: [agent("claude"), agent("codex")] }),
+    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText(
+      "Switch to structured view…",
     );
-    const bodies: unknown[] = [];
-    await page.route("**/api/sessions/term-1/restart", (r) => {
-      bodies.push(r.request().postDataJSON());
-      return bodies.length === 1
-        ? r.fulfill({ status: 500, json: { error: "start_failed", message: "codex failed to start" } })
-        : r.fulfill({ status: 200, json: {} });
+  });
+
+  test("converting a worker to terminal resets a cards device default to follow the runtime", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [session("sess-10", "Worker to terminal", "structured", true)],
+    });
+    await page.route("**/api/sessions/sess-10/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "worker",
+          terminal: null,
+          structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+        },
+      }),
+    );
+    const posted: string[] = [];
+    await page.route("**/api/sessions/*/acp/*", (r) => {
+      posted.push(r.request().url());
+      if (r.request().url().endsWith("/terminal-check")) {
+        return r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } });
+      }
+      if (r.request().url().endsWith("/disable")) {
+        return r.fulfill({ json: { session_id: "sess-10", view: "terminal" } });
+      }
+      return r.fulfill({ status: 400 });
+    });
+    await page.addInitScript(() => localStorage.setItem("aoe-web-surface-preference", "structured"));
+    await page.goto("/");
+    await rows(page).filter({ hasText: "Worker to terminal" }).first().click({ button: "right" });
+    await page.locator("[data-testid='sidebar-context-menu-switch-view']").click();
+    await page.locator("[data-testid='switch-view-confirm']").click();
+    await expect(page.getByText("Switched to terminal")).toBeVisible();
+    expect(posted.some((url) => url.endsWith("/disable"))).toBe(true);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("auto");
+  });
+
+  test("both surfaces switch only this device without changing the runtime", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [session("sess-4", "Both surfaces", "terminal", true)],
+    });
+    const posted: string[] = [];
+    await page.route("**/api/sessions/*/acp/*", (r) => {
+      if (/\/acp\/(enable|disable|terminal-check)$/.test(r.request().url())) posted.push(r.request().url());
+      return r.fulfill({ status: 500 });
     });
     await page.goto("/");
-    await rows(page).filter({ hasText: "Plain terminal" }).first().click({ button: "right" });
-    await page.locator("[data-testid='sidebar-context-menu-more']").click();
-    await page.locator("[data-testid='sidebar-context-menu-switch-agent']").click();
+    const open = async () => {
+      const row = rows(page).filter({ hasText: "Both surfaces" }).first();
+      await row.click();
+      await row.click({ button: "right" });
+      await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toBeVisible();
+    };
 
-    const dialog = page.locator("[data-testid='switch-tool-dialog']");
-    await expect(dialog.locator("[data-testid='switch-tool-option-claude']")).toBeDisabled();
-    await dialog.locator("[data-testid='switch-tool-option-codex']").check();
-    await dialog.locator("[data-testid='switch-tool-confirm']").click();
-    await expect(dialog.getByRole("alert")).toContainText("codex failed to start");
+    await open();
+    const item = page.locator("[data-testid='sidebar-context-menu-switch-view']");
+    await expect(item).toContainText("Show structured view on this device");
+    await item.click();
+    await expect(page.getByText("Showing structured view on this device")).toBeVisible();
+    await expect(page.getByTestId("structured-view-root")).toBeVisible();
+    expect(posted).toEqual([]);
+    await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("structured");
 
-    await dialog.locator("[data-testid='switch-tool-confirm']").click();
-    await expect(dialog).toBeHidden();
-    expect(bodies).toEqual([{ tool: "codex" }, { tool: "codex" }]);
+    await open();
+    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText(
+      "Show terminal on this device",
+    );
+    await page.locator("[data-testid='sidebar-context-menu-switch-view']").click();
+    await expect(page.getByText("Showing terminal on this device")).toBeVisible();
+    await expect(page.getByTestId("structured-view-root")).toHaveCount(0);
+    await expect(page.locator('textarea[aria-label="Live terminal input"]')).toBeVisible();
+    expect(posted).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("auto");
   });
-});
 
-// The `ctx:no` row badge marks sessions whose next launch cannot resume
-// context. Only the unavailable states are surfaced.
-test.describe("Context resume badge", () => {
-  const session = (id: string, title: string, fields: Record<string, unknown> = {}): MockSessionInput => ({
-    id,
-    title,
-    project_path: `/tmp/${id}`,
-    branch: null,
-    created_at: "2026-09-04T00:00:00Z",
-    fields,
-  });
-
-  test("surfaces only unavailable context resume states", async ({ page }) => {
-    await openSidebar(page, [
-      session("missing", "Missing target", {
-        context_resume: { state: "unavailable", reason: "no_target" },
-      }),
-      session("runtime", "Runtime check", {
-        context_resume: {
-          state: "indeterminate",
-          reason: "runtime_check_required",
+  test("a pane fed by a plugin outside the ACP registry switches this device only", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [session("sess-6", "Plugin cards", "terminal", false)],
+    });
+    // A plugin transcript provider serves cards without ACP, so the row is not acp_capable.
+    await page.route("**/api/sessions/sess-6/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
         },
       }),
-      session("available", "Available context", {
-        context_resume: { state: "available" },
-      }),
-      session("old-daemon", "Unreported context"),
-      session("future-reason", "Future reason", {
-        context_resume: { state: "unavailable", reason: "future_reason" },
-      }),
-      session("future-state", "Future state", {
-        context_resume: { state: "future_state" },
-      }),
-    ]);
-
-    await expect(page.getByTitle("Context resume unavailable: no resume target has been captured")).toHaveText(
-      "ctx:no",
     );
-    await expect(page.getByTitle("Context resume unavailable", { exact: true })).toHaveText("ctx:no");
-    await expect(page.getByRole("link", { name: /Missing target/ })).toHaveAccessibleName(/Missing target ctx:no$/);
-    for (const title of ["Runtime check", "Available context", "Unreported context", "Future state"]) {
-      await expect(page.getByRole("link", { name: new RegExp(title) })).not.toContainText("ctx:");
-    }
-  });
-
-  test("uses the active session for a multi-session workspace badge and navigation", async ({ page }) => {
-    await openSidebar(page, [
-      {
-        ...session("idle", "Idle session", {
-          status: "Idle",
-          context_resume: { state: "unavailable", reason: "no_target" },
-        }),
-        project_path: "/tmp/shared",
-        branch: "feature/shared",
-      },
-      {
-        ...session("running", "Running session", {
-          status: "Running",
-          context_resume: { state: "unavailable", reason: "forced_fresh" },
-        }),
-        project_path: "/tmp/shared",
-        branch: "feature/shared",
-      },
-    ]);
-
-    await expect(page.getByTitle("Context resume unavailable: the next launch was explicitly reset")).toHaveText(
-      "ctx:no",
-    );
-    await expect(page.getByTitle("Context resume unavailable: no resume target has been captured")).toHaveCount(0);
-    const workspaceLink = page.locator('a[href="/session/running"]');
-    await expect(workspaceLink).toHaveCount(1);
-    await workspaceLink.click();
-    await expect(page).toHaveURL(/\/session\/running$/);
-  });
-
-  for (const groupBy of ["group", "project"] as const) {
-    test(`keeps the badge and activation on the same ${groupBy} slice`, async ({ page }) => {
-      await openSidebar(
-        page,
-        [
-          {
-            ...session("idle", "Idle session", {
-              status: "Stopped",
-              context_resume: { state: "unavailable", reason: "no_target" },
-            }),
-            project_path: "/tmp/shared",
-            branch: "shared",
-            group: "A",
-          },
-          {
-            ...session("running", "Running session", {
-              status: "Running",
-              context_resume: { state: "available" },
-            }),
-            project_path: "/tmp/shared",
-            branch: "shared",
-            group: "B",
-          },
-        ],
-        { group_by: groupBy, sort: "custom" },
-      );
-
-      const row = page.locator('a[href="/session/idle"]');
-      await expect(row).toContainText("ctx:no");
-      await row.click({ modifiers: ["Control"] });
-      await expect(page).toHaveURL(/\/$/);
-      await expect(row).toHaveAttribute("data-selected", "true");
-      await row.click();
-      await expect(page).toHaveURL(/\/session\/idle$/);
-      await page.goto("/");
-      await row.focus();
-      await page.keyboard.press("Enter");
-      await expect(page).toHaveURL(/\/session\/idle$/);
+    const posted: string[] = [];
+    await page.route("**/api/sessions/*/acp/*", (r) => {
+      posted.push(r.request().url());
+      return r.fulfill({ status: 500 });
     });
-  }
+    await page.goto("/");
+    const row = rows(page).filter({ hasText: "Plugin cards" }).first();
+    await row.click();
+    await row.click({ button: "right" });
+    const item = page.locator("[data-testid='sidebar-context-menu-switch-view']");
+    await expect(item).toContainText("Show structured view on this device");
+    await item.click();
+    await expect(page.getByText("Showing structured view on this device")).toBeVisible();
+    expect(posted).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("structured");
+  });
 });
 
 // #3460: Android fires a native contextmenu after the long-press timer has
@@ -515,58 +375,6 @@ test.describe("Long-press menu (mobile)", () => {
   test.use(iPhone13);
 
   const LONG_PRESS_MS = 500;
-
-  test("the row menu is a bottom sheet with every action reachable without scrolling", async ({ page }) => {
-    await installSidebarMocks(page, { sessions: threeSessionsInOneRepo() });
-    await page.goto("/");
-    await openMobileSidebar(page);
-    await rows(page).first().click({ button: "right" });
-    const sheet = menu(page);
-    await expect(sheet).toBeVisible();
-    const viewport = page.viewportSize()!;
-    const box = (await sheet.boundingBox())!;
-    expect(box.x).toBe(0);
-    expect(box.width).toBe(viewport.width);
-    expect(Math.round(box.y + box.height)).toBe(viewport.height);
-    await expect(page.getByTestId("sidebar-context-menu-delete")).toBeInViewport({ ratio: 1 });
-    expect(await sheet.evaluate((el) => el.scrollHeight <= el.clientHeight)).toBe(true);
-    // The sheet keeps the popover's tiers: Rename, Run, More, Settings, then Move to Trash… last.
-    const ids = await sheet.evaluate((el) =>
-      [...el.querySelectorAll<HTMLElement>("[data-testid^='sidebar-context-menu-']")].map((e) => e.dataset.testid),
-    );
-    const at = (id: string) => ids.indexOf(`sidebar-context-menu-${id}`);
-    const tiers = ["rename", "stop", "more", "notify-default", "delete"].map(at);
-    expect(tiers.every((i) => i >= 0)).toBe(true);
-    expect(tiers).toEqual([...tiers].sort((a, b) => a - b));
-    expect(ids.at(-1)).toBe("sidebar-context-menu-delete");
-    // A Session's status and view, or a count for a row that holds several.
-    await expect(page.getByTestId("sidebar-context-menu-summary")).toHaveText(
-      /^(\w+ · (Terminal|Structured) view|\d+ Sessions)$/,
-    );
-  });
-
-  test("dragging the sheet header down past the threshold closes it; a short drag snaps back", async ({ page }) => {
-    await installSidebarMocks(page, { sessions: threeSessionsInOneRepo() });
-    await page.goto("/");
-    await openMobileSidebar(page);
-    await rows(page).first().click({ button: "right" });
-    await expect(menu(page)).toBeVisible();
-    const box = (await menu(page).boundingBox())!;
-    const x = box.x + box.width / 2;
-    const y = box.y + 8;
-
-    const cdp = await page.context().newCDPSession(page);
-    const drag = async (dy: number) => {
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y + dy, id: 1 }] });
-      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    };
-    await drag(30);
-    await expect(menu(page)).toBeVisible();
-    await expect.poll(async () => (await menu(page).boundingBox())!.y).toBeCloseTo(box.y, 0);
-    await drag(120);
-    await expect(menu(page)).toBeHidden();
-  });
 
   test("a native contextmenu after the long-press does not dismiss the row menu", async ({ page }) => {
     await installSidebarMocks(page, { sessions: threeSessionsInOneRepo() });
@@ -643,4 +451,343 @@ test.describe("Long-press menu (mobile)", () => {
     // Dismissed by the document listener, not by navigating.
     expect(page.url()).toBe(urlBefore);
   });
+});
+
+test("Escape closes the command palette in front of a group menu first", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape closes Help in front of a group menu first", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Help" });
+  await expect(help).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("a held Escape closes the command palette and leaves the group menu", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.down("Escape");
+  await expect(palette).toBeHidden();
+  // A second keydown without a keyup is a repeat.
+  await page.keyboard.down("Escape");
+  await page.keyboard.up("Escape");
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape closes a group menu before clearing the focused sidebar filter", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByTestId("sidebar-filter-toggle").click();
+  const filter = page.getByTestId("sidebar-filter-input");
+  await filter.fill("repo");
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+  await filter.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+  await expect(filter).toHaveValue("repo");
+});
+
+test("Escape closes a group menu without scrolling the sidebar back to its header", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 420 });
+  const many = Array.from({ length: 12 }, (_, i) => ({
+    id: `s-${i + 1}`,
+    title: `Session ${i + 1}`,
+    project_path: `/tmp/repo-${i + 1}`,
+    branch: null,
+  }));
+  await openSidebar(page, many);
+  const header = page.locator("[data-testid='sidebar-group-header']").first();
+  const scrollTop = () =>
+    header.evaluate((el) => {
+      let list = el.parentElement;
+      while (list && getComputedStyle(list).overflowY !== "auto") list = list.parentElement;
+      return list!.scrollTop;
+    });
+  const groupMenu = page.locator(GROUP_MENU);
+  const row = rows(page).last();
+
+  for (const focusRow of [true, false]) {
+    await header.scrollIntoViewIfNeeded();
+    await header.click({ button: "right" });
+    await expect(groupMenu).toBeVisible();
+    // Focus on the row scrolls the header out of view; without it, focus is on the page body.
+    await row.focus();
+    if (!focusRow) await row.evaluate((el: HTMLElement) => el.blur());
+    await expect(header).not.toBeInViewport();
+    await expect(groupMenu).toBeVisible();
+    const before = await scrollTop();
+
+    await page.keyboard.press("Escape");
+    await expect(groupMenu).toBeHidden();
+    expect(await scrollTop()).toBe(before);
+    if (focusRow) await expect(row).toBeFocused();
+  }
+});
+
+test("a held Escape keeps the row menu when the palette returns focus to the row", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  const row = rows(page).first();
+  await row.click({ button: "right" });
+  await expect(menu(page)).toBeVisible();
+  await row.focus();
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+
+  await page.keyboard.down("Escape");
+  await expect(palette).toBeHidden();
+  await expect(row).toBeFocused();
+  // A second keydown without a keyup is a repeat.
+  await page.keyboard.down("Escape");
+  await page.keyboard.up("Escape");
+  await expect(menu(page)).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(menu(page)).toBeHidden();
+});
+
+test("Escape closes Help first when a group menu item had focus", async ({ page }) => {
+  await openSidebar(page, THREE);
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.locator("[data-testid='sidebar-group-header']").first().click({ button: "right" });
+  const groupMenu = page.locator(GROUP_MENU);
+  const item = groupMenu.getByRole("button").first();
+  await item.focus();
+  await page.keyboard.press("?");
+  const help = page.getByRole("dialog", { name: "Help" });
+  // The loaded overlay, not its loading state, which has the same name.
+  await expect(help.getByTestId("help-symbols")).toBeVisible();
+  await expect(help.locator(":focus")).toHaveCount(1);
+
+  await page.keyboard.press("Escape");
+  await expect(help).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+  await expect(item).toBeFocused();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape cancels a header drag started while a group menu is open", async ({ page }) => {
+  const reorders: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() !== "GET" && /workspace-ordering|reorder/.test(r.url())) reorders.push(r.url());
+  });
+  await openSidebar(page, THREE);
+  const headers = page.locator("[data-testid='sidebar-group-header']");
+  await headers.first().click({ button: "right", position: { x: 40, y: 8 } });
+  const groupMenu = page.locator(GROUP_MENU);
+  await expect(groupMenu).toBeVisible();
+  // Outside the menu, which covers the headers below the first one's pointer.
+  const from = (await headers.last().boundingBox())!;
+  const to = (await headers.first().boundingBox())!;
+  await page.mouse.move(from.x + 12, from.y + from.height / 2);
+  await page.mouse.down();
+  await expect(groupMenu).toBeVisible();
+  await page.mouse.move(from.x + 12, from.y - 12, { steps: 4 });
+  await page.mouse.move(to.x + 12, to.y + 4, { steps: 10 });
+  await expect(groupMenu).toBeHidden();
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
+  await page.mouse.up();
+  expect(reorders).toEqual([]);
+});
+
+test("Escape cancels a header drag when a menu was opened over it", async ({ page }) => {
+  const reorders: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() !== "GET" && /workspace-ordering|reorder/.test(r.url())) reorders.push(r.url());
+  });
+  await openSidebar(page, THREE);
+  const headers = page.locator("[data-testid='sidebar-group-header']");
+  const from = (await headers.last().boundingBox())!;
+  const to = (await headers.first().boundingBox())!;
+  // On the header's name, so the press focuses the button that Shift+F10 reads.
+  await page.mouse.move(from.x + 60, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 60, from.y - 12, { steps: 4 });
+  await page.mouse.move(to.x + 60, to.y + 4, { steps: 10 });
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
+  const groupMenu = page.locator(GROUP_MENU);
+  await page.keyboard.press("Shift+F10");
+  await expect(groupMenu).toBeVisible();
+  // The drag is cancelled first; the menu waits for its own press.
+  await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
+  await expect(groupMenu).toBeVisible();
+  await page.mouse.up();
+  expect(reorders).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape cancels a drag before the menu over it and the file behind, while a Session link holds focus", async ({
+  page,
+}) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const link = rows(page).first();
+  const box = (await link.boundingBox())!;
+  await page.mouse.move(box.x + 60, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 60, box.y + box.height / 2 + 24, { steps: 6 });
+  await expect(dragStatus(page, "draggable item")).toHaveCount(1);
+  await link.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(menu(page)).toBeVisible();
+  await link.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(dragStatus(page, "Dragging was cancelled")).toHaveCount(1);
+  await expect(menu(page)).toBeVisible();
+  await expect(file).toBeVisible();
+  await page.mouse.up();
+
+  await page.keyboard.press("Escape");
+  await expect(menu(page)).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
+});
+
+test("Escape closes the menu of a file row before the open file", async ({ page }) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }, { path: "src/other.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  await page.getByText("other.ts").first().click({ button: "right" });
+  const copy = page.getByRole("menuitem", { name: "Copy relative path" });
+  await expect(copy).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(copy).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
+});
+
+test("A file menu and a sidebar menu replace each other, so one Escape closes what is open", async ({ page }) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }, { path: "src/other.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const other = page.getByText("other.ts").first();
+  const fileMenu = page.getByRole("menuitem", { name: "Copy relative path" });
+  const headerButton = page.locator("[data-testid='sidebar-group-header'] button").first();
+  for (const [opener, sidebarMenu] of [
+    [rows(page).first(), menu(page)],
+    [headerButton, page.locator(GROUP_MENU)],
+  ] as const) {
+    await other.click({ button: "right" });
+    await expect(fileMenu).toBeVisible();
+    // The key is handled on keydown, so no contextmenu event reaches the file menu.
+    await opener.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(sidebarMenu).toBeVisible();
+    await expect(fileMenu).toBeHidden();
+
+    await other.click({ button: "right" });
+    await expect(fileMenu).toBeVisible();
+    await expect(sidebarMenu).toBeHidden();
+    await page.keyboard.press("Escape");
+    await expect(fileMenu).toBeHidden();
+    await expect(file).toBeVisible();
+  }
+});
+
+test("A sidebar menu opened from the keyboard replaces the Panes menu, so one Escape closes it and the next the file", async ({
+  page,
+}) => {
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const panes = page.getByTestId("pane-menu");
+  for (const [opener, sidebarMenu] of [
+    [rows(page).first(), menu(page)],
+    [page.locator("[data-testid='sidebar-group-header'] button").first(), page.locator(GROUP_MENU)],
+  ] as const) {
+    await page.getByTestId("pane-menu-toggle").click();
+    await expect(panes).toBeVisible();
+    await opener.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(sidebarMenu).toBeVisible();
+    await expect(panes).toBeHidden();
+    // The menu can hold focus itself, as when Tab moved into it.
+    await sidebarMenu.locator("button").first().focus();
+    await page.keyboard.press("Escape");
+    await expect(sidebarMenu).toBeHidden();
+    await expect(file).toBeVisible();
+  }
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
 });

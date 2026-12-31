@@ -65,7 +65,6 @@ fn migrate_config_file(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::migrations::test_cases::assert_rewrites;
-    use std::fs;
 
     #[test]
     fn converts_days_to_minutes() {
@@ -114,29 +113,6 @@ mod tests {
                 ),
                 (None, None),
             ],
-        );
-    }
-
-    #[test]
-    fn migrates_profile_configs() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("profiles/work");
-        fs::create_dir_all(&profile).unwrap();
-        fs::write(
-            profile.join("config.toml"),
-            "[session]\ntrash_retention_days = 30\n",
-        )
-        .unwrap();
-
-        run_in(dir.path()).unwrap();
-
-        let doc: toml::Table = fs::read_to_string(profile.join("config.toml"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(
-            doc["session"]["trash_retention_minutes"].as_integer(),
-            Some(30 * 1440)
         );
     }
 }

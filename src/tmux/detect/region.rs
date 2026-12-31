@@ -41,6 +41,8 @@ pub(super) struct Evidence<'a> {
 
 /// The pane, sliced lazily once per capture.
 pub(super) struct Screen<'a> {
+    /// The capture as the detector received it, before recent-window truncation.
+    source: &'a str,
     /// The most recent [`RECENT_LINES`] non-empty lines.
     recent: Vec<&'a str>,
     /// Whether a blank row sat above each [`Self::recent`] line.
@@ -133,6 +135,8 @@ impl Marker {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Region {
+    /// The whole capture the detector was given, before the recent-window truncation.
+    WholeCapture,
     WholeRecent,
     /// Recent lines with whitespace runs collapsed, so a wrapped hint reads whole.
     CollapsedRecent,
@@ -229,6 +233,7 @@ impl<'a> Screen<'a> {
         rows.non_empty.drain(..start);
         rows.blank_before.drain(..start);
         Self {
+            source: rows.source,
             recent: rows.non_empty,
             blank_before: rows.blank_before,
             osc_title,
@@ -253,6 +258,7 @@ impl<'a> Screen<'a> {
         markers: &std::collections::HashMap<String, Marker>,
     ) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(match region {
+            Region::WholeCapture => self.source,
             Region::WholeRecent => self.joined(),
             Region::CollapsedRecent => self
                 .collapsed
@@ -346,10 +352,22 @@ impl<'a> Screen<'a> {
         self.joined.get_or_init(|| self.recent.join("\n"))
     }
 
+    /// The box's prompt sits at column 0 below the upper of the last two rules there. Typed rows
+    /// are indented, so a prompt glyph pasted into a draft is not it. Without such a box, the last
+    /// matching row.
     fn prompt_line(&self, input_box: &InputBox) -> Option<usize> {
-        self.recent
-            .iter()
-            .rposition(|l| input_box.prompt.is_match(l))
+        let is_prompt = |line: &str| input_box.prompt.is_match(line);
+        let mut rules = (0..self.recent.len())
+            .rev()
+            .filter(|row| line_is_horizontal_rule(self.recent[*row].trim_end()));
+        rules
+            .nth(1)
+            .map(|top| top + 1)
+            .filter(|row| {
+                let line = self.recent[*row];
+                !line.starts_with(char::is_whitespace) && is_prompt(line)
+            })
+            .or_else(|| self.recent.iter().rposition(|line| is_prompt(line)))
     }
 
     fn compute_above_input_box(&self, input_box: &InputBox) -> Option<String> {

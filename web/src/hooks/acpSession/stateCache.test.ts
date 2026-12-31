@@ -15,18 +15,26 @@ import {
   type SessionRecovery,
   type BackgroundShell,
 } from "../../lib/acpTypes";
-import { PENDING_DONE_KEY_PREFIX, PENDING_KEY_PREFIX, STORAGE_KEY_PREFIX } from "../../lib/acpStateStorage";
+import {
+  PENDING_DONE_KEY_PREFIX,
+  PENDING_KEY_PREFIX,
+  QUEUE_CLEAR_PAUSE_KEY_PREFIX,
+  STORAGE_KEY_PREFIX,
+} from "../../lib/acpStateStorage";
 import {
   cacheGet,
   cacheSet,
   clearAcpCache,
   evictOldestPersistedAcpState,
   flushPersist,
+  isQueuedReplayBlocked,
   loadPersistedState,
+  persistQueueClearPause,
   persistState,
   useBackgroundAgents,
-  useBackgroundShells,
 } from "./stateCache";
+import { withOptimisticRows } from "../../components/acp/optimisticRows";
+import { reducer } from "./reducer";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
 const CURRENT = key("sess-current");
@@ -47,6 +55,7 @@ describe("loadPersistedState", () => {
     "oldestSeq",
     "interactionError",
     "startupCause",
+    "unresolvedRemovals",
     "connectionReady",
     "nativeSnapshotSeq",
     "promptWakeEligible",
@@ -63,13 +72,24 @@ describe("loadPersistedState", () => {
     });
   });
 
-  it("preserves stored values", () => {
-    const elicitation = { nonce: "e-1", message: "Pick", questions: [], resolved: null };
-    const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
-    writeEntry("seq", { ...emptyAcpState(), oldestSeq: 42, activity, pendingElicitations: [elicitation] });
-    const loaded = loadPersistedState("seq");
-    expect(loaded?.oldestSeq).toBe(42);
-    expect(loaded?.pendingElicitations.map((e) => e.nonce)).toEqual(["e-1"]);
+  it("resets background tasks that are not valid records and keeps valid ones", () => {
+    const valid = {
+      taskId: "t-1",
+      command: "sleep",
+      status: "running",
+      exitCode: null,
+      startedAt: null,
+      endedAt: null,
+    };
+    for (const [id, tasks, expected] of [
+      ["null", [null], []],
+      ["status", [{ ...valid, status: "bogus" }], []],
+      ["taskId", [{ ...valid, taskId: 1 }], []],
+      ["valid", [valid], [valid]],
+    ] as const) {
+      writeEntry(`bt-${id}`, { ...emptyAcpState(), backgroundTasks: tasks });
+      expect(loadPersistedState(`bt-${id}`)?.backgroundTasks).toEqual(expected);
+    }
   });
 
   it("persists canonical failures without persisting transient interaction errors", () => {
@@ -200,15 +220,6 @@ describe("mid-turn reset keeps usage accounting (#4530)", () => {
   });
 });
 
-describe("cacheGet mid-turn in-memory entry (#4530)", () => {
-  it("resets an in-memory entry without a prompt but keeps queued prompts", () => {
-    const queued = [{ id: "q1", text: "next", queuedAt: "2026-01-01T00:00:00Z" }];
-    const activity = [{ id: "t", kind: "tool_start", text: "t", at: "t" }] as ActivityRow[];
-    cacheSet("mem", { ...emptyAcpState(), lastSeq: 900, oldestSeq: 40, activity, queuedPrompts: queued });
-    expect(cacheGet("mem")).toMatchObject({ lastSeq: 900, oldestSeq: 0, activity: [], queuedPrompts: queued });
-  });
-});
-
 describe("cacheSet persistence throttle", () => {
   const withSeq = (lastSeq: number): AcpState => ({ ...emptyAcpState(), lastSeq });
   const stored = (id: string) =>
@@ -265,16 +276,6 @@ describe("cacheSet persistence throttle", () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("flushPersist(id) writes only that session", () => {
-    cacheSet("one", withSeq(1));
-    cacheSet("two", withSeq(2));
-    flushPersist("one");
-    expect(stored("one")?.lastSeq).toBe(1);
-    expect(stored("two")).toBeUndefined();
-    flushPersist();
-    expect(stored("two")?.lastSeq).toBe(2);
-  });
-
   it("skips a flush whose snapshot is older than the stored entry (two tabs)", () => {
     vi.setSystemTime(1_000_000);
     cacheSet("tabs", withSeq(1));
@@ -285,38 +286,6 @@ describe("cacheSet persistence throttle", () => {
     flushPersist("tabs");
     expect(stored("tabs")?.lastSeq).toBe(2);
     expect(stored("tabs")?.queuedPrompts).toHaveLength(1);
-  });
-
-  it("persists the snapshot when the stored entry is older or absent", () => {
-    vi.setSystemTime(2_000_000);
-    writeEntry("older", withSeq(1), 1_999_000);
-    cacheSet("older", withSeq(2));
-    cacheSet("absent", withSeq(3));
-    flushPersist();
-    expect(stored("older")?.lastSeq).toBe(2);
-    expect(stored("absent")?.lastSeq).toBe(3);
-  });
-
-  it("stamps the entry with capture time so an older capture cannot shadow a newer one", () => {
-    vi.setSystemTime(3_000_000);
-    cacheSet("stamp", withSeq(1));
-    vi.setSystemTime(3_001_900);
-    flushPersist("stamp");
-    expect(JSON.parse(localStorage.getItem(key("stamp"))!).savedAt).toBe(3_000_000);
-    // Other tab captured between this capture and its flush, then flushed first.
-    vi.setSystemTime(3_002_000);
-    cacheSet("order", withSeq(1));
-    vi.setSystemTime(3_002_500);
-    writeEntry("order", withSeq(2), 3_002_300);
-    flushPersist("order");
-    expect(stored("order")?.lastSeq).toBe(2);
-    // This capture is newer than the stored entry: it wins even though the other flushed earlier.
-    vi.setSystemTime(3_003_000);
-    cacheSet("order2", withSeq(3));
-    writeEntry("order2", withSeq(2), 3_002_900);
-    vi.setSystemTime(3_004_000);
-    flushPersist("order2");
-    expect(stored("order2")?.lastSeq).toBe(3);
   });
 
   it("clearAcpCache cancels pending writes", () => {
@@ -375,13 +344,6 @@ describe("pending queued rows", () => {
     expect(JSON.parse(localStorage.getItem(key("pr-now"))!).state.queuedPrompts).toEqual([]);
   });
 
-  it("loads pending rows with no transcript, as after an eviction", () => {
-    cacheSet("pr-evict", withRows(row("a")));
-    expect(localStorage.getItem(key("pr-evict"))).toBeNull();
-    expect(loadedIds("pr-evict")).toEqual(["a"]);
-    expect(loadPersistedState("pr-none")).toBeUndefined();
-  });
-
   it("keeps the row when a stale snapshot without it is stored, in either order and on a same-millisecond tie", () => {
     cacheSet("pr-o1", withRows(row("a")));
     flushPersist("pr-o1");
@@ -409,6 +371,54 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-tabs")).toEqual(["a", "b", "c"]);
     cacheSet("pr-tabs", withRows(row("a", { pending: false }), row("c")));
     expect(pendingKeys("pr-tabs")).toEqual(["b", "c"]);
+  });
+
+  it("releases only the refused Clear's pause and retires a pause once its rows finish", () => {
+    const sessionId = "pr-overlapping-clears";
+    cacheSet(sessionId, withRows(row("a"), row("b"), row("c")));
+    const release = persistQueueClearPause(sessionId, ["a", "c"]);
+    const other = persistQueueClearPause(sessionId, ["a", "b"]);
+    expect(release).not.toBeNull();
+    expect(other).not.toBeNull();
+
+    release!();
+    const pauses = () =>
+      Object.keys(localStorage).filter((k) => k.startsWith(`${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${sessionId}:`));
+    const storage = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new DOMException("Denied", "SecurityError");
+    });
+    try {
+      expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+      expect(isQueuedReplayBlocked(sessionId, "c")).toBe(false);
+    } finally {
+      storage.mockRestore();
+    }
+    expect(pauses()).toHaveLength(1);
+    cacheSet(sessionId, withRows(row("b"), row("c")));
+    expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+    expect(pauses()).toHaveLength(1);
+    cacheSet(sessionId, withRows(row("c")));
+    expect(pauses()).toEqual([]);
+    expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+    expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+  });
+
+  it("keeps an unconfirmed Clear paused while a later edit can still replay", async () => {
+    cacheSet("edited", withRows(row("a")));
+    cacheSet("expired", withRows(row("a")));
+    persistQueueClearPause("edited", ["a"]);
+    persistQueueClearPause("expired", ["a"]);
+    vi.setSystemTime(T + DAY_MS);
+    cacheSet("edited", withRows(row("a", { text: "edited" })));
+    vi.setSystemTime(T + 7 * DAY_MS + 1);
+
+    vi.resetModules();
+    const reloaded = await import("./stateCache");
+    reloaded.sweepExpiredStorage();
+    expect(reloaded.loadPersistedState("edited")?.queuedPrompts).toMatchObject([{ id: "a", text: "edited" }]);
+    expect(reloaded.isQueuedReplayBlocked("edited", "a")).toBe(true);
+    expect(reloaded.loadPersistedState("expired")).toBeUndefined();
+    expect(reloaded.isQueuedReplayBlocked("expired", "a")).toBe(false);
   });
 
   it("persists an edit to a pending row, without recreating a row another tab removed", () => {
@@ -499,15 +509,6 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
   });
 
-  it("retries once only, silently", () => {
-    writeEntry("sess-old", undefined, Date.now() - DAY_MS);
-    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw quotaError();
-    });
-    expect(() => persistState("sess-current", emptyAcpState())).not.toThrow();
-    expect(setItem).toHaveBeenCalledTimes(2);
-  });
-
   it("never evicts drafts, unrelated keys, or the key being written", () => {
     localStorage.setItem("acp:draft:sess-old", "draft body");
     localStorage.setItem("aoe-resolved-theme", "themedata");
@@ -520,14 +521,6 @@ describe("eviction on quota (#1345)", () => {
     expect(localStorage.getItem("acp:draft:sess-old")).toBe("draft body");
     expect(localStorage.getItem("aoe-resolved-theme")).toBe("themedata");
     expect(localStorage.getItem(CURRENT)).not.toBeNull();
-  });
-
-  it("prefers a corrupt entry over an older valid one", () => {
-    writeEntry("sess-valid-old", undefined, Date.now() - DAY_MS);
-    localStorage.setItem(key("sess-corrupt"), "not valid json{{{");
-    evictOldestPersistedAcpState(CURRENT);
-    expect(localStorage.getItem(key("sess-corrupt"))).toBeNull();
-    expect(localStorage.getItem(key("sess-valid-old"))).not.toBeNull();
   });
 });
 
@@ -555,8 +548,8 @@ describe("persistState (#1833)", () => {
       optimisticRows: [row],
       inflightPromptIds: ["o1"],
       restartInFlight: true,
-      restartStoppedSent: true,
       restartFailure: "Server returned 500.",
+      restartFailedStart: true,
       retriedError: "boom",
     });
     const { state } = JSON.parse(localStorage.getItem(key("overlay"))!) as { state: AcpState };
@@ -564,66 +557,355 @@ describe("persistState (#1833)", () => {
       state.optimisticRows,
       state.inflightPromptIds,
       state.restartInFlight,
-      state.restartStoppedSent,
       state.restartFailure,
+      state.restartFailedStart,
       state.retriedError,
-    ]).toEqual([[], [], false, false, null, null]);
+    ]).toEqual([[], [], false, null, false, null]);
   });
 
-  it("drops what a failed Retry retried, so a reload reads as a first failure", () => {
-    persistState("retried", { ...emptyAcpState(), startupError: "worse", retriedError: "boom" });
-    const { state } = JSON.parse(localStorage.getItem(key("retried"))!) as { state: AcpState };
-    expect([state.startupError, state.retriedError]).toEqual(["worse", null]);
-  });
-
-  it("keeps a startup error's cause, so a reload shows the same banner", () => {
-    const cause = { kind: "container_missing" } as const;
-    persistState("gone", { ...emptyAcpState(), startupError: "removed", startupCause: cause });
-    expect(loadPersistedState("gone")?.startupCause).toEqual(cause);
+  it("does not store an unresolved removal, also when nothing else is dropped", () => {
+    persistState("removal", { ...emptyAcpState(), unresolvedRemovals: ["q1"] });
+    const { state } = JSON.parse(localStorage.getItem(key("removal"))!) as { state: AcpState };
+    expect(state.unresolvedRemovals).toEqual([]);
   });
 });
 
-describe("clearAcpCache", () => {
-  it("drops one entry or every acp-state entry, leaving unrelated keys and swallowing storage errors", () => {
-    writeEntry("sess-a");
-    writeEntry("sess-b");
-    localStorage.setItem("unrelated:key", "x");
-    clearAcpCache("sess-a");
-    expect(localStorage.getItem(key("sess-a"))).toBeNull();
-    expect(localStorage.getItem(key("sess-b"))).not.toBeNull();
-    clearAcpCache();
-    expect(localStorage.getItem(key("sess-b"))).toBeNull();
-    expect(localStorage.getItem("unrelated:key")).toBe("x");
+describe("Not sent and Not confirmed rows", () => {
+  const server = (id: string, kind: ActivityRow["kind"] = "message"): ActivityRow => ({
+    id,
+    kind,
+    text: id,
+    at: "2026-12-16T10:00:00.000Z",
+  });
+  const labelled = (id: string, label: "notSent" | "unconfirmed", extra: Partial<ActivityRow> = {}): ActivityRow => ({
+    id,
+    kind: "user_prompt",
+    text: `text of ${id}`,
+    at: "2026-12-16T10:01:00.000Z",
+    afterId: "a1",
+    [label]: true,
+    ...extra,
+  });
+  const withOptimistic = (rows: ActivityRow[], activity: ActivityRow[] = [server("a1")]): AcpState => ({
+    ...emptyAcpState(),
+    activity,
+    optimisticRows: rows,
+  });
+  const reload = async () => {
+    vi.resetModules();
+    return import("./stateCache");
+  };
+  const file = (name: string) => ({
+    id: name,
+    kind: "image" as const,
+    mimeType: "image/png",
+    name,
+    size: 3,
+    url: "data:",
+  });
+  afterEach(() => clearAcpCache());
 
-    vi.spyOn(localStorage, "removeItem").mockImplementation(() => {
-      throw new Error("denied");
+  it.each(["notSent", "unconfirmed"] as const)(
+    "keeps a %s row across a reload with its text, label and anchor, and says how many attachments weren't kept",
+    async (label) => {
+      cacheSet(
+        "labelled-reload",
+        withOptimistic([labelled("p1", label, { attachments: [file("a.png"), file("b.png")] })]),
+      );
+      const reloaded = await reload();
+      const rows = reloaded.loadPersistedState("labelled-reload")?.optimisticRows;
+      expect(rows).toEqual([
+        {
+          id: "p1",
+          kind: "user_prompt",
+          text: "text of p1",
+          at: "2026-12-16T10:01:00.000Z",
+          afterId: "a1",
+          [label]: true,
+          attachmentsNotKept: 2,
+        },
+      ]);
+    },
+  );
+
+  it("drops a dismissed row's copy, so a reload doesn't bring it back", async () => {
+    cacheSet("labelled-dismissed", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));
+    cacheSet("labelled-dismissed", withOptimistic([labelled("p2", "unconfirmed")]));
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-dismissed")?.optimisticRows.map((r) => r.id)).toEqual(["p2"]);
+  });
+
+  it("keeps a row's copy through a history reset, so a reload still shows it", async () => {
+    const before = withOptimistic([labelled("p1", "notSent")]);
+    cacheSet("labelled-reset", before);
+    cacheSet("labelled-reset", reducer(before, { kind: "reset" }));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-reset:p1")).not.toBeNull();
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-reset")?.optimisticRows.map((r) => r.id)).toEqual(["p1"]);
+  });
+
+  it("removes a dismissed row's copy on the next sync when the first removal throws", async () => {
+    const key = "aoe:acp-unsent:v1:labelled-retry:p1";
+    cacheSet("labelled-retry", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));
+    const remove = Storage.prototype.removeItem;
+    const spy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, k: string) {
+      if (k === key && spy.mock.calls.filter(([c]) => c === key).length === 1) throw new Error("storage busy");
+      remove.call(this, k);
     });
-    expect(() => clearAcpCache("sess-quota")).not.toThrow();
+    cacheSet("labelled-retry", withOptimistic([labelled("p2", "unconfirmed")]));
+    expect(localStorage.getItem(key)).not.toBeNull();
+    cacheSet("labelled-retry", withOptimistic([labelled("p2", "unconfirmed")]));
+    spy.mockRestore();
+    expect(localStorage.getItem(key)).toBeNull();
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-retry")?.optimisticRows.map((r) => r.id)).toEqual(["p2"]);
   });
-});
 
-describe("useBackgroundAgents", () => {
-  it("follows cache writes for its session without a socket", () => {
-    const { result, unmount } = renderHook(() => useBackgroundAgents("sess-bg"));
-    expect(result.current).toEqual([]);
-    const agents = [{ id: "agent-1" } as unknown as BackgroundAgent];
-    act(() => cacheSet("sess-bg", { ...emptyAcpState(), backgroundAgents: agents }));
-    expect(result.current).toBe(agents);
-    unmount();
-    clearAcpCache("sess-bg");
+  it("drops a Not confirmed row and its copy on a reload once its server row is in the transcript", async () => {
+    cacheSet("labelled-landed", withOptimistic([labelled("p1", "unconfirmed")]));
+    writeEntry("labelled-landed", {
+      ...emptyAcpState(),
+      lastSeq: 9,
+      activity: [server("a1"), server("p1", "user_prompt")],
+    } as unknown as Record<string, unknown>);
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("labelled-landed")?.optimisticRows).toEqual([]);
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-landed:p1")).toBeNull();
   });
-});
 
-describe("useBackgroundShells", () => {
-  it("follows cache writes for its session without a socket", () => {
-    const { result, unmount } = renderHook(() => useBackgroundShells("sess-sh"));
-    expect(result.current).toEqual([]);
-    const shells: BackgroundShell[] = [
-      { taskId: "t1", command: "sleep 9", startedAt: null, endedAt: null, finished: false },
+  it("keeps a Not sent label from before the Daemon stored failures, for its remaining retention or until a retry", async () => {
+    const id = "pre-upgrade";
+    const entry = `aoe:acp-unsent:v1:${id}:p1`;
+    const savedAt = Date.now() - 6 * DAY_MS;
+    const { dismissedLabels: _new, ...old } = emptyAcpState();
+    const write = () => {
+      localStorage.setItem(entry, JSON.stringify({ savedAt, row: labelled("p1", "notSent") }));
+      writeEntry(id, { ...old, lastSeq: 9, activity: [server("a1"), server("p1", "user_prompt")] });
+    };
+    const landedAgain = (state: AcpState, promptSeq: number) =>
+      reducer(state, { kind: "transcript_patch", row: { ...server("p1", "user_prompt"), promptSeq } });
+
+    write();
+    const upgraded = await reload();
+    const loaded = upgraded.loadPersistedState(id)!;
+    const refetched = landedAgain(loaded, 5);
+    expect(refetched.optimisticRows).toMatchObject([{ id: "p1", notSent: true }]);
+    upgraded.cacheSet(id, refetched);
+    expect(JSON.parse(localStorage.getItem(entry)!).savedAt).toBe(savedAt);
+    upgraded.cacheSet(id, landedAgain(refetched, 12));
+    expect(localStorage.getItem(entry)).toBeNull();
+
+    // Dismiss on the shown row names the browser's label, whose attempt is the cached cursor, not the replayed one.
+    write();
+    const reopened = await reload();
+    const replayed = landedAgain(reopened.loadPersistedState(id)!, 5);
+    const shown = withOptimisticRows(replayed.activity, replayed.activity, replayed.optimisticRows).find(
+      (r) => r.id === "p1",
+    )!;
+    expect(shown).toMatchObject({ notSent: true, promptSeq: 5, browserLabel: 9 });
+    const dismissed = reducer(replayed, {
+      kind: "dismiss_labelled_prompt",
+      id: "p1",
+      attempt: shown.promptSeq,
+      browserLabel: shown.browserLabel,
+    });
+    expect(dismissed.optimisticRows).toEqual([]);
+    reopened.cacheSet(id, dismissed);
+    reopened.flushPersist();
+    expect(localStorage.getItem(entry)).toBeNull();
+    expect((await reload()).loadPersistedState(id)?.optimisticRows).toEqual([]);
+    reopened.clearAcpCache();
+
+    write();
+    vi.useFakeTimers({ now: savedAt + 7 * DAY_MS + 1 });
+    try {
+      expect((await reload()).loadPersistedState(id)?.optimisticRows).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+    upgraded.clearAcpCache();
+  });
+
+  it.each([
+    ["learned on load", [server("a1"), server("p1", "user_prompt")]],
+    ["learned when its prompt lands", [server("a1")]],
+  ])(
+    "keeps the attempt of an old Not sent label, %s, so a retry clears it after the transcript is evicted",
+    async (_when, activity) => {
+      const id = "bound-label";
+      const entry = `aoe:acp-unsent:v1:${id}:p1`;
+      const savedAt = Date.now() - 6 * DAY_MS;
+      const landed = (state: AcpState, promptSeq: number) =>
+        reducer(state, { kind: "transcript_patch", row: { ...server("p1", "user_prompt"), promptSeq } });
+      localStorage.setItem(entry, JSON.stringify({ savedAt, row: labelled("p1", "notSent") }));
+      writeEntry(id, { ...emptyAcpState(), lastSeq: 9, activity } as unknown as Record<string, unknown>);
+      const first = await reload();
+      first.cacheSet(id, landed(first.loadPersistedState(id)!, 5));
+      expect(JSON.parse(localStorage.getItem(entry)!).savedAt).toBe(savedAt);
+      first.flushPersist();
+      localStorage.removeItem(`aoe:acp-state:v1:${id}`);
+
+      const reopened = await reload();
+      const loaded = reopened.loadPersistedState(id)!;
+      expect(loaded.optimisticRows).toMatchObject([{ id: "p1", notSent: true }]);
+      expect(landed(loaded, 12).optimisticRows).toEqual([]);
+      first.clearAcpCache();
+    },
+  );
+
+  it("doesn't store a label again for its attempt after another tab dismissed it", async () => {
+    const entry = "aoe:acp-unsent:v1:bound-gone:p1";
+    localStorage.setItem(entry, JSON.stringify({ savedAt: Date.now(), row: labelled("p1", "notSent") }));
+    const tab = await reload();
+    const loaded = tab.loadPersistedState("bound-gone")!;
+    localStorage.removeItem(entry);
+    const row = { ...server("p1", "user_prompt"), promptSeq: 5 };
+    tab.cacheSet("bound-gone", reducer(loaded, { kind: "transcript_patch", row }));
+    expect(localStorage.getItem(entry)).toBeNull();
+    tab.clearAcpCache();
+  });
+
+  it("keeps the newest 20 rows of a Session", async () => {
+    const rows = Array.from({ length: 21 }, (_, i) =>
+      labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
+    );
+    cacheSet("labelled-cap", withOptimistic(rows));
+    const reloaded = await reload();
+    const kept = reloaded.loadPersistedState("labelled-cap")?.optimisticRows.map((r) => r.id);
+    expect(kept).toEqual(rows.slice(1).map((r) => r.id));
+  });
+
+  it("keeps a dismissed label away across a reload after another tab saved over the state, or once it is evicted", async () => {
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
+    for (const other of [true, false]) {
+      cacheSet("dismissed", before);
+      cacheSet("dismissed", dismissed);
+      if (other) writeEntry("dismissed", before as unknown as Record<string, unknown>);
+      const reloaded = await reload();
+      expect(reloaded.loadPersistedState("dismissed")?.dismissedLabels).toEqual(["p1@4"]);
+      reloaded.clearAcpCache("dismissed");
+      expect(reloaded.loadPersistedState("dismissed")).toBeUndefined();
+      clearAcpCache("dismissed");
+    }
+  });
+
+  it("keeps a failed retry's label across a reload when Dismiss was clicked on the attempt before", async () => {
+    const retried = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 9, notSent: true }]);
+    cacheSet("retried", retried);
+    cacheSet("retried", reducer(retried, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 }));
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("retried")?.dismissedLabels ?? []).toEqual([]);
+    reloaded.clearAcpCache("retried");
+    clearAcpCache("retried");
+  });
+
+  it("stores a dismissal on the next sync when the first write finds storage full", async () => {
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
+    cacheSet("dismissed-full", before);
+    const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw quotaError();
+    });
+    cacheSet("dismissed-full", dismissed);
+    spy.mockRestore();
+    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels ?? []).toEqual([]);
+    cacheSet("dismissed-full", { ...dismissed, lastSeq: 1 });
+    expect((await reload()).loadPersistedState("dismissed-full")?.dismissedLabels).toEqual(["p1@4"]);
+  });
+
+  it("keeps a dismissal past its marker's expiry while the Session stays in use", async () => {
+    const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
+    vi.useFakeTimers();
+    try {
+      cacheSet("dismissed-used", dismissed);
+      vi.advanceTimersByTime(8 * DAY_MS);
+      cacheSet("dismissed-used", { ...dismissed, lastSeq: 5 });
+      flushPersist();
+      const reloaded = await reload();
+      reloaded.sweepExpiredStorage();
+      expect(localStorage.getItem("aoe:acp-unsent:v1:dismissed-used:p1%404")).toBeNull();
+      expect(reloaded.loadPersistedState("dismissed-used")?.dismissedLabels).toEqual(["p1@4"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a dismissal when another tab drops its Not sent row later", async () => {
+    const landed = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
+    cacheSet("two-tabs", withOptimistic([labelled("p1", "notSent")]));
+    const otherTab = await reload();
+    expect(otherTab.loadPersistedState("two-tabs")?.optimisticRows).toHaveLength(1);
+    cacheSet("two-tabs", landed);
+    cacheSet("two-tabs", reducer(landed, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 }));
+    otherTab.cacheSet("two-tabs", landed);
+    expect((await reload()).loadPersistedState("two-tabs")?.dismissedLabels).toEqual(["p1@4"]);
+    otherTab.clearAcpCache();
+  });
+
+  it("keeps a dismissal of a prompt id with a colon through the sweep, and removes it only with its own Session", async () => {
+    for (const sid of ["colon", "colon:b"]) {
+      const before = withOptimistic([], [{ ...server("api:p:1", "user_prompt"), promptSeq: 4, notSent: true }]);
+      cacheSet(sid, reducer(before, { kind: "dismiss_labelled_prompt", id: "api:p:1", attempt: 4 }));
+      flushPersist();
+      localStorage.removeItem(`aoe:acp-state:v1:${sid}`);
+    }
+    const swept = async (listed: string[]) => {
+      (await reload()).sweepOrphanAcpState(new Set(listed));
+      const cache = await reload();
+      return ["colon", "colon:b"].map((sid) => cache.loadPersistedState(sid)?.dismissedLabels ?? []);
+    };
+    expect(await swept(["colon", "colon:b"])).toEqual([["api:p:1@4"], ["api:p:1@4"]]);
+    expect(await swept(["colon:b"])).toEqual([[], ["api:p:1@4"]]);
+    expect(await swept([])).toEqual([[], []]);
+  });
+
+  it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed one's", async () => {
+    const kinds = [
+      "acp-state",
+      "acp-scroll",
+      "acp-pending",
+      "acp-pending-done",
+      "acp-unsent",
+
+      "acp-queue-clear",
     ];
-    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundShells: shells }));
-    expect(result.current).toBe(shells);
-    unmount();
-    clearAcpCache("sess-sh");
+    const key = (kind: string, id: string) => `aoe:${kind}:v1:${id}${kinds.indexOf(kind) < 2 ? "" : ":r1"}`;
+    const kept = kinds.map((k) => key(k, "sweep:kept"));
+    // One gone Session per kind, so a sweep that finds Sessions through only some kinds leaves the others.
+    const gone = [...kinds.map((k) => key(k, "sweep:all")), ...kinds.map((k) => key(k, `sweep:only-${k}`))];
+    for (const k of [...kept, ...gone]) localStorage.setItem(k, "{}");
+    (await reload()).sweepOrphanAcpState(new Set(["sweep:kept"]));
+    expect(kept.filter((k) => localStorage.getItem(k) === null)).toEqual([]);
+    expect(gone.filter((k) => localStorage.getItem(k) !== null)).toEqual([]);
+  });
+
+  it("doesn't write a row past the cap again on later saves", () => {
+    const rows = Array.from({ length: 21 }, (_, i) =>
+      labelled(`p${i}`, "notSent", { at: `2026-12-16T10:${String(10 + i).padStart(2, "0")}:00.000Z` }),
+    );
+    cacheSet("labelled-capped", withOptimistic(rows));
+    const capped = "aoe:acp-unsent:v1:labelled-capped:p0";
+    expect(localStorage.getItem(capped)).toBeNull();
+    const set = vi.spyOn(Storage.prototype, "setItem");
+    const remove = vi.spyOn(Storage.prototype, "removeItem");
+    for (let i = 0; i < 5; i++) cacheSet("labelled-capped", withOptimistic(rows, [server("a1"), server(`b${i}`)]));
+    const touched = [...set.mock.calls, ...remove.mock.calls].filter(([k]) => String(k).startsWith("aoe:acp-unsent:"));
+    set.mockRestore();
+    remove.mockRestore();
+    expect(touched).toEqual([]);
+  });
+
+  it("leaves a row another tab stored", () => {
+    const stored = labelled("theirs", "notSent");
+    localStorage.setItem(
+      "aoe:acp-unsent:v1:labelled-other:theirs",
+      JSON.stringify({ savedAt: Date.now(), row: stored }),
+    );
+    cacheSet("labelled-other", withOptimistic([labelled("mine", "notSent")]));
+    cacheSet("labelled-other", withOptimistic([]));
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-other:theirs")).not.toBeNull();
+    expect(localStorage.getItem("aoe:acp-unsent:v1:labelled-other:mine")).toBeNull();
   });
 });

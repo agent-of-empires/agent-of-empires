@@ -3,7 +3,7 @@ import { currentControlSnapshot } from "../../../tests/helpers/acpControlSnapsho
 
 import { applyEvent, emptyAcpState, type AcpEvent } from "../../lib/acpTypes";
 import { reducer } from "../../hooks/acpSession/reducer";
-import { hasStartedBefore, isNewSessionStarting, notRunningCopy } from "./startupWait";
+import { isNewSessionStarting, notRunningCopy } from "./startupWait";
 
 type Connection = Parameters<typeof isNewSessionStarting>[1];
 const connection = (over: Partial<Connection> = {}): Connection => ({
@@ -29,7 +29,6 @@ describe("isNewSessionStarting", () => {
   const restarted = reducer(replay(...beforeSessionNew, { Stopped: { reason: "user_stopped" } }), {
     kind: "restart_started",
     epoch: 0,
-    stoppedSent: false,
   });
   it.each<[string, Parameters<typeof isNewSessionStarting>, boolean]>([
     ["the Worker is starting a new Session", [state(), connection(), "resuming", false], true],
@@ -136,16 +135,6 @@ describe("isNewSessionStarting", () => {
     const stalled = replay(...beforeSessionNew, { UserPromptSent: { text: "hi", prompt_id: "p1" } });
     expect(stalled.turnActive).toBe(true);
     expect(isNewSessionStarting(stalled, connection(), "running", false)).toBe(true);
-  });
-});
-
-describe("hasStartedBefore", () => {
-  it.each([
-    ["a new Session", {}, false],
-    ["an older Session", { acp_session_id: "acp-1" }, true],
-    ["an import whose history hasn't loaded", { acp_session_id: "acp-1", import_pending: true }, false],
-  ])("%s", (_label, session, expected) => {
-    expect(hasStartedBefore(session)).toBe(expected);
   });
 });
 

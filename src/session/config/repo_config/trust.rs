@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-use super::{load_repo_config, normalize_path, repo_config_source_path, HooksConfig};
-use crate::session::mcp::project_mcp::ProjectMcpServer;
+use super::{
+    discover_repo_config_source, load_repo_config, normalize_path, repo_config_source_path,
+    HooksConfig,
+};
+use crate::daemon::CreationTrustFingerprint;
+use crate::session::mcp::project_mcp::{fingerprint, load_project_mcp_servers, ProjectMcpServer};
 
 /// Hook and MCP trust are recorded independently so approving one never
 /// re-authorizes a stale version of the other. Legacy rows have only `hooks_hash`.
@@ -107,6 +111,75 @@ pub fn trust_repo(
             Ok::<_, anyhow::Error>(())
         },
     )?
+}
+
+pub struct ProjectMcpRefresh {
+    source: PathBuf,
+    reviewed_hash: Option<String>,
+    stored_hash: Option<String>,
+}
+
+impl ProjectMcpRefresh {
+    pub fn prepare(workdir: &Path, review: &CreationTrustFingerprint) -> Result<Option<Self>> {
+        let source = PathBuf::from(&review.project_path);
+        let workdir = workdir.canonicalize()?;
+        if source != workdir
+            || discover_repo_config_source(&workdir)
+                .is_none_or(|path| normalize_path(&path) != review.project_path)
+        {
+            return Ok(None);
+        }
+        let Some(row) = load_trusted_repos()?
+            .repos
+            .into_iter()
+            .find(|row| row.path == review.project_path)
+        else {
+            return Ok(None);
+        };
+        if (review.mcp_hash.is_some() && review.mcp_hash != row.mcp_hash)
+            || project_mcp_hash(&source)? != review.mcp_hash
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            source,
+            reviewed_hash: review.mcp_hash.clone(),
+            stored_hash: row.mcp_hash,
+        }))
+    }
+
+    pub fn finish(self) -> Result<()> {
+        let Some(hash) = project_mcp_hash(&self.source)? else {
+            return Ok(());
+        };
+        if self.reviewed_hash.as_ref() == Some(&hash) {
+            return Ok(());
+        }
+        let _ = crate::session::storage::locked_update(
+            &trusted_repos_path()?,
+            |content| toml::from_str(content).context("Failed to parse trusted_repos.toml"),
+            |trusted: &TrustedRepos| Ok(toml::to_string_pretty(trusted)?),
+            |trusted| {
+                // A concurrent approval takes precedence over this hook's output.
+                let row = trusted
+                    .repos
+                    .iter_mut()
+                    .find(|row| {
+                        Path::new(&row.path) == self.source && row.mcp_hash == self.stored_hash
+                    })
+                    .ok_or(())?;
+                row.mcp_hash = Some(hash);
+                row.trusted_at = crate::time::Timestamp::now().to_rfc3339();
+                Ok::<_, ()>(())
+            },
+        )?;
+        Ok(())
+    }
+}
+
+fn project_mcp_hash(project: &Path) -> Result<Option<String>> {
+    let servers = load_project_mcp_servers(project)?;
+    Ok((!servers.is_empty()).then(|| fingerprint(&servers)))
 }
 
 pub enum TrustSurface<T> {
@@ -286,5 +359,46 @@ mod tests {
         let parsed: TrustedRepos = toml::from_str(legacy).unwrap();
         assert_eq!(parsed.repos[0].hooks_hash.as_deref(), Some("abc123"));
         assert_eq!(parsed.repos[0].mcp_hash, None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn refresh_project_mcp_trust_keeps_hooks_and_ignores_missing_or_malformed() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let project = tempfile::tempdir().unwrap();
+        trust_repo(project.path(), Some("hooks"), None).unwrap();
+
+        let review = creation_trust_fingerprint(
+            &HooksConfig::default(),
+            &check_repo_trust(project.path()).unwrap(),
+        );
+        let mcp_path = project.path().join(".mcp.json");
+        let prepare = || {
+            ProjectMcpRefresh::prepare(project.path(), &review)
+                .unwrap()
+                .unwrap()
+        };
+
+        for contents in [None, Some(r#"{"mcpServers":{}}"#), Some("{broken")] {
+            let refresh = prepare();
+            if let Some(contents) = contents {
+                std::fs::write(&mcp_path, contents).unwrap();
+            }
+            assert_eq!(refresh.finish().is_err(), contents == Some("{broken"));
+            assert_eq!(load_trusted_repos().unwrap().repos[0].mcp_hash, None);
+            if contents.is_some() {
+                std::fs::remove_file(&mcp_path).unwrap();
+            }
+        }
+
+        let refresh = prepare();
+        std::fs::write(&mcp_path, r#"{"mcpServers":{"docs":{"command":"docs"}}}"#).unwrap();
+        assert!(ProjectMcpRefresh::prepare(project.path(), &review)
+            .unwrap()
+            .is_none());
+        refresh.finish().unwrap();
+        let hash = project_mcp_hash(project.path()).unwrap().unwrap();
+        assert!(is_repo_trusted(project.path(), Some("hooks"), Some(&hash)).unwrap());
     }
 }

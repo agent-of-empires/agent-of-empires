@@ -9,10 +9,12 @@ import { useAgentProfile } from "../../lib/agentProfileContext";
 import { resolveModeChannel } from "../../lib/modeChannel";
 import { badgeLabel, badgeTone, resolveSkillSource, type SkillIndex } from "../../lib/skillProvenance";
 import { MENU, MENU_HEADING, MENU_OPTION_ROW } from "../../lib/surfaces";
-import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import { Tooltip } from "../Tooltip";
-import { SignInButton, type SignInContext } from "./SignInPopover";
+import { authStatusExplanation, modeTone, postLegacyMode } from "./composerControlUtils";
+import { sendButtonClass } from "../messageFieldClasses";
+import { PaperPlaneIcon } from "../SendButton";
+import { SignInButton, type SignInContext, type SignInPanelPlacement } from "./SignInPopover";
 
 /** A menu row with a second line of description, so its marker sits by the first line. */
 
@@ -22,7 +24,7 @@ export function PopoverItems({ trigger, skillIndex }: { trigger: string; skillIn
     <ComposerPrimitive.Unstable_TriggerPopoverItems className="max-h-64 overflow-y-auto">
       {(items) =>
         items.length === 0 ? (
-          <div className="px-3 py-2 text-[13px] text-text-dim">No matches</div>
+          <div className="px-3 py-2 text-[13px] md:text-body text-text-secondary">No matches</div>
         ) : (
           items.map((item, i) => {
             const source = skillIndex ? resolveSkillSource(skillIndex, item.id) : null;
@@ -40,7 +42,7 @@ export function PopoverItems({ trigger, skillIndex }: { trigger: string; skillIn
                     {source && <ProvenanceBadge label={badgeLabel(source)} tone={badgeTone(source)} />}
                   </span>
                   {item.description && (
-                    <span className="block truncate text-[12px] text-text-dim">{item.description}</span>
+                    <span className="block truncate text-meta text-text-secondary">{item.description}</span>
                   )}
                 </span>
               </ComposerPrimitive.Unstable_TriggerPopoverItem>
@@ -65,7 +67,7 @@ export function AttachmentChips({
       {attachments.map((att, i) => (
         <div
           key={`${att.name ?? att.kind}-${i}`}
-          className="group/att relative flex items-center gap-2 rounded-md border border-surface-700 bg-surface-800 py-1 pl-1 pr-2 text-[11px] text-text-secondary"
+          className="group/att relative flex items-center gap-2 rounded-md border border-surface-700 bg-surface-800 py-1 pl-1 pr-2 text-[11px] md:text-meta text-text-secondary"
         >
           {att.kind === "image" ? (
             <img
@@ -98,12 +100,14 @@ export function ToolbarButton({
   icon,
   label,
   hint,
+  phone = false,
   disabled,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
   hint?: string;
+  phone?: boolean;
   disabled?: boolean;
   onClick?: () => void;
 }) {
@@ -115,7 +119,8 @@ export function ToolbarButton({
       disabled={disabled}
       onClick={onClick}
       className={[
-        "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-text-dim",
+        "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] md:text-meta text-text-dim",
+        phone ? "min-h-11 min-w-11 justify-center" : "",
         "hover:bg-surface-800 hover:text-text-secondary",
         "disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent disabled:hover:text-text-dim",
         "transition-colors",
@@ -126,27 +131,6 @@ export function ToolbarButton({
     </button>
   );
 }
-
-/** Legacy `session/set_mode`; success arrives as a CurrentModeChanged broadcast. */
-async function postLegacyMode(sessionId: string, id: string): Promise<void> {
-  try {
-    await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/mode`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode_id: id }),
-    });
-  } catch {
-    // On failure the UI simply stays on the current mode.
-  }
-}
-
-/** Mode chips tinted by id so destructive modes stand out. */
-const MODE_TONES: [RegExp, string][] = [
-  [/bypass|yolo/i, "border-rose-700/50 bg-rose-950/30 text-rose-300 hover:border-rose-700"],
-  [/accept/i, "border-amber-700/50 bg-amber-950/30 text-amber-300 hover:border-amber-700"],
-  [/plan/i, "border-cyan-800/50 bg-cyan-950/30 text-cyan-300 hover:border-cyan-700"],
-];
-const DEFAULT_MODE_TONE = "border-surface-700 bg-surface-800 text-text-secondary hover:border-surface-600";
 
 export function ModePicker({
   sessionId,
@@ -196,7 +180,7 @@ export function ModePicker({
 
   if (!channel) return null;
   const current = channel.modes.find((m) => m.id === channel.activeId) ?? channel.modes[0]!;
-  const tone = MODE_TONES.find(([re]) => re.test(channel.activeId))?.[1] ?? DEFAULT_MODE_TONE;
+  const tone = modeTone(channel.activeId).chip;
 
   const select = (id: string) => {
     setOpen(false);
@@ -206,13 +190,13 @@ export function ModePicker({
   };
 
   return (
-    <div ref={ref} {...tourAnchor(TOUR_ANCHORS.modePicker)} className="relative">
+    <div ref={ref} className="relative">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         title={current.description || `Mode: ${current.name}`}
         className={[
-          "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium",
+          "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium",
           "transition-colors",
           tone,
         ].join(" ")}
@@ -243,9 +227,9 @@ export function ModePicker({
                 />
                 <span className="min-w-0 flex-1">
                   <span className="block font-medium text-text-primary">{opt.name}</span>
-                  {opt.description && <span className="block text-[12px] text-text-dim">{opt.description}</span>}
+                  {opt.description && <span className="block text-meta text-text-secondary">{opt.description}</span>}
                 </span>
-                {isPending && <span className="text-[11px] text-text-dim">…</span>}
+                {isPending && <span className="text-[11px] md:text-meta text-text-dim">…</span>}
               </button>
             );
           })}
@@ -276,22 +260,34 @@ function formatCost(amount: number, currency: string): string {
 /** The agent's own auth identity. Reporting only: the extension says which
  *  identity is in use, never whether its credentials still work, so a healthy
  *  looking chip is not a claim that the key is valid. */
-export function AuthStatusHint({ authStatus, signIn }: { authStatus: AcpState["authStatus"]; signIn?: SignInContext }) {
+export function AuthStatusHint({
+  authStatus,
+  signIn,
+  signInPlacement,
+}: {
+  authStatus: AcpState["authStatus"];
+  signIn?: SignInContext;
+  signInPlacement?: SignInPanelPlacement;
+}) {
+  // Kept here, since the button goes away while the Agent restarts and reports its sign-in again.
+  const [closedFor, setClosedFor] = useState<string | null>(null);
   // Silence means "not reported", which is not the same as logged out.
   if (!authStatus) return null;
   const loggedOut = authStatus.kind === "none";
   // Account details stay in the tooltip: this chip is on screen during every
   // screen share and recording.
-  const details = [
-    authStatus.detail,
-    authStatus.account?.email,
-    authStatus.account?.organization,
-    authStatus.account?.plan,
-  ].filter((d): d is string => !!d);
-  const explanation = loggedOut
-    ? `The agent reports it is not logged in. Prompts will fail until you authenticate.${details.length ? ` ${details.join(" · ")}` : ""}`
-    : `This session runs under ${authStatus.label}.${details.length ? ` ${details.join(" · ")}` : ""} Reported by the agent; it does not confirm the credentials are still valid.`;
-  if (loggedOut) return <SignInButton label={authStatus.label} explanation={explanation} signIn={signIn} />;
+  const explanation = authStatusExplanation(authStatus);
+  if (loggedOut)
+    return (
+      <SignInButton
+        label={authStatus.label}
+        explanation={explanation}
+        signIn={signIn}
+        panelPlacement={signInPlacement}
+        closedFor={closedFor}
+        onClosedFor={setClosedFor}
+      />
+    );
   return (
     <Tooltip text={explanation} multiline>
       <span
@@ -299,7 +295,7 @@ export function AuthStatusHint({ authStatus, signIn }: { authStatus: AcpState["a
         data-auth-kind={authStatus.kind}
         role="img"
         tabIndex={0}
-        className="inline-flex max-w-[12rem] items-center gap-1 truncate text-[11px] text-text-dim"
+        className="inline-flex max-w-[12rem] items-center gap-1 truncate text-[11px] md:text-meta text-text-dim"
         aria-label={explanation}
       >
         <ShieldCheck className="size-3 shrink-0 opacity-70" aria-hidden />
@@ -312,7 +308,10 @@ export function AuthStatusHint({ authStatus, signIn }: { authStatus: AcpState["a
 export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
   if (!usage || usage.size <= 0) return null;
   const pct = Math.min(100, Math.round((usage.used / usage.size) * 100));
-  const tone = pct >= 90 ? "text-rose-400" : pct >= 75 ? "text-amber-400" : "text-text-subtle";
+  const tone =
+    pct >= 75
+      ? `${pct >= 90 ? "text-rose-400" : "text-amber-400"} light-theme:text-status-warning-text`
+      : "text-text-subtle";
   const cost = usage.cost ? formatCost(usage.cost.amount, usage.cost.currency) : null;
   const explanation =
     `Context window: ${usage.used.toLocaleString()} of ${usage.size.toLocaleString()} tokens used (${pct}%). ` +
@@ -323,7 +322,7 @@ export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
       <Tooltip text={explanation} multiline>
         <span
           data-testid="composer-usage"
-          className={`inline-flex items-center gap-1 text-[11px] tabular-nums ${tone}`}
+          className={`inline-flex items-center gap-1 text-[11px] md:text-meta tabular-nums ${tone}`}
           aria-label={explanation}
         >
           <span className="hidden sm:inline">
@@ -337,57 +336,6 @@ export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
         </span>
       </Tooltip>
     </span>
-  );
-}
-
-function sendButtonClass(disabled: boolean, extra = "") {
-  return [
-    `group/send ${extra}inline-flex items-center justify-center gap-1`,
-    "rounded-lg bg-brand-600 px-2.5 py-1.5 text-white shadow-sm",
-    "transition-all duration-100",
-    disabled ? "cursor-not-allowed opacity-40" : "hover:bg-brand-500 active:scale-[0.98]",
-  ].join(" ");
-}
-
-/** The caller permits either current native input or an explicitly governed wake intent. */
-export function SendButton({
-  connected = true,
-  disabled = false,
-  waitingFor = null,
-  connecting = false,
-  onSend,
-}: {
-  connected?: boolean;
-  disabled?: boolean;
-  /** For a Session that has never started: the Agent it waits for. */
-  waitingFor?: string | null;
-  /** The Worker is running; only the connection is down. */
-  connecting?: boolean;
-  onSend: () => void;
-}) {
-  const disconnectedLabel = waitingFor
-    ? `Pending until ${waitingFor} is ready`
-    : connecting
-      ? "Send while disconnected"
-      : "Queue message until session resumes";
-  const title = disabled
-    ? "Type a message to send"
-    : connected
-      ? "Send, Enter"
-      : waitingFor || connecting
-        ? disconnectedLabel
-        : "Session not active, will send on resume";
-  return (
-    <button
-      type="button"
-      aria-label={connected ? "Send message" : disconnectedLabel}
-      title={title}
-      onClick={onSend}
-      disabled={disabled}
-      className={sendButtonClass(disabled)}
-    >
-      <PaperPlaneIcon />
-    </button>
   );
 }
 
@@ -410,7 +358,8 @@ export function StopButton({
       className={[
         "inline-flex items-center justify-center gap-1.5",
         "rounded-lg border border-surface-600 bg-surface-800",
-        "px-2.5 py-1.5 text-[12px] font-medium text-text-secondary",
+        "px-2.5 py-1.5 text-[12px] md:text-meta font-medium text-text-secondary",
+        "pointer-coarse:min-h-11",
         "disabled:cursor-not-allowed disabled:opacity-40",
         disabled ? "" : "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300 active:scale-[0.98]",
         "transition-colors duration-100",
@@ -430,10 +379,15 @@ export function QueueSendButton({
   waitingFor = null,
   connecting = false,
   disabled = false,
+  title: titleOverride = null,
+  label = null,
   onSend,
 }: {
   connected: boolean;
   steering: boolean;
+  /** As on `SendButton`. */
+  title?: string | null;
+  label?: string | null;
   waitingFor?: string | null;
   connecting?: boolean;
   disabled?: boolean;
@@ -446,20 +400,22 @@ export function QueueSendButton({
       : connecting
         ? "Queue follow-up while disconnected, Enter"
         : null;
-  const title = disabled
-    ? "Type a message to queue"
-    : !connected
-      ? (pendingLabel ?? "Queue follow-up, will send on resume, Enter")
-      : steering
-        ? "Send into the current turn, Enter"
-        : "Queue follow-up (sent when current turn ends), Enter";
+  const title =
+    titleOverride ??
+    (disabled
+      ? "Type a message to queue"
+      : !connected
+        ? (pendingLabel ?? "Queue follow-up, will send on resume, Enter")
+        : steering
+          ? "Send into the current turn, Enter"
+          : "Queue follow-up (sent when current turn ends), Enter");
   return (
     <button
       type="button"
       aria-label={
-        connected && steering ? "Send message into the current turn" : (pendingLabel ?? "Queue follow-up message")
+        label ??
+        (connected && steering ? "Send message into the current turn" : (pendingLabel ?? "Queue follow-up message"))
       }
-      {...tourAnchor(TOUR_ANCHORS.queueSend)}
       title={title}
       onClick={onSend}
       disabled={disabled}
@@ -467,24 +423,5 @@ export function QueueSendButton({
     >
       <PaperPlaneIcon />
     </button>
-  );
-}
-
-function PaperPlaneIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M22 2 11 13" />
-      <path d="M22 2 15 22l-4-9-9-4 20-7Z" />
-    </svg>
   );
 }

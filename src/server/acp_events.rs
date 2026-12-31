@@ -2,13 +2,20 @@
 //! unread marks, and stored session ids.
 
 use crate::acp::state::AcpSessionChange;
-use crate::server::push::{publish_status_change, StatusChange};
+use crate::server::push::{publish_boot_seed, publish_status_change, StatusChange};
+use crate::session::status_change::PublicationFence;
 use crate::session::Instance;
 use crate::session::Status;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, RwLock};
 
 use super::state::{instance_lock_in, AppState};
+#[cfg(test)]
+pub(crate) use crate::acp::startup_claim::retry_test_gate;
+use crate::acp::startup_claim::StartupErrorClaim;
+pub(crate) use crate::acp::startup_claim::{RetryAttempt, RetryOrigin, RetryStarting};
 use crate::acp::state::Event;
 use crate::server::{acp_ws, api};
 
@@ -16,6 +23,7 @@ use crate::server::{acp_ws, api};
 struct AssignmentPause {
     session_id: String,
     seq: Option<u64>,
+    matches: fn(&Event) -> bool,
     arrived: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
     applied: tokio::sync::oneshot::Sender<()>,
@@ -41,6 +49,17 @@ pub(crate) fn pause_assignment_listener_for_test(
 
 #[cfg(test)]
 fn assignment_listener_gate_for_test(session_id: &str, seq: Option<u64>) -> AssignmentListenerGate {
+    listener_gate_for_test(session_id, seq, |event| {
+        matches!(event, Event::AcpSessionAssigned { .. })
+    })
+}
+
+#[cfg(test)]
+fn listener_gate_for_test(
+    session_id: &str,
+    seq: Option<u64>,
+    matches: fn(&Event) -> bool,
+) -> AssignmentListenerGate {
     let (arrived, arrival) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let (applied, application) = tokio::sync::oneshot::channel();
@@ -49,6 +68,7 @@ fn assignment_listener_gate_for_test(session_id: &str, seq: Option<u64>) -> Assi
     *pending = Some(AssignmentPause {
         session_id: session_id.to_owned(),
         seq,
+        matches,
         arrived,
         release: released,
         applied,
@@ -81,10 +101,7 @@ async fn pause_assignment_for_test(
         if pending.as_ref().is_some_and(|pause| {
             pause.session_id == frame.session_id
                 && pause.seq.is_none_or(|seq| seq == frame.seq)
-                && matches!(
-                    frame.event.as_ref(),
-                    crate::acp::Event::AcpSessionAssigned { .. }
-                )
+                && (pause.matches)(&frame.event)
         }) {
             pending.take()
         } else {
@@ -107,9 +124,9 @@ async fn pause_assignment_for_test(
 /// the warning names only the outcome so child text never reaches the default level.
 fn log_smart_rename_outcome(
     session: &str,
-    result: &Result<(), crate::session::smart_rename::SmartRenameError>,
+    result: &Result<(), crate::server::smart_rename::SmartRenameError>,
 ) {
-    use crate::session::smart_rename::SmartRenameError;
+    use crate::server::smart_rename::SmartRenameError;
     match result {
         Ok(()) => {}
         Err(SmartRenameError::Skipped(reason)) => {
@@ -146,8 +163,8 @@ fn log_frame(frame: &crate::acp::protocol::AcpBroadcastFrame) {
             target: "acp.event_listener",
             session = %frame.session_id,
             nonce = %elicitation.nonce.0,
-            questions = elicitation.questions.len(),
-            "question asked"
+            url_mode = matches!(elicitation.kind, crate::acp::elicitations::ElicitationKind::Url { .. }),
+            "elicitation requested"
         ),
         Event::ElicitationResolved { nonce, outcome, .. } => tracing::info!(
             target: "acp.event_listener",
@@ -216,8 +233,175 @@ fn log_frame(frame: &crate::acp::protocol::AcpBroadcastFrame) {
     }
 }
 
-pub(super) async fn acp_event_listener(state: Arc<AppState>) {
-    let mut rx = state.acp_events_tx.subscribe();
+/// One pending approval or question, by the nonce that identifies it.
+#[derive(Clone, Copy)]
+enum PendingRequest<'a> {
+    Approval(&'a crate::acp::approvals::Nonce),
+    Elicitation(&'a crate::acp::approvals::Nonce),
+}
+
+impl PendingRequest<'_> {
+    fn is_pending(self, fold: &crate::acp::state::AcpState) -> bool {
+        match self {
+            Self::Approval(nonce) => fold.pending_approvals.iter().any(|a| a.nonce == *nonce),
+            Self::Elicitation(nonce) => fold.pending_elicitations.iter().any(|e| e.nonce == *nonce),
+        }
+    }
+}
+
+/// Puts back the waiting a pending request holds, which a replayed `Running` may have replaced.
+async fn reassert_held_waiting(state: &AppState) {
+    let mut instances = state.instances.write().await;
+    for inst in instances.iter_mut() {
+        let held = state.access_requests.hold(&inst.id, inst.status);
+        if held != inst.status {
+            apply_status_intent(inst, StatusPolicy::Authoritative, held, &state.status_tx);
+        }
+    }
+}
+
+/// Attempts at reading the fold after the window, and the pause between them.
+const PENDING_READ_ATTEMPTS: u32 = 3;
+const PENDING_READ_RETRY: Duration = Duration::from_millis(100);
+
+/// Whether a delayed approval or question push should still go out after the
+/// configured response window: the request itself must still be pending, and
+/// its session must still be answerable. Retention pins attention request and
+/// resolve rows, so the post-wait fold reads the request's own pending state
+/// even when the cache was cold. Stops waiting when the daemon starts shutting
+/// down, so the drain is not held past its cleanup deadline.
+async fn response_window_allows(
+    state: &AppState,
+    session_id: &str,
+    wait: Duration,
+    request: PendingRequest<'_>,
+) -> bool {
+    if wait.is_zero() {
+        return true;
+    }
+    // Warm the live fold so the post-wait check reads memory. Correctness does
+    // not depend on this: retention pins the request and resolve rows, so a cold
+    // fold after the wait would still see the request. Raced against shutdown
+    // because the read is a blocking scan this task would otherwise hold the
+    // drain open for.
+    tokio::select! {
+        _ = state.session_service.fold_control_state(session_id) => {}
+        _ = state.runtime.work.shutdown.cancelled() => return false,
+    }
+    if !response_window_elapses(state, wait).await {
+        return false;
+    }
+    pending_after_wait(state, session_id, request).await
+        && session_still_answerable(state, session_id).await
+}
+
+/// Sleeps out the window. `false` when shutdown ends it first, because
+/// `RuntimeWork::drain` joins this task and must not wait on the window.
+async fn response_window_elapses(state: &AppState, wait: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => true,
+        _ = state.runtime.work.shutdown.cancelled() => false,
+    }
+}
+
+/// The request's pending state once the window is over. A failed read folds an
+/// empty state, which must not be mistaken for an answered request, so it is
+/// retried and then treated as still pending.
+async fn pending_after_wait(
+    state: &AppState,
+    session_id: &str,
+    request: PendingRequest<'_>,
+) -> bool {
+    for attempt in 0..PENDING_READ_ATTEMPTS {
+        let read = tokio::select! {
+            read = state.session_service.fold_control_state(session_id) => read,
+            _ = state.runtime.work.shutdown.cancelled() => return false,
+        };
+        if let Ok(fold) = read {
+            return request.is_pending(&fold);
+        }
+        if attempt + 1 < PENDING_READ_ATTEMPTS {
+            tokio::select! {
+                _ = tokio::time::sleep(PENDING_READ_RETRY) => {}
+                _ = state.runtime.work.shutdown.cancelled() => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Whether the push still points at a request the user can answer. A stop leaves
+/// the request in the durable log until the next attach sweeps it, and a delete
+/// leaves the cached fold behind, so the pending check alone would push for a
+/// request no device can settle.
+async fn session_still_answerable(state: &AppState, session_id: &str) -> bool {
+    let listed = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .find(|inst| inst.id == session_id)
+            .is_some_and(|inst| !inst.is_trashed())
+    };
+    listed
+        && state.acp_supervisor.worker_state(session_id).await
+            == crate::daemon::AcpWorkerState::Running
+}
+
+/// Seed deferred sessions whose logs moved, then replay turn ends the dropped
+/// frames carried.
+async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
+    tracing::warn!(
+        target: "acp.event_listener",
+        skipped,
+        "broadcast lagged; status and acp_session_id may briefly desync"
+    );
+    for id in deferred_sessions_past_boot(state).await {
+        seed_boot_status(state, &id).await;
+    }
+    let recovered = recover_structured_unread_after_lag(
+        &state.instances,
+        &state.session_service,
+        &state.instance_locks,
+        state.file_watch.clone(),
+        &state.status_tx,
+        &state.retry_starting,
+        &state.boot_seeds,
+    )
+    .await;
+    let retry_ids: Vec<_> = state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    for id in retry_ids {
+        recover_missed_retry_assignment(state, &id).await;
+    }
+    reassert_held_waiting(state).await;
+    if recovered > 0 {
+        tracing::info!(
+            target: "acp.event_listener",
+            skipped,
+            recovered,
+            "replayed turn-end unread marks missed by the lagged frames"
+        );
+    }
+}
+
+/// Subscribes when called, not when first polled, so a caller can create it before whatever
+/// publishes and spawn it later.
+pub(super) fn acp_event_listener(
+    state: Arc<AppState>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let rx = state.acp_events_tx.subscribe();
+    listen_to_acp_events(state, rx)
+}
+
+async fn listen_to_acp_events(
+    state: Arc<AppState>,
+    mut rx: tokio::sync::broadcast::Receiver<super::AcpBroadcastFrame>,
+) {
     'frames: loop {
         let received = tokio::select! {
             biased;
@@ -228,28 +412,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             Ok(f) => f,
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(
-                    target: "acp.event_listener",
-                    skipped,
-                    "broadcast lagged; status and acp_session_id may briefly desync"
-                );
-                let recovered = recover_structured_unread_after_lag(
-                    &state.instances,
-                    &state.session_service,
-                    &state.instance_locks,
-                    state.file_watch.clone(),
-                    &state.status_tx,
-                    &state.retry_starting,
-                )
-                .await;
-                if recovered > 0 {
-                    tracing::info!(
-                        target: "acp.event_listener",
-                        skipped,
-                        recovered,
-                        "replayed turn-end unread marks missed by the lagged frames"
-                    );
-                }
+                recover_after_lag(&state, skipped).await;
                 continue;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -388,71 +551,91 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             }
         }
 
-        // Approval pushes bypass active-session suppression.
+        // Approval pushes bypass active-session suppression but wait out the configured
+        // response window first, so answering from the TUI or dashboard sends nothing.
         if let crate::acp::state::Event::ApprovalRequested { approval } = frame.event.as_ref() {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let approval_title = approval.tool_call.name.clone();
-            let destructive = approval.destructive;
+            let approval = approval.clone();
+            let nonce = approval.nonce.clone();
             let seq = frame.seq;
+            let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
             state
                 .runtime
                 .work
-                .spawn("server.acp_event_effect", async move {
-                    acp_ws::trigger_approval_push(
+                .spawn("server.acp_attention_push", async move {
+                    let deliver = response_window_allows(
                         &state_for_push,
                         &session_id,
-                        &approval_title,
-                        destructive,
-                        seq,
+                        wait,
+                        PendingRequest::Approval(&nonce),
                     )
                     .await;
+                    if !deliver {
+                        return;
+                    }
+                    acp_ws::trigger_approval_push(&state_for_push, &session_id, &approval, seq)
+                        .await;
                 });
         }
 
-        // Retract resolved approvals on every device.
-        if let crate::acp::state::Event::ApprovalResolved { decision, .. } = frame.event.as_ref() {
+        // Retract resolved approvals.
+        if let crate::acp::state::Event::ApprovalResolved { nonce, decision } = frame.event.as_ref()
+        {
             record_approval_decision(&state, *decision);
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
+            let nonce = nonce.0.clone();
             let seq = frame.seq;
             state
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    acp_ws::trigger_approval_clear_push(&state_for_push, &session_id, seq).await;
+                    acp_ws::trigger_approval_clear_push(&state_for_push, &session_id, &nonce, seq)
+                        .await;
                 });
         }
 
-        // Questions use the same push policy as approvals.
+        // Questions use the same push policy as approvals, including the response window.
         if let crate::acp::state::Event::ElicitationRequested { elicitation } = frame.event.as_ref()
         {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let question = elicitation.message.clone();
+            let elicitation = elicitation.clone();
+            let nonce = elicitation.nonce.clone();
             let seq = frame.seq;
+            let wait = Duration::from_secs(state.web_config.notify_wait_for_response_secs);
             state
                 .runtime
                 .work
-                .spawn("server.acp_event_effect", async move {
-                    acp_ws::trigger_question_push(&state_for_push, &session_id, &question, seq)
+                .spawn("server.acp_attention_push", async move {
+                    let deliver = response_window_allows(
+                        &state_for_push,
+                        &session_id,
+                        wait,
+                        PendingRequest::Elicitation(&nonce),
+                    )
+                    .await;
+                    if !deliver {
+                        return;
+                    }
+                    acp_ws::trigger_question_push(&state_for_push, &session_id, &elicitation, seq)
                         .await;
                 });
         }
 
         // Retract answered questions.
-        if matches!(
-            frame.event.as_ref(),
-            crate::acp::state::Event::ElicitationResolved { .. }
-        ) {
+        if let crate::acp::state::Event::ElicitationResolved { nonce, .. } = frame.event.as_ref() {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
+            let nonce = nonce.0.clone();
             let seq = frame.seq;
             state
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    acp_ws::trigger_question_clear_push(&state_for_push, &session_id, seq).await;
+                    acp_ws::trigger_question_clear_push(&state_for_push, &session_id, &nonce, seq)
+                        .await;
                 });
         }
         if !current && !frame.host_action && !original_terminal && !resource_effect {
@@ -509,7 +692,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .smart_rename_inflight
                 .lock()
                 .expect("smart_rename_inflight poisoned");
-            crate::session::smart_rename::should_trigger_smart_rename(
+            crate::server::smart_rename::should_trigger_smart_rename(
                 frame.event.as_ref(),
                 &frame.session_id,
                 &attempted,
@@ -545,7 +728,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                     .runtime
                     .work
                     .spawn("server.acp_event_effect", async move {
-                        let result = crate::session::smart_rename::try_smart_rename(
+                        let result = crate::server::smart_rename::try_smart_rename(
                             state_for_rename,
                             session_id.clone(),
                             crate::session::smart_rename::SmartRenameInput {
@@ -576,7 +759,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .summary_inflight
                 .lock()
                 .expect("summary_inflight poisoned");
-            crate::session::conversation_summary::should_trigger_summary(
+            crate::server::conversation_summary::should_trigger_summary(
                 frame.event.as_ref(),
                 &frame.session_id,
                 &inflight,
@@ -589,10 +772,10 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    crate::session::conversation_summary::try_conversation_summary(
+                    crate::server::conversation_summary::try_conversation_summary(
                         state_for_summary,
                         session_id,
-                        crate::session::conversation_summary::SummaryTrigger::Auto,
+                        crate::server::conversation_summary::SummaryTrigger::Auto,
                     )
                     .await;
                 });
@@ -607,7 +790,17 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         let native_subject = frame
             .native_subject
             .or_else(|| frame.event.native_subject());
-        let status_policy = if current || original_terminal || resource_effect {
+        // A daemon launch failure can be reported before a worker exists.
+        // Its host marker authorizes the sidebar transition, not native control.
+        let host_startup_error = frame.host_action
+            && native_subject.is_none()
+            && matches!(frame.event.as_ref(), Event::AgentStartupError { .. });
+        let native_idle_origin = legacy_idle_status_origin(&frame);
+        let status_policy = if native_idle_origin.is_some()
+            && matches!(frame.event.as_ref(), Event::TurnStarted { .. })
+        {
+            Some(StatusPolicy::Authoritative)
+        } else if current || original_terminal || resource_effect || host_startup_error {
             status_policy_for_subject(frame.event.as_ref(), native_subject)
         } else {
             None
@@ -662,6 +855,10 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             },
             (None, _) => None,
         };
+        if boot_seed_head(&state.boot_seeds, &frame.session_id).is_some_and(|head| frame.seq > head)
+        {
+            seed_boot_status(&state, &frame.session_id).await;
+        }
         let change = current
             .then(|| derive_acp_session_change(frame.event.as_ref()))
             .flatten();
@@ -693,7 +890,10 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         if status_update.is_none() && acp_change.is_none() && load_session_capability.is_none() {
             continue;
         }
-        if native_subject.is_some() || (resource_effect && frame.native_origin.is_some()) {
+        if native_subject.is_some()
+            || native_idle_origin.is_some()
+            || (resource_effect && frame.native_origin.is_some())
+        {
             persist_native_runtime_observation(
                 &state,
                 &frame,
@@ -725,10 +925,8 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 .is_some_and(|lease| lease.epoch() == generation),
             _ => true,
         };
-        let mut canonical_changed = false;
-        // Acquire `instances` once for both branches. Releases before
-        // the (potentially blocking) sessions.json save.
-        let (profile_to_save, unread_profile) = loop {
+        let mut metadata_changed = false;
+        let (profile_to_save, unread_profile, idle_stamp, status_fence) = loop {
             let mut instances = state.instances.write().await;
             let Some(inst) = instances.iter_mut().find(|i| i.id == frame.session_id) else {
                 continue 'frames;
@@ -749,7 +947,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                         Ok(changed)
                     },
                 ) {
-                    Ok(changed) => canonical_changed |= changed,
+                    Ok(changed) => metadata_changed |= changed,
                     Err(error) if error.is::<crate::acp::supervisor::NativeObservationBusy>() => {
                         drop(instances);
                         tokio::task::yield_now().await;
@@ -760,10 +958,14 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
             }
 
             let old_status = inst.status;
-            if let Some((policy, projected)) = status_update.filter(|_| live_worker) {
-                apply_retry_aware_status(&state, inst, frame.seq, policy, projected);
-            }
-            canonical_changed |= old_status != inst.status;
+            let idle_before = inst.last_idle_at;
+            let status_fence =
+                status_update
+                    .filter(|_| live_worker)
+                    .and_then(|(policy, projected)| {
+                        apply_retry_aware_status(&state, inst, frame.seq, policy, projected)
+                    });
+            let status_changed = old_status != inst.status;
             let unread_profile =
                 should_mark_acp_unread(inst, old_status, crate::session::unread_enabled())
                     .then(|| inst.source_profile.clone());
@@ -774,12 +976,19 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 false,
                 live_worker,
             );
-            canonical_changed |= profile_to_save.is_some();
-            break (profile_to_save, unread_profile);
+            metadata_changed |= profile_to_save.is_some();
+            let idle_stamp = inst
+                .last_idle_at
+                .filter(|_| inst.last_idle_at != idle_before)
+                .map(|at| (at, inst.source_profile.clone()));
+            let canonical_changed = metadata_changed || status_changed;
+            if canonical_changed {
+                state.note_row_mutation();
+            }
+            let status_fence =
+                status_changed.then(|| status_fence.unwrap_or_else(PublicationFence::capture));
+            break (profile_to_save, unread_profile, idle_stamp, status_fence);
         };
-        if canonical_changed {
-            state.note_row_mutation();
-        }
         // Turn-end helpers acquire the same per-session lock.
         if unread_profile.is_some() {
             drop(mutation_guard);
@@ -807,16 +1016,30 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         //
         // `persist_and_mirror_unread` owns the lock and commit-check ordering;
         // see its docstring for why both are load-bearing.
+        //
+        // The idle stamp is durable so a daemon restart keeps the Last activity rank. It rides
+        // the unread write when there is one; otherwise its own write runs off the listener,
+        // safe in any order because it only moves forward. The reload overlay keeps the larger
+        // in-memory value until it lands.
+        let mut unread_persisted = false;
         if let Some(profile) = unread_profile {
             let lock = state.instance_lock(&frame.session_id).await;
-            persist_and_mirror_unread(
+            unread_persisted = persist_and_mirror_unread(
                 &state.instances,
                 &lock,
                 state.file_watch.clone(),
                 &frame.session_id,
                 profile,
+                idle_stamp.map(|(at, _)| at),
             )
             .await;
+        } else if let Some((at, profile)) = idle_stamp {
+            tokio::spawn(persist_last_idle_at(
+                state.file_watch.clone(),
+                frame.session_id.clone(),
+                profile,
+                at,
+            ));
         }
 
         // Persist `acp_session_id` to disk if the field changed.
@@ -863,10 +1086,100 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 }
             }
         }
-        if canonical_changed {
+        if metadata_changed || unread_persisted {
             state.runtime.request_publish();
+        } else if let Some(fence) = status_fence {
+            state.runtime.request_publish_after(fence);
         }
     }
+}
+pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
+    use crate::acp::state::Event;
+    use std::sync::atomic::Ordering;
+
+    let Some(lease) = state.acp_supervisor.running_lease(id) else {
+        return;
+    };
+    let seq = lease.retirement().assigned_seq.load(Ordering::Acquire);
+    let retired = state.acp_supervisor.retired_through(id);
+    if !state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .is_some_and(|retry| {
+            retry.epoch == Some(lease.epoch())
+                && !retry.rolled_back
+                && seq > retry.retired_through(retired)
+        })
+    {
+        return;
+    }
+
+    // The sequence is captured under the lease fence; replay proves it actually reached disk.
+    let store = state.acp_event_store.clone();
+    let session_id = id.to_owned();
+    let Ok(Some(stored)) = tokio::task::spawn_blocking(move || {
+        store.replay_through(&session_id, seq - 1, seq).ok()?.pop()
+    })
+    .await
+    else {
+        return;
+    };
+    let Event::AcpSessionAssigned {
+        connection_ready: true,
+        native_subject: Some(subject),
+        ..
+    } = stored.event.as_ref()
+    else {
+        return;
+    };
+    if stored.metadata.scope != crate::acp::event_sender::EventScope::SessionCurrent
+        || subject.kind != crate::acp::state::NativeSubjectEvent::ChannelReady
+    {
+        return;
+    }
+    let Ok(fold) = state.session_service.fold_control_state(id).await else {
+        return;
+    };
+    if fold.last_seq < seq
+        || fold.sidebar_observation_seq > seq
+        || !fold.connection_ready
+        || fold.connection_unavailable.is_some()
+    {
+        return;
+    }
+    let frame = crate::acp::protocol::AcpBroadcastFrame::from_qualified(
+        id.to_owned(),
+        seq,
+        stored.event,
+        &stored.metadata,
+        Some(lease.epoch()),
+        None,
+        Some(fold.sidebar_status()),
+    );
+    if let Some(change) = derive_acp_session_change(&frame.event) {
+        persist_identity_observation(state, &frame, change, frame.sidebar_status).await;
+    }
+}
+
+fn legacy_idle_status_origin(
+    frame: &crate::acp::protocol::AcpBroadcastFrame,
+) -> Option<crate::acp::state::NativeEventOrigin> {
+    (frame.scope == crate::acp::protocol::AcpEventScope::SessionCurrent
+        && frame.worker_generation.is_some()
+        && frame.operation.is_none()
+        && frame.prompt_observation
+            == Some(crate::acp::protocol::AcpPromptObservation::NoWrittenPrompt)
+        && match frame.event.as_ref() {
+            Event::TurnStarted { .. } => true,
+            Event::Stopped { reason, .. } => {
+                matches!(reason.as_str(), "agent_idle" | "rate_limited")
+            }
+            _ => false,
+        })
+    .then_some(frame.native_origin)
+    .flatten()
 }
 
 async fn persist_native_runtime_observation(
@@ -918,7 +1231,9 @@ async fn persist_native_runtime_observation(
         .filter(|autonomous| autonomous.qualified);
     let autonomous_origin = autonomous.map(|autonomous| autonomous.identity.origin);
     let autonomous_root = autonomous.map(|autonomous| autonomous.identity.root_session_id.clone());
-    let scoped_origin = resource_origin.or(autonomous_origin);
+    let scoped_origin = resource_origin
+        .or(autonomous_origin)
+        .or_else(|| legacy_idle_status_origin(frame));
     let Some(context) = subject
         .map(|subject| subject.context)
         .or_else(|| scoped_origin.map(|origin| origin.context))
@@ -1002,10 +1317,12 @@ async fn persist_native_runtime_observation(
                     registry.stop()?.is_none()
                         && physical.owns_record(&record)
                         && record.source_profile.as_deref() == Some(storage.profile())
-                        && crate::process::process_birth_identity(physical.pid)?
-                            .is_some_and(|birth| Some(crate::process::process_birth_fingerprint(
-                                &birth
-                            )) == physical.birth_fingerprint),
+                        && crate::process::process_birth_identity(physical.pid)?.is_some_and(
+                            |birth| {
+                                Some(crate::process::process_birth_fingerprint(&birth))
+                                    == physical.birth_fingerprint
+                            }
+                        ),
                     crate::session::LifecycleReservationError::Superseded
                 );
                 Some(registry)
@@ -1026,27 +1343,32 @@ async fn persist_native_runtime_observation(
                         crate::session::LifecycleReservationError::Superseded
                     );
                     let old = row.status;
-                    if let Some((policy, projected)) = status_update {
-                        apply_retry_aware_status(&owner, row, seq, policy, projected);
-                    }
-                    let mut changed = row.status != old;
+                    let idle_before = row.last_idle_at;
+                    let status_fence = status_update.and_then(|(policy, projected)| {
+                        apply_retry_aware_status(&owner, row, seq, policy, projected)
+                    });
+                    let status_changed = row.status != old;
+                    let mut metadata_changed = false;
                     if let Some((capable, issued)) = load_session_capability {
                         if epoch == Some(issued) && row.acp_load_session_capable != Some(capable) {
                             row.acp_load_session_capable = Some(capable);
-                            changed = true;
+                            metadata_changed = true;
                         }
                     }
-                    if changed {
+                    if status_changed || metadata_changed {
                         owner.note_row_mutation();
                     }
                     Ok((
-                        changed,
+                        metadata_changed,
+                        status_changed
+                            .then(|| status_fence.unwrap_or_else(PublicationFence::capture)),
+                        row.last_idle_at.filter(|_| row.last_idle_at != idle_before),
                         should_mark_acp_unread(row, old, crate::session::unread_enabled()),
                     ))
                 });
             drop(rows);
             drop(publication);
-            let (changed, unread) = match applied {
+            let (metadata_changed, status_fence, idle_stamp, unread) = match applied {
                 Err(error) if error.is::<crate::acp::supervisor::NativeObservationBusy>() => {
                     drop(resource_guard);
                     drop(native_guard);
@@ -1055,10 +1377,12 @@ async fn persist_native_runtime_observation(
                 }
                 result => result?,
             };
-            if changed {
+            if metadata_changed {
                 owner.runtime.request_publish();
+            } else if let Some(fence) = status_fence {
+                owner.runtime.request_publish_after(fence);
             }
-            if unread {
+            if unread || idle_stamp.is_some() {
                 storage.update(|rows, _| {
                     owner
                         .acp_supervisor
@@ -1071,10 +1395,16 @@ async fn persist_native_runtime_observation(
                                 applicable(row, resource_guard.is_some())?,
                                 crate::session::LifecycleReservationError::Superseded
                             );
-                            row.mark_unread();
+                            row.last_idle_at = row.last_idle_at.max(idle_stamp);
+                            if unread {
+                                row.mark_unread();
+                            }
                             Ok(())
                         })
                 })?;
+                if !unread {
+                    return Ok(());
+                }
                 let _publication = owner.publication.blocking_write();
                 let mut rows = owner.instances.blocking_write();
                 owner
@@ -1297,7 +1627,7 @@ pub(crate) async fn retire_native_worker(
     // Failed checkpoints retain debt but cannot leave the captured actor running.
     state
         .acp_supervisor
-        .retire_captured_for_resume_and_wait(id, &retirement.target, deadline)
+        .retire_captured_and_wait(id, &retirement.target, deadline, false)
         .await?;
     retirement.ensure_settled()?;
     if !retirement.has_captured_binding() {
@@ -1328,14 +1658,18 @@ pub(crate) async fn commit_background_bindings(state: &Arc<AppState>) {
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return;
     }
-    for (id, target) in state.acp_supervisor.retired_binding_targets() {
-        let _namespace = state.profile_namespace.read().await;
-        let instance = state.instance_lock(&id).await;
-        let _instance = instance.lock().await;
+    for (id, captured) in state.acp_supervisor.retired_binding_targets() {
+        // Leave the exact retirement target pending when another operation owns the row.
+        let Ok(namespace) = state.profile_namespace.clone().try_read_owned() else {
+            continue;
+        };
+        let Ok(instance) = state.instance_lock(&id).await.try_lock_owned() else {
+            continue;
+        };
         let owner = state.clone();
-        let captured = target.clone();
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             use crate::session::SessionStore as _;
+            let (_namespace, _instance) = (namespace, instance);
             let Some(row) = owner
                 .instances
                 .blocking_read()
@@ -1354,15 +1688,17 @@ pub(crate) async fn commit_background_bindings(state: &Arc<AppState>) {
                 &row.source_profile,
                 None,
             )?;
-            let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
-            // An active restart owns this checkpoint until it releases its claim.
-            if owner.acp_supervisor.restart_request_is_active(&id) {
+            let Some(_lifecycle) = native.storage().try_acquire_instance_lifecycle_lock(&id)?
+            else {
                 return Ok(());
-            }
-            if captured
-                .lease
-                .as_ref()
-                .is_none_or(|lease| !lease.retirement().binding_checkpoint_delegated())
+            };
+            // A live restart owns the checkpoint it prepared under this same lock.
+            // Maintenance may recover the delegated debt once the restart exits.
+            if owner.acp_supervisor.restart_in_progress(&id)
+                || captured
+                    .lease
+                    .as_ref()
+                    .is_none_or(|lease| !lease.retirement().binding_checkpoint_delegated())
             {
                 return Ok(());
             }
@@ -1477,6 +1813,13 @@ async fn persist_identity_observation(
     else {
         return;
     };
+    if frame.native_origin.is_some_and(|origin| {
+        origin.attempt_id != postimage.attempt_id
+            || origin.context != postimage.context
+            || subject.is_none_or(|subject| subject.owner != origin.owner)
+    }) {
+        return;
+    }
     let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let native = crate::server::session_store::NativeSessionStore::open(
             Arc::clone(&owner), &profile, None,
@@ -1586,10 +1929,13 @@ async fn persist_identity_observation(
                             return Ok(());
                         }
                         let old = row.status;
-                        apply_retry_aware_status(&owner, row, seq, StatusPolicy::Heal, status);
+                        let status_fence =
+                            apply_retry_aware_status(&owner, row, seq, StatusPolicy::Heal, status);
                         if row.status != old {
                             owner.note_row_mutation();
-                            owner.runtime.request_publish();
+                            owner.runtime.request_publish_after(
+                                status_fence.unwrap_or_else(PublicationFence::capture),
+                            );
                         }
                     }
                     Ok(())
@@ -1638,26 +1984,311 @@ fn record_approval_decision(state: &AppState, decision: crate::acp::approvals::A
     crate::telemetry::consent::bump(counter);
 }
 
-/// Seed each acp-enabled session's `Instance.status` from the most
-/// recent lifecycle event in the on-disk event log. Runs once at
-/// daemon startup, before the status poll loop and the acp event
-/// listener start, so a session that was mid-turn when the previous
-/// daemon died doesn't render Idle until the next live event arrives.
-/// Acts via the same `apply_status_intent` path as the live listener
-/// so push subscribers and the broadcast channel see the seeded
-/// transitions as ordinary StatusChange events. See #1103 (B).
-pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) {
-    let acp_ids: Vec<String> = state
+/// Warm busy folds before reattachment. A checkpoint alone cannot establish
+/// native ownership. Defer long replays and requalify before applying a seed.
+pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+    use crate::acp::state::FOLD_VERSION;
+    let rows: Vec<(String, BootRow)> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|i| i.is_structured())
-        .map(|i| i.id.clone())
+        .map(|i| (i.id.clone(), BootRow::of(i)))
         .collect();
-    for id in acp_ids {
+    let store = Arc::clone(&state.acp_event_store);
+    let heads = tokio::task::spawn_blocking(move || store.checkpoint_heads())
+        .await
+        .unwrap_or_default();
+    let mut deferred = Vec::new();
+    for (id, boot_row) in rows {
+        let usable = heads
+            .get(&id)
+            .filter(|h| h.fold_version == FOLD_VERSION && h.last_seq <= h.head_seq);
+        if !matches!(
+            boot_row.status,
+            Status::Running | Status::Waiting | Status::Error
+        ) {
+            match usable {
+                Some(head) if head.last_seq == head.head_seq && head.sidebar_status.is_some() => {
+                    if state.acp_supervisor.running_lease(&id).is_none() {
+                        continue;
+                    }
+                }
+                Some(head) if head.head_seq - head.last_seq <= CHECKPOINT_INTERVAL => {}
+                _ => {
+                    deferred.push((id, boot_row));
+                    continue;
+                }
+            }
+        }
         seed_owned_acp_status(&state, &id).await;
     }
+    // No worker runs yet, so these heads are the logs this daemon did not see.
+    let store = Arc::clone(&state.acp_event_store);
+    let deferred = tokio::task::spawn_blocking(move || {
+        deferred
+            .into_iter()
+            .filter_map(|(id, row)| {
+                let head = store.highest_seq(&id).ok()?;
+                Some((id, BootSeed { row, head }))
+            })
+            .filter(|(_, seed)| seed.head > 0)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let ids = {
+        let mut seeds = lock_boot_seeds(&state.boot_seeds);
+        deferred
+            .into_iter()
+            .map(|(id, seed)| {
+                state.acp_control_cache.mark(&id, seed.head);
+                seeds.insert(id.clone(), seed);
+                id
+            })
+            .collect()
+    };
+    crate::task_util::spawn_supervised(
+        "acp.seed_statuses",
+        crate::task_util::PanicPolicy::Log,
+        seed_deferred_statuses(state, ids),
+    )
+}
+
+/// Concurrent folds of sessions with no usable checkpoint.
+const DEFERRED_SEED_WORKERS: usize = 3;
+
+async fn seed_deferred_statuses(state: Arc<AppState>, ids: Vec<String>) {
+    use futures_util::StreamExt;
+    let sessions = ids.len();
+    futures_util::stream::iter(ids)
+        .for_each_concurrent(DEFERRED_SEED_WORKERS, |id| {
+            let state = Arc::clone(&state);
+            async move { seed_boot_status(&state, &id).await }
+        })
+        .await;
+    tracing::debug!(target: "acp.control_fold", sessions, "boot seed finished");
+}
+
+/// The rows, locked once no boot seed of `profile` is pending, so its statuses are current.
+pub(crate) async fn settled_instances<'a>(
+    state: &'a Arc<AppState>,
+    profile: &str,
+) -> tokio::sync::RwLockReadGuard<'a, Vec<Instance>> {
+    loop {
+        let instances = state.instances.read().await;
+        let ids: Vec<String> = {
+            let seeds = lock_boot_seeds(&state.boot_seeds);
+            instances
+                .iter()
+                .filter(|i| seeds.contains_key(&i.id) && i.effective_profile() == profile)
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        if ids.is_empty() {
+            return instances;
+        }
+        drop(instances);
+        seed_deferred_statuses(Arc::clone(state), ids).await;
+    }
+}
+
+/// A row as boot saw it. Every start, stop and handoff takes a new lifecycle
+/// generation, so a row that went there and back no longer matches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BootRow {
+    status: Status,
+    lifecycle_generation: u64,
+}
+
+impl BootRow {
+    fn of(inst: &Instance) -> Self {
+        Self {
+            status: inst.status,
+            lifecycle_generation: inst.lifecycle_generation,
+        }
+    }
+}
+
+/// A deferred boot seed: the row at boot and its log head then.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BootSeed {
+    row: BootRow,
+    head: u64,
+}
+
+/// Deferred boot seeds by session id. Never held across an await. Order:
+/// `instances`, then this map.
+pub(crate) type BootSeeds = std::sync::Mutex<std::collections::HashMap<String, BootSeed>>;
+
+fn lock_boot_seeds(
+    seeds: &BootSeeds,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, BootSeed>> {
+    seeds.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The log head at boot of a session whose boot seed is still pending.
+fn boot_seed_head(seeds: &BootSeeds, id: &str) -> Option<u64> {
+    lock_boot_seeds(seeds).get(id).map(|seed| seed.head)
+}
+
+/// Deferred sessions whose logs grew past their boot heads. Only these can have
+/// had a frame dropped by a lag; the rest stay with the seed task.
+async fn deferred_sessions_past_boot(state: &AppState) -> Vec<String> {
+    let pending: Vec<(String, u64)> = lock_boot_seeds(&state.boot_seeds)
+        .iter()
+        .map(|(id, seed)| (id.clone(), seed.head))
+        .collect();
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let store = Arc::clone(&state.acp_event_store);
+    tokio::task::spawn_blocking(move || {
+        pending
+            .into_iter()
+            .filter(|(id, head)| store.highest_seq(id).is_ok_and(|seq| seq > *head))
+            .map(|(id, _)| id)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Apply a deferred session's boot seed, once: the sidebar status as of its
+/// boot head, as the boot seed would have written it.
+///
+/// The writers that apply a status from the log call this first, so a turn
+/// end the listener applies later keeps its Running to Idle edge. A row that
+/// moved since boot, or that a Retry owns, is left alone.
+pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
+    let Some(BootSeed {
+        row: boot_row,
+        head: boot_head,
+    }) = lock_boot_seeds(&state.boot_seeds).get(id).copied()
+    else {
+        return;
+    };
+    let retrying = || {
+        state
+            .retry_starting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+    };
+    // Skip the fold for a row that already moved; the check under the write
+    // lock below decides.
+    let moved = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|i| i.id == id)
+        .is_none_or(|i| BootRow::of(i) != boot_row)
+        || retrying();
+    let observation = if moved {
+        None
+    } else {
+        boot_head_observation(state, id, boot_head).await
+    };
+    let publication_fence = {
+        let _namespace = state.profile_namespace.read().await;
+        // Orders the commit against every publish, so one projects it and drains its note.
+        let _publication = state.publication.write().await;
+        let mut instances = state.instances.write().await;
+        if lock_boot_seeds(&state.boot_seeds).remove(id).is_none() {
+            return;
+        }
+        state.acp_control_cache.unmark(id);
+        let Some(inst) = instances.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        let retrying = retrying();
+        if BootRow::of(inst) != boot_row || retrying {
+            tracing::debug!(
+                target: "acp.control_fold",
+                session = %id,
+                boot = ?boot_row,
+                now = ?BootRow::of(inst),
+                retrying,
+                "skipped a deferred status seed"
+            );
+            return;
+        }
+        let Some(mut observation) = observation else {
+            return;
+        };
+        let Some((changed, broadcast)) = observation.try_apply(id, inst, |inst, _, captured| {
+            let broadcast = commit_status_seed(inst, captured.status)
+                .and_then(|prev| publish_boot_seed(&state.status_tx, inst, prev));
+            Ok((inst.status != boot_row.status, broadcast))
+        }) else {
+            return;
+        };
+        if changed {
+            state
+                .runtime
+                .note_boot_seed(id.to_owned(), boot_row.status, inst.status);
+            state.note_row_mutation();
+        }
+        // A trashed row can move without a broadcast, and still needs its publication.
+        changed.then(|| broadcast.unwrap_or_else(PublicationFence::capture))
+    };
+    if let Some(fence) = publication_fence {
+        state.runtime.request_publish_after(fence);
+    }
+}
+
+// A warm fold may already include a turn end. Recover its boot edge only
+// if the same native attempt owned both observations.
+async fn boot_head_observation(
+    state: &AppState,
+    id: &str,
+    head: u64,
+) -> Option<SidebarObservation> {
+    let mut observation = folded_sidebar_observation(&state.session_service, id).await?;
+    if observation.frontier < head {
+        return None;
+    }
+    if observation.seq > head {
+        let (origin, seq, status) = boot_head_evidence(state, id, head).await?;
+        if observation.origin != origin {
+            return None;
+        }
+        observation.status = status;
+        observation.seq = seq;
+    }
+    Some(observation)
+}
+
+async fn boot_head_evidence(
+    state: &AppState,
+    id: &str,
+    head: u64,
+) -> Option<(crate::acp::state::NativeEventOrigin, u64, Status)> {
+    if boot_seed_head(&state.boot_seeds, id) != Some(head) {
+        return None;
+    }
+    let store = state.acp_event_store.clone();
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut fold = crate::acp::state::AcpState::default();
+        for stored in store.replay_through(&id, 0, head).ok()? {
+            fold.apply_scoped_event(stored.seq, &stored.event, &stored.metadata)
+                .ok()?;
+        }
+        if fold.last_seq != head || fold.sidebar_observation_seq == 0 {
+            return None;
+        }
+        Some((
+            fold.sidebar_observation_origin?,
+            fold.sidebar_observation_seq,
+            fold.sidebar_status(),
+        ))
+    })
+    .await
+    .ok()?
 }
 
 pub(crate) async fn seed_owned_acp_status(state: &AppState, id: &str) {
@@ -1671,12 +2302,15 @@ pub(crate) async fn seed_owned_acp_status(state: &AppState, id: &str) {
     if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
         observation.try_apply(id, inst, |inst, _, observation| {
             let old = inst.status;
-            apply_retry_projection(state, inst, observation.seq, observation.status, |inst| {
-                apply_status_seed(inst, observation.status, &state.status_tx);
-            });
+            let status_fence =
+                apply_retry_projection(state, inst, observation.seq, observation.status, |inst| {
+                    apply_status_seed(inst, observation.status, &state.status_tx)
+                });
             if old != inst.status {
                 state.note_row_mutation();
-                state.runtime.request_publish();
+                state
+                    .runtime
+                    .request_publish_after(status_fence.unwrap_or_else(PublicationFence::capture));
             }
             Ok(())
         });
@@ -1684,7 +2318,6 @@ pub(crate) async fn seed_owned_acp_status(state: &AppState, id: &str) {
 }
 
 /// A semantic sidebar observation, never the default Idle of a history-only fold.
-#[cfg(test)]
 pub(crate) async fn folded_sidebar_status(
     service: &crate::server::session_service::SessionService,
     id: &str,
@@ -1843,11 +2476,17 @@ pub(crate) fn apply_status_seed(
     inst: &mut Instance,
     projected: Status,
     status_tx: &broadcast::Sender<StatusChange>,
-) {
+) -> Option<PublicationFence> {
+    commit_status_seed(inst, projected)
+        .and_then(|prev| publish_status_change(status_tx, inst, prev))
+}
+
+/// [`apply_status_seed`] without the publish.
+fn commit_status_seed(inst: &mut Instance, projected: Status) -> Option<Status> {
     if inst.status == Status::Stopped && matches!(projected, Status::Running | Status::Waiting) {
         inst.status = Status::Idle;
     }
-    apply_status_intent(inst, StatusPolicy::Authoritative, projected, status_tx);
+    commit_status_intent(inst, StatusPolicy::Authoritative, projected)
 }
 
 /// Whether reaching `status` should release a plugin's `sessions.turn.send` pending mark:
@@ -1869,49 +2508,6 @@ fn revival_pending_clears_on(status: Status) -> bool {
     )
 }
 
-/// The Retry attempt that owns a row's `Starting`, by session id. Never held across an await.
-/// Order: `instances`, then the supervisor's `workers`, then this map; `retired_through` is read
-/// before this map is locked.
-pub(crate) type RetryStarting = std::sync::Mutex<std::collections::HashMap<String, RetryAttempt>>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RetryAttempt {
-    attempt: u64,
-    /// The latest event seq when the attempt began: frames at or below it are a retired worker's.
-    watermark: u64,
-    /// The launch's epoch: once its worker is installed, the attempt can no longer roll back.
-    epoch: u64,
-    /// The attempt's launch failed and its rollback restored the Error. Kept until the new worker
-    /// reports past its cutoff, since its startup error can arrive after the rollback.
-    rolled_back: bool,
-}
-
-#[cfg(test)]
-impl RetryAttempt {
-    pub(crate) fn is_rolled_back(&self) -> bool {
-        self.rolled_back
-    }
-
-    /// Marks `id`'s attempt rolled back, keeping its epoch and watermark.
-    pub(crate) fn mark_rolled_back_for_test(retry_starting: &RetryStarting, id: &str) {
-        retry_starting
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .expect("a Retry owns the row")
-            .rolled_back = true;
-    }
-
-    pub(crate) fn rolled_back_for_test() -> Self {
-        Self {
-            attempt: 0,
-            watermark: 0,
-            epoch: 0,
-            rolled_back: true,
-        }
-    }
-}
-
 static NEXT_RETRY_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Whether a status projected at `seq` predates a Retry, so it is the retired worker's and must
@@ -1927,18 +2523,6 @@ pub(crate) fn retired_before_retry(
         .unwrap_or_else(|e| e.into_inner())
         .get(&inst.id)
         .is_some_and(|owner| seq <= owner.retired_through(retired))
-}
-
-impl RetryAttempt {
-    /// The seq through which frames are a retired worker's: the watermark, or past what this
-    /// attempt's install published for the worker it replaced (cancelled requests, detached
-    /// background work). `retired` is the supervisor's `retired_through` for the session.
-    fn retired_through(&self, retired: Option<(u64, u64)>) -> u64 {
-        match retired {
-            Some((epoch, seq)) if epoch == self.epoch => self.watermark.max(seq),
-            _ => self.watermark,
-        }
-    }
 }
 
 /// Capture the cutoff before projecting: install can hold the worker lock while its retirement
@@ -2002,7 +2586,10 @@ fn take_rolled_back_retry(
 
 /// A rolled-back Retry's new worker failed to start. Its rollback put the Error back first,
 /// so the failure is new and re-arms push's error dwell.
-fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sender<StatusChange>) {
+fn report_failure_after_rollback(
+    inst: &mut Instance,
+    status_tx: &broadcast::Sender<StatusChange>,
+) -> Option<PublicationFence> {
     tracing::info!(
         target: "acp.retry_starting",
         session = %inst.id,
@@ -2013,9 +2600,9 @@ fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sen
         if !inst.is_trashed() {
             crate::server::push::publish_new_failure(status_tx, inst);
         }
-        return;
+        return None;
     }
-    apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx);
+    apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx)
 }
 
 /// Scoped callers have already checked the worker epoch and native subject.
@@ -2025,10 +2612,15 @@ fn apply_retry_aware_status(
     seq: u64,
     policy: StatusPolicy,
     projected: Status,
-) {
+) -> Option<PublicationFence> {
     apply_retry_projection(state, inst, seq, projected, |inst| {
-        apply_status_intent(inst, policy, projected, &state.status_tx);
-    });
+        apply_status_intent(
+            inst,
+            policy,
+            state.access_requests.hold(&inst.id, projected),
+            &state.status_tx,
+        )
+    })
 }
 
 fn apply_retry_projection(
@@ -2036,68 +2628,127 @@ fn apply_retry_projection(
     inst: &mut Instance,
     seq: u64,
     projected: Status,
-    apply: impl FnOnce(&mut Instance),
-) {
+    apply: impl FnOnce(&mut Instance) -> Option<PublicationFence>,
+) -> Option<PublicationFence> {
     let old = inst.status;
     let retired = state.acp_supervisor.retired_through(&inst.id);
     if take_rolled_back_retry(&state.retry_starting, &inst.id, seq, projected, retired) {
-        report_failure_after_rollback(inst, &state.status_tx);
+        report_failure_after_rollback(inst, &state.status_tx)
     } else if !retired_before_retry(&state.retry_starting, inst, seq, retired) {
-        apply(inst);
+        let fence = apply(inst);
         settle_retry_starting(&state.retry_starting, inst, old);
+        fence
+    } else {
+        None
+    }
+}
+
+fn retry_policy(origin: RetryOrigin) -> StatusPolicy {
+    match origin {
+        RetryOrigin::Error => StatusPolicy::Launch,
+        RetryOrigin::ResumedStop => StatusPolicy::ResumedLaunch,
+    }
+}
+
+fn status_before_retry(origin: RetryOrigin) -> Status {
+    match origin {
+        RetryOrigin::Error => Status::Error,
+        RetryOrigin::ResumedStop => Status::Idle,
     }
 }
 
 /// A Retry's `Starting`, held until the launch succeeds. Dropped armed (an error return, a
-/// panic or a cancelled handler), it restores the Error unless a newer frame moved the row
-/// or a later attempt owns it.
+/// panic or a cancelled handler), it restores the prior status unless a newer frame moved the
+/// row or a later attempt owns it. A resumed stop's launch failure is new instead: it is
+/// published as the Agent's startup error.
 pub(crate) struct RetryStartingGuard {
     state: Arc<AppState>,
     id: String,
     attempt: u64,
-    epoch: u64,
+    epoch: Option<u64>,
+    origin: RetryOrigin,
+    failure: Option<RetryFailure>,
     armed: bool,
 }
 
+/// A resumed stop's launch failure, published as the Agent's startup error.
+struct RetryFailure {
+    message: String,
+    cause: Option<crate::acp::state::StartupCause>,
+    /// Held until the error is stored, so a newer launch's error comes after it.
+    exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
+}
+
 impl RetryStartingGuard {
-    /// Moves an `Error` row to `Starting`, or takes over the `Starting` an earlier
-    /// attempt left; `None` otherwise. Callers hold the session's launch admission (a spawn
-    /// reservation, or a restart claim with the old worker gone), which proves no earlier attempt
-    /// is still launching, so taking over is safe even before that attempt's guard has dropped.
-    /// `epoch` is that admission's launch epoch.
-    pub(crate) async fn begin(state: &Arc<AppState>, id: &str, epoch: u64) -> Option<Self> {
+    /// Moves a row at `origin`'s status to `Starting`, or takes over the `Starting` an earlier
+    /// attempt left, keeping that attempt's origin; `None` otherwise. Callers hold the session's
+    /// launch admission (a spawn reservation, or a restart claim with the old worker gone), which
+    /// proves no earlier attempt is still launching, so taking over is safe even before that
+    /// attempt's guard has dropped. `epoch` is that admission's launch epoch.
+    pub(crate) async fn begin(
+        state: &Arc<AppState>,
+        id: &str,
+        origin: RetryOrigin,
+        epoch: u64,
+    ) -> Option<Self> {
+        Self::arm(state, id, origin, Some(epoch)).await
+    }
+
+    /// A resumed stop's `Starting`, armed before its sandbox is prepared so the row never shows
+    /// the resume's `Idle` while it waits; [`Self::admit`] gives it the launch's epoch. `None`
+    /// for any other origin, or a row already `Starting`: only admission proves an earlier
+    /// attempt is no longer launching, so a takeover waits for [`Self::begin`]. Callers hold the
+    /// session's launch exclusion.
+    pub(crate) async fn prepare(
+        state: &Arc<AppState>,
+        id: &str,
+        origin: RetryOrigin,
+    ) -> Option<Self> {
+        if origin != RetryOrigin::ResumedStop {
+            return None;
+        }
+        Self::arm(state, id, origin, None).await
+    }
+
+    async fn arm(
+        state: &Arc<AppState>,
+        id: &str,
+        origin: RetryOrigin,
+        epoch: Option<u64>,
+    ) -> Option<Self> {
         let mut instances = state.instances.write().await;
         let inst = instances.iter_mut().find(|i| i.id == id)?;
         let attempt = NEXT_RETRY_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let watermark = state.acp_supervisor.latest_seq(id);
         let mut owners = state
             .retry_starting
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Under the owner lock, where a failed attempt allocates its startup error.
+        let watermark = state.acp_supervisor.latest_seq(id);
         let took_over = inst.status == Status::Starting;
-        match (inst.status, owners.get(id)) {
-            (Status::Starting, Some(earlier)) if !earlier.rolled_back => {}
+        let origin = match (inst.status, owners.get(id)) {
+            (Status::Starting, _) if epoch.is_none() => return None,
+            (Status::Starting, Some(earlier)) if !earlier.rolled_back => earlier.origin,
             (Status::Starting, _) => return None,
             _ => {
-                apply_status_intent(
+                let fence = apply_status_intent(
                     inst,
-                    StatusPolicy::Launch,
+                    retry_policy(origin),
                     Status::Starting,
                     &state.status_tx,
-                );
-                if inst.status != Status::Starting {
-                    return None;
-                }
+                )?;
                 state.note_row_mutation();
-                state.runtime.request_publish();
+                state.runtime.request_publish_after(fence);
+                origin
             }
-        }
+        };
         owners.insert(
             id.to_string(),
             RetryAttempt {
                 attempt,
                 watermark,
                 epoch,
+                origin,
                 rolled_back: false,
             },
         );
@@ -2114,8 +2765,105 @@ impl RetryStartingGuard {
             id: id.to_string(),
             attempt,
             epoch,
+            origin,
+            failure: None,
             armed: true,
         })
+    }
+
+    /// Admitted with `epoch`: from here the attempt is a launch, as one [`Self::begin`] armed.
+    /// The watermark moves up to now, so frames before the launch stay the retired worker's.
+    pub(crate) async fn admit(&mut self, epoch: u64) {
+        let _instances = self.state.instances.write().await;
+        let mut owners = self
+            .state
+            .retry_starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let watermark = self.state.acp_supervisor.latest_seq(&self.id);
+        if let Some(owner) = owners
+            .get_mut(&self.id)
+            .filter(|owner| owner.attempt == self.attempt)
+        {
+            owner.epoch = Some(epoch);
+            owner.watermark = owner.watermark.max(watermark);
+        }
+        drop(owners);
+        self.epoch = Some(epoch);
+    }
+
+    /// The sandbox preparation failed with `error`: for a resumed stop, the Agent's startup error.
+    /// Not a refusal the handler answers itself: a superseded or gone row, a blocked start, a
+    /// required sandbox login, or an unavailable store, whose response already tells the waiting
+    /// Client what to do.
+    pub(crate) fn fail_preparation(
+        mut self,
+        agent: &str,
+        error: &anyhow::Error,
+        exclusion: Option<crate::server::acp_sandbox::LaunchExclusion>,
+    ) {
+        if error.is::<crate::session::LifecycleReservationError>()
+            || error.is::<crate::session::SessionGone>()
+            || error.is::<crate::session::StartBlocked>()
+            || error.is::<crate::session::SandboxLoginRequired>()
+            || error.is::<crate::session::NativeStoreUnavailable>()
+        {
+            return;
+        }
+        tracing::warn!(target: "acp.retry_starting", session = %self.id,
+            "sandbox preparation failed: {error:#}");
+        self.failure = Some(RetryFailure {
+            message: format!(
+                "Failed to prepare the sandbox for structured view agent {agent:?}: {}",
+                crate::server::acp_sandbox::launch_error_text(error)
+            ),
+            cause: crate::acp::state::StartupCause::of_launch_error(error),
+            exclusion,
+        });
+    }
+
+    /// The launch failed with `error`: for a resumed stop, the Agent's startup error when the Agent
+    /// failed to start. A refusal the handler answers itself rolls back quietly, as does a failure
+    /// the supervisor already reported: it parks a rate-limited session, and publishes an
+    /// incompatible Agent's own startup error.
+    pub(crate) fn fail(mut self, agent: &str, error: &crate::acp::supervisor::SupervisorError) {
+        use crate::acp::{acp_client::AcpError, supervisor::SupervisorError as E};
+        let agent_failed = match error {
+            E::Acp(
+                AcpError::RateLimited(_)
+                | AcpError::RegistryBusy
+                | AcpError::RetainedRuntimeUnavailable(_)
+                | AcpError::IncompatibleAgent(_),
+            ) => false,
+            E::Acp(_) | E::InvalidAgentCommand(_) => true,
+            E::UnknownSession(_)
+            | E::UnknownAgent(_)
+            | E::AgentRetired(_)
+            | E::AgentNotAllowed(_)
+            | E::AlreadyRunning(_)
+            | E::RestartInProgress(_)
+            | E::CapacityFull { .. }
+            | E::SpawnCancelled(_)
+            | E::PurgeInProgress(_)
+            | E::TeardownPending(_)
+            | E::Superseded(_)
+            | E::Blocked(_)
+            | E::SandboxRequired(_)
+            | E::StopSuperseded(_)
+            | E::SessionGone(_)
+            | E::NativeStoreUnavailable
+            | E::RegistryBusy
+            | E::ControlStateUnavailable
+            | E::Establishment(_)
+            | E::EventStoreUnavailable(_) => false,
+        };
+        if agent_failed {
+            self.failure = Some(RetryFailure {
+                message: format!("Failed to start structured view agent {agent:?}: {error}"),
+                cause: error.startup_cause(),
+                exclusion: None,
+            });
+        }
     }
 
     /// The launch succeeded: the new worker's own frames now move the row.
@@ -2139,28 +2887,41 @@ impl Drop for RetryStartingGuard {
         let state = self.state.clone();
         let id = std::mem::take(&mut self.id);
         let (attempt, epoch) = (self.attempt, self.epoch);
+        let origin = self.origin;
+        let failure = self.failure.take();
         self.state
             .runtime
             .work
             .spawn("server.acp.retry_starting_revert", async move {
-                revert_retry_starting(&state, &id, attempt, epoch).await;
+                revert_retry_starting(&state, &id, attempt, epoch, origin, failure).await;
             });
     }
 }
 
-async fn revert_retry_starting(state: &AppState, id: &str, attempt: u64, epoch: u64) {
+async fn revert_retry_starting(
+    state: &AppState,
+    id: &str,
+    attempt: u64,
+    epoch: Option<u64>,
+    origin: RetryOrigin,
+    failure: Option<RetryFailure>,
+) {
     #[cfg(test)]
     retry_test_gate::RevertGate::wait(id).await;
     // Installed, the launch succeeded even if its request dropped later: the worker's frames move
-    // the row. Its handler awaited the launch inline, so no install can follow this check.
-    if state
-        .acp_supervisor
-        .is_current_worker_generation(id, epoch)
-        .await
-    {
-        return;
+    // the row. Its handler awaited the launch inline, so no install can follow this check. An
+    // attempt never admitted has no launch to install.
+    if let Some(epoch) = epoch {
+        if state
+            .acp_supervisor
+            .is_current_worker_generation(id, epoch)
+            .await
+        {
+            return;
+        }
     }
     let mut instances = state.instances.write().await;
+    let failure = failure.filter(|_| origin == RetryOrigin::ResumedStop);
     {
         let mut owners = state
             .retry_starting
@@ -2169,7 +2930,7 @@ async fn revert_retry_starting(state: &AppState, id: &str, attempt: u64, epoch: 
         // A newer frame settled the row, or a later attempt owns it now.
         match owners.get_mut(id) {
             Some(owner) if owner.attempt == attempt && !owner.rolled_back => {
-                owner.rolled_back = true;
+                owner.rolled_back = failure.is_none();
             }
             _ => return,
         }
@@ -2178,7 +2939,77 @@ async fn revert_retry_starting(state: &AppState, id: &str, attempt: u64, epoch: 
         .iter_mut()
         .find(|i| i.id == id && i.status == Status::Starting)
     {
-        let restored = commit_status_intent(inst, StatusPolicy::Authoritative, Status::Error);
+        if let Some(RetryFailure {
+            message,
+            cause,
+            exclusion: _exclusion,
+        }) = failure
+        {
+            let identity = (
+                inst.created_at,
+                inst.lifecycle_generation,
+                inst.source_profile.clone(),
+            );
+            tracing::info!(
+                target: "acp.retry_starting",
+                session = %id,
+                attempt,
+                "Retry from a resumed stop failed; publishing its startup error"
+            );
+            drop(instances);
+            let claim = StartupErrorClaim {
+                owners: &state.retry_starting,
+                id,
+                attempt,
+            };
+            let Some((seq, true)) = state
+                .acp_supervisor
+                .queue_startup_error_for(id, message, cause, claim)
+                .and_then(|persisted| persisted.wait())
+            else {
+                return;
+            };
+            // The durable diagnostic is host history, not a Native status observation.
+            let mut rows = state.instances.write().await;
+            let fence = state.acp_supervisor.with_sequence_lock(id, |latest| {
+                if latest != seq {
+                    return None;
+                }
+                let mut owners = state
+                    .retry_starting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !owners
+                    .get(id)
+                    .is_some_and(|owner| owner.attempt == attempt && !owner.rolled_back)
+                {
+                    return None;
+                }
+                let row = rows.iter_mut().find(|row| {
+                    row.id == id
+                        && row.status == Status::Starting
+                        && row.created_at == identity.0
+                        && row.lifecycle_generation == identity.1
+                        && row.source_profile == identity.2
+                })?;
+                let old = commit_status_intent(row, StatusPolicy::Authoritative, Status::Error)?;
+                owners.remove(id);
+                let fence = publish_status_change(&state.status_tx, row, old)
+                    .unwrap_or_else(PublicationFence::capture);
+                state.note_row_mutation();
+                Some(fence)
+            });
+            drop(rows);
+            if let Some(fence) = fence {
+                state.runtime.request_publish_after(fence);
+            }
+            return;
+        }
+        let restored = commit_status_intent(
+            inst,
+            StatusPolicy::Authoritative,
+            status_before_retry(origin),
+        );
         tracing::info!(
             target: "acp.retry_starting",
             session = %id,
@@ -2186,28 +3017,32 @@ async fn revert_retry_starting(state: &AppState, id: &str, attempt: u64, epoch: 
             restored = restored.is_some(),
             "Retry launch failed; rolled back its Starting"
         );
-        if let Some(prev) = restored {
-            crate::server::push::publish_retry_rollback(&state.status_tx, inst, prev);
+        let fence = restored.and_then(|prev| {
+            crate::server::push::publish_retry_rollback(&state.status_tx, inst, prev)
+        });
+        if fence.is_some() {
+            state.note_row_mutation();
         }
-        state.note_row_mutation();
         drop(instances);
-        state.runtime.request_publish();
+        if let Some(fence) = fence {
+            state.runtime.request_publish_after(fence);
+        }
     }
 }
 
 /// Fold a projected status into an `Instance` under `policy`. Pure mutation;
 /// callers hold the write lock. Sends a `StatusChange` on
 /// `status_tx` so push notifications and the dashboard see the
-/// transition like any tmux-driven one.
+/// transition like any tmux-driven one. Returns that broadcast's commit fence so a delayed
+/// publication request can share a subscriber's projection of the same change.
 pub(crate) fn apply_status_intent(
     inst: &mut Instance,
     policy: StatusPolicy,
     target: Status,
     status_tx: &broadcast::Sender<StatusChange>,
-) {
-    if let Some(prev) = commit_status_intent(inst, policy, target) {
-        publish_status_change(status_tx, inst, prev);
-    }
+) -> Option<PublicationFence> {
+    commit_status_intent(inst, policy, target)
+        .and_then(|prev| publish_status_change(status_tx, inst, prev))
 }
 
 /// [`apply_status_intent`] without the publish: the status it moved the row from, if it did.
@@ -2235,7 +3070,6 @@ fn commit_status_intent(
             }
         }
         // Lifecycle authority can repair a stale Error/Stopped projection.
-        // Retired identity frames cannot repair a stopped row.
         StatusPolicy::Heal => {
             if !matches!(
                 inst.status,
@@ -2246,6 +3080,11 @@ fn commit_status_intent(
         }
         StatusPolicy::Launch => {
             if inst.status != Status::Error {
+                return None;
+            }
+        }
+        StatusPolicy::ResumedLaunch => {
+            if inst.status != Status::Idle {
                 return None;
             }
         }
@@ -2262,14 +3101,26 @@ fn commit_status_intent(
     }
     let prev = inst.status;
     inst.status = target;
-    let now = crate::time::Timestamp::now();
     // last_accessed_at is deliberately NOT stamped here (#3465 residual).
-    inst.idle_entered_at = if target == Status::Idle {
-        Some(now)
-    } else {
-        None
-    };
+    inst.set_idle_entry((target == Status::Idle).then(crate::time::Timestamp::now));
+    inst.note_structured_first_turn_status();
     Some(prev)
+}
+
+/// Write `at` into the row's `last_idle_at` on disk, never moving it back. Structured rows get no
+/// passive status patch, so without this a daemon restart drops the stamp.
+async fn persist_last_idle_at(
+    file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
+    id: String,
+    profile: String,
+    at: crate::time::Timestamp,
+) {
+    let _ = api::persist_session_update(profile, "acp idle time", file_watch, move |all| {
+        if let Some(inst) = all.iter_mut().find(|i| i.id == id) {
+            inst.last_idle_at = inst.last_idle_at.max(Some(at));
+        }
+    })
+    .await;
 }
 
 /// Whether a structured row whose ACP status just moved should take the
@@ -2288,7 +3139,7 @@ fn commit_status_intent(
 /// completed turn still ends on this edge and needs no case of its own. A
 /// direct `Waiting -> Idle` means the turn stopped while still blocked on the
 /// user, who is by construction present for it. Successful and parked stops
-/// project `Idle`; `prompt_failed` projects `Error`, not a successful unread edge.
+/// project `Idle`; `prompt_failed` projects `Error`, so it does not mark unread.
 pub(super) fn should_mark_acp_unread(
     inst: &Instance,
     old_status: Status,
@@ -2302,13 +3153,14 @@ pub(super) fn should_mark_acp_unread(
 }
 
 /// Serialize the durable unread mark and its mirror with explicit unread edits.
-/// A missing disk row must never produce a live mark.
+/// A missing disk row must never produce a live mark. `last_idle_at` rides the same write.
 pub(super) async fn persist_and_mirror_unread(
     instances: &RwLock<Vec<Instance>>,
     instance_lock: &tokio::sync::Mutex<()>,
     file_watch: Arc<crate::file_watch::FileWatchService>,
     id: &str,
     profile: String,
+    last_idle_at: Option<crate::time::Timestamp>,
 ) -> bool {
     let _guard = instance_lock.lock().await;
     let persist_id = id.to_string();
@@ -2319,6 +3171,7 @@ pub(super) async fn persist_and_mirror_unread(
         move |instances| {
             if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
                 inst.mark_unread();
+                inst.last_idle_at = inst.last_idle_at.max(last_idle_at);
                 true
             } else {
                 false
@@ -2379,6 +3232,7 @@ pub(super) async fn recover_structured_unread_after_lag(
     file_watch: Arc<crate::file_watch::FileWatchService>,
     status_tx: &broadcast::Sender<StatusChange>,
     retry_starting: &RetryStarting,
+    boot_seeds: &BootSeeds,
 ) -> usize {
     let ids: Vec<String> = instances
         .read()
@@ -2390,6 +3244,10 @@ pub(super) async fn recover_structured_unread_after_lag(
     let unread_enabled = crate::session::unread_enabled();
     let mut marked = 0usize;
     for id in ids {
+        // Still deferred means no frame of it was dropped.
+        if boot_seed_head(boot_seeds, &id).is_some() {
+            continue;
+        }
         let Some(mut observation) =
             recoverable_sidebar_observation(service, &id, retry_starting).await
         else {
@@ -2405,7 +3263,8 @@ pub(super) async fn recover_structured_unread_after_lag(
         };
         let applied = observation.try_apply(&id, inst, |inst, storage, observation| {
             let old_status = inst.status;
-            apply_retry_projection(
+            let idle_before = inst.last_idle_at;
+            let _ = apply_retry_projection(
                 &observation.owner,
                 inst,
                 observation.seq,
@@ -2416,11 +3275,14 @@ pub(super) async fn recover_structured_unread_after_lag(
                         StatusPolicy::Authoritative,
                         observation.status,
                         status_tx,
-                    );
+                    )
                 },
             );
             let unread = should_mark_acp_unread(inst, old_status, unread_enabled);
-            if unread {
+            let idle_stamp = inst
+                .last_idle_at
+                .filter(|_| inst.last_idle_at != idle_before);
+            if unread || idle_stamp.is_some() {
                 storage.update(|disk, _| {
                     let row = disk
                         .iter_mut()
@@ -2430,10 +3292,15 @@ pub(super) async fn recover_structured_unread_after_lag(
                         observation.matches_row(row, storage)?,
                         crate::session::LifecycleReservationError::Superseded
                     );
-                    row.mark_unread();
+                    row.last_idle_at = row.last_idle_at.max(idle_stamp);
+                    if unread {
+                        row.mark_unread();
+                    }
                     Ok(())
                 })?;
-                inst.mark_unread();
+                if unread {
+                    inst.mark_unread();
+                }
                 file_watch.notify_local_change(storage.sessions_path());
             }
             if old_status != inst.status || unread {
@@ -2457,7 +3324,7 @@ pub(super) async fn recover_structured_unread_after_lag(
 /// change was a no-op or no change was emitted.
 /// `assignment_scoped` requires native launch admission or the matching retained
 /// handoff. An identity observation alone cannot complete pending work or alter a pin.
-/// `live_worker` never grants assignment authority by itself. Dormancy belongs to typed launch commit.
+/// `live_worker` never grants admission; only typed launch completion ends dormancy.
 pub(super) fn apply_acp_session_change(
     inst: &mut Instance,
     session_id: &str,
@@ -2557,9 +3424,11 @@ pub(crate) enum StatusPolicy {
     Background,
     /// Only takes effect from `Error`, `Stopped` or a Retry's `Starting`: a fresh worker attached.
     Heal,
-    /// A Retry starting the Agent from `Error`. Set by handlers, never by an event. A Stopped row
-    /// is already Idle by then: `resume_structured_stop` resumes it first (#5977).
+    /// A Retry starting the Agent from `Error`. Set by handlers, never by an event.
     Launch,
+    /// A Retry starting the Agent from a `Stopped` row that `resume_structured_stop` saved
+    /// `Idle`. The handler still holds the launch admission, so no worker has moved it since.
+    ResumedLaunch,
 }
 
 /// The events that move the sidebar status, and how.
@@ -2584,6 +3453,7 @@ fn status_policy_for_subject(
     use crate::acp::Event;
     match event {
         Event::UserPromptSent { .. }
+        | Event::UserDiffCommentsPrompt { .. }
         | Event::ApprovalRequested { .. }
         | Event::ApprovalResolved { .. }
         | Event::ElicitationRequested { .. }
@@ -2612,217 +3482,15 @@ fn status_policy_for_subject(
 }
 
 #[cfg(test)]
-pub(crate) mod retry_test_gate {
-    use tokio::sync::oneshot;
-
-    type Gate = (Option<oneshot::Sender<()>>, Option<oneshot::Receiver<()>>);
-    static GATES: std::sync::Mutex<Vec<(String, Gate)>> = std::sync::Mutex::new(Vec::new());
-
-    /// Test-only: parks a Retry for `id` until released: its rollback, before it takes
-    /// `instances`; with `id#mode`, a spawn applying its mode to an installed worker; or with
-    /// `id#launched`, a spawn past both; with `id#retire`, an install between publishing for the
-    /// retired worker and its final cutoff; with `id#evidence`, a status read between its scan
-    /// and its apply. Dropping the gate releases a parked Retry.
-    pub(crate) struct RevertGate {
-        id: String,
-        release: Option<oneshot::Sender<()>>,
-    }
-
-    impl RevertGate {
-        /// The gate, and a receiver that fires when a rollback parks at it.
-        pub(crate) fn arm(id: &str) -> (Self, oneshot::Receiver<()>) {
-            let (entered_tx, entered_rx) = oneshot::channel();
-            let (release_tx, release_rx) = oneshot::channel();
-            GATES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((id.to_owned(), (Some(entered_tx), Some(release_rx))));
-            let gate = Self {
-                id: id.to_owned(),
-                release: Some(release_tx),
-            };
-            (gate, entered_rx)
-        }
-
-        pub(crate) fn release(mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-        }
-
-        pub(crate) async fn wait(id: &str) {
-            let gate = {
-                let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
-                gates
-                    .iter_mut()
-                    .find(|(gated, _)| gated == id)
-                    .map(|(_, (entered, release))| (entered.take(), release.take()))
-            };
-            if let Some((entered, Some(release))) = gate {
-                if let Some(entered) = entered {
-                    let _ = entered.send(());
-                }
-                // A dropped gate closes the channel, which releases the rollback too.
-                let _ = release.await;
-            }
-        }
-    }
-
-    impl Drop for RevertGate {
-        fn drop(&mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-            GATES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(gated, _)| gated != &self.id);
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::event_sender::EventMetadata;
     use crate::acp::protocol::AcpBroadcastFrame;
+    use crate::server::acp_ws::replay_fixture_metadata;
     use crate::server::test_support;
 
     /// An epoch no worker is installed under, for a Retry whose launch these tests never install.
     const NO_LAUNCH: u64 = 0;
-
-    /// #3741: the tally follows the decision that reached the agent, and
-    /// a cancellation is not a user decision, so it counts as nothing.
-    /// The endpoint cannot do this itself: an answered option list posts
-    /// an allow-shaped decision whatever the option turns out to mean.
-    #[test]
-    fn approval_tally_counts_the_effective_decision_and_skips_cancellations() {
-        use crate::acp::approvals::ApprovalDecision;
-        use std::sync::atomic::Ordering::Relaxed;
-
-        let state = test_support::build_test_app_state(vec![]);
-        let counts = || {
-            let c = &state.telemetry_structured;
-            (
-                c.approvals_allow.load(Relaxed),
-                c.approvals_allow_always.load(Relaxed),
-                c.approvals_deny.load(Relaxed),
-            )
-        };
-        assert_eq!(counts(), (0, 0, 0));
-
-        record_approval_decision(&state, ApprovalDecision::Allow);
-        record_approval_decision(&state, ApprovalDecision::AllowAlways);
-        record_approval_decision(&state, ApprovalDecision::Deny);
-        record_approval_decision(&state, ApprovalDecision::Deny);
-        assert_eq!(counts(), (1, 1, 2));
-
-        record_approval_decision(&state, ApprovalDecision::Cancelled);
-        assert_eq!(counts(), (1, 1, 2), "a cancellation is not a decision");
-    }
-
-    /// #3181: the automatic mark's predicate for a structured row, driven off
-    /// the live ACP turn-end event. One table rather than a test per case, per
-    /// the repo's compile-cost rule.
-    #[test]
-    fn should_mark_acp_unread_only_on_a_structured_running_to_idle_turn_end() {
-        // (name, structured, old_status, new_status, unread_enabled, already_unread, expected)
-        let cases = [
-            (
-                "turn finished",
-                true,
-                Status::Running,
-                Status::Idle,
-                true,
-                false,
-                true,
-            ),
-            // The turn stopped while still blocked on the user, who is by
-            // construction present for it; an answered approval comes back
-            // through Running first, so this is not the answered-then-completed
-            // path.
-            (
-                "still blocked on the user",
-                true,
-                Status::Waiting,
-                Status::Idle,
-                true,
-                false,
-                false,
-            ),
-            (
-                "crashed, not finished",
-                true,
-                Status::Running,
-                Status::Error,
-                true,
-                false,
-                false,
-            ),
-            (
-                "turn starting",
-                true,
-                Status::Idle,
-                Status::Running,
-                true,
-                false,
-                false,
-            ),
-            (
-                "no transition applied",
-                true,
-                Status::Running,
-                Status::Running,
-                true,
-                false,
-                false,
-            ),
-            (
-                "feature off",
-                true,
-                Status::Running,
-                Status::Idle,
-                false,
-                false,
-                false,
-            ),
-            // Re-marking would churn the flock once per turn, and would undo a
-            // read the user has not been given a new turn to earn.
-            (
-                "already unread",
-                true,
-                Status::Running,
-                Status::Idle,
-                true,
-                true,
-                false,
-            ),
-            // Terminal rows stay with the tmux poll loop's
-            // `decide_passive_transition`.
-            (
-                "terminal row, owned elsewhere",
-                false,
-                Status::Running,
-                Status::Idle,
-                true,
-                false,
-                false,
-            ),
-        ];
-        for (name, structured, old, new, enabled, already_unread, expected) in cases {
-            let mut inst = Instance::new(name, "/tmp/test");
-            if structured {
-                inst.view = crate::session::View::Structured;
-            }
-            // The helper reads the row *after* `apply_status_intent` ran.
-            inst.status = new;
-            inst.unread = already_unread;
-            assert_eq!(
-                should_mark_acp_unread(&inst, old, enabled),
-                expected,
-                "{name}"
-            );
-        }
-    }
 
     /// Seed `profile`'s store with `rows`, so a persist closure has a matching
     /// id to mark. Mirrors the shape used by the `flush_passive_transition_*`
@@ -2846,68 +3514,43 @@ mod tests {
             .find(|i| i.id == id)
     }
 
-    /// The commit-check half of `persist_and_mirror_unread`: memory is mirrored
-    /// only when the write actually mutated the owning row.
-    ///
-    /// The second call is the profile-move case a reviewer raised on #3530.
-    /// `persist_session_update` reports `Ok` for a write whose closure matched
-    /// nothing, so mirroring on `is_ok()` alone would mark memory off a
-    /// successful no-op against a profile the row no longer lives in, and the
-    /// next disk reload would silently drop the notification.
+    /// A structured row's idle stamp reaches the stored row, and an older one never moves it back.
     #[tokio::test]
     #[serial_test::serial]
-    async fn persist_and_mirror_unread_mirrors_only_a_committed_mutation() {
+    async fn persist_last_idle_at_writes_forward_only() {
         let temp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
 
-        let owning = "acp-unread-owner";
+        let profile = "acp-idle-stamp";
         let mut inst = Instance::new("acp-session", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
-        inst.source_profile = owning.to_string();
+        inst.runtime = crate::session::View::Structured;
+        inst.source_profile = profile.to_string();
         let id = inst.id.clone();
-        seed_profile_store(owning, vec![inst.clone()]);
-        // The profile the row is *not* in.
-        seed_profile_store("acp-unread-stale", Vec::new());
+        seed_profile_store(profile, vec![inst]);
 
-        let instances = RwLock::new(vec![inst]);
-        let lock = tokio::sync::Mutex::new(());
-
-        // Stale profile: write succeeds, matches no row, so nothing is mirrored.
-        let landed = persist_and_mirror_unread(
-            &instances,
-            &lock,
-            crate::file_watch::FileWatchService::noop(),
-            &id,
-            "acp-unread-stale".to_string(),
-        )
-        .await;
-        assert!(!landed, "a no-op write must not report the mark as landed");
-        assert!(
-            !instances.read().await[0].unread,
-            "memory must not be marked off a write that matched no row"
+        let late = crate::time::Timestamp::now();
+        let early = late - crate::time::Duration::hours(1);
+        let noop = crate::file_watch::FileWatchService::noop;
+        persist_last_idle_at(noop(), id.clone(), profile.to_string(), late).await;
+        assert_eq!(
+            load_profile_row(profile, &id).unwrap().last_idle_at,
+            Some(late)
         );
-        assert!(
-            !load_profile_row(owning, &id).expect("row").unread,
-            "the owning profile's row must be untouched by a stale-profile write"
+        persist_last_idle_at(noop(), id.clone(), profile.to_string(), early).await;
+        assert_eq!(
+            load_profile_row(profile, &id).unwrap().last_idle_at,
+            Some(late)
         );
 
-        // Owning profile: the mark lands on disk first, then in memory.
-        let landed = persist_and_mirror_unread(
-            &instances,
-            &lock,
-            crate::file_watch::FileWatchService::noop(),
-            &id,
-            owning.to_string(),
-        )
-        .await;
-        assert!(landed);
+        let gone = "acp-idle-stamp-deleted";
+        persist_last_idle_at(noop(), id, gone.to_string(), late).await;
+        let gone_dir = crate::session::get_app_dir()
+            .unwrap()
+            .join("profiles")
+            .join(gone);
         assert!(
-            load_profile_row(owning, &id).expect("row").unread,
-            "the mark must be durable"
-        );
-        assert!(
-            instances.read().await[0].unread,
-            "memory must mirror the committed mark"
+            !gone_dir.exists(),
+            "a late save must not recreate a deleted profile"
         );
     }
 
@@ -2930,7 +3573,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("sessions.json")).expect("sessions.json dir");
 
         let mut inst = Instance::new("acp-session", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = profile.to_string();
         let id = inst.id.clone();
         let instances = RwLock::new(vec![inst]);
@@ -2942,6 +3585,7 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
             &id,
             profile.to_string(),
+            None,
         )
         .await;
 
@@ -2956,7 +3600,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn recover_structured_unread_after_lag_marks_only_a_missed_turn_end() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 crate::session::set_unread_enabled(true);
@@ -3010,6 +3654,7 @@ mod tests {
                     state.file_watch.clone(),
                     &state.status_tx,
                     &state.retry_starting,
+                    &state.boot_seeds,
                 )
                 .await;
                 assert_eq!(
@@ -3033,7 +3678,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn current_channel_ready_and_initialize_metadata_do_not_prove_a_finished_turn() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 crate::session::set_unread_enabled(true);
@@ -3067,7 +3712,7 @@ mod tests {
                     .find(|row| row.id == id)
                     .unwrap()
                     .status = Status::Running;
-                seed_acp_statuses(state.clone()).await;
+                seed_acp_statuses(state.clone()).await.await.unwrap();
                 let marked = recover_structured_unread_after_lag(
                     &state.instances,
                     &state.session_service,
@@ -3075,6 +3720,7 @@ mod tests {
                     state.file_watch.clone(),
                     &state.status_tx,
                     &state.retry_starting,
+                    &state.boot_seeds,
                 )
                 .await;
                 assert_eq!(marked, 0);
@@ -3091,7 +3737,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn qualified_background_task_end_is_sidebar_evidence_without_a_main_turn() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 crate::session::set_unread_enabled(true);
@@ -3115,6 +3761,8 @@ mod tests {
                         started.last_seq + 1,
                         &Event::BackgroundTaskFinished {
                             task_id: "projection-task".into(),
+                            status: None,
+                            exit_code: None,
                             ended_at: None,
                         },
                         &crate::acp::event_sender::EventMetadata::history(),
@@ -3145,6 +3793,7 @@ mod tests {
                     state.file_watch.clone(),
                     &state.status_tx,
                     &state.retry_starting,
+                    &state.boot_seeds,
                 )
                 .await;
                 assert_eq!(marked, 1, "the exact allocated task really finished");
@@ -3160,7 +3809,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::set_unread_enabled(true);
         let mut row = Instance::new("history-only status", "/tmp/history-only");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = "history-only-status".into();
         row.status = Status::Running;
         let id = row.id.clone();
@@ -3170,11 +3819,13 @@ mod tests {
             crate::acp::state::test_support::prompt("retained prompt"),
             Event::Stopped {
                 reason: "prompt_complete".into(),
+                initiator: None,
             },
             Event::AgentStartupError {
                 message: "retained failure".into(),
                 native_subject: None,
                 cause: None,
+                scheduled_wake: false,
             },
             Event::AcpSessionAssigned {
                 acp_session_id: "retained identity".into(),
@@ -3206,7 +3857,7 @@ mod tests {
             folded_sidebar_status(&state.session_service, &id).await,
             None
         );
-        seed_acp_statuses(state.clone()).await;
+        seed_acp_statuses(state.clone()).await.await.unwrap();
         let marked = recover_structured_unread_after_lag(
             &state.instances,
             &state.session_service,
@@ -3214,6 +3865,7 @@ mod tests {
             state.file_watch.clone(),
             &state.status_tx,
             &state.retry_starting,
+            &state.boot_seeds,
         )
         .await;
         assert_eq!(
@@ -3355,63 +4007,9 @@ mod tests {
         .expect("actual resource transcript completes");
     }
 
-    /// Lag recovery keeps genuinely owned background work and newer turns running.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn recover_structured_unread_after_lag_keeps_running_for_work_past_the_stopped() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        for background in [false, true] {
-            with_managed(|scope| {
-                Box::pin(async move {
-                    crate::session::set_unread_enabled(true);
-                    let mut live = test_support::managed_control_session(
-                        scope,
-                        "lag-live-work",
-                        if background { "gemini" } else { "claude" },
-                        None,
-                    )
-                    .await;
-                    let id = live.id().to_owned();
-                    let request = live.start_prompt("go").await;
-                    if background {
-                        start_projection_resource(&mut live, true).await;
-                    }
-                    live.finish_prompt(&request, None).await;
-                    if !background {
-                        live.start_prompt("newer turn").await;
-                    }
-                    live.state.acp_control_cache.forget(&id);
-                    live.state
-                        .instances
-                        .write()
-                        .await
-                        .iter_mut()
-                        .find(|row| row.id == id)
-                        .unwrap()
-                        .status = Status::Running;
-                    let marked = recover_structured_unread_after_lag(
-                        &live.state.instances,
-                        &live.state.session_service,
-                        &live.state.instance_locks,
-                        live.state.file_watch.clone(),
-                        &live.state.status_tx,
-                        &live.state.retry_starting,
-                    )
-                    .await;
-                    assert_eq!(marked, 0, "live work is not a turn end");
-                    let rows = live.state.instances.read().await;
-                    let row = rows.iter().find(|row| row.id == id).unwrap();
-                    assert_eq!(row.status, Status::Running);
-                    assert!(!row.unread, "unfinished work must not become unread");
-                })
-            })
-            .await;
-        }
-    }
-
     #[tokio::test]
     async fn acp_event_listener_tracks_only_actual_current_load_session_capability() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 let state = scope.state.clone();
@@ -3484,7 +4082,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_retired_workers_assigned_id_does_not_wake_a_committed_stop() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 let mut publications = scope.state.acp_events_tx.subscribe();
@@ -3535,6 +4133,10 @@ mod tests {
                     &state,
                     "test".into(),
                     &id,
+                    crate::server::api::sessions::StructuredStopTarget::Session {
+                        turn: None,
+                        highest_seq: None,
+                    },
                     None,
                 )
                 .await
@@ -3572,100 +4174,11 @@ mod tests {
         })
         .await;
     }
-    /// A genuine answer and terminal remain distinct when the listener trails the fold.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn acp_event_listener_keeps_the_running_to_idle_edge_across_a_folded_burst() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        use std::time::Duration;
-        with_managed(|scope| {
-            Box::pin(async move {
-                crate::session::set_unread_enabled(true);
-                let mut live = test_support::managed_control_session(
-                    scope,
-                    "listener-approved-burst",
-                    "claude",
-                    None,
-                )
-                .await;
-                let state = live.state.clone();
-                let id = live.id().to_owned();
-                let listener = start_managed_listener(scope, &state).await;
-                let request = live.start_prompt("go").await;
-                live.native
-                    .send(
-                        serde_json::json!({"jsonrpc":"2.0","id":"folded-burst-permission",
-                "method":"session/request_permission","params":{"sessionId":live.sid,
-                "toolCall":{"toolCallId":"burst-tool","title":"Wait for user"},
-                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}),
-                    )
-                    .await;
-                let nonce = tokio::time::timeout(Duration::from_secs(10), async {
-                    loop {
-                        if let Some(Event::ApprovalRequested { approval }) =
-                            live.client.next_event().await
-                        {
-                            break approval.nonce;
-                        }
-                    }
-                })
-                .await
-                .expect("the actual Original callback publishes its answerable nonce");
-                await_row(
-                    &state,
-                    &id,
-                    |row| row.status == Status::Waiting,
-                    "the original callback genuinely enters Waiting",
-                )
-                .await;
-                let locked = state.clone();
-                let mirror = locked.instances.write().await;
-                state
-                    .acp_supervisor
-                    .resolve_permission(
-                        &id,
-                        nonce,
-                        crate::acp::approvals::ApprovalDecision::Allow,
-                        Some("allow".into()),
-                    )
-                    .await
-                    .unwrap();
-                let reply = tokio::time::timeout(Duration::from_secs(10), live.native.reply())
-                    .await
-                    .unwrap();
-                assert_eq!(reply["id"], "folded-burst-permission");
-                assert_eq!(reply["result"]["outcome"]["optionId"], "allow");
-                live.finish_prompt(&request, None).await;
-                assert_eq!(
-                    state.acp_event_store.has_in_flight_main_turn(&id).unwrap(),
-                    crate::acp::event_store::ControlKnowledge::Known(false)
-                );
-                assert!(state
-                    .acp_event_store
-                    .unresolved_approval_nonces(&id)
-                    .is_empty());
-                drop(mirror);
-                let row = await_row(
-                    &state,
-                    &id,
-                    |row| row.unread,
-                    "the burst's genuine Waiting-to-Running-to-Idle edge marks unread",
-                )
-                .await;
-                assert_eq!(row.status, Status::Idle);
-                assert!(load_profile_row("test", &id).unwrap().unread);
-                listener.abort();
-                let _ = listener.await;
-            })
-        })
-        .await;
-    }
-
     /// The real original terminal durably marks unread and mirrors it into daemon memory.
     #[tokio::test]
     #[serial_test::serial]
     async fn acp_event_listener_marks_a_finished_turn_unread_on_disk_and_in_memory() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 crate::session::set_unread_enabled(true);
@@ -3704,43 +4217,137 @@ mod tests {
         .await;
     }
 
-    /// A frame far behind the fold keeps its own transition: ApprovalResolved
-    /// at N is consumed after the content frames and the stop are already
-    /// folded, and must not read a later level. The status rides on the frame,
-    /// so it holds even when a finite retention cap has pruned the answer out
-    /// of the journal.
     #[tokio::test]
     #[serial_test::serial]
-    async fn acp_event_listener_keeps_the_edge_for_a_frame_far_behind_the_fold() {
-        use crate::acp::supervisor::test_support::managed::with_managed_retention;
-        for (retained, content_frames) in [(2000_usize, 8_usize), (2000, 24), (8, 24)] {
-            with_managed_retention(retained, |scope| Box::pin(async move {
-                    crate::session::set_unread_enabled(true);
-                    let mut live = crate::server::test_support::managed_control_session(scope, "listener-fold-window", "claude", None).await;
-                    let id = live.id().to_owned();
-                    let listener = start_managed_listener(scope, &live.state).await;
-                    let request = live.start_prompt("go").await;
-                    let locked = live.state.clone();
-                    let mirror = locked.instances.write().await;
-                    for index in 0..content_frames {
-                        live.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
-                            "sessionId":live.sid,"update":{"sessionUpdate":"agent_message_chunk",
-                                "content":{"type":"text","text":format!("out {index}")}}
-                        }})).await;
-                    }
-                    live.finish_prompt(&request, None).await;
-                    let frontier = live.state.acp_event_store.highest_seq(&id).unwrap();
-                    assert!(frontier > content_frames as u64);
-                    drop(mirror);
-                    let row = await_row(&live.state, &id, |row| row.unread,
-                        "queued genuine running-to-idle transition marks unread").await;
-                    assert_eq!(row.status, Status::Idle);
-                    let durable = crate::session::Storage::open_reference("test").unwrap().load().unwrap();
-                    assert!(durable.iter().find(|row| row.id == id).unwrap().unread);
-                    listener.abort();
-                    let _ = listener.await;
-                })).await;
-        }
+    async fn legacy_native_idle_work_is_visible_and_blocks_provider_switch() {
+        use crate::acp::protocol::{AcpEventScope, AcpPromptObservation, SwitchProviderRequest};
+        use crate::server::managed::with_managed;
+        use axum::{
+            extract::{Path, State},
+            response::IntoResponse,
+            Json,
+        };
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let mut live = test_support::managed_control_session_without_autonomous(
+                    scope, "legacy-idle",
+                )
+                .await;
+                let state = live.state.clone();
+                let id = live.id().to_owned();
+                let mut publications = state.acp_events_tx.subscribe();
+                let listener = start_managed_listener(scope, &state).await;
+                let emit_text = |text| {
+                    serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":live.sid,"update":{"sessionUpdate":"agent_message_chunk",
+                            "content":{"type":"text","text":text}}
+                    }})
+                };
+                let written = emit_text("written reply");
+                live.native.send(emit_text("monitor response")).await;
+                let idle_started = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::TurnStarted { .. })
+                })
+                .await;
+                assert_eq!(idle_started.scope, AcpEventScope::SessionCurrent);
+                assert_eq!(idle_started.prompt_observation, Some(AcpPromptObservation::NoWrittenPrompt));
+                let output = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::AgentMessageChunk { text, .. } if text == "monitor response")
+                })
+                .await;
+                assert_eq!(output.scope, AcpEventScope::HistoryOnly, "content remains transcript-only");
+                await_row(&state, &id, |row| row.status == Status::Running, "live agent-initiated work")
+                    .await;
+                let running = state.session_service.fold_control_state(&id).await.unwrap();
+                assert!(running.turn_active && !running.native_autonomous_active);
+
+                let response = crate::server::api::switch_acp_provider(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    Ok(Json(SwitchProviderRequest { provider: "vertex".into() })),
+                )
+                .await
+                .into_response();
+                assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "turn_active");
+                assert!(state.acp_supervisor.is_running(&id).await);
+
+                live.native.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":live.sid,"update":{"sessionUpdate":"usage_update",
+                        "used":10,"size":1000,"cost":{"amount":0,"currency":"USD"}}
+                }})).await;
+                let stopped = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::Stopped { reason, .. } if reason == "agent_idle")
+                })
+                .await;
+                assert_eq!(stopped.scope, AcpEventScope::SessionCurrent);
+                await_row(&state, &id, |row| row.status == Status::Idle, "idle accounting settles autonomous work")
+                    .await;
+                let mut idle = state.session_service.fold_control_state(&id).await.unwrap();
+                assert!(!idle.turn_active);
+                let mut retained = state.acp_event_store
+                    .replay_through(&id, idle_started.seq - 1, idle_started.seq)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                // Retirement or replay can keep the physical witness and
+                // transcript while stripping current authority.
+                retained.metadata.make_historical();
+                idle.apply_scoped_event(idle.last_seq + 1, &retained.event, &retained.metadata)
+                    .unwrap();
+                assert!(!idle.turn_active);
+                assert_eq!(idle.sidebar_status(), Status::Idle);
+
+                let prompt = live.start_prompt("go").await;
+                live.native.send(written).await;
+                let written_output = observed_frame(&mut publications, &id, |event| {
+                    matches!(event, Event::AgentMessageChunk { text, .. } if text == "written reply")
+                })
+                .await;
+                assert_eq!(written_output.scope, AcpEventScope::HistoryOnly);
+                assert!(matches!(
+                    written_output.prompt_observation,
+                    Some(AcpPromptObservation::Written { .. })
+                ));
+                live.finish_prompt(&prompt, None).await;
+                await_row(&state, &id, |row| row.status == Status::Idle, "written prompt ended")
+                    .await;
+                assert!(!state.session_service.fold_control_state(&id).await.unwrap().turn_active);
+                listener.abort();
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_daemon_startup_error_updates_the_sidebar_and_notifies() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("acp-startup-error", "/tmp/acp");
+        inst.runtime = crate::session::View::Structured;
+        inst.status = Status::Idle;
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let mut changes = state.status_tx.subscribe();
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+
+        state
+            .acp_supervisor
+            .publish_launch_error(&id, "scheduled wake failed".into(), None, true);
+
+        let change = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+            .await
+            .expect("startup failure notifies")
+            .expect("status listener remains connected");
+        assert_eq!(change.new, Status::Error);
+        assert_eq!(state.instances.read().await[0].status, Status::Error);
+        let control = state.session_service.fold_control_state(&id).await.unwrap();
+        assert!(!control.connection_ready);
+        assert!(!control.turn_active);
+        listener.abort();
     }
 
     /// Replay-only diagnostics cannot overwrite current runtime status.
@@ -3749,17 +4356,12 @@ mod tests {
     async fn acp_event_listener_ignores_a_historical_startup_error_outside_the_log() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("acp-unpersisted", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
         let id = inst.id.clone();
         let state = test_support::build_test_app_state(vec![inst]);
         let listener = tokio::spawn(acp_event_listener(state.clone()));
-        await_subscribed(&state).await;
-        let event = Arc::new(Event::AgentStartupError {
-            message: "retained startup diagnostic".into(),
-            native_subject: None,
-            cause: None,
-        });
+        let event = Arc::new(Event::auth_required("retained startup diagnostic"));
         let gate = assignment_listener_gate_for_test(&id, Some(8));
         for (seq, event) in [
             (7, event),
@@ -3790,8 +4392,73 @@ mod tests {
         gate.release.send(()).unwrap();
         gate.applied.await.unwrap();
         assert_eq!(state.acp_event_store.highest_seq(&id).unwrap(), 0);
+        let control = state.session_service.fold_control_state(&id).await.unwrap();
+        assert!(!control.sign_in_required);
         listener.abort();
         let _ = listener.await;
+    }
+
+    #[test]
+    fn qualified_sign_in_loss_survives_stop_and_waits_for_current_channel_ready() {
+        use crate::acp::state::{
+            AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource,
+            AcpConnectionUnavailability, AcpState, NativeEventSubject, NativeSubjectEvent,
+            StartupCause,
+        };
+
+        // This fixture represents events after the publisher has checked the owner.
+        // The managed channel recovery tests exercise that check with the real actor.
+        let current = replay_fixture_metadata();
+        let origin = current.native_origin.unwrap();
+        let unavailable = AcpConnectionUnavailability {
+            source: AcpConnectionSource::Native,
+            cause: AcpConnectionCause::StdoutEof,
+            phase: AcpConnectionPhase::Established,
+        };
+        let lost = Event::AgentStartupError {
+            message: "Authentication required".into(),
+            cause: Some(StartupCause::AuthRequired),
+            scheduled_wake: false,
+            native_subject: Some(NativeEventSubject {
+                context: origin.context,
+                owner: origin.owner,
+                kind: NativeSubjectEvent::ChannelUnavailable(unavailable),
+            }),
+        };
+        let stopped = crate::acp::state::test_support::stopped("user_stopped");
+        let ready = Event::AcpSessionAssigned {
+            acp_session_id: "same-conversation".into(),
+            connection_ready: true,
+            native_subject: Some(NativeEventSubject {
+                context: origin.context,
+                owner: origin.owner,
+                kind: NativeSubjectEvent::ChannelReady,
+            }),
+        };
+        let mut fold = AcpState::default();
+        fold.apply_scoped_event(
+            1,
+            &lost,
+            &EventMetadata {
+                availability_denial: true,
+                ..current.clone()
+            },
+        )
+        .unwrap();
+        fold.apply_scoped_event(2, &stopped, &EventMetadata::host(&stopped))
+            .unwrap();
+        fold.apply_scoped_event(3, &ready, &EventMetadata::history())
+            .unwrap();
+        assert_eq!(fold.sidebar_status(), Status::Error);
+        assert!(fold.sign_in_required);
+        assert_eq!(fold.connection_unavailable, Some(unavailable));
+        assert!(!fold.turn_active);
+
+        fold.apply_scoped_event(4, &ready, &current).unwrap();
+        assert_eq!(fold.sidebar_status(), Status::Idle);
+        assert!(!fold.sign_in_required);
+        assert!(fold.connection_unavailable.is_none());
+        assert!(!fold.turn_active);
     }
 
     /// #5671: a Retry's `Starting` ignores the retired worker's trailing frames and moves on the
@@ -3804,6 +4471,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
         let fresh_turn_end = Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         };
         // (new worker's first frame, the status it settles the row on)
         let cases = [
@@ -3812,27 +4480,28 @@ mod tests {
         ];
         for (fresh, want) in cases {
             let mut inst = Instance::new("acp-5671", "/tmp/acp");
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = Status::Error;
             let id = inst.id.clone();
             let state = test_support::build_test_app_state(vec![inst]);
             state.acp_supervisor.hydrate_seqs([(id.clone(), 5)]);
-            let guard = RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
+            let guard = RetryStartingGuard::begin(&state, &id, RetryOrigin::Error, NO_LAUNCH)
                 .await
                 .expect("an Error row starts");
             guard.disarm();
             let mut changes = state.status_tx.subscribe();
 
-            let listener = tokio::spawn(acp_event_listener(state.clone()));
-            await_subscribed(&state).await;
+            // Startup can publish before the listener task is first polled (#6718).
+            let listener = acp_event_listener(state.clone());
             let frame =
                 |seq, event, sidebar_status| retry_status_frame(&id, seq, event, sidebar_status);
             let retired = Event::Stopped {
                 reason: "user_stopped".into(),
+                initiator: None,
             };
             for frame in [
                 frame(5, retired, Some(Status::Stopped)),
-                frame(6, fresh, Some(want)),
+                frame(6, fresh, (want != Status::Error).then_some(want)),
             ] {
                 state
                     .acp_events_tx
@@ -3840,6 +4509,7 @@ mod tests {
                     .expect("listener is subscribed");
             }
 
+            let listener = tokio::spawn(listener);
             let change = tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
                 .await
                 .expect("the new worker's frame moves the row")
@@ -3877,65 +4547,11 @@ mod tests {
         )
     }
 
-    /// #5671: unrelated durable events do not advance the exact owned status evidence.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn recover_structured_unread_after_lag_holds_a_retry_starting() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        with_managed(|scope| {
-            Box::pin(async move {
-                let mut live =
-                    test_support::managed_control_session(scope, "retry-lag", "claude", None).await;
-                let state = live.state.clone();
-                let id = live.id().to_owned();
-                let request = live.start_prompt("before Retry").await;
-                live.finish_prompt(&request, None).await;
-                let before = state.session_service.fold_control_state(&id).await.unwrap();
-                state.instances.write().await[0].status = Status::Error;
-                RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
-                    .await
-                    .expect("an Error row starts")
-                    .disarm();
-                let recover = || {
-                    recover_structured_unread_after_lag(
-                        &state.instances,
-                        &state.session_service,
-                        &state.instance_locks,
-                        state.file_watch.clone(),
-                        &state.status_tx,
-                        &state.retry_starting,
-                    )
-                };
-                state.acp_supervisor.publish_conversation_summary(
-                    &id,
-                    "recap".into(),
-                    before.last_seq,
-                );
-                let after = state.session_service.fold_control_state(&id).await.unwrap();
-                assert!(after.last_seq > before.last_seq);
-                assert_eq!(
-                    after.sidebar_observation_seq,
-                    before.sidebar_observation_seq
-                );
-                recover().await;
-                assert_eq!(state.instances.read().await[0].status, Status::Starting);
-                assert!(state.retry_starting.lock().unwrap().contains_key(&id));
-
-                let request = live.start_prompt("after Retry").await;
-                live.finish_prompt(&request, None).await;
-                recover().await;
-                assert_eq!(state.instances.read().await[0].status, Status::Idle);
-                assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
-            })
-        })
-        .await;
-    }
-
     /// #5921: lag recovery re-arms Error push once for a fresh owned failure after rollback.
     #[tokio::test]
     #[serial_test::serial]
     async fn lag_recovery_reports_a_retry_failure_after_its_rollback() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 let mut live = test_support::managed_control_session(
@@ -3952,7 +4568,7 @@ mod tests {
                 state.instances.write().await[0].status = Status::Error;
                 let mut changes = state.status_tx.subscribe();
                 drop(
-                    RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
+                    RetryStartingGuard::begin(&state, &id, RetryOrigin::Error, NO_LAUNCH)
                         .await
                         .expect("an Error row starts"),
                 );
@@ -3965,6 +4581,7 @@ mod tests {
                         state.file_watch.clone(),
                         &state.status_tx,
                         &state.retry_starting,
+                        &state.boot_seeds,
                     )
                 };
                 recover().await;
@@ -3984,17 +4601,6 @@ mod tests {
         .await;
     }
 
-    async fn published_status(state: &Arc<AppState>, id: &str) -> Option<Status> {
-        let snapshot = state.runtime.publish(state).await.expect("publishes");
-        snapshot
-            .value
-            .contents
-            .sessions
-            .iter()
-            .find(|row| row.id == id)
-            .and_then(|row| Status::from_api_str(&row.status))
-    }
-
     /// Joins the Retry rollbacks this test released, with a deadline.
     async fn drained(state: &Arc<AppState>) {
         tokio::time::timeout(
@@ -4005,368 +4611,258 @@ mod tests {
         .expect("the released rollback finishes");
     }
 
-    /// #5921: a Retry's `Starting` and its rollback each wake the publisher, so the published
-    /// snapshot follows at once rather than on the next publish tick.
+    /// A resumed stop's Agent failing to start publishes its startup error. A refusal the
+    /// response answers, or a failure the supervisor already reported, publishes nothing and puts
+    /// back the `Idle` the resume saved, as a rollback.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_retry_publishes_starting_and_its_rollback() {
+    async fn only_a_resumed_stops_own_failure_is_published() {
+        use crate::acp::supervisor::SupervisorError;
         let temp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let mut inst = stopped_structured_instance();
-        inst.status = Status::Error;
-        let id = inst.id.clone();
-        let state = test_support::build_test_app_state(vec![inst]);
-        state.runtime.take_publish_request().await;
-
-        let guard = RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
-            .await
-            .expect("an Error row starts");
-        assert!(state.runtime.take_publish_request().await, "Starting");
-        assert_eq!(published_status(&state, &id).await, Some(Status::Starting));
-
-        drop(guard);
-        drained(&state).await;
-        assert!(state.runtime.take_publish_request().await, "the rollback");
-        assert_eq!(published_status(&state, &id).await, Some(Status::Error));
-    }
-
-    /// #5921: a Retry admitted while an earlier attempt's rollback is still to run owns the row.
-    /// The earlier rollback, whether its guard drops after the new attempt began or it was
-    /// already parked when it did, leaves the row `Starting` until the new launch settles.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_later_retry_owns_the_row() {
-        use crate::acp::Event;
-        use retry_test_gate::RevertGate;
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        // (the later attempt begins before the earlier guard drops, the new worker's frame
-        // settles it rather than its own failure)
-        for (begins_first, launched) in [(true, true), (true, false), (false, true), (false, false)]
-        {
-            let case = format!("begins_first={begins_first} launched={launched}");
+        for (case, error) in [
+            (
+                "spawn-failed",
+                SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn("boom".into())),
+            ),
+            (
+                "agent-exited",
+                SupervisorError::Acp(crate::acp::acp_client::AcpError::AgentExited),
+            ),
+            (
+                "invalid-agent-command",
+                SupervisorError::InvalidAgentCommand("bad".into()),
+            ),
+            ("cancelled", SupervisorError::SpawnCancelled("s".into())),
+            (
+                "already-running",
+                SupervisorError::AlreadyRunning("s".into()),
+            ),
+            (
+                "blocked-archived",
+                // A peer archived the row after the handler's check.
+                SupervisorError::Blocked(crate::session::StartBlocked::Archived),
+            ),
+            (
+                "unknown-agent",
+                SupervisorError::UnknownAgent("nope".into()),
+            ),
+            ("session-gone", SupervisorError::SessionGone("s".into())),
+            (
+                "capacity-full",
+                SupervisorError::CapacityFull {
+                    current: 1,
+                    limit: 1,
+                },
+            ),
+            // The supervisor already parked it: Stopped{rate_limited} follows from its frames.
+            (
+                "rate-limited",
+                SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(Box::new(
+                    crate::acp::state::RateLimitInfo {
+                        status: "limited".into(),
+                        resets_at: None,
+                        kind: "usage".into(),
+                    },
+                ))),
+            ),
+            // The supervisor already published its startup error, which settles the row.
+            (
+                "incompatible",
+                SupervisorError::Acp(crate::acp::acp_client::AcpError::IncompatibleAgent(
+                    Box::new(crate::acp::acp_client::IncompatibleAgentError {
+                        detail: crate::acp::state::StartupErrorDetail::InvalidProxyHello {
+                            reason: "no hello".into(),
+                        },
+                        message: "incompatible".into(),
+                    }),
+                )),
+            ),
+        ] {
             let mut inst = stopped_structured_instance();
-            inst.status = Status::Error;
+            inst.status = Status::Idle;
             let id = inst.id.clone();
             let state = test_support::build_test_app_state(vec![inst]);
-            state.acp_supervisor.hydrate_seqs([(id.clone(), 5)]);
             let mut changes = state.status_tx.subscribe();
-            let (gate, parked) = RevertGate::arm(&id);
-            let earlier = RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
+            let guard = RetryStartingGuard::begin(&state, &id, RetryOrigin::ResumedStop, NO_LAUNCH)
                 .await
-                .expect("an Error row starts");
-            let later = if begins_first {
-                let later = RetryStartingGuard::begin(&state, &id, NO_LAUNCH).await;
-                drop(earlier);
-                later
-            } else {
-                drop(earlier);
-                tokio::time::timeout(std::time::Duration::from_secs(10), parked)
-                    .await
-                    .expect("the earlier rollback parks")
-                    .expect("gate open");
-                RetryStartingGuard::begin(&state, &id, NO_LAUNCH).await
-            };
-            let later = later.unwrap_or_else(|| panic!("{case}: the later attempt owns the row"));
-            gate.release();
+                .expect("a resumed stop starts");
+            guard.fail("codex", &error);
             drained(&state).await;
-            assert_eq!(
+            let mut rolled_back = false;
+            while let Ok(change) = changes.try_recv() {
+                rolled_back |= change.new == Status::Idle && change.restores_prior;
+            }
+            let published = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|stored| {
+                    matches!(
+                        stored.event.as_ref(),
+                        crate::acp::Event::AgentStartupError { .. }
+                    )
+                })
+                .count();
+            let row = (
+                published,
                 state.instances.read().await[0].status,
-                Status::Starting,
-                "{case}"
+                rolled_back,
             );
-            assert_eq!(
-                published_status(&state, &id).await,
-                Some(Status::Starting),
-                "{case}"
+            let reported = matches!(
+                case,
+                "spawn-failed" | "agent-exited" | "invalid-agent-command"
             );
-            let started = changes.try_recv().map(|c| (c.old, c.new));
-            assert_eq!(
-                started.ok(),
-                Some((Status::Error, Status::Starting)),
-                "{case}"
-            );
-            assert!(changes.try_recv().is_err(), "{case}: no other change yet");
-
-            let settled = if launched {
-                later.disarm();
-                let listener = tokio::spawn(acp_event_listener(state.clone()));
-                await_subscribed(&state).await;
-                let turn_end = Event::Stopped {
-                    reason: "end_turn".into(),
-                };
-                state
-                    .acp_events_tx
-                    .send(retry_status_frame(&id, 6, turn_end, Some(Status::Idle)))
-                    .expect("listener is subscribed");
-                let change =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
-                        .await
-                        .expect("the new worker's frame moves the row")
-                        .expect("status channel open");
-                listener.abort();
-                let _ = listener.await;
-                (change.old, change.new)
+            let want = if reported {
+                (1, Status::Error, false)
             } else {
-                // Back to what the row was before either attempt.
-                drop(later);
-                drained(&state).await;
-                let change = changes.try_recv().expect("the rollback's change");
-                (change.old, change.new)
+                (0, Status::Idle, true)
             };
-            let want = if launched {
-                Status::Idle
-            } else {
-                Status::Error
-            };
-            assert_eq!(settled, (Status::Starting, want), "{case}");
-            assert_eq!(state.instances.read().await[0].status, want, "{case}");
-            assert!(changes.try_recv().is_err(), "{case}: one settling change");
-            // A failed launch leaves its rolled-back owner for the new worker's startup error.
-            let owners = state.retry_starting.lock().unwrap();
-            assert_eq!(
-                owners.get(&id).map(RetryAttempt::is_rolled_back),
-                (!launched).then_some(true),
-                "{case}"
-            );
+            assert_eq!(row, want, "{case}");
         }
     }
 
-    /// #5921: a Retry whose new worker fails to start pushes that failure exactly once, whether
-    /// its startup error or its rollback lands first, and even
-    /// when the startup error reaches the listener twice. Every cell runs before the one
-    /// assertion, so each shows on its own.
-    #[tokio::test]
+    /// A permanent purge that lands while a failed Retry's rollback is between
+    /// releasing the rows and storing its startup error leaves the purged topic empty, and a row
+    /// that later comes back under the same id still publishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
-    async fn a_retry_startup_error_notifies_whichever_order() {
-        use crate::acp::Event;
-        use retry_test_gate::RevertGate;
+    async fn a_rollback_resuming_after_a_purge_leaves_its_topic_deleted() {
+        use crate::acp::supervisor::SupervisorError;
+        use retry_test_gate::BlockingGate;
+        use std::time::{Duration, Instant};
         let temp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        // The status the fold projects for each frame, as a warm cache attaches it.
-        let frame = |id: &str, seq, event: Event| {
-            let projected = if matches!(event, Event::IncompatibleAgent { .. }) {
-                Status::Error
-            } else {
-                Status::Idle
-            };
-            retry_status_frame(id, seq, event, Some(projected))
+        let errors = |state: &Arc<AppState>, id: &str| -> usize {
+            state
+                .acp_event_store
+                .replay_from(id, 0)
+                .unwrap()
+                .into_iter()
+                .filter(|stored| {
+                    matches!(
+                        stored.event.as_ref(),
+                        crate::acp::Event::AgentStartupError { .. }
+                    )
+                })
+                .count()
         };
-        // A heal the listener applies in turn, so once its change arrives every earlier frame
-        // has been handled.
-        let heal = || Event::RateLimitAutoResumed {
-            resets_at: crate::time::Timestamp::now(),
-            manual: true,
+        let purge = |state: &Arc<AppState>, id: &str| {
+            let (state, id) = (state.clone(), id.to_string());
+            tokio::task::spawn_blocking(move || {
+                crate::server::api::sessions::forget_structured_topic(&state, &id, false)
+            })
         };
-        let mut mismatches = Vec::new();
-        // An incompatible agent publishes its own Error before the startup error.
-        let incompatible = || Event::IncompatibleAgent {
-            detail: crate::acp::state::StartupErrorDetail::MissingAgentInfo {
-                expected_package: "pkg".into(),
-                install_command: "install".into(),
-                auto_install: false,
-            },
-        };
-        for (rollback_first, prelude) in [(true, false), (false, false), (true, true)] {
-            let case = format!("rollback_first={rollback_first} prelude={prelude}");
+        async fn fail(state: &Arc<AppState>, id: &str) {
+            RetryStartingGuard::begin(state, id, RetryOrigin::ResumedStop, NO_LAUNCH)
+                .await
+                .expect("a resumed stop starts")
+                .fail(
+                    "codex",
+                    &SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn("boom".into())),
+                );
+        }
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        for case in [
+            "before-it-fetches-the-counter",
+            "after-it-allocates",
+            "behind-a-queued-error",
+            "the-id-comes-back",
+        ] {
             let mut inst = stopped_structured_instance();
-            inst.status = Status::Error;
+            inst.status = Status::Idle;
             let id = inst.id.clone();
             let state = test_support::build_test_app_state(vec![inst]);
             state.acp_supervisor.hydrate_seqs([(id.clone(), 5)]);
-            let mut changes = state.status_tx.subscribe();
-            let (gate, parked) = RevertGate::arm(&id);
-            let guard = RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
-                .await
-                .expect("the row starts");
-            drop(guard);
-            let send = |seq, event| {
-                state
-                    .acp_events_tx
-                    .send(frame(&id, seq, event))
-                    .expect("listener is subscribed");
-            };
-            let listener = if rollback_first {
-                gate.release();
-                drained(&state).await;
-                let listener = tokio::spawn(acp_event_listener(state.clone()));
-                await_subscribed(&state).await;
-                if prelude {
-                    send(6, incompatible());
-                } else {
-                    send(6, Event::startup_error("spawn failed"));
-                }
-                send(7, Event::startup_error("spawn failed"));
-                listener
-            } else {
-                tokio::time::timeout(std::time::Duration::from_secs(10), parked)
-                    .await
-                    .expect("the rollback parks")
-                    .expect("gate open");
-                let listener = tokio::spawn(acp_event_listener(state.clone()));
-                await_subscribed(&state).await;
-                send(6, Event::startup_error("spawn failed"));
-                await_row(
-                    &state,
-                    &id,
-                    |inst| inst.status == Status::Error,
-                    "the startup error lands first",
-                )
-                .await;
-                gate.release();
-                drained(&state).await;
-                send(7, Event::startup_error("spawn failed"));
-                listener
-            };
-            send(8, heal());
-            let mut seen = Vec::new();
-            loop {
-                let change =
-                    tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
-                        .await
-                        .expect("the heal's change arrives")
-                        .expect("status channel open");
-                if change.new == Status::Idle {
-                    break;
-                }
-                seen.push(change);
-            }
-            listener.abort();
-            let _ = listener.await;
-            let got = (
-                seen.last().map(|change| change.new),
-                crate::server::push::errors_pushed(seen.iter().cloned()),
-                state.retry_starting.lock().unwrap().contains_key(&id),
-            );
-            if got != (Some(Status::Error), 1, false) {
-                let steps: Vec<_> = seen
-                    .iter()
-                    .map(|c| (c.old, c.new, c.restores_prior))
-                    .collect();
-                mismatches.push(format!(
-                    "{case}: (last status, errored pushes, owner left) {got:?}, changes {steps:?}"
-                ));
-            }
-        }
-        assert!(mismatches.is_empty(), "{mismatches:#?}");
-    }
-
-    /// #5671: a guard dropped after its runtime is gone (Daemon shutdown) must not panic.
-    #[test]
-    fn retry_starting_guard_drops_quietly_outside_a_runtime() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (state, guard) = runtime.block_on(async {
-            let mut inst = stopped_structured_instance();
-            inst.status = Status::Error;
-            let id = inst.id.clone();
-            let state = test_support::build_test_app_state(vec![inst]);
-            let guard = RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
-                .await
-                .expect("starts");
-            (state, guard)
-        });
-        drop(runtime);
-        drop(guard);
-        assert_eq!(state.retry_starting.lock().unwrap().len(), 1);
-    }
-
-    /// A cold fold reuses actual Native provenance, including live resource custody.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn acp_event_listener_rebuilds_a_frame_published_to_a_cold_cache() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        for main_running in [false, true] {
-            with_managed(|scope| {
-                Box::pin(async move {
-                    crate::session::set_unread_enabled(true);
-                    let mut live = test_support::managed_control_session(
-                        scope,
-                        "listener-cold",
-                        "gemini",
-                        None,
-                    )
-                    .await;
-                    let state = live.state.clone();
-                    let id = live.id().to_owned();
-                    let mut publications = state.acp_events_tx.subscribe();
-                    let request = live.start_prompt("spawn and go").await;
-                    let path = start_projection_resource(&mut live, true).await;
-                    state.acp_control_cache.forget(&id);
-                    assert!(!state.acp_control_cache.is_hydrated(&id));
-                    if main_running {
-                        finish_projection_resource(&mut live, &path, true).await;
+            let remove_row = || async { state.instances.write().await.retain(|i| i.id != id) };
+            match case {
+                "before-it-fetches-the-counter" | "after-it-allocates" => {
+                    // `#fetch`: rows released, before the counter is looked up. `#queue`: the
+                    // claim passed and the seq is allocated, before the error is queued.
+                    let at = if case == "after-it-allocates" {
+                        "queue"
                     } else {
-                        live.finish_prompt(&request, None).await;
-                    }
-                    let frame = observed_frame(&mut publications, &id, |event| {
-                        if main_running {
-                            matches!(event, Event::BackgroundAgentCompleted { .. })
-                        } else {
-                            matches!(event, Event::Stopped { .. })
-                        }
+                        "fetch"
+                    };
+                    let (gate, entered) = BlockingGate::arm(&format!("{id}#{at}"));
+                    fail(&state, &id).await;
+                    tokio::time::timeout(Duration::from_secs(10), entered)
+                        .await
+                        .unwrap_or_else(|_| panic!("{case}: the rollback parks"))
+                        .expect("gate open");
+                    remove_row().await;
+                    purge(&state, &id)
+                        .await
+                        .expect("purge task")
+                        .expect("purged");
+                    gate.release();
+                    drained(&state).await;
+                    assert_eq!(
+                        errors(&state, &id),
+                        0,
+                        "{case}: the purged topic stays empty"
+                    );
+                }
+                "behind-a-queued-error" => {
+                    let (entered_tx, entered) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
+                    state.acp_supervisor.test_run_on_writer(move || {
+                        entered_tx.send(()).expect("test waits");
+                        let _ = held.recv_timeout(Duration::from_secs(30));
+                    });
+                    entered
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the writer is held");
+                    fail(&state, &id).await;
+                    // Queued: allocated, and the counter released after queueing.
+                    until("the error is queued", || {
+                        state.acp_supervisor.latest_seq(&id) == 6
+                            && !state.acp_supervisor.test_seq_counter_held(&id)
                     })
                     .await;
-                    assert!(
-                        frame.sidebar_status.is_none(),
-                        "the source really published to a cold cache"
-                    );
-                    state
-                        .instances
-                        .write()
-                        .await
-                        .iter_mut()
-                        .find(|row| row.id == id)
-                        .unwrap()
-                        .status = Status::Idle;
-                    let listener = start_managed_listener(scope, &state).await;
-                    state.acp_events_tx.send(frame).unwrap();
-                    let row = await_row(
-                        &state,
-                        &id,
-                        |row| row.status == Status::Running,
-                        "cold fold must preserve genuinely open work",
-                    )
+                    remove_row().await;
+                    let deletes = state.acp_supervisor.test_topic_deletes();
+                    let purging = purge(&state, &id);
+                    until("the purge deletes or queues its delete", || {
+                        purging.is_finished() || state.acp_supervisor.test_topic_deletes() > deletes
+                    })
                     .await;
-                    assert!(!row.unread);
-                    assert!(state.acp_control_cache.is_hydrated(&id));
+                    release.send(()).expect("the writer is held");
+                    purging.await.expect("purge task").expect("purged");
+                    drained(&state).await;
                     assert_eq!(
-                        state
-                            .session_service
-                            .fold_control_state(&id)
-                            .await
-                            .unwrap()
-                            .sidebar_status(),
-                        Status::Running
+                        errors(&state, &id),
+                        0,
+                        "{case}: the purged topic stays empty"
                     );
-                    listener.abort();
-                    let _ = listener.await;
-                })
-            })
-            .await;
-        }
-    }
-
-    #[test]
-    fn acp_session_assigned_preserves_dormancy_on_first_and_same_id() {
-        for previous in [None, Some("sid-1")] {
-            let mut inst = Instance::new("seed", "/tmp/seed");
-            inst.view = crate::session::View::Structured;
-            inst.acp_session_id = previous.map(str::to_owned);
-            let dormant = crate::time::Timestamp::now();
-            inst.idle_dormant_since = Some(dormant);
-            let persist = apply_acp_session_change(
-                &mut inst,
-                "seed",
-                Some(&AcpSessionChange::Assigned("sid-1".to_string())),
-                false,
-                false,
-            );
-            assert_eq!(inst.idle_dormant_since, Some(dormant));
-            assert_eq!(inst.acp_session_id.as_deref(), Some("sid-1"));
-            assert_eq!(persist.is_some(), previous.is_none());
+                }
+                "the-id-comes-back" => {
+                    remove_row().await;
+                    purge(&state, &id)
+                        .await
+                        .expect("purge task")
+                        .expect("purged");
+                    let mut back = stopped_structured_instance();
+                    back.id = id.clone();
+                    back.status = Status::Idle;
+                    state.instances.write().await.push(back);
+                    fail(&state, &id).await;
+                    drained(&state).await;
+                    assert_eq!(
+                        errors(&state, &id),
+                        1,
+                        "{case}: the returned row's error is stored"
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -4375,37 +4871,6 @@ mod tests {
     // new-assignment path. That path must consume the one-shot fork_pending seed
     // and persist, so a restart resumes the child via session/load rather than
     // re-forking the parent.
-    #[test]
-    fn assigning_forked_id_clears_fork_pending_and_persists() {
-        let mut inst = Instance::new("seed", "/tmp/seed");
-        inst.view = crate::session::View::Structured;
-        inst.acp_session_id = None;
-        inst.fork_pending = Some("parent-acp-id".into());
-        inst.import_pending = Some(true);
-
-        let profile = apply_acp_session_change(
-            &mut inst,
-            "sess-1",
-            Some(&AcpSessionChange::Assigned("forked-child-id".into())),
-            true,
-            true,
-        );
-
-        assert_eq!(inst.acp_session_id.as_deref(), Some("forked-child-id"));
-        assert_eq!(
-            inst.fork_pending, None,
-            "fork_pending cleared once the forked id is assigned"
-        );
-        assert_eq!(
-            inst.import_pending, None,
-            "import_pending consumed alongside fork_pending so a restart does not re-seed the transcript into the forked store"
-        );
-        assert!(
-            profile.is_some(),
-            "must persist so the forked id survives restart"
-        );
-    }
-
     // A different-id assignment that is NOT consuming a fork (fork_pending is
     // None) must leave import_pending alone: that marker belongs to the import
     // flow, which lands on the same-id path, and clearing it here would block a
@@ -4413,7 +4878,7 @@ mod tests {
     #[test]
     fn non_fork_assignment_preserves_import_pending() {
         let mut inst = Instance::new("seed", "/tmp/seed");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = None;
         inst.fork_pending = None;
         inst.import_pending = Some(true);
@@ -4435,25 +4900,6 @@ mod tests {
         assert!(
             profile.is_some(),
             "a new id assignment must persist regardless of markers"
-        );
-    }
-
-    #[test]
-    fn acp_session_assigned_same_id_no_marker_is_noop() {
-        let mut inst = Instance::new("seed", "/tmp/seed");
-        inst.acp_session_id = Some("sid-1".to_string());
-        inst.idle_dormant_since = None;
-        // Same id, nothing stale to clear: must stay a no-op (no rewrite).
-        let persist = apply_acp_session_change(
-            &mut inst,
-            "seed",
-            Some(&AcpSessionChange::Assigned("sid-1".to_string())),
-            false,
-            false,
-        );
-        assert!(
-            persist.is_none(),
-            "unchanged id with no stale marker is a no-op"
         );
     }
 
@@ -4480,7 +4926,7 @@ mod tests {
             (crate::session::ConversationProvenance::Asserted, true, true),
         ] {
             let mut inst = Instance::new("seed", "/tmp/seed");
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.acp_session_id = Some("old-id".into());
             inst.resume_binding = Some(binding(provenance));
             if pinned {
@@ -4501,7 +4947,7 @@ mod tests {
     #[test]
     fn identity_observation_cannot_mutate_terminal_conversation() {
         let mut inst = Instance::new("terminal", "/tmp/terminal");
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.resume_intent = crate::session::ResumeIntent::Use("native-id".into());
         let expected = inst.conversation_state();
 
@@ -4519,143 +4965,11 @@ mod tests {
         assert_eq!(inst.acp_session_id, None);
     }
 
-    #[test]
-    fn derive_acp_session_change_extracts_assigned_id() {
-        use crate::acp::Event;
-        let ev = Event::AcpSessionAssigned {
-            acp_session_id: "uuid-1234".into(),
-            connection_ready: false,
-            native_subject: None,
-        };
-        assert_eq!(
-            derive_acp_session_change(&ev),
-            Some(AcpSessionChange::Assigned("uuid-1234".into()))
-        );
-    }
-
-    #[test]
-    fn derive_acp_session_change_ignores_unrelated_events() {
-        use crate::acp::Event;
-        assert_eq!(
-            derive_acp_session_change(&Event::AgentMessageChunk {
-                text: "x".into(),
-                message_id: None
-            }),
-            None
-        );
-        assert_eq!(
-            derive_acp_session_change(&Event::Stopped {
-                reason: "prompt_complete".into()
-            }),
-            None
-        );
-        assert_eq!(derive_acp_session_change(&Event::ThinkingStarted), None);
-    }
-
-    #[test]
-    fn status_policy_classifies_the_events_that_move_the_sidebar() {
-        use crate::acp::approvals::{ApprovalDecision, Nonce};
-        use crate::acp::state::test_support::{chunk, prompt, stopped};
-        use crate::acp::state::BackgroundAgentStatus;
-        use crate::acp::Event;
-        use StatusPolicy::{Authoritative, Background, Heal};
-        let completed = Event::BackgroundAgentCompleted {
-            agent_id: "bg-1".into(),
-            status: BackgroundAgentStatus::Completed,
-            tools: Vec::new(),
-            result: None,
-            warning: None,
-            ended_at: crate::time::Timestamp::now(),
-        };
-        let progress = |status| Event::BackgroundAgentProgress {
-            agent_id: "bg-1".into(),
-            status,
-            tool_count: 0,
-            tools: Vec::new(),
-            last_tool: None,
-            last_text: None,
-            at: crate::time::Timestamp::now(),
-        };
-        let cases = [
-            (prompt("hi"), Some(Authoritative)),
-            (chunk("x"), Some(Authoritative)),
-            (Event::ThinkingStarted, Some(Authoritative)),
-            (stopped("prompt_complete"), Some(Authoritative)),
-            (stopped("prompt_failed"), Some(Authoritative)),
-            (
-                Event::PromptRuntimeError {
-                    message: "request failed".into(),
-                    evidence: None,
-                    native_subject: None,
-                },
-                Some(Authoritative),
-            ),
-            (Event::startup_error("boom"), Some(Authoritative)),
-            (
-                Event::ApprovalResolved {
-                    nonce: Nonce("x".into()),
-                    decision: ApprovalDecision::Allow,
-                },
-                Some(Authoritative),
-            ),
-            (completed, Some(Background)),
-            (
-                Event::BackgroundTaskFinished {
-                    task_id: "t".into(),
-                    ended_at: None,
-                },
-                Some(Background),
-            ),
-            (progress(BackgroundAgentStatus::Running), Some(Background)),
-            (progress(BackgroundAgentStatus::Completed), None),
-            (
-                Event::SubagentUpdated {
-                    subagent: crate::acp::state::SubagentRecord {
-                        session_id: "child".into(),
-                        parent_session_id: "root".into(),
-                        provenance: None,
-                        parent_tool_call_id: None,
-                        title: None,
-                        description: None,
-                        state: crate::acp::state::SubagentState::Idle,
-                        stop_reason: Some("end_turn".into()),
-                        error: None,
-                        cancel_capable: false,
-                        model: None,
-                        background: true,
-                        runs: 0,
-                    },
-                    at: crate::time::Timestamp::now(),
-                },
-                Some(Background),
-            ),
-            (
-                Event::AcpSessionAssigned {
-                    acp_session_id: "a".into(),
-                    connection_ready: false,
-                    native_subject: None,
-                },
-                None,
-            ),
-            (
-                Event::RateLimitAutoResumed {
-                    resets_at: crate::time::Timestamp::now(),
-                    manual: false,
-                },
-                Some(Heal),
-            ),
-            (Event::ThinkingEnded, None),
-        ];
-        for (event, want) in cases {
-            assert_eq!(status_policy(&event), want, "{event:?}");
-        }
-    }
-
     // --- #2248: a structured session must heal out of a stale Stopped ---
 
     fn stopped_structured_instance() -> Instance {
         let mut inst = Instance::new("s", "/tmp/s");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Stopped;
         inst
     }
@@ -4700,56 +5014,6 @@ mod tests {
         );
     }
 
-    /// A redundant intent that resolves to the row's current status is a no-op for `status`
-    /// itself, but must still release a stale pending mark rather than being silently skipped
-    /// by the same early return.
-    #[test]
-    fn a_noop_transition_still_clears_a_pending_plugin_revival() {
-        let mut inst = Instance::new("s", "/tmp/s");
-        inst.view = crate::session::View::Structured;
-        inst.status = Status::Running;
-        inst.plugin_revival_pending = true;
-
-        apply(&mut inst, StatusPolicy::Authoritative, Status::Running);
-
-        assert_eq!(inst.status, Status::Running);
-        assert!(
-            !inst.plugin_revival_pending,
-            "a no-op transition to an already-counted status must still release a stale mark"
-        );
-    }
-
-    #[test]
-    fn relayed_intent_stamp_wipes_concurrent_archive() {
-        // Full #3465 residual chain on structured rows.
-        let user_touch = crate::time::Timestamp::now() - crate::time::Duration::seconds(60);
-
-        let mut daemon_row = stopped_structured_instance();
-        daemon_row.status = Status::Idle;
-        daemon_row.last_accessed_at = Some(user_touch);
-        apply(
-            &mut daemon_row,
-            StatusPolicy::Authoritative,
-            Status::Running,
-        );
-
-        let mut disk = stopped_structured_instance();
-        disk.status = Status::Idle;
-        disk.last_accessed_at = Some(user_touch);
-        let pre = disk.clone();
-
-        disk.merge_from_tui(&daemon_row);
-
-        let mut post = pre.clone();
-        post.archive();
-        disk.merge_user_action_diff(&pre, &post);
-
-        assert!(
-            disk.archived_at.is_some(),
-            "relayed intent stamp must not wipe a concurrent archive (#3465)"
-        );
-    }
-
     /// Which policies may move which statuses. Background sub-agent events
     /// (`Background`) must not speak for the main turn's Waiting, Error, or
     /// Stopped (#4001); trailing events never wake a Stopped or trashed row;
@@ -4757,8 +5021,9 @@ mod tests {
     #[test]
     fn apply_status_intent_matrix() {
         use Status::{Creating, Deleting, Error, Idle, Running, Starting, Stopped, Waiting};
-        use StatusPolicy::{Authoritative, Background, Heal, Launch};
+        use StatusPolicy::{Authoritative, Background, Heal, Launch, ResumedLaunch};
         let user_touch = crate::time::Timestamp::now() - crate::time::Duration::seconds(60);
+        let idled = user_touch + crate::time::Duration::seconds(10);
         // (from, trashed, policy, target, want)
         let cases = [
             (Stopped, false, Heal, Idle, Idle),
@@ -4769,6 +5034,9 @@ mod tests {
             (Stopped, false, Launch, Starting, Stopped),
             (Idle, false, Launch, Starting, Idle),
             (Running, false, Launch, Starting, Running),
+            (Idle, false, ResumedLaunch, Starting, Starting),
+            (Error, false, ResumedLaunch, Starting, Error),
+            (Stopped, false, ResumedLaunch, Starting, Stopped),
             (Waiting, false, Launch, Starting, Waiting),
             (Error, true, Launch, Starting, Error),
             (Starting, false, Authoritative, Error, Error),
@@ -4796,6 +5064,9 @@ mod tests {
             let mut inst = stopped_structured_instance();
             inst.status = from;
             inst.last_accessed_at = Some(user_touch);
+            if from == Idle {
+                inst.idle_entered_at = Some(idled);
+            }
             if trashed {
                 inst.trash();
             }
@@ -4804,15 +5075,48 @@ mod tests {
             assert_eq!(inst.last_accessed_at, Some(user_touch), "{case}");
             if want != from {
                 assert_eq!(inst.idle_entered_at.is_some(), want == Idle, "{case}");
+                if from == Idle {
+                    assert_eq!(inst.last_idle_at, Some(idled), "{case}");
+                } else {
+                    assert_eq!(inst.last_idle_at.is_some(), want == Idle, "{case}");
+                }
             }
         }
+    }
+
+    /// An unreadable log gives no verdict, never the empty fold's `Idle`.
+    #[tokio::test]
+    async fn an_unreadable_log_projects_no_sidebar_status() {
+        let inst = stopped_structured_instance();
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let store = &state.acp_event_store;
+        let stopped = crate::acp::Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+        };
+        let metadata = EventMetadata::host(&stopped);
+        store.record(&id, 1, &stopped, &metadata).expect("record");
+        store.record(&id, 2, &stopped, &metadata).expect("record");
+        let service = &state.session_service;
+
+        store.test_set_unavailable(true);
+        assert_eq!(service.sidebar_status_at(&id, 2).await, None);
+        store.test_set_unavailable(false);
+
+        assert!(service.sidebar_status_at(&id, 2).await.is_some());
+        assert!(service.sidebar_status_at(&id, 1).await.is_some());
+        store.record(&id, 3, &stopped, &metadata).expect("record");
+        store.test_fail_through_reads();
+        assert_eq!(service.sidebar_status_at(&id, 3).await, None);
+        assert_eq!(service.sidebar_status_at(&id, 1).await, None);
     }
 
     /// Daemon restart uses the original request's real admission and terminal.
     #[tokio::test]
     #[serial_test::serial]
     async fn seed_acp_statuses_follows_the_folded_status() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         for running in [false, true] {
             with_managed(|scope| {
                 Box::pin(async move {
@@ -4833,7 +5137,7 @@ mod tests {
                         .find(|row| row.id == id)
                         .unwrap()
                         .status = Status::Stopped;
-                    seed_acp_statuses(live.state.clone()).await;
+                    seed_acp_statuses(live.state.clone()).await.await.unwrap();
                     assert_eq!(
                         live.state
                             .instances
@@ -4856,93 +5160,199 @@ mod tests {
         let mut fresh = stopped_structured_instance();
         fresh.status = Status::Starting;
         let state = test_support::build_test_app_state(vec![fresh]);
-        seed_acp_statuses(state.clone()).await;
+        seed_acp_statuses(state.clone()).await.await.unwrap();
         assert_eq!(state.instances.read().await[0].status, Status::Starting);
     }
 
+    /// Boot reads no event rows for quiet sessions whose checkpoint is current,
+    /// however long their logs, and leaves their folds cold.
+    #[tokio::test]
+    async fn boot_seeds_from_current_checkpoints_without_reading_the_log() {
+        use crate::acp::state::Event;
+        let mut rows_read = Vec::new();
+        let admission = replay_fixture_metadata();
+        let history = EventMetadata::history();
+        for events_per_session in [10u64, 100] {
+            let instances = (0..3).map(|_| stopped_structured_instance()).collect();
+            let state = test_support::build_test_app_state(instances);
+            let store = &state.acp_event_store;
+            for inst in state.instances.read().await.iter() {
+                let mut fold = crate::acp::state::AcpState::default();
+                for seq in 1..=events_per_session {
+                    let (event, metadata) = if seq == 1 {
+                        (Event::ThinkingStarted, &admission)
+                    } else {
+                        (Event::ThinkingEnded, &history)
+                    };
+                    store.record(&inst.id, seq, &event, metadata).unwrap();
+                    fold.apply_scoped_event(seq, &event, metadata).unwrap();
+                }
+                let json = fold.to_checkpoint().unwrap();
+                let status = fold.sidebar_status();
+                assert_eq!(status, Status::Running);
+                assert_eq!(
+                    store.write_checkpoint(&inst.id, events_per_session, status, &json),
+                    crate::acp::event_store::CheckpointWrite::Written
+                );
+            }
+            let before = store.rows_read();
+            seed_acp_statuses(state.clone()).await.await.unwrap();
+            rows_read.push(store.rows_read() - before);
+            for inst in state.instances.read().await.iter() {
+                assert_eq!(
+                    inst.status,
+                    Status::Stopped,
+                    "a checkpoint is not live native authority"
+                );
+                assert!(!state.acp_control_cache.is_hydrated(&inst.id));
+            }
+        }
+        assert_eq!(rows_read, [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_seed_leaves_a_row_that_moved_since_boot_or_a_retry_owns() {
+        type Move = fn(&mut Instance);
+        let idle: Move = |i| i.status = Status::Idle;
+        // A user start then stop with no frame between: back to its boot status.
+        let restarted: Move = |i| {
+            let generation = i.lifecycle_generation;
+            i.resume_structured_after_retirement(generation).unwrap();
+            crate::server::api::sessions::reserve_structured_user_stop(i).unwrap();
+        };
+        // (how the row moved after boot, a Retry owns it, want)
+        for (moved_to, retrying, want) in [
+            (None, false, Status::Stopped),
+            (Some(("idle", idle)), false, Status::Idle),
+            (Some(("restarted", restarted)), false, Status::Stopped),
+            (None, true, Status::Stopped),
+        ] {
+            let (state, id) = deferred_seed_fixture(Status::Stopped);
+            let task = seed_acp_statuses(state.clone()).await;
+            if let Some((_, move_row)) = moved_to {
+                move_row(&mut state.instances.write().await[0]);
+            }
+            let moved_to = moved_to.map(|(name, _)| name);
+            if retrying {
+                state
+                    .retry_starting
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), RetryAttempt::rolled_back_for_test());
+            }
+            let before = state.acp_event_store.rows_read();
+            task.await.unwrap();
+            assert_eq!(
+                state.instances.read().await[0].status,
+                want,
+                "{moved_to:?} {retrying}"
+            );
+            let skipped = moved_to.is_some() || retrying;
+            assert_eq!(
+                state.acp_event_store.rows_read() - before,
+                u64::from(!skipped),
+                "a skipped seed folds nothing: {moved_to:?} {retrying}"
+            );
+        }
+    }
+
+    /// A structured row with `status` at boot whose log holds one prompt.
+    fn deferred_seed_fixture(status: Status) -> (Arc<AppState>, String) {
+        let mut inst = stopped_structured_instance();
+        inst.source_profile = "acp-deferred-seed".to_string();
+        inst.status = status;
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let go = crate::acp::state::test_support::prompt("go");
+        state
+            .acp_event_store
+            .record(&id, 1, &go, &EventMetadata::host(&go))
+            .unwrap();
+        (state, id)
+    }
+
+    #[tokio::test]
+    async fn a_boot_head_projection_replays_the_log_only_while_the_seed_is_pending() {
+        let go = crate::acp::state::test_support::prompt("go");
+        for seed_pending in [true, false] {
+            let (state, id) = deferred_seed_fixture(Status::Stopped);
+            state
+                .acp_event_store
+                .record(&id, 2, &go, &EventMetadata::host(&go))
+                .unwrap();
+            state.session_service.fold_control_state(&id).await.unwrap();
+            if seed_pending {
+                let row = BootRow::of(&state.instances.read().await[0]);
+                lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed { row, head: 1 });
+                state.acp_control_cache.mark(&id, 1);
+            }
+            assert_eq!(state.acp_control_cache.marked_status(&id), None);
+            let before = state.acp_event_store.rows_read();
+            let evidence = boot_head_evidence(&state, &id, 1).await;
+            let read = state.acp_event_store.rows_read() - before;
+            assert_eq!(
+                (evidence.is_some(), read > 0),
+                (false, seed_pending),
+                "seed_pending {seed_pending}, rows read {read}"
+            );
+        }
+    }
+
+    /// A deferred seed published after the first snapshot runs no status hook,
+    /// and a live move afterwards still runs one, even back to the boot status.
     #[tokio::test]
     #[serial_test::serial]
-    async fn seeded_task_activity_preserves_an_open_main_turn() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
-        for main_running in [false, true] {
-            with_managed(|scope| {
+    async fn a_deferred_seed_runs_no_status_hook() {
+        use crate::status_hooks::{take_recorded_launches, StatusHookConfig};
+        for reverted_first in [false, true] {
+            crate::server::managed::with_managed(|scope| {
                 Box::pin(async move {
-                    let mut live =
-                        test_support::managed_control_session(scope, "seed-task", "claude", None)
-                            .await;
+                    let mut live = test_support::managed_control_session(
+                        scope,
+                        "boot-seed-hook",
+                        "claude",
+                        None,
+                    )
+                    .await;
+                    let state = live.state.clone();
                     let id = live.id().to_owned();
-                    let request = live.start_prompt("go").await;
-                    let path = start_projection_resource(&mut live, false).await;
-                    if !main_running {
-                        live.finish_prompt(&request, None).await;
+                    let _request = live.start_prompt("go").await;
+                    let head = state.acp_event_store.highest_seq(&id).unwrap();
+                    state.instances.write().await[0].status = Status::Idle;
+                    let row = BootRow::of(&state.instances.read().await[0]);
+                    lock_boot_seeds(&state.boot_seeds).insert(id.clone(), BootSeed { row, head });
+                    take_recorded_launches();
+                    state.canonical_metadata.write().await.status_hooks.insert(
+                        "test".into(),
+                        StatusHookConfig {
+                            enabled: true,
+                            on_change: Some("notify".into()),
+                            ..Default::default()
+                        },
+                    );
+                    state.runtime.publish(&state).await.unwrap();
+                    seed_boot_status(&state, &id).await;
+                    assert_eq!(state.instances.read().await[0].status, Status::Running);
+                    if reverted_first {
+                        state.instances.write().await[0].status = Status::Idle;
+                        state.runtime.publish(&state).await.unwrap();
+                        state.instances.write().await[0].status = Status::Running;
+                    } else {
+                        state.runtime.publish(&state).await.unwrap();
+                        state.instances.write().await[0].status = Status::Idle;
                     }
-                    for task_running in [true, false] {
-                        if !task_running {
-                            finish_projection_resource(&mut live, &path, false).await;
-                        }
-                        let expected = if main_running || task_running {
-                            Status::Running
-                        } else {
-                            Status::Idle
-                        };
-                        let baseline = if expected == Status::Running {
-                            Status::Stopped
-                        } else {
-                            Status::Running
-                        };
-                        let _pause = live.client.pause_drain().await;
-                        live.state
-                            .instances
-                            .write()
-                            .await
-                            .iter_mut()
-                            .find(|row| row.id == id)
-                            .unwrap()
-                            .status = baseline;
-                        // The live task tailer still takes the observation fences for file I/O.
-                        // Startup seeding deliberately leaves the row alone on contention.
-                        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                            loop {
-                                live.state.acp_control_cache.forget(&id);
-                                seed_acp_statuses(live.state.clone()).await;
-                                let actual = live.state
-                                    .instances
-                                    .read()
-                                    .await
-                                    .iter()
-                                    .find(|row| row.id == id)
-                                    .unwrap()
-                                    .status;
-                                if actual == expected {
-                                    break;
-                                }
-                                assert_eq!(actual, baseline);
-                                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                            }
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!(
-                                "seed did not reach {expected:?}: main={main_running}, task={task_running}"
-                            )
-                        });
-                        let folded = live
-                            .state
-                            .session_service
-                            .fold_control_state(&id)
-                            .await
-                            .unwrap();
-                        assert_eq!(folded.turn_active, main_running);
-                        let task = folded
-                            .background_tasks
-                            .iter()
-                            .find(|task| task.task_id == "projection-task");
-                        assert_eq!(task.is_some(), task_running);
-                        if let Some(task) = task {
-                            assert!(task.resource_ref.is_some());
-                        }
-                        assert_eq!(folded.sidebar_status(), expected);
-                    }
+                    state.runtime.publish(&state).await.unwrap();
+                    state.runtime.work.drain().await;
+                    let launches: Vec<_> = take_recorded_launches()
+                        .into_iter()
+                        .map(|l| (l.context.old_status, l.context.new_status))
+                        .collect();
+                    let live = if reverted_first {
+                        (Status::Idle, Status::Running)
+                    } else {
+                        (Status::Running, Status::Idle)
+                    };
+                    assert_eq!(launches, [live], "reverted_first={reverted_first}");
                 })
             })
             .await;
@@ -4953,7 +5363,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn acp_event_listener_attests_the_observed_store_on_a_reused_acp_session() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         with_managed(|scope| {
             Box::pin(async move {
                 let live =
@@ -5038,7 +5448,7 @@ mod tests {
         use crate::acp::establishment::{
             EstablishmentExpected, EstablishmentRecovery, EstablishmentRecoveryAction,
         };
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         use crate::session::{ConversationProvenance, ResumeIntent};
         for case in [
             "use_other",
@@ -5245,7 +5655,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn real_attach_commits_pending_fork_and_same_sid_import_without_reseeding_history() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         for fork in [false, true] {
             with_managed(|scope| Box::pin(async move {
                 let project = scope.tempdir();
@@ -5361,7 +5771,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn stale_sidebar_observation_cannot_replace_a_later_native_failure() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
 
         with_managed(|scope| {
             Box::pin(async move {
@@ -5415,7 +5825,7 @@ mod tests {
                 let mut rows = state.instances.write().await;
                 let row = rows.iter_mut().find(|row| row.id == id).unwrap();
                 let applied = observation.try_apply(&id, row, |row, _, captured| {
-                    apply_status_seed(row, captured.status, &state.status_tx);
+                    let _ = apply_status_seed(row, captured.status, &state.status_tx);
                     Ok(())
                 });
                 assert_eq!(
@@ -5440,7 +5850,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn owned_channel_ready_heals_only_the_current_identity_fenced_connection_error() {
-        use crate::acp::supervisor::test_support::managed::with_managed;
+        use crate::server::managed::with_managed;
         const TEST_NAME: &str = "server::acp_events::tests::owned_channel_ready_heals_only_the_current_identity_fenced_connection_error";
         for condition in [
             "ready",
@@ -5577,7 +5987,7 @@ mod tests {
                         Status::Error,
                         "the actual Control loss denies current input"
                     );
-                    seed_acp_statuses(live.state.clone()).await;
+                    seed_acp_statuses(live.state.clone()).await.await.unwrap();
                     let failed = await_row(
                         &live.state,
                         &id,
@@ -5608,10 +6018,15 @@ mod tests {
                                 row.merge_runtime_from_reload(&failed);
                             }
                             if condition == "retry_ready" {
-                                RetryStartingGuard::begin(&state, &id, NO_LAUNCH)
-                                    .await
-                                    .expect("the connection Error starts")
-                                    .disarm();
+                                RetryStartingGuard::begin(
+                                    &state,
+                                    &id,
+                                    RetryOrigin::Error,
+                                    NO_LAUNCH,
+                                )
+                                .await
+                                .expect("the connection Error starts")
+                                .disarm();
                             }
                             let project = state
                                 .instances
@@ -5726,7 +6141,7 @@ mod tests {
                         .unwrap();
                     // The delayed assignment is history, not fresh readiness authority.
                     // Refresh through the actual current actor at this receive frontier.
-                    seed_acp_statuses(state.clone()).await;
+                    seed_acp_statuses(state.clone()).await.await.unwrap();
                     let row = state
                         .instances
                         .read()
@@ -5792,56 +6207,42 @@ mod tests {
             .await;
         }
     }
+    type ManagedListenerHandoff =
+        tokio::sync::oneshot::Sender<(Arc<AppState>, tokio::sync::oneshot::Sender<()>)>;
+
     fn prepare_managed_listener(
-        scope: &mut crate::acp::supervisor::test_support::managed::ManagedScope,
-    ) -> (
-        crate::acp::supervisor::test_support::managed::ManagedTask,
-        tokio::sync::oneshot::Sender<Arc<AppState>>,
-    ) {
-        let (handoff, state) = tokio::sync::oneshot::channel();
+        scope: &mut crate::server::managed::ManagedScope,
+    ) -> (crate::server::managed::ManagedTask, ManagedListenerHandoff) {
+        let (handoff, state) =
+            tokio::sync::oneshot::channel::<(Arc<AppState>, tokio::sync::oneshot::Sender<()>)>();
         let listener = scope.spawn_helper(async move {
-            if let Ok(state) = state.await {
-                acp_event_listener(state).await;
+            if let Ok((state, subscribed)) = state.await {
+                let listener = acp_event_listener(state);
+                let _ = subscribed.send(());
+                listener.await;
             }
         });
         (listener, handoff)
     }
 
-    async fn activate_managed_listener(
-        handoff: tokio::sync::oneshot::Sender<Arc<AppState>>,
-        state: &Arc<AppState>,
-    ) {
-        let before = state.acp_events_tx.receiver_count();
+    async fn activate_managed_listener(handoff: ManagedListenerHandoff, state: &Arc<AppState>) {
+        let (subscribed, ready) = tokio::sync::oneshot::channel();
         handoff
-            .send(state.clone())
+            .send((state.clone(), subscribed))
             .unwrap_or_else(|_| panic!("managed listener awaits its actual AppState"));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while state.acp_events_tx.receiver_count() <= before {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the new listener subscribes, not an existing managed observer");
+        tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            .await
+            .expect("the new listener subscribes")
+            .expect("managed listener acknowledges subscription");
     }
 
     async fn start_managed_listener(
-        scope: &mut crate::acp::supervisor::test_support::managed::ManagedScope,
+        scope: &mut crate::server::managed::ManagedScope,
         state: &Arc<AppState>,
-    ) -> crate::acp::supervisor::test_support::managed::ManagedTask {
+    ) -> crate::server::managed::ManagedTask {
         let (listener, handoff) = prepare_managed_listener(scope);
         activate_managed_listener(handoff, state).await;
         listener
-    }
-    /// A broadcast only reaches receivers that subscribed before the send, and a spawned
-    /// listener subscribes as its first act.
-    async fn await_subscribed(state: &AppState) {
-        for _ in 0..500 {
-            if state.acp_events_tx.receiver_count() > 0 {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        panic!("listener never subscribed");
     }
 
     /// Poll the session row until `want` holds, bounded so a failure reports the reason.
@@ -5886,6 +6287,7 @@ mod tests {
                         started_at: crate::time::Timestamp::now(),
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: Vec::new(),
                     },
                     destructive: false,
@@ -5912,7 +6314,7 @@ mod tests {
     /// prompt text or credentials; the warning must name the outcome only.
     #[test]
     fn smart_rename_failure_log_never_carries_child_output() {
-        use crate::session::smart_rename::SmartRenameError;
+        use crate::server::smart_rename::SmartRenameError;
         let cases = [
             (
                 Err(SmartRenameError::Failed(
@@ -5934,5 +6336,173 @@ mod tests {
         }
         let out = test_support::capture_log(|| log_smart_rename_outcome("sess1", &Ok(())));
         assert!(out.is_empty(), "{out}");
+    }
+
+    fn approval_requested(nonce: &str) -> crate::acp::state::Event {
+        crate::acp::state::Event::ApprovalRequested {
+            approval: crate::acp::approvals::Approval {
+                nonce: crate::acp::approvals::Nonce(nonce.into()),
+                tool_call: crate::acp::state::ToolCall {
+                    prompt: None,
+                    id: format!("call-{nonce}"),
+                    name: "Bash".into(),
+                    kind: "execute".into(),
+                    args_preview: String::new(),
+                    started_at: crate::time::Timestamp::now(),
+                    parent_tool_call_id: None,
+                    memory_recall: None,
+                    tool_presentation: None,
+                    diffs: Vec::new(),
+                },
+                destructive: false,
+                options: Vec::new(),
+                choice: false,
+                plan: None,
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    fn approval_resolved(nonce: &str) -> crate::acp::state::Event {
+        crate::acp::state::Event::ApprovalResolved {
+            nonce: crate::acp::approvals::Nonce(nonce.into()),
+            decision: crate::acp::approvals::ApprovalDecision::Allow,
+        }
+    }
+
+    /// Record an event as the sink does: the store first, then the live fold.
+    fn record_and_fold(state: &AppState, id: &str, seq: u64, event: &crate::acp::state::Event) {
+        let metadata = EventMetadata::history();
+        state
+            .acp_event_store
+            .record(id, seq, event, &metadata)
+            .expect("record");
+        state
+            .acp_control_cache
+            .apply_if_cached(id, seq, event, &metadata);
+    }
+
+    /// Poll the cold cache until the helper's initial fold lands. The predicate,
+    /// not a fixed sleep, decides when the request is captured, and the deadline
+    /// bounds a failed capture.
+    async fn await_hydrated(state: &AppState, id: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !state.acp_control_cache.is_hydrated(id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the response window never hydrated the fold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A session a delayed push can still reach: listed, not trashed, worker running.
+    async fn live_window_session(state: &AppState, title: &str) -> String {
+        let mut row = Instance::new(title, "/tmp/aoe-response-window");
+        row.runtime = crate::session::View::Structured;
+        let id = row.id.clone();
+        state.instances.write().await.push(row);
+        let lease = state.acp_supervisor.test_hold_starting(&id);
+        state.acp_supervisor.test_finish_starting(&lease);
+        assert_eq!(
+            state.acp_supervisor.worker_state(&id).await,
+            crate::daemon::AcpWorkerState::Running,
+            "the fixture's worker must be running"
+        );
+        id
+    }
+
+    /// The window must judge the request it was scheduled for, and it must re-read
+    /// the fold after the wait: A answered during the wait is suppressed while B,
+    /// still pending, still delivers.
+    #[tokio::test]
+    async fn response_window_rechecks_an_approval_answered_during_the_wait() {
+        use crate::acp::approvals::Nonce;
+
+        let state = test_support::build_test_app_state(vec![]);
+        let id = live_window_session(&state, "window approval").await;
+        state
+            .acp_event_store
+            .record(&id, 1, &approval_requested("a"), &replay_fixture_metadata())
+            .expect("record");
+        state
+            .acp_event_store
+            .record(&id, 2, &approval_requested("b"), &replay_fixture_metadata())
+            .expect("record");
+        assert!(!state.acp_control_cache.is_hydrated(&id));
+
+        let a = Nonce("a".into());
+        let state_for_task = state.clone();
+        let id_for_task = id.clone();
+        let waiting = tokio::spawn(async move {
+            response_window_allows(
+                &state_for_task,
+                &id_for_task,
+                Duration::from_secs(1),
+                PendingRequest::Approval(&a),
+            )
+            .await
+        });
+        await_hydrated(&state, &id).await;
+        record_and_fold(&state, &id, 3, &approval_resolved("a"));
+        assert!(
+            !waiting.await.expect("task"),
+            "an answer during the window must suppress the push"
+        );
+
+        let b = Nonce("b".into());
+        let pending = response_window_allows(
+            &state,
+            &id,
+            Duration::from_millis(20),
+            PendingRequest::Approval(&b),
+        )
+        .await;
+        assert!(pending, "still-pending approval was suppressed");
+
+        let answered = Nonce("answered".into());
+        let immediate = response_window_allows(
+            &state,
+            &id,
+            Duration::ZERO,
+            PendingRequest::Approval(&answered),
+        )
+        .await;
+        assert!(immediate, "0 must deliver without waiting or checking");
+    }
+
+    /// A failed log read must not read as an answered request: the push is kept
+    /// instead of silently dropped, and the empty fold is not cached.
+    #[tokio::test]
+    async fn an_unreadable_fold_after_the_window_still_delivers() {
+        use crate::acp::approvals::Nonce;
+
+        let state = test_support::build_test_app_state(vec![]);
+        let id = live_window_session(&state, "window unreadable").await;
+        state
+            .acp_event_store
+            .record(&id, 1, &approval_requested("a"), &replay_fixture_metadata())
+            .expect("record");
+        assert!(!state.acp_control_cache.is_hydrated(&id));
+
+        let a = Nonce("a".into());
+        state.acp_event_store.test_set_unavailable(true);
+        let delivers = response_window_allows(
+            &state,
+            &id,
+            Duration::from_millis(20),
+            PendingRequest::Approval(&a),
+        )
+        .await;
+        state.acp_event_store.test_set_unavailable(false);
+        assert!(
+            delivers,
+            "an unreadable log must not suppress the unanswered approval"
+        );
+        assert!(
+            !state.acp_control_cache.is_hydrated(&id),
+            "a failed fold must not be cached as an empty log"
+        );
     }
 }

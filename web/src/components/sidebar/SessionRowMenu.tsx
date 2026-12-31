@@ -1,4 +1,4 @@
-import { Fragment, useId, useState } from "react";
+import { Fragment, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   Archive,
   ArrowLeftRight,
@@ -7,16 +7,20 @@ import {
   CircleDot,
   CircleStop,
   Container,
+  ExternalLink,
+  EyeClosed,
   EyeOff,
   FolderPen,
   FolderPlus,
   Focus,
   Folders,
+  ShieldCheck,
   GitFork,
   Moon,
   Pencil,
   Pin,
   Play,
+  Plug,
   Plus,
   ScrollText,
   SquareTerminal,
@@ -26,7 +30,12 @@ import {
 } from "lucide-react";
 import type { SessionResponse } from "../../lib/types";
 import { triageMenuShape, triageStateOf } from "../../lib/sidebarSort";
+import { MENU_ITEM } from "../../lib/surfaces";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
+import { usePluginUiEntries } from "../../lib/pluginUiContext";
+import { recordLinkLabel, sessionRecordLinks } from "../../lib/pluginUi";
+import type { Surface } from "../../lib/sessionSurface";
+import { pluginLinkProps } from "../plugin/slotPayload";
 import { MenuChoiceRow, MenuHeading, MenuItem, MenuSeparator } from "../ContextMenu";
 import { SNOOZE_PRESETS } from "./format";
 import type { NotifyPreset, RowModel } from "./rowModel";
@@ -75,7 +84,7 @@ export function BulkTriageMenuItems({
                 type="button"
                 data-testid="sidebar-context-menu-bulk-snooze"
                 onClick={act(() => api.snooze(buckets.snoozable, preset.minutes))}
-                className="rounded-lg px-1 py-1.5 max-md:py-2.5 text-[12px] max-md:text-[13px] text-text-secondary hover:bg-surface-700/60 hover:text-text-primary cursor-pointer transition-colors"
+                className="rounded-lg px-1 py-1.5 max-md:py-2.5 md:text-meta max-md:text-[13px] text-text-secondary hover:bg-surface-700/60 hover:text-text-primary cursor-pointer transition-colors"
               >
                 {preset.label}
               </button>
@@ -94,6 +103,7 @@ export interface SingleRowActions {
   editWorkdir: () => void;
   addProject: () => void;
   editGroup: () => void;
+  editMcpAccess: () => void;
   switchView: (sessionId: string) => void;
   switchAgent: (sessionId: string) => void;
   switchAccount: (sessionId: string) => void;
@@ -107,12 +117,14 @@ export interface SingleRowActions {
   stop: (sessionId: string) => void;
   start: (sessionId: string) => void;
   recreateContainer: (sessionId: string) => void;
+  mcpServers?: (sessionId: string) => void;
   notify: (preset: NotifyPreset) => void;
   pin: () => void;
   archive: () => void;
   openSnooze: () => void;
   unsnooze: () => void;
   ignore: (sessionId: string) => void;
+  hide: (sessionId: string) => void;
   reclaimOwnership: (sessionId: string) => void;
   unread: () => void;
   remove: () => void;
@@ -124,6 +136,14 @@ const NOTIFY_OPTIONS: { preset: NotifyPreset; label: string; hint?: string }[] =
   { preset: "default", label: "Default" },
   { preset: "all", label: "All", hint: "Notifies when waiting, idle, or on error" },
 ];
+
+/** Hide's second line: why a Session hidden by its Group offers Unhide group, or what Hide keeps. */
+function hiddenDetail(targets: SessionResponse[]): string | undefined {
+  const only = targets.length === 1 ? targets[0]! : null;
+  if (only?.hidden_at != null) return undefined;
+  if (only?.hidden_group != null) return `Hidden with group ${only.hidden_group}`;
+  return "Moves it to Hidden; it keeps running but goes quiet";
+}
 
 /** Icon-over-label button for the quick triage row. */
 function QuickAction({
@@ -146,7 +166,7 @@ function QuickAction({
       onClick={onClick}
       data-testid={testId}
       aria-pressed={pressed}
-      className={`flex flex-1 min-w-0 flex-col items-center gap-1 rounded-lg px-1 py-2 max-md:py-2.5 text-[11px] max-md:text-[12px] hover:text-text-primary cursor-pointer transition-colors ${
+      className={`flex flex-1 min-w-0 flex-col items-center gap-1 rounded-lg px-1 py-2 max-md:py-2.5 md:text-meta max-md:text-[12px] hover:text-text-primary cursor-pointer transition-colors ${
         pressed ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:bg-surface-700/60"
       }`}
     >
@@ -179,18 +199,47 @@ export function SingleRowMenuItems({
   readOnly,
   unreadEnabled,
   actions: a,
+  offerFor,
+  deviceLocalFor,
   extraItems,
+  onClose,
+  menuRef,
 }: {
   model: RowModel;
   readOnly?: boolean;
   unreadEnabled: boolean;
   actions: SingleRowActions;
+  offerFor: (session: SessionResponse) => Surface;
+  deviceLocalFor: (session: SessionResponse) => boolean | undefined;
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
+  /** Closes the menu after a link item is picked. */
+  onClose?: () => void;
+  /** The open menu, for restoring focus when a focused record link unmounts. */
+  menuRef?: RefObject<HTMLDivElement | null>;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreId = useId();
   const [pickerOpen, setPickerOpen] = useState<SessionAction | null>(null);
+  const pluginEntries = usePluginUiEntries();
+  const recordLinks = sessionRecordLinks(pluginEntries, model.firstSession?.id).filter(
+    (link) => link.url !== model.sourceLink?.url,
+  );
+  const recordRefs = useRef(new Map<string, HTMLAnchorElement>());
+  const focusedRecord = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const key = focusedRecord.current;
+    if (!key) return;
+    if (recordRefs.current.get(key)?.isConnected) return;
+    focusedRecord.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    const root = menuRef?.current;
+    const target =
+      root?.querySelector<HTMLElement>('[data-testid="sidebar-context-menu-open-link"]') ??
+      root?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"]), button:not([disabled])');
+    target?.focus({ preventScroll: true });
+  });
   const { actionTargets: t } = model;
   const write = !readOnly;
   // A targeted item shows only when some sibling is a target and it can `run`, which by default needs write access.
@@ -198,13 +247,14 @@ export function SingleRowMenuItems({
     action: SessionAction,
     props: Omit<TargetedItemProps, "targets" | "open" | "onToggle" | "onRun">,
     run: ((sessionId: string) => void) | undefined = write ? a[action] : undefined,
+    targets: SessionResponse[] = t[action],
   ) =>
     run &&
-    t[action].length > 0 && (
+    targets.length > 0 && (
       <TargetedItem
         key={action}
         {...props}
-        targets={t[action]}
+        targets={targets}
         open={pickerOpen === action}
         onToggle={() => setPickerOpen((o) => (o === action ? null : action))}
         onRun={run}
@@ -260,6 +310,12 @@ export function SingleRowMenuItems({
         glyph: icon(UserRoundCog),
         indent: true,
       }),
+      item("mcpServers", {
+        label: "MCP servers",
+        testId: "sidebar-context-menu-mcp-servers",
+        glyph: icon(Plug),
+        indent: true,
+      }),
     ],
     [
       write && (
@@ -271,6 +327,17 @@ export function SingleRowMenuItems({
           indent
         >
           Move to another group
+        </MenuItem>
+      ),
+      write && !!model.sessionId && (
+        <MenuItem
+          key="edit-mcp-access"
+          onClick={a.editMcpAccess}
+          testId="sidebar-context-menu-edit-mcp-access"
+          icon={icon(ShieldCheck)}
+          indent
+        >
+          aoe tools reach
         </MenuItem>
       ),
       write && !!model.sessionId && model.canAddProject && (
@@ -306,6 +373,17 @@ export function SingleRowMenuItems({
       }),
     ],
     [
+      item("hide", {
+        label: "Hide",
+        singleLabel: (s) => (s.hidden_at != null ? "Unhide" : s.hidden_group != null ? "Unhide group" : "Hide"),
+        targetDetail: (s) =>
+          s.hidden_at != null ? "hidden" : s.hidden_group != null ? `hidden with ${s.hidden_group}` : "shown",
+        detail: hiddenDetail(t.hide),
+        testId: "sidebar-context-menu-hide",
+        glyph: icon(EyeClosed),
+      }),
+    ],
+    [
       item("ignore", {
         label: "Ignore managed session",
         singleLabel: (s) => (s.ignored_at != null ? "Unignore session" : "Ignore managed session"),
@@ -333,17 +411,74 @@ export function SingleRowMenuItems({
               Rename
             </MenuItem>
           ),
+          model.sourceLink && (
+            <a
+              key="open-source"
+              role="menuitem"
+              href={model.sourceLink.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="sidebar-context-menu-open-source"
+              className={MENU_ITEM}
+              onClick={onClose}
+            >
+              <span className="flex shrink-0 [&>*]:size-4 max-md:[&>*]:size-[18px]" aria-hidden="true">
+                {icon(ExternalLink)}
+              </span>
+              <span className="min-w-0 flex-1 truncate">Open in {model.sourceLink.provider} ↗</span>
+            </a>
+          ),
+          ...recordLinks.map((link) => {
+            const linkProps = pluginLinkProps(link.url);
+            return (
+              <a
+                key={`open-record-${link.key}`}
+                ref={(el) => {
+                  if (el) recordRefs.current.set(link.key, el);
+                  else recordRefs.current.delete(link.key);
+                }}
+                role="menuitem"
+                data-testid="sidebar-context-menu-open-link"
+                className={MENU_ITEM}
+                {...linkProps}
+                onFocus={() => (focusedRecord.current = link.key)}
+                onBlur={() => {
+                  if (focusedRecord.current === link.key) focusedRecord.current = null;
+                }}
+                onClick={(e) => {
+                  linkProps.onClick(e);
+                  onClose?.();
+                }}
+              >
+                <span className="flex shrink-0 [&>*]:size-4 max-md:[&>*]:size-[18px]" aria-hidden="true">
+                  {icon(ExternalLink)}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{recordLinkLabel(link)}</span>
+              </a>
+            );
+          }),
         ],
         [
           item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),
           item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
-          item("switchView", {
-            label: "Switch view",
-            singleLabel: (s) => (s.view === "structured" ? "Switch to terminal" : "Switch to structured view"),
-            targetDetail: (s) => `${s.status}, to ${s.view === "structured" ? "terminal" : "structured"}`,
-            testId: "sidebar-context-menu-switch-view",
-            glyph: icon(SquareTerminal),
-          }),
+          item(
+            "switchView",
+            {
+              label: "Switch view",
+              singleLabel: (s) => {
+                const structured = offerFor(s) === "structured";
+                if (deviceLocalFor(s)) {
+                  return structured ? "Show structured view on this device" : "Show terminal on this device";
+                }
+                return structured ? "Switch to structured view…" : "Switch to terminal…";
+              },
+              targetDetail: (s) => `${s.status}, ${deviceLocalFor(s) ? "on this device" : "for everyone"}`,
+              testId: "sidebar-context-menu-switch-view",
+              glyph: icon(SquareTerminal),
+            },
+            write ? a.switchView : undefined,
+            model.actionTargets.switchView,
+          ),
         ],
         [
           item("fork", { label: "Fork session", testId: "sidebar-context-menu-fork", glyph: icon(GitFork) }),
@@ -390,7 +525,7 @@ export function SingleRowMenuItems({
                   onClick={() => a.notify(preset)}
                   data-testid={`sidebar-context-menu-notify-${preset}`}
                   aria-pressed={model.notifyPreset === preset}
-                  className={`flex-1 rounded-md px-2 py-1 max-md:py-2 text-[12px] cursor-pointer transition-colors ${
+                  className={`flex-1 rounded-md px-2 py-1 max-md:py-2 text-[12px] md:text-meta cursor-pointer transition-colors ${
                     model.notifyPreset === preset
                       ? "bg-brand-600/20 text-text-primary"
                       : "text-text-secondary hover:text-text-primary"

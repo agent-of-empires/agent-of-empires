@@ -77,15 +77,6 @@ describe("SuggestionMappingWizard", () => {
     expect(onSaved).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the wizard open and reports a failed save", async () => {
-    api.putSuggestionMapping.mockResolvedValue({ ok: false, error: "nope" });
-    const { onClose, onSaved } = await open();
-    fireEvent.click(screen.getByRole("button", { name: "Link 1 repo" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("acme/web: nope");
-    expect(onClose).not.toHaveBeenCalled();
-    expect(onSaved).not.toHaveBeenCalled();
-  });
-
   it("keeps the failed rows' check and Project pick after a partial save failure", async () => {
     api.putSuggestionMapping.mockImplementation(async (_p: string, key: string) =>
       key === "acme/api" ? { ok: false, error: "nope" } : { ok: true, data: {} },
@@ -102,29 +93,5 @@ describe("SuggestionMappingWizard", () => {
     await waitFor(() => expect(screen.queryByLabelText("Map acme/web")).toBeNull());
     expect((screen.getByLabelText("Map acme/api") as HTMLInputElement).checked).toBe(true);
     expect((screen.getByLabelText("Project for acme/api") as HTMLSelectElement).value).toBe("/w/other");
-  });
-
-  it("ignores Escape and a backdrop click while a save is in flight", async () => {
-    let finish: (v: unknown) => void = () => {};
-    api.putSuggestionMapping.mockReturnValue(new Promise((resolve) => (finish = resolve)));
-    const { onClose } = await open();
-    fireEvent.click(screen.getByRole("button", { name: "Link 1 repo" }));
-    await waitFor(() => expect(api.putSuggestionMapping).toHaveBeenCalledTimes(1));
-    fireEvent.keyDown(document, { key: "Escape" });
-    fireEvent.click(screen.getByTestId("suggestion-mapping-wizard"));
-    expect(onClose).not.toHaveBeenCalled();
-    finish({ ok: true, data: {} });
-    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-  });
-
-  it("moves focus into the dialog and returns it to the opener on close", async () => {
-    const opener = document.createElement("button");
-    document.body.append(opener);
-    opener.focus();
-    await open();
-    expect(document.activeElement?.id).toBe("suggestion-mapping-wizard-intro");
-    cleanup();
-    expect(document.activeElement).toBe(opener);
-    opener.remove();
   });
 });

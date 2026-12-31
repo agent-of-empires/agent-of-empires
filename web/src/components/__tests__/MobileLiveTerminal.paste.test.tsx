@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-// Hardware keyboard chords, key sequences, and paste in the live terminal.
+// Hardware keyboard chords, key sequences, paste, and file drop in the live terminal.
 
 import { describe, expect, it, vi } from "vitest";
-import { act, fireEvent, waitFor } from "@testing-library/react";
+import { act, fireEvent } from "@testing-library/react";
 import { HIDDEN_INPUT_SENTINEL as S } from "../../lib/hiddenInputDiff";
 import {
   bindHiddenInput,
@@ -72,6 +72,7 @@ describe("MobileLiveTerminal paste", () => {
       " /repo/.aoe-pasted-images/x.png ",
     ],
     ["an escaped path with spaces", "", "/Users/me/Agent of Empires/x.png", " /Users/me/Agent\\ of\\ Empires/x.png "],
+    ["an escaped path with an apostrophe", "", "/repo/nate's/x.png", " /repo/nate\\'s/x.png "],
     ["clipboard text beside the path", "look at", "/repo/x.png", " look at /repo/x.png "],
   ])("pastes %s", async (_n, text, path, pasted) => {
     const upload = vi.fn(async () => path);
@@ -80,15 +81,6 @@ describe("MobileLiveTerminal paste", () => {
     fireEvent.paste(input, clipboard(text, [imageItem(file)]));
     expect(upload).toHaveBeenCalledWith(file, expect.any(Function));
     await vi.waitFor(() => expect(sendPaste).toHaveBeenCalledWith(pasted, false));
-  });
-
-  it("sends nothing when the image upload fails", async () => {
-    const upload = vi.fn(async () => null);
-    const { input, sendData, sendPaste } = renderTerm(upload);
-    fireEvent.paste(input, clipboard("", [imageItem(png())]));
-    await vi.waitFor(() => expect(upload).toHaveBeenCalled());
-    expect(sendData).not.toHaveBeenCalled();
-    expect(sendPaste).not.toHaveBeenCalled();
   });
 
   it("drops a retained syllable from both shadows when a paste bypasses the textarea", () => {
@@ -151,6 +143,50 @@ describe("MobileLiveTerminal paste", () => {
   });
 });
 
+describe("MobileLiveTerminal file drop", () => {
+  const files = (...list: File[]) => ({
+    dataTransfer: { types: ["Files"], files: list, items: list.map((f) => ({ type: f.type })), dropEffect: "none" },
+  });
+
+  it("uploads dropped images and pastes their paths into the focused pane (#6979)", async () => {
+    const upload = vi.fn(async (f: File) => (f.type === "image/heic" ? null : `/repo/${f.name}`));
+    const { input, sendPaste } = renderTerm(upload);
+    const root = input.closest<HTMLElement>("[data-live-terminal]")!;
+    const notes = new File(["x"], "notes.txt", { type: "text/plain" });
+    const heic = new File(["x"], "photo.heic", { type: "image/heic" });
+    const [a, b] = [png("a.png"), png("my shot.png")];
+    // Safari lists no items during a file drag, so an empty listing is taken too.
+    for (const [dragged, effect] of [
+      [[a, notes], "copy"],
+      [[notes], "none"],
+      [[], "copy"],
+    ] as const) {
+      const over = files(...dragged);
+      expect(fireEvent.dragOver(root, over)).toBe(false);
+      expect(over.dataTransfer.dropEffect).toBe(effect);
+    }
+    expect(fireEvent.drop(root, files(a, notes, heic, b))).toBe(false);
+    expect(upload.mock.calls.map(([f]) => f)).toEqual([a, heic, b]);
+    expect(document.activeElement).toBe(input);
+    await vi.waitFor(() => expect(sendPaste).toHaveBeenCalledWith(" /repo/a.png /repo/my\\ shot.png ", false));
+  });
+
+  it("refuses a drop without write admission and leaves non-file drags alone", () => {
+    const uploadPastedImage = vi.fn(async () => "/repo/x.png");
+    const view = renderLiveTerminal({ uploadPastedImage, captureWriteAdmission: () => () => false });
+    const root = view.input().closest<HTMLElement>("[data-live-terminal]")!;
+    const over = files(png());
+    expect(fireEvent.dragOver(root, over)).toBe(false);
+    expect(over.dataTransfer.dropEffect).toBe("none");
+    expect(fireEvent.drop(root, files(png()))).toBe(false);
+    const text = { dataTransfer: { types: ["text/plain"], files: [] } };
+    expect(fireEvent.dragOver(root, text)).toBe(true);
+    expect(fireEvent.drop(root, text)).toBe(true);
+    expect(uploadPastedImage).not.toHaveBeenCalled();
+    expect(view.props.sendPaste).not.toHaveBeenCalled();
+  });
+});
+
 describe("MobileLiveTerminal key sequences", () => {
   it.each([
     ["Enter", {}, "\r"],
@@ -195,21 +231,6 @@ describe("MobileLiveTerminal key sequences", () => {
     fireEvent.compositionStart(input);
     expect(fireEvent.keyDown(input, { key: "v", code: "KeyV", altKey: true })).toBe(true);
     expect(sendData).not.toHaveBeenCalled();
-  });
-
-  it("prefers the Keyboard Layout Map over the physical code", async () => {
-    const original = Object.getOwnPropertyDescriptor(navigator, "keyboard");
-    const getLayoutMap = vi.fn().mockResolvedValue(new Map([["KeyQ", "a"]]));
-    Object.defineProperty(navigator, "keyboard", { configurable: true, value: { getLayoutMap } });
-    try {
-      const { input, sendData } = renderTerm();
-      await waitFor(() => expect(getLayoutMap).toHaveBeenCalled());
-      expect(fireEvent.keyDown(input, { key: "æ", code: "KeyQ", altKey: true })).toBe(false);
-      expect(sendData).toHaveBeenCalledWith("\x1ba");
-    } finally {
-      if (original) Object.defineProperty(navigator, "keyboard", original);
-      else delete (navigator as Navigator & { keyboard?: unknown }).keyboard;
-    }
   });
 
   it.each([

@@ -10,8 +10,8 @@ use super::claude::LOGIN;
 use super::helper::{HelperTimeouts, LoginError, LoginHelper};
 
 // Measured shape (Task 0), `state`/`code_challenge` replaced by SAMPLE values.
-pub(crate) const MEASURED_URL: &str = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins&code_challenge=SAMPLEchallenge&code_challenge_method=S256&state=SAMPLEstate";
-pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
+pub const MEASURED_URL: &str = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins&code_challenge=SAMPLEchallenge&code_challenge_method=S256&state=SAMPLEstate";
+pub const DEADLINE: Duration = Duration::from_secs(10);
 
 /// Imitates the measured plain output: the URL line over two writes, the prompt
 /// without a newline, one `read`. `HANG_ON_EOF=1` ignores EOF like the real client.
@@ -40,13 +40,13 @@ case "$code" in
 esac
 "#;
 
-pub(crate) struct Fake {
-    pub(crate) tmp: TempDir,
-    pub(crate) shared: PathBuf,
+pub struct Fake {
+    pub tmp: TempDir,
+    pub shared: PathBuf,
 }
 
 impl Fake {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let tmp = TempDir::new().unwrap();
         let shared = tmp.path().join("sandbox-v2").join(".credentials.json");
         Self::at(tmp, shared)
@@ -54,7 +54,7 @@ impl Fake {
 
     /// A fake logging into `shared`, which a test chose (for example the isolated home's
     /// real shared credential file); `tmp` holds the script.
-    pub(crate) fn at(tmp: TempDir, shared: PathBuf) -> Self {
+    pub fn at(tmp: TempDir, shared: PathBuf) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let script = tmp.path().join("fake.sh");
         std::fs::write(&script, FAKE_HELPER).unwrap();
@@ -64,7 +64,7 @@ impl Fake {
         Self { tmp, shared }
     }
 
-    pub(crate) fn argv(&self, hang_on_eof: bool) -> Vec<String> {
+    pub fn argv(&self, hang_on_eof: bool) -> Vec<String> {
         let mut argv = vec![
             "/usr/bin/env".to_string(),
             format!("URL={MEASURED_URL}"),
@@ -78,11 +78,11 @@ impl Fake {
         argv
     }
 
-    pub(crate) fn cleaned(&self) -> PathBuf {
+    pub fn cleaned(&self) -> PathBuf {
         self.tmp.path().join("cleaned")
     }
 
-    pub(crate) fn cleanup(&self) -> Option<Vec<String>> {
+    pub fn cleanup(&self) -> Option<Vec<String>> {
         Some(vec![
             "sh".to_string(),
             "-c".to_string(),
@@ -90,12 +90,12 @@ impl Fake {
         ])
     }
 
-    pub(crate) async fn start(&self, hang_on_eof: bool) -> Result<Arc<LoginHelper>, LoginError> {
+    pub async fn start(&self, hang_on_eof: bool) -> Result<Arc<LoginHelper>, LoginError> {
         self.start_timed(hang_on_eof, HelperTimeouts::default())
             .await
     }
 
-    pub(crate) async fn start_timed(
+    pub async fn start_timed(
         &self,
         hang_on_eof: bool,
         timeouts: HelperTimeouts,
@@ -108,6 +108,12 @@ impl Fake {
             timeouts,
         ))
         .await
+    }
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

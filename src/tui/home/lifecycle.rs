@@ -11,12 +11,12 @@ impl HomeView {
         let Some(mut view) = self.structured_preview.take() else {
             return false;
         };
-        let held = view.take_held_text();
-        if !held.trim().is_empty() {
+        let held = view.take_held_draft();
+        if !held.text.trim().is_empty() {
             self.pending_paste_for_structured_view
                 .entry(view.session_id().to_owned())
                 .or_default()
-                .push_str(&held);
+                .push_draft(held);
         }
         true
     }
@@ -48,6 +48,7 @@ impl HomeView {
             DefaultTerminalMode::Container => TerminalMode::Container,
         };
         let strict_hotkeys = resolved.session.strict_hotkeys;
+        let sandbox_by_default = resolved.sandbox.on_by_default();
         let confirm_before_quit = resolved.session.confirm_before_quit;
         let host_tab_title = resolved.session.host_tab_title;
         let idle_decay_window =
@@ -99,9 +100,6 @@ impl HomeView {
             sort_restore: None,
             sort_changes: 0,
             repository_order: Vec::new(),
-            observed_workspace_ordering: crate::session::load_workspace_ordering()
-                .map(|ordering| ordering.order)
-                .unwrap_or_default(),
             session_feed_reload_retry_at: None,
             session_feed_failed_cursor: None,
             canonical_metadata_lag: None,
@@ -123,6 +121,7 @@ impl HomeView {
             sort_order,
             group_by,
             row_tag_mode: resolved.session.row_tag,
+            one_letter_profile_tags: false,
             show_activity_age: resolved.session.show_activity_age,
             show_structured_badge: resolved.session.show_structured_badge,
             hide_snoozed_with_stopped: resolved.session.hide_snoozed_with_stopped,
@@ -133,7 +132,6 @@ impl HomeView {
                 != crate::session::config::TmuxSettingMode::Disabled,
             hyperlink_cells: crate::tui::hyperlink::SharedHyperlinks::default(),
             vt_live_enabled: resolved.tmux.vt_live,
-            profile_default_attach_mode: resolved.session.default_attach_mode,
             project_group_collapsed: user_config
                 .as_ref()
                 .map(|c| {
@@ -167,13 +165,15 @@ impl HomeView {
             pending_repo_trust_recovery: None,
             hooks_install_dialog: None,
             pending_hooks_install_data: None,
+            extension_install_dialog: None,
+            pending_extension_install_data: None,
+            pending_extension_offer: None,
+            pending_extension_decision: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
-            intro_dialog: None,
-            pending_intro_theme: None,
+            welcome_dialog: None,
+            browser_handoff: None,
             no_agents_dialog: None,
-            first_session_agent: None,
-            intro_acp_save: None,
             changelog_dialog: None,
             info_dialog: None,
             pending_indeterminate_resolution: None,
@@ -193,6 +193,7 @@ impl HomeView {
             sandbox_login_retiring: Vec::new(),
             sandbox_login_clock: Default::default(),
             sandbox_login_selection: None,
+            mcp_login_dialog: None,
             command_palette: None,
             serve_view: None,
             serve_jobs: super::super::dialogs::ServeJobs::default(),
@@ -202,11 +203,17 @@ impl HomeView {
             dashboard_launch: None,
             dashboard_stop: None,
             update_confirm_dialog: None,
-            telemetry_consent_dialog: None,
+            telemetry_ask: false,
+            archived_unused: None,
+            home_ask_targets: Vec::new(),
+            setting_notices: Vec::new(),
+            setting_notice_dismiss: None,
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
             tips_badge_rect: None,
+            web_link_rect: None,
+            web_link_hover: Default::default(),
             tips_badge_hovered: false,
             send_message_dialog: None,
             permission_response_dialog: None,
@@ -252,6 +259,7 @@ impl HomeView {
             pending_stop_auxiliary: None,
             pending_legacy_tool_preparation: None,
             pending_image_pull: None,
+            hidden_pull: None,
             confirm_checked: Vec::new(),
             pending_switch_view_session: None,
             structured_preview: None,
@@ -267,11 +275,12 @@ impl HomeView {
             search_matches: Vec::new(),
             search_match_index: 0,
             available_tools,
-            bundled_ready: false,
-            detection: crate::acp::quickstart::Detection::default(),
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
+            command_palette_target_session: None,
+            suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
             show_shortcut_bar: resolved.session.show_shortcut_bar,
+            show_terminal_row: resolved.session.show_terminal_row,
             preview_link_prefixes: resolved.session.preview_link_prefixes.clone(),
             metrics_poller: crate::tui::metrics_poller::MetricsPoller::new(),
             pending_metrics_refresh: false,
@@ -288,6 +297,8 @@ impl HomeView {
                 .as_ref()
                 .is_some_and(|config| config.app_state.used_system_health),
             structured_pending_approvals: HashMap::new(),
+            integration_pending_approvals: HashMap::new(),
+            structured_subagents: HashMap::new(),
             structured_approval_poller: crate::tui::approval_poller::StructuredApprovalPoller::new(
             ),
             session_feed: crate::tui::session_feed::SessionFeed::new(),
@@ -308,31 +319,46 @@ impl HomeView {
             terminal_preview_cache: PreviewCache::default(),
             container_terminal_preview_cache: PreviewCache::default(),
             tool_preview_cache: PreviewCache::default(),
+            plugin_page_cache: PreviewCache::default(),
+            pending_plugin_page: None,
+            pending_page_restart: None,
             preview_scroll_offset: 0,
             preview_explicit_tail: false,
             preview_text_view: PreviewTextView::default(),
+            split_passive_view: PreviewTextView::default(),
             preview_area: Rect::default(),
             preview_pane_area: Rect::default(),
             preview_visible_rows: 0,
             preview_outer_area: Rect::default(),
+            drawn_preview: None,
             diff_area: Rect::default(),
             list_area: Rect::default(),
             list_inner_area: Rect::default(),
             shelf_inner_area: Rect::default(),
             mouse_pos: None,
+            hover_preview: Default::default(),
             last_click: None,
             last_preview_click: None,
             unread_dwell: None,
             manual_unread_hold: None,
             terminal_modes: HashMap::new(),
             default_terminal_mode,
+            sandbox_by_default,
             strict_hotkeys,
             confirm_before_quit,
             host_tab_title,
             active_tui_count: 1,
             serve_running: false,
+            serve_url: None,
             serve_probe: crate::tui::worker::Worker::spawn("aoe-serve-probe", |()| {
-                crate::cli::serve::web_daemon_pid().is_some()
+                let running = crate::cli::serve::web_daemon_pid().is_some();
+                // A build without the dashboard bundle serves only the API: no page to link.
+                let url = (running && cfg!(feature = "web"))
+                    .then(|| {
+                        crate::cli::serve::local_browser_url(&crate::cli::serve::read_serve_urls())
+                    })
+                    .flatten();
+                ServeProbe { running, url }
             }),
             serve_probe_in_flight: false,
             idle_decay_window,
@@ -353,6 +379,8 @@ impl HomeView {
             main_area_height: 0,
             drag_state: None,
             mouse_forward_btn: None,
+            pane_press: None,
+            held_input: None,
             hover_forward_cell: None,
             preview_drag_pos: None,
             preview_autoscroll_at: None,
@@ -377,6 +405,10 @@ impl HomeView {
                 .as_ref()
                 .and_then(|c| c.app_state.archived_section_collapsed)
                 .unwrap_or(true),
+            hidden_section_collapsed: user_config
+                .as_ref()
+                .and_then(|c| c.app_state.hidden_section_collapsed)
+                .unwrap_or(true),
             trashed_section_collapsed: true,
             suggestions_focused: false,
             prompt_failures_announced: std::collections::HashSet::new(),
@@ -388,7 +420,11 @@ impl HomeView {
             suggestions_feed: crate::tui::suggestions::SuggestionsFeed::new(),
             hide_stopped_in_groups: false,
             needs_you_only: false,
+            sessions_filter: Default::default(),
+            session_filter_dialog: None,
             needs_you_kept: None,
+            sessions_filter_kept: None,
+            home_terminal_kept: false,
             group_totals: HashMap::new(),
             opener_exits: Vec::new(),
             restart_cooldown_at: std::collections::HashMap::new(),
@@ -399,6 +435,7 @@ impl HomeView {
             live_send_chords,
             tool_hotkey_cache: Vec::new(),
             tool_picker_dialog: None,
+            plugin_link_picker_dialog: None,
             file_watch,
             disk_watch,
             config_watch,
@@ -495,6 +532,7 @@ impl HomeView {
     /// Refresh read-only presentation metadata, retaining the last acknowledged canonical projection.
     pub fn reload(&mut self) {
         self.refresh_shortcut_bar_tip();
+        self.drop_telemetry_ask_if_answered();
         self.reload_storage_only();
     }
 
@@ -532,9 +570,10 @@ impl HomeView {
 
         // Storage rebuilds and search re-scoring must not move the live-send
         // selection. Teardown reconciles it with the latest projection.
-        let preserve_live_selection = self.live_send.as_ref().is_some_and(|state| {
-            prev_selected_session.as_deref() == Some(state.session_id.as_str())
-        });
+        let preserve_live_selection = self
+            .live_send
+            .as_ref()
+            .is_some_and(|state| prev_selected_session == state.session_id);
 
         if self.search_active && !self.search_query.value().is_empty() {
             if preserve_live_selection {

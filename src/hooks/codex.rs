@@ -12,6 +12,7 @@ use super::command::{hook_command, is_aoe_hook_command};
 use super::config_io::{
     log_installed, log_removed, log_unchanged, with_config_lock_policy, SymlinkPolicy,
 };
+use super::json_settings::install_hooks_without_owner_check;
 use super::HookInstallTarget;
 
 pub(super) const CODEX_HOOK_EVENT_NAMES: &[&str] = &[
@@ -80,7 +81,8 @@ pub(crate) fn install_codex_json_hooks(
         super::install_hooks(hooks_path, &[], target)?;
         return Ok(false);
     }
-    super::install_hooks(hooks_path, events, target)?;
+    // Codex stops running an approved hook whose text changes.
+    install_hooks_without_owner_check(hooks_path, events, target)?;
     Ok(true)
 }
 
@@ -150,7 +152,7 @@ pub(crate) fn install_codex_hooks_with_preserved_state(
     })
 }
 
-/// Remove AoE status hooks from Codex's `config.toml`.
+/// Remove AoE agent hooks from Codex's `config.toml`.
 pub fn uninstall_codex_hooks(config_path: &Path) -> Result<bool> {
     if !config_path.exists() {
         return Ok(false);
@@ -340,7 +342,7 @@ fn codex_hooks_feature_is_disabled(config: &DocumentMut, config_path: &Path) -> 
         .is_some_and(|enabled| !enabled);
     if disabled {
         tracing::warn!(target: "hooks.install",
-            "Codex hooks are explicitly disabled in {}; skipping AoE status hooks",
+            "Codex hooks are explicitly disabled in {}; skipping AoE agent hooks",
             config_path.display()
         );
     }

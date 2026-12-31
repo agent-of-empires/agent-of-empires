@@ -3,12 +3,14 @@
 // rendered by the sidebar.
 
 import { useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
 
 import { invokePluginAction, type PluginUiEntry } from "../../lib/api";
 import { usePluginUiEntries, usePluginUiPoke } from "../../lib/pluginUiContext";
 import {
   byOrder,
   chipEntries,
+  entryKey,
   entryText,
   entryTone,
   globalEntries,
@@ -18,13 +20,13 @@ import {
   toneClasses,
   toneTextClass,
 } from "../../lib/pluginUi";
-import { CARD } from "../../lib/surfaces";
+import { CARD, MENU_HEADING_TEXT, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { PluginPaneBody } from "./PluginPane";
 
 // A plugin's tone tints the card, so it keeps CARD's shape and edge without its fill.
 const TONED_CARD = "rounded-xl max-md:rounded-2xl border border-surface-700/50 shadow-md px-4 py-3";
 import { BadgeChip, BadgeItems, Spinner } from "./SlotChrome";
-import { objectList, renderIcon } from "./slotPayload";
+import { objectList, pluginLinkProps, renderIcon, safeHref } from "./slotPayload";
 
 export interface ComposerActionSnapshot {
   text: string;
@@ -32,20 +34,14 @@ export interface ComposerActionSnapshot {
   selectionEnd: number;
 }
 
-const entryKey = (e: PluginUiEntry) => JSON.stringify([e.plugin_id, e.slot, e.id, e.session_id ?? null]);
-
 /** An entry is a single badge or an `items` list; `items: []` clears it. */
-function EntryBadge({ entry }: { entry: PluginUiEntry }) {
+export function EntryBadge({ entry }: { entry: PluginUiEntry }) {
   const items = objectList(entry.payload, "items");
   return items ? (
-    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} />
+    <BadgeItems items={items} slot={entry.slot} pluginId={entry.plugin_id} stateKey={entryKey(entry)} />
   ) : (
     <BadgeChip item={entry.payload} slot={entry.slot} pluginId={entry.plugin_id} />
   );
-}
-
-export function PluginStatusBarSegments() {
-  return chipEntries(usePluginUiEntries(), "status-bar").map((e) => <EntryBadge key={entryKey(e)} entry={e} />);
 }
 
 export function PluginHeaderStartSegments() {
@@ -66,16 +62,38 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
       {entries.map((e) => {
         const text = entryText(e);
         if (!text) return null;
+        const href = safeHref(payloadStr(e, "href"));
+        const className = `max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}${href ? " hover:underline" : ""}`;
+        if (!href) {
+          return (
+            <span
+              key={entryKey(e)}
+              className={className}
+              title={payloadStr(e, "tooltip") || text}
+              data-plugin-slot="row-column"
+              data-plugin-id={e.plugin_id}
+            >
+              {text}
+            </span>
+          );
+        }
+        const linkProps = pluginLinkProps(href);
         return (
-          <span
+          <a
             key={entryKey(e)}
-            className={`max-w-32 truncate font-mono text-[11px] ${toneTextClass(entryTone(e))}`}
+            className={className}
             title={payloadStr(e, "tooltip") || text}
             data-plugin-slot="row-column"
             data-plugin-id={e.plugin_id}
+            data-testid="plugin-row-column-link"
+            {...linkProps}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              linkProps.onClick(ev);
+            }}
           >
             {text}
-          </span>
+          </a>
         );
       })}
     </span>
@@ -115,13 +133,15 @@ export function PluginCards() {
         return (
           <div key={entryKey(e)} className={`${TONED_CARD} ${toneClasses(entryTone(e))}`} data-plugin-id={e.plugin_id}>
             <div className="font-semibold text-sm">{payloadStr(e, "title")}</div>
-            {body && <div className="mt-1 text-xs text-text-secondary whitespace-pre-wrap">{body}</div>}
+            {body && <div className="mt-1 text-meta text-text-secondary whitespace-pre-wrap">{body}</div>}
           </div>
         );
       })}
     </div>
   );
 }
+
+const HOME_PANE_TITLE = "border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary";
 
 /** Host-wide panes on the overview, sharing the session pane renderer. */
 export function PluginHomePanes() {
@@ -131,13 +151,19 @@ export function PluginHomePanes() {
     <div className="mt-4 flex w-full max-w-2xl flex-col gap-3" data-testid="plugin-home-panes">
       {entries.map((e) => {
         const title = payloadStr(e, "title");
+        const safe = safeHref(payloadStr(e, "href"));
         return (
           <div key={entryKey(e)} className={`${CARD} !px-0 overflow-hidden`} data-plugin-id={e.plugin_id}>
-            {title && (
-              <div className="border-b border-surface-700/40 px-4 py-2.5 font-semibold text-sm text-text-primary">
-                {title}
-              </div>
+            {title && safe && (
+              <a
+                {...pluginLinkProps(safe)}
+                className={`${HOME_PANE_TITLE} flex items-center gap-2 hover:bg-surface-700/40 focus-visible:!-outline-offset-2`}
+              >
+                <span className="min-w-0 wrap-anywhere">{title}</span>
+                <ArrowUpRight className="size-3.5 shrink-0 text-text-dim" aria-hidden />
+              </a>
             )}
+            {title && !safe && <div className={HOME_PANE_TITLE}>{title}</div>}
             <PluginPaneBody entry={e} titleInChrome />
           </div>
         );
@@ -185,14 +211,46 @@ export function PluginComposerActions({
   ));
 }
 
+/** The phone + sheet's plugin group: the same composer actions as full-width sheet rows. */
+export function PluginComposerActionRows({
+  sessionId,
+  getSnapshot,
+}: {
+  sessionId: string;
+  getSnapshot: () => ComposerActionSnapshot;
+}) {
+  const entries = sessionEntries(usePluginUiEntries(), "composer-action", sessionId).filter(
+    (e) => payloadStr(e, "label") && payloadStr(e, "method"),
+  );
+  if (entries.length === 0) return null;
+  return (
+    <div className="mt-2 border-t border-surface-700/50 px-1 pt-2">
+      <div className={`pb-1 ${MENU_HEADING_TEXT}`}>From plugins</div>
+      <div role="group" aria-label="From plugins" className="flex flex-col gap-1">
+        {entries.map((entry) => (
+          <ComposerActionButton
+            key={entryKey(entry)}
+            entry={entry}
+            sessionId={sessionId}
+            getSnapshot={getSnapshot}
+            sheet
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ComposerActionButton({
   entry,
   sessionId,
   getSnapshot,
+  sheet = false,
 }: {
   entry: PluginUiEntry;
   sessionId: string;
   getSnapshot: () => ComposerActionSnapshot;
+  sheet?: boolean;
 }) {
   const label = payloadStr(entry, "label");
   const method = payloadStr(entry, "method");
@@ -225,14 +283,18 @@ function ComposerActionButton({
       aria-label={label}
       aria-busy={posting || undefined}
       data-testid="plugin-composer-action"
-      className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`}
+      className={
+        sheet
+          ? `${MENU_OPTION_ROW} rounded-lg font-medium text-text-primary`
+          : `inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] md:text-meta ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`
+      }
     >
       {posting ? (
-        <Spinner className="size-3.5" />
+        <Spinner className={`${sheet ? "mt-0.5 " : ""}size-3.5 shrink-0`} />
       ) : (
-        renderIcon(lucideIcon(payloadStr(entry, "icon")), "size-3.5 shrink-0")
+        renderIcon(lucideIcon(payloadStr(entry, "icon")), `size-3.5 shrink-0${sheet ? " mt-0.5" : ""}`)
       )}
-      <span className="max-w-24 truncate">{label}</span>
+      <span className={sheet ? "min-w-0 flex-1" : "max-w-24 truncate"}>{label}</span>
     </button>
   );
 }

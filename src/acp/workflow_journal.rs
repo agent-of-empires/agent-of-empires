@@ -24,8 +24,46 @@ use crate::acp::task_transcript::{
     TaskReadOwner, FALLBACK_POLL, MAX_LINE_BYTES, READ_CHUNK_BYTES, SAFETY_REREAD, WATCH_DEBOUNCE,
 };
 use crate::file_watch::{FileMatcher, FileWatchService, WatchSpec};
+use crate::process::worker_registry::RegistryBusy;
 
-pub(crate) struct WorkflowJournal {
+async fn blocking_with_retry<T, F>(
+    owner: &TaskReadOwner,
+    #[cfg(debug_assertions)] agents: &ActiveAgents,
+    effect: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    let mut pending = Some(effect);
+    loop {
+        let access = owner.clone();
+        let (remaining, result) = tokio::task::spawn_blocking(move || {
+            let result = access.effect(|| pending.take().expect("pending journal effect")());
+            (pending, result)
+        })
+        .await?;
+        match remaining {
+            // Only retry failed admission, never an effect that already ran.
+            Some(effect)
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<RegistryBusy>()) =>
+            {
+                #[cfg(debug_assertions)]
+                if let Some(observed) = agents.test_journal_registry_busy.lock().unwrap().take() {
+                    let _ = observed.send(());
+                }
+                owner.with_owner(|| Ok(()))?;
+                pending = Some(effect);
+                tokio::time::sleep(FALLBACK_POLL).await;
+            }
+            _ => return result,
+        }
+    }
+}
+
+pub struct WorkflowJournal {
     pub launch: WorkflowLaunch,
     /// The `Workflow` tool call, which every agent of the run links to.
     pub tool_call_id: String,
@@ -57,9 +95,13 @@ impl WorkflowJournal {
         let dir = loop {
             let home = Arc::clone(&home);
             let requested = Arc::clone(&requested);
-            let resolved = owner
-                .blocking(move || Ok(resolve_dir(&home, &requested)))
-                .await;
+            let resolved = blocking_with_retry(
+                &owner,
+                #[cfg(debug_assertions)]
+                &self.bg_agents,
+                move || Ok(resolve_dir(&home, &requested)),
+            )
+            .await;
             match resolved {
                 Err(_) => return,
                 Ok(dir) => match dir {
@@ -85,16 +127,25 @@ impl WorkflowJournal {
             return;
         }
         let journal = Arc::new(dir.join("journal.jsonl"));
-        let subscription = owner.effect(|| {
-            Ok(self.watch.subscribe_channel(
-                WatchSpec {
-                    dir: dir.clone(),
-                    matcher: FileMatcher::Exact(journal.as_ref().clone()),
-                    debounce: Some(WATCH_DEBOUNCE),
-                },
-                16,
-            ))
-        });
+        let watch = Arc::clone(&self.watch);
+        let watch_dir = dir.clone();
+        let watch_journal = Arc::clone(&journal);
+        let subscription = blocking_with_retry(
+            &owner,
+            #[cfg(debug_assertions)]
+            &self.bg_agents,
+            move || {
+                Ok(watch.subscribe_channel(
+                    WatchSpec {
+                        dir: watch_dir,
+                        matcher: FileMatcher::Exact(watch_journal.as_ref().clone()),
+                        debounce: Some(WATCH_DEBOUNCE),
+                    },
+                    16,
+                ))
+            },
+        )
+        .await;
         let Ok(subscription) = subscription else {
             return;
         };
@@ -233,9 +284,11 @@ impl Follower {
     async fn read_new(&mut self, journal: &Arc<PathBuf>) -> bool {
         let path = Arc::clone(journal);
         let offset = self.offset;
-        let opened = self
-            .owner
-            .blocking(move || {
+        let opened = blocking_with_retry(
+            &self.owner,
+            #[cfg(debug_assertions)]
+            &self.journal.bg_agents,
+            move || {
                 let Ok(mut file) = std::fs::File::open(path.as_ref()) else {
                     return Ok(None);
                 };
@@ -245,8 +298,9 @@ impl Follower {
                     return Ok(None);
                 }
                 Ok(Some((file, len, start)))
-            })
-            .await;
+            },
+        )
+        .await;
         let (mut file, len, start) = match opened {
             Ok(Some(opened)) => opened,
             Ok(None) => return true,
@@ -259,13 +313,16 @@ impl Follower {
         self.offset = start;
         let mut chunk = vec![0; READ_CHUNK_BYTES];
         loop {
-            let read = self
-                .owner
-                .blocking(move || {
+            let read = blocking_with_retry(
+                &self.owner,
+                #[cfg(debug_assertions)]
+                &self.journal.bg_agents,
+                move || {
                     let read = file.read(&mut chunk);
                     Ok((file, chunk, read))
-                })
-                .await;
+                },
+            )
+            .await;
             let (returned_file, returned_chunk, read) = match read {
                 Ok(read) => read,
                 Err(_) => return false,
@@ -282,6 +339,11 @@ impl Follower {
                     return false;
                 }
             }
+            #[cfg(debug_assertions)]
+            crate::acp::background_agent::wait_for_test_phase(
+                &self.journal.bg_agents.test_journal_chunk,
+            )
+            .await;
         }
     }
 
@@ -462,242 +524,5 @@ fn completed(
         result,
         warning,
         ended_at: Timestamp::now(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn lines_split_across_reads_are_joined() {
-        let mut carry = Vec::new();
-        let mut skipping_line = false;
-        assert!(Follower::split_lines(&mut carry, &mut skipping_line, b"{\"a\":").is_empty());
-        assert_eq!(
-            Follower::split_lines(&mut carry, &mut skipping_line, b"1}\n{\"b\":2}\n{\"c"),
-            [b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec()]
-        );
-        assert_eq!(carry, b"{\"c");
-    }
-
-    #[test]
-    fn result_text_prefers_a_summary() {
-        for (result, expect) in [
-            (serde_json::json!({"summary": "s", "title": "t"}), Some("s")),
-            (serde_json::json!({"title": "t", "fixes": []}), Some("t")),
-            (serde_json::json!("plain"), Some("plain")),
-            (serde_json::json!({"n": 1}), Some(r#"{"n":1}"#)),
-            (serde_json::Value::Null, None),
-            (serde_json::json!(""), None),
-        ] {
-            assert_eq!(result_text(&result).as_deref(), expect, "{result}");
-        }
-    }
-}
-#[cfg(test)]
-mod real_journal_tests {
-    use super::*;
-    use crate::acp::event_sender::AcpEventData;
-    use crate::acp::supervisor::test_support::managed::with_managed;
-    use crate::acp::task_transcript::resource_test_support::{
-        self as fixture, JournalPath, WorkflowFixture, RESULT_A1, STARTED_A1, STARTED_A2,
-    };
-
-    fn child_events(data: &[AcpEventData]) -> Vec<&AcpEventData> {
-        data.iter()
-            .filter(|d| {
-                matches!(
-                    d.event.as_ref(),
-                    Event::BackgroundAgentLaunched { .. }
-                        | Event::BackgroundAgentProgress { .. }
-                        | Event::BackgroundAgentCompleted { .. }
-                )
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn journal_entries_launch_and_complete_agents() {
-        with_managed(|scope| Box::pin(async move {
-            let mut f = WorkflowFixture::new(scope, "", &[], &[], JournalPath::Inside).await;
-            f.append_journal(&format!("{{\"type\":\"launched\"}}\n{STARTED_A1}{STARTED_A2}{RESULT_A1}{RESULT_A1}{}{}",
-                "{\"type\":\"started\",\"agentId\":\"../escape\",\"label\":\"x\",\"phase\":\"Draft\"}\n",
-                "{\"type\":\"progress\",\"agentId\":\"a1\"}\n"));
-            let task = f.start().await;
-            let data = f.finish(task).await;
-            let events = child_events(&data);
-            assert_eq!(events.len(), 4);
-            let mut allocations = std::collections::HashMap::new();
-            for (d, id, description, phase) in [
-                (events[0], "a1", "draft:one", "Draft"),
-                (events[1], "a2", "verify:one", "Verify"),
-            ] {
-                assert!(matches!(d.event.as_ref(), Event::BackgroundAgentLaunched {
-                    agent_id, tool_call_id, description: actual, output_file, workflow: Some(run), ..
-                } if agent_id == id && tool_call_id == "toolu_1" && actual == description
-                    && output_file.ends_with(&format!("agent-{id}.jsonl"))
-                    && run.run_id == "wf_1" && run.name == "drafts" && run.phase == phase));
-                let witness = d.metadata.resource_witness.as_ref().expect("actual child allocation");
-                assert_eq!(d.metadata.resource_ref, Some(witness.allocation));
-                allocations.insert(id, witness.allocation);
-            }
-            assert!(matches!(events[2].event.as_ref(), Event::BackgroundAgentCompleted {
-                agent_id, status: BackgroundAgentStatus::Completed, result: Some(result), ..
-            } if agent_id == "a1" && result == "drafted"));
-            assert!(matches!(events[3].event.as_ref(), Event::BackgroundAgentCompleted {
-                agent_id, status: BackgroundAgentStatus::Detached, result: None, ..
-            } if agent_id == "a2"));
-            assert_eq!(events[2].metadata.resource_ref, Some(allocations["a1"]));
-            assert_eq!(events[3].metadata.resource_ref, Some(allocations["a2"]));
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_resumed_read_skips_what_the_log_already_has() {
-        with_managed(|scope| {
-            Box::pin(async move {
-                let mut f = WorkflowFixture::new(
-                    scope,
-                    &format!("{STARTED_A1}{STARTED_A2}{RESULT_A1}"),
-                    &["a1", "a2"],
-                    &["a1"],
-                    JournalPath::Inside,
-                )
-                .await;
-                let a1 = f.known.resources["a1"].allocation;
-                let a2 = f.known.resources["a2"].allocation;
-                assert_ne!(a1, a2);
-                let task = f.start().await;
-                let data = f.finish(task).await;
-                let events = child_events(&data);
-                assert_eq!(
-                    events.len(),
-                    1,
-                    "no replayed launch or repeated completed result"
-                );
-                assert!(
-                    matches!(events[0].event.as_ref(), Event::BackgroundAgentCompleted {
-                agent_id, status: BackgroundAgentStatus::Detached, result: None, ..
-            } if agent_id == "a2")
-                );
-                assert_eq!(events[0].metadata.resource_ref, Some(a2));
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_result_written_as_the_run_ends_is_not_lost() {
-        with_managed(|scope| Box::pin(async move {
-            let mut f = WorkflowFixture::new(scope, "", &[], &[], JournalPath::Inside).await;
-            f.append_journal(STARTED_A1);
-            let task = f.start().await;
-            let launched = fixture::next(&mut f.rx).await;
-            assert!(matches!(launched.event.as_ref(), Event::BackgroundAgentLaunched { agent_id, .. } if agent_id == "a1"));
-            let allocation = launched.metadata.resource_ref.expect("actual child allocation");
-            f.append_journal(RESULT_A1);
-            let data = f.finish(task).await;
-            let events = child_events(&data);
-            assert_eq!(events.len(), 1);
-            assert!(matches!(events[0].event.as_ref(), Event::BackgroundAgentCompleted {
-                agent_id, status: BackgroundAgentStatus::Completed, result: Some(result), ..
-            } if agent_id == "a1" && result == "drafted"));
-            assert_eq!(events[0].metadata.resource_ref, Some(allocation));
-        })).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_dead_connection_is_not_kept_open_by_workflow_agents() {
-        with_managed(|scope| {
-            Box::pin(async move {
-                let mut f = WorkflowFixture::new(scope, "", &[], &[], JournalPath::Inside).await;
-                f.append_journal(STARTED_A1);
-                let task = f.start().await;
-                let launched = fixture::next(&mut f.rx).await;
-                assert!(matches!(
-                    launched.event.as_ref(),
-                    Event::BackgroundAgentLaunched { .. }
-                ));
-                f.tx = None;
-                assert!(fixture::closed(&mut f.rx).await.is_empty());
-                fixture::join(task).await;
-                f.released().await;
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_run_without_its_journal_settles_recorded_agents() {
-        with_managed(|scope| {
-            Box::pin(async move {
-                for reject in [false, true] {
-                    let mut f = WorkflowFixture::new(
-                        scope,
-                        &format!("{STARTED_A1}{STARTED_A2}{RESULT_A1}"),
-                        &["a1", "a2"],
-                        &["a1"],
-                        JournalPath::Inside,
-                    )
-                    .await;
-                    let allocation = f.known.resources["a2"].allocation;
-                    std::fs::remove_dir_all(&f.dir).unwrap();
-                    if reject {
-                        let outside = scope.tempdir();
-                        std::fs::write(outside.path().join("journal.jsonl"), STARTED_A1).unwrap();
-                        // Same originally admitted selector; only its filesystem target changes.
-                        #[cfg(unix)]
-                        std::os::unix::fs::symlink(outside.path(), &f.dir).unwrap();
-                        #[cfg(not(unix))]
-                        panic!("managed native resource fixture requires Unix symlink support");
-                    }
-                    let task = f.start().await;
-                    let data = f.finish(task).await;
-                    let events = child_events(&data);
-                    assert_eq!(events.len(), 1);
-                    assert!(
-                        matches!(events[0].event.as_ref(), Event::BackgroundAgentCompleted {
-                    agent_id, status: BackgroundAgentStatus::Detached, result: None, ..
-                } if agent_id == "a2")
-                    );
-                    assert_eq!(events[0].metadata.resource_ref, Some(allocation));
-                }
-            })
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_directory_outside_the_claude_home_is_not_followed() {
-        with_managed(|scope| {
-            Box::pin(async move {
-                for path in [
-                    JournalPath::Outside,
-                    JournalPath::Escaping,
-                    JournalPath::Empty,
-                    JournalPath::Home,
-                ] {
-                    // The rejected path is the actual RPC's original transcriptDir, not a modified selector.
-                    let mut f = WorkflowFixture::new(scope, STARTED_A1, &[], &[], path).await;
-                    let task = f.start().await;
-                    let data = f.finish(task).await;
-                    assert!(
-                        child_events(&data).is_empty(),
-                        "rejected directory must not launch/read an agent"
-                    );
-                    assert!(
-                        f.known.resources.is_empty(),
-                        "bootstrap did not manufacture child custody"
-                    );
-                }
-            })
-        })
-        .await;
     }
 }

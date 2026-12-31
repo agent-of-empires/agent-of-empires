@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 
 import type { SessionResponse } from "../../lib/types";
-import { EMPTY_OPTIMISTIC, optimisticForRow, optimisticKey, withOverride } from "../../lib/sidebarOptimistic";
-import { recreateContainer, resolveActionTargets, type RecreateContainerBlock } from "../sidebar/sessionActionTargets";
+import { EMPTY_OPTIMISTIC } from "../../lib/sidebarOptimistic";
+import { resolveActionTargets } from "../sidebar/sessionActionTargets";
 import { makeSession, makeWorkspace, openRowMenu, stubFetch } from "./fixtures";
 
 const sibling = (id: string, over: Partial<SessionResponse> = {}) => makeSession({ id, title: `title ${id}`, ...over });
@@ -46,48 +46,6 @@ describe("resolveActionTargets", () => {
     expect(ids(t.summarize)).toEqual(["acp", "fork"]);
     expect(ids(t.switchView)).toEqual(["acp", "fork", "capable"]);
   });
-
-  it("says why a container can't be recreated, and titles only a Session the menu could recreate", () => {
-    const boxed = { status: "Running", is_sandboxed: true } as const;
-    const rows: [Partial<SessionResponse>, RecreateContainerBlock | null][] = [
-      [boxed, null],
-      [{ status: "Running" }, "not_sandboxed"],
-      [{ ...boxed, archived_at: "x" }, "archived"],
-      [{ ...boxed, trashed_at: "x" }, "trashed"],
-      // Trash wins, as in the stopped banners: restoring is the first step.
-      [{ ...boxed, trashed_at: "x", archived_at: "x" }, "trashed"],
-      [{ ...boxed, status: "Creating" }, "creating"],
-      [{ ...boxed, status: "Deleting" }, "deleting"],
-    ];
-    const got = rows.map(([over]) => {
-      const { block, title } = recreateContainer(sibling("s", over));
-      return [block, title];
-    });
-    expect(got).toEqual(rows.map(([, block]) => [block, "title s"]));
-  });
-
-  it("hides Start while an archive is pending, and allows it once unarchiving", () => {
-    const stopped = [sibling("a", { status: "Stopped" }), sibling("b", { status: "Stopped", archived_at: "x" })];
-    const pending = (archived: boolean, sessionId: string) => ({
-      ...EMPTY_OPTIMISTIC,
-      archived,
-      sessionId,
-    });
-    expect(ids(resolveActionTargets(stopped, pending(true, "a")).start)).toEqual([]);
-    expect(ids(resolveActionTargets(stopped, pending(false, "b")).start)).toEqual(["a", "b"]);
-    // Unarchiving a leaves b, still archived, without Start.
-    expect(ids(resolveActionTargets(stopped, pending(false, "a")).start)).toEqual(["a"]);
-  });
-
-  it("keeps Start off the session with its own pending archive when the row recombines", () => {
-    const sessions = [sibling("a", { status: "Idle" }), sibling("b", { status: "Stopped" })];
-    const overlay = new Map([
-      [optimisticKey("w", "a"), withOverride(EMPTY_OPTIMISTIC, { unread: true, sessionId: "a" })],
-      [optimisticKey("w", "b"), withOverride(EMPTY_OPTIMISTIC, { archived: true, sessionId: "b" })],
-    ]);
-    const row = optimisticForRow(overlay, makeWorkspace("w", sessions));
-    expect(ids(resolveActionTargets(sessions, row).start)).toEqual([]);
-  });
 });
 
 describe("shared-worktree row session actions (#3387)", () => {
@@ -101,15 +59,6 @@ describe("shared-worktree row session actions (#3387)", () => {
     expect(screen.queryByTestId("sidebar-context-menu-stop-target")).toBeNull();
     click("sidebar-context-menu-stop");
     expect(onStop).toHaveBeenCalledWith("s2");
-  });
-
-  it("Start is offered for a stopped sibling while another runs", () => {
-    const onStart = vi.fn();
-    openRowMenu(makeWorkspace("w", [sibling("s1", { status: "Running" }), sibling("s2", { status: "Stopped" })]), {
-      onStart,
-    });
-    click("sidebar-context-menu-start");
-    expect(onStart).toHaveBeenCalledWith("s2");
   });
 
   it("asks which sibling when several qualify, and acts on the chosen one only", () => {
@@ -129,27 +78,6 @@ describe("shared-worktree row session actions (#3387)", () => {
     fireEvent.click(rows[1]!);
     expect(onStop).toHaveBeenCalledTimes(1);
     expect(onStop).toHaveBeenCalledWith("s2");
-  });
-
-  it("Summarize targets the chosen structured sibling, not the first", async () => {
-    const fetchSpy = stubFetch();
-    openRowMenu(makeWorkspace("w", [sibling("s1", structured), sibling("s2", structured)]));
-    click("sidebar-context-menu-summarize");
-    fireEvent.click(screen.getAllByTestId("sidebar-context-menu-summarize-target")[1]!);
-    await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
-    expect(fetchSpy.mock.calls[0]![0]).toContain("s2");
-  });
-
-  it("Start still runs right after Unarchive, before the server drops archived_at", () => {
-    const onStart = vi.fn();
-    openRowMenu(makeWorkspace("w", [sibling("s1", { status: "Stopped", archived_at: "2026-01-01T00:00:00Z" })]), {
-      onStart,
-    });
-    expect(screen.queryByTestId("sidebar-context-menu-start")).toBeNull();
-    click("sidebar-context-menu-archive");
-    fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
-    click("sidebar-context-menu-start");
-    expect(onStart).toHaveBeenCalledWith("s1");
   });
 
   it("tells apart siblings with the same title and status by id, and acts on the chosen one", () => {

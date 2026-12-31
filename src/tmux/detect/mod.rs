@@ -1,20 +1,22 @@
 //! Manifest-driven pane status detection: each agent's rules
-//! (`manifests/<agent>.toml`) name a state, a screen [`region`], a priority and
+//! (`manifests/<agent>.toml`) name a state, a screen `region`, a priority and
 //! a matcher; the highest matching priority wins. The hook file is a rule too.
 
 mod adapter;
+mod declared;
 mod input_line;
 mod manifest;
-mod omp;
 mod region;
+
+pub use declared::DeclaredRule;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::session::Status;
 use adapter::Adapter;
-pub use adapter::{CapturePolicy, CaptureScope};
-pub use input_line::InputLine;
+pub use adapter::CapturePolicy;
+pub use input_line::{InputLine, InputLineWait};
 pub use manifest::HookObservation;
 use manifest::Manifest;
 use region::Rows;
@@ -68,7 +70,6 @@ const MANIFEST_SOURCES: &[(&str, &str, &Adapter)] = &[
         include_str!("manifests/codex.toml"),
         &adapter::PLAIN,
     ),
-    ("omp", include_str!("manifests/omp.toml"), &omp::ADAPTER),
 ];
 
 /// What one capture says about a session.
@@ -101,24 +102,28 @@ impl Detection<'_> {
 pub struct Observation<'a> {
     title: &'a str,
     hook: Option<HookObservation>,
-    live_owned: bool,
 }
 
 impl<'a> Observation<'a> {
-    pub fn new(title: &'a str, hook: Option<HookObservation>, live_owned: bool) -> Self {
-        Self {
-            title,
-            hook,
-            live_owned,
-        }
+    pub fn new(title: &'a str, hook: Option<HookObservation>) -> Self {
+        Self { title, hook }
+    }
+
+    pub fn hook(&self) -> Option<HookObservation> {
+        self.hook
     }
 }
 
-/// Adapter-defined semantic identity of non-screen evidence.
+/// The detector and adapter-defined identity of non-screen evidence, which a cached
+/// verdict is only reusable under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservationKey {
     detector: &'static str,
-    token: u64,
+    /// The compiled detector itself, so replacing a plugin's declared rules invalidates a
+    /// cached verdict even though the agent name and evidence are unchanged.
+    identity: usize,
+    /// The adapter's semantic identity of the non-screen evidence, when it has one.
+    token: Option<u64>,
 }
 
 pub(super) struct Detector {
@@ -139,21 +144,19 @@ impl Detector {
         self.manifest.hook_age_bounds()
     }
 
-    pub(super) fn observation_key(
-        &'static self,
-        observation: &Observation<'_>,
-    ) -> Option<ObservationKey> {
-        (self.adapter.observation_token)(observation).map(|token| ObservationKey {
+    pub(super) fn observation_key(&'static self, observation: &Observation<'_>) -> ObservationKey {
+        ObservationKey {
             detector: &self.manifest.id,
-            token,
-        })
+            identity: std::ptr::from_ref(self) as usize,
+            token: (self.adapter.observation_token)(observation),
+        }
     }
 
     pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
         self.manifest.mode_label(screen)
     }
 
-    pub(super) fn detect<'a>(
+    pub fn detect<'a>(
         &'static self,
         screen: &'a str,
         observation: &Observation<'a>,
@@ -196,15 +199,62 @@ static MANIFESTS: LazyLock<HashMap<&'static str, Detector>> = LazyLock::new(|| {
     map
 });
 
+/// A built-in manifest outranks a plugin's declared rules, unless the Session's launch owner
+/// says otherwise: see [`declared_detector_of`].
 pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
-    MANIFESTS.get(agent)
+    MANIFESTS.get(agent).or_else(|| declared::detector(agent))
+}
+
+/// The rules `owner` declared for `agent`, which outrank the built-in manifest for a Session
+/// whose launch owner names that plugin id (ADR 0008).
+pub(super) fn declared_detector_of(agent: &str, owner: &str) -> Option<&'static Detector> {
+    declared::detector_of(agent, owner)
+}
+
+/// Replaces the pane rules plugins declared for their agents. An agent left out
+/// stops being read from its pane.
+pub fn install_declared_pane_rules(declarations: Vec<(String, String, Vec<DeclaredRule>)>) {
+    declared::install(declarations);
+}
+
+/// The declared pane rules currently installed, for tests that restore them.
+#[cfg(test)]
+pub fn declared_pane_rules() -> Vec<(String, String, Vec<DeclaredRule>)> {
+    declared::snapshot()
+}
+
+/// Detection from an agent's declared pane rules alone, `None` when it declares
+/// none, so a caller can keep its own detector for every other agent. With `owner`, only
+/// the rules that plugin declared count.
+pub fn declared_detection<'a>(
+    agent: &str,
+    owner: Option<&str>,
+    screen: &'a str,
+) -> Option<Detection<'a>> {
+    let detector = match owner {
+        Some(plugin) => declared::detector_of(agent, plugin)?,
+        None => declared::detector(agent)?,
+    };
+    Some(detector.detect(screen, &Observation::new("", None)))
 }
 
 pub(super) fn plain_capture_policy() -> CapturePolicy {
     adapter::PLAIN.capture
 }
 
+/// Whether the host compiles a manifest for `agent`, which is what a prompt
+/// reading surface needs; [`has_detector`] also covers a plugin's declared rules.
 pub fn has_manifest(agent: &str) -> bool {
+    MANIFESTS.contains_key(agent)
+}
+
+/// Whether `plugin` has pane rules installed for `agent`.
+pub fn declares_pane_rules(agent: &str, plugin: &str) -> bool {
+    declared::detector_of(agent, plugin).is_some()
+}
+
+/// Whether any pane detector reads `agent`, built-in or declared.
+pub fn has_detector(agent: &str) -> bool {
     detector(agent).is_some()
 }
 
@@ -276,8 +326,8 @@ pub fn detect_with_manifest_source(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn submitted_prompt_from_source<'a>(source: &str, line: &'a str) -> Option<&'a str> {
+#[cfg(any(test, debug_assertions))]
+pub fn submitted_prompt_from_source<'a>(source: &str, line: &'a str) -> Option<&'a str> {
     let manifest = Manifest::parse(source, adapter::PLAIN.evidence_names).expect("manifest");
     strip_prompt(&manifest, line)
 }
@@ -301,7 +351,7 @@ pub(crate) fn rule_matches(
     hook: Option<HookObservation>,
 ) -> bool {
     let detector = detector(agent).expect("agent has a manifest");
-    let observation = Observation::new(osc_title, hook, true);
+    let observation = Observation::new(osc_title, hook);
     (detector.adapter.rule_matches)(&detector.manifest, rule_id, Rows::new(screen), &observation)
 }
 
@@ -317,6 +367,7 @@ pub(crate) fn rule_max_age(agent: &str, rule_id: &str) -> Option<std::time::Dura
 
 #[cfg(test)]
 mod tests {
+    use super::adapter::CaptureScope;
     use super::*;
 
     #[test]
@@ -342,7 +393,7 @@ region = "prompt_box_body"
 contains = ["draft"]
 "#;
         let winner = |pane: &str| {
-            detect_with_manifest_source(source, pane, &Observation::new("", None, true))
+            detect_with_manifest_source(source, pane, &Observation::new("", None))
                 .expect("manifest compiles")
                 .detection
                 .map(|d| d.rule)
@@ -465,7 +516,7 @@ contains = ["viewer"]
             ("first error\nother error", Some(Status::Error), None),
             ("first error\nviewer", None, None),
         ] {
-            let detection = DETECTOR.detect(pane, &Observation::new("", None, true));
+            let detection = DETECTOR.detect(pane, &Observation::new("", None));
             assert_eq!(detection.status, status, "{pane}");
             assert_eq!(detection.diagnostic, diagnostic, "{pane}");
         }

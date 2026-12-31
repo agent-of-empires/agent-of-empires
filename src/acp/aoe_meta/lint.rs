@@ -2,9 +2,15 @@
 //! NDJSON stream, one JSON-RPC frame per line.
 
 use super::ordering::{Arrival, ArrivalOrder};
-use super::{Envelope, EnvelopeError, LeaseVerb, ProxyHello, RunState};
+use super::{Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
+use crate::acp::acp_client::session_identity::{
+    register_child, stamp_delivered, ChildRoute, Tombstones,
+};
+use agent_client_protocol::v1::schema::{
+    Meta, SessionId, SessionNotification, SessionUpdate, SubagentUpdate,
+};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -25,6 +31,10 @@ pub struct LintOptions {
 struct Seen {
     line: usize,
     update_kind: String,
+    completes_call: bool,
+    /// `(sessionId, toolCallId)`: ids are unique within a session only.
+    tool_call: Option<(String, String)>,
+    subagent: Option<SessionNotification>,
     envelope: Option<Envelope>,
 }
 
@@ -40,17 +50,56 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         })
     };
     let mut hello_line: Option<usize> = None;
+    let mut handles: Option<BTreeSet<Primitive>> = None;
     // The whole update, so a reused key on a different tool call is caught.
     let mut keys: HashMap<String, serde_json::Value> = HashMap::new();
     let mut leases: HashSet<String> = HashSet::new();
     // Open background tasks and workflow runs, by primitive and id.
     let mut runs: HashSet<(&'static str, String)> = HashSet::new();
+    let mut started: HashSet<(String, String)> = HashSet::new();
+    // Subagent routes, kept by the runtime's own admission and eviction.
+    let mut children: HashMap<SessionId, ChildRoute> = HashMap::new();
+    let mut evicted = Tombstones::default();
+    let mut idle_clock = 0;
+    // Announcements delivered before the session opened, stamped when it does.
+    let mut deferred: Vec<(SessionId, SubagentUpdate)> = Vec::new();
     let mut order: ArrivalOrder<Seen> = ArrivalOrder::default();
-    let mut session: Option<String> = None;
+    // The runtime buffers what precedes the response that opens the session, then
+    // admits only that session and the children announced before each frame. So
+    // read ahead to that response. A result with no id that no update preceded
+    // (`authenticate`) opens nothing.
+    let mut rest = reader.lines();
+    let mut ahead = Vec::new();
+    let mut session = None;
+    let mut updated = false;
+    for line in rest.by_ref() {
+        let failed = line.is_err();
+        let frame = line
+            .as_ref()
+            .ok()
+            .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+        ahead.push(line);
+        if let Some(f) = frame {
+            updated |= f["method"] == "session/update";
+            let id = f.pointer("/result/sessionId").and_then(|v| v.as_str());
+            if f.get("result").is_some()
+                && f.pointer("/result/protocolVersion").is_none()
+                && (id.is_some() || updated)
+            {
+                session = id.map(str::to_string);
+                break;
+            }
+        }
+        if failed {
+            break;
+        }
+    }
+    // Nothing is evicted while the runtime still buffers.
+    let mut established = session.is_none();
     // Session carried by updates before the first result.
     let mut early_session: Option<String> = None;
 
-    for (index, line) in reader.lines().enumerate() {
+    for (index, line) in ahead.into_iter().chain(rest).enumerate() {
         let n = index + 1;
         let line = match line {
             Ok(line) if line.trim().is_empty() => continue,
@@ -76,8 +125,20 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 keys.clear();
                 leases.clear();
                 runs.clear();
+                started.clear();
                 order.session_reset();
             }
+            // A later session's children count only once announced after its
+            // result: the stream does not show what the runtime buffered for it.
+            if session.as_deref() != Some(id) {
+                children.clear();
+                evicted = Tombstones::default();
+            }
+            // The runtime stamps the idle ones after it registers all of them.
+            for (parent, update) in deferred.drain(..) {
+                stamp_delivered(&mut children, &mut idle_clock, &parent, &update);
+            }
+            established = true;
             session = Some(id.to_string());
         }
 
@@ -99,13 +160,22 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 Ok(_) if hello_line.is_some() => {
                     add(n, "duplicate_hello", "second proxy hello".into())
                 }
-                Ok(_) => hello_line = Some(n),
+                Ok(hello) => {
+                    hello_line = Some(n);
+                    handles = hello.map(|h| h.handles);
+                }
                 Err(e) => add(n, "invalid_hello", e.to_string()),
             }
             continue;
         }
 
-        if frame.get("method").and_then(|m| m.as_str()) != Some("session/update") {
+        let method = frame.get("method").and_then(|m| m.as_str());
+        if method != Some("session/update") {
+            for meta in request_metas(&frame) {
+                if let Err(e) = Envelope::from_meta(meta) {
+                    add(n, code_of(&e), e.to_string());
+                }
+            }
             continue;
         }
         if session.is_none() && early_session.is_none() {
@@ -124,10 +194,26 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             .to_string();
         // The runtime drops an update for another session before it reads the
         // envelope, but the frame still holds its adapter position.
-        let foreign = frame
-            .pointer("/params/sessionId")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| session.as_deref().is_some_and(|current| current != id));
+        let frame_session = frame.pointer("/params/sessionId").and_then(|v| v.as_str());
+        let foreign = frame_session.is_some_and(|id| {
+            session.as_deref().is_some_and(|current| current != id)
+                && !children.contains_key(&SessionId::new(id.to_string()))
+        });
+        let subagent = (update_kind == "subagent_update")
+            .then(|| serde_json::from_value::<SessionNotification>(frame["params"].clone()).ok())
+            .flatten();
+        // An admitted session's announcement admits the child frames after it.
+        if let (Some(announcement), false, Some(root)) = (&subagent, foreign, &session) {
+            let root = SessionId::new(root.clone());
+            register_child(
+                &mut children,
+                &mut evicted,
+                Some(&root),
+                announcement,
+                None,
+                established,
+            );
+        }
         if foreign && super::is_anchored(update) {
             continue;
         }
@@ -135,18 +221,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             _ if foreign => None,
             Ok(envelope) => envelope,
             Err(e) => {
-                let code = match e {
-                    EnvelopeError::UnsupportedVersion(_) => "unsupported_version",
-                    EnvelopeError::EmptyKey => "empty_key",
-                    EnvelopeError::BadLeaseTtl(_) => "bad_lease_ttl",
-                    EnvelopeError::BlankId(_) => "blank_id",
-                    EnvelopeError::BadLifecycleTtl(..) => "bad_lifecycle_ttl",
-                    EnvelopeError::BadProgress => "bad_progress",
-                    EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
-                    EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
-                    EnvelopeError::Malformed(_) => "bad_envelope",
-                };
-                add(n, code, e.to_string());
+                add(n, code_of(&e), e.to_string());
                 // An invalid tailer frame still takes no adapter frame number.
                 if super::is_anchored(update) {
                     continue;
@@ -155,6 +230,19 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             }
         };
         if let Some(env) = &envelope {
+            if let Some(unclaimed) = handles
+                .as_ref()
+                .and_then(|h| env.primitives().into_iter().find(|p| !h.contains(p)))
+            {
+                add(
+                    n,
+                    "unclaimed_primitive",
+                    format!(
+                        "_meta.aoe carries {}, which the hello does not handle",
+                        unclaimed.as_str()
+                    ),
+                );
+            }
             match keys.get(&env.key) {
                 Some(first) if first != update => add(
                     n,
@@ -176,7 +264,20 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         };
         let seen = Seen {
             line: n,
+            completes_call: matches!(update_kind.as_str(), "tool_call" | "tool_call_update")
+                && update.get("status").and_then(|s| s.as_str()) == Some("completed"),
             update_kind,
+            tool_call: update
+                .get("toolCallId")
+                .and_then(|id| id.as_str())
+                .filter(|_| !foreign)
+                .map(|id| {
+                    (
+                        frame_session.unwrap_or_default().to_string(),
+                        id.to_string(),
+                    )
+                }),
+            subagent: subagent.filter(|_| !foreign),
             envelope: envelope.clone(),
         };
         let delivered = match order.arrive(arrival, seen) {
@@ -187,18 +288,52 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             }
         };
         for seen in delivered {
+            // An ephemeral frame never reaches the reducer, so it starts nothing.
+            let ephemeral = seen.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true);
+            if let Some(call) = &seen.tool_call {
+                if seen.update_kind == "tool_call" && !ephemeral && !started.insert(call.clone()) {
+                    add(
+                        seen.line,
+                        "tool_call_replayed",
+                        format!("tool_call {:?} was already started", call.1),
+                    );
+                }
+            }
+            if let (Some(announcement), false) = (&seen.subagent, ephemeral) {
+                if let SessionUpdate::SubagentUpdate(update) = &announcement.update {
+                    let parent = &announcement.session_id;
+                    if established {
+                        stamp_delivered(&mut children, &mut idle_clock, parent, update);
+                    } else {
+                        deferred.push((parent.clone(), update.clone()));
+                    }
+                }
+            }
             let Some(env) = seen.envelope else { continue };
             if seen.update_kind != "tool_call"
                 && (env.parent_tool_call.is_some()
                     || env.memory_recall.is_some()
-                    || env.plan_proposal.is_some())
+                    || env.plan_proposal.is_some()
+                    || env.tool_presentation.is_some())
             {
                 add(
                     seen.line,
                     "primitive_on_wrong_update",
-                    "parent_tool_call, memory_recall and plan_proposal are read on tool_call updates only"
+                    "parent_tool_call, memory_recall, plan_proposal and tool_presentation are read on tool_call updates only"
                         .into(),
                 );
+            }
+            if env.output_redacted == Some(true) && !seen.completes_call {
+                add(
+                    seen.line,
+                    "primitive_on_wrong_update",
+                    "output_redacted is read on a tool_call or tool_call_update with status completed only"
+                        .into(),
+                );
+            }
+            // A `background_task` `ended` naming its call ends a monitor.
+            if let (Some(_), Some((_, call))) = (&env.monitor, seen.tool_call) {
+                runs.insert(("background_task", call));
             }
             let tracked = [
                 (
@@ -263,397 +398,290 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
     findings
 }
 
+fn code_of(error: &EnvelopeError) -> &'static str {
+    match error {
+        EnvelopeError::UnsupportedVersion(_) => "unsupported_version",
+        EnvelopeError::EmptyKey => "empty_key",
+        EnvelopeError::BadLeaseTtl(_) => "bad_lease_ttl",
+        EnvelopeError::BlankId(_) => "blank_id",
+        EnvelopeError::BadLifecycleTtl(..) => "bad_lifecycle_ttl",
+        EnvelopeError::OutcomeOnStart(_) => "outcome_on_start",
+        EnvelopeError::BadProgress => "bad_progress",
+        EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
+        EnvelopeError::BadResetsAt(_) => "bad_resets_at",
+        EnvelopeError::WindowTooLong => "window_too_long",
+        EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
+        EnvelopeError::ToolPresentationTooLong(_) => "tool_presentation_too_long",
+        EnvelopeError::Malformed(_) => "bad_envelope",
+    }
+}
+
+/// The `_meta` objects the runtime reads on a client-bound request.
+fn request_metas(frame: &serde_json::Value) -> Vec<&Meta> {
+    fn items(list: Option<&serde_json::Value>) -> impl Iterator<Item = &serde_json::Value> {
+        list.and_then(|l| l.as_array()).into_iter().flatten()
+    }
+    let params = &frame["params"];
+    let mut holders = vec![params];
+    match frame["method"].as_str() {
+        Some("session/request_permission") => holders.extend(items(params.get("options"))),
+        Some("elicitation/create") => {
+            let properties = params.pointer("/requestedSchema/properties");
+            for (_, property) in properties.and_then(|p| p.as_object()).into_iter().flatten() {
+                holders.extend(items(property.get("oneOf")));
+                holders.extend(items(property.pointer("/items/anyOf")));
+            }
+        }
+        _ => return Vec::new(),
+    }
+    holders
+        .into_iter()
+        .filter_map(|h| h.get("_meta")?.as_object())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::acp_client::session_identity::MAX_CHILDREN;
+    use serde_json::json;
 
-    const HELLO: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":2}}}}}"#;
-
-    fn update_of(kind: &str, meta: &str) -> String {
-        format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"{kind}","_meta":{{"aoe":{meta}}}}}}}}}"#
-        )
-    }
-
-    fn tool_call(id: &str, meta: &str) -> String {
-        format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"tool_call","toolCallId":"{id}","title":"T","_meta":{{"aoe":{meta}}}}}}}}}"#
-        )
-    }
-
-    fn update(meta: &str) -> String {
-        update_of("agent_message_chunk", meta)
-    }
-
-    fn in_session(id: &str, frame: String) -> String {
-        frame.replace(r#""sessionId":"s""#, &format!(r#""sessionId":"{id}""#))
-    }
-
-    fn run(lines: &[String], require_hello: bool) -> Vec<&'static str> {
-        let text = lines.join("\n");
-        lint(text.as_bytes(), LintOptions { require_hello })
+    #[test]
+    fn a_monitor_on_a_call_is_the_start_its_end_names() {
+        let update = |call: &str, aoe: serde_json::Value| {
+            json!({"method": "session/update", "params": {"sessionId": "s", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": call, "title": "T", "_meta": {"aoe": aoe}
+            }}})
+            .to_string()
+        };
+        let ended = |key: &str, id: &str| json!({"v": 4, "key": key, "background_task": {"id": id, "state": "ended"}});
+        let stream = [
+            update("call-a", json!({"v": 4, "key": "k1", "monitor": {}})),
+            update("stop-1", ended("k2", "call-a")),
+            update("stop-2", ended("k3", "call-b")),
+            // Armed and ended at once, in that order: the second end has nothing left to name.
+            update(
+                "call-c",
+                json!({"v": 4, "key": "k4", "monitor": {},
+                       "background_task": {"id": "call-c", "state": "ended"}}),
+            ),
+            update("stop-3", ended("k5", "call-c")),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
             .into_iter()
-            .map(|f| f.code)
-            .collect()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(found, [(3, "lifecycle_unknown"), (5, "lifecycle_unknown")]);
     }
 
     #[test]
-    fn lint_cases() {
-        let ok_lease = update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":100}}"#);
-        // (name, stream, require_hello, expected finding codes)
-        let cases: Vec<(&str, Vec<String>, bool, Vec<&str>)> = vec![
-            ("clean", vec![HELLO.into(), ok_lease.clone()], true, vec![]),
-            (
-                "no hello required",
-                vec![ok_lease.clone()],
-                true,
-                vec!["hello_missing"],
-            ),
-            ("no hello optional", vec![ok_lease.clone()], false, vec![]),
-            (
-                "bad hello",
-                vec![HELLO.replace("\"protocol_version\":1", "\"protocol_version\":7")],
-                false,
-                vec!["invalid_hello"],
-            ),
-            (
-                "duplicate hello",
-                vec![HELLO.into(), HELLO.into()],
-                false,
-                vec!["duplicate_hello"],
-            ),
-            (
-                "not json",
-                vec!["{nope".into()],
-                false,
-                vec!["invalid_json"],
-            ),
-            (
-                "missing key",
-                vec![update(r#"{"v":2}"#)],
-                false,
-                vec!["bad_envelope"],
-            ),
-            (
-                "empty key",
-                vec![update(r#"{"v":2,"key":""}"#)],
-                false,
-                vec!["empty_key"],
-            ),
-            (
-                "future version",
-                vec![update(r#"{"v":3,"key":"a"}"#)],
-                false,
-                vec!["unsupported_version"],
-            ),
-            (
-                "acquire without ttl",
-                vec![update(
-                    r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy"}}"#,
-                )],
-                false,
-                vec!["bad_lease_ttl"],
-            ),
-            (
-                "renew unknown lease",
-                vec![update(
-                    r#"{"v":2,"key":"a","lease":{"id":"l","kind":"task","op":"renew","ttl_ms":5}}"#,
-                )],
-                false,
-                vec!["lease_unknown"],
-            ),
-            (
-                "same key same payload",
-                vec![
-                    update(r#"{"v":2,"key":"a","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"a","ephemeral":true}"#),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "same key other payload",
-                vec![
-                    update(r#"{"v":2,"key":"a","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"a","ephemeral":false}"#),
-                ],
-                false,
-                vec!["key_conflict"],
-            ),
-            (
-                "key reused for a different update after a new session",
-                vec![
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", tool_call("t2", r#"{"v":2,"key":"k"}"#)),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "a late old-session frame is not checked in the new key space",
-                vec![
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", tool_call("t1", r#"{"v":2,"key":"k"}"#)),
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", tool_call("t2", r#"{"v":2,"key":"k"}"#)),
-                    in_session("s1", tool_call("t3", r#"{"v":2,"key":"k"}"#)),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "a late old-session frame still takes its adapter number",
-                vec![
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session(
-                        "s2",
-                        update(r#"{"v":2,"key":"t","after_adapter_sequence":1,"ephemeral":true}"#),
-                    ),
-                    in_session("s1", update(r#"{"v":2,"key":"late"}"#)),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "key reused for a different update in the same session",
-                vec![
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", tool_call("t1", r#"{"v":2,"key":"k"}"#)),
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", tool_call("t2", r#"{"v":2,"key":"k"}"#)),
-                ],
-                false,
-                vec!["key_conflict"],
-            ),
-            (
-                "an invalid anchored frame is not an adapter frame",
-                vec![
-                    update(r#"{"v":2,"key":"","after_adapter_sequence":1}"#),
-                    update(r#"{"v":2,"key":"t","after_adapter_sequence":1,"ephemeral":true}"#),
-                ],
-                false,
-                vec!["empty_key", "sequence_beyond_stream"],
-            ),
-            (
-                "same envelope on a different tool call",
-                vec![
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
-                    tool_call("t2", r#"{"v":2,"key":"k"}"#),
-                ],
-                false,
-                vec!["key_conflict"],
-            ),
-            (
-                "identical retransmission of a tool call",
-                vec![
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
-                    tool_call("t1", r#"{"v":2,"key":"k"}"#),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "anchor past the end",
-                vec![
-                    update(r#"{"v":2,"key":"a","after_adapter_sequence":2,"ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"b"}"#),
-                ],
-                false,
-                vec!["sequence_beyond_stream"],
-            ),
-            (
-                "a retransmitted adapter frame still takes its number",
-                vec![
-                    update(r#"{"v":2,"key":"k","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"k","ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"t","after_adapter_sequence":2,"ephemeral":true}"#),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "anchor reached",
-                vec![
-                    update(r#"{"v":2,"key":"a","after_adapter_sequence":1,"ephemeral":true}"#),
-                    update(r#"{"v":2,"key":"b"}"#),
-                ],
-                false,
-                vec![],
-            ),
-        ];
-        let hello_on_session_new = HELLO.replace("\"protocolVersion\":1,", "");
-        let flood: Vec<String> = (0..=super::super::ordering::MAX_HELD)
-            .map(|n| {
-                update(&format!(
-                    r#"{{"v":2,"key":"h{n}","after_adapter_sequence":2,"ephemeral":true}}"#
-                ))
+    fn output_redacted_belongs_on_the_completing_frame() {
+        let stream = ["in_progress", "completed"]
+            .map(|status| {
+                json!({"method": "session/update", "params": {"sessionId": "s", "update": {
+                    "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": status,
+                    "_meta": {"aoe": {"v": 5, "key": status, "output_redacted": true}}
+                }}})
+                .to_string()
             })
-            .chain([
-                update(r#"{"v":2,"key":"p1"}"#),
-                update(r#"{"v":2,"key":"p2"}"#),
-            ])
+            .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
             .collect();
-        let mut cases = cases;
-        cases.extend([
-            (
-                "hello on a session/new result",
-                vec![hello_on_session_new],
-                true,
-                vec!["hello_missing", "hello_misplaced"],
+        assert_eq!(found, [(1, "primitive_on_wrong_update")]);
+    }
+
+    #[test]
+    fn a_second_tool_call_for_a_started_id_is_a_replay() {
+        let update = |session: &str, id: &str, aoe: Option<serde_json::Value>| {
+            let mut frame = json!({"method": "session/update", "params": {"sessionId": session,
+                "update": {"sessionUpdate": "tool_call", "toolCallId": id, "title": "T"}}});
+            if let Some(aoe) = aoe {
+                frame["params"]["update"]["_meta"] = json!({"aoe": aoe});
+            }
+            frame.to_string()
+        };
+        let announce = |parent: &str, child: &str| {
+            json!({"method": "session/update", "params": {"sessionId": parent,
+                "update": {"sessionUpdate": "subagent_update", "sessionId": child}}})
+            .to_string()
+        };
+        let new_session = |id: &str| json!({"result": {"sessionId": id}}).to_string();
+        let keyed = Some(json!({"v": 4, "key": "k1"}));
+        let stream = [
+            new_session("s"),
+            update("s", "a", None),
+            // The annotated copy of a plain adapter frame.
+            update("s", "a", Some(json!({"v": 4, "key": "k0"}))),
+            update("s", "b", keyed.clone()),
+            update("s", "b", keyed),
+            update(
+                "s",
+                "b",
+                Some(json!({"v": 4, "key": "k2", "ephemeral": true})),
             ),
-            (
-                "replayed release is dropped like at runtime",
-                vec![
-                    update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"r","lease":{"id":"l","kind":"busy","op":"release"}}"#),
-                    update(r#"{"v":2,"key":"r","lease":{"id":"l","kind":"busy","op":"release"}}"#),
-                ],
-                false,
-                vec![],
+            update("other", "b", None),
+            announce("s", "child"),
+            announce("child", "grandchild"),
+            update("child", "c", None),
+            update("child", "c", None),
+            update("grandchild", "c", None),
+            update("grandchild", "c", None),
+            // Announced by no admitted session, so still foreign.
+            announce("other", "stray"),
+            update("stray", "a", None),
+            new_session("t"),
+            update("t", "a", None),
+            // A new session drops the old one's children.
+            update("child", "a", None),
+            // Announced before its own session's result: not told apart from a
+            // frame the runtime discarded, so it admits nothing.
+            announce("u", "early"),
+            new_session("u"),
+            update("early", "z", None),
+            update("early", "z", None),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(found, [3, 11, 13].map(|line| (line, "tool_call_replayed")));
+
+        // Before the first result: ids are per session, and only the selected one counts.
+        let stream = [
+            // An `authenticate` response opens no session.
+            json!({"result": {}}).to_string(),
+            update("other", "a", None),
+            update("other", "a", None),
+            update("s", "a", None),
+            update("s", "a", None),
+            new_session("s"),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(found, [5]);
+
+        // Starts the runtime buffers and keeps count; ones it drops do not.
+        let stream = [
+            update("other", "x", None),
+            update("s", "a", None),
+            update("child", "a", None),
+            announce("s", "child"),
+            new_session("s"),
+            update("s", "a", None),
+            update("child", "a", None),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(found, [6]);
+    }
+
+    #[test]
+    fn a_session_opened_again_has_none_of_its_old_children() {
+        let result = |id: &str| json!({"result": {"sessionId": id}}).to_string();
+        let frame = |session: &str, update: serde_json::Value| {
+            json!({"method": "session/update",
+                "params": {"sessionId": session, "update": update}})
+            .to_string()
+        };
+        let call = frame(
+            "child",
+            json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "T"}),
+        );
+        let stream = [
+            result("s"),
+            frame(
+                "s",
+                json!({"sessionUpdate": "subagent_update", "sessionId": "child"}),
             ),
-            (
-                "anchored renewal that precedes its acquire on the wire",
-                vec![
-                    update(r#"{"v":2,"key":"r","after_adapter_sequence":2,"lease":{"id":"l","kind":"busy","op":"renew","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"x"}"#),
-                    update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#),
-                ],
-                false,
-                vec![],
-            ),
-            ("too many frames wait on an anchor", flood, false, vec!["hold_overflow"]),
-            (
-                "plan proposal off a tool call",
-                vec![update(r#"{"v":2,"key":"a","plan_proposal":{"markdown":"- a"}}"#)],
-                false,
-                vec!["primitive_on_wrong_update"],
-            ),
-            (
-                "lifecycle primitives on a plain update",
-                vec![
-                    update(r#"{"v":2,"key":"a","background_task":{"id":"b","state":"started","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5,"progress":{"completed":1,"total":2}}}"#),
-                    update(r#"{"v":2,"key":"c","wakeup":{"at":"2026-01-01T00:00:00Z"},"monitor":{}}"#),
-                    update(r#"{"v":2,"key":"d","background_task":{"id":"b","state":"ended"}}"#),
-                    update(r#"{"v":2,"key":"e","workflow_run":{"id":"w","state":"ended"}}"#),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "ended without a start",
-                vec![update(r#"{"v":2,"key":"a","background_task":{"id":"b","state":"ended"}}"#)],
-                false,
-                vec!["lifecycle_unknown"],
-            ),
-            (
-                "a task end does not close a run of the same id",
-                vec![
-                    update(r#"{"v":2,"key":"a","workflow_run":{"id":"x","state":"started","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"b","background_task":{"id":"x","state":"ended"}}"#),
-                ],
-                false,
-                vec!["lifecycle_unknown"],
-            ),
-            (
-                "ended after its end",
-                vec![
-                    update(r#"{"v":2,"key":"a","background_task":{"id":"b","state":"started","ttl_ms":5}}"#),
-                    update(r#"{"v":2,"key":"b","background_task":{"id":"b","state":"ended"}}"#),
-                    update(r#"{"v":2,"key":"c","background_task":{"id":"b","state":"ended"}}"#),
-                ],
-                false,
-                vec!["lifecycle_unknown"],
-            ),
-            (
-                "invalid lifecycle envelopes",
-                vec![
-                    update(r#"{"v":2,"key":"a","background_task":{"id":" ","state":"ended"}}"#),
-                    update(r#"{"v":2,"key":"b","background_task":{"id":"b","state":"started"}}"#),
-                    update(r#"{"v":2,"key":"c","workflow_run":{"id":"w","state":"started","ttl_ms":5,"progress":{"completed":3,"total":2}}}"#),
-                    update(r#"{"v":2,"key":"d","wakeup":{"at":"soon"}}"#),
-                    update(r#"{"v":2,"key":"e","ephemeral":true,"monitor":{}}"#),
-                ],
-                false,
-                vec!["blank_id", "bad_lifecycle_ttl", "bad_progress", "bad_wakeup_at", "ephemeral_lifecycle"],
-            ),
-            (
-                "a run started in one session is not open in the next",
-                vec![
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"ended"}}"#)),
-                ],
-                false,
-                vec!["lifecycle_unknown"],
-            ),
-            (
-                "a lease held in one session is not held in the next",
-                vec![
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","lease":{"id":"l","kind":"busy","ttl_ms":5}}"#)),
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","lease":{"id":"l","kind":"busy","op":"renew","ttl_ms":5}}"#)),
-                ],
-                false,
-                vec!["lease_unknown"],
-            ),
-            (
-                "the same run started in two sessions and ended in the second",
-                vec![
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    in_session("s2", update(r#"{"v":2,"key":"c","workflow_run":{"id":"w","state":"ended"}}"#)),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "start, renew and end in one session",
-                vec![
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"a","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    in_session("s1", update(r#"{"v":2,"key":"b","workflow_run":{"id":"w","state":"started","ttl_ms":5}}"#)),
-                    in_session("s1", update(r#"{"v":2,"key":"c","workflow_run":{"id":"w","state":"ended"}}"#)),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "first result names a different session than the earlier updates",
-                vec![
-                    in_session("s1", update(r#"{"v":2,"key":"a","background_task":{"id":"x","state":"started","ttl_ms":5}}"#)),
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s2"}}"#.into(),
-                    in_session("s2", update(r#"{"v":2,"key":"b","background_task":{"id":"x","state":"ended"}}"#)),
-                ],
-                false,
-                vec!["lifecycle_unknown"],
-            ),
-            (
-                "first result matches the earlier updates",
-                vec![
-                    in_session("s1", update(r#"{"v":2,"key":"a","background_task":{"id":"x","state":"started","ttl_ms":5}}"#)),
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#.into(),
-                    in_session("s1", update(r#"{"v":2,"key":"b","background_task":{"id":"x","state":"ended"}}"#)),
-                ],
-                false,
-                vec![],
-            ),
-            (
-                "plan proposal on a tool call",
-                vec![update_of("tool_call", r#"{"v":2,"key":"a","plan_proposal":{"markdown":"- a"}}"#)],
-                false,
-                vec![],
-            ),
-        ]);
-        for (name, stream, require_hello, expected) in cases {
-            assert_eq!(run(&stream, require_hello), expected, "{name}");
-        }
+            result("t"),
+            result("s"),
+            call.clone(),
+            call,
+        ]
+        .join("\n");
+        assert_eq!(lint(stream.as_bytes(), LintOptions::default()), []);
+    }
+
+    #[test]
+    fn child_sessions_past_the_route_cap_are_not_checked() {
+        let frame = |session: &str, update: serde_json::Value| {
+            json!({"method": "session/update",
+                "params": {"sessionId": session, "update": update}})
+            .to_string()
+        };
+        let announce = |child: &str| {
+            frame(
+                "s",
+                json!({"sessionUpdate": "subagent_update", "sessionId": child}),
+            )
+        };
+        let twice = |child: &str| {
+            let call = frame(
+                child,
+                json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "T"}),
+            );
+            [call.clone(), call]
+        };
+        let mut stream = vec![json!({"result": {"sessionId": "s"}}).to_string()];
+        stream.extend((0..MAX_CHILDREN).map(|i| announce(&format!("c{i}"))));
+        // Every route is busy, so this one is refused.
+        stream.push(announce("over"));
+        stream.extend(twice("over"));
+        // An idle child makes room for the next one and loses its own route.
+        stream.push(frame(
+            "s",
+            json!({"sessionUpdate": "subagent_update", "sessionId": "c0",
+                   "state": {"state": "idle"}}),
+        ));
+        stream.push(announce("late"));
+        stream.extend(twice("late"));
+        let flagged = stream.len();
+        stream.extend(twice("c0"));
+        let found: Vec<_> = lint(stream.join("\n").as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| f.line)
+            .collect();
+        assert_eq!(found, [flagged]);
+    }
+
+    #[test]
+    fn a_bad_envelope_is_found_where_a_request_is_read() {
+        let bad = json!({"aoe": 1});
+        let good = json!({"aoe": {"v": 4, "key": "k",
+            "option_preview": {"option_id": "no", "markdown": "why"}}});
+        let permission = |params: serde_json::Value| {
+            json!({"method": "session/request_permission", "params": params}).to_string()
+        };
+        let elicitation = |params: serde_json::Value| {
+            json!({"method": "elicitation/create", "params": params}).to_string()
+        };
+        let field = |property: serde_json::Value| {
+            elicitation(json!({"requestedSchema": {"properties": {"q": property}}}))
+        };
+        let stream = [
+            permission(json!({"_meta": bad})),
+            permission(json!({"options": [{"_meta": bad}]})),
+            elicitation(json!({"_meta": bad})),
+            field(json!({"oneOf": [{"_meta": bad}]})),
+            field(json!({"items": {"anyOf": [{"_meta": bad}]}})),
+            permission(json!({"_meta": good, "options": [{"_meta": good}]})),
+            permission(json!({"toolCall": {"_meta": bad, "rawInput": {"_meta": bad}}})),
+        ]
+        .join("\n");
+        let found: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(found, [1, 2, 3, 4, 5].map(|line| (line, "bad_envelope")));
     }
 }

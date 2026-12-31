@@ -2,9 +2,11 @@
 
 mod agent_definition;
 pub mod agent_integration;
+pub mod ask_user;
 pub mod auto_update;
-pub(crate) mod bundled_agents;
+pub mod bundled_agents;
 pub mod changelog;
+pub mod companion_extension;
 pub mod contributions;
 pub mod discover;
 mod execution;
@@ -21,27 +23,40 @@ pub mod update_check;
 pub mod view;
 pub mod worker_logs;
 
-pub(crate) mod automation_policy;
+pub mod automation_policy;
 pub mod host;
 pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
+pub mod message_keys;
+pub mod page_folder;
+pub mod page_search;
+pub mod page_terminal;
+pub mod phone_push;
 pub mod protocol;
 pub mod provider_call;
+pub mod run_files;
 pub mod sandbox;
-pub mod session_api;
+pub mod session_rpc;
 pub mod suggestions;
+pub mod suggestions_rpc;
 pub mod ui_state;
 pub mod worker_call;
-pub(crate) mod worker_requests;
+pub mod worker_requests;
 
 pub mod launch;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use anyhow::Context;
+
 pub fn plugins_dir() -> anyhow::Result<PathBuf> {
-    Ok(crate::session::get_app_dir()?.join("plugins"))
+    Ok(plugins_dir_in(&crate::session::get_app_dir()?))
+}
+
+pub fn plugins_dir_in(app_dir: &std::path::Path) -> PathBuf {
+    app_dir.join("plugins")
 }
 
 static REMOTE_EXPOSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -55,15 +70,42 @@ pub(crate) fn remote_exposure() -> bool {
     REMOTE_EXPOSURE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Remote exposure on until drop; hold it inside a serial test.
+#[cfg(any(test, debug_assertions))]
+pub struct RemoteExposureGuard;
+
+#[cfg(any(test, debug_assertions))]
+impl RemoteExposureGuard {
+    pub fn new() -> Self {
+        set_remote_exposure();
+        Self
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Default for RemoteExposureGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for RemoteExposureGuard {
+    fn drop(&mut self) {
+        REMOTE_EXPOSURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub(crate) type NodeEnv = Vec<(&'static str, std::ffi::OsString)>;
 
-fn resolve_node() -> Option<crate::acp::node::ResolvedNode> {
+fn resolve_node() -> anyhow::Result<crate::acp::node::ResolvedNode> {
     let config = crate::session::Config::load_or_warn();
-    let app_dir = crate::session::get_app_dir().ok()?;
-    let node = crate::acp::node::resolve(&config.acp.node_path, &app_dir).ok()?;
+    let app_dir = crate::session::get_app_dir()?;
+    let node = crate::acp::node::resolve(&config.acp.node_path, &app_dir)?;
     // Builds and workers run in their own cwd, so a relative or bare path must not reach them.
-    let path = absolute_node_path(&node.path, std::env::var_os("PATH"))?;
-    Some(crate::acp::node::ResolvedNode { path, ..node })
+    let path = absolute_node_path(&node.path, std::env::var_os("PATH"))
+        .with_context(|| format!("no absolute path for Node at {}", node.path.display()))?;
+    Ok(crate::acp::node::ResolvedNode { path, ..node })
 }
 
 fn absolute_node_path(
@@ -90,9 +132,13 @@ pub(crate) fn needs_node(manifest: &aoe_plugin_api::PluginManifest) -> bool {
 /// `AOE_NODE` plus a `PATH` led by that node's directory, for build steps and
 /// workers. Empty when no Node resolves.
 pub(crate) fn node_env() -> NodeEnv {
-    resolve_node()
-        .map(|node| node_env_for(&node.path))
-        .unwrap_or_default()
+    match resolve_node() {
+        Ok(node) => node_env_for(&node.path),
+        Err(error) => {
+            tracing::warn!(target: "plugin", %error, "no Node for plugins");
+            NodeEnv::new()
+        }
+    }
 }
 
 fn node_env_for(node: &std::path::Path) -> NodeEnv {
@@ -116,16 +162,14 @@ fn node_env_for(node: &std::path::Path) -> NodeEnv {
 pub(crate) async fn ensure_node() {
     if tokio::task::spawn_blocking(resolve_node)
         .await
-        .ok()
-        .flatten()
-        .is_some()
+        .is_ok_and(|node| node.is_ok())
     {
         return;
     }
     let Ok(app_dir) = crate::session::get_app_dir() else {
         return;
     };
-    if let Err(error) = crate::acp::node::download(&app_dir).await {
+    if let Err(error) = crate::acp::node::download(&app_dir, None).await {
         tracing::warn!(target: "plugin.install", %error, "bundled Node download failed");
     }
 }
@@ -149,6 +193,22 @@ impl<T> RwLockSafe<T> for RwLock<T> {
 
 static REGISTRY: RwLock<Option<Arc<PluginRegistry>>> = RwLock::new(None);
 static REGISTRY_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REGISTRY_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bump_registry_revision() {
+    REGISTRY_REVISION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Changes whenever the Daemon replaces its plugin registry, so Clients can refresh values
+/// derived from plugin declarations even when no UI entry changes.
+pub fn registry_revision() -> u64 {
+    REGISTRY_REVISION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Keeps the registry, and so [`registry_revision`], from changing while held.
+pub fn hold_registry() -> std::sync::RwLockReadGuard<'static, Option<Arc<PluginRegistry>>> {
+    REGISTRY.read_safe()
+}
 
 pub fn registry() -> Arc<PluginRegistry> {
     if let Some(reg) = REGISTRY.read_safe().as_ref() {
@@ -164,6 +224,8 @@ pub fn registry() -> Arc<PluginRegistry> {
     let config = crate::session::Config::load_or_warn();
     let reg = Arc::new(PluginRegistry::load(&config));
     *slot = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
+    bump_registry_revision();
     reg
 }
 
@@ -177,9 +239,24 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let config = crate::session::Config::load_or_warn();
-    let reg = Arc::new(PluginRegistry::load(&config));
-    *REGISTRY.write_safe() = Some(reg.clone());
+    publish_registry(&crate::session::Config::load_or_warn())
+}
+
+/// Like `reload_registry`, but keeps the live registry when the config cannot be read.
+pub fn reload_registry_if_config_reads() -> anyhow::Result<Arc<PluginRegistry>> {
+    let _reload = REGISTRY_RELOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Ok(publish_registry(&crate::session::Config::load()?))
+}
+
+fn publish_registry(config: &crate::session::Config) -> Arc<PluginRegistry> {
+    let reg = Arc::new(PluginRegistry::load(config));
+    // The revision moves under the lock, for `hold_registry`.
+    let mut slot = REGISTRY.write_safe();
+    *slot = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
+    bump_registry_revision();
     reg
 }
 
@@ -187,37 +264,47 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
 ///
 /// Holds the reload lock so a concurrent reload cannot swap the registry
 /// between a test's setup and its assertions.
-#[cfg(test)]
-pub(crate) struct TestRegistryGuard {
+#[cfg(any(test, debug_assertions))]
+pub struct TestRegistryGuard {
     previous: Option<Arc<PluginRegistry>>,
     _reload: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
-        *REGISTRY.write_safe() = self.previous.take();
+        let previous = self.previous.take();
+        let mut slot = REGISTRY.write_safe();
+        *slot = previous.clone();
+        match previous {
+            Some(registry) => agent_integration::install_pane_rules(&registry),
+            None => crate::tmux::detect::install_declared_pane_rules(Vec::new()),
+        }
+        bump_registry_revision();
     }
 }
 
-#[cfg(test)]
-pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
+#[cfg(any(test, debug_assertions))]
+pub fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
     let reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let previous = REGISTRY
-        .write_safe()
-        .replace(Arc::new(PluginRegistry::from_test_plugins(plugins)));
+    let registry = Arc::new(PluginRegistry::from_test_plugins(plugins));
+    let mut slot = REGISTRY.write_safe();
+    let previous = slot.replace(registry.clone());
+    agent_integration::install_pane_rules(&registry);
+    bump_registry_revision();
+    drop(slot);
     TestRegistryGuard {
         previous,
         _reload: reload,
     }
 }
 
-#[cfg(test)]
-pub(crate) struct ReloadRegistryOnDrop;
+#[cfg(any(test, debug_assertions))]
+pub struct ReloadRegistryOnDrop;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for ReloadRegistryOnDrop {
     fn drop(&mut self) {
         let _lock = crate::session::test_support::EnvGuard::unset(&[]);
@@ -226,8 +313,8 @@ impl Drop for ReloadRegistryOnDrop {
 }
 
 /// A `node` script that reports the pinned version, for `AOE_ACP_NODE`.
-#[cfg(all(test, unix))]
-pub(crate) fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+#[cfg(all(any(test, debug_assertions), unix))]
+pub fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let node = dir.join(name);
     std::fs::write(
@@ -239,13 +326,19 @@ pub(crate) fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::P
     )
     .unwrap();
     std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The first exec of a fresh script can outlast the Node probe's timeout on a loaded macOS runner.
+    assert!(std::process::Command::new(&node)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success());
     node
 }
 
 /// Installs a granted, enabled command-worker plugin into the current app dir. `command` is a
 /// TOML array literal.
-#[cfg(test)]
-pub(crate) fn install_test_plugin(
+#[cfg(any(test, debug_assertions))]
+pub fn install_test_plugin(
     plugin_id: &str,
     api_version: u32,
     capabilities: &[&str],
@@ -275,6 +368,8 @@ command = {command}
     let dir = plugins_dir().unwrap().join(plugin_id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+    let parsed = aoe_plugin_api::PluginManifest::from_toml_str(&manifest).unwrap();
+    let run_files = run_files::read(&dir, &parsed).unwrap();
     update_config(|config| {
         config.plugins.insert(
             plugin_id.to_string(),
@@ -282,6 +377,10 @@ command = {command}
                 grant: Some(CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+                    env_policy: None,
+                    run_files: run_files.clone(),
+                    takeover_policy: None,
+                    adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -323,7 +422,7 @@ mod node_env_tests {
         let node = super::write_fake_node(temp.path(), "node");
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
 
-        let env = super::node_env();
+        let env = node_env_for(&super::resolve_node().unwrap().path);
         let get = |k: &str| {
             env.iter()
                 .find(|(key, _)| *key == k)

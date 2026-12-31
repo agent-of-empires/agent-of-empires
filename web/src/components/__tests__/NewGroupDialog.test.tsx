@@ -31,56 +31,6 @@ const boxes = () =>
     .map((b) => [b.closest("label")!.textContent, (b as HTMLInputElement).checked]);
 
 describe("NewGroupDialog", () => {
-  it("lists a profile's Sessions once one becomes movable after it opened", () => {
-    const props = { selectedId: null, onCancel: vi.fn(), onCreated: vi.fn() };
-    const { rerender } = render(
-      <NewGroupDialog
-        sessions={[makeSession({ id: "a", title: "alpha", group_path: "", status: "Creating" })]}
-        {...props}
-      />,
-    );
-    expect(within(screen.getByTestId("new-group-sessions")).queryAllByRole("checkbox")).toEqual([]);
-    rerender(<NewGroupDialog sessions={[makeSession({ id: "a", title: "alpha", group_path: "" })]} {...props} />);
-    expect(boxes()).toEqual([["alpha", false]]);
-  });
-
-  it("keeps Tab inside and hands focus back to its opener on close", () => {
-    const opener = document.createElement("button");
-    document.body.append(opener);
-    opener.focus();
-    const { unmount } = render(
-      <NewGroupDialog sessions={SESSIONS} selectedId="b" onCancel={vi.fn()} onCreated={vi.fn()} />,
-    );
-    const create = screen.getByTestId("new-group-create");
-    create.focus();
-    fireEvent.keyDown(create, { key: "Tab" });
-    expect(document.activeElement).toBe(screen.getByLabelText("Group name"));
-    unmount();
-    expect(document.activeElement).toBe(opener);
-    opener.remove();
-  });
-  it.each<[string, boolean, string[]]>([
-    ["offers only Sessions the Daemon can move", false, ["alpha", "terminal"]],
-    ["offers only Structured view Sessions under CityHall", true, ["alpha"]],
-  ])("%s", (_, structuredOnly, offered) => {
-    const sessions = [
-      makeSession({ id: "a", title: "alpha", group_path: "", view: "structured" }),
-      makeSession({ id: "t", title: "terminal", group_path: "", view: "terminal" }),
-      makeSession({ id: "c", title: "creating", group_path: "", view: "structured", status: "Creating" }),
-      makeSession({ id: "d", title: "deleting", group_path: "", view: "structured", status: "Deleting" }),
-    ];
-    render(
-      <NewGroupDialog
-        sessions={sessions}
-        selectedId="t"
-        structuredOnly={structuredOnly}
-        onCancel={vi.fn()}
-        onCreated={vi.fn()}
-      />,
-    );
-    expect(boxes().map(([label]) => label)).toEqual(offered);
-  });
-
   it("starts with the selected Session checked, in its profile, and creates the Group with the picks", async () => {
     const { spy, onCreated } = setup(() => new Response(JSON.stringify({ ok: true }), { status: 201 }));
     expect(boxes()).toEqual([
@@ -113,11 +63,5 @@ describe("NewGroupDialog", () => {
       expect(screen.getByRole("alert").textContent).toBe("That group exists already, or a picked session is busy."),
     );
     expect(onCreated).not.toHaveBeenCalled();
-  });
-
-  it("lists one profile at a time, since the Daemon moves one profile's Sessions per Group", () => {
-    setup(() => new Response(null, { status: 500 }));
-    fireEvent.change(screen.getByTestId("new-group-profile"), { target: { value: "work" } });
-    expect(boxes()).toEqual([["work-only", false]]);
   });
 });

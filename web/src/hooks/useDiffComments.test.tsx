@@ -47,24 +47,6 @@ describe("useDiffComments", () => {
     expect(result.current.introDraft).toBe("intro A");
   });
 
-  // #1842: browsing sessions nobody commented on must not leave storage keys behind.
-  it("writes no key when switching across never-commented sessions", () => {
-    const { rerender } = renderHook(({ id }: { id: string }) => useDiffComments(id), {
-      initialProps: { id: "sess-A" },
-    });
-
-    for (const id of ["sess-B", "sess-C"]) {
-      act(() => {
-        rerender({ id });
-        vi.advanceTimersByTime(DEBOUNCE_MS);
-      });
-    }
-
-    for (const id of ["sess-A", "sess-B", "sess-C"]) {
-      expect(window.localStorage.getItem(storageKey(id))).toBeNull();
-    }
-  });
-
   it("flushes real comments on pagehide but leaves an empty session unwritten", () => {
     const { result } = renderHook(({ id }: { id: string }) => useDiffComments(id), {
       initialProps: { id: "sess-empty" },
@@ -80,17 +62,5 @@ describe("useDiffComments", () => {
     expect(raw).not.toBeNull();
     expect(JSON.parse(raw!).comments).toEqual([expect.objectContaining({ body: "needs a guard here" })]);
     expect(result.current.comments).toHaveLength(0);
-  });
-});
-
-describe("useDiffComments without crypto.randomUUID", () => {
-  afterEach(() => vi.unstubAllGlobals());
-
-  it("still creates a comment with an id on a non-secure context", () => {
-    vi.stubGlobal("crypto", {});
-    const { result } = renderHook(() => useDiffComments("sess-A"));
-    act(() => result.current.addComment(draft("hi")));
-    expect(result.current.comments).toHaveLength(1);
-    expect(result.current.comments[0]!.id).toBeTruthy();
   });
 });

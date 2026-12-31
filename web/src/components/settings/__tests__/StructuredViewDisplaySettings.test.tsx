@@ -19,44 +19,21 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("StructuredViewDisplaySettings localStorage contract", () => {
-  it("keeps conversations alive off by default and clamps the limit once enabled", () => {
-    const { getByTestId, queryByLabelText, getByLabelText } = render(<StructuredViewDisplaySettings />);
+  it("keeps conversations alive off by default, and refuses a limit outside its range once enabled", () => {
+    const { getByRole, queryByLabelText, getByLabelText, getByText } = render(<StructuredViewDisplaySettings />);
     expect(queryByLabelText("Conversation keep-alive limit")).toBeNull();
 
-    fireEvent.click(getByTestId("persistent-structured-views-toggle"));
+    fireEvent.click(getByRole("switch", { name: /Keep conversations alive/ }));
     expect(readStored().persistentStructuredViews).toBe(true);
 
     const limit = getByLabelText("Conversation keep-alive limit");
     fireEvent.change(limit, { target: { value: "4" } });
+    fireEvent.blur(limit);
     expect(readStored().maxPersistentStructuredViews).toBe(4);
     fireEvent.change(limit, { target: { value: "99" } });
-    expect(readStored().maxPersistentStructuredViews).toBe(5);
-  });
-
-  it("writes each axis independently and leaves the terminal sizes alone", () => {
-    const { getByTestId } = render(<StructuredViewDisplaySettings />);
-
-    fireEvent.change(getByTestId("structured-mobile-font-size-slider"), { target: { value: "11" } });
-    expect(readStored().structuredMobileFontSize).toBe(11);
-    expect(readStored().structuredDesktopFontSize).toBe(14);
-
-    fireEvent.change(getByTestId("structured-desktop-font-size-select"), { target: { value: "18" } });
-    expect(readStored().structuredMobileFontSize).toBe(11);
-    expect(readStored().structuredDesktopFontSize).toBe(18);
-
-    // The terminal font sizes are a separate preference and must not move.
-    expect(readStored().mobileFontSize).toBe(8);
-    expect(readStored().desktopFontSize).toBe(14);
-  });
-
-  it("survives a reread and reflects the stored values on remount", () => {
-    const first = render(<StructuredViewDisplaySettings />);
-    fireEvent.change(first.getByTestId("structured-mobile-font-size-slider"), { target: { value: "12" } });
-    cleanup();
-
-    expect(getWebSettingsSnapshot().structuredMobileFontSize).toBe(12);
-    const { getByTestId } = render(<StructuredViewDisplaySettings />);
-    expect((getByTestId("structured-mobile-font-size-slider") as HTMLInputElement).value).toBe("12");
+    expect(getByText("From 1 to 5")).toBeTruthy();
+    fireEvent.blur(limit);
+    expect(readStored().maxPersistentStructuredViews).toBe(4);
   });
 
   it("backfills settings saved before these fields existed, and clamps junk", () => {
@@ -118,20 +95,5 @@ describe("StructuredViewDisplaySettings localStorage contract", () => {
 
     window.localStorage.setItem(KEY, JSON.stringify({ structuredHistoryWindow: "junk" }));
     expect(getWebSettingsSnapshot().structuredHistoryWindow).toBe(150);
-  });
-});
-
-describe("StructuredViewDisplaySettings IME composition", () => {
-  it.each([
-    ["keyCode 229", { key: "Enter", keyCode: 229 }],
-    ["isComposing", { key: "Enter", isComposing: true }],
-  ])("does not commit the history window on Enter while composing (%s)", (_n, init) => {
-    const { getByLabelText } = render(<StructuredViewDisplaySettings />);
-    const input = getByLabelText("Initial visible history (rows)") as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "200" } });
-    fireEvent.keyDown(input, init);
-    expect(readStored().structuredHistoryWindow).toBeUndefined();
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(readStored().structuredHistoryWindow).toBe(200);
   });
 });

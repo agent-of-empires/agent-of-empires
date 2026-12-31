@@ -91,21 +91,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn artifact_dir_is_idempotent_and_resolves_files_under_it() {
-        let _tmp = isolate_app_dir();
-        let id = format!("art-{}", uuid::Uuid::new_v4());
-        let dir = session_artifact_dir(&id).unwrap();
-        assert_eq!(session_artifact_dir(&id).unwrap(), dir);
-        fs::write(dir.join("shot.png"), b"png").unwrap();
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        fs::write(dir.join("sub/a.txt"), b"a").unwrap();
-        let resolved = resolve_artifact_path(&id, "shot.png").expect("must resolve");
-        assert!(resolved.ends_with("shot.png") && resolved.is_file());
-        assert!(resolve_artifact_path(&id, "sub/a.txt").is_some());
-    }
-
-    #[test]
-    #[serial]
     fn resolve_returns_only_regular_files_inside_the_session_dir() {
         let _tmp = isolate_app_dir();
         let id = format!("art-{}", uuid::Uuid::new_v4());

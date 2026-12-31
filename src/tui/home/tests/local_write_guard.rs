@@ -179,6 +179,7 @@ async fn readonly_trash_restore_bulk_purge_and_force_remove_leave_persisted_owne
         op: LifecycleOperation::Purge,
         generation: 9,
         at: crate::time::Timestamp::now(),
+        owner: None,
     });
     seed_profile("test", std::slice::from_ref(&row));
     let state = native_state(&["test"]).await;
@@ -271,7 +272,7 @@ async fn cityhall_group_policy_rejects_nonstructured_or_cross_profile_but_allows
         row.source_profile = "test".into();
         row.status = Status::Stopped;
         if structured {
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
         }
         seed_profile("test", std::slice::from_ref(&row));
         seed_profile("target", &[]);

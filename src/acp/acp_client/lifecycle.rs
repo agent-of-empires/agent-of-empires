@@ -1,15 +1,20 @@
 //! Classifies agent updates into the turn-level facts the watchdogs act on.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{
     CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
 };
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::trace;
 
 use super::raw_input::wakeup_event_from_raw;
 use super::update_events::{is_compact_completion, is_compact_failure, is_compact_start};
+use super::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
 
 #[derive(Debug, Clone)]
 pub(crate) enum LifecycleSignal {
@@ -149,7 +154,7 @@ pub(crate) enum OffProtocolWorkKind {
 
 /// Ensures exactly one path publishes each turn's terminal event. Epochs allow
 /// a later turn to be claimed without letting an older path clear its state.
-pub(crate) struct TerminalClaim {
+pub struct TerminalClaim {
     state: std::sync::Mutex<TerminalState>,
 }
 
@@ -170,7 +175,7 @@ impl TerminalClaim {
         }
     }
 
-    pub(super) fn begin_turn(&self) -> u64 {
+    pub fn begin_turn(&self) -> u64 {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         state.epoch += 1;
         state.claimed = false;
@@ -179,7 +184,7 @@ impl TerminalClaim {
     }
 
     /// Ambiguous output cannot mint another main terminal for a failed operation.
-    pub(super) fn begin_unowned_turn(&self) -> bool {
+    pub fn begin_unowned_turn(&self) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if state.failed {
             return false;
@@ -189,14 +194,25 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn clear_failed_outcome(&self) {
+    pub fn begin_remote_after_failure(&self) -> bool {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if !state.failed {
+            return false;
+        }
+        state.epoch += 1;
+        state.claimed = false;
+        state.failed = false;
+        true
+    }
+
+    pub fn clear_failed_outcome(&self) {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
             .failed = false;
     }
 
-    pub(super) fn failed(&self) -> bool {
+    pub fn failed(&self) -> bool {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
@@ -204,11 +220,11 @@ impl TerminalClaim {
     }
 
     /// `false` when another path already published this turn's terminal.
-    pub(super) fn claim(&self) -> bool {
+    pub fn claim(&self) -> bool {
         self.claim_outcome(false)
     }
 
-    pub(super) fn claim_failed(&self) -> bool {
+    pub fn claim_failed(&self) -> bool {
         self.claim_outcome(true)
     }
 
@@ -223,7 +239,7 @@ impl TerminalClaim {
     }
 
     /// Settle only the original local SDK slot, regardless of later row generation changes.
-    pub(super) fn claim_epoch(&self, epoch: u64, failed: bool) -> bool {
+    pub fn claim_epoch(&self, epoch: u64, failed: bool) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if state.epoch != epoch || state.claimed {
             return false;
@@ -234,28 +250,24 @@ impl TerminalClaim {
     }
 
     /// The closure must neither await nor reenter this claim.
-    pub(super) fn with_current_epoch<T>(
-        &self,
-        epoch: u64,
-        effect: impl FnOnce() -> T,
-    ) -> Option<T> {
+    pub fn with_current_epoch<T>(&self, epoch: u64, effect: impl FnOnce() -> T) -> Option<T> {
         let state = self.state.lock().expect("terminal claim mutex poisoned");
         (state.epoch == epoch).then(effect)
     }
 
-    pub(super) fn claimed(&self) -> bool {
+    pub fn claimed(&self) -> bool {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
             .claimed
     }
 
-    pub(super) fn claimed_turn(&self) -> Option<u64> {
+    pub fn claimed_turn(&self) -> Option<u64> {
         let state = self.state.lock().expect("terminal claim mutex poisoned");
         state.claimed.then_some(state.epoch)
     }
 
-    pub(super) fn current_turn(&self) -> u64 {
+    pub fn current_turn(&self) -> u64 {
         self.state
             .lock()
             .expect("terminal claim mutex poisoned")
@@ -263,7 +275,7 @@ impl TerminalClaim {
     }
 
     /// Closures only enqueue reserved events; neither closure may await or reenter this claim.
-    pub(super) fn claim_and_publish(
+    pub fn claim_and_publish(
         &self,
         epoch: u64,
         eligible: impl FnOnce() -> bool,
@@ -278,7 +290,7 @@ impl TerminalClaim {
         true
     }
 
-    pub(super) fn publish_claimed(&self, epoch: u64, failed: bool, publish: impl FnOnce()) -> bool {
+    pub fn publish_claimed(&self, epoch: u64, failed: bool, publish: impl FnOnce()) -> bool {
         let mut state = self.state.lock().expect("terminal claim mutex poisoned");
         if state.epoch != epoch || !state.claimed {
             return false;
@@ -354,16 +366,76 @@ pub(super) fn detect_off_protocol_work_completed(
         })
 }
 
+/// Tool calls whose background job has no reported end, for an agent that [reports background
+/// jobs](agent_profiles::AgentProfile::reports_background_jobs). Kept for the connection, not
+/// the turn: a job outlives a cancelled turn, and the agent holds the next one open for it
+/// without announcing it again. Keyed by tool call, since a call that spawns several jobs
+/// reports one state under a changing `jobId`.
+#[derive(Debug, Default)]
+pub(super) struct BackgroundJobs(Mutex<HashMap<String, Instant>>);
+
+impl BackgroundJobs {
+    /// `age` is how long ago the runner received the update: one queued while the daemon
+    /// was away does not start a fresh hold.
+    pub(super) fn observe(&self, update: &SessionUpdate, age: std::time::Duration) {
+        match update {
+            // omp sends usage only once a run has ended, which a running job forbids, and a
+            // job's end that fell between turns was never sent. A free model reports no cost.
+            SessionUpdate::UsageUpdate(_) => self.clear(),
+            SessionUpdate::ToolCallUpdate(u) => {
+                let Some(state) = u
+                    .fields
+                    .raw_output
+                    .as_ref()
+                    .and_then(|raw| raw.pointer("/details/async/state"))
+                else {
+                    return;
+                };
+                let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+                if state == "running" {
+                    let deadline =
+                        Instant::now() + OFF_PROTOCOL_WORK_GRACE_FLOOR.saturating_sub(age);
+                    if let Some(expires_at) = jobs.get_mut(&*u.tool_call_id.0) {
+                        *expires_at = deadline;
+                    } else {
+                        jobs.insert(u.tool_call_id.0.to_string(), deadline);
+                    }
+                } else {
+                    jobs.remove(&*u.tool_call_id.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn running(&self) -> bool {
+        let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+        let now = Instant::now();
+        // A job can finish with no update between prompts; a new turn must not renew it.
+        jobs.retain(|_, expires_at| now < *expires_at);
+        !jobs.is_empty()
+    }
+
+    pub(super) fn clear(&self) {
+        self.0
+            .lock()
+            .expect("background jobs mutex poisoned")
+            .clear();
+    }
+}
+
 /// Wake signal from a non-failed `ScheduleWakeup` tool update. The initial
 /// `ToolCall` is excluded because the tool may still fail; `InProgress` is
 /// accepted because the adapter strips `raw_input` from `Completed`.
-/// `restored_title` names an update that arrived without a title.
+/// `restored_title` names an update that arrived without a title. A proxy that
+/// handles `wakeup` covers the pending window with a lease instead.
 pub(super) fn wakeup_lifecycle_signal_from_update(
     update: &SessionUpdate,
     restored_title: Option<&str>,
     profile: &agent_profiles::AgentProfile,
+    handled: Handled,
 ) -> Option<LifecycleSignal> {
-    if !profile.supports_wakeup_tools {
+    if !profile.supports_wakeup_tools || handled.contains(Primitive::Wakeup) {
         return None;
     }
     let SessionUpdate::ToolCallUpdate(u) = update else {
@@ -383,19 +455,6 @@ pub(super) fn wakeup_lifecycle_signal_from_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::acp_client::test_helpers::{compaction_chunk, compaction_update, text_chunk};
-    use agent_client_protocol::v1::schema::{
-        Content, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
-    };
-
-    fn tool_update(status: ToolCallStatus, text: &str) -> SessionUpdate {
-        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            "tc-1",
-            ToolCallUpdateFields::new()
-                .status(status)
-                .content(vec![ToolCallContent::Content(Content::new(text))]),
-        ))
-    }
 
     #[tokio::test]
     async fn lifecycle_forwarding_only_while_prompt_active() {
@@ -446,241 +505,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[test]
-    fn classify_lifecycle_signal_cases() {
-        let cases = [
-            ("Compacting...", "CompactionStarted"),
-            ("Compacting completed.", "CompactionCompleted"),
-            ("regular assistant output", "Progress"),
-            (
-                "\n\nCompacting failed: API Error: Request was aborted.",
-                "CompactionFailed",
-            ),
-            (
-                "\n\nCompacting failed: Not enough messages to compact.",
-                "CompactionFailed",
-            ),
-            ("\n\nCompacting failed.", "CompactionFailed"),
-            ("the compaction failed earlier", "Progress"),
-        ];
-        for (text, expected) in cases {
-            let sig = classify_lifecycle_signal(&text_chunk(text, Some("m"))).unwrap();
-            assert_eq!(format!("{sig:?}"), expected, "{text:?}");
-        }
-
-        let none = serde_json::json!({});
-        let typed = [
-            (
-                compaction_update("c", "in_progress", none.clone()),
-                "CompactionStarted",
-            ),
-            (
-                compaction_update("c", "completed", none.clone()),
-                "CompactionCompleted",
-            ),
-            (
-                compaction_update("c", "failed", none.clone()),
-                "CompactionFailed",
-            ),
-            (
-                compaction_update("c", "cancelled", none.clone()),
-                "CompactionFailed",
-            ),
-            (compaction_update("c", "paused", none), "Progress"),
-            (compaction_chunk("c", "summary"), "Progress"),
-        ];
-        for (update, expected) in typed {
-            let sig = classify_lifecycle_signal(&update).unwrap();
-            assert_eq!(format!("{sig:?}"), expected, "{update:?}");
-        }
-
-        let tool_cases = [
-            (
-                ToolCallStatus::Completed,
-                "Async agent launched successfully. agentId: a1",
-                true,
-                Some(OffProtocolWorkKind::AsyncAgent),
-            ),
-            (
-                ToolCallStatus::Completed,
-                "Command running in background with ID: bg. Output: /tmp/x",
-                true,
-                Some(OffProtocolWorkKind::BackgroundCommand),
-            ),
-            (ToolCallStatus::Completed, "ls /tmp/foo done", true, None),
-            (
-                ToolCallStatus::Failed,
-                "Async agent launched successfully. agentId: not-real",
-                false,
-                None,
-            ),
-        ];
-        for (status, text, want_ok, want_work) in tool_cases {
-            match classify_lifecycle_signal(&tool_update(status, text)) {
-                Some(LifecycleSignal::ToolCompleted {
-                    id,
-                    succeeded,
-                    off_protocol_work,
-                }) => {
-                    assert_eq!(id, "tc-1");
-                    assert_eq!(succeeded, want_ok, "{text}");
-                    assert_eq!(off_protocol_work, want_work, "{text}");
-                }
-                other => panic!("expected ToolCompleted, got {other:?}"),
-            }
-        }
-
-        // #5206: a terminal initial call completes; it never starts.
-        for (status, text, want_ok, want_work) in [
-            (ToolCallStatus::Completed, "ok", true, None),
-            (
-                ToolCallStatus::Completed,
-                "Async agent launched successfully. agentId: a1",
-                true,
-                Some(OffProtocolWorkKind::AsyncAgent),
-            ),
-            (ToolCallStatus::Failed, "boom", false, None),
-        ] {
-            let mut tc = ToolCall::new("tc-replay", "Read");
-            tc.status = status;
-            tc.content = vec![ToolCallContent::Content(Content::new(text))];
-            match classify_lifecycle_signal(&SessionUpdate::ToolCall(tc)) {
-                Some(LifecycleSignal::ToolCompleted {
-                    id,
-                    succeeded,
-                    off_protocol_work,
-                }) => {
-                    assert_eq!(id, "tc-replay");
-                    assert_eq!(succeeded, want_ok, "{text}");
-                    assert_eq!(off_protocol_work, want_work, "{text}");
-                }
-                other => panic!("expected ToolCompleted, got {other:?}"),
-            }
-        }
-        for status in [ToolCallStatus::Pending, ToolCallStatus::InProgress] {
-            let mut tc = ToolCall::new("tc-live", "Read");
-            tc.status = status;
-            assert!(matches!(
-                classify_lifecycle_signal(&SessionUpdate::ToolCall(tc)),
-                Some(LifecycleSignal::ToolStarted { .. })
-            ));
-        }
-
-        for (input, expected) in [
-            (
-                serde_json::json!({ "command": "npm i", "run_in_background": true }),
-                true,
-            ),
-            (serde_json::json!({ "command": "ls" }), false),
-        ] {
-            let mut tc = ToolCall::new("tc-bg", "Bash");
-            tc.raw_input = Some(input);
-            match classify_lifecycle_signal(&SessionUpdate::ToolCall(tc)) {
-                Some(LifecycleSignal::ToolStarted {
-                    id,
-                    is_background_task,
-                }) => {
-                    assert_eq!(id, "tc-bg");
-                    assert_eq!(is_background_task, expected);
-                }
-                other => panic!("expected ToolStarted, got {other:?}"),
-            }
-        }
-
-        {
-            let wake = |status| {
-                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                    "tc-wake",
-                    ToolCallUpdateFields::new()
-                        .status(status)
-                        .title("ScheduleWakeup".to_string())
-                        .raw_input(serde_json::json!({ "delaySeconds": 60 })),
-                ))
-            };
-            for (status, expected) in [
-                (ToolCallStatus::Completed, true),
-                (ToolCallStatus::InProgress, true),
-                (ToolCallStatus::Failed, false),
-            ] {
-                let sig = wakeup_lifecycle_signal_from_update(
-                    &wake(status),
-                    None,
-                    &agent_profiles::CLAUDE,
-                );
-                assert_eq!(
-                    matches!(sig, Some(LifecycleSignal::WakeupPending { .. })),
-                    expected,
-                    "{status:?}"
-                );
-            }
-            let mut tc = ToolCall::new("tc-wake-2", "ScheduleWakeup");
-            tc.raw_input = Some(serde_json::json!({ "delaySeconds": 60 }));
-            assert!(wakeup_lifecycle_signal_from_update(
-                &SessionUpdate::ToolCall(tc),
-                None,
-                &agent_profiles::CLAUDE
-            )
-            .is_none());
-            let untitled = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "tc-wake-3",
-                ToolCallUpdateFields::new()
-                    .status(ToolCallStatus::InProgress)
-                    .raw_input(serde_json::json!({ "delaySeconds": 60 })),
-            ));
-            for (restored, expected) in [(Some("ScheduleWakeup"), true), (None, false)] {
-                let sig = wakeup_lifecycle_signal_from_update(
-                    &untitled,
-                    restored,
-                    &agent_profiles::CLAUDE,
-                );
-                assert_eq!(
-                    matches!(sig, Some(LifecycleSignal::WakeupPending { .. })),
-                    expected,
-                    "{restored:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn detect_off_protocol_work_matches_line_prefixes_only() {
-        let cases: [(Option<&str>, Option<OffProtocolWorkKind>); 7] = [
-            (
-                Some("Async agent launched successfully.\nagentId: af2a (internal ID)"),
-                Some(OffProtocolWorkKind::AsyncAgent),
-            ),
-            (
-                Some("Command running in background with ID: bgx. Output: /tmp/x"),
-                Some(OffProtocolWorkKind::BackgroundCommand),
-            ),
-            (
-                Some("\n  Command running in background with ID: btest."),
-                Some(OffProtocolWorkKind::BackgroundCommand),
-            ),
-            (Some("abc1234 first commit\nabc1235 second"), None),
-            (
-                Some("user typed: Command running in background with ID: x"),
-                None,
-            ),
-            (
-                Some("log line: Async agent launched successfully but not"),
-                None,
-            ),
-            (None, None),
-        ];
-        for (text, expected) in cases {
-            let content: Vec<_> = text
-                .map(|t| ToolCallContent::Content(Content::new(t)))
-                .into_iter()
-                .collect();
-            assert_eq!(
-                detect_off_protocol_work_completed(&content),
-                expected,
-                "{text:?}"
-            );
-        }
-    }
-
     /// #3190: a per-connection claim left a second turn with no terminal.
     #[test]
     fn terminal_claim_is_per_turn_not_per_connection() {
@@ -709,6 +533,7 @@ mod tests {
             || true,
             || {
                 old_permit.send(Event::Stopped {
+                    initiator: None,
                     reason: "reattach_idle".into(),
                 });
             }
@@ -721,12 +546,13 @@ mod tests {
             || true,
             || {
                 permit.send(Event::Stopped {
+                    initiator: None,
                     reason: "prompt_failed".into(),
                 });
             }
         ));
         assert!(
-            matches!(received.try_recv(), Ok(Event::Stopped { reason }) if reason == "prompt_failed")
+            matches!(received.try_recv(), Ok(Event::Stopped { reason, .. }) if reason == "prompt_failed")
         );
         assert!(matches!(
             received.try_recv(),

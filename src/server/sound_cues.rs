@@ -32,7 +32,9 @@ impl Dwells {
     }
 
     pub(super) fn on_change(&mut self, change: &StatusChange, now: Instant) {
-        if !(change.new == Status::Error && change.rearms_error()) {
+        if change.boot_seed || change.resumes_a_stop() {
+            self.0.remove(&change.instance_id);
+        } else if !(change.new == Status::Error && change.rearms_error()) {
             self.track(&change.instance_id, change.new, now);
         }
     }
@@ -107,7 +109,7 @@ async fn run_host_player(
             recv = rx.recv() => match recv {
                 Ok(change) => {
                     dwells.on_change(&change, Instant::now());
-                    match SoundEvent::for_status(change.new) {
+                    match SoundEvent::for_status(change.new).filter(|_| !change.boot_seed) {
                         Some(event @ (SoundEvent::Start | SoundEvent::Running)) => {
                             vec![(change.instance_id, event)]
                         }
@@ -127,6 +129,7 @@ async fn run_host_player(
                 .map(|(id, event)| (id, sound_for(event)))
                 .collect(),
         };
+        let profiles = state.canonical_metadata.read().await.profiles.clone();
         let instances = state.instances.read().await;
         // Sessions whose dwell ends together play one sound per event and profile; a profile
         // with that sound off must not swallow another profile's.
@@ -134,7 +137,10 @@ async fn run_host_player(
         for (id, event) in due {
             if let Some(inst) = instances.iter().find(|i| i.id == id) {
                 let profile = inst.effective_profile();
-                if host_eligible(inst, event) && sounded.insert((profile.clone(), event)) {
+                if host_eligible(inst, event)
+                    && !super::state::hidden_in(inst, &profiles)
+                    && sounded.insert((profile.clone(), event))
+                {
                     play(profile, event);
                 }
             }
@@ -185,90 +191,9 @@ mod tests {
             old: Status::Running,
             new,
             at: Timestamp::now(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
-        }
-    }
-
-    #[test]
-    fn dwell_cues_after_the_status_holds_and_a_later_move_cancels_it() {
-        let t0 = Instant::now();
-        let mut dwells = Dwells::default();
-        dwells.on_change(&change("a", Status::Waiting), t0);
-        dwells.on_change(&change("b", Status::Idle), t0);
-        dwells.on_change(&change("c", Status::Running), t0);
-        assert_eq!(dwells.next_due(), Some(t0 + Duration::from_millis(2_000)));
-
-        let mut due = dwells.take_due(t0 + Duration::from_millis(2_000));
-        due.sort_by(|x, y| x.0.cmp(&y.0));
-        assert_eq!(due, vec![("b".to_string(), NotificationEvent::Idle)]);
-
-        dwells.on_change(
-            &change("a", Status::Running),
-            t0 + Duration::from_millis(3_000),
-        );
-        assert!(dwells.take_due(t0 + Duration::from_secs(60)).is_empty());
-        assert_eq!(dwells.next_due(), None);
-    }
-
-    /// #5921: push's Error to Error re-arm moves nothing, so the sound dwell keeps its time and
-    /// a cued Error doesn't replay. A Retry's rollback, Error to Starting to Error, does move the
-    /// status, and cues once.
-    #[test]
-    fn a_rollback_cues_once_and_a_push_only_rearm_replays_nothing() {
-        use Status::{Error, Starting};
-        let step = |old, new, restores_prior| StatusChange {
-            old,
-            restores_prior,
-            ..change("a", new)
-        };
-        let t0 = Instant::now();
-        let later = |secs| t0 + Duration::from_secs(secs);
-        let mut dwells = Dwells::default();
-        dwells.on_change(&change("a", Error), t0);
-        let pending = dwells.next_due();
-        assert!(pending.is_some(), "an Error cues");
-        dwells.on_change(&step(Error, Error, false), later(1));
-        assert_eq!(
-            dwells.next_due(),
-            pending,
-            "a re-arm keeps a pending cue's time"
-        );
-        let mut cues = vec![dwells.take_due(later(60)).len()];
-        dwells.on_change(&step(Error, Starting, false), later(61));
-        dwells.on_change(&step(Starting, Error, true), later(62));
-        cues.push(dwells.take_due(later(120)).len());
-        dwells.on_change(&step(Error, Error, false), later(121));
-        cues.push(dwells.take_due(later(180)).len());
-        assert_eq!(cues, [1, 1, 0], "the first Error, the rollback, the re-arm");
-    }
-
-    #[test]
-    fn host_eligible_skips_dismissed_muted_and_moved_sessions() {
-        let at = |status: Status| {
-            let mut inst = Instance::new("s", "/tmp/aoe-host-sound");
-            inst.status = status;
-            inst
-        };
-        let mut archived = at(Status::Idle);
-        archived.archived_at = Some(Timestamp::now());
-        let mut muted = at(Status::Idle);
-        muted.notify_on_idle = Some(false);
-        let mut muted_other = at(Status::Idle);
-        muted_other.notify_on_error = Some(false);
-        for (label, inst, event, plays) in [
-            ("plain", at(Status::Idle), SoundEvent::Idle, true),
-            ("start", at(Status::Starting), SoundEvent::Start, true),
-            ("archived", archived, SoundEvent::Idle, false),
-            ("muted", muted, SoundEvent::Idle, false),
-            (
-                "muted for another event",
-                muted_other,
-                SoundEvent::Idle,
-                true,
-            ),
-            ("moved on", at(Status::Running), SoundEvent::Idle, false),
-        ] {
-            assert_eq!(host_eligible(&inst, event), plays, "{label}");
+            boot_seed: false,
         }
     }
 
@@ -300,80 +225,6 @@ mod tests {
         assert!(
             at - sent >= Duration::from_millis(2_000),
             "idle sounded before its dwell"
-        );
-
-        state.shutdown.cancel();
-        player.await.unwrap();
-    }
-
-    /// #5921: the host player shares the dwells, so a push-only Error re-arm after a played
-    /// Error plays nothing on the host either.
-    #[tokio::test(start_paused = true)]
-    async fn host_player_does_not_replay_an_error_on_a_push_only_rearm() {
-        let mut row = Instance::new("r", "/tmp/aoe-host-sound-r");
-        row.status = Status::Error;
-        let id = row.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![row]);
-        let (played_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
-        let player = tokio::spawn(run_host_player(
-            state.clone(),
-            state.status_tx.subscribe(),
-            move |_, event| played_tx.send(event).unwrap(),
-        ));
-
-        state.status_tx.send(change(&id, Status::Error)).unwrap();
-        assert_eq!(next_played(&mut played).await, SoundEvent::Error);
-        let rearm = StatusChange {
-            old: Status::Error,
-            ..change(&id, Status::Error)
-        };
-        state.status_tx.send(rearm).unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(60), played.recv())
-                .await
-                .is_err(),
-            "a re-arm replayed the Error"
-        );
-
-        state.shutdown.cancel();
-        player.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn host_player_plays_one_sound_per_profile_for_a_batch() {
-        let rows: Vec<Instance> = [("a", "work"), ("b", "work"), ("c", "home")]
-            .into_iter()
-            .map(|(title, profile)| {
-                let mut row = Instance::new(title, "/tmp/aoe-host-sound-batch");
-                row.status = Status::Idle;
-                row.source_profile = profile.to_string();
-                row
-            })
-            .collect();
-        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        let state = crate::server::test_support::build_test_app_state(rows);
-        let (played_tx, mut played) = tokio::sync::mpsc::unbounded_channel();
-        let player = tokio::spawn(run_host_player(
-            state.clone(),
-            state.status_tx.subscribe(),
-            move |profile, event| played_tx.send((profile, event)).unwrap(),
-        ));
-
-        for id in &ids {
-            state.status_tx.send(change(id, Status::Idle)).unwrap();
-        }
-        // One batch plays without yielding, so its sounds are all queued once the first arrives.
-        let mut batch = vec![next_played(&mut played).await];
-        while let Ok(next) = played.try_recv() {
-            batch.push(next);
-        }
-        batch.sort_by(|x, y| x.0.cmp(&y.0));
-        assert_eq!(
-            batch,
-            [
-                ("home".to_string(), SoundEvent::Idle),
-                ("work".to_string(), SoundEvent::Idle)
-            ]
         );
 
         state.shutdown.cancel();

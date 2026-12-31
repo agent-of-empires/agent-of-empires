@@ -9,8 +9,10 @@ on:
     - cron: '41 2 * * *'
   workflow_dispatch:
 
+# Runs on main publish, one at a time. A dispatch on a branch only runs the test
+# jobs, so it must not hold up or replace one.
 concurrency:
-  group: nightly
+  group: ${{ github.ref == 'refs/heads/main' && 'nightly' || format('nightly-{0}', github.ref) }}
   cancel-in-progress: false
 
 permissions:
@@ -23,13 +25,16 @@ env:
 jobs:
   prepare:
     name: Prepare
-    # Every job builds the triggering commit, so binaries and images always match.
+    # Every job builds the triggering commit, so binaries and images match, unless docker.yml holds the images back.
     # Off until NIGHTLY_ENABLED is set; see "Enabling nightlies" in docs/development/releases.md.
     if: >-
       github.repository == 'agent-of-empires/agent-of-empires' &&
       github.ref == 'refs/heads/main' &&
       vars.NIGHTLY_ENABLED == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       skip: ${{ steps.plan.outputs.skip }}
       version: ${{ steps.plan.outputs.version }}
@@ -76,6 +81,41 @@ jobs:
             echo "previous=$PREVIOUS"
           } >> "$GITHUB_OUTPUT"
 
+      # Never ship a commit whose own CI is red or still running.
+      - name: Require green tests and CI
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          WAIT_TIMEOUT_SECONDS: 5400
+        run: bash .github/scripts/require-green-workflows.sh "$SHA"
+
+  # CI tests debug builds; the shipped binary is a release-profile build, where
+  # debug_assertions is off and code under `cfg(debug_assertions)` differs.
+  release-profile-tests:
+    name: Release-profile tests
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: $/.github/actions/rust-toolchain
+      - uses: taiki-e/install-action@v2.91.1
+        with:
+          tool: cargo-nextest
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      # Only aoe-core: a release build of it has no test helpers, which the root
+      # crate's tests need.
+      - name: Run release-profile tests
+        run: >
+          cargo nextest run -p aoe-core --features vendored --lib --cargo-profile dev-release --no-tests=fail
+          -E 'test(resolve_socket) | test(control_protocol)'
+
   build:
     needs: prepare
     if: needs.prepare.outputs.skip == 'false'
@@ -86,7 +126,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, build]
+    needs: [prepare, build, release-profile-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -133,7 +173,7 @@ jobs:
           cat release-notes.md
 
       - name: Create prerelease
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ needs.prepare.outputs.sha }}
@@ -157,8 +197,10 @@ jobs:
               done
 
   docker:
-    needs: [prepare, build]
+    needs: [prepare, build, release-profile-tests]
     permissions:
+      # docker.yml's tag-only gate asks for it, and a call may not ask for more than this.
+      actions: read
       contents: read
       packages: write
     uses: ./.github/workflows/docker.yml
@@ -177,9 +219,19 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
+      - uses: $/.github/actions/fetch-tool
+        with:
+          tool: node
+      - uses: actions/setup-node@v7.2.0
+        timeout-minutes: 8
+        with:
+          node-version: '22'
+      - name: Install ACP shim deps
+        working-directory: acp-worker/test-shim
+        run: npm ci
       - name: Install runtime test prerequisites
         run: sudo apt-get update && sudo apt-get install -y tmux bubblewrap iproute2 apparmor
       - name: Enable isolated namespace tests
@@ -195,7 +247,7 @@ jobs:
         run: cargo nextest run --lib --bins --no-fail-fast
       # The seccomp filter picks per-arch syscalls (src/process/linux.rs).
       - name: Exercise bounded plugin staging
-        run: cargo nextest run --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
+        run: cargo nextest run --lib --bins --run-ignored only --no-tests=fail -E 'test(staging_volume_) | test(startup_reclaims)'
 
   tmux-versions:
     name: Tests (tmux ${{ matrix.tmux }})
@@ -219,7 +271,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.8
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - name: Cache tmux ${{ matrix.tmux }}
@@ -251,10 +303,18 @@ jobs:
           echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
           test "$("$RUNNER_TEMP/tmux/bin/tmux" -V)" = "tmux ${{ matrix.tmux }}"
       - name: Cargo test (tmux module)
-        run: cargo nextest run --features e2e-tests --lib -E 'test(tmux::)' --no-tests=fail --no-fail-fast
+        run: cargo nextest run --lib -E 'test(tmux::)' --no-tests=fail --no-fail-fast
       - name: Cargo test (live input and hyperlink e2e)
-        # A filter that matches nothing still exits 0, so require tests to have run.
+        # Each name must match a test, so a renamed module fails here rather than drop out.
         run: |
-          set -o pipefail
-          cargo test --features e2e-tests --test e2e -- live_ ignore_direct_input preview_hyperlink tool_sessions::native_attach | tee e2e.log
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed' e2e.log
+          set -euo pipefail
+          terms=(
+            live_clicks:: live_send_paste_e2e:: live_send_unknown_status_e2e:: live_takeover::
+            live_terminal_swap_e2e:: live_vt_revocation_e2e:: ignore_direct_input::
+            preview_hyperlink_e2e:: tool_sessions::native_attach
+          )
+          for term in "${terms[@]}"; do
+            cargo test --test e2e -- --list "$term" | grep ': test$' >/dev/null \
+              || { echo "::error::no e2e tests match '$term'"; exit 1; }
+          done
+          cargo test --test e2e -- "${terms[@]}"

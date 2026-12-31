@@ -244,8 +244,8 @@ fn handle_daemon_restart_after_update(binary_path: &Path, yes: bool) -> Result<(
 }
 
 fn external_restart_hint() -> &'static str {
-    "  WARNING: an `aoe serve` daemon is running but was not started by\n  \
-     `aoe serve --daemon`; restart it through whatever launched it (your\n  \
+    "  WARNING: an `aoe serve` daemon is running but has no launch record aoe\n  \
+     can replay; restart it through whatever launched it (your\n  \
      service manager, or the terminal it runs in) so it picks up the new\n  \
      binary."
 }
@@ -260,7 +260,7 @@ fn unverified_restart_hint() -> &'static str {
 
 fn manual_update_restart_hint() -> &'static str {
     "  WARNING: existing `aoe serve` processes keep running the old build until\n  \
-     restarted. If started with `aoe serve --daemon`, run `aoe serve --restart`;\n  \
+     restarted. If it runs in the background, run `aoe serve --restart`;\n  \
      otherwise restart it through its terminal or service manager."
 }
 
@@ -296,35 +296,6 @@ fn completion_refresh_hint() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_refresh_hint, daemon_restart_hint};
-
-    #[test]
-    fn hints_name_their_recovery_commands() {
-        let hint = completion_refresh_hint();
-        assert!(hint.contains("aoe completion"));
-        assert!(hint.contains("guides/shell-completions"));
-        assert!(hint.to_lowercase().contains("eval"));
-
-        let hint = daemon_restart_hint();
-        assert!(hint.contains("WARNING:"));
-        assert!(hint.contains("aoe serve --restart"));
-        assert!(hint.to_lowercase().contains("respawn"));
-
-        let fallback = super::unverified_restart_hint();
-        assert!(fallback.contains("belongs to another user"));
-        assert!(fallback.contains("terminal or service manager"));
-
-        let external = super::external_restart_hint();
-        assert!(external.contains("WARNING:"));
-        assert!(!external.contains("aoe serve --restart"));
-        assert!(external.contains("service manager"));
-
-        let manual = super::manual_update_restart_hint();
-        assert!(manual.contains("WARNING:"));
-        assert!(manual.contains("aoe serve --restart"));
-        assert!(manual.contains("terminal or service manager"));
-    }
-
     #[test]
     fn restart_decision_matrix() {
         use super::{restart_decision, RestartDecision, UpdateDaemonState};

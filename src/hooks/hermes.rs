@@ -185,7 +185,6 @@ fn render_hermes_allowlist(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::HookStatus;
     use crate::hooks::test_support::{agent_events, read_json};
     use tempfile::TempDir;
 
@@ -274,28 +273,6 @@ mod tests {
         assert_eq!(pre_tool[0]["command"].as_str(), Some("echo user-hook"));
         assert!(config["hooks"].get("post_llm_call").is_none());
         assert!(!uninstall_hermes_hooks(&tmp.path().join("missing.yaml")).unwrap());
-    }
-
-    #[test]
-    fn hermes_install_uses_status_override_in_both_files() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("config.yaml");
-        let events = agent_events("hermes", &[("pre_approval_request", HookStatus::Error)]);
-        install_hermes_hooks_with_events(&path, HookInstallTarget::Host, &events).unwrap();
-
-        let cmd = read_yaml(&path)["hooks"]["pre_approval_request"][0]["command"].clone();
-        assert!(cmd.as_str().unwrap().contains("printf error"));
-        let allowlist = read_json(&tmp.path().join("shell-hooks-allowlist.json"));
-        let approval = allowlist["approvals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["event"] == "pre_approval_request")
-            .unwrap();
-        assert!(approval["command"]
-            .as_str()
-            .unwrap()
-            .contains("printf error"));
     }
 
     #[test]

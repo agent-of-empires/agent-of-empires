@@ -17,19 +17,24 @@ import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { agoLabel } from "../../lib/suggestionTime";
 import { useAgentNames } from "../../hooks/useAgentNames";
 import { useSuggestionPresets } from "../../hooks/useSuggestionPresets";
-import { SectionHeader, SuggestionSwitch } from "./suggestionsShared";
+import { CARD, ROWS } from "../../lib/surfaces";
+import { SuggestionSwitch } from "./suggestionsShared";
+import { SettingsGroup } from "./SettingsGroup";
+import { CollapsibleSection } from "./FormFields";
 import { SuggestionLinkedRepos } from "./SuggestionLinkedRepos";
 import { SuggestionPresetEditor, type PresetFocus } from "./SuggestionPresetEditor";
 import { PluginSuggestionSettings } from "./PluginSettingsSections";
 
 const REFRESH_OPTIONS = [5, 15, 30, 60, 120];
+// A section's list of rows, which draw their own padding.
+const LIST_CARD = `${CARD} !px-0 overflow-hidden`;
 
 function Row({ title, description, children }: { title: ReactNode; description: string; children: ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-4 py-3">
       <div className="min-w-0">
         <div className="text-sm text-text-primary">{title}</div>
-        <div className="mt-0.5 text-xs text-text-dim">{description}</div>
+        <div className="mt-0.5 text-meta text-text-secondary">{description}</div>
       </div>
       {children}
     </div>
@@ -37,7 +42,7 @@ function Row({ title, description, children }: { title: ReactNode; description: 
 }
 
 const BUTTON =
-  "inline-flex h-8 shrink-0 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
+  "inline-flex h-8 shrink-0 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
 
 interface ProviderRowProps {
   provider: SuggestionProvider;
@@ -96,7 +101,7 @@ function ProviderRow({ provider, disabled, reorderLocked, first, onMove, onEnabl
         </button>
         <div className="min-w-0 flex-1">
           <div className="text-sm text-text-primary">{provider.name}</div>
-          <div className="text-xs text-text-dim">{status}</div>
+          <div className="text-meta text-text-secondary">{status}</div>
         </div>
         {provider.status === "error" && provider.fix && (
           <button
@@ -209,14 +214,14 @@ export function SuggestionsSettings({
     <button
       type="button"
       onClick={() => void reload()}
-      className="rounded-md border border-surface-700 px-2 py-0.5 text-xs text-text-secondary hover:bg-surface-800"
+      className="rounded-md border border-surface-700 px-2 py-0.5 text-xs md:text-meta text-text-secondary hover:bg-surface-800"
     >
       Retry
     </button>
   );
   if (!snapshot) {
     return (
-      <p role="status" className="flex items-center justify-center gap-3 py-10 text-sm text-text-dim">
+      <p role="status" className="flex items-center justify-center gap-3 py-10 text-sm text-text-secondary">
         {failed ? "Could not load suggestions." : "Loading suggestions…"}
         {failed && retry}
       </p>
@@ -281,7 +286,7 @@ export function SuggestionsSettings({
           {notice}
         </div>
       )}
-      <div className="divide-y divide-surface-700/40">
+      <div className={`${CARD} ${ROWS}`}>
         <Row title="Show on the homepage" description="Up to 3 suggestions under the status line.">
           <SuggestionSwitch
             checked={prefs.homepage}
@@ -308,33 +313,33 @@ export function SuggestionsSettings({
         </Row>
       </div>
 
-      <section>
-        <SectionHeader>Sources</SectionHeader>
-        <p className="mb-2 text-xs text-text-dim">Drag to set which source comes first, or Alt+↑/↓ on a focused row.</p>
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
-          <SortableContext items={order} strategy={verticalListSortingStrategy}>
-            <ul className="overflow-hidden rounded-lg border border-surface-700/40 bg-surface-900">
-              {providers.map((provider, i) => (
-                <ProviderRow
-                  key={provider.id}
-                  provider={provider}
-                  disabled={disabled}
-                  reorderLocked={disabled || busy}
-                  first={i === 0}
-                  onMove={move}
-                  onEnabled={(id, enabled) => void patch({ provider_enabled: { [id]: enabled } })}
-                  onFix={(id) => void act(() => runSuggestionFix(id))}
-                />
-              ))}
-            </ul>
-          </SortableContext>
-        </DndContext>
-      </section>
+      <SettingsGroup title="Sources" description="Drag to set which source comes first, or Alt+↑/↓ on a focused row.">
+        {/* DndContext puts its screen-reader nodes after the list; kept in this div, they add no gap. */}
+        <div>
+          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+            <SortableContext items={order} strategy={verticalListSortingStrategy}>
+              <ul className={LIST_CARD}>
+                {providers.map((provider, i) => (
+                  <ProviderRow
+                    key={provider.id}
+                    provider={provider}
+                    disabled={disabled}
+                    reorderLocked={disabled || busy}
+                    first={i === 0}
+                    onMove={move}
+                    onEnabled={(id, enabled) => void patch({ provider_enabled: { [id]: enabled } })}
+                    onFix={(id) => void act(() => runSuggestionFix(id))}
+                  />
+                ))}
+              </ul>
+            </SortableContext>
+          </DndContext>
+        </div>
+      </SettingsGroup>
 
       {providers.map((provider) => (
-        <section key={provider.id} aria-label={`${provider.name} kinds`}>
-          <SectionHeader>{`${provider.name} · Kinds`}</SectionHeader>
-          <ul className="overflow-hidden rounded-lg border border-surface-700/40 bg-surface-900">
+        <SettingsGroup key={provider.id} title={`${provider.name} · Kinds`} label={`${provider.name} kinds`}>
+          <ul className={LIST_CARD}>
             {provider.sources.map((source) => {
               const preset = presetOf(provider.id, source.criterion)?.preset;
               const summary = !source.enabled
@@ -358,12 +363,14 @@ export function SuggestionsSettings({
                     <div className="text-sm text-text-primary" title={source.description || undefined}>
                       {source.label}
                     </div>
-                    <div className="truncate text-xs text-text-dim">{summary}</div>
+                    <div className="truncate text-meta text-text-secondary">{summary}</div>
                     {source.auto_start && (
-                      <div className="text-xs text-text-dim">{`Auto start · up to ${source.auto_start.cap} per refresh`}</div>
+                      <div className="text-meta text-text-secondary">
+                        {`Auto start · up to ${source.auto_start.cap} per refresh, ${source.auto_start.in_flight} in flight per Project`}
+                      </div>
                     )}
                     {fromOtherPeople(source.criterion) && (
-                      <div className="text-xs text-text-dim">{FROM_OTHER_PEOPLE_NOTE}</div>
+                      <div className="text-meta text-text-secondary">{FROM_OTHER_PEOPLE_NOTE}</div>
                     )}
                   </div>
                   <button
@@ -388,14 +395,14 @@ export function SuggestionsSettings({
               );
             })}
           </ul>
-        </section>
+        </SettingsGroup>
       ))}
 
       {pluginSettings &&
         (pluginSettings.notice ? (
           <section aria-label="Source settings">{pluginSettings.notice}</section>
         ) : (
-          <fieldset disabled={readOnly} className="m-0 min-w-0 space-y-6 border-0 p-0">
+          <fieldset disabled={readOnly} className="mx-0 min-w-0 space-y-6 border-0 p-0 empty:hidden">
             {providers.map((provider) => (
               <PluginSuggestionSettings
                 key={provider.id}
@@ -409,18 +416,15 @@ export function SuggestionsSettings({
           </fieldset>
         ))}
 
-      <details className="group" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
-        <summary className="cursor-pointer font-mono text-[11px] uppercase tracking-[0.14em] text-text-muted">
-          Advanced
-        </summary>
-        <div className="mt-2 divide-y divide-surface-700/40">
+      <CollapsibleSection title="Advanced" defaultOpen={advancedOpen} onToggle={setAdvancedOpen}>
+        <div className={ROWS}>
           <Row title="Check for new suggestions every" description="Some sources check less often.">
             <select
               aria-label="Check for new suggestions every"
               value={prefs.refresh_minutes}
               disabled={disabled}
               onChange={(e) => void patch({ refresh_minutes: Number(e.target.value) })}
-              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {refreshOptions.map((m) => (
                 <option key={m} value={m}>
@@ -455,7 +459,7 @@ export function SuggestionsSettings({
             </button>
           </Row>
         </div>
-      </details>
+      </CollapsibleSection>
     </div>
   );
 }

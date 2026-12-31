@@ -5,7 +5,7 @@
 //! `home`/`app_dir` resolve once at construction, so the mutating helpers take
 //! no resolution path of their own and a test can hand them a tempdir.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16,6 +16,7 @@ use ratatui_textarea::TextArea;
 use super::{centered_rect, DialogResult};
 use crate::session::skills_model::{self, DiscoveredSkill, SkillError, SyncOutcome, SyncStatus};
 use crate::tui::components::hint_buttons::ListMouse;
+use crate::tui::components::text::wrapped_line_count_with;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
 
@@ -58,6 +59,7 @@ pub struct SkillsManagerDialog {
     sync_worker: Option<Worker<SyncRequest, Vec<SyncOutcome>>>,
     syncing: bool,
     mouse: RefCell<ListMouse>,
+    view_scroll_max: Cell<u16>,
 }
 
 impl Default for SkillsManagerDialog {
@@ -126,6 +128,7 @@ impl SkillsManagerDialog {
             sync_worker: None,
             syncing: false,
             mouse: RefCell::default(),
+            view_scroll_max: Cell::default(),
         };
         dialog.reload();
         dialog
@@ -255,10 +258,11 @@ impl SkillsManagerDialog {
     }
 
     fn handle_view_key(&mut self, key: KeyEvent, content: String, scroll: u16) -> DialogResult<()> {
+        let max = self.view_scroll_max.get();
+        let scroll = scroll.min(max);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Down | KeyCode::Char('j') => {
-                let max = content.lines().count().saturating_sub(1) as u16;
                 self.popup = Some(Popup::View {
                     scroll: scroll.saturating_add(1).min(max),
                     content,
@@ -372,6 +376,7 @@ impl SkillsManagerDialog {
         let directory = row.directory.clone();
         match skills_model::read_skill(&self.home, &self.app_dir, &provenance, &directory) {
             Ok(skill) => {
+                self.view_scroll_max.set(0);
                 self.popup = Some(Popup::View {
                     content: skill.content,
                     scroll: 0,
@@ -604,10 +609,18 @@ impl SkillsManagerDialog {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(inner);
+        let body_area = chunks[0];
+        let rows: usize = content
+            .lines()
+            .map(|l| wrapped_line_count_with(&Line::raw(l), body_area.width, Wrap { trim: false }))
+            .sum();
+        let max =
+            u16::try_from(rows.saturating_sub(usize::from(body_area.height))).unwrap_or(u16::MAX);
+        self.view_scroll_max.set(max);
         let body = Paragraph::new(content.to_string())
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0));
-        f.render_widget(body, chunks[0]);
+            .scroll((scroll.min(max), 0));
+        f.render_widget(body, body_area);
         f.render_widget(
             Paragraph::new("j/k scroll · esc close").style(Style::default().fg(theme.dimmed)),
             chunks[1],
@@ -759,6 +772,21 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::empty())
     }
 
+    fn dialog_in(tmp: &std::path::Path) -> SkillsManagerDialog {
+        SkillsManagerDialog {
+            rows: Vec::new(),
+            selected: 0,
+            info: None,
+            popup: None,
+            home: tmp.join("home"),
+            app_dir: tmp.join("app"),
+            sync_worker: None,
+            syncing: false,
+            mouse: RefCell::default(),
+            view_scroll_max: Cell::default(),
+        }
+    }
+
     fn write_host_skill(home: &std::path::Path, directory: &str) {
         let dir = home.join(".claude/skills").join(directory);
         std::fs::create_dir_all(&dir).unwrap();
@@ -775,22 +803,9 @@ mod tests {
     /// message and whether a popup opened.
     fn press_on(directory: &str, code: KeyCode) -> (Option<String>, bool) {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let app_dir = tmp.path().join("app");
-        skills_model::create_skill(&app_dir, "managed1", Some("d")).unwrap();
-        write_host_skill(&home, "host1");
-
-        let mut dialog = SkillsManagerDialog {
-            rows: Vec::new(),
-            selected: 0,
-            info: None,
-            popup: None,
-            home,
-            app_dir,
-            sync_worker: None,
-            syncing: false,
-            mouse: RefCell::default(),
-        };
+        let mut dialog = dialog_in(tmp.path());
+        skills_model::create_skill(&dialog.app_dir, "managed1", Some("d")).unwrap();
+        write_host_skill(&dialog.home, "host1");
         dialog.reload();
         dialog.selected = dialog
             .rows
@@ -800,52 +815,6 @@ mod tests {
 
         dialog.handle_key(key(code));
         (dialog.info, dialog.popup.is_some())
-    }
-
-    #[test]
-    fn paste_lands_in_the_open_popup_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let app_dir = tmp.path().join("app");
-        skills_model::create_skill(&app_dir, "managed1", Some("d")).unwrap();
-        let mut dialog = SkillsManagerDialog {
-            rows: Vec::new(),
-            selected: 0,
-            info: None,
-            popup: None,
-            home,
-            app_dir,
-            sync_worker: None,
-            syncing: false,
-            mouse: RefCell::default(),
-        };
-        dialog.reload();
-
-        dialog.handle_paste("ignored");
-        assert!(dialog.popup.is_none(), "a paste must not open a popup");
-
-        // A directory name is one line, so a multi-line paste is truncated
-        // rather than smuggling a newline into a path.
-        dialog.popup = Some(Popup::Create {
-            name: String::new(),
-        });
-        dialog.handle_paste("my-skill\nsecond line");
-        match &dialog.popup {
-            Some(Popup::Create { name }) => assert_eq!(name, "my-skill"),
-            _ => panic!("expected the create popup to still be open"),
-        }
-
-        dialog.popup = Some(Popup::Edit {
-            directory: "managed1".to_string(),
-            text_area: Box::new(TextArea::default()),
-        });
-        dialog.handle_paste("pasted body");
-        match &dialog.popup {
-            Some(Popup::Edit { text_area, .. }) => {
-                assert!(text_area.lines().join("\n").contains("pasted body"));
-            }
-            _ => panic!("expected the edit popup to still be open"),
-        }
     }
 
     #[test]

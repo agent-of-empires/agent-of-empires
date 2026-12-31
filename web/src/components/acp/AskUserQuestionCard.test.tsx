@@ -1,12 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
-import type { Elicitation, ElicitationQuestion, ElicitationResolution } from "../../lib/acpTypes";
-import { isElicitationAnswersPayload } from "../../lib/acpTypes";
+import type { FormElicitation, ElicitationQuestion, ElicitationResolution } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
-import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
 
 afterEach(() => {
   setServerDown(false);
@@ -17,9 +15,10 @@ function q(overrides: Partial<ElicitationQuestion> & { field_key: string }): Eli
   return { title: null, description: null, required: false, kind: "free_text", options: [], ...overrides };
 }
 
-function renderCard(questions: ElicitationQuestion[], overrides: Partial<Elicitation> = {}) {
+function renderCard(questions: ElicitationQuestion[], overrides: Partial<FormElicitation> = {}) {
   const onResolve = vi.fn<(r: ElicitationResolution) => Promise<void>>().mockResolvedValue(undefined);
-  const elicitation: Elicitation = {
+  const elicitation: FormElicitation = {
+    mode: "form",
     nonce: "nonce-1",
     message: "Please answer the question",
     tool_call_id: null,
@@ -38,6 +37,7 @@ const type = (value: string, placeholder = "Type your answer") =>
 const typeNumber = (value: string) => type(value, "Enter a number");
 const check = (name: string) => fireEvent.click(screen.getByRole("checkbox", { name }));
 const radio = (name: RegExp) => fireEvent.click(screen.getByRole("radio", { name }));
+const clearAnswer = () => fireEvent.click(screen.getByRole("button", { name: "Clear answer" }));
 
 const COLORS = [
   { value: "red", label: "red" },
@@ -49,7 +49,8 @@ const TAGS = ["a", "b", "c"].map((v) => ({ value: v, label: v }));
 type Step = [() => void, Record<string, unknown> | string];
 
 it("revokes an edited form before submit and keeps the answer for a later valid capability", () => {
-  const elicitation: Elicitation = {
+  const elicitation: FormElicitation = {
+    mode: "form",
     nonce: "original",
     message: "Question",
     tool_call_id: null,
@@ -68,6 +69,28 @@ it("revokes an edited form before submit and keeps the answer for a later valid 
   expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { answer: "retained answer" } });
 });
 describe("AskUserQuestionCard submission", () => {
+  it("drops the error in every card for the request when an answer changes, and still validates the next submit", () => {
+    const questions = [
+      q({ field_key: "name", title: "Name", required: true }),
+      q({ field_key: "tags", title: "Tags", required: true, kind: "multi_select", options: TAGS }),
+    ];
+    const onResolve = renderCard(questions);
+    renderCard(questions);
+    const [transcript, sheet] = screen.getAllByRole("alertdialog").map((card) => within(card));
+    const submitTranscript = () => fireEvent.click(transcript!.getByRole("button", { name: "Submit" }));
+
+    submitTranscript();
+    expect(transcript!.getByText("Please answer: Name")).toBeTruthy();
+    fireEvent.change(sheet!.getByPlaceholderText("Type your answer"), { target: { value: "Ada" } });
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+
+    submitTranscript();
+    expect(transcript!.getByText("Please answer: Tags")).toBeTruthy();
+    expect(onResolve).not.toHaveBeenCalled();
+    fireEvent.click(sheet!.getByRole("checkbox", { name: "a" }));
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+  });
+
   it.each<[string, ElicitationQuestion[], Step[]]>([
     ["free text", [q({ field_key: "name" })], [[() => type("Ada"), { name: "Ada" }]]],
     [
@@ -169,16 +192,67 @@ describe("AskUserQuestionCard submission", () => {
         [() => typeNumber("4"), { count: 4 }],
       ],
     ],
-    // A checkbox always has a definite value.
+    ["unanswered yes/no", [q({ field_key: "agree", kind: "boolean" })], [[() => {}, {}]]],
+    ["cleared yes/no", [q({ field_key: "agree", kind: "boolean", default: true })], [[clearAnswer, {}]]],
     [
-      "unchecked boolean",
-      [q({ field_key: "agree", title: "Agree?", kind: "boolean" })],
-      [[() => {}, { agree: false }]],
+      "required yes/no",
+      [q({ field_key: "agree", title: "Agree?", kind: "boolean", required: true })],
+      [
+        [() => {}, "Please answer: Agree?"],
+        [() => radio(/No/), { agree: false }],
+      ],
     ],
     [
-      "checked boolean",
-      [q({ field_key: "agree", title: "Agree?", kind: "boolean" })],
-      [[() => check("Agree?"), { agree: true }]],
+      "required yes/no cleared for Other",
+      [
+        q({ field_key: "agree", kind: "boolean", required: true, default: true }),
+        q({ field_key: "agree__other", title: "Other", other_for: "agree" }),
+      ],
+      [
+        [
+          () => {
+            clearAnswer();
+            type("later");
+          },
+          { agree__other: "later" },
+        ],
+      ],
+    ],
+    [
+      "Other alone answers a required choice",
+      [
+        q({ field_key: "color", title: "Color", kind: "single_select", options: COLORS, required: true }),
+        q({ field_key: "color__other", title: "Other", other_for: "color" }),
+      ],
+      [
+        [() => type("  "), "Please answer: Color"],
+        [
+          () => {
+            type("teal");
+            radio(/green/);
+            clearAnswer();
+          },
+          { color__other: "teal" },
+        ],
+      ],
+    ],
+    [
+      "a _custom box does not replace a required pick",
+      [
+        q({ field_key: "color", title: "Color", kind: "single_select", options: COLORS, required: true }),
+        q({ field_key: "color_custom", title: "Other", other_for: "color" }),
+      ],
+      [
+        [() => type("teal"), "Please answer: Color"],
+        [
+          () => {
+            radio(/green/);
+            clearAnswer();
+          },
+          "Please answer: Color",
+        ],
+        [() => radio(/green/), { color: "green", color_custom: "teal" }],
+      ],
     ],
     [
       "every kind in one form",
@@ -196,7 +270,7 @@ describe("AskUserQuestionCard submission", () => {
             radio(/blue/);
             check("x");
             typeNumber("2");
-            check("Agree");
+            radio(/Yes/);
           },
           { name: "Grace", color: "blue", tags: ["x"], qty: 2, agree: true },
         ],
@@ -227,9 +301,11 @@ describe("AskUserQuestionCard submission", () => {
     ]);
     expect((screen.getAllByPlaceholderText("Type your answer")[0] as HTMLInputElement).value).toBe("preset");
     expect((screen.getByRole("radio", { name: "green" }) as HTMLInputElement).checked).toBe(true);
+    // Only the yes/no offers it: the single choice has no Other box.
+    expect(screen.getAllByRole("button", { name: "Clear answer" })).toHaveLength(1);
     expect((screen.getByRole("checkbox", { name: "c" }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByPlaceholderText("Enter a number") as HTMLInputElement).value).toBe("7");
-    expect((screen.getByRole("checkbox", { name: "On" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("radio", { name: "Yes" }) as HTMLInputElement).checked).toBe(true);
     submit();
     expect(onResolve).toHaveBeenCalledWith({
       action: "accept",
@@ -245,133 +321,13 @@ describe("AskUserQuestionCard submission", () => {
     fireEvent.click(screen.getByRole("button", { name: button }));
     expect(onResolve).toHaveBeenCalledWith({ action });
   });
-
-  it("disables controls and shows the offline banner when the server is down", () => {
-    setServerDown(true);
-    const onResolve = renderCard([q({ field_key: "q" })]);
-    expect(screen.getByText("Disconnected — reconnect to use")).toBeTruthy();
-    const button = screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
-    fireEvent.click(button);
-    expect(onResolve).not.toHaveBeenCalled();
-  });
 });
 
 describe("AskUserQuestionCard rendering", () => {
-  it("renders the dialog chrome, schema title and description, and the full unwrapped prompt", () => {
-    const message =
-      "This is a deliberately long question that should wrap onto multiple lines rather than being clipped.";
-    renderCard([q({ field_key: "c", kind: "single_select", options: COLORS })], {
-      message,
-      title: "Your profile",
-      description: "These help tailor the result.",
-    });
-    expect(screen.getByRole("alertdialog", { name: /Question from the agent/i })).toBeTruthy();
-    expect(screen.getAllByRole("radio")).toHaveLength(2);
-    expect(screen.getByText("Your profile")).toBeTruthy();
-    expect(screen.getByText("These help tailor the result.")).toBeTruthy();
-    const prompt = screen.getByText(message);
-    expect(prompt.className).toContain("whitespace-pre-wrap");
-    expect(prompt.className).not.toContain("truncate");
-  });
-
-  it("renders a plain free-text field as a multiline textarea", () => {
-    renderCard([q({ field_key: "name" })]);
-    expect(screen.getByPlaceholderText("Type your answer").tagName).toBe("TEXTAREA");
-  });
-
   it("inserts a newline on Shift+Enter in the free-text textarea instead of submitting", () => {
     const onResolve = renderCard([q({ field_key: "name" })]);
     const textarea = screen.getByPlaceholderText("Type your answer");
     expect(fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true })).toBe(true);
     expect(onResolve).not.toHaveBeenCalled();
-  });
-
-  it("does not submit the free-text textarea on Enter during IME composition", () => {
-    const onResolve = renderCard([q({ field_key: "name" })]);
-    const textarea = screen.getByPlaceholderText("Type your answer");
-    fireEvent.change(textarea, { target: { value: "Ada" } });
-    expect(fireEvent.keyDown(textarea, { key: "Enter", isComposing: true })).toBe(true);
-    expect(onResolve).not.toHaveBeenCalled();
-  });
-
-  it("submits the free-text textarea on Enter without Shift", () => {
-    const onResolve = renderCard([q({ field_key: "name" })]);
-    const textarea = screen.getByPlaceholderText("Type your answer");
-    fireEvent.change(textarea, { target: { value: "Ada" } });
-    fireEvent.keyDown(textarea, { key: "Enter" });
-    expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { name: "Ada" } });
-  });
-
-  // Older adapters flattened `"<label> — <description>"` into the title; a structured
-  // description (even empty) wins, and null falls back to the split.
-  it.each([
-    ["flattened label", { label: "Red — the warm one" }, "the warm one", null],
-    ["structured description", { label: "Red", description: "the warm one" }, "the warm one", null],
-    ["structured over flattened", { label: "Red — stale", description: "the warm one" }, "the warm one", "stale"],
-    ["empty structured description", { label: "Red — the warm one", description: "" }, null, "the warm one"],
-    ["null structured description", { label: "Red — the warm one", description: null }, "the warm one", null],
-  ])("splits option text for a %s", (_label, option, shown, hidden) => {
-    const onResolve = renderCard([
-      q({ field_key: "question_0", kind: "single_select", title: "Pick", options: [{ value: "Red", ...option }] }),
-    ]);
-    expect(screen.getByText("Red")).toBeTruthy();
-    if (shown) expect(screen.getByText(shown)).toBeTruthy();
-    if (hidden) expect(screen.queryByText(hidden)).toBeNull();
-    fireEvent.click(screen.getAllByRole("radio")[0]!);
-    submit();
-    expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { question_0: "Red" } });
-  });
-
-  it.each(["single_select", "multi_select"] as const)(
-    "shows a preview toggle only for %s options that carry one",
-    (kind) => {
-      const onResolve = renderCard([
-        q({
-          field_key: "question_0",
-          kind,
-          title: "Pick",
-          options: [
-            { value: "Red", label: "Red", preview: "draft reply" },
-            { value: "Blue", label: "Blue", preview: null },
-          ],
-        }),
-      ]);
-      expect(screen.getAllByText("Preview")).toHaveLength(1);
-      expect(screen.getByText("draft reply")).toBeTruthy();
-      fireEvent.click(screen.getByText("Preview"));
-      fireEvent.click(screen.getAllByRole(kind === "multi_select" ? "checkbox" : "radio")[0]!);
-      submit();
-      expect(onResolve).toHaveBeenCalledWith({
-        action: "accept",
-        answers: { question_0: kind === "multi_select" ? ["Red"] : "Red" },
-      });
-    },
-  );
-});
-
-describe("ElicitationAnswerCard", () => {
-  it("renders each pair with a count label", () => {
-    const answers = [
-      { question: "Color?", answer: "Blue" },
-      { question: "Languages?", answer: "Rust, TypeScript" },
-    ];
-    render(<ElicitationAnswerCard answers={answers} />);
-    expect(screen.getByText("2 answers")).toBeTruthy();
-    for (const a of answers) {
-      expect(screen.getByText(a.question)).toBeTruthy();
-      expect(screen.getByText(a.answer)).toBeTruthy();
-    }
-  });
-
-  it.each([
-    [[{ question: "q", answer: "a" }], true],
-    [[], false],
-    [undefined, false],
-    ["nope", false],
-    [[{ question: "q" }], false],
-    [[{ question: 1, answer: 2 }], false],
-  ])("isElicitationAnswersPayload(%j) = %s", (value, expected) => {
-    expect(isElicitationAnswersPayload(value)).toBe(expected);
   });
 });

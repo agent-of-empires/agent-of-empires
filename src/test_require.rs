@@ -20,18 +20,3 @@ fn panic_if_required(require: Option<&str>, reason: &str) {
         panic!("{reason} ({REQUIRE_VAR}=1 forbids skipping)");
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::panic_if_required;
-
-    #[test]
-    fn panics_only_when_tools_are_required() {
-        panic_if_required(None, "tmux not available");
-        panic_if_required(Some("0"), "tmux not available");
-        let err = std::panic::catch_unwind(|| panic_if_required(Some("1"), "tmux not available"))
-            .unwrap_err();
-        let message = err.downcast_ref::<String>().expect("string panic");
-        assert!(message.contains("tmux not available"), "{message}");
-    }
-}

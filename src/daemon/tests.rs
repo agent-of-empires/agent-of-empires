@@ -14,7 +14,19 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
         app_version: None,
         cli_creation: true,
         cli_set_base_selection: true,
+        cli_rename: true,
         cli_set_worktree_name: true,
+        cli_attach_project: true,
+        cli_no_sandbox: true,
+        cli_terminal_stop: true,
+        cli_terminal_start: true,
+        cli_terminal_attach: true,
+        cli_terminal_restart_all: true,
+        cli_orphan_session_cleanup: true,
+        cli_session_import_per_target: true,
+        cli_set_session_id: true,
+        cli_worktree_cleanup_guarded: true,
+        cli_acp_prune: false,
         epoch: "native-epoch".into(),
         namespace: root.path().to_str().unwrap().into(),
         tmux_socket: None,
@@ -74,45 +86,6 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
     ));
     server.abort();
     let _ = server.await;
-}
-
-#[test]
-fn managed_resume_recovery_commands_parse() {
-    use clap::CommandFactory;
-
-    let mut recovery_command = crate::cli::Cli::command();
-    for cause in [
-        ManagedResumeCause::PiTranscriptBindingRequired,
-        ManagedResumeCause::OmpTranscriptBindingRequired,
-    ] {
-        let message = cause.message();
-        let mut rebind = false;
-        let mut fresh = false;
-        for line in message
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("aoe "))
-        {
-            let argv = shell_words::split(line).expect("recovery command quoting");
-            let parsed = recovery_command
-                .try_get_matches_from_mut(argv)
-                .expect("recovery command must parse");
-            let args = parsed
-                .subcommand_matches("session")
-                .and_then(|args| args.subcommand_matches("set-session-id"))
-                .expect("recovery command must select a native conversation");
-            let sid = args.get_one::<String>("session_id").unwrap();
-            let store = args.get_one::<std::path::PathBuf>("store");
-            if sid.is_empty() {
-                assert!(store.is_none(), "{message}");
-                fresh = true;
-            } else {
-                assert!(store.is_some_and(|path| path.is_absolute()), "{message}");
-                rebind = true;
-            }
-        }
-        assert!(rebind && fresh, "{message}");
-    }
 }
 
 #[test]

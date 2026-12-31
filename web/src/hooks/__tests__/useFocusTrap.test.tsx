@@ -1,16 +1,16 @@
 // @vitest-environment jsdom
 
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import { tabStops, useFocusTrap } from "../useFocusTrap";
+import { closeModals, useFocusTrap } from "../useFocusTrap";
 
 afterEach(cleanup);
 
-function Modal({ active = true, restoreFocus = false }: { active?: boolean; restoreFocus?: boolean }) {
+function Modal() {
   const ref = useRef<HTMLDivElement>(null);
-  useFocusTrap(() => ref.current, { active, restoreFocus });
+  useFocusTrap(() => ref.current);
   return (
     <div ref={ref} role="dialog" aria-modal="true">
       <button>first</button>
@@ -27,14 +27,7 @@ function Modal({ active = true, restoreFocus = false }: { active?: boolean; rest
   );
 }
 
-function Page({ open, ...props }: { open: boolean; active?: boolean; restoreFocus?: boolean }) {
-  return (
-    <>
-      <button>outside</button>
-      {open && <Modal {...props} />}
-    </>
-  );
-}
+const Page = ({ open }: { open: boolean }) => open && <Modal />;
 
 const button = (name: string) => screen.getByRole("button", { name });
 /** Presses Tab where focus is; true when the trap took the key. */
@@ -55,70 +48,20 @@ describe("useFocusTrap", () => {
       expect(tab()).toBe(false);
     }
   });
+});
 
-  it("stands an enabled radio in for a group whose first radio is disabled", () => {
-    const { container } = render(
-      <div>
-        <input type="radio" name="agent" aria-label="current" disabled />
-        <input type="radio" name="agent" aria-label="second" />
-        <input type="radio" name="agent" aria-label="third" />
-      </div>,
-    );
-    expect(tabStops(container).map((el) => el.getAttribute("aria-label"))).toEqual(["second"]);
-    fireEvent.click(screen.getByRole("radio", { name: "third" }));
-    expect(tabStops(container).map((el) => el.getAttribute("aria-label"))).toEqual(["third"]);
-  });
-
-  it("brings Tab from outside the modal back in", () => {
-    render(<Page open />);
-    button("outside").focus();
-    expect(tab()).toBe(true);
-    expect(document.activeElement).toBe(button("first"));
-    button("outside").focus();
-    expect(tab(true)).toBe(true);
-    expect(document.activeElement).toBe(screen.getByRole("radio", { name: "unpicked first" }));
-  });
-
-  it("leaves the key to a modal opened inside it, and does nothing while inactive", () => {
-    render(<Page open />);
-    button("nested").focus();
-    expect(tab()).toBe(false);
-    cleanup();
-    render(<Page open active={false} />);
-    screen.getByRole("radio", { name: "unpicked first" }).focus();
-    expect(tab()).toBe(false);
-  });
-
-  it("leaves focus outside both to the modal opened last", () => {
-    function Confirm() {
-      const ref = useRef<HTMLDivElement>(null);
-      useFocusTrap(() => ref.current);
-      return (
-        <div ref={ref} role="dialog" aria-modal="true">
-          <button>confirm</button>
-        </div>
-      );
-    }
-    render(
-      <>
-        <Page open />
-        <Confirm />
-      </>,
-    );
-    button("outside").focus();
-    expect(tab()).toBe(true);
-    expect(document.activeElement).toBe(button("confirm"));
-  });
-
-  it("returns focus to the opener on close only when asked", () => {
-    for (const restoreFocus of [true, false]) {
-      const { rerender } = render(<Page open={false} />);
-      button("outside").focus();
-      rerender(<Page open restoreFocus={restoreFocus} />);
-      button("first").focus();
-      rerender(<Page open={false} />);
-      expect(document.activeElement === button("outside")).toBe(restoreFocus);
-      cleanup();
-    }
-  });
+it("closes modals from the top down, and leaves one that refuses, and those under it, after a single Escape", () => {
+  const pressed: string[] = [];
+  const Closing = ({ name, refuses }: { name: string; refuses?: boolean }) => {
+    const [open, setOpen] = useState(true);
+    const onKeyDown = () => {
+      pressed.push(name);
+      if (!refuses) setOpen(false);
+    };
+    return open && <div role="dialog" aria-modal="true" aria-label={name} onKeyDown={onKeyDown} />;
+  };
+  render([<Closing key="a" name="under" />, <Closing key="b" name="busy" refuses />, <Closing key="c" name="top" />]);
+  expect(closeModals()).toBe(false);
+  expect(pressed).toEqual(["top", "busy"]);
+  expect(screen.getAllByRole("dialog").map((el) => el.getAttribute("aria-label"))).toEqual(["under", "busy"]);
 });

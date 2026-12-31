@@ -2,6 +2,7 @@
 // tool call with children) or in the background (a tailed transcript).
 
 import { parseJsonObject, pickStr } from "../../../lib/acpArgs";
+import type { AgentProfile } from "../../../lib/agentProfile";
 import { classifyMcp, humanizeServer, humanizeVerb } from "../../../lib/mcpClassify";
 import type {
   ActivityRow,
@@ -104,11 +105,11 @@ function firstLine(text: string): string {
   return text.split("\n", 1)[0]!.trim();
 }
 
-function inlineTool({ tool, result }: ToolCardProps, taskDone: boolean): ActivityTool {
+function inlineTool({ tool, result }: ToolCardProps, taskDone: boolean, profile?: AgentProfile): ActivityTool {
   const args = parseJsonObject(tool.args_preview);
   // The wire name survives the retitle that makes `name` the command or path.
   const raw = (args && pickStr(args, "_aoe_raw_tool_name")) || tool.raw_name || tool.name;
-  const mcp = classifyMcp({ ...tool, name: raw });
+  const mcp = classifyMcp({ ...tool, name: raw }, profile);
   const name = mcp.isMcp ? `${humanizeServer(mcp.server)} ${humanizeVerb(mcp.verb)}` : raw;
   const target = args && pickStr(args, ...TARGET_KEYS);
   const line = target ? firstLine(target) : null;
@@ -170,6 +171,7 @@ export function fromInline(
   toolResult: ActivityRow | undefined,
   children: ToolCardProps[],
   roster?: RosterEntry,
+  profile?: AgentProfile,
 ): SubagentRecord {
   const args = parseJsonObject(tool.args_preview);
   const following = roster?.background && roster.state !== "unknown";
@@ -182,7 +184,7 @@ export function fromInline(
       ? "waiting"
       : "running"
     : settledStatus(settled, roster);
-  const tools = children.map((c) => inlineTool(c, !running));
+  const tools = children.map((c) => inlineTool(c, !running, profile));
   const lastEnd = tools
     .map((t) => t.endedAt)
     .filter((t): t is string => !!t)

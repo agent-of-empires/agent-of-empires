@@ -40,6 +40,7 @@ test('ownersOf', () => {
     ['web/package-lock.json', '@agent-of-empires/maintainers'],
     ['acp-worker/adapters/pi-acp/package.json', '@agent-of-empires/maintainers'],
     ['Cargo.lock', '@agent-of-empires/maintainers'],
+    ['aoe-core/Cargo.toml', '@agent-of-empires/maintainers'],
     ['aoe-plugin-api/Cargo.toml', '@agent-of-empires/protected'],
   ]) assert.deepEqual(guard.ownersOf(real, file), [owner], file);
 });
@@ -90,7 +91,7 @@ test('evaluate', () => {
       message: /ci\.yml changes CI or the guard, which always needs a code-owner approval, with or without the `self-merge` label/ },
     { name: 'guard path fails without CODEOWNERS', facts: { files: ['.github/rulesets/x.json'], codeowners: '' }, failures: 1 },
     { name: 'root dependency files fail without protected owner',
-      facts: { files: ['Cargo.toml', 'Cargo.lock', 'flake.lock', 'web/package.json'], codeowners: '' }, failures: 3 },
+      facts: { files: ['Cargo.toml', 'aoe-core/Cargo.toml', 'Cargo.lock', 'flake.lock', 'web/package.json'], codeowners: '' }, failures: 4 },
     { name: 'bot review config fails', facts: { files: ['.coderabbit.yaml'] }, failures: 1 },
     { name: 'truncated file list fails', facts: { listedFiles: 3000, changedFiles: 3001 }, failures: 1 },
     { name: 'approval passes a truncated file list',
@@ -276,8 +277,12 @@ test('needsGuard', () => {
     ['result newer than the guard code', { codeChangedAt: at(1), guardRuns: [run('COMPLETED', at(2))] }, null],
     ['guard running since before the review', { latestReviewAt: at(2), guardRuns: [run('IN_PROGRESS', at(1))] }, 'stale'],
     ['guard running since after the review', { latestReviewAt: at(1), guardRuns: [run('IN_PROGRESS', at(2))] }, null],
-    ['queued guard has read nothing yet', { latestReviewAt: at(2),
-      guardRuns: [run('COMPLETED', at(1)), run('QUEUED', null)] }, null],
+    ['queued guard has read nothing yet', { latestReviewAt: at(3),
+      guardRuns: [run('COMPLETED', at(1)), run('QUEUED', at(2))] }, null],
+    ['newest guard cancelled', { latestReviewAt: at(1),
+      guardRuns: [run('COMPLETED', at(2)), { ...run('COMPLETED', at(3)), conclusion: 'CANCELLED' }] }, 'missing'],
+    ['older guard cancelled', { latestReviewAt: at(1),
+      guardRuns: [{ ...run('COMPLETED', at(2)), conclusion: 'CANCELLED' }, run('COMPLETED', at(3))] }, null],
     ['draft', { isDraft: true, guardRuns: [] }, null],
   ]) assert.equal(guard.needsGuard({ isDraft: false, headRefOid: head, latestReviewAt: null, ...facts }), reason, name);
 });
@@ -333,6 +338,8 @@ test('rerun keeps a trusted guard result on the head', async () => {
   const outdated = { codeChangedAt: '2026-12-02T03:00:00Z' };
   const noJob = /#1 has no guard job at a+ to re-run; edit the PR or push to start a new guard run/;
   const summaryAt = at => ({ author: { __typename: 'Bot', login: 'coderabbitai' }, createdAt: at, lastEditedAt: at });
+  // The test clock starts at the epoch.
+  const hourAgo = '1969-12-31T23:00:00Z';
   const cases = [
     { name: 'skips spoof, reruns trusted', ...relay, checks: [{ id: 60, run: 1 }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'warns when only a PR-run copy exists', ...relay, checks: [{ id: 30, run: 3 }], warned: noJob },
@@ -341,6 +348,8 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'skips a foreign API check', ...relay, checks: [{ id: 50, foreign: true }, { id: 20, run: 2 }], rerun: [20] },
     { name: 'other app ignored', ...relay, checks: [{ id: 20, run: 2, app: 'evil' }], warned: noJob },
     { name: 'waits for a running guard run', ...relay, checks: [{ id: 20, run: 2, busy: 2 }], rerun: [20], polls: 2 },
+    { name: 'leaves a guard that has not started', ...relay,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, jobStatus: 'queued' }], noticed: /^#1: not re-run, since its guard still waits/ },
     { name: 'waits for a newer attempt', ...relay, checks: [{ id: 20, run: 2, attemptBehind: 1 }], rerun: [20], polls: 1 },
     { name: 'retries a superseded attempt', ...relay, checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
     { name: 'warns when a re-run is refused for good', ...relay, checks: [{ id: 20, run: 2, final: true }],
@@ -349,6 +358,20 @@ test('rerun keeps a trusted guard result on the head', async () => {
       checks: [{ id: 60, run: 2 }, { id: 20, run: 2, started: '2001-01-01T00:00:00Z' }], rerun: [20] },
     { name: 'a newer untrusted job is ignored', ...relay,
       checks: [{ id: 30, run: 3, started: '2001-01-01T00:00:00Z' }, { id: 20, run: 2 }], rerun: [20] },
+    { name: 'cancels and re-runs a re-run that never started', ...relay,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo }], rerun: [20], cancel: [2], polls: 1 },
+    { name: 'a sweep also recovers a re-run that never started', ...sweep, ...stale,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo }], rerun: [20], cancel: [2], polls: 1 },
+    { name: 'a sweep leaves a re-run requested just now', ...sweep, ...stale,
+      checks: [{ id: 20, run: 2, unstarted: '1970-01-01T00:00:00Z' }], noted: /is busy; the next sweep/ },
+    { name: 'a sweep leaves a queued run whose job is not done', ...sweep, ...stale,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, jobStatus: 'queued' }], noticed: /^#1: not re-run, since its guard still waits/ },
+    { name: 'warns when an unstarted re-run cannot be cancelled', ...relay,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, cancelRefused: true }], warned: /neither starts nor cancels guard run 2 for #1/ },
+    { name: 're-runs a run that finished before the cancel', ...relay,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, cancelRefused: 'finished' }], rerun: [20] },
+    { name: 'a sweep moves on when a cancelled run does not settle', ...sweep, ...stale,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, unsettled: true }], cancel: [2], polls: 3, noted: /is busy; the next sweep/ },
     { name: 'fails after the deadline', ...relay, checks: [{ id: 20, run: 2, busy: 99 }], failed: /did not settle/ },
     { name: 'no PR at the head', ...relay, prHead: old, checks: [{ id: 20, run: 2 }] },
     { name: 'CI refreshes a stale head', ...ci, ...stale, checks: [{ id: 20, run: 2 }], rerun: [20] },
@@ -374,6 +397,8 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'manual dispatch sweeps', ...dispatch, ...stale, author: 'dave', checks: [{ id: 20, run: 2 }], rerun: [20] },
     { name: 'manual dispatch skips a current non-lane PR', ...dispatch, ...fresh, labels: [], checks: [{ id: 20, run: 2 }] },
     { name: 'manual dispatch refreshes a current lane PR', ...dispatch, ...fresh, checks: [{ id: 20, run: 2 }], rerun: [20] },
+    { name: 'manual dispatch tells of a guard that has not started', ...dispatch, ...fresh,
+      checks: [{ id: 20, run: 2, unstarted: hourAgo, jobStatus: 'queued' }], noticed: /^#1: not re-run, since its guard still waits/ },
     { name: 'manual dispatch waits for a busy lane PR', ...dispatch, ...fresh,
       checks: [{ id: 20, run: 2, refuse: 1 }], rerun: [20], polls: 1 },
     { name: 'manual dispatch reports a lane PR that never settles', ...dispatch, ...fresh,
@@ -398,11 +423,13 @@ test('rerun keeps a trusted guard result on the head', async () => {
     { name: 'CodeRabbit comment skips a closed PR', ...comment, ...stale, state: 'closed', checks: [{ id: 20, run: 2 }] },
   ];
   for (const { name, event, workflow, checks, prHead = head, draft = false, latestReviewAt = null,
-    startedAt = '2026-12-02T01:00:00Z', rerun = [], polls = 0, failed = null, warned = null, noted = null,
+    startedAt = '2026-12-02T01:00:00Z', rerun = [], polls = 0, failed = null, warned = null, noted = null, noticed = null,
     codeChangedAt = '2026-12-01T00:00:00Z', commentPages = [[]], author = 'Seluj78', labels = ['self-merge'],
-    state = 'open', slowReads = 0 } of cases) {
+    state = 'open', slowReads = 0, cancel = [] } of cases) {
     const rerunJobs = [];
+    const cancelledRuns = [];
     const warnings = [];
+    const notices = [];
     let notes = '';
     let summary = null;
     let clock = 0;
@@ -416,6 +443,9 @@ test('rerun keeps a trusted guard result on the head', async () => {
       reads[runId] = (reads[runId] ?? 0) + 1;
       const done = !c.busy || reads[runId] > c.busy;
       const attempt = 1 + (c.attemptBehind && reads[runId] <= c.attemptBehind ? 1 : 0);
+      if (c.unstarted && (c.unsettled || !cancelledRuns.includes(runId)) && !c.finished) {
+        return { id: runId, ...runs[runId], status: 'queued', run_attempt: 1, run_started_at: c.unstarted };
+      }
       return { id: runId, ...runs[runId], status: done ? 'completed' : 'in_progress', run_attempt: attempt };
     };
     const prNode = {
@@ -445,7 +475,15 @@ test('rerun keeps a trusted guard result on the head', async () => {
           getJobForWorkflowRun: async ({ job_id }) => {
             const c = byJob(job_id);
             if (c.posted || c.foreign) throw Object.assign(new Error('Not Found'), { status: 404 });
-            return { data: { id: job_id, run_id: c.run, run_attempt: 1 } };
+            return { data: { id: job_id, run_id: c.run, run_attempt: 1, status: c.jobStatus ?? 'completed' } };
+          },
+          cancelWorkflowRun: async ({ run_id }) => {
+            const c = checks.find(x => x.run === run_id);
+            if (c.cancelRefused) {
+              c.finished = c.cancelRefused === 'finished';
+              throw Object.assign(new Error('Cannot cancel a workflow run that is completed.'), { status: 409 });
+            }
+            cancelledRuns.push(run_id);
           },
           getWorkflowRun: async ({ run_id }) => ({ data: workflowRun(run_id) }),
           reRunJobForWorkflowRun: async ({ job_id }) => {
@@ -490,17 +528,20 @@ test('rerun keeps a trusted guard result on the head', async () => {
       } };
     await guard.rerun({
       github, context,
-      core: { info: m => { notes += `${m}\n`; }, warning: m => warnings.push(m), setFailed: m => { failure = m; },
+      core: { info: m => { notes += `${m}\n`; }, warning: m => warnings.push(m), notice: m => notices.push(m), setFailed: m => { failure = m; },
         summary: { addHeading() { return this; }, addList(items) { summary = items; return this; }, async write() {} } },
       sleep: async ms => { slept++; clock += ms; }, now: () => clock,
     }).catch(error => { failure = error.message; });
     assert.deepEqual(rerunJobs, rerun, name);
+    assert.deepEqual(cancelledRuns, cancel, name);
     if (summary) assert.match(failure, /Sweep failed/, name);
     if (failed) assert.match(failure ?? '', failed, name);
     else assert.equal(failure, null, name);
     if (warned) assert.match(warnings.join('\n'), warned, name);
     else assert.deepEqual(warnings, [], name);
     if (noted) assert.match(notes, noted, name);
+    if (noticed) assert.match(notices.join('\n'), noticed, name);
+    else assert.deepEqual(notices, [], name);
     if (!failed) assert.equal(slept, polls, name);
   }
 });

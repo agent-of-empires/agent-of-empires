@@ -7,33 +7,51 @@ use crate::session::projection::SessionProjection;
 use crate::time::Timestamp;
 
 /// Convert session facts without runtime snapshots.
+#[cfg(test)]
 pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse {
     let profile_config = std::cell::OnceCell::new();
     let load = || {
         profile_config.get_or_init(|| crate::session::resume_profile_config(&inst.source_profile))
     };
+    let agents = crate::acp::AgentRegistry::with_defaults();
     let mut response = session_response_from_instance_with_plan(
+        &agents,
         inst,
-        &crate::json_probe::Memo::default(),
         None,
         crate::daemon::AcpWorkerState::Absent,
-        None,
-        None,
+        (None, None),
         None,
     );
     response.context_resume = Some(context_resume_with(inst, load));
     // Only a plugin profile can be shadowed by a custom agent, so only then read the config.
     let key = agent_key(inst);
     if crate::acp::agent_profiles::resolve_undeclared(key).is_none() {
-        response.agent_profile = crate::acp::agent_profiles::wire_for(
-            crate::plugin::registry(),
-            key,
-            crate::acp::agent_profiles::custom_agent_names(load().session()),
-            &crate::json_probe::Memo::default(),
-        );
-        response.claude_fullscreen = inst.tool == "claude" && response.agent_profile.fullscreen;
+        response.agent_profile =
+            crate::acp::agent_profiles::to_wire(&crate::acp::agent_profiles::client_profile(
+                crate::plugin::registry(),
+                &agents,
+                key,
+                load().session(),
+            ));
     }
     response
+}
+
+/// Sets what the row's Group decides about the Hidden section, which the session itself doesn't hold.
+pub(crate) fn overlay_hidden(
+    session: &mut SessionResponse,
+    profiles: &[crate::daemon::ProfileSnapshot],
+) {
+    session.hidden_group = profiles
+        .iter()
+        .find(|profile| profile.name == session.profile)
+        .and_then(|profile| crate::session::hiding_group(&session.group_path, &profile.groups))
+        .map(str::to_owned);
+    session.hidden = crate::session::listed_in_hidden(
+        session.hidden_at.is_some() || session.hidden_group.is_some(),
+        session.archived_at.is_some(),
+        session.trashed_at.is_some(),
+    );
 }
 
 /// The agent a row resolves its profile for: `agent_name`, else `tool`.
@@ -46,12 +64,11 @@ fn agent_key(inst: &Instance) -> &str {
 
 /// Convert backend session facts with the request's plan and runtime snapshots.
 pub(super) fn session_response_from_instance_with_plan(
+    registry: &crate::acp::AgentRegistry,
     inst: &Instance,
-    probes: &crate::json_probe::Memo,
     plan_summary: Option<PlanSummary>,
     acp_worker_state: crate::daemon::AcpWorkerState,
-    next_wakeup_at: Option<String>,
-    next_wakeup_reason: Option<String>,
+    (next_wakeup_at, next_wakeup_reason): (Option<String>, Option<String>),
     // `Some(description)` when the session has an armed `Monitor`, `None`
     // otherwise, mirroring `EventStore::latest_active_monitor`.
     active_monitor: Option<Option<String>>,
@@ -61,14 +78,15 @@ pub(super) fn session_response_from_instance_with_plan(
         None => (false, None),
     };
     let row = SessionProjection::new(inst, &inst.source_profile);
-    // Same agent resolution as `acp_agent`; callers that hold the session config apply its
-    // custom agents afterwards.
-    let agent_profile_wire = crate::acp::agent_profiles::wire_for(
-        crate::plugin::registry(),
-        agent_key(inst),
-        std::iter::empty(),
-        probes,
-    );
+    // Same agent resolution as `acp_agent`; callers that hold the session config apply it
+    // afterwards.
+    let agent_profile_wire =
+        crate::acp::agent_profiles::to_wire(&crate::acp::agent_profiles::client_profile(
+            crate::plugin::registry(),
+            registry,
+            agent_key(inst),
+            &crate::session::config::SessionConfig::default(),
+        ));
     let timestamp = |value: Option<Timestamp>| value.map(|t| t.to_rfc3339());
     let status = if inst
         .lifecycle_reservation
@@ -79,7 +97,12 @@ pub(super) fn session_response_from_instance_with_plan(
     } else {
         row.status
     };
+    let reported_initial_turn = inst.pending_initial_turn.as_ref().filter(|turn| {
+        turn.error_code.as_deref()
+            != Some(crate::server::session_service::DEFERRED_RATE_LIMIT_REPLAY)
+    });
     SessionResponse {
+        agent_launch_at: timestamp(inst.capture_started_at.map(Timestamp::from)),
         agent_pane: inst.agent_pane.clone(),
         auxiliary: inst.auxiliary.clone(),
         id: row.id.to_string(),
@@ -95,11 +118,18 @@ pub(super) fn session_response_from_instance_with_plan(
         sort_index: inst.sort_index,
         tool: row.tool.to_string(),
         detect_as: inst.detect_as.clone(),
+        agent_name: inst.agent_name.clone().filter(|name| *name != inst.tool),
         agent_mode: inst.agent_mode.clone(),
         command: row.command.to_string(),
         extra_args: inst.extra_args.clone(),
         status: status.wire_str().to_string(),
-        lifecycle_reservation: inst.lifecycle_reservation.clone(),
+        // Only the Daemon's host can check the owner.
+        lifecycle_reservation: inst.lifecycle_reservation.clone().map(|reservation| {
+            crate::session::LifecycleReservation {
+                owner: None,
+                ..reservation
+            }
+        }),
         lifecycle_generation: inst.lifecycle_generation,
         dormant: inst.is_shown_dormant(),
         idle_dormant_since: inst.idle_dormant_since.map(|t| t.to_rfc3339()),
@@ -108,17 +138,12 @@ pub(super) fn session_response_from_instance_with_plan(
         created_at: row.created_at.to_rfc3339(),
         last_accessed_at: timestamp(row.last_accessed_at),
         idle_entered_at: timestamp(row.idle_entered_at),
+        last_idle_at: timestamp(row.last_idle_at),
         last_error: row.last_error.map(str::to_string),
         last_error_evidence: row.last_error_evidence,
         recovery: row.recovery.clone(),
-        initial_prompt_error: inst
-            .pending_initial_turn
-            .as_ref()
-            .and_then(|turn| turn.error.clone()),
-        initial_prompt_error_code: inst
-            .pending_initial_turn
-            .as_ref()
-            .and_then(|turn| turn.error_code.clone()),
+        initial_prompt_error: reported_initial_turn.and_then(|turn| turn.error.clone()),
+        initial_prompt_error_code: reported_initial_turn.and_then(|turn| turn.error_code.clone()),
         branch: row.worktree.map(|w| w.branch.clone()),
         main_repo_path: row.worktree.map(|w| w.main_repo_path.clone()),
         base_branch: row.worktree.and_then(|w| w.base_branch.clone()),
@@ -129,6 +154,10 @@ pub(super) fn session_response_from_instance_with_plan(
             .as_ref()
             .map(|w| w.created_at.to_rfc3339()),
         is_sandboxed: inst.is_sandboxed(),
+        mcp_access: inst.mcp_access,
+        mcp_links: inst.mcp_links.clone(),
+        access_request: None,
+        plugin_prompts: Vec::new(),
         sandbox_container_name: inst.sandbox_info.as_ref().map(|s| s.container_name.clone()),
         // Worktree and workspace creation refuse a path that is not a Repository.
         outside_repository: inst.worktree_info.is_none()
@@ -140,7 +169,16 @@ pub(super) fn session_response_from_instance_with_plan(
         pinned_at: timestamp(row.pinned_at),
         archived_at: timestamp(row.archived_at),
         ignored_at: timestamp(row.ignored_at),
+        hidden_at: timestamp(row.hidden_at),
+        hidden: crate::session::listed_in_hidden(
+            row.hidden_at.is_some(),
+            row.archived_at.is_some(),
+            row.trashed_at.is_some(),
+        ),
+        hidden_group: None,
         snoozed_until: timestamp(row.active_snoozed_until),
+        // Overlaid in list_sessions; single-session responses leave it out.
+        unused_since: None,
         trashed_at: timestamp(row.trashed_at),
         trash_lifecycle_id: inst.trash_lifecycle_id.clone(),
         failed_purge_forced: inst.failed_purge_forced(),
@@ -169,7 +207,7 @@ pub(super) fn session_response_from_instance_with_plan(
         notify_on_waiting: inst.notify_on_waiting,
         notify_on_idle: inst.notify_on_idle,
         notify_on_error: inst.notify_on_error,
-        view: inst.view,
+        view: inst.runtime,
         // Overlaid by callers, which resolve each profile's config once.
         context_resume: None,
         acp_worker_state,
@@ -179,19 +217,19 @@ pub(super) fn session_response_from_instance_with_plan(
         rate_limit_known: None,
         rate_limit_auto_resume: None,
         rate_limit_failover_to: None,
+        rate_limit_pool_exhausted: None,
         queued_count: inst.queued_prompts.len(),
         // Overlaid in list_sessions; single-session responses omit it.
         queue_reason: None,
-        // Built-in ACP capability resolves here from a process-wide
-        // registry (no IO). Custom agents depend on profile config, which
-        // the list and create handlers overlay without a per-row read.
+        // Registry ACP capability (built-in or plugin) resolves here. Custom agents depend
+        // on profile config, which the list and create handlers overlay without a per-row read.
         acp_capable: {
             let resolved = inst
                 .agent_name
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(inst.tool.as_str());
-            builtin_acp_registry().get(resolved).is_some()
+            registry.get(resolved).is_some()
         },
         acp_session_id: inst.acp_session_id.clone(),
         import_pending: inst.import_pending == Some(true),
@@ -207,23 +245,22 @@ pub(super) fn session_response_from_instance_with_plan(
             (!resolved.is_empty()).then(|| resolved.to_string())
         },
         acp_provider: inst.agent_provider.clone(),
-        // The create-time guard calls the same classifiers, so the web
-        // "Fork" affordance and server-side acceptance cannot drift. Custom
-        // agents are overlaid in list_sessions, like `acp_capable`.
-        acp_can_fork: inst.is_structured()
-            && crate::session::fork::structured_fork_capable(
-                &inst.tool,
-                inst.agent_name.as_deref(),
-            ),
+        // Same rules as the create guard, so the web "Fork" action and server
+        // acceptance cannot drift. list_sessions overlays custom agents.
+        acp_can_fork: crate::session::fork::offers_structured_fork(
+            registry,
+            inst,
+            &crate::session::config::SessionConfig::default(),
+        ),
         structured_view_off: false,
         // Same agent resolution as `acp_agent` above; computed once here so
         // the web dashboard and native TUI stop mirroring the gate.
         // Config-free; the list overlay refines it from its cached config.
         keeps_context: crate::agents::acp_transcript_cli_resumable(
+            registry,
             &inst.tool,
             &inst.effective_acp_agent_with(crate::session::config::SessionConfig::default),
         ),
-        claude_fullscreen: inst.tool == "claude" && agent_profile_wire.fullscreen,
         agent_profile: agent_profile_wire,
         // A session converted by `attach_project` (#3103) has a real
         // `workspace_info`, so both repos list here with no special case.
@@ -253,12 +290,23 @@ pub(super) fn session_response_from_instance_with_plan(
             .as_ref()
             .map(|w| w.created_at.to_rfc3339()),
         workspace_cleanup_on_delete: inst.workspace_info.as_ref().map(|w| w.cleanup_on_delete),
+        suggestion: inst.suggestion.as_ref().map(|origin| SessionSuggestion {
+            provider_id: origin.provider_id.clone(),
+            provider_name: crate::plugin::suggestions::provider_name(&origin.provider_id)
+                .unwrap_or_else(|| origin.provider_id.clone()),
+            id: origin.id.clone(),
+            profile: origin.profile.clone(),
+            source_url: origin.source_url.clone(),
+        }),
         warnings: Vec::new(),
         plan_summary,
         next_wakeup_at,
         next_wakeup_reason,
         monitor_active,
         monitor_description,
+        // Overlaid in list_sessions; single-session responses omit it.
+        subagents: Vec::new(),
+        subagents_total: 0,
     }
 }
 
@@ -397,19 +445,12 @@ pub(super) fn context_resume_with<'a>(
     }
 }
 
-/// Process-wide built-in ACP registry, built once. Used to compute
-/// `SessionResponse.acp_capable` for built-in agents without allocating
-/// a registry per response row.
-fn builtin_acp_registry() -> &'static crate::acp::AgentRegistry {
-    static REG: std::sync::OnceLock<crate::acp::AgentRegistry> = std::sync::OnceLock::new();
-    REG.get_or_init(crate::acp::AgentRegistry::with_defaults)
-}
-
 /// True iff this custom agent can run in structured view: it declares a valid
 /// `agent_acp_cmd`, or it inherits a registry-backed base via
 /// `agent_detect_as`. Built-in capability is handled separately in the
 /// constructor, so this only covers the custom case.
 pub(super) fn custom_agent_acp_capable(
+    registry: &crate::acp::AgentRegistry,
     session: &crate::session::config::SessionConfig,
     tool: &str,
 ) -> bool {
@@ -417,7 +458,9 @@ pub(super) fn custom_agent_acp_capable(
         .agent_acp_cmd
         .get(tool)
         .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(tool, cmd).is_ok())
-        || crate::acp::inherited_acp_base(tool, &session.agent_detect_as).is_some()
+        || registry
+            .inherited_base(tool, &session.agent_detect_as)
+            .is_some()
 }
 
 /// Read `path` once per request, so an input many entries share costs one read.

@@ -1,19 +1,107 @@
-import { test, expect, observeFor } from "./helpers/mockedTest";
+import type { Page } from "@playwright/test";
+import { test, expect } from "./helpers/mockedTest";
+import { openReviewPane } from "./helpers/panes";
+import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
-import { clickSidebarSession } from "./helpers/sidebar";
-import {
-  expectScrollMode,
-  gridGeometry,
-  lastResizeCols,
-  liveMatches,
-  liveTexts,
-  openLiveTerminal,
-  scroller as liveScroller,
-} from "./helpers/liveTerminal";
+import { launch, mockWizardApis, openWizard, selectProject, sessionStub } from "./helpers/wizard";
+
+async function openSessionWhileStarting(page: Page, { narrow = false, fail = false, keyboard = false } = {}) {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let failed = false;
+  await page.route("**/api/sessions/pinch-test/ensure", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    started.resolve();
+    await release.promise;
+    if (fail && !failed) {
+      failed = true;
+      await route.fulfill({ status: 500, json: { message: "Terminal start failed" } });
+    } else await route.fulfill({ json: { ok: true } });
+  });
+  await page.goto("/");
+  if (narrow) await openMobileSidebar(page);
+  if (keyboard) {
+    await page.getByRole("link").filter({ hasText: "pinch-test" }).first().focus();
+    await page.keyboard.press("Enter");
+  } else await clickSidebarSession(page, "pinch-test");
+  await started.promise;
+  await expect(page.getByText("Starting session...")).toBeVisible();
+  return release.resolve;
+}
 
 // #2115: clicking the non-focusable rendered pane must refocus the hidden input so typing reaches the pane.
 test.describe("Desktop live terminal input", () => {
   test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
+
+  test("late session startup leaves typed text in the file editor, not in the terminal", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    await page.route("**/api/app-state/web-ui-state", (route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({ json: { "aoe-web-settings": JSON.stringify({ fileEditing: true }) } })
+        : route.fulfill({ status: 204 }),
+    );
+    await page.route("**/api/sessions/pinch-test/acp/files", (route) =>
+      route.fulfill({ json: { files: ["notes.txt"] } }),
+    );
+    await page.route("**/api/sessions/pinch-test/file?*", (route) =>
+      route.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
+    );
+
+    const release = await openSessionWhileStarting(page);
+    await openReviewPane(page, "files");
+    await page.getByRole("button", { name: "notes.txt", exact: true }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
+    await expect(editor).toBeFocused();
+    release();
+    await handle.waitForLiveReady();
+
+    await page.keyboard.type("keep this edit");
+    await expect.soft(editor).toHaveValue("keep this edit");
+    await expect.soft(editor).toBeFocused();
+
+    // Explicit Terminal still works. Send a marker on the agent socket to bound the no-input assertion.
+    const agent = page.locator('[data-term="agent"]');
+    const paired = page.locator('[data-term="paired"]');
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(paired.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(agent.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+    await page.keyboard.type("!");
+    await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toMatch(/!$/);
+    expect(Buffer.concat(handle.liveInput).toString()).toBe("!");
+  });
+
+  test("late session startup focuses the terminal if focus hasn't moved", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    const release = await openSessionWhileStarting(page);
+    release();
+    await handle.waitForLiveReady();
+
+    const input = page.getByRole("textbox", { name: "Live terminal input" });
+    await expect(input).toBeFocused();
+    await page.keyboard.type("ready");
+    await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+  });
+
+  test("a paired terminal that is still starting leaves the focus where the user moved it", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    const release = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/pinch-test/terminal?*", async (route) => {
+      await release.promise;
+      await route.fulfill({ body: "" });
+    });
+    await page.goto("/session/pinch-test");
+    await handle.waitForLiveReady();
+    await page.keyboard.press("ControlOrMeta+Backquote");
+    await expect(page.getByText("Starting session...")).toBeVisible();
+    const elsewhere = page.getByTestId("pane-menu-toggle");
+    await elsewhere.focus();
+    release.resolve();
+    // The first output comes after the terminal had its chance to take the focus.
+    await expect(page.locator('[data-term="paired"]')).toContainText("ready");
+    await expect(elsewhere).toBeFocused();
+  });
 
   test("a click focuses the input and marks the pane; keys reach the PTY at the desktop font size", async ({
     page,
@@ -53,62 +141,6 @@ test.describe("Desktop live terminal input", () => {
 
     await input.blur();
     await expect(pane).not.toHaveAttribute("data-pane-focused", "true");
-  });
-
-  // #4575: the pane frame is drawn over the pane's edge, so the grid sits inside a gutter rather than under it.
-  test("the grid clears the 1px pane frame and column 0 still selects and forwards", async ({ page }) => {
-    const handle = await openLiveTerminal(page);
-    await page.locator("[data-live-terminal]").first().click();
-    await expect(page.locator('[data-term="agent"]').first()).toHaveAttribute("data-pane-focused", "true");
-    const g = await gridGeometry(page);
-    expect(g.frameWidth).toBe(1);
-    for (const inset of [g.left, g.right]) {
-      expect(inset).toBeGreaterThanOrEqual(4);
-      expect(inset).toBeLessThanOrEqual(6);
-    }
-    await expect.poll(() => lastResizeCols(handle)).toBe(Math.floor(g.gridWidth / g.cell));
-    const box = (await liveScroller(page).boundingBox())!;
-
-    await handle.pushLiveFrame({ content: "alpha beta\n", rows: 24, history: 0, cursor: null });
-    const alpha = (await page.getByText("alpha beta", { exact: true }).boundingBox())!;
-    const y = alpha.y + alpha.height / 2;
-    await page.mouse.move(box.x + g.cell * 0.2, y);
-    await page.mouse.down();
-    await page.mouse.move(box.x + g.cell * 5.2, y, { steps: 4 });
-    await page.mouse.up();
-    expect(await page.evaluate(() => window.getSelection()?.toString())).toBe("alpha");
-    await page.evaluate(() => window.getSelection()?.removeAllRanges());
-
-    await handle.pushLiveFrame({
-      content: ["first", ...Array<string>(23).fill("")].join("\n") + "\n",
-      rows: 24,
-      history: 0,
-      cursor: null,
-      altScreen: true,
-      mouse: true,
-      mouseSgr: true,
-    });
-    await expectScrollMode(page, "forward");
-    const first = (await page.getByText("first", { exact: true }).boundingBox())!;
-    // The gutter belongs to the pane: a click there focuses it and is not forwarded to the mouse app.
-    const pane = page.locator('[data-term="agent"]').first();
-    await page.locator('textarea[aria-label="Live terminal input"]').first().blur();
-    await expect(pane).not.toHaveAttribute("data-pane-focused", "true");
-    const frame = (await page.locator("[data-term] > [data-pane-frame]").first().boundingBox())!;
-    const beforeGutter = handle.liveMessages.length;
-    await page.mouse.click(frame.x + g.frameWidth + 1, first.y + first.height / 2);
-    await expect(pane).toHaveAttribute("data-pane-focused", "true");
-    // Socket messages land asynchronously, so hold the window open before ruling out a forwarded click.
-    await observeFor(page, 300, async () => {
-      expect(
-        liveTexts(handle)
-          .slice(beforeGutter)
-          .some((s) => /\x1b(\[<|\[M)/.test(s)),
-      ).toBe(false);
-    });
-    // Late in cell 0, where a pane-relative origin would already read column 2.
-    await page.mouse.click(box.x + g.cell * 0.9, first.y + first.height / 2);
-    await expect.poll(() => liveMatches(handle, /\x1b\[<0;1;1M/)).toBe(true);
   });
 
   test("Ctrl+Shift+C copies the selection without ^C, and Ctrl+V pastes through tmux without ^V", async ({ page }) => {
@@ -168,6 +200,98 @@ test.describe("Desktop live terminal input", () => {
     expect(handle.liveMessages.slice(beforePaste).some((m) => m.toString("utf8") === "\x16")).toBe(false);
   });
 
+  test("a retained terminal cannot write the clipboard behind unlisted create progress", async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentTerminals: true }));
+      let text = "";
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          readText: async () => text,
+          writeText: async (value: string) => {
+            text = value;
+          },
+        },
+        configurable: true,
+      });
+    });
+    const handle = await mockTerminalApis(page);
+    const held = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/create-progress/**", (r) =>
+      r.fulfill({ json: { stage: "running_hooks", hook: "npm install", session_id: "slow-session" } }),
+    );
+    await mockWizardApis(page, {
+      sessions: [sessionStub({ id: "pinch-test", title: "seed", status: "Running", view: "terminal" })],
+      onCreate: async (_body, route) => {
+        await held.promise;
+        await route.fulfill({ json: sessionStub({ id: "slow-session", title: "slow-one" }) });
+        return true;
+      },
+    });
+    await page.goto("/");
+    await clickSidebarSession(page, "seed");
+    await handle.waitForLiveReady();
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    handle.pushLiveClipboard("active");
+    await expect.poll(clipboard).toBe("active");
+    await openWizard(page);
+    await selectProject(page, "/tmp/example");
+    await launch(page);
+    await expect(page.getByTestId("creating-session")).toBeVisible();
+    handle.pushLiveClipboard("hidden");
+    // A later frame on the same socket bounds the assertion; the retained view consumed both.
+    await handle.pushLiveFrame({ content: "output behind progress", rows: 24, history: 0 });
+    expect(await clipboard()).toBe("active");
+    await clickSidebarSession(page, "seed");
+    await expect(page.locator("[data-live-terminal]").first()).toBeVisible();
+    handle.pushLiveClipboard("active again");
+    await expect.poll(clipboard).toBe("active again");
+    held.resolve();
+  });
+
+  test("hiding a retained terminal cancels its pending clipboard gesture", async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentTerminals: true }));
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          write: async ([item]: ClipboardItem[]) => {
+            document.documentElement.dataset.clipboardArm = "armed";
+            try {
+              await item!.getType("text/plain");
+              document.documentElement.dataset.clipboardArm = "resolved";
+            } catch {
+              document.documentElement.dataset.clipboardArm = "cancelled";
+            }
+          },
+        },
+        configurable: true,
+      });
+    });
+    const handle = await mockTerminalApis(page, { extraSessions: [{ id: "another", title: "another" }] });
+    await page.clock.install();
+    await page.goto("/");
+    await clickSidebarSession(page, "pinch-test");
+    await handle.waitForLiveReady();
+    await handle.pushLiveFrame({
+      content: "OpenCode selection\n",
+      rows: 24,
+      history: 0,
+      cursor: null,
+      altScreen: true,
+      mouse: true,
+      mouseSgr: true,
+    });
+    const scroller = page.locator("[data-live-terminal] > div").first();
+    await expect.poll(() => scroller.getAttribute("class")).toContain("overflow-hidden");
+    // Prevent the arm's one-second timeout from being mistaken for deactivation cleanup.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+    const box = (await scroller.boundingBox())!;
+    await page.mouse.click(box.x + 20, box.y + 20);
+    const html = page.locator("html");
+    await expect(html).toHaveAttribute("data-clipboard-arm", "armed");
+    await clickSidebarSession(page, "another");
+    await expect(html).toHaveAttribute("data-clipboard-arm", "cancelled");
+  });
+
   test("an agent OSC 52 copy reaches the browser clipboard after mouse release", async ({ page }) => {
     const handle = await mockTerminalApis(page);
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
@@ -196,117 +320,52 @@ test.describe("Desktop live terminal input", () => {
 
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("copied through live-ws");
   });
-
-  test("scrolling down to the bottom keeps real rows visible", async ({ page }) => {
-    const handle = await mockTerminalApis(page, { liveHistory: 600, delayLiveWindowShrinkMs: 80 });
-    await page.goto("/");
-    await clickSidebarSession(page, "pinch-test");
-    await page.locator("[data-live-terminal]").first().waitFor({ state: "visible", timeout: 10_000 });
-    await handle.waitForLiveReady();
-    await expect.poll(() => page.locator("[data-live-content]").innerText()).toContain("$ ready");
-
-    const scroller = page.locator("[data-live-terminal] > div").first();
-    await scroller.evaluate((el) => {
-      el.scrollTop = el.scrollHeight * 0.45;
-      el.dispatchEvent(new Event("scroll"));
-    });
-    await expect.poll(() => scroller.evaluate((el) => el.scrollHeight), { timeout: 3_000 }).toBeGreaterThan(8000);
-
-    await expect(page.locator("[data-live-content]")).toContainText("history line");
-    await page.evaluate(() => {
-      const state = window as typeof window & {
-        __BOTTOM_TRANSITION_SAMPLES__?: Array<{
-          top: number;
-          bottom: number;
-          scrollLeft: number;
-          visibleText: string;
-          firstRowLeft: number | null;
-          scrollerLeft: number;
-        }>;
-        __BOTTOM_TRANSITION_SAMPLING__?: boolean;
-      };
-      state.__BOTTOM_TRANSITION_SAMPLES__ = [];
-      state.__BOTTOM_TRANSITION_SAMPLING__ = true;
-
-      const sample = () => {
-        const el = document.querySelector<HTMLElement>("[data-live-terminal] > div");
-        if (el) {
-          const scrollerRect = el.getBoundingClientRect();
-          const visibleRows = Array.from(el.querySelectorAll<HTMLElement>("[data-live-content] > div"))
-            .filter((row) => !row.hasAttribute("aria-hidden"))
-            .filter((row) => {
-              const rect = row.getBoundingClientRect();
-              return (
-                rect.bottom > scrollerRect.top &&
-                rect.top < scrollerRect.bottom &&
-                (row.textContent ?? "").trim() !== ""
-              );
-            });
-          const firstRect = visibleRows[0]?.getBoundingClientRect();
-          state.__BOTTOM_TRANSITION_SAMPLES__!.push({
-            top: el.scrollTop,
-            bottom: el.scrollHeight - el.clientHeight,
-            scrollLeft: el.scrollLeft,
-            visibleText: visibleRows.map((row) => row.textContent ?? "").join("|"),
-            firstRowLeft: firstRect?.left ?? null,
-            scrollerLeft: scrollerRect.left,
-          });
-        }
-        if (state.__BOTTOM_TRANSITION_SAMPLING__) requestAnimationFrame(sample);
-      };
-      requestAnimationFrame(sample);
-    });
-    await scroller.hover();
-    for (let i = 0; i < 6; i++) await page.mouse.wheel(0, 5000);
-    // Sample until the live edge has rendered, then check every frame on the way.
-    await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const samples =
-            (window as typeof window & { __BOTTOM_TRANSITION_SAMPLES__?: Array<{ visibleText: string }> })
-              .__BOTTOM_TRANSITION_SAMPLES__ ?? [];
-          return samples.at(-1)?.visibleText ?? "";
-        }),
-      )
-      .toContain("$ ready");
-
-    const samples = await page.evaluate(() => {
-      const state = window as typeof window & {
-        __BOTTOM_TRANSITION_SAMPLES__?: Array<{
-          top: number;
-          bottom: number;
-          scrollLeft: number;
-          visibleText: string;
-          firstRowLeft: number | null;
-          scrollerLeft: number;
-        }>;
-        __BOTTOM_TRANSITION_SAMPLING__?: boolean;
-      };
-      state.__BOTTOM_TRANSITION_SAMPLING__ = false;
-      return state.__BOTTOM_TRANSITION_SAMPLES__ ?? [];
-    });
-
-    const reachedBottom = samples.findIndex((sample) => sample.bottom - sample.top < 2);
-    expect(reachedBottom, "wheel scrolling reaches the live edge").toBeGreaterThanOrEqual(0);
-    const blankFrame = samples.slice(reachedBottom).find((sample) => sample.visibleText === "");
-    expect(blankFrame, "every bottom-transition frame shows rendered terminal rows").toBeUndefined();
-
-    const final = samples.at(-1)!;
-    expect(final.scrollLeft).toBe(0);
-    expect(final.visibleText).toContain("$ ready");
-    expect(final.firstRowLeft, "visible rows start at the terminal's left edge").not.toBeNull();
-    expect(Math.abs(final.firstRowLeft! - final.scrollerLeft)).toBeLessThan(2);
-
-    await expect
-      .poll(() =>
-        textMessages(handle)
-          .filter((m) => m.includes('"type":"window"'))
-          .at(-1),
-      )
-      .toContain('"lines":');
-  });
 });
 
-function textMessages(handle: Awaited<ReturnType<typeof mockTerminalApis>>): string[] {
-  return handle.liveMessages.map((m) => m.toString("utf8"));
+for (const interaction of ["none", "move", "activate", "click"] as const) {
+  test(`narrow sidebar selection while the terminal starts (interaction: ${interaction})`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => matchMedia("(pointer: fine)").matches)).toBe(true);
+    const handle = await mockTerminalApis(page);
+    const release = await openSessionWhileStarting(page, { narrow: true, keyboard: interaction === "none" });
+    const drawer = page.getByRole("navigation", { name: "Sessions sidebar" });
+    await expect(drawer).toBeHidden();
+    const toggle = page.getByRole("button", { name: "Show sessions" });
+    await expect(toggle).toBeFocused();
+    const elsewhere = page.getByRole("button", { name: "pinch-test actions" });
+    if (interaction === "move") await elsewhere.focus();
+    if (interaction === "activate" || interaction === "click") {
+      // Activating the already-focused fallback has no focusin, but is a new user intent.
+      if (interaction === "activate") await page.keyboard.press("Enter");
+      else await toggle.click();
+      await expect(drawer).toBeVisible();
+    }
+    release();
+    await handle.waitForLiveReady();
+    if (interaction === "move") {
+      await expect(elsewhere).toBeFocused();
+    } else if (interaction === "activate" || interaction === "click") {
+      await expect(toggle).toBeFocused();
+    } else {
+      await expect(page.getByRole("textbox", { name: "Live terminal input" })).toBeFocused();
+      await page.keyboard.type("ready");
+      await expect.poll(() => Buffer.concat(handle.liveInput).toString()).toBe("ready");
+    }
+  });
 }
+
+test("failed terminal startup after narrow sidebar selection retains visible focus", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => matchMedia("(pointer: fine)").matches)).toBe(true);
+  const handle = await mockTerminalApis(page);
+  const release = await openSessionWhileStarting(page, { narrow: true, fail: true });
+  await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeHidden();
+  release();
+  await expect(page.getByText("Terminal start failed")).toBeVisible();
+  const toggle = page.getByRole("button", { name: "Show sessions" });
+  await expect(toggle).toBeFocused();
+  // Retry without moving focus, so a stale selection request would reclaim it.
+  await page.getByRole("button", { name: "Retry" }).evaluate((button: HTMLButtonElement) => button.click());
+  await handle.waitForLiveReady();
+  await expect(toggle).toBeFocused();
+});

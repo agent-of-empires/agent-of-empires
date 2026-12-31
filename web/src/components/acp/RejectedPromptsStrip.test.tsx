@@ -21,11 +21,19 @@ const rejected: RejectedPrompt = {
 };
 
 describe("RejectedPromptsStrip (#5662)", () => {
-  it("names the attachments and why the prompt did not run", () => {
-    render(<RejectedPromptsStrip rejected={[rejected]} onRetry={() => {}} onDismiss={() => {}} disabled={false} />);
-    expect(screen.getByText("shot.png, audio")).toBeTruthy();
-    expect(screen.getByText("The agent rejected the prompt.")).toBeTruthy();
-    expect(screen.queryByText("Agent was busy; prompt was not sent.")).toBeNull();
+  it("explains an expired attachment without offering to resend incomplete input", () => {
+    render(
+      <RejectedPromptsStrip
+        rejected={[{ ...rejected, reason: "queued_attachments_expired", attachments: [] }]}
+        onRetry={vi.fn()}
+        onDismiss={vi.fn()}
+        disabled={false}
+      />,
+    );
+
+    expect(screen.getByText("Attachments expired. Attach the files again to resend this prompt.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry rejected prompt" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss rejected prompt" })).toBeTruthy();
   });
 
   it("retries the whole entry once until the resend settles", async () => {

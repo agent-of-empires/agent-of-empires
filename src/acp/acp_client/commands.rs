@@ -1,7 +1,7 @@
 //! The command channel the connection task pumps, and how each connection
 //! attempt reaches its agent.
 
-use agent_client_protocol::v1::schema::ContentBlock;
+use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
 use tokio::sync::oneshot;
 
 use crate::daemon::PromptAttachmentRef;
@@ -32,19 +32,19 @@ pub(super) struct InitialPromptState {
     pub(super) seq: Option<u64>,
     pub(super) correlation: Option<crate::acp::establishment::NativeOperationCorrelation>,
     pub(super) issued: bool,
+    pub(super) input: Option<PromptInput>,
 }
 
 /// Host intent only. No Native command or permission exists before completion.
-pub(super) struct InitialPromptIntent {
+pub struct InitialPromptIntent {
     pub(super) id: uuid::Uuid,
     pub(super) client: std::sync::Weak<super::AcpClient>,
     pub(super) expected: std::sync::Arc<crate::acp::establishment::EstablishmentAttempt>,
     pub(super) owner: crate::acp::runner_lifecycle::RunnerIdentity,
     pub(super) cancellation: tokio_util::sync::CancellationToken,
-    pub(super) input: PromptInput,
 }
 
-pub(crate) enum InitialPromptCancellation {
+pub enum InitialPromptCancellation {
     Missing,
     BeforePublication,
     Pending { seq: u64 },
@@ -53,7 +53,7 @@ pub(crate) enum InitialPromptCancellation {
 }
 
 /// Reserves the existing bounded actor lane before the host row is published.
-pub(crate) struct PreparedInitialPrompt {
+pub struct PreparedInitialPrompt {
     pub(super) client: std::sync::Arc<super::AcpClient>,
     pub(super) id: uuid::Uuid,
     pub(super) permit: Option<tokio::sync::mpsc::OwnedPermit<QueuedClientCmd>>,
@@ -61,7 +61,11 @@ pub(crate) struct PreparedInitialPrompt {
 }
 
 impl PreparedInitialPrompt {
-    pub(crate) fn commit(mut self, seq: u64) -> Result<(), super::errors::AcpError> {
+    pub fn commit(
+        mut self,
+        seq: u64,
+        wrapped: Option<String>,
+    ) -> Result<(), super::errors::AcpError> {
         let queued = self.queued.take().expect("reserved initial intent");
         let permit = self.permit.take().expect("reserved actor capacity");
         let result = self.client.connection_state.admit(|| {
@@ -72,6 +76,17 @@ impl PreparedInitialPrompt {
                 .ok_or(super::errors::AcpError::NotRunning)?;
             if pending.cancellation.is_cancelled() {
                 return Err(super::errors::AcpError::NotRunning);
+            }
+            if let Some(wrapped) = wrapped {
+                let input = pending.input.as_mut().expect("unissued initial input");
+                if let Some(ContentBlock::Text(block)) = input.blocks.first_mut() {
+                    input.original = Some(std::mem::replace(&mut block.text, wrapped));
+                } else {
+                    input.original = Some(String::new());
+                    input
+                        .blocks
+                        .insert(0, ContentBlock::Text(TextContent::new(wrapped)));
+                }
             }
             pending.seq = Some(seq);
             drop(permit.send(queued));
@@ -101,75 +116,79 @@ impl Drop for PreparedInitialPrompt {
 }
 
 impl InitialPromptIntent {
-    pub(super) async fn prepare_native(
-        &mut self,
-    ) -> Result<QueuedClientCmd, super::errors::AcpError> {
+    pub(super) async fn prepare_native(&self) -> Result<QueuedClientCmd, super::errors::AcpError> {
         use crate::acp::establishment::{
             EstablishmentAttempt, EstablishmentRefusal, NativeOperationCorrelation,
         };
         let Some(client) = self.client.upgrade() else {
             return Err(super::errors::AcpError::NotRunning);
         };
-        let result = async {
-            tokio::select! {
-                biased;
-                _ = self.cancellation.cancelled() => return Err(super::errors::AcpError::NotRunning),
-                ready = client.connection_state.wait_until_usable() => ready?,
-            }
-            client.ensure_established()?;
-            let projection = client
-                .establishment_projection()
-                .ok_or(EstablishmentRefusal::Unconfirmed)?;
-            let receipt = projection
-                .receipt_snapshot()
-                .ok_or(EstablishmentRefusal::Unconfirmed)?;
-            if client.connected_runner != Some(self.owner)
-                || !EstablishmentAttempt::eq(&receipt.attempt, &self.expected)
-            {
-                return Err(EstablishmentRefusal::Superseded.into());
-            }
-            let correlation = NativeOperationCorrelation::new(Some(self.id));
-            let scope = tokio::select! {
-                biased;
-                _ = self.cancellation.cancelled() => return Err(super::errors::AcpError::NotRunning),
-                scope = client.capture_operation_context(
-                    correlation,
-                    tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT,
-                    Some(&self.expected),
-                ) => scope?,
-            }
-            .ok_or(EstablishmentRefusal::Unconfirmed)?;
-            if self.cancellation.is_cancelled()
-                || !projection.receipt_snapshot().as_ref().is_some_and(|current| {
-                    std::sync::Arc::ptr_eq(current, &receipt)
-                })
-            {
-                return Err(EstablishmentRefusal::Superseded.into());
-            }
-            let mut slot = client.connection_state.initial_prompt.lock().unwrap();
-            let pending = slot
-                .as_mut()
-                .filter(|pending| pending.id == self.id)
-                .ok_or(super::errors::AcpError::NotRunning)?;
-            if pending.cancellation.is_cancelled() {
-                return Err(super::errors::AcpError::NotRunning);
-            }
-            pending.correlation = Some(correlation);
-            Ok((scope, correlation))
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err(super::errors::AcpError::NotRunning),
+            ready = client.connection_state.wait_until_usable() => ready?,
         }
-        .await;
-        match result {
-            Ok((scope, correlation)) => Ok(QueuedClientCmd {
-                command: ClientCmd::Prompt(std::mem::take(&mut self.input)),
-                scope: Some(scope),
-                correlation: Some(correlation),
-            }),
-            Err(error) => {
-                if !self.cancellation.is_cancelled() {
-                    client.clear_initial_prompt(self.id);
-                }
-                Err(error)
-            }
+        client.ensure_established()?;
+        let projection = client
+            .establishment_projection()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        let receipt = projection
+            .receipt_snapshot()
+            .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        if client.connected_runner != Some(self.owner)
+            || !EstablishmentAttempt::eq(&receipt.attempt, &self.expected)
+        {
+            return Err(EstablishmentRefusal::Superseded.into());
+        }
+        let correlation = NativeOperationCorrelation::new(Some(self.id));
+        let scope = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err(super::errors::AcpError::NotRunning),
+            scope = client.capture_operation_context(
+                correlation,
+                tokio::time::Instant::now() + crate::acp::supervisor::WORKER_READY_TIMEOUT,
+                Some(&self.expected),
+            ) => scope?,
+        }
+        .ok_or(EstablishmentRefusal::Unconfirmed)?;
+        if self.cancellation.is_cancelled()
+            || !projection
+                .receipt_snapshot()
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &receipt))
+        {
+            return Err(EstablishmentRefusal::Superseded.into());
+        }
+        let mut slot = client.connection_state.initial_prompt.lock().unwrap();
+        let pending = slot
+            .as_mut()
+            .filter(|pending| pending.id == self.id)
+            .ok_or(super::errors::AcpError::NotRunning)?;
+        if pending.cancellation.is_cancelled() {
+            return Err(super::errors::AcpError::NotRunning);
+        }
+        let input = pending
+            .input
+            .take()
+            .ok_or(super::errors::AcpError::NotRunning)?;
+        pending.correlation = Some(correlation);
+        Ok(QueuedClientCmd {
+            command: ClientCmd::Prompt(input),
+            scope: Some(scope),
+            correlation: Some(correlation),
+        })
+    }
+
+    pub(super) fn take_rejected_input(&self) -> Option<PromptInput> {
+        let client = self.client.upgrade()?;
+        let mut slot = client.connection_state.initial_prompt.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|pending| pending.id == self.id && !pending.cancellation.is_cancelled())
+        {
+            slot.take()?.input
+        } else {
+            None
         }
     }
 }
@@ -178,11 +197,13 @@ impl InitialPromptIntent {
 /// receives, and refs to the stored attachments among them, which a refusal
 /// hands back so Retry resends the same payload.
 #[derive(Debug, Clone, Default)]
-pub(super) struct PromptInput {
+pub struct PromptInput {
     pub(super) blocks: Vec<ContentBlock>,
     pub(super) attachments: Vec<PromptAttachmentRef>,
     /// What the user typed when `blocks` carry more (default instructions).
     pub(super) original: Option<String>,
+    /// Names this prompt in the client's pre-assignment tracker; 0 when untracked.
+    pub(super) token: u64,
 }
 
 impl PromptInput {
@@ -194,19 +215,52 @@ impl PromptInput {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl From<Vec<ContentBlock>> for PromptInput {
     fn from(blocks: Vec<ContentBlock>) -> Self {
         Self {
             blocks,
             attachments: Vec::new(),
             original: None,
+            token: 0,
         }
     }
 }
 
+/// Why a mode switch was not confirmed.
+pub enum ModeFailure {
+    /// The adapter answered that it does not apply the mode.
+    Refused(String),
+    /// The connection ended before the adapter answered.
+    Lost,
+}
+
+impl ModeFailure {
+    /// A connection the SDK ended is `Lost`; any error the adapter sent is a refusal.
+    pub(super) fn from_response_error(error: &agent_client_protocol::Error) -> Self {
+        if agent_client_protocol::is_connection_terminated(error)
+            || agent_client_protocol::is_incoming_transport_closed(error)
+        {
+            Self::Lost
+        } else {
+            Self::Refused(error.to_string())
+        }
+    }
+}
+
+/// Answered `Ok` once the adapter accepts a mode, else with why it was not confirmed.
+pub type ModeConfirmation = oneshot::Sender<Result<(), ModeFailure>>;
+
+/// Local disposition after submitting Force stop to the transport.
+pub enum ForceStopOutcome {
+    /// The active prompt loop owns terminal publication.
+    Active,
+    /// No local prompt loop owns the terminal.
+    Idle,
+}
+
 /// Commands sent from `AcpClient` methods to the background connection task.
-pub(super) enum ClientCmd {
+pub enum ClientCmd {
     Prompt(PromptInput),
     InitialPromptIntent(InitialPromptIntent),
     /// `session/cancel`. With `expect`, only that turn is cancelled; the
@@ -225,10 +279,15 @@ pub(super) enum ClientCmd {
         session_id: String,
         respond_to: oneshot::Sender<bool>,
     },
-    /// Force-stop now: end the in-flight turn with `user_forced` and let
-    /// the drain task kill the worker process group + respawn. See #1727.
-    ForceStop,
-    SetMode(String),
+    /// Force-stop the captured turn after successful transport submission.
+    ForceStop {
+        expect: Option<TurnIdentity>,
+        respond_to: oneshot::Sender<Result<ForceStopOutcome, AcpError>>,
+    },
+    SetMode {
+        mode_id: String,
+        confirmed: Option<ModeConfirmation>,
+    },
     /// Send `session/set_config_option` for the given (`config_id`,
     /// `value`) pair. The connection task fires the request detached so
     /// the cmd_rx loop keeps polling for Cancel during the round-trip.
@@ -271,7 +330,7 @@ pub(super) enum ClientCmd {
     ResumeBackgroundTailing(Vec<crate::acp::event_store::UnresolvedBackgroundAgentLaunch>),
     /// Re-tail the exact background task launches a previous daemon left open.
     ResumeTaskTailing(Vec<crate::acp::state::BackgroundTaskLaunch>),
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     FlushForTest(oneshot::Sender<()>),
     CloseSession(oneshot::Sender<super::close::CloseSessionOutcome>),
     Shutdown,
@@ -284,7 +343,7 @@ impl ClientCmd {
             | Self::InitialPromptIntent(_)
             | Self::ResumeBackgroundTailing(_)
             | Self::ResumeTaskTailing(_) => false,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             Self::FlushForTest(_) => false,
             _ => true,
         }

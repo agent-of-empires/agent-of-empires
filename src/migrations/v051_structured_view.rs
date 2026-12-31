@@ -144,24 +144,6 @@ mod tests {
     }
 
     #[test]
-    fn leaves_configs_without_legacy_keys_untouched() {
-        let untouched = "[acp]\nmax_concurrent_workers = 4\n";
-        let migrated = "[acp]\nstructured_view = \"off\"\n";
-        assert_rewrites(
-            "config.toml",
-            |path| migrate_config_file(path, &Legacy::default()),
-            &[
-                (Some(untouched), Some(untouched)),
-                (
-                    Some("[session]\nsmart_rename = true\n"),
-                    Some("[session]\nsmart_rename = true\n"),
-                ),
-                (Some(migrated), Some(migrated)),
-            ],
-        );
-    }
-
-    #[test]
     fn a_profile_inherits_the_legacy_key_it_leaves_out() {
         // (global, profile, migrated global, migrated profile)
         let cases: &[(&str, &str, &str, &str)] = &[

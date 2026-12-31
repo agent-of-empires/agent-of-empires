@@ -1,26 +1,19 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 import {
   DefaultToolWidget,
   LoggingTargetsWidget,
-  SmartRenameAgentWidget,
   SmartRenameModelWidget,
   ThemeNameWidget,
+  WebThemeWidget,
   type CustomWidgetProps,
 } from "../customWidgets";
 
 const ROW = { labelId: "row-label", controlId: "row-control" };
 
-const fetchThemes = vi.fn(() =>
-  Promise.resolve([
-    { name: "dark", label: "Dark" },
-    { name: "light", label: "Light" },
-  ]),
-);
-const dispatchThemePickerChanged = vi.fn();
 const agent = (name: string, installed: boolean, oneshot_capable: boolean) => ({
   name,
   kind: "builtin" as const,
@@ -43,19 +36,24 @@ const fetchAgents = vi.fn(() =>
 );
 
 vi.mock("../../../lib/api", () => ({
-  fetchThemes: () => fetchThemes(),
   fetchAgents: () => fetchAgents(),
+  fetchThemes: () => Promise.resolve(["zinc", "light"].map((name) => ({ name, label: name }))),
+  fetchResolvedTheme: () => Promise.resolve(null),
 }));
+const repaint = vi.hoisted(() => vi.fn());
+const painted = vi.hoisted(() => ({ theme: null as { name: string } | null }));
 vi.mock("../../../hooks/useResolvedTheme", () => ({
-  dispatchThemePickerChanged: (t?: string) => dispatchThemePickerChanged(t),
+  dispatchThemePickerChanged: repaint,
+  useCurrentTheme: () => painted.theme,
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
+  painted.theme = { name: "zinc" };
 });
 
-function mount(Widget: (p: CustomWidgetProps) => React.ReactElement, label: string, value: unknown, ok = true) {
-  const save = vi.fn(() => Promise.resolve(ok));
+function mount(Widget: (p: CustomWidgetProps) => React.ReactElement, label: string, value: unknown) {
+  const save = vi.fn(() => Promise.resolve(true));
   const descriptor = {
     section: "x",
     field: "f",
@@ -104,47 +102,6 @@ it("LoggingTargetsWidget clears one area without losing unrelated overrides", ()
   expect(save).toHaveBeenLastCalledWith({ ...initial, "server.lifecycle": "debug" });
 });
 
-it("LoggingTargetsWidget exposes the session lifecycle area and saves only that override", () => {
-  const initial = { "plugin.host": "warn" };
-  const { save } = mount(LoggingTargetsWidget, "Targets", initial);
-  fireEvent.change(control("session.status_change", "select"), { target: { value: "info" } });
-  expect(save).toHaveBeenLastCalledWith({ ...initial, "session.status_change": "info" });
-});
-
-it("LoggingTargetsWidget exposes the v058 and v061 migration targets and saves them", () => {
-  const { save } = mount(LoggingTargetsWidget, "Targets", {});
-  fireEvent.change(control("migrations.v058", "select"), { target: { value: "debug" } });
-  expect(save).toHaveBeenLastCalledWith({ "migrations.v058": "debug" });
-  fireEvent.change(control("migrations.v061", "select"), { target: { value: "info" } });
-  expect(save).toHaveBeenLastCalledWith({ "migrations.v061": "info" });
-});
-
-describe("ThemeNameWidget", () => {
-  it.each([
-    [true, 1],
-    [false, 0],
-  ])("repaints only when the save succeeds (%s)", async (ok, repaints) => {
-    const { save } = mount(ThemeNameWidget, "Theme", "dark", ok);
-    // Options show labels and save names.
-    await screen.findByText("Light");
-    fireEvent.change(screen.getByRole("combobox", { name: "Theme" }), { target: { value: "light" } });
-    expect(save).toHaveBeenCalledWith("light");
-    await Promise.resolve();
-    await waitFor(() => expect(dispatchThemePickerChanged).toHaveBeenCalledTimes(repaints));
-  });
-});
-
-it("SmartRenameAgentWidget lists installed one-shot agents plus Same as session", async () => {
-  const { save } = mount(SmartRenameAgentWidget, "Agent", "");
-  await screen.findByText("codex");
-  const select = screen.getByRole("combobox", { name: "Agent" }) as HTMLSelectElement;
-  expect(Array.from(select.options).map((o) => o.value)).toEqual(["", "claude", "codex"]);
-  fireEvent.change(select, { target: { value: "codex" } });
-  expect(save).toHaveBeenCalledWith("codex");
-  fireEvent.change(select, { target: { value: "" } });
-  expect(save).toHaveBeenCalledWith("");
-});
-
 it("SmartRenameModelWidget rows cover installed one-shot agents; edits set or remove only that key", async () => {
   const { save } = mount(SmartRenameModelWidget, "Model", { codex: "gpt-5" });
   await waitFor(() => expect(control("codex", "input")).toBeTruthy());
@@ -160,4 +117,38 @@ it("DefaultToolWidget clears to null when emptied", () => {
   const { save, container } = mount(DefaultToolWidget, "Default agent", "claude");
   commitText(container.querySelector<HTMLInputElement>('input[type="text"]')!, "");
   expect(save).toHaveBeenCalledWith(null);
+});
+
+it("a web theme starts from the painted one, is picked under its switch, and turns off by clearing", async () => {
+  const { save, rerender, container } = mount(WebThemeWidget, "Use a different theme on the web", "");
+  const page = within(container);
+  const toggle = () => page.getByRole("switch", { name: "Use a different theme on the web" });
+  expect(page.queryByRole("radiogroup")).toBeNull();
+  fireEvent.click(toggle());
+  expect(save).toHaveBeenLastCalledWith("zinc");
+  rerender("zinc");
+  expect(page.getByRole("radiogroup", { name: "Web theme" })).toBeTruthy();
+  fireEvent.click(await page.findByRole("radio", { name: "light" }));
+  expect(save).toHaveBeenLastCalledWith("light");
+  rerender("light");
+  fireEvent.click(toggle());
+  expect(save).toHaveBeenLastCalledWith("");
+  await waitFor(() => expect(repaint).toHaveBeenCalledTimes(3));
+});
+
+it("an unset terminal theme shows the default as checked, not the web's own theme", async () => {
+  painted.theme = { name: "light" };
+  mount(ThemeNameWidget, "Theme", "");
+  expect((await screen.findByRole("radio", { name: "zinc" })).getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByRole("radio", { name: "light" }).getAttribute("aria-checked")).toBe("false");
+});
+
+it("the web theme's switch waits for the painted theme it starts from, but can always be turned off", () => {
+  painted.theme = null;
+  const { save, rerender } = mount(WebThemeWidget, "Use a different theme on the web", "");
+  fireEvent.click(screen.getByRole("switch"));
+  expect(save).not.toHaveBeenCalled();
+  rerender("light");
+  fireEvent.click(screen.getByRole("switch"));
+  expect(save).toHaveBeenLastCalledWith("");
 });

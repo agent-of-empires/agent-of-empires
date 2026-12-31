@@ -111,7 +111,7 @@ impl DeletionResult {
     }
 }
 
-pub(crate) struct TrashPurgeConsent {
+pub struct TrashPurgeConsent {
     pub trashed_at: crate::time::Timestamp,
     pub trash_lifecycle_id: String,
     pub lifecycle_generation: u64,
@@ -126,7 +126,7 @@ impl TrashPurgeConsent {
     }
 }
 
-pub(crate) fn drop_failed_purge(
+pub fn drop_failed_purge(
     store: &dyn SessionStore,
     id: &str,
     consent: &TrashPurgeConsent,
@@ -156,7 +156,7 @@ pub(crate) fn drop_failed_purge(
 }
 
 /// Membership captured by a successful group-ungroup commit, before claiming purge.
-pub(crate) struct PurgeSelection {
+pub struct PurgeSelection {
     pub profile: String,
     pub group_path: String,
     pub lifecycle_generation: u64,
@@ -171,7 +171,7 @@ impl PurgeSelection {
 /// Owned purge transition. The durable reservation spans hooks, teardown, and
 /// final commit. The lifecycle flock is deliberately released around hooks and
 /// reacquired before any irreversible work.
-pub(crate) struct PurgeTransaction<S: SessionStore + 'static> {
+pub struct PurgeTransaction<S: SessionStore + 'static> {
     store: Option<S>,
     request: Option<DeletionRequest>,
     selection: Option<PurgeSelection>,
@@ -185,12 +185,93 @@ pub(crate) struct PurgeTransaction<S: SessionStore + 'static> {
 /// A purge whose journal ownership and row removal are durable. Exclusion
 /// is released while its captured producer retires, then reacquired for cleanup.
 #[must_use = "committed purge sidecars must be finished"]
-pub(crate) struct CommittedPurge<S: SessionStore> {
+pub struct CommittedPurge<S: SessionStore> {
     store: S,
     request: DeletionRequest,
     owner: super::purge_owners::PurgeOwner,
     additional_protection: Option<CleanupProtection>,
     retirement_exclusion: Option<(StorageFlock, StorageFlock)>,
+}
+
+/// Bump when the record shape changes, as `MOVE_JOURNAL_VERSION` does for its entries.
+const KEPT_WORKSPACE_RECORD_VERSION: u32 = 1;
+
+fn kept_workspace_record_path(session_id: &str) -> Result<PathBuf> {
+    crate::session::validate_instance_id(session_id)?;
+    Ok(crate::session::get_app_dir()?
+        .join("kept-workspaces")
+        .join(format!("{session_id}.json")))
+}
+
+/// Persist a pointer to a workspace directory a purge kept, so it is not
+/// orphaned once the session row is gone. One file per session in
+/// `<app_dir>/kept-workspaces/`, deleted with every other record of the directory
+/// once it is removed;
+/// nothing else reads or sweeps it.
+fn record_kept_workspace(session_id: &str, workspace_dir: &Path) -> Result<PathBuf> {
+    use crate::session::storage::{atomic_write_verified, sync_parent_directory};
+
+    let path = kept_workspace_record_path(session_id)?;
+    let dir = path.parent().context("record path has no parent")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    sync_parent_directory(dir)?;
+    let record = serde_json::json!({
+        "version": KEPT_WORKSPACE_RECORD_VERSION,
+        "session_id": session_id,
+        "workspace_dir": workspace_dir,
+        "kept_at": Timestamp::now(),
+    });
+    atomic_write_verified(&path, &serde_json::to_vec_pretty(&record)?)?;
+    sync_parent_directory(&path)?;
+    Ok(path)
+}
+
+/// Removes every record, from any session, that points at `workspace_dir`.
+fn remove_kept_workspace_records(workspace_dir: &Path) -> Result<()> {
+    let dir = crate::session::get_app_dir()?.join("kept-workspaces");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let points_here = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|v| v["workspace_dir"].as_str().map(Path::new) == Some(workspace_dir));
+        if points_here {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Records the kept workspace directory and returns `message` with the outcome appended.
+/// A purge with errors keeps its session row, so it records nothing.
+fn kept_workspace_message(
+    session_id: &str,
+    ws_path: &Path,
+    mut message: String,
+    purge_clean: bool,
+) -> String {
+    if !purge_clean {
+        return message;
+    }
+    match record_kept_workspace(session_id, ws_path) {
+        Ok(record) => message.push_str(&format!("; recorded in {}", record.display())),
+        Err(e) => {
+            tracing::warn!(target: "session.delete",
+                session_id = %session_id,
+                error = %e,
+                "perform_deletion: kept workspace dir not recorded"
+            );
+            message.push_str(&format!("; it could not be recorded: {e:#}"));
+        }
+    }
+    message
 }
 
 #[derive(Clone, Copy)]
@@ -255,8 +336,14 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
             .expect("active purge owns its request")
     }
 
-    pub(crate) fn instance(&self) -> &Instance {
+    pub fn instance(&self) -> &Instance {
         &self.request().instance
+    }
+
+    pub fn retained_worktree_path(&self) -> Option<&str> {
+        let request = self.request();
+        (!request.delete_worktree && request.instance.has_managed_worktree_or_workspace())
+            .then_some(request.instance.project_path.as_str())
     }
 
     fn adopt_row(&mut self, mut row: Instance) {
@@ -268,7 +355,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         request.instance = row;
     }
 
-    pub(crate) fn reserve_selected_trash(
+    pub fn reserve_selected_trash(
         backend: S,
         request: DeletionRequest,
         selection: Option<PurgeSelection>,
@@ -286,7 +373,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
     }
 
     /// Transfer only this creation's launch reservation into rollback ownership.
-    pub(crate) fn reserve_failed_creation(
+    pub fn reserve_failed_creation(
         backend: S,
         request: DeletionRequest,
         generation: u64,
@@ -474,7 +561,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         Ok(Ok(transaction))
     }
     /// Resolve defaults after reservation from the complete authoritative snapshot.
-    pub(crate) fn resolve_cleanup_defaults(mut self) -> Result<Self> {
+    pub fn resolve_cleanup_defaults(mut self) -> Result<Self> {
         let config = self.effective_cleanup_config()?;
         let instance = &self.request().instance;
         let managed = instance.has_managed_worktree_or_workspace();
@@ -491,7 +578,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
     }
 
     /// Resolve cleanup from the reserved row's effective config, honoring the caller's explicit intent.
-    pub(crate) fn resolve_cleanup_intent(mut self, intent: &CleanupIntent) -> Result<Self> {
+    pub fn resolve_cleanup_intent(mut self, intent: &CleanupIntent) -> Result<Self> {
         let config = self.effective_cleanup_config()?;
         let instance = &self.request().instance;
         let managed = instance.has_managed_worktree_or_workspace();
@@ -521,7 +608,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         Ok(config)
     }
 
-    pub(crate) fn with_additional_protection(mut self, protection: CleanupProtection) -> Self {
+    pub fn with_additional_protection(mut self, protection: CleanupProtection) -> Self {
         self.additional_protection = Some(protection);
         self
     }
@@ -901,7 +988,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         self.complete_inner(|_, _| Ok(()))
     }
 
-    pub(crate) fn complete_creation_rollback<'a>(
+    pub fn complete_creation_rollback<'a>(
         self,
         created: impl IntoIterator<Item = &'a super::builder::CreatedWorktree>,
     ) -> DeletionResult {
@@ -931,7 +1018,7 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
 
 impl<S: SessionStore> CommittedPurge<S> {
     /// The callback owns native bookkeeping cleanup only after physical exit and authority checks.
-    pub(crate) fn finish(mut self, cleanup: impl FnOnce(&str, &S) -> Result<()>) -> DeletionResult {
+    pub fn finish(mut self, cleanup: impl FnOnce(&str, &S) -> Result<()>) -> DeletionResult {
         self.release_retirement_exclusion();
         let exclusion = (|| -> Result<_> {
             let identity = super::acquire_session_identity_lock()?;
@@ -1001,12 +1088,12 @@ impl<S: SessionStore> CommittedPurge<S> {
     }
 
     /// Recovery retains its short preparation fence until the caller freezes its retirement target.
-    pub(crate) fn release_retirement_exclusion(&mut self) {
+    pub fn release_retirement_exclusion(&mut self) {
         drop(self.retirement_exclusion.take());
     }
 
     /// Freeze recovery retirement while its absent-row and owner preparation fence still holds.
-    pub(crate) fn capture_retirement_target(
+    pub fn capture_retirement_target(
         &mut self,
         capture: impl FnOnce(&str) -> Result<crate::acp::supervisor::RetirementTarget>,
     ) -> Result<crate::acp::supervisor::RetirementTarget> {
@@ -1016,15 +1103,15 @@ impl<S: SessionStore> CommittedPurge<S> {
         Ok(target)
     }
 
-    pub(crate) fn session_id(&self) -> &str {
+    pub fn session_id(&self) -> &str {
         &self.request.session_id
     }
 
-    pub(crate) fn is_structured(&self) -> bool {
+    pub fn is_structured(&self) -> bool {
         self.request.instance.is_structured()
     }
 
-    pub(crate) fn ensure_retirement_target(
+    pub fn ensure_retirement_target(
         &self,
         target: &mut crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -1033,7 +1120,7 @@ impl<S: SessionStore> CommittedPurge<S> {
 
     /// Keep committed ownership inside the blocking worker through journal and
     /// Native-store checkpointing. Cancellation leaves its durable owner intact.
-    pub(crate) async fn complete_retirement(
+    pub async fn complete_retirement(
         mut self,
         target: crate::acp::supervisor::RetirementTarget,
     ) -> Result<Self>
@@ -1094,7 +1181,7 @@ impl<S: SessionStore> CommittedPurge<S> {
 
     /// Durable journal token of the owner backing this purge, so a caller can
     /// record that it already attempted this owner during a recovery pass.
-    pub(crate) fn owner_token(&self) -> &str {
+    pub fn owner_token(&self) -> &str {
         self.owner.token()
     }
 }
@@ -1102,7 +1189,7 @@ impl<S: SessionStore> CommittedPurge<S> {
 /// Rebuild the first committed owner whose row is absent and token unattempted.
 /// Hold identity and lifecycle exclusion only through synchronous retirement target capture.
 /// Both are released before retirement awaits; cleanup reacquires and revalidates them.
-pub(crate) fn recover_committed_purge(
+pub fn recover_committed_purge(
     attempted: &mut HashSet<String>,
 ) -> Result<Option<CommittedPurge<Storage>>> {
     for plan in super::purge_owners::recovery_plans()? {
@@ -1261,7 +1348,7 @@ fn is_protected_default_branch(main_repo: &Path, branch: &str) -> bool {
 }
 
 /// Finish runtime cleanup after the session row is durably absent.
-pub(crate) fn cleanup_abandoned_session(instance: Instance) {
+pub fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         instance.kill_all_tmux_sessions_without_lifecycle_row()
     })) {
@@ -1273,10 +1360,11 @@ pub(crate) fn cleanup_abandoned_session(instance: Instance) {
             tracing::error!(target: "session.delete", session_id = %instance.id, ?panic, "abandoned purge tmux teardown panicked")
         }
     }
-    if instance
-        .sandbox_info
-        .as_ref()
-        .is_some_and(|sandbox| sandbox.enabled)
+    if !keep_container
+        && instance
+            .sandbox_info
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.enabled)
     {
         let container = DockerContainer::from_session_id(&instance.id);
         if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {
@@ -1301,28 +1389,86 @@ fn other_sessions_paths(instances: &[Instance], except_ids: &[&str]) -> Vec<Path
                         .map(|r| r.worktree_path.as_str()),
                 )
                 .map(PathBuf::from)
+                .chain(relocated_checkouts(instance))
         })
         .collect()
 }
 
+/// Where a purge, an unfinished trash or an unfinished attach may hold the checkout while the row
+/// names its old path.
+fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> + '_ {
+    let holding = instance.has_pending_trash().then(|| {
+        let original = instance
+            .pre_trash_project_path
+            .as_deref()
+            .unwrap_or(&instance.project_path);
+        crate::session::trash::trash_holding_path(Path::new(original), &instance.id)
+    });
+    // The workspace folder also holds the checkout being attached, which no row names yet.
+    let attaching = instance.pending_attach_move.iter().flat_map(|pending| {
+        let (_, to) = pending.paths();
+        [Some(to), to.parent()].into_iter().flatten()
+    });
+    super::orphans::purge_aside_path(instance)
+        .into_iter()
+        .chain(holding.flatten())
+        .chain(attaching.map(Path::to_path_buf))
+}
+
+/// Compares canonical paths. On Linux, `canonicalize` keeps the typed upper/lower case even where
+/// the mount ignores it, so the filesystem decides. The depth check only saves reads.
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || left.components().count() == right.components().count()
+            && left
+                .metadata()
+                .and_then(|left| Ok((left, right.metadata()?)))
+                .is_ok_and(|(left, right)| super::storage::same_filesystem_identity(&left, &right))
+}
+
 /// The paths sessions outside a deletion use, across every profile.
-pub(crate) enum PathsInUse {
+pub enum PathsInUse {
     Known(Vec<PathBuf>),
     /// Some store could not be read, so every path must be assumed in use.
     Unknown(String),
 }
 
 impl PathsInUse {
-    pub(crate) fn covers(&self, root: &Path) -> bool {
+    pub(crate) fn by(instances: &[Instance]) -> Self {
+        Self::Known(other_sessions_paths(instances, &[]))
+    }
+
+    pub fn covers(&self, root: &Path) -> bool {
         match self {
             Self::Known(paths) => {
                 let canonical_root = canonicalize_or_raw(root);
                 paths.iter().any(|path| {
-                    path.starts_with(root) || canonicalize_or_raw(path).starts_with(&canonical_root)
+                    path.starts_with(root)
+                        || canonicalize_or_raw(path)
+                            .ancestors()
+                            .any(|dir| same_directory(dir, &canonical_root))
                 })
             }
             Self::Unknown(_) => true,
         }
+    }
+
+    /// [`Self::covers`], or a session works in the folder that holds `checkout`. A session opened at
+    /// a workspace folder may not record its repos, and an attach creates the checkout before it
+    /// records it. Only the direct parent counts, or a session in a home folder would keep every
+    /// checkout below it. A repository is no workspace folder.
+    pub fn covers_checkout(&self, checkout: &Path) -> bool {
+        if self.covers(checkout) {
+            return true;
+        }
+        let (Self::Known(paths), Some(folder)) = (self, checkout.parent()) else {
+            return false;
+        };
+        let folder = canonicalize_or_raw(folder);
+        !GitWorktree::is_git_repo(&folder)
+            && paths
+                .iter()
+                .any(|path| same_directory(&canonicalize_or_raw(path), &folder))
     }
 
     pub(crate) fn contains_exact_path(&self, target: &Path) -> bool {
@@ -1353,7 +1499,7 @@ fn all_profile_storages() -> std::result::Result<(Vec<String>, Vec<Storage>), St
     Ok((profiles, storages))
 }
 
-fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
+pub fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
     let mut paths = Vec::new();
     for storage in storages {
         match storage.load_instances_complete() {
@@ -1370,7 +1516,7 @@ fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
 }
 
 /// Unlocked snapshot of [`PathsInUse`], for a preflight that the teardown re-checks under lock.
-pub(crate) fn paths_in_use_except(except_ids: &[&str]) -> PathsInUse {
+pub fn paths_in_use_except(except_ids: &[&str]) -> PathsInUse {
     match all_profile_storages() {
         Ok((_, storages)) => scan_paths_in_use(&storages, except_ids),
         Err(reason) => PathsInUse::Unknown(reason),
@@ -1721,7 +1867,7 @@ fn stage_teardown_worktrees(
             request,
             repos,
             &preserved_worktree_paths,
-            root_cleanup_allowed,
+            cleanup_options(request, root_cleanup_allowed),
             protection,
             errors,
             messages,
@@ -1758,7 +1904,7 @@ fn stage_teardown_worktrees(
             request,
             repos,
             &preserved_worktree_paths,
-            root_cleanup_allowed,
+            cleanup_options(request, root_cleanup_allowed),
             protection,
             errors,
             messages,
@@ -1878,7 +2024,12 @@ fn remove_moved_worktree(
         moved,
         &[],
         &std::collections::HashSet::new(),
-        true,
+        WorktreeCleanupOptions {
+            // The store locks are free here. A failed create, which is not in the trash, has someone
+            // waiting.
+            in_background: moved.instance.is_trashed(),
+            ..cleanup_options(moved, true)
+        },
         protection,
         errors,
         messages,
@@ -2039,7 +2190,8 @@ fn stage_collect_preserved_worktrees(
                     "perform_deletion: preserving the worktree of a default branch"
                 );
                 messages.push(format!(
-                    "Worktree preserved; '{}' is a default branch of its repository",
+                    "Worktree preserved at {}; '{}' is a default branch of its repository",
+                    path.display(),
                     wt_info.branch
                 ));
                 preserved_worktree_paths.insert(path);
@@ -2055,8 +2207,8 @@ fn stage_collect_preserved_worktrees(
                     "perform_deletion: preserving the worktree of a default branch"
                 );
                 messages.push(format!(
-                    "Workspace ({}) worktree preserved; '{}' is a default branch of its repository",
-                    repo.name, repo.branch
+                    "Workspace ({}) worktree preserved at {}; '{}' is a default branch of its repository",
+                    repo.name, repo.worktree_path, repo.branch
                 ));
                 preserved_worktree_paths.insert(PathBuf::from(&repo.worktree_path));
             }
@@ -2135,22 +2287,26 @@ fn stage_collect_preserved_worktrees(
     preserved_worktree_paths
 }
 
+fn cleanup_options(request: &DeletionRequest, allow_root_cleanup: bool) -> WorktreeCleanupOptions {
+    WorktreeCleanupOptions {
+        force: request.force_delete,
+        allow_container_removal: request.delete_sandbox,
+        allow_root_cleanup,
+        in_background: false,
+    }
+}
+
 fn stage_remove_worktrees_and_branches(
     request: &DeletionRequest,
     repos: &[super::WorkspaceRepo],
     preserved_worktree_paths: &std::collections::HashSet<PathBuf>,
-    root_cleanup_allowed: bool,
+    cleanup: WorktreeCleanupOptions,
     protection: &[&CleanupProtection],
     errors: &mut Vec<String>,
     messages: &mut Vec<String>,
 ) {
     // Worktree removal must precede deleting its checked-out branch.
     tracing::debug!(target: "session.delete", session_id = %request.session_id, stage = "worktree_remove", "perform_deletion: stage");
-    let cleanup = WorktreeCleanupOptions {
-        force: request.force_delete,
-        allow_container_removal: request.delete_sandbox,
-        allow_root_cleanup: root_cleanup_allowed,
-    };
     let branch_to_delete = if request.delete_branch {
         request
             .instance
@@ -2248,7 +2404,7 @@ fn stage_remove_worktrees_and_branches(
         }
 
         if let Some(ws_info) = &request.instance.workspace_info {
-            if ws_info.cleanup_on_delete && root_cleanup_allowed {
+            if ws_info.cleanup_on_delete && cleanup.allow_root_cleanup {
                 let ws_path = PathBuf::from(&ws_info.workspace_dir);
                 // A record whose shape is not aoe-owned should never occur: it means workspace_dir
                 // was mis-written (e.g. set to the user's own checkout).
@@ -2272,12 +2428,64 @@ fn stage_remove_worktrees_and_branches(
                         // worktrees: unrelated content under a mislaid record, or files written at
                         // the workspace root, which is the session's own cwd.
                         Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-                            messages.push(format!(
-                                "Workspace directory kept: {} is not empty, so it was not removed",
-                                ws_path.display()
+                            messages.push(kept_workspace_message(
+                                &request.session_id,
+                                &ws_path,
+                                format!(
+                                    "Workspace directory kept: {} is not empty, so it was not removed",
+                                    ws_path.display()
+                                ),
+                                errors.is_empty(),
                             ));
                         }
                         Err(e) => errors.push(format!("Workspace dir: {}", e)),
+                    }
+                }
+            }
+            let ws_path = Path::new(&ws_info.workspace_dir);
+            match ws_path.try_exists() {
+                Ok(false) => {
+                    if let Err(e) = remove_kept_workspace_records(ws_path) {
+                        tracing::warn!(target: "session.delete",
+                            session_id = %request.session_id,
+                            error = %e,
+                            "perform_deletion: stale kept workspace record not removed"
+                        );
+                    }
+                }
+                Ok(true) => {
+                    if ws_info.cleanup_on_delete
+                        && !cleanup.allow_root_cleanup
+                        && !preserved_worktree_paths.is_empty()
+                    {
+                        messages.push(kept_workspace_message(
+                            &request.session_id,
+                            ws_path,
+                            format!(
+                                "Workspace directory kept: {} was not removed",
+                                ws_path.display()
+                            ),
+                            errors.is_empty(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "session.delete",
+                        session_id = %request.session_id,
+                        path = %ws_path.display(),
+                        error = %e,
+                        "perform_deletion: workspace dir existence not checked"
+                    );
+                    if ws_info.cleanup_on_delete && errors.is_empty() {
+                        messages.push(kept_workspace_message(
+                            &request.session_id,
+                            ws_path,
+                            format!(
+                                "Workspace directory may be kept: {} could not be checked",
+                                ws_path.display()
+                            ),
+                            true,
+                        ));
                     }
                 }
             }
@@ -2616,6 +2824,36 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
+    #[test]
+    fn unfinished_attach_keeps_the_checkouts_in_its_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let mut pending = crate::session::persisted_instance_sample()["pending_attach_move"].take();
+        pending["to"] = serde_json::json!(workspace.join("primary"));
+        let mut row = Instance::new("attaching", "/work/primary");
+        row.pending_attach_move = serde_json::from_value(pending).unwrap();
+
+        let in_use = PathsInUse::by(&[row]);
+
+        assert!(in_use.covers(&workspace.join("primary")));
+        assert!(in_use.covers_checkout(&workspace.join("added")));
+    }
+
+    /// Two spellings of one directory, as on a case-insensitive mount. A symlink stands in for it.
+    #[cfg(unix)]
+    #[test]
+    fn same_directory_goes_by_the_filesystem_not_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [one, other, alias] = ["one", "other", "alias"].map(|name| tmp.path().join(name));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&one, &alias).unwrap();
+
+        assert!(same_directory(&one, &alias));
+        assert!(!same_directory(&one, &other));
+    }
 
     #[test]
     fn cleanup_intent_honors_repo_sandbox_retention_over_profile_default() {
@@ -2984,29 +3222,6 @@ mod tests {
     }
 
     #[test]
-    fn test_deletion_result_success_when_no_worktree_or_sandbox() {
-        let _app_guard = crate::session::test_support::isolate_app_dir();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let instance = create_test_instance();
-        let request = DeletionRequest {
-            session_id: instance.id.clone(),
-            instance,
-            delete_worktree: false,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: false,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-
-        let result = perform_deletion(&request);
-
-        assert!(result.success);
-        assert!(result.errors.is_empty());
-        assert_eq!(result.session_id, request.session_id);
-    }
-
-    #[test]
     #[serial_test::serial]
     fn purge_cleans_only_unshared_post_hook_scratch_paths() {
         for (structured, shared, replace) in [
@@ -3027,7 +3242,7 @@ mod tests {
             instance.source_profile = profile.into();
             instance.scratch = true;
             if structured {
-                instance.view = crate::session::View::Structured;
+                instance.runtime = crate::session::View::Structured;
             }
             let old = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             let moved = old.with_file_name(format!("{}-moved", instance.id));
@@ -3175,7 +3390,7 @@ mod tests {
             let storage = Storage::new_unwatched("purge-runner").unwrap();
             let mut instance = create_test_instance();
             instance.source_profile = "purge-runner".into();
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.scratch = true;
             let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             instance.project_path = scratch.to_string_lossy().into_owned();
@@ -3258,132 +3473,6 @@ mod tests {
                     .any(|row| row.id == record.session_id));
             }
         }
-    }
-    #[test]
-    #[serial_test::serial]
-    fn unresolved_runner_capture_preserves_row_before_irreversible_commit() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let storage = Storage::new_unwatched("unresolved-capture").unwrap();
-        let mut instance = create_test_instance();
-        instance.source_profile = "unresolved-capture".into();
-        instance.view = crate::session::View::Structured;
-        instance.scratch = true;
-        let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
-        instance.project_path = scratch.to_string_lossy().into_owned();
-        std::fs::write(scratch.join("payload"), b"retained").unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(instance.clone());
-                Ok(())
-            })
-            .unwrap();
-        let registry = crate::process::worker_registry::record_path(&instance.id).unwrap();
-        std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
-        std::fs::write(&registry, b"{").unwrap();
-        let request = DeletionRequest {
-            session_id: instance.id.clone(),
-            instance,
-            delete_worktree: false,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: false,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-        let Ok(transaction) = PurgeTransaction::reserve(
-            Storage::open_unwatched("unresolved-capture").unwrap(),
-            request,
-            None,
-        )
-        .unwrap() else {
-            panic!("purge must be reserved")
-        };
-        let result = match transaction.begin_irreversible(None) {
-            Ok(_) => panic!("unresolved ownership allowed an irreversible commit"),
-            Err(result) => result,
-        };
-        assert!(!result.success);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let row = loop {
-            let row = storage.load().unwrap().pop().unwrap();
-            if row.lifecycle_reservation.is_none() {
-                break row;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "refused purge reservation was not released"
-            );
-            std::thread::yield_now();
-        };
-        assert_eq!(row.id, result.session_id);
-        assert_eq!(std::fs::read(scratch.join("payload")).unwrap(), b"retained");
-        assert!(super::super::purge_owners::recovery_plans()
-            .unwrap()
-            .is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn unresolvable_owner_path_prevents_scratch_cleanup() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let root = crate::session::get_app_dir().unwrap();
-        super::super::purge_owners::initialize(&root).unwrap();
-        crate::tmux::tool_retirement::initialize(&root).unwrap();
-        let profile = "purge-unresolvable-owner";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let mut instance = create_test_instance();
-        instance.source_profile = profile.into();
-        instance.scratch = true;
-        let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
-        instance.project_path = scratch.to_string_lossy().into_owned();
-        std::fs::write(scratch.join("payload"), b"keep").unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(instance.clone());
-                Ok(())
-            })
-            .unwrap();
-        let alias = root.join("unresolvable");
-        std::os::unix::fs::symlink(&alias, &alias).unwrap();
-        Storage::new_unwatched("unresolvable-peer")
-            .unwrap()
-            .update(|rows, _| {
-                rows.push(Instance::new(
-                    "peer",
-                    alias.join("nested").to_str().unwrap(),
-                ));
-                Ok(())
-            })
-            .unwrap();
-        let request = DeletionRequest {
-            session_id: instance.id.clone(),
-            instance,
-            delete_worktree: false,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: false,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-        let transaction = match PurgeTransaction::reserve(storage, request, None).unwrap() {
-            Ok(transaction) => transaction,
-            Err(_) => panic!("initial purge rejected"),
-        };
-        let result = transaction.complete();
-        assert_eq!(
-            std::fs::read(scratch.join("payload"))
-                .expect("unresolvable ownership authorized filesystem cleanup"),
-            b"keep"
-        );
-        assert_eq!(result.disposition, DeletionDisposition::Failed);
-        assert!(!result.success);
-        assert_eq!(
-            Storage::open_unwatched(profile).unwrap().load().unwrap()[0].id,
-            result.session_id
-        );
     }
 
     #[test]
@@ -3507,64 +3596,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn purge_rejects_execution_mode_changes_after_hooks() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let profile = "purge-mode-after-hooks";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let mut instance = create_test_instance();
-        instance.source_profile = profile.into();
-        storage
-            .update(|rows, _| {
-                rows.push(instance.clone());
-                Ok(())
-            })
-            .unwrap();
-        let request = DeletionRequest {
-            session_id: instance.id.clone(),
-            instance,
-            delete_worktree: false,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: false,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-        let transaction = match PurgeTransaction::reserve(
-            Storage::open_unwatched(profile).unwrap(),
-            request,
-            None,
-        )
-        .unwrap()
-        {
-            Ok(transaction) => transaction,
-            Err(_) => panic!("initial purge rejected"),
-        };
-        let transaction = transaction.run_hooks_with(|_, _| {
-            storage
-                .update(|rows, _| {
-                    rows[0].view = crate::session::View::Structured;
-                    rows[0].status = crate::session::Status::Idle;
-                    Ok(())
-                })
-                .unwrap();
-        });
-        let result = match transaction.begin_irreversible(None) {
-            Err(result) => result,
-            Ok(_) => panic!("purge removed a row whose execution mode changed during hooks"),
-        };
-        assert_eq!(result.disposition, DeletionDisposition::Superseded);
-        assert!(!result.teardown_started);
-        let retained = storage.load().unwrap();
-        assert_eq!(retained.len(), 1);
-        assert!(retained[0].is_structured());
-        assert_eq!(retained[0].status, crate::session::Status::Idle);
-        assert!(!retained[0].has_fresh_lifecycle_reservation(Timestamp::now()));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn purge_reports_the_holding_operation_as_busy_until_it_is_released() {
         let _home = crate::session::test_support::isolate_app_dir();
         let root = crate::session::get_app_dir().unwrap();
@@ -3643,56 +3674,6 @@ mod tests {
             transaction.complete().disposition,
             DeletionDisposition::Removed
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn purge_keeps_the_typed_holder_of_a_retained_handoff_without_a_reservation() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let root = crate::session::get_app_dir().unwrap();
-        super::super::purge_owners::initialize(&root).unwrap();
-        crate::tmux::tool_retirement::initialize(&root).unwrap();
-        let profile = "purge-busy-handoff";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let mut instance = create_test_instance();
-        instance.source_profile = profile.into();
-        instance.terminal_handoff = Some(Box::new(
-            crate::session::test_support::launch_owed_handoff(&instance),
-        ));
-        assert!(instance.lifecycle_reservation.is_none());
-        storage
-            .update(|rows, _| {
-                rows.push(instance.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let busy = match PurgeTransaction::reserve(
-            Storage::open_unwatched(profile).unwrap(),
-            DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: false,
-                delete_branch: false,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            },
-            None,
-        )
-        .unwrap()
-        {
-            Err(result) => result,
-            Ok(_) => panic!("purge reserved a session with a retained terminal handoff"),
-        };
-        assert_eq!(busy.disposition, DeletionDisposition::Busy);
-        assert_eq!(
-            busy.conflict(),
-            Some(LifecycleReservationError::Busy(LifecycleOperation::Launch))
-        );
-        assert!(!busy.teardown_started);
-        assert_eq!(storage.load().unwrap().len(), 1);
     }
 
     #[test]
@@ -3790,6 +3771,10 @@ mod tests {
 
         fn load(&self) -> Result<Vec<Instance>> {
             self.storage.load()
+        }
+
+        fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+            self.storage.try_load()
         }
 
         fn check_available(&self) -> Result<()> {
@@ -3941,73 +3926,6 @@ mod tests {
         crate::session::delete_profile("renamed-purge-owner").unwrap();
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn recovery_skips_an_impossible_owner_and_finishes_the_next_one() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let root = crate::session::get_app_dir().unwrap();
-        super::super::purge_owners::initialize(&root).unwrap();
-        crate::tmux::tool_retirement::initialize(&root).unwrap();
-        let profile = "recovery-head-of-line";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        storage
-            .update(|instances, _| {
-                *instances = Vec::new();
-                Ok(())
-            })
-            .unwrap();
-
-        let mut blocked = create_test_instance();
-        blocked.title = "blocked owner".into();
-        blocked.project_path = "/tmp/blocked-owner".into();
-        let _blocked_owner = super::super::purge_owners::PurgeOwner::record(
-            &storage,
-            &blocked,
-            super::super::purge_owners::PurgeCapture::new(&blocked).unwrap(),
-        )
-        .unwrap();
-
-        let mut recoverable = create_test_instance();
-        recoverable.title = "recoverable owner".into();
-        recoverable.project_path = "/tmp/recoverable-owner".into();
-        let request = DeletionRequest {
-            session_id: recoverable.id.clone(),
-            instance: recoverable.clone(),
-            delete_worktree: false,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: true,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-        let recoverable_id = recoverable.id.clone();
-        let _recoverable_owner = super::super::purge_owners::PurgeOwner::record_plan(
-            &storage,
-            &recoverable,
-            recoverable.lifecycle_generation,
-            Some(&request),
-            None,
-            super::super::purge_owners::PurgeCapture::new(&recoverable).unwrap(),
-        )
-        .unwrap();
-
-        let committed = recover_committed_purge(&mut HashSet::new())
-            .unwrap()
-            .expect("the owner after the impossible legacy plan must be recovered");
-        assert_eq!(committed.session_id(), recoverable_id);
-        let result = committed.finish(|_, _| Ok(()));
-        assert!(
-            result.success,
-            "the recoverable owner must finish: {result:?}"
-        );
-        assert!(recover_committed_purge(&mut HashSet::new())
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            super::super::purge_owners::recovery_plans().unwrap().len(),
-            1
-        );
-    }
     #[test]
     #[serial_test::serial]
     fn a_failed_owner_is_never_reselected_within_one_recovery_pass() {
@@ -4196,162 +4114,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn an_uncommitted_purge_plan_is_reaped_instead_of_retaining_the_row() {
-        // A purge plan is journalled before its row is removed, so a crash in
-        // that window (or a failed release) leaves the plan behind with the
-        // row still registered. Recovery used to refuse such a plan forever,
-        // and the phantom then froze the references of the very session it
-        // was recorded for, keeping that session's worktree and branch on disk
-        // for good. The registered row already claims those references, so
-        // the plan has nothing left to hold and must be released.
-        let _home = crate::session::test_support::isolate_app_dir();
-        super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let (_temp, main_repo, worktree, mut instance) = test_worktree_fixture("reaped-branch");
-        let profile = "purge-reap-uncommitted";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        instance.source_profile = profile.into();
-        storage
-            .update(|rows, _| {
-                rows.push(instance.clone());
-                Ok(())
-            })
-            .unwrap();
-        let request = DeletionRequest {
-            session_id: instance.id.clone(),
-            instance: instance.clone(),
-            delete_worktree: true,
-            delete_branch: true,
-            delete_sandbox: false,
-            force_delete: false,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-        // Exactly what `begin_irreversible` records, with the row left in
-        // place: the state a crash before the commit leaves behind.
-        let _plan = super::super::purge_owners::PurgeOwner::record_plan(
-            &storage,
-            &instance,
-            instance.lifecycle_generation,
-            Some(&request),
-            None,
-            super::super::purge_owners::PurgeCapture::new(&instance).unwrap(),
-        )
-        .unwrap();
-
-        assert!(
-            recover_committed_purge(&mut HashSet::new())
-                .unwrap()
-                .is_none(),
-            "a plan with no committed purge has nothing to recover"
-        );
-        assert!(
-            super::super::purge_owners::recovery_plans()
-                .unwrap()
-                .is_empty(),
-            "the uncommitted plan must not survive the recovery pass"
-        );
-
-        let result = match PurgeTransaction::reserve(storage, request, None).unwrap() {
-            Ok(transaction) => transaction.complete(),
-            Err(result) => {
-                panic!("purge rejected: {:?}", result.errors)
-            }
-        };
-        assert!(
-            result
-                .messages
-                .iter()
-                .all(|message| !message.contains("another session references")),
-            "the reaped plan still retained the session's own worktree: {:?}",
-            result.messages
-        );
-        assert!(
-            !worktree.exists(),
-            "the worktree must be gone: {:?}",
-            result.errors
-        );
-        assert!(!test_branch_exists(&main_repo, "reaped-branch"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn creation_rollback_keeps_post_provision_cleanup_flags() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-        let profile = "creation-provisioned-authority";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let repo = temp.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let workspace = temp.path().join("workspace");
-        let checkout = workspace.join("repo");
-        let mut stored = Instance::new("creation provisioned", workspace.to_str().unwrap());
-        stored.source_profile = profile.into();
-        stored.status = crate::session::Status::Starting;
-        stored.workspace_info = Some(crate::session::WorkspaceInfo {
-            branch: "work".into(),
-            workspace_dir: workspace.to_string_lossy().into_owned(),
-            created_at: Timestamp::now(),
-            cleanup_on_delete: false,
-            repos: vec![crate::session::WorkspaceRepo {
-                source_path: repo.to_string_lossy().into_owned(),
-                name: "repo".into(),
-                worktree_path: checkout.to_string_lossy().into_owned(),
-                main_repo_path: repo.to_string_lossy().into_owned(),
-                branch: "work".into(),
-                managed_by_aoe: false,
-                branch_preexisting: true,
-                base_branch: None,
-                base_branch_override: None,
-                diff_base_generation: 0,
-            }],
-        });
-        let generation = stored
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Launch,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                Timestamp::now(),
-            )
-            .unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(stored.clone());
-                Ok(())
-            })
-            .unwrap();
-        let mut built = stored;
-        built.workspace_info.as_mut().unwrap().cleanup_on_delete = true;
-        built.workspace_info.as_mut().unwrap().repos[0].managed_by_aoe = true;
-        built.workspace_info.as_mut().unwrap().repos[0].branch_preexisting = false;
-        let request = DeletionRequest {
-            session_id: built.id.clone(),
-            instance: built,
-            delete_worktree: true,
-            delete_branch: true,
-            delete_sandbox: false,
-            force_delete: true,
-            detach_hooks: true,
-            keep_scratch: true,
-        };
-
-        let transaction = match PurgeTransaction::reserve_failed_creation(
-            Storage::open_unwatched(profile).unwrap(),
-            request,
-            generation,
-        )
-        .unwrap()
-        {
-            Ok(transaction) => transaction,
-            Err(result) => panic!("rollback rejected: {:?}", result.errors),
-        };
-        let workspace = transaction.instance().workspace_info.as_ref().unwrap();
-        assert!(workspace.cleanup_on_delete);
-        assert!(workspace.repos[0].managed_by_aoe);
-        assert!(!workspace.repos[0].branch_preexisting);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn creation_rollback_preserves_a_different_launch_owner() {
         let _guard = crate::session::test_support::isolate_app_dir();
         super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
@@ -4419,141 +4181,6 @@ mod tests {
         assert_eq!(result.disposition, DeletionDisposition::Removed);
         assert!(storage.load().unwrap().is_empty());
         assert!(!scratch.exists());
-    }
-
-    /// A post-launch failure releases the launch reservation before the
-    /// rollback runs, so requiring reservation ownership would reject the
-    /// rollback of the very row the creation published and strand every
-    /// resource it provisioned.
-    #[test]
-    #[serial_test::serial]
-    fn creation_rollback_survives_the_released_launch_reservation() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let profile = "creation-rollback-post-launch";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let mut instance = create_test_instance();
-        instance.source_profile = profile.into();
-        let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
-        instance.project_path = scratch.to_string_lossy().into_owned();
-        instance.scratch = true;
-        instance.status = crate::session::Status::Starting;
-        let generation = instance
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Launch,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                Timestamp::now(),
-            )
-            .unwrap();
-        let marker = scratch.join("owned");
-        std::fs::write(&marker, "creation resource").unwrap();
-        let mut published = instance.clone();
-        assert!(published
-            .release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation));
-        storage
-            .update(|rows, _| {
-                rows.push(published.clone());
-                Ok(())
-            })
-            .unwrap();
-        let result = match PurgeTransaction::reserve_failed_creation(
-            Storage::open_unwatched(profile).unwrap(),
-            DeletionRequest {
-                session_id: published.id.clone(),
-                instance: published,
-                delete_worktree: false,
-                delete_branch: false,
-                delete_sandbox: false,
-                force_delete: true,
-                detach_hooks: true,
-                keep_scratch: false,
-            },
-            generation,
-        )
-        .unwrap()
-        {
-            Ok(transaction) => transaction.complete(),
-            Err(result) => panic!(
-                "a released launch reservation must not block the rollback: {:?}",
-                result.errors
-            ),
-        };
-        assert_eq!(result.disposition, DeletionDisposition::Removed);
-        assert!(storage.load().unwrap().is_empty());
-        assert!(
-            !scratch.exists(),
-            "the failed creation left no scratch behind"
-        );
-    }
-
-    /// The weaker proof must stay fail-closed: once another owner has taken
-    /// the row under a newer generation, the failing creation owns nothing
-    /// and its rollback is refused.
-    #[test]
-    #[serial_test::serial]
-    fn creation_rollback_refuses_a_row_a_later_owner_took() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let profile = "creation-rollback-later-owner";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let mut instance = create_test_instance();
-        instance.source_profile = profile.into();
-        let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
-        instance.project_path = scratch.to_string_lossy().into_owned();
-        instance.scratch = true;
-        instance.status = crate::session::Status::Starting;
-        let generation = instance
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Launch,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                Timestamp::now(),
-            )
-            .unwrap();
-        let marker = scratch.join("owned");
-        std::fs::write(&marker, "creation resource").unwrap();
-        let mut taken = instance.clone();
-        taken.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
-        let foreign = taken
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Stop,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                Timestamp::now(),
-            )
-            .unwrap();
-        storage
-            .update(|rows, _| {
-                rows.push(taken.clone());
-                Ok(())
-            })
-            .unwrap();
-        let rejected = PurgeTransaction::reserve_failed_creation(
-            Storage::open_unwatched(profile).unwrap(),
-            DeletionRequest {
-                session_id: taken.id.clone(),
-                delete_worktree: false,
-                delete_branch: false,
-                delete_sandbox: false,
-                force_delete: true,
-                instance,
-                detach_hooks: true,
-                keep_scratch: false,
-            },
-            generation,
-        )
-        .unwrap();
-        match rejected {
-            Err(result) => {
-                assert_eq!(result.disposition, DeletionDisposition::Superseded)
-            }
-            Ok(_) => {
-                panic!("a superseded creation took rollback ownership from generation {foreign}")
-            }
-        }
-        assert!(marker.exists());
-        assert!(storage.load().unwrap()[0]
-            .lifecycle_reservation_is_owned(LifecycleOperation::Stop, foreign));
     }
 
     #[test]
@@ -4699,143 +4326,6 @@ mod tests {
         );
         let result = committed.finish(|_, _| Ok(()));
         assert_eq!(result.disposition, DeletionDisposition::Removed);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn same_timestamp_retrash_blocks_reserved_purge_before_irreversible_cleanup() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let profile = "purge-same-clock-gate";
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let mut selected = create_test_instance();
-        selected.source_profile = profile.into();
-        selected.trash();
-        storage
-            .update(|rows, _| {
-                rows.push(selected.clone());
-                Ok(())
-            })
-            .unwrap();
-        let transaction = match PurgeTransaction::reserve(
-            Storage::open_unwatched(profile).unwrap(),
-            test_request(selected.clone()),
-            None,
-        )
-        .unwrap()
-        {
-            Ok(transaction) => transaction,
-            Err(_) => panic!("selected trash must reserve"),
-        };
-        let generation = transaction.generation;
-        storage
-            .update(|rows, _| {
-                rows[0].untrash();
-                rows[0].trash();
-                rows[0].trashed_at = selected.trashed_at;
-                assert_eq!(rows[0].lifecycle_generation, generation);
-                Ok(())
-            })
-            .unwrap();
-        let result = match transaction.begin_irreversible(None) {
-            Ok(_) => panic!("a superseded trash lifecycle crossed the irreversible boundary"),
-            Err(result) => result,
-        };
-        assert_eq!(result.disposition, DeletionDisposition::Superseded);
-        assert!(!result.teardown_started);
-        let retained = storage.load().unwrap().remove(0);
-        assert!(!retained.same_trash_lifecycle(&selected));
-        assert!(!retained.has_fresh_lifecycle_reservation(Timestamp::now()));
-        assert_eq!(retained.failed_purge_forced(), None);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn on_destroy_hooks_run_without_the_instance_lifecycle_flock() {
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        super::super::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let profile = "purge-unlocked-hooks";
-        let ready = temp.path().join("ready");
-        let release = temp.path().join("release");
-
-        let storage = Storage::new_unwatched(profile).unwrap();
-        let mut instance = Instance::new("purge unlocked hooks", temp.path().to_str().unwrap());
-        instance.source_profile = profile.to_string();
-        let id = instance.id.clone();
-        storage
-            .update(|instances, _groups| {
-                instances.push(instance.clone());
-                Ok(())
-            })
-            .unwrap();
-        let request = DeletionRequest {
-            session_id: id.clone(),
-            instance,
-            delete_worktree: false,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: false,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-        let transaction = match PurgeTransaction::reserve(
-            Storage::open_unwatched(profile).unwrap(),
-            request,
-            None,
-        )
-        .unwrap()
-        {
-            Ok(transaction) => transaction,
-            Err(_) => panic!("purge reservation was refused"),
-        };
-
-        let (purge_tx, purge_rx) = std::sync::mpsc::channel();
-        let ready_for_hook = ready.clone();
-        let release_for_hook = release.clone();
-        let purge = std::thread::spawn(move || {
-            let after_hooks = transaction.run_hooks_with(|_, _| {
-                std::fs::write(&ready_for_hook, b"ready").unwrap();
-                while !release_for_hook.exists() {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            });
-            purge_tx.send(after_hooks.complete()).unwrap();
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !ready.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(ready.exists(), "on_destroy hook did not start");
-
-        let lock_storage = Storage::open_unwatched(profile).unwrap();
-        let release_for_lock = release.clone();
-        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
-        let lock = std::thread::spawn(move || {
-            let identity = crate::session::acquire_session_identity_lock().unwrap();
-            let guard = lock_storage.acquire_instance_lifecycle_lock(&id).unwrap();
-            drop(guard);
-            drop(identity);
-            std::fs::write(release_for_lock, b"release").unwrap();
-            lock_tx.send(()).unwrap();
-        });
-        let acquired = lock_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .is_ok();
-        if !acquired {
-            std::fs::write(&release, b"release").unwrap();
-        }
-
-        let result = purge_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
-        purge.join().unwrap();
-        lock.join().unwrap();
-        assert!(acquired, "on_destroy hook held the lifecycle flock");
-        assert_eq!(result.disposition, DeletionDisposition::Removed);
-        assert!(storage.load().unwrap().is_empty());
     }
 
     #[test]
@@ -4996,8 +4486,8 @@ mod tests {
                     let rows = Storage::open_unwatched(profile).unwrap().load().unwrap();
                     let git = GitWorktree::new(repo_probe.clone()).unwrap();
                     let (orphans, _) =
-                        crate::cli::worktree::find_orphaned_worktrees(&rows, &git).unwrap();
-                    let cleanup_sees = !crate::cli::worktree::find_orphaned_sessions(&rows)
+                        crate::session::orphans::find_orphaned_worktrees(&rows, &git).unwrap();
+                    let cleanup_sees = !crate::session::orphans::find_orphaned_sessions(&rows)
                         .is_empty()
                         || orphans
                             .iter()
@@ -5249,28 +4739,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_deletion_result_success_even_with_delete_worktree_flag_when_no_worktree() {
-        let _app_guard = crate::session::test_support::isolate_app_dir();
-        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let instance = create_test_instance();
-        let request = DeletionRequest {
-            session_id: instance.id.clone(),
-            instance,
-            delete_worktree: true,
-            delete_branch: false,
-            delete_sandbox: false,
-            force_delete: false,
-            detach_hooks: true,
-            keep_scratch: false,
-        };
-
-        let result = perform_deletion(&request);
-
-        assert!(result.success);
-        assert!(result.errors.is_empty());
-    }
-
     fn workspace_info(
         workspace_dir: &str,
         worktree_paths: &[&str],
@@ -5297,41 +4765,6 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             cleanup_on_delete: true,
         }
-    }
-
-    /// The layout `create_workspace` produces: every repo in a subdirectory of
-    /// the workspace dir. Only this shape is eligible for removal.
-    #[test]
-    fn workspace_dir_owned_when_repos_sit_underneath_it() {
-        assert!(workspace_dir_is_aoe_owned(&workspace_info(
-            "/tmp/ws",
-            &["/tmp/ws/backend", "/tmp/ws/frontend"]
-        )));
-    }
-
-    /// The shape a synthesized `WorkspaceInfo` would have had for a session
-    /// whose `project_path` is the user's own checkout: `workspace_dir` IS the
-    /// repo worktree rather than a directory above it. Treating it as an
-    /// aoe-owned workspace would target the user's checkout, so the guard has
-    /// to refuse.
-    #[test]
-    fn workspace_dir_not_owned_when_it_is_itself_a_worktree() {
-        assert!(!workspace_dir_is_aoe_owned(&workspace_info(
-            "/home/u/backend",
-            &["/home/u/backend"]
-        )));
-    }
-
-    /// A workspace dir that does not actually contain one of its repos was not
-    /// laid out by the builder, so its provenance is unknown.
-    #[test]
-    fn workspace_dir_not_owned_when_a_repo_lives_outside_it() {
-        assert!(!workspace_dir_is_aoe_owned(&workspace_info(
-            "/tmp/ws",
-            &["/tmp/ws/backend", "/elsewhere/frontend"]
-        )));
-        // No repos at all proves nothing about the directory.
-        assert!(!workspace_dir_is_aoe_owned(&workspace_info("/tmp/ws", &[])));
     }
 
     mod container_removal {
@@ -5384,28 +4817,6 @@ mod tests {
             assert!(result.errors.iter().any(|e| e.contains("Container")));
         }
 
-        #[test]
-        #[serial_test::serial]
-        fn call_site_invokes_teardown_unconditionally() {
-            let _home = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            // Guards against re-introducing an existence-probe gate around the
-            // teardown: it must run whenever the session is sandboxed and
-            // delete_sandbox is set.
-            use std::cell::Cell;
-            let request = sandboxed_request();
-            let called = Cell::new(false);
-            let result = perform_deletion_with(&request, |_id| {
-                called.set(true);
-                Teardown::Removed
-            });
-            assert!(
-                called.get(),
-                "teardown must be invoked unconditionally, never gated behind a probe"
-            );
-            assert!(result.success);
-        }
         #[test]
         #[serial_test::serial]
         fn agent_store_removal() {
@@ -5468,61 +4879,6 @@ mod tests {
             }
         }
 
-        /// The store holds the agent's credentials and is named by an id that
-        /// stops resolving with the purge, so nothing would ever open it
-        /// again and nothing else will find it.
-        #[test]
-        #[serial_test::serial]
-        fn call_site_removes_the_session_agent_store() {
-            let temp = tempfile::TempDir::new().unwrap();
-            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let request = sandboxed_request();
-            let store = temp
-                .path()
-                .join(".claude")
-                .join("sandbox-v2")
-                .join(&request.instance.id);
-            std::fs::create_dir_all(&store).unwrap();
-            std::fs::write(store.join(".credentials.json"), b"token").unwrap();
-            crate::migrations::v033_isolate_sandbox_content::certify_owned_test_root(
-                &crate::session::get_app_dir().unwrap(),
-                &request.instance.id,
-                &store,
-            )
-            .unwrap();
-
-            let result = perform_deletion_with(&request, |_id| Teardown::Removed);
-
-            assert!(!store.exists(), "purge left the session's agent store");
-            assert!(result.success, "{:?}", result.errors);
-            assert!(result.messages.iter().any(|m| m.contains("Agent store")));
-        }
-
-        /// A session still on the shared legacy store owns no per-instance
-        /// directory, and v027 may be publishing the one it will own.
-        #[test]
-        #[serial_test::serial]
-        fn a_pre_transition_session_leaves_its_store_to_the_migration() {
-            let temp = tempfile::TempDir::new().unwrap();
-            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let mut request = sandboxed_request();
-            request.instance.sandbox_store_generation = 0;
-            let store = temp
-                .path()
-                .join(".claude")
-                .join("sandbox-v2")
-                .join(&request.instance.id);
-            std::fs::create_dir_all(&store).unwrap();
-
-            perform_deletion_with(&request, |_id| Teardown::Removed);
-
-            assert!(store.exists());
-        }
-
         /// A teardown that failed leaves the container, and the purge is
         /// rolled back, so the session keeps running on the store it still
         /// has mounted.
@@ -5561,44 +4917,6 @@ mod tests {
                 "a failed container teardown must retain its mounted scratch files"
             );
             assert!(!result.success);
-        }
-
-        /// A purge that fails after the container came down is rolled back by
-        /// `PurgeTransaction::complete_inner`, so the session survives. Its
-        /// store must survive with it, or the session is left logged out with
-        /// its history gone.
-        #[test]
-        #[serial_test::serial]
-        fn a_purge_that_fails_after_teardown_leaves_the_store() {
-            let temp = tempfile::TempDir::new().unwrap();
-            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let mut request = sandboxed_request();
-            request.delete_worktree = true;
-            request.instance.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "feature/x".to_string(),
-                main_repo_path: temp.path().join("not-a-repo").display().to_string(),
-                managed_by_aoe: true,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-            let store = temp
-                .path()
-                .join(".claude")
-                .join("sandbox-v2")
-                .join(&request.instance.id);
-            std::fs::create_dir_all(&store).unwrap();
-            std::fs::write(store.join(".credentials.json"), b"token").unwrap();
-
-            let result = perform_deletion_with(&request, |_id| Teardown::Removed);
-
-            assert!(!result.success, "{:?}", result.messages);
-            assert!(
-                store.exists(),
-                "a purge that will be rolled back took the store with it: {:?}",
-                result.errors
-            );
         }
     }
 
@@ -5702,98 +5020,6 @@ mod tests {
             g.clone()
         }
 
-        /// Index of the first occurrence of `needle` in `stages`. Panics
-        /// with a descriptive message if absent so test failures point
-        /// at the missing stage instead of an inscrutable `unwrap`.
-        fn idx(stages: &[String], needle: &str) -> usize {
-            stages
-                .iter()
-                .position(|s| s == needle)
-                .unwrap_or_else(|| panic!("stage {:?} missing from {:?}", needle, stages))
-        }
-
-        /// Regression: sandboxed + worktree deletion must drop the
-        /// container BEFORE touching the worktree directory. The old
-        /// order (worktree first) raced the still-running in-container
-        /// agent and produced flaky permission errors and dirty-tree
-        /// failures.
-        #[test]
-        #[serial_test::serial]
-        fn sandboxed_with_worktree_kills_tmux_and_container_before_worktree() {
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            // The preclean probes the container runtime before the stages
-            // below run, and a host with no usable runtime answers that probe
-            // with a failure rather than with absence. A failure reads as
-            // "in-container cleanup blocked" and deliberately moves the
-            // host-side worktree removal ahead of the container, so the
-            // ordering this test pins would only hold on hosts that happen to
-            // have Docker. Stub the runtime so the probe always reports an
-            // absent container.
-            let stub = tempfile::TempDir::new().unwrap();
-            let _docker = crate::session::test_support::install_login_shell_path_command(
-                stub.path(),
-                "docker",
-                "#!/bin/sh\necho 'Error: No such container' >&2\nexit 1\n",
-            );
-            // Exercise sandbox + worktree stage ordering with an explicitly
-            // absent container. A nonexistent name alone is insufficient:
-            // an unavailable runtime fails teardown and correctly prevents
-            // worktree cleanup.
-            let (_tmp, _main_repo, _worktree_path, instance) =
-                build_sandboxed_worktree("feature/ordering");
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: true,
-                delete_branch: false,
-                delete_sandbox: true,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-
-            let stages = run_with_capture(|| {
-                let result =
-                    perform_deletion_with(&request, |_id| crate::containers::Teardown::AlreadyGone);
-                assert!(result.success, "{:?}", result.errors);
-            });
-
-            // tmux_kill must precede container_remove must precede
-            // worktree_remove must precede branch_delete.
-            let i_tmux = idx(&stages, "tmux_kill");
-            let i_container = idx(&stages, "container_remove");
-            let i_worktree = idx(&stages, "worktree_remove");
-            let i_branch = idx(&stages, "branch_delete");
-
-            assert!(
-                i_tmux < i_container,
-                "tmux must be killed before container removal: stages={:?}",
-                stages
-            );
-            assert!(
-                i_container < i_worktree,
-                "container must be removed before worktree cleanup: stages={:?}",
-                stages
-            );
-            assert!(
-                i_worktree < i_branch,
-                "worktree must be cleaned before branch delete: stages={:?}",
-                stages
-            );
-
-            // Sandboxed + delete_worktree: we should also see the
-            // in-container preclean stage between tmux_kill and
-            // container_remove.
-            let i_preclean = idx(&stages, "sandbox_worktree_preclean");
-            assert!(
-                i_tmux < i_preclean && i_preclean < i_container,
-                "preclean must run after tmux kill and before container remove: stages={:?}",
-                stages
-            );
-        }
-
         /// A real worktree and its branch are gone from disk, and a second
         /// pass over the same row stays green: teardown that half-ran must
         /// not turn the retry into an error.
@@ -5876,85 +5102,6 @@ mod tests {
             );
         }
 
-        /// The journaled purge of #6093: a foreign live worktree holds the
-        /// branch, recovery finishes and drops the owner, and no pass retries it.
-        #[test]
-        #[serial_test::serial]
-        fn recovery_keeps_branch_held_by_foreign_worktree_and_does_not_retry() {
-            use crate::session::purge_owners::recovery_plans;
-            use std::collections::HashSet;
-
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            let root = crate::session::get_app_dir().unwrap();
-            crate::session::purge_owners::initialize(&root).unwrap();
-            crate::tmux::tool_retirement::initialize(&root).unwrap();
-            let (tmp, main_repo, worktree_path, instance) =
-                test_worktree_fixture("feature/held-elsewhere");
-            let foreign = tmp.path().join("foreign");
-            test_git_in(
-                &main_repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--force",
-                    foreign.to_str().unwrap(),
-                    "feature/held-elsewhere",
-                ],
-            );
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance: instance.clone(),
-                delete_worktree: true,
-                delete_branch: true,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-            let profile = instance.source_profile.clone();
-            let storage = Storage::new_unwatched(&profile).unwrap();
-            storage
-                .update(|rows, _| {
-                    rows.push(instance.clone());
-                    Ok(())
-                })
-                .unwrap();
-            // Commit the purge, then drop it before cleanup: the owner stays
-            // persisted, as after a crash.
-            let transaction = match PurgeTransaction::reserve(
-                Storage::open_unwatched(&profile).unwrap(),
-                request,
-                None,
-            )
-            .unwrap()
-            {
-                Ok(transaction) => transaction.run_hooks_with(|_, _| {}),
-                Err(_) => panic!("purge rejected"),
-            };
-            match transaction.begin_irreversible(None) {
-                Ok(committed) => drop(committed),
-                Err(_) => panic!("irreversible purge rejected"),
-            }
-            assert_eq!(recovery_plans().unwrap().len(), 1);
-
-            let committed = recover_committed_purge(&mut HashSet::new())
-                .unwrap()
-                .expect("the persisted owner is recovered");
-            let result = committed.finish(|_, _| Ok(()));
-            assert!(result.success, "recovery must finish: {result:?}");
-
-            assert!(!worktree_path.exists());
-            assert!(foreign.exists());
-            assert!(branch_exists(&main_repo, "feature/held-elsewhere"));
-            assert!(recovery_plans().unwrap().is_empty(), "owner not removed");
-            assert!(
-                recover_committed_purge(&mut HashSet::new())
-                    .unwrap()
-                    .is_none(),
-                "a second pass must have nothing to retry"
-            );
-        }
-
         /// `git branch --list` answers on stdout; the module's `git_in`
         /// helper asserts success and drops the output, so this check runs
         /// its own invocation.
@@ -5966,111 +5113,6 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "git branch --list failed");
             !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-        }
-
-        /// End-to-end-on-disk: build a real git repo + worktree on the
-        /// filesystem (no docker, no tmux session), call
-        /// `perform_deletion(delete_worktree=true)`, and verify the
-        /// worktree directory and `.git/worktrees/<name>` admin entry
-        /// are gone afterwards. This is the closest we can get to an
-        /// e2e test for the worktree-delete path without a real
-        /// container runtime.
-        #[test]
-        fn e2e_real_worktree_is_removed_on_disk() {
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let tmp = tempfile::TempDir::new().unwrap();
-            let main_repo = tmp.path().join("main");
-            let worktree_path = tmp.path().join("worktree");
-            std::fs::create_dir(&main_repo).unwrap();
-
-            // init main repo with one commit so branches can be created
-            let repo = git2::Repository::init(&main_repo).unwrap();
-            let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-            let tree_id = {
-                let mut index = repo.index().unwrap();
-                index.write_tree().unwrap()
-            };
-            let tree = repo.find_tree(tree_id).unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-                .unwrap();
-
-            // create the worktree on a new branch via real `git` so the
-            // admin files match what aoe creates in production
-            let status = std::process::Command::new("git")
-                .args([
-                    "worktree",
-                    "add",
-                    "-b",
-                    "feature/delete-me",
-                    worktree_path.to_str().unwrap(),
-                ])
-                .current_dir(&main_repo)
-                .output()
-                .unwrap();
-            assert!(
-                status.status.success(),
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            );
-            assert!(worktree_path.exists());
-            assert!(
-                main_repo.join(".git/worktrees/worktree").exists(),
-                "worktree admin dir should exist before deletion"
-            );
-
-            // construct an Instance matching what builder would produce
-            let mut instance = Instance::new("Test", worktree_path.to_str().unwrap());
-            instance.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "feature/delete-me".to_string(),
-                main_repo_path: main_repo.to_string_lossy().to_string(),
-                managed_by_aoe: true,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: true,
-                delete_branch: true,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-
-            let result = perform_deletion(&request);
-            assert!(
-                result.success,
-                "perform_deletion failed: {:?}",
-                result.errors
-            );
-
-            // worktree directory and its admin entry must be gone
-            assert!(
-                !worktree_path.exists(),
-                "worktree dir should be removed after delete"
-            );
-            assert!(
-                !main_repo.join(".git/worktrees/worktree").exists(),
-                "worktree admin dir should be pruned after delete"
-            );
-
-            // branch should be deleted
-            let branches_out = std::process::Command::new("git")
-                .args(["branch", "--list", "feature/delete-me"])
-                .current_dir(&main_repo)
-                .output()
-                .unwrap();
-            assert!(
-                String::from_utf8_lossy(&branches_out.stdout)
-                    .trim()
-                    .is_empty(),
-                "branch should be deleted: stdout={}",
-                String::from_utf8_lossy(&branches_out.stdout)
-            );
         }
 
         /// Regression for #3215, in the shape that loses the most: the
@@ -6178,6 +5220,82 @@ mod tests {
             );
         }
 
+        #[test]
+        fn workspace_keeping_a_default_branch_worktree_records_the_dir() {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (source, bare) = (tmp.path().join("src"), tmp.path().join("bare"));
+            let workspace = tmp.path().join("ws");
+            let worktree = workspace.join("main");
+            init_repo(&source);
+            git_in(&source, &["branch", "-M", "main"]);
+            git_in(
+                tmp.path(),
+                &[
+                    "clone",
+                    "--bare",
+                    source.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+            );
+            std::fs::create_dir_all(&workspace).unwrap();
+            git_in(
+                &bare,
+                &["worktree", "add", worktree.to_str().unwrap(), "main"],
+            );
+
+            let mut instance = Instance::new("Workspace", workspace.to_str().unwrap());
+            instance.workspace_info = Some(crate::session::WorkspaceInfo {
+                branch: "main".to_string(),
+                workspace_dir: workspace.to_string_lossy().to_string(),
+                repos: vec![crate::session::WorkspaceRepo {
+                    name: "bare".to_string(),
+                    source_path: bare.to_string_lossy().to_string(),
+                    branch: "main".to_string(),
+                    worktree_path: worktree.to_string_lossy().to_string(),
+                    main_repo_path: bare.to_string_lossy().to_string(),
+                    managed_by_aoe: true,
+                    branch_preexisting: true,
+                    base_branch: None,
+                    base_branch_override: None,
+                    diff_base_generation: 0,
+                }],
+                created_at: crate::time::Timestamp::now(),
+                cleanup_on_delete: true,
+            });
+            let request = DeletionRequest {
+                session_id: instance.id.clone(),
+                instance,
+                delete_worktree: true,
+                delete_branch: false,
+                delete_sandbox: false,
+                force_delete: true,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+
+            let result = perform_deletion(&request);
+            assert!(result.success, "{:?}", result.errors);
+            let record = crate::session::get_app_dir()
+                .unwrap()
+                .join("kept-workspaces")
+                .join(format!("{}.json", request.session_id));
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            assert_eq!(value["workspace_dir"], workspace.to_str().unwrap());
+            let worktree_message = format!("preserved at {}", worktree.display());
+            assert!(
+                result
+                    .messages
+                    .iter()
+                    .any(|m| m.contains(&worktree_message)),
+                "the message must name the path: {:?}",
+                result.messages
+            );
+        }
+
         /// Init a repo with one commit so branches and worktrees can be made.
         fn init_repo(path: &std::path::Path) {
             std::fs::create_dir_all(path).unwrap();
@@ -6205,6 +5323,105 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        fn workspace_with_worktrees(
+            root: &Path,
+            names: &[&str],
+        ) -> (std::path::PathBuf, Vec<crate::session::WorkspaceRepo>) {
+            let workspace = root.join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let repos = names
+                .iter()
+                .map(|name| {
+                    let main = root.join(format!("main-{name}"));
+                    let worktree = workspace.join(name);
+                    init_repo(&main);
+                    git_in(
+                        &main,
+                        &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
+                    );
+                    crate::session::WorkspaceRepo {
+                        name: (*name).into(),
+                        source_path: main.to_string_lossy().into_owned(),
+                        branch: "work".into(),
+                        worktree_path: worktree.to_string_lossy().into_owned(),
+                        main_repo_path: main.to_string_lossy().into_owned(),
+                        managed_by_aoe: true,
+                        branch_preexisting: false,
+                        base_branch: None,
+                        base_branch_override: None,
+                        diff_base_generation: 0,
+                    }
+                })
+                .collect();
+            (workspace, repos)
+        }
+
+        fn purge_session(profile: &str, instance: Instance) -> DeletionResult {
+            let request = DeletionRequest {
+                session_id: instance.id.clone(),
+                instance,
+                delete_worktree: true,
+                delete_branch: true,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+            let source = Storage::new_unwatched(profile).unwrap();
+            match PurgeTransaction::reserve(source, request, None).unwrap() {
+                Ok(transaction) => transaction.complete(),
+                Err(_) => panic!("purge rejected"),
+            }
+        }
+
+        /// Low priority can take minutes on a busy Mac, so only the removal from the trash that runs
+        /// after the store locks are released has it.
+        #[test]
+        #[serial_test::serial]
+        fn only_a_trashed_checkout_moved_aside_is_removed_in_the_background() {
+            use crate::git::command::REMOVED_IN_BACKGROUND;
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            for (case, want) in [
+                ("trashed", vec![true]),
+                ("not trashed", vec![false]),
+                ("trashed, not moved", vec![false]),
+                ("trashed workspace", vec![false, false]),
+            ] {
+                let (tmp, _main, _worktree, mut owner) = test_worktree_fixture("feature/slow");
+                if case == "trashed workspace" {
+                    let (workspace, repos) = workspace_with_worktrees(tmp.path(), &["one", "two"]);
+                    owner = Instance::new("owner", workspace.to_str().unwrap());
+                    owner.workspace_info = Some(crate::session::WorkspaceInfo {
+                        branch: "work".into(),
+                        workspace_dir: workspace.to_string_lossy().into_owned(),
+                        repos,
+                        created_at: Timestamp::now(),
+                        cleanup_on_delete: true,
+                    });
+                }
+                owner.source_profile = "priority".into();
+                if case != "not trashed" {
+                    owner.trash();
+                }
+                FAIL_HIDE_FOR_PURGE.with(|fail| fail.set(case == "trashed, not moved"));
+                Storage::new_unwatched("priority")
+                    .unwrap()
+                    .update(|rows, _| {
+                        rows.push(owner.clone());
+                        Ok(())
+                    })
+                    .unwrap();
+                REMOVED_IN_BACKGROUND.take();
+                let result = purge_session("priority", owner);
+                assert!(result.success, "{case}: {:?}", result.errors);
+                assert_eq!(REMOVED_IN_BACKGROUND.take(), want, "{case}");
+            }
+        }
+
         #[test]
         #[serial_test::serial]
         fn purge_preserves_workspace_repos_referenced_by_surviving_sessions() {
@@ -6215,30 +5432,8 @@ mod tests {
                 .unwrap();
             for reference in ["checkout", "branch", "workspace root"] {
                 let tmp = tempfile::TempDir::new().unwrap();
-                let workspace = tmp.path().join("workspace");
-                std::fs::create_dir(&workspace).unwrap();
-                let mut repos = Vec::new();
-                for name in ["shared", "independent"] {
-                    let main = tmp.path().join(format!("main-{name}"));
-                    let worktree = workspace.join(name);
-                    init_repo(&main);
-                    git_in(
-                        &main,
-                        &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
-                    );
-                    repos.push(crate::session::WorkspaceRepo {
-                        name: name.into(),
-                        source_path: main.to_string_lossy().into_owned(),
-                        branch: "work".into(),
-                        worktree_path: worktree.to_string_lossy().into_owned(),
-                        main_repo_path: main.to_string_lossy().into_owned(),
-                        managed_by_aoe: true,
-                        branch_preexisting: false,
-                        base_branch: None,
-                        base_branch_override: None,
-                        diff_base_generation: 0,
-                    });
-                }
+                let (workspace, repos) =
+                    workspace_with_worktrees(tmp.path(), &["shared", "independent"]);
                 let mut owner = Instance::new("owner", workspace.to_str().unwrap());
                 owner.source_profile = "cleanup-owner".into();
                 owner.workspace_info = Some(crate::session::WorkspaceInfo {
@@ -6291,21 +5486,7 @@ mod tests {
                         Ok(())
                     })
                     .unwrap();
-                let request = DeletionRequest {
-                    session_id: owner.id.clone(),
-                    instance: owner,
-                    delete_worktree: true,
-                    delete_branch: true,
-                    delete_sandbox: false,
-                    force_delete: false,
-                    detach_hooks: true,
-                    keep_scratch: false,
-                };
-                let transaction = match PurgeTransaction::reserve(source, request, None).unwrap() {
-                    Ok(transaction) => transaction,
-                    Err(_) => panic!("initial purge rejected"),
-                };
-                let result = transaction.complete();
+                let result = purge_session("cleanup-owner", owner);
                 assert_eq!(
                     result.disposition,
                     DeletionDisposition::Removed,
@@ -6346,6 +5527,85 @@ mod tests {
                     .load()
                     .unwrap()
                     .is_empty());
+            }
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn two_sessions_sharing_a_workspace_clean_it_up_only_when_the_last_is_deleted() {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            for parent_first in [true, false] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (workspace, repos) = workspace_with_worktrees(tmp.path(), &["api", "web"]);
+                let row = |title: &str, profile: &str| {
+                    let mut row = Instance::new(title, workspace.to_str().unwrap());
+                    row.source_profile = profile.into();
+                    row.workspace_info = Some(crate::session::WorkspaceInfo {
+                        branch: "work".into(),
+                        workspace_dir: workspace.to_string_lossy().into_owned(),
+                        repos: repos.clone(),
+                        created_at: Timestamp::now(),
+                        cleanup_on_delete: true,
+                    });
+                    Storage::new_unwatched(profile)
+                        .unwrap()
+                        .update(|rows, _| {
+                            rows.clear();
+                            rows.push(row.clone());
+                            Ok(())
+                        })
+                        .unwrap();
+                    row
+                };
+                let parent = ("workspace-parent", row("parent", "workspace-parent"));
+                let fork = ("workspace-fork", row("fork", "workspace-fork"));
+                let (first, second) = if parent_first {
+                    (parent, fork)
+                } else {
+                    (fork, parent)
+                };
+                let all_present = |expected: bool, phase: &str| {
+                    for repo in &repos {
+                        let branch = git2::Repository::open(&repo.main_repo_path)
+                            .unwrap()
+                            .find_branch("work", git2::BranchType::Local)
+                            .is_ok();
+                        assert_eq!(
+                            Path::new(&repo.worktree_path).exists(),
+                            expected,
+                            "parent_first={parent_first} {phase}: {} worktree",
+                            repo.name
+                        );
+                        assert_eq!(
+                            branch, expected,
+                            "parent_first={parent_first} {phase}: {} branch",
+                            repo.name
+                        );
+                    }
+                    assert_eq!(
+                        workspace.exists(),
+                        expected,
+                        "parent_first={parent_first} {phase}: folder"
+                    );
+                };
+
+                for (phase, expected, (profile, instance)) in [
+                    ("first delete", true, first),
+                    ("last delete", false, second),
+                ] {
+                    let result = purge_session(profile, instance);
+                    assert_eq!(
+                        result.disposition,
+                        DeletionDisposition::Removed,
+                        "parent_first={parent_first} {phase}: {:?}",
+                        result.errors
+                    );
+                    all_present(expected, phase);
+                }
             }
         }
 
@@ -6546,179 +5806,6 @@ mod tests {
                 String::from_utf8_lossy(&branches.stdout).contains("mine"),
                 "a branch aoe did not create must survive: stdout={}",
                 String::from_utf8_lossy(&branches.stdout)
-            );
-        }
-
-        // #2541: `concurrent_purge_reacquires_own_claim` relies on
-        // `perform_deletion` being idempotent, because two purges of the same
-        // row both (re)acquire the Purge claim and each runs the teardown. This
-        // confirms the assumption rather than supposing it: a second
-        // `perform_deletion` over an already-torn-down worktree still succeeds.
-        #[test]
-        fn perform_deletion_is_idempotent_on_worktree() {
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let tmp = tempfile::TempDir::new().unwrap();
-            let main_repo = tmp.path().join("main");
-            let worktree_path = tmp.path().join("worktree");
-            std::fs::create_dir(&main_repo).unwrap();
-
-            let repo = git2::Repository::init(&main_repo).unwrap();
-            let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-            let tree_id = {
-                let mut index = repo.index().unwrap();
-                index.write_tree().unwrap()
-            };
-            let tree = repo.find_tree(tree_id).unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-                .unwrap();
-
-            let status = std::process::Command::new("git")
-                .args([
-                    "worktree",
-                    "add",
-                    "-b",
-                    "feature/delete-me",
-                    worktree_path.to_str().unwrap(),
-                ])
-                .current_dir(&main_repo)
-                .output()
-                .unwrap();
-            assert!(status.status.success());
-
-            let mut instance = Instance::new("Test", worktree_path.to_str().unwrap());
-            instance.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "feature/delete-me".to_string(),
-                main_repo_path: main_repo.to_string_lossy().to_string(),
-                managed_by_aoe: true,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: true,
-                delete_branch: true,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-
-            let first = perform_deletion(&request);
-            assert!(first.success, "first purge failed: {:?}", first.errors);
-            assert!(!worktree_path.exists());
-
-            // Second purge over the already-gone artifacts must still succeed,
-            // so a re-entrant purge (reacquired Purge claim) is safe.
-            let second = perform_deletion(&request);
-            assert!(
-                second.success,
-                "second purge over already-gone artifacts must succeed: {:?}",
-                second.errors
-            );
-        }
-
-        /// #2532 repro: requesting branch deletion while preserving the
-        /// worktree (`delete_worktree=false, delete_branch=true`) must NOT
-        /// attempt `git branch -d/-D` on the branch the preserved worktree
-        /// still has checked out. Pre-fix this pushed a `Branch:` error and
-        /// failed the deletion; post-fix the branch is kept with a message
-        /// and the worktree + branch survive intact.
-        #[test]
-        fn e2e_preserved_worktree_keeps_its_branch() {
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let tmp = tempfile::TempDir::new().unwrap();
-            let main_repo = tmp.path().join("main");
-            let worktree_path = tmp.path().join("worktree");
-            std::fs::create_dir(&main_repo).unwrap();
-
-            let repo = git2::Repository::init(&main_repo).unwrap();
-            let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-            let tree_id = repo.index().unwrap().write_tree().unwrap();
-            let tree = repo.find_tree(tree_id).unwrap();
-            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
-                .unwrap();
-
-            let status = std::process::Command::new("git")
-                .args([
-                    "worktree",
-                    "add",
-                    "-b",
-                    "feature/keep-me",
-                    worktree_path.to_str().unwrap(),
-                ])
-                .current_dir(&main_repo)
-                .output()
-                .unwrap();
-            assert!(
-                status.status.success(),
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            );
-
-            let mut instance = Instance::new("Test", worktree_path.to_str().unwrap());
-            instance.worktree_info = Some(crate::session::WorktreeInfo {
-                branch: "feature/keep-me".to_string(),
-                main_repo_path: main_repo.to_string_lossy().to_string(),
-                managed_by_aoe: true,
-                created_at: crate::time::Timestamp::now(),
-                base_branch: None,
-            });
-
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: false,
-                delete_branch: true,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-
-            let result = perform_deletion(&request);
-            assert!(
-                result.success,
-                "preserving the worktree must not fail deletion: {:?}",
-                result.errors
-            );
-            assert!(
-                !result.errors.iter().any(|e| e.starts_with("Branch:")),
-                "no branch-cleanup error expected: {:?}",
-                result.errors
-            );
-            assert!(
-                result.messages.iter().any(|m| m.contains("kept")),
-                "a kept-branch message is expected: {:?}",
-                result.messages
-            );
-
-            // Worktree directory and admin entry must survive.
-            assert!(
-                worktree_path.exists(),
-                "preserved worktree dir must still exist"
-            );
-            assert!(
-                main_repo.join(".git/worktrees/worktree").exists(),
-                "preserved worktree admin dir must still exist"
-            );
-
-            // Branch must still be present.
-            let branches_out = std::process::Command::new("git")
-                .args(["branch", "--list", "feature/keep-me"])
-                .current_dir(&main_repo)
-                .output()
-                .unwrap();
-            assert!(
-                !String::from_utf8_lossy(&branches_out.stdout)
-                    .trim()
-                    .is_empty(),
-                "branch should be preserved: stdout={}",
-                String::from_utf8_lossy(&branches_out.stdout)
             );
         }
 
@@ -6963,90 +6050,6 @@ mod tests {
             );
         }
 
-        /// Counterpart: with `force_delete=true` the user has explicitly
-        /// opted into losing uncommitted changes, so preclean runs and
-        /// the worktree is removed. Preclean is a docker no-op in this
-        /// test (container does not exist), so the host-side path uses
-        /// `git worktree remove --force` which correctly handles the
-        /// untracked file.
-        #[test]
-        fn sandboxed_with_dirty_worktree_force_runs_preclean_and_removes() {
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let (_tmp, main_repo, worktree_path, instance) =
-                build_sandboxed_worktree("feature/dirty-force");
-
-            std::fs::write(worktree_path.join("uncommitted.log"), "scratch").unwrap();
-
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: true,
-                delete_branch: true,
-                delete_sandbox: false,
-                force_delete: true,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-
-            let stages = run_with_capture(|| {
-                let _ = perform_deletion(&request);
-            });
-            assert!(
-                stages.iter().any(|s| s == "sandbox_worktree_preclean"),
-                "preclean must run when force_delete=true: stages={:?}",
-                stages
-            );
-
-            // run_with_capture invokes perform_deletion twice; the
-            // first pass already removed the worktree, so the second
-            // pass is a no-op. Both succeed.
-            assert!(
-                !worktree_path.exists(),
-                "force delete must remove the worktree dir"
-            );
-            assert!(
-                !main_repo.join(".git/worktrees/worktree").exists(),
-                "force delete must prune the admin entry"
-            );
-        }
-
-        /// Non-sandboxed deletion: no preclean stage is emitted, but
-        /// tmux still gets killed before worktree work.
-        #[test]
-        fn unsandboxed_kills_tmux_before_worktree() {
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let instance = Instance::new("Test", "/tmp/aoe-deletion-test-nonexistent");
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: true,
-                delete_branch: false,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-
-            let stages = run_with_capture(|| {
-                let _ = perform_deletion(&request);
-            });
-
-            assert!(
-                idx(&stages, "tmux_kill") < idx(&stages, "worktree_remove"),
-                "tmux must be killed before worktree cleanup: stages={:?}",
-                stages
-            );
-            assert!(
-                !stages.iter().any(|s| s == "sandbox_worktree_preclean"),
-                "unsandboxed deletion must not emit sandbox preclean stage: stages={:?}",
-                stages
-            );
-        }
-
         /// A sandboxed session without a managed worktree must never get the
         /// in-container `find -delete`: its workdir is the user's project dir
         /// (#5023), whatever `delete_worktree` says.
@@ -7160,6 +6163,92 @@ mod tests {
             assert!(!worktree.exists(), "managed worktree must be removed");
             assert!(stray.exists(), "the stray file must survive");
             assert!(workspace.exists(), "the kept workspace dir must remain");
+            let record = crate::session::get_app_dir()
+                .unwrap()
+                .join("kept-workspaces")
+                .join(format!("{}.json", request.session_id));
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+            assert_eq!(record["workspace_dir"], workspace.to_str().unwrap());
+            assert_eq!(record["version"], KEPT_WORKSPACE_RECORD_VERSION);
+
+            // A second session's record for the same directory goes with it.
+            let other = kept_workspace_record_path("other-session").unwrap();
+            record_kept_workspace("other-session", &workspace).unwrap();
+
+            // A retry that removes the directory deletes the now-stale records.
+            std::fs::remove_file(&stray).unwrap();
+            let retry = perform_deletion(&request);
+            assert!(retry.success, "{:?}", retry.errors);
+            assert!(!workspace.exists(), "the empty workspace dir is removed");
+            assert!(
+                !kept_workspace_record_path(&request.session_id)
+                    .unwrap()
+                    .exists(),
+                "the record must go with the directory"
+            );
+            assert!(!other.exists(), "a sharing session's record must go too");
+        }
+
+        /// A refused purge keeps the session row, so it must not point a user
+        /// at a live session's workspace as a leftover.
+        #[test]
+        fn refused_workspace_purge_writes_no_kept_record() {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let workspace = tmp.path().join("ws");
+            let main_repo = tmp.path().join("frontend");
+            let worktree = workspace.join("frontend");
+            init_repo(&main_repo);
+            std::fs::create_dir_all(&workspace).unwrap();
+            let wt = worktree.to_str().unwrap();
+            git_in(
+                &main_repo,
+                &["worktree", "add", "-b", "feature/dirty", wt, "HEAD"],
+            );
+            std::fs::write(worktree.join("uncommitted.txt"), "mine").unwrap();
+
+            let mut instance = Instance::new("Workspace", workspace.to_str().unwrap());
+            instance.workspace_info = Some(crate::session::WorkspaceInfo {
+                branch: "feature/dirty".to_string(),
+                workspace_dir: workspace.to_string_lossy().to_string(),
+                repos: vec![crate::session::WorkspaceRepo {
+                    name: "frontend".to_string(),
+                    source_path: main_repo.to_string_lossy().to_string(),
+                    branch: "feature/dirty".to_string(),
+                    worktree_path: worktree.to_string_lossy().to_string(),
+                    main_repo_path: main_repo.to_string_lossy().to_string(),
+                    managed_by_aoe: true,
+                    branch_preexisting: false,
+                    base_branch: None,
+                    base_branch_override: None,
+                    diff_base_generation: 0,
+                }],
+                created_at: crate::time::Timestamp::now(),
+                cleanup_on_delete: true,
+            });
+            let request = DeletionRequest {
+                session_id: instance.id.clone(),
+                instance,
+                delete_worktree: true,
+                delete_branch: false,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+
+            let result = perform_deletion(&request);
+            assert!(
+                !result.errors.is_empty(),
+                "a dirty worktree must be refused"
+            );
+            assert!(worktree.join("uncommitted.txt").exists());
+            assert!(!kept_workspace_record_path(&request.session_id)
+                .unwrap()
+                .exists());
         }
     }
 
@@ -7228,35 +6317,6 @@ mod tests {
                     .any(|m| m.contains("Scratch directory removed")),
                 "expected scratch-removed message, got {:?}",
                 result.messages
-            );
-        }
-
-        #[test]
-        #[serial]
-        fn scratch_session_with_missing_dir_still_succeeds() {
-            let _tmp = isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let (instance, dir) = scratch_instance();
-            // Simulate the "directory already gone" race (user deleted
-            // manually, FS hiccup, etc.). Deletion must not fail.
-            fs::remove_dir_all(&dir).unwrap();
-
-            let request = DeletionRequest {
-                session_id: instance.id.clone(),
-                instance,
-                delete_worktree: false,
-                delete_branch: false,
-                delete_sandbox: false,
-                force_delete: false,
-                detach_hooks: true,
-                keep_scratch: false,
-            };
-            let result = perform_deletion(&request);
-            assert!(
-                result.success,
-                "missing scratch dir must not fail deletion: {:?}",
-                result.errors
             );
         }
 

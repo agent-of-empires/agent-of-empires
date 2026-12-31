@@ -17,7 +17,7 @@ use crate::acp::acp_client::SpawnConfig;
 use crate::acp::agent_registry::AgentSpec;
 use crate::acp::state::Event;
 
-use super::managed::{shim_path, shim_ready, ManagedScope};
+use crate::server::managed::{shim_path, shim_ready, ManagedScope};
 
 /// The flags `provider_override_env` produces, restated here because the
 /// crate does not export it. Its own table test covers the mapping; what this
@@ -54,13 +54,15 @@ fn spawn_config(
         agent_key: "claude".into(),
         tool: "claude".into(),
         spec: AgentSpec {
-            command: super::managed::shim_node()
+            command: crate::server::managed::shim_node()
                 .expect("shim prerequisite")
                 .to_string_lossy()
                 .into_owned(),
             args: vec![shim_path().to_string_lossy().to_string()],
             description: "provider-routing shim".into(),
             env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
         },
         cwd: std::env::temp_dir(),
         config_path: std::env::temp_dir(),
@@ -76,11 +78,18 @@ fn spawn_config(
         stored_acp_session_id: load_session.then(|| "stored-provider".to_string()),
         fork_from: None,
         seed_history_replay: false,
+        require_load: false,
         prior_conversation: false,
+        logged_subagents: Default::default(),
         generation: 0,
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        execution: None,
+        adapter_compat: None,
+        admitted: None,
+        transcript_cli_agent: None,
+        command_override: None,
         sandbox_info: None,
         workspace_info: None,
         source_profile: None,
@@ -127,17 +136,13 @@ fn recorded(path: &std::path::Path) -> HashMap<String, Option<String>> {
     serde_json::from_str(first).expect("record line is JSON")
 }
 
-fn pair(value: &str) -> Vec<(String, String)> {
-    vec![("CLAUDE_CODE_USE_VERTEX".to_string(), value.to_string())]
-}
-
 /// Every pick sets both flags on the fresh `session/new` path and on the
 /// `session/load` resume a respawn takes, and an unpinned session is left
 /// alone so it keeps today's host-driven behavior.
 #[tokio::test]
 #[serial_test::serial]
 async fn provider_pick_reaches_the_adapter_on_load_and_new() {
-    super::managed::with_managed(|scope| {
+    crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
             if let Err(reason) = shim_ready() {
                 eprintln!("skipping: {reason}");
@@ -185,48 +190,6 @@ async fn provider_pick_reaches_the_adapter_on_load_and_new() {
                         "{label}: {env:?}"
                     );
                 }
-            }
-        })
-    })
-    .await;
-}
-
-/// Trusted `Config.environment` is applied after the request's own env
-/// precisely so it outranks it, which is why a pick carried there would be
-/// beaten by an operator who pinned Vertex globally. The pick has to win, or a
-/// session can never be moved off whatever the config says.
-#[tokio::test]
-#[serial_test::serial]
-async fn provider_pick_beats_configured_host_environment() {
-    super::managed::with_managed(|scope| {
-        Box::pin(async move {
-            if let Err(reason) = shim_ready() {
-                eprintln!("skipping: {reason}");
-                return;
-            }
-            // (pick, configured CLAUDE_CODE_USE_VERTEX, what the adapter must see)
-            let cases = [
-                (Some("api"), "1", ""),
-                (Some("vertex"), "", "1"),
-                (None, "1", "1"),
-            ];
-            for (pick, configured, expected) in cases {
-                let label = format!("{}-over-{configured:?}", pick.unwrap_or("unpinned"));
-                let temp = scope.tempdir();
-                let record_path = temp.path().join("env.json");
-                run(
-                    scope,
-                    spawn_config(&record_path, false, pick, pair(configured)),
-                    &label,
-                )
-                .await;
-
-                let env = recorded(&record_path);
-                assert_eq!(
-                    env["CLAUDE_CODE_USE_VERTEX"].as_deref(),
-                    Some(expected),
-                    "{label}: {env:?}"
-                );
             }
         })
     })

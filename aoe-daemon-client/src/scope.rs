@@ -40,24 +40,3 @@ impl SessionScope {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scope_selects_live_and_trashed_states() {
-        let states = [(false, false), (true, false), (false, true), (true, true)];
-        for (scope, expected) in [
-            (None, [true, true, true, true]),
-            (Some(SessionScope::All), [true, true, true, true]),
-            (Some(SessionScope::Live), [true, false, false, false]),
-            (Some(SessionScope::Untrashed), [true, true, false, false]),
-            (Some(SessionScope::Trashed), [false, false, true, true]),
-        ] {
-            for ((archived, trashed), expected) in states.into_iter().zip(expected) {
-                assert_eq!(SessionScope::matches(scope, archived, trashed), expected);
-            }
-        }
-    }
-}

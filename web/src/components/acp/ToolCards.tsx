@@ -19,22 +19,19 @@ import {
   ThinkToolCard,
 } from "./CoreToolCards";
 import {
-  HARNESS_TOOLS,
   MemoryCard,
   MemoryRecallCard,
   McpToolCard,
-  SCHEDULE_TOOLS,
   SkillToolCard,
-  SpecialToolCard,
+  PresentedToolCard,
   WorkflowToolCard,
   classifySkill,
-  classifySpecialTool,
   classifyWorkflow,
 } from "./NamedToolCards";
 import { useSubagentFor } from "./backgroundAgentsContext";
 import { SubagentCard } from "./GroupToolCards";
 import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
-import { statusFor, toolOutput } from "./ToolCardChrome";
+import { statusFor, toolOutput, WithheldReply } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
@@ -45,28 +42,30 @@ interface Props {
   nested?: boolean;
 }
 
-export function ToolCard({ tool, result, nested }: Props) {
+export function ToolCard({ tool, result: sent, nested }: Props) {
   const profile = useAgentProfile();
   // A child's launch card, however the transcript folded it, shows its roster state.
   const hasRecord = useSubagentFor(tool.id) !== undefined;
   const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
+  // The daemon's sentence is not output: a card would count its lines or list it as a match.
+  // A sub-agent card shows it as the report.
+  const withheld = sent?.outputRedacted === true;
+  const result = withheld ? { ...sent, text: delegated ? sent.text : "", output: undefined } : sent;
   const card = delegated ? (
     <SubagentCard tool={tool} result={result} children={[]} />
   ) : (
     renderToolCard(tool, result, profile)
   );
-  const output = toolOutput(tool, result);
-  // Completed Read media stays inside its card. Nonterminal output has no completion card.
-  const content =
-    output?.length && (!result || card.type !== ReadToolCard) ? (
-      <>
-        {card}
-        <ToolOutputMedia blocks={output} />
-      </>
-    ) : (
-      card
-    );
-  return <ToolIdProvider id={tool.id}>{content}</ToolIdProvider>;
+  // SubagentCard owns both running and completed media for delegated calls.
+  const output = delegated ? undefined : toolOutput(tool, result);
+  // Keep the card mounted when partial media disappears on completion.
+  return (
+    <ToolIdProvider id={tool.id}>
+      {card}
+      {output?.length && (!result || card.type !== ReadToolCard) ? <ToolOutputMedia blocks={output} /> : null}
+      {withheld && !delegated && <WithheldReply result={sent} />}
+    </ToolIdProvider>
+  );
 }
 
 const KIND_CARDS: Record<string, (props: { tool: ToolCall; result?: ActivityRow }) => ReactNode> = {
@@ -86,20 +85,14 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
   if (memory.isMemory) return <MemoryCard tool={tool} result={result} hit={memory} />;
   const mcp = classifyMcp(tool, profile);
   if (mcp.isMcp) return <McpToolCard tool={tool} result={result} server={mcp.server} verb={mcp.verb} />;
-  const { special_titles: specialTitles } = profile;
   if (profile.skills) {
     const skill = classifySkill(tool, profile);
     if (skill.isSkill) return <SkillToolCard tool={tool} result={result} skillName={skill.name} />;
   }
-  if (profile.todos) {
-    const todos = classifyTodoWrite(tool, profile);
-    if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
-  }
+  const todos = classifyTodoWrite(tool, profile);
+  if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
   if (classifyWorkflow(tool, profile)) return <WorkflowToolCard tool={tool} result={result} />;
-  const special =
-    (profile.supports_wakeup_tools ? classifySpecialTool(tool, specialTitles.schedule_names, SCHEDULE_TOOLS) : null) ??
-    classifySpecialTool(tool, specialTitles.harness_names, HARNESS_TOOLS);
-  if (special) return <SpecialToolCard tool={tool} result={result} name={special} />;
+  if (tool.kind === "other" && tool.tool_presentation) return <PresentedToolCard tool={tool} result={result} />;
   const { kind, provenance } = reclassifyBash(tool);
   const effectiveKind = resolveEffectiveKind(tool, kind, profile);
   if (effectiveKind === "search") return <SearchToolCard tool={tool} result={result} provenance={provenance} />;

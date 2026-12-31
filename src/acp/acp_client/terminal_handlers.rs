@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::connection::ConnectionState;
 use crate::acp::establishment::NativeRequestContext;
-use crate::acp::terminal_handler::{CapturedTerminal, TerminalError};
+use crate::acp::terminal_handler::{terminal_authority, CapturedTerminal, TerminalError};
 use tracing::trace;
 
 use super::fs_handlers::enter_timestamp_ns;
@@ -34,26 +34,44 @@ pub(super) async fn handle_create_terminal(
     );
     let cwd = request.cwd.unwrap_or_else(|| res.cwd.clone());
     require_native_context(context.as_deref(), &state)?;
+    let original = terminal_authority(
+        context.as_deref(),
+        NativeRequestContext::try_original_io_guard,
+    )
+    .await
+    .map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
+    let terminal_sandbox = {
+        if let Err(e) = res.fs_policy.resolve_inside(&cwd) {
+            let r = Err(agent_client_protocol::Error::internal_error()
+                .data(format!("terminal cwd outside session roots: {e}")));
+            trace!(
+                target: "acp.protocol.tool_dispatch",
+                handler = "create_terminal",
+                enter_ns,
+                elapsed_ns = enter_timestamp_ns() - enter_ns,
+                outcome = "cwd_outside_roots",
+                "ACP request handler exited"
+            );
+            return r;
+        }
+        res.sandbox
+            .as_ref()
+            .map(|s| crate::acp::terminal_handler::TerminalSandbox {
+                container_name: s.container_name.clone(),
+                env_entries: s.current_env_entries(),
+            })
+    };
     let result = match res
         .terminals
         .create_and_run(
             &res.label,
             (&request.command, request.args),
             cwd,
-            context,
-            |cwd| {
-                res.fs_policy
-                    .resolve_inside(cwd)
-                    .map_err(TerminalError::CwdOutsideRoots)?;
-                Ok(res
-                    .sandbox
-                    .as_ref()
-                    .map(|s| crate::acp::terminal_handler::TerminalSandbox {
-                        container_name: s.container_name.clone(),
-                        env_entries: s.current_env_entries(),
-                    }))
-            },
+            terminal_sandbox.as_ref(),
+            context.clone(),
             move |command| {
+                // Keep policy resolution and spawn under the same original authority.
+                let _original = original;
                 state
                     .admit(|| command.spawn())
                     .map_err(|error| TerminalError::Authority(error.to_string()))?

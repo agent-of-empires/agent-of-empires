@@ -1,7 +1,7 @@
 import { LiveTerminalView } from "./LiveTerminalView";
 import { TrashedWorkerStoppedBanner } from "./acp/SessionBanners";
-import { effectiveShellMode } from "../lib/pairedShells";
-import type { SessionResponse } from "../lib/types";
+import { effectiveShellMode, type ShellOwner } from "../lib/pairedShells";
+import { HOME_OWNER } from "../lib/panes";
 
 export type ShellMode = "host" | "container";
 
@@ -22,8 +22,8 @@ export function ShellModeToggle({
       onClick={() => onModeChange(value)}
       aria-pressed={mode === value}
       data-testid={`shell-mode-${value}`}
-      className={`h-5 px-1.5 rounded font-mono text-[11px] cursor-pointer transition-colors ${
-        mode === value ? "bg-surface-700 text-text-secondary" : "text-text-dim hover:text-text-secondary"
+      className={`h-5 px-1.5 rounded font-mono text-[11px] md:text-meta cursor-pointer transition-colors ${
+        mode === value ? "bg-surface-700 text-text-primary" : "text-text-dim hover:text-text-secondary"
       }`}
     >
       {text}
@@ -47,7 +47,7 @@ export function PairedShellPane({
   onRestoreTrashed,
 }: {
   readOnly: boolean;
-  session: SessionResponse | null;
+  session: ShellOwner | null;
   active?: boolean;
   /** Which paired-terminal instance this tab renders (#2437). 0 is the
    *  primary shell shared with the native TUI. */
@@ -61,8 +61,8 @@ export function PairedShellPane({
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {!session ? (
-        <div className="flex-1 flex items-center justify-center bg-surface-950 text-text-dim">
-          <p className="text-xs">Select a session</p>
+        <div className="flex-1 flex items-center justify-center bg-surface-950 text-text-secondary">
+          <p className="text-meta">Select a session</p>
         </div>
       ) : session.trashed_at ? (
         <div className="flex-1 min-h-0 overflow-y-auto">
@@ -79,7 +79,9 @@ export function PairedShellPane({
           session={session}
           readOnly={readOnly}
           active={active}
-          surface={effectiveMode === "container" ? "paired-container" : "paired-host"}
+          surface={
+            session.id === HOME_OWNER ? "home" : effectiveMode === "container" ? "paired-container" : "paired-host"
+          }
           terminalIndex={terminalIndex}
         />
       )}

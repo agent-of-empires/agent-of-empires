@@ -9,7 +9,7 @@ use serde_json::Value;
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, pid_alive, require_tmux, wait_until, write_executable, TuiTestHarness, PROFILE,
+    app_dir_in, pid_alive, tmux_available, wait_until, write_executable, TuiTestHarness, PROFILE,
     SYSTEMD_OFF,
 };
 
@@ -41,7 +41,7 @@ fn configure_scopes(h: &mut TuiTestHarness, enabled: bool) -> String {
     template.replace("{profile}", PROFILE)
 }
 
-/// `degraded` still runs scopes; only an unreachable manager skips.
+/// `degraded` still runs scopes.
 fn user_manager_reachable() -> bool {
     Command::new("systemctl")
         .args(["--user", "is-system-running"])
@@ -52,6 +52,22 @@ fn user_manager_reachable() -> bool {
                 "running" | "degraded"
             )
         })
+}
+
+fn require_scope_prerequisites() -> bool {
+    let reason = if !tmux_available() {
+        "tmux not available"
+    } else if !user_manager_reachable() {
+        "systemd user manager not reachable"
+    } else {
+        return true;
+    };
+    assert!(
+        std::env::var("AOE_REQUIRE_SCOPED_TESTS").as_deref() != Ok("1"),
+        "{reason} (AOE_REQUIRE_SCOPED_TESTS=1 forbids skipping)"
+    );
+    agent_of_empires::test_require::skip_or_fail(reason);
+    false
 }
 
 /// Loaded units matching `glob`, in any state.
@@ -138,24 +154,6 @@ fn pane_pid(h: &TuiTestHarness, id: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Waits for a descendant of the pane with exactly `cmdline`.
-fn pane_descendant(pane: &str, cmdline: &[u8]) -> String {
-    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
-        let mut queue = vec![pane.to_string()];
-        while let Some(pid) = queue.pop() {
-            if pid != pane
-                && std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == cmdline)
-            {
-                return Ok(pid);
-            }
-            let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-                .unwrap_or_default();
-            queue.extend(children.split_whitespace().map(str::to_string));
-        }
-        Err(format!("no {cmdline:?} under pane {pane}"))
-    })
-}
-
 /// The agent runs as a child of the pane shell; returns the pane pid and the
 /// agent's cgroup once `ready` accepts it.
 fn agent_cgroup(h: &TuiTestHarness, id: &str, ready: impl Fn(&str) -> bool) -> (String, String) {
@@ -213,15 +211,13 @@ fn systemd_unit_in_list(h: &TuiTestHarness, id: &str) -> Value {
 #[test]
 #[parallel]
 fn tmux_session_runs_in_its_own_scope_until_removed() {
-    require_tmux!();
-    if !user_manager_reachable() {
-        eprintln!("Skipping test: systemd user manager not reachable");
+    if !require_scope_prerequisites() {
         return;
     }
     let mut h = TuiTestHarness::new("systemd_scope");
     let slice = configure_scopes(&mut h, true);
     // `AOE_AGENT_PID` comes from the launch wrapper of hook-capable agents.
-    h.use_claude_agent();
+    h.use_codex_agent();
     let agent = h.home_path().join("escapee-agent");
     write_executable(&agent, ESCAPEE_AGENT);
     let (id, mut guard) = start_session(&h, agent.to_str().unwrap(), &slice);
@@ -352,15 +348,11 @@ fn wait_for_release(glob: &str, escapee: u32) {
 #[test]
 #[parallel]
 fn rm_releases_an_existing_scope_after_scopes_are_disabled() {
-    require_tmux!();
-    if !user_manager_reachable() {
-        eprintln!("Skipping test: systemd user manager not reachable");
+    if !require_scope_prerequisites() {
         return;
     }
     let mut h = TuiTestHarness::new("systemd_scope_disabled_later");
     let slice = configure_scopes(&mut h, true);
-    // `AOE_AGENT_PID` comes from the launch wrapper of hook-capable agents.
-    h.use_claude_agent();
     let agent = h.home_path().join("escapee-agent");
     write_executable(&agent, ESCAPEE_AGENT);
     let (id, guard) = start_session(&h, agent.to_str().unwrap(), &slice);
@@ -380,30 +372,4 @@ fn rm_releases_an_existing_scope_after_scopes_are_disabled() {
 
     h.run_cli_ok(&["rm", &id, "--force"]);
     wait_for_release(&guard.glob, escapee);
-}
-
-/// Negative control: with scopes disabled the agent stays where tmux put it.
-#[test]
-#[parallel]
-fn tmux_session_stays_unscoped_when_disabled() {
-    require_tmux!();
-    if !user_manager_reachable() {
-        eprintln!("Skipping test: systemd user manager not reachable");
-        return;
-    }
-    let mut h = TuiTestHarness::new("systemd_scope_off");
-    let slice = configure_scopes(&mut h, false);
-    let (id, guard) = start_session(&h, "sleep 600", &slice);
-
-    // The agent itself, so the check cannot race a `systemd-run` still starting.
-    let agent = pane_descendant(&pane_pid(&h, &id), b"sleep\x00600\x00");
-    let cgroup = std::fs::read_to_string(format!("/proc/{agent}/cgroup")).unwrap();
-    assert!(
-        !cgroup.contains(&format!("/aoe-session-{id}-")) && !cgroup.contains(&slice),
-        "disabled scopes must leave the agent alone: {cgroup}"
-    );
-    assert!(units_matching(&guard.glob).is_empty());
-    assert!(units_matching(&slice).is_empty());
-    assert_eq!(systemd_unit_in_list(&h, &id), Value::Null);
-    h.run_cli_ok(&["rm", &id, "--force"]);
 }

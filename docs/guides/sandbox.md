@@ -10,11 +10,12 @@ Docker is the default. Podman and Apple Container are alternatives.
 aoe add --sandbox .
 aoe add --sandbox-image myregistry/custom:v1 .
 aoe add --sandbox -l .
+aoe add --no-sandbox .  # host session even with enabled_by_default on
 aoe remove <session>
 aoe remove <session> --keep-container
 ```
 
-In the TUI or web wizard, enable the sandbox toggle when creating a session. The TUI shows it when a container runtime is available; `Ctrl+P` on it sets a per-session image.
+In the TUI, or the web wizard under **More options**, enable the sandbox toggle when creating a session. The TUI shows it when a container runtime is available; `Ctrl+P` on it sets a per-session image.
 
 ## Deleting a stopped sandbox
 
@@ -42,9 +43,10 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions. Overridable per project. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from` and a Structured view fork of a sandboxed session, which inherit the source session's sandbox, the TUI's Terminal view fork of a sandboxed Claude session, which opens with the sandbox on, and the TUI's Structured view fork of a host session, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
+| `required` | `false` | Refuse to create or start a session outside a sandbox (see [Requiring a sandbox](#requiring-a-sandbox)). Global only, and the dashboard can't change it |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
-| `allow_image_pull` | `true` | Let the web dashboard pull a newer sandbox image on the host, as the daemon user. Off, the dashboard shows the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
+| `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
 | `container_runtime` | `docker` | `docker`, `podman`, or `apple_container`. Global only; a profile or repo override is ignored |
 | `auto_cleanup` | `true` | Remove the container when the session is deleted |
 | `cpu_limit` / `memory_limit` | (none) | Per-container limits, e.g. `"4"` and `"8g"` |
@@ -63,6 +65,33 @@ environment = ["ANTHROPIC_API_KEY"]
 | `shared_credential` | `"host_seed"` | `"host_seed"` or `"separate_login"`: where the credential an agent shares across its sandboxes comes from (see [Shared credentials](#shared-credentials)); applies to every agent with a sandbox login, today Claude. `"separate_login"` is not supported with Apple Container. Global only |
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks).
+
+AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
+
+## Requiring a sandbox
+
+```toml
+[sandbox]
+required = true
+```
+
+With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. `POST /api/sessions` still has to ask for one with `"sandbox": true`, except for a Structured view fork of a sandboxed session. `aoe add --fork-from`, and Structured view Fork in the dashboard and the TUI, follow their source session, so forking a host session is refused. A Terminal view fork of a host Claude session is refused too, while one of a sandboxed Claude session works. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
+
+Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
+
+An existing host session can still be read and deleted, but not started or restarted, and edits that restart it are refused: attaching a project that moves it, or a rename or profile move of one in Structured view. Turning `required` on ends nothing by itself, but a host session that is already running may end the next time something stops it, and can't start again. Besides stopping it yourself, that includes:
+
+- an idle timeout: `acp.auto_stop_idle_secs` in Structured view, an hour by default, or [`session.auto_stop_idle_secs`](configuration.md) in Terminal view, off by default
+- a Terminal view restart that was already under way when the setting turned on
+- a Daemon restart after which the Daemon can't reconnect to its Structured view worker, for example because an AoE update changed how they connect
+
+AoE checks the setting before some stops, such as a Structured view restart you ask for, and refuses them instead, but that is best effort. To keep a host session's work, finish it before you turn `required` on.
+
+A message for a host session in Structured view is accepted only while its worker is running or can be reconnected. Otherwise prompts, queued messages and scheduled messages are refused and not kept. Messages saved earlier stay saved, and scheduled ones can still be cancelled.
+
+CityHall mode only creates host sessions, so it cannot create any while `required` is on.
+
+This covers sessions started through AoE. It does not restrict someone who can edit the config or run an agent directly, and host hooks and host terminals still run on the host.
 
 ## Volume mounts
 
@@ -155,6 +184,8 @@ Use the dev image per session with `aoe add --sandbox-image ghcr.io/agent-of-emp
 
 When a newer version of the image a Sandbox uses is published, the web dashboard shows a **Sandbox image update available** banner at the top (while update checks are on, `[updates] update_check_mode`). **Update now** pulls it on the host with your `container_runtime`, as the daemon user. While it downloads, the banner shows its progress as layers done of layers known, and **Cancel** stops the pull; if the Daemon refuses the Cancel or can't be reached, the banner says it couldn't cancel, with the reason under **Details**. Hiding the banner with × leaves an **Image** chip in the top bar that shows the progress and brings the banner back. The chip also shows the progress while a more urgent banner covers this one. When the pull ends, the banner returns with its outcome: the image updated (new Sessions use it), the update cancelled (Sessions keep the current image, with **Update now** to start again), or the pull failed, with its output under **Details**. When the dashboard can't pull (`allow_image_pull = false`, read-only or CityHall mode), the banner shows the pull command to run instead. The check is cached, so the banner can take up to an hour to appear after a release.
 
+While a sandbox is in use (`enabled_by_default` is on, or a session is sandboxed), the TUI shows the Daemon's offer on its update bar, as the dashboard shows its banner. It pulls under the same rules as the dashboard (`allow_image_pull`, read-only and CityHall mode). Press `u` (`Ctrl+U` with strict hotkeys) and confirm to pull it, and the bar follows the pull's progress. `Ctrl+X` hides a running pull, whose progress stays on the shortcut bar, or clears its outcome; to cancel it, press `Ctrl+E`, then `y` within 3 seconds. A Daemon from an earlier aoe doesn't name its pulls, so the TUI shows its pull but can't cancel it. The TUI and the dashboard see the same offer and the same pull. The TUI shows a dashboard pull of the Daemon's default sandbox image while it runs and a sandbox is in use, and an outcome only for a pull it started or saw running. While the TUI still shows an earlier outcome, a dashboard pull waits until you clear that outcome: any key clears a finished update, and `Ctrl+X` clears a failed or cancelled one. Dismissing the update in either clears it in both, since the Daemon keeps the dismissal: a TUI on a remote Daemon dismisses it on that Daemon, and that Daemon's dashboard shares it. If the Daemon can't save it, the TUI hides it for that session only and says so.
+
 A create can also pull the latest image first, under the same rules: the New Session dialog offers **Pull latest image first** for a Structured view Sandbox with an update available, and the API takes `pull_latest_image` (see [POST /api/sessions](../api.md#post-apisessions)). While the image is already downloading, the dialog offers **Wait for the update** (the Session starts on the new image when the download finishes) or **Start now on the current image** instead.
 
 A session keeps the container it was created with, so pulling a newer image only affects new sessions. To move an existing sandboxed session onto the current local image, open its context menu in the web dashboard and choose **More > Recreate container**, or use **Recreate container** on the structured view's [adapter error screen](../structured-view/troubleshooting.md#an-adapter-is-missing-or-too-old). The container is removed and the session restarts on a new one: anything outside the working directory and the mounted folders is lost, including tools installed inside the container, and a running turn stops. Recreate container is also the recovery when a structured-view launch is refused because the project directory is no longer the one the container was created against (it was replaced, or its device number changed); a workspace identity mismatch itself leaves the container intact. If `extra_volumes` overrides the workspace mount, the launch fails naming the override: correct it first, since recreating with the same configuration fails the same way.
@@ -231,8 +262,11 @@ sessions keep the shared store until they are started again.
 
 A sandbox still running during an upgrade remains pending: transcript capture
 pauses until it is stopped, isolated and launched again. If native configuration
-changes throughout isolation, that session remains pending; `aoe migrate`
-continues with other sessions and retries later. A running sandbox whose mounts
+changes throughout isolation, that session also remains pending.
+`aoe migrate` continues with other sessions, names the sandboxes whose native
+history isolation was deferred, and exits with a nonzero status. Address the reported
+blockers, such as stopping a sandbox container and its structured runner, then
+run `aoe migrate` again. A running sandbox whose mounts
 AoE cannot prove clear of `.aoe-sandbox-recovery` holds back moving any original
 there, and `aoe migrate` names it; launches that retire no original proceed.
 In the Daemon's environment, `AOE_DEFER_SANDBOX_MIGRATION=1` skips the move for

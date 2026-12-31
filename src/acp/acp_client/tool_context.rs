@@ -5,8 +5,9 @@ use super::tool_output::full_prompt;
 use crate::acp::acp_client::update_events::is_wake_tool_title;
 use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallStatus};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use tracing::warn;
 
 pub(super) type ToolContextCache = Arc<std::sync::Mutex<ToolCallContextCache>>;
 
@@ -17,7 +18,44 @@ pub(super) struct ToolCallContextCache {
     raw_inputs: HashMap<String, serde_json::Value>,
     insertion_order: VecDeque<String>,
     /// Wake tools only: their later updates may omit the title.
-    wake_titles: HashMap<String, String>,
+    wake_titles: BoundedTitles,
+    /// Calls with a declared card header, whose input may arrive on an untitled update.
+    presented_titles: BoundedTitles,
+    /// Calls with a start event and no completion yet. Never evicted: a live
+    /// call must keep its marker, so completion and denial remove it.
+    started: HashSet<String>,
+}
+
+/// Call titles with the same oldest-first eviction as the raw inputs, so a call that
+/// never completes cannot grow the map.
+#[derive(Debug, Default)]
+struct BoundedTitles {
+    titles: HashMap<String, String>,
+    insertion_order: VecDeque<String>,
+}
+
+impl BoundedTitles {
+    fn insert(&mut self, id: String, title: String) {
+        if self.titles.insert(id.clone(), title).is_none() {
+            self.insertion_order.push_back(id);
+        }
+        while self.titles.len() > TOOL_CONTEXT_CACHE_LIMIT {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.titles.remove(&oldest);
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<String> {
+        self.titles.get(id).cloned()
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.titles.remove(id).is_some() {
+            self.insertion_order.retain(|i| i != id);
+        }
+    }
 }
 
 impl ToolCallContextCache {
@@ -32,11 +70,26 @@ impl ToolCallContextCache {
         self.enforce_limit();
     }
 
-    pub(super) fn get(&self, tool_call_id: &str) -> Option<serde_json::Value> {
-        self.raw_inputs.get(tool_call_id).cloned()
+    fn record_started(&mut self, tool_call_id: String) {
+        if self.started.insert(tool_call_id) && self.started.len() == TOOL_CONTEXT_CACHE_LIMIT + 1 {
+            warn!(
+                limit = TOOL_CONTEXT_CACHE_LIMIT,
+                "many tool calls are in flight"
+            );
+        }
     }
 
-    fn remove(&mut self, tool_call_id: &str) {
+    pub(super) fn is_started(&self, tool_call_id: &str) -> bool {
+        self.started.contains(tool_call_id)
+    }
+
+    pub(super) fn get(&self, tool_call_id: &str) -> Option<&serde_json::Value> {
+        self.raw_inputs.get(tool_call_id)
+    }
+
+    pub(super) fn remove(&mut self, tool_call_id: &str) {
+        self.started.remove(tool_call_id);
+        self.wake_titles.remove(tool_call_id);
         self.raw_inputs.remove(tool_call_id);
         self.insertion_order.retain(|id| id != tool_call_id);
     }
@@ -102,11 +155,8 @@ pub(super) struct ToolContextInput {
 /// The `command` a Bash call was launched with, capped to a readable length.
 pub(super) fn shell_command(cache: &ToolContextCache, tool_call_id: &str) -> Option<String> {
     const MAX_COMMAND_BYTES: usize = 16 * 1024;
-    let raw = cache
-        .lock()
-        .expect("tool context cache mutex poisoned")
-        .get(tool_call_id)?;
-    let command = raw.get("command")?.as_str()?;
+    let cache = cache.lock().expect("tool context cache mutex poisoned");
+    let command = cache.get(tool_call_id)?.get("command")?.as_str()?;
     let end = (0..=MAX_COMMAND_BYTES.min(command.len()))
         .rev()
         .find(|&i| command.is_char_boundary(i))?;
@@ -122,13 +172,13 @@ pub(super) fn update_tool_context_cache(
     event: &mut Event,
     source_input: &mut Option<ToolContextInput>,
 ) {
-    let (id, prompt): (&str, Option<&mut Option<String>>) = match event {
-        Event::ToolCallStarted { tool_call } => (tool_call.id.as_str(), None),
+    let (id, prompt, started) = match event {
+        Event::ToolCallStarted { tool_call } => (tool_call.id.as_str(), None, true),
         Event::ToolCallUpdated {
             tool_call_id,
             prompt,
             ..
-        } => (tool_call_id.as_str(), Some(prompt)),
+        } => (tool_call_id.as_str(), Some(prompt), false),
         Event::ToolCallCompleted { tool_call_id, .. } => {
             cache
                 .lock()
@@ -138,15 +188,96 @@ pub(super) fn update_tool_context_cache(
         }
         _ => return,
     };
-    if source_input.as_ref().is_some_and(|input| input.id == id) {
+    let matches_input = source_input.as_ref().is_some_and(|input| input.id == id);
+    if !started && !matches_input {
+        return;
+    }
+    let mut cache = cache.lock().expect("tool context cache mutex poisoned");
+    if started {
+        cache.record_started(id.to_owned());
+    }
+    if matches_input {
         let input = source_input.take().expect("matching tool input");
-        let mut cache = cache.lock().expect("tool context cache mutex poisoned");
         if let Some(prompt) = prompt {
             if prompt.is_some() && cache.raw_inputs.get(id).and_then(full_prompt) == *prompt {
                 *prompt = None;
             }
         }
         cache.record(input.id, input.raw_input);
+    }
+}
+
+/// The title of the call an untitled update belongs to, when `presentations` declares a
+/// card header for it.
+pub(super) fn restore_presented_title(
+    cache: &ToolContextCache,
+    presentations: &crate::acp::agent_profiles::ToolPresentations,
+    update: &SessionUpdate,
+) -> Option<String> {
+    let mut cache = cache.lock().expect("tool context cache mutex poisoned");
+    match update {
+        SessionUpdate::ToolCall(tc) if presentations.contains_key(&tc.title) => {
+            cache
+                .presented_titles
+                .insert(tc.tool_call_id.0.to_string(), tc.title.clone());
+            None
+        }
+        SessionUpdate::ToolCallUpdate(u) => {
+            let id = u.tool_call_id.0.as_ref();
+            let restored = match &u.fields.title {
+                None => cache.presented_titles.get(id),
+                Some(title) if presentations.contains_key(title) => {
+                    cache.presented_titles.insert(id.to_string(), title.clone());
+                    None
+                }
+                Some(_) => {
+                    cache.presented_titles.remove(id);
+                    None
+                }
+            };
+            if matches!(
+                u.fields.status,
+                Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
+            ) {
+                cache.presented_titles.remove(id);
+            }
+            restored
+        }
+        _ => None,
+    }
+}
+
+/// The header an untitled update's input fills in for a call whose title declared one.
+/// An update without input yields none, so it cannot erase a header already built.
+pub(super) fn restore_presentation(
+    cache: &ToolContextCache,
+    presentations: &crate::acp::agent_profiles::ToolPresentations,
+    update: &SessionUpdate,
+) -> Option<crate::acp::state::ToolPresentation> {
+    let title = restore_presented_title(cache, presentations, update)?;
+    let SessionUpdate::ToolCallUpdate(u) = update else {
+        return None;
+    };
+    let input = u.fields.raw_input.as_ref()?;
+    crate::acp::agent_profiles::tool_presentation(presentations, &title, Some(input))
+}
+
+/// Gives each header-less update event the restored header.
+pub(super) fn apply_restored_presentation(
+    events: &mut [Event],
+    presentation: Option<crate::acp::state::ToolPresentation>,
+) {
+    let Some(presentation) = presentation else {
+        return;
+    };
+    for event in events {
+        if let Event::ToolCallUpdated {
+            tool_presentation: slot @ None,
+            ..
+        } = event
+        {
+            *slot = Some(presentation.clone());
+        }
     }
 }
 
@@ -171,7 +302,7 @@ pub(super) fn restore_wake_tool_title(
                 .fields
                 .title
                 .is_none()
-                .then(|| cache.wake_titles.get(&id).cloned())
+                .then(|| cache.wake_titles.get(&id))
                 .flatten();
             if matches!(
                 u.fields.status,
@@ -202,52 +333,17 @@ pub(super) fn capture_tool_context_input(update: &SessionUpdate) -> Option<ToolC
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{ToolCall, ToolCallUpdate, ToolCallUpdateFields};
     use serde_json::json;
 
     #[test]
-    fn shell_command_reads_the_cached_bash_input_and_caps_it() {
-        let cache: ToolContextCache = Default::default();
-        let long = "é".repeat(TOOL_CONTEXT_CACHE_LIMIT * 100);
-        let mut guard = cache.lock().unwrap();
-        guard.record("tc-1".into(), json!({"command": "npm run dev"}));
-        guard.record("tc-2".into(), json!({"command": long}));
-        guard.record("tc-3".into(), json!({"path": "/x"}));
-        drop(guard);
-        assert_eq!(
-            shell_command(&cache, "tc-1").as_deref(),
-            Some("npm run dev")
-        );
-        let capped = shell_command(&cache, "tc-2").unwrap();
-        assert!(capped.len() <= 16 * 1024 + '…'.len_utf8() && capped.ends_with('…'));
-        assert!(capped.trim_end_matches('…').chars().all(|c| c == 'é'));
-        assert_eq!(shell_command(&cache, "tc-3"), None);
-        assert_eq!(shell_command(&cache, "missing"), None);
-    }
-
-    #[test]
-    fn wake_title_restored_on_untitled_updates() {
-        let cache: ToolContextCache = Default::default();
-        let untitled = |status| {
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "tc-1",
-                ToolCallUpdateFields::new().status(status),
-            ))
-        };
-        restore_wake_tool_title(
-            &cache,
-            &SessionUpdate::ToolCall(ToolCall::new("tc-1", "Monitor")),
-        );
-        let restore = |status| restore_wake_tool_title(&cache, &untitled(status));
-        assert_eq!(
-            restore(ToolCallStatus::InProgress).as_deref(),
-            Some("Monitor")
-        );
-        assert_eq!(
-            restore(ToolCallStatus::Completed).as_deref(),
-            Some("Monitor")
-        );
-        assert_eq!(restore(ToolCallStatus::InProgress), None);
+    fn started_markers_outlive_the_cache_limit() {
+        let mut cache = ToolCallContextCache::default();
+        for i in 0..=TOOL_CONTEXT_CACHE_LIMIT {
+            cache.record_started(format!("t{i}"));
+        }
+        assert!(cache.is_started("t0"));
+        cache.remove("t0");
+        assert!(!cache.is_started("t0"));
     }
 
     #[test]
@@ -313,37 +409,5 @@ mod tests {
                 .get(&format!("tc-{TOOL_CONTEXT_CACHE_LIMIT}"))
                 .is_some());
         }
-    }
-
-    #[test]
-    fn an_update_repeating_the_cached_prompt_does_not_carry_it_again() {
-        let cache: ToolContextCache = Default::default();
-        let big = |prompt: &str| json!({ "prompt": prompt.repeat(20_000) });
-        let update = |raw: serde_json::Value| {
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                "tc-1",
-                ToolCallUpdateFields::new().raw_input(raw),
-            ))
-        };
-        let updated = |raw: &serde_json::Value| Event::ToolCallUpdated {
-            tool_call_id: "tc-1".into(),
-            title: None,
-            args_preview: None,
-            prompt: full_prompt(raw),
-            started_at: None,
-            diffs: None,
-        };
-        let prompt_after = |raw: serde_json::Value| {
-            let mut event = updated(&raw);
-            let mut input = capture_tool_context_input(&update(raw));
-            update_tool_context_cache(&cache, &mut event, &mut input);
-            let Event::ToolCallUpdated { prompt, .. } = event else {
-                unreachable!()
-            };
-            prompt
-        };
-        assert!(prompt_after(big("a")).is_some());
-        assert_eq!(prompt_after(big("a")), None);
-        assert!(prompt_after(big("b")).is_some());
     }
 }

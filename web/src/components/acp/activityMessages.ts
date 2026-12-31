@@ -5,9 +5,11 @@
 
 import type { ThreadMessageLike } from "@assistant-ui/react";
 
-import { hasTodoArrayArgsText, parseJsonObject } from "../../lib/acpArgs";
+import { hasTodoArrayArgsText, leadingQuestion, parseJsonObject } from "../../lib/acpArgs";
 import { clearHistoryProjection, lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
+import { classifyMcp } from "../../lib/mcpClassify";
+import { pickToolPresentation } from "../../lib/toolPresentation";
 import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile";
 
 /** Synthetic part for a subagent Task with its child tool calls. */
@@ -17,9 +19,13 @@ export const TOOL_GROUP_NAME = "_aoe_tool_group";
 /** Synthetic part for a folded run of todo snapshots. */
 export const TODO_GROUP_NAME = "_aoe_todo_group";
 
-/** Two in a row stay inline; three or more fold. */
+/** The label on a user row whose send got no answer: the Daemon may still run it, and a resend would be a new prompt. */
+export const UNCONFIRMED_SEND = "Not confirmed: it may still run. Check before sending it again.";
+/** On a stored prompt the Daemon handed over without learning what came of it. */
+export const OUTCOME_UNKNOWN = "Outcome unknown: the agent may have acted on it.";
+
+/** Fewer than three items (calls plus thoughts) in a row stay inline; three or more fold, given two calls. */
 const TOOL_GROUP_MIN_RUN = 3;
-const TOOL_GROUP_MAX_RUN = 10;
 
 /** React key for the fold point: the last `/clear` id, "none" before one, "all" when unfolded. */
 export function clearFoldGeneration(rows: readonly ActivityRow[], showClearedTurns: boolean): string {
@@ -34,10 +40,16 @@ function parseDate(iso: string): Date | undefined {
   return Number.isFinite(d.getTime()) ? d : undefined;
 }
 
+/** When a row's message was sent. Imported history has no such time, so it gets an invalid date:
+ *  assistant-ui fills a missing one with the current time. */
+function sentAt(row: ActivityRow): Date | undefined {
+  return row.imported ? new Date(NaN) : parseDate(row.at);
+}
+
 /** Rows rendered as an assistant blockquote callout, by kind. */
 const CALLOUTS: Partial<Record<ActivityRow["kind"], (text: string) => string>> = {
   session_cleared: (text) => `> ⚠️ **Conversation cleared**; ${text.replace(/^Conversation cleared,?\s*/, "")}`,
-  // `session/load` fallback after a restart: the model's window is empty.
+  // Earlier versions recorded resets when a provider rejected a saved session.
   context_reset: (text) => `> ⚠️ **Conversation context reset**; ${text}`,
   compacted: (text) => `> ⚠️ **Conversation compacted**; ${text.replace(/^Conversation compacted[;,]?\s*/, "")}`,
   // The banner is capped and retired by the next prompt, so history lives here.
@@ -55,6 +67,7 @@ export function activityToThreadMessages(
   showClearedTurns = false,
   todosEnabled = true,
   profile: AgentProfile = DEFAULT_AGENT_PROFILE,
+  splitUnpromptedTurns = false,
 ): ThreadMessageLike[] {
   // Turns before the last /clear are forgotten by the model, so they fold by default.
   const projected = clearHistoryProjection(rows);
@@ -65,6 +78,7 @@ export function activityToThreadMessages(
   const messages: (ThreadMessageLike | AssistantBuilder)[] = [];
   let currentAssistant: AssistantBuilder | null = null;
   const builderByToolId = new Map<string, AssistantBuilder>();
+  let unpromptedTurn: number | undefined;
   const flushAssistant = () => {
     if (!currentAssistant) return;
     messages.push(currentAssistant);
@@ -76,7 +90,7 @@ export function activityToThreadMessages(
     extra: Partial<ThreadMessageLike> = {},
   ) => {
     flushAssistant();
-    messages.push({ id: row.id, role: "user", content, ...extra, createdAt: parseDate(row.at) });
+    messages.push({ id: row.id, role: "user", content, ...extra, createdAt: sentAt(row) });
   };
   const withCustom = (key: string, value: unknown) => ({ metadata: value ? { custom: { [key]: value } } : undefined });
 
@@ -88,7 +102,7 @@ export function activityToThreadMessages(
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: callout(row.text) }],
-        createdAt: parseDate(row.at),
+        createdAt: sentAt(row),
       });
       continue;
     }
@@ -101,7 +115,7 @@ export function activityToThreadMessages(
         id: `assistant-${row.id}`,
         role: "assistant",
         content: [{ type: "text", text: row.text }],
-        createdAt: parseDate(row.at),
+        createdAt: sentAt(row),
         ...withCustom("compactionSummary", true),
       });
       continue;
@@ -112,7 +126,7 @@ export function activityToThreadMessages(
       const parts = [
         ...(row.attachments ?? []).map((att) =>
           att.kind === "image"
-            ? { type: "image" as const, image: att.url }
+            ? { type: "image" as const, image: att.url, filename: att.name }
             : {
                 type: "file" as const,
                 data: att.url,
@@ -123,10 +137,34 @@ export function activityToThreadMessages(
         ),
         ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
       ];
+      // An image part holds no size, so sizes ride here by URL; one URL means the same bytes, so the same size.
+      const attachmentSizes = row.attachments?.length
+        ? Object.fromEntries(row.attachments.map((att) => [att.url, att.size]))
+        : undefined;
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession
-            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
+          row.originPlugin ||
+          row.originSession ||
+          row.notSent ||
+          row.neverSent ||
+          row.unconfirmed ||
+          row.outcomeUnknown ||
+          attachmentSizes
+            ? {
+                custom: {
+                  originPlugin: row.originPlugin,
+                  originSession: row.originSession,
+                  notSent: row.notSent,
+                  neverSent: row.neverSent,
+                  unconfirmed: row.unconfirmed,
+                  outcomeUnknown: row.outcomeUnknown,
+                  attachmentsNotKept: row.attachmentsNotKept,
+                  sendFailure: row.sendFailure,
+                  promptSeq: row.promptSeq,
+                  browserLabel: row.browserLabel,
+                  attachmentSizes,
+                },
+              }
             : undefined,
       });
       continue;
@@ -141,12 +179,17 @@ export function activityToThreadMessages(
       continue;
     }
 
+    // With message times on, a Turn no prompt opened starts its own message, so it gets its own time.
+    if (splitUnpromptedTurns && row.unpromptedTurn !== undefined && row.unpromptedTurn !== unpromptedTurn) {
+      unpromptedTurn = row.unpromptedTurn;
+      flushAssistant();
+    }
     if (row.kind === "tool_start" && row.tool) {
       const parentId = row.tool.parent_tool_call_id;
       const parentBuilder = parentId ? builderByToolId.get(parentId) : undefined;
       // A sub-agent call whose card is outside these rows is never a row of its own.
       if (parentId && !parentBuilder) continue;
-      const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row.id, row.at));
+      const builder = parentBuilder ?? (currentAssistant ??= new AssistantBuilder(row));
       builder.appendToolCall(row.tool, !!parentBuilder, row.output);
       builderByToolId.set(row.tool.id, builder);
     } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
@@ -162,12 +205,13 @@ export function activityToThreadMessages(
         row.at,
         row.asyncSubagent ?? false,
         row.output,
+        row.outputRedacted,
       );
     } else if (row.kind === "thinking") {
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendReasoning(row.text, row.messageStart);
+      (currentAssistant ??= new AssistantBuilder(row)).appendReasoning(row.text, row.messageStart);
     } else {
       // Message and unknown kinds render as text.
-      (currentAssistant ??= new AssistantBuilder(row.id, row.at)).appendText(row.text, row.messageStart);
+      (currentAssistant ??= new AssistantBuilder(row)).appendText(row.text, row.messageStart);
     }
   }
   flushAssistant();
@@ -187,6 +231,7 @@ type ToolResult = {
   endedAt?: string;
   stopped?: boolean;
   async?: boolean;
+  outputRedacted?: boolean;
   /** Image, audio, link and resource blocks, which `content` does not carry. */
   output?: ToolOutputBlock[];
 };
@@ -214,9 +259,9 @@ class AssistantBuilder {
   /** A new agent message opened, possibly on an empty row, so the next text starts a paragraph. */
   private paragraphBreak = false;
 
-  constructor(id: string, createdAtIso: string) {
-    this.id = `assistant-${id}`;
-    this.createdAt = parseDate(createdAtIso);
+  constructor(row: ActivityRow) {
+    this.id = `assistant-${row.id}`;
+    this.createdAt = sentAt(row);
   }
 
   appendText(text: string, messageStart = false) {
@@ -238,13 +283,20 @@ class AssistantBuilder {
 
   /** assistant-ui parts carry no timestamps or titles, so they travel as namespaced args. */
   appendToolCall(tool: ToolCall, isChild = false, output?: ToolOutputBlock[]) {
-    const argsObj = parseJsonObject(tool.args_preview) ?? {};
+    const parsed = parseJsonObject(tool.args_preview, true);
+    const argsObj = parsed ?? {};
+    // Model-supplied `_aoe_*` keys must not pass as server bookkeeping.
+    for (const key of Object.keys(argsObj)) if (key.startsWith("_aoe_")) delete argsObj[key];
+    // A cut preview is dropped here, so its leading question, which titles a question call, travels on.
+    const question = parsed ? null : leadingQuestion(tool.args_preview);
+    if (question) argsObj._aoe_question = question;
     if (tool.name) argsObj._aoe_title = tool.name;
     if (tool.started_at) argsObj._aoe_started_at = tool.started_at;
     if (tool.parent_tool_call_id) argsObj._aoe_parent_tool_call_id = tool.parent_tool_call_id;
     // The wire name survives later retitles, so subagent launches stay recognisable.
     if (tool.raw_name) argsObj._aoe_raw_tool_name = tool.raw_name;
     if (tool.memory_recall) argsObj._aoe_memory_recall = tool.memory_recall;
+    if (tool.tool_presentation) argsObj._aoe_tool_presentation = tool.tool_presentation;
     // `args_preview` is cut at ingest, so an oversized Task prompt only survives here.
     if (tool.prompt) argsObj._aoe_prompt = tool.prompt;
     if (tool.diffs?.length) argsObj._aoe_diffs = tool.diffs;
@@ -267,6 +319,7 @@ class AssistantBuilder {
     endedAt: string,
     async: boolean,
     output?: ToolOutputBlock[],
+    outputRedacted?: boolean,
   ) {
     const part = [...this.parts, ...this.children].find(
       (p): p is ToolPart => p.type === "tool-call" && p.toolCallId === toolCallId,
@@ -279,6 +332,7 @@ class AssistantBuilder {
       endedAt,
       stopped: stopped || undefined,
       async: async || undefined,
+      outputRedacted: outputRedacted || undefined,
       ...(media?.length ? { output: media } : {}),
     };
     part.isError = isError || undefined;
@@ -286,7 +340,12 @@ class AssistantBuilder {
 
   /** `tail` marks the thread's last message while the agent is busy, whose trailing run may still grow. */
   build(todosEnabled: boolean, profile: AgentProfile = DEFAULT_AGENT_PROFILE, tail = false): ThreadMessageLike {
-    const grouped = collapseToolRuns(collapseSubagents(this.parts, this.children, profile), todosEnabled, tail);
+    const grouped = collapseToolRuns(
+      collapseSubagents(this.parts, this.children, profile),
+      todosEnabled,
+      profile,
+      tail,
+    );
     return {
       id: this.id,
       role: "assistant",
@@ -301,8 +360,13 @@ function argString(argsText: string, key: string): string | null {
   return typeof v === "string" && v !== "" ? v : null;
 }
 
-function isTodoWriteArgsText(argsText: string, todosEnabled: boolean): boolean {
-  if (!todosEnabled) return false;
+function isTodoWriteArgsText(argsText: string, todosEnabled: boolean, kind: string, profile: AgentProfile): boolean {
+  const name = parseJsonObject(argsText)?._aoe_title;
+  const mcpCall = { id: "", name: typeof name === "string" ? name : "", kind, args_preview: argsText, started_at: "" };
+  if (classifyMcp(mcpCall, profile).isMcp) return false;
+  const role = pickToolPresentation(null, argsText)?.role;
+  if (role === "todo_list" && kind === "other") return hasTodoArrayArgsText(argsText);
+  if (role || !todosEnabled) return false;
   const title = parseJsonObject(argsText)?._aoe_title;
   return (typeof title === "string" && title.startsWith("Update TODOs")) || hasTodoArrayArgsText(argsText);
 }
@@ -358,47 +422,87 @@ function collapseSubagents(parts: DraftPart[], routedChildren: ToolPart[], profi
   return out;
 }
 
-/** Fold runs of 3+ consecutive tool calls between text into groups, splitting
- *  generic runs into chunks of at most TOOL_GROUP_MAX_RUN. Group ids anchor on
- *  each chunk's first child so a growing run keeps its cards and expand state.
- *  With `tail`, the trailing run stays flat until later content or the end of
- *  the turn closes it, so cards the reader has open do not fold away mid-run. */
-function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean, tail: boolean): DraftPart[] {
+/** Thinking inside a group, placed before the child at index `before`; `before` equal to the child count means after the last one. */
+export interface GroupReasoning {
+  before: number;
+  text: string;
+}
+
+/** Fold every stretch of consecutive tool calls and thinking between text into
+ *  one group, however long. The generic group carries the thinking as
+ *  `reasoning`, so it renders where it happened, before, between or after the
+ *  calls. Group ids anchor on the first call so a growing stretch keeps its
+ *  cards and expand state. With `tail`, the trailing stretch stays flat until
+ *  later content or the end of the turn closes it, so cards the reader has
+ *  open do not fold away mid-turn. A todo update or sub-agent card stays inline
+ *  and splits the stretch; each side folds on its own. */
+function collapseToolRuns(
+  parts: DraftPart[],
+  todosEnabled: boolean,
+  profile: AgentProfile,
+  tail: boolean,
+): DraftPart[] {
   const out: DraftPart[] = [];
-  let run: ToolPart[] = [];
-  const group = (toolName: string, prefix: string, children: ToolPart[]) =>
+  let run: DraftPart[] = [];
+  const group = (toolName: string, prefix: string, children: ToolPart[], reasoning?: GroupReasoning[]) =>
     out.push({
       type: "tool-call",
       toolCallId: `${prefix}-${children[0]!.toolCallId}`,
       toolName,
-      argsText: JSON.stringify({ children: children.map(childPayload) }),
+      argsText: JSON.stringify({ children: children.map(childPayload), ...(reasoning?.length ? { reasoning } : {}) }),
     });
   const flushRun = (closed: boolean) => {
+    const tools = run.filter((p): p is ToolPart => p.type === "tool-call");
+    const isTodo = (p: ToolPart) => isTodoWriteArgsText(p.argsText, todosEnabled, p.toolName, profile);
     if (!closed) {
       out.push(...run);
-      run = [];
-      return;
-    }
-    const isTodo = (p: ToolPart) => isTodoWriteArgsText(p.argsText, todosEnabled);
-    if (run.length >= TOOL_GROUP_MIN_RUN && run.every(isTodo)) {
-      group(TODO_GROUP_NAME, "todogroup", run);
-    } else if (
-      run.length >= TOOL_GROUP_MIN_RUN &&
-      // A todo update among real work, or a subagent card, stays inline.
-      !run.some((p) => isTodo(p) || p.toolName === SUBAGENT_TASK_NAME)
-    ) {
-      for (let i = 0; i < run.length; i += TOOL_GROUP_MAX_RUN) {
-        const chunk = run.slice(i, i + TOOL_GROUP_MAX_RUN);
-        if (chunk.length >= TOOL_GROUP_MIN_RUN) group(TOOL_GROUP_NAME, "group", chunk);
-        else out.push(...chunk);
+    } else if (tools.length >= TOOL_GROUP_MIN_RUN && tools.every(isTodo)) {
+      let todos: ToolPart[] = [];
+      const flushTodos = () => {
+        if (todos.length >= TOOL_GROUP_MIN_RUN) group(TODO_GROUP_NAME, "todogroup", todos);
+        else out.push(...todos);
+        todos = [];
+      };
+      for (const p of run) {
+        if (p.type === "tool-call") {
+          todos.push(p);
+        } else {
+          flushTodos();
+          out.push(p);
+        }
       }
+      flushTodos();
     } else {
-      out.push(...run);
+      let segment: DraftPart[] = [];
+      const foldSegment = () => {
+        const calls = segment.filter((p): p is ToolPart => p.type === "tool-call");
+        if (calls.length >= 2 && segment.length >= TOOL_GROUP_MIN_RUN) {
+          const reasoning: GroupReasoning[] = [];
+          let before = 0;
+          for (const p of segment) {
+            if (p.type === "tool-call") before++;
+            else if (p.type === "reasoning") reasoning.push({ before, text: p.text });
+          }
+          group(TOOL_GROUP_NAME, "group", calls, reasoning);
+        } else {
+          out.push(...segment);
+        }
+        segment = [];
+      };
+      for (const p of run) {
+        if (p.type === "tool-call" && (p.toolName === SUBAGENT_TASK_NAME || isTodo(p))) {
+          foldSegment();
+          out.push(p);
+        } else {
+          segment.push(p);
+        }
+      }
+      foldSegment();
     }
     run = [];
   };
   for (const part of parts) {
-    if (part.type === "tool-call") {
+    if (part.type === "tool-call" || part.type === "reasoning") {
       run.push(part);
     } else {
       flushRun(true);

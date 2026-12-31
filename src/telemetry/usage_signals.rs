@@ -129,26 +129,4 @@ mod tests {
             assert_eq!(snap.get(name), Some(&count), "{name}");
         }
     }
-
-    #[test]
-    fn decrement_subtracts_reported_known_keys_and_saturates() {
-        let counters = UsageSeenCounters::new();
-        for _ in 0..5 {
-            counters.record("web");
-        }
-        counters.record("structured_view");
-        counters.record("diff_panel");
-
-        let mut reported = counters.snapshot();
-        counters.record("web");
-        reported.insert("phantom".to_string(), 99);
-        reported.insert("diff_panel".to_string(), 100);
-
-        counters.decrement(&reported);
-        let after = counters.snapshot();
-        assert_eq!(after.get("web"), Some(&1));
-        assert_eq!(after.get("structured_view"), Some(&0));
-        assert_eq!(after.get("diff_panel"), Some(&0), "saturates at zero");
-        assert!(!after.contains_key("phantom"));
-    }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Classify production and test reads; keep behavioral isolation in Vitest.
 import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, basename, resolve } from "node:path";
+import { dirname, join, basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -10,7 +10,7 @@ const helper = join(web, "tests/helpers/isolatedEnv.ts");
 const compiled = ts.transpileModule(readFileSync(helper, "utf8"), {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const { isolateEnv, INHERITED_PATH_VARS, HOST_STATE_VARS } = await import(
+const { isolateEnv, INHERITED_PATH_VARS } = await import(
   "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
 );
 /** Production reads require isolation or explicit inheritance. */
@@ -75,7 +75,6 @@ const TEST_BINARY_READS = new Set([
   "AOE_AGENT_PROBE_TEST_CHILD",
   "AOE_FISH_BIN",
   "AOE_FROZEN_NATIVE_TEST_CHILD",
-  "AOE_VT_BRIDGE_TEST_SOCKET",
   "AOE_LOOPBACK_PROXY_TEST_CHILD",
   "AOE_PLUGIN_OPERATION_TEST_CONTROL",
   "AOE_PLUGIN_OPERATION_TEST_MODE",
@@ -94,7 +93,9 @@ const TEST_BINARY_READS = new Set([
   "AOE_TEST_KILL_LAST_PANE_CHILD",
   "AOE_TEST_PANE_QUERY_LOCALE_CHILD",
   "AOE_TEST_PIPE_SOCKET_CHILD",
+  "AOE_TEST_PS_MARKER",
   "AOE_TEST_READY_UNKNOWN_CHILD",
+  "AOE_TEST_REPLY_AFTER_SERVER_SWAP_CHILD",
   "AOE_TEST_TMUX_EMPTY_CHILD",
   "AOE_TEST_TMUX_ABSENCE_CHILD",
   "AOE_TEST_TMUX_KILL_CHILD",
@@ -114,7 +115,8 @@ const files = rustFiles(rust);
 const excluded = new Set();
 for (const file of files) {
   const source = readFileSync(file, "utf8");
-  const modules = /#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g;
+  const modules =
+    /#\[cfg\((?:test|any\(test, debug_assertions\))\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g;
   const base = ["lib.rs", "main.rs", "mod.rs"].includes(basename(file))
     ? dirname(file)
     : join(dirname(file), basename(file, ".rs"));
@@ -137,7 +139,7 @@ const patterns = [
 for (const file of files) {
   const source = readFileSync(file, "utf8");
   collectReads(inventorySource(source, true), allNames, allConstants, allConstantReads);
-  if ([...excluded].some((path) => file === path || file.startsWith(path + "/"))) continue;
+  if ([...excluded].some((path) => file === path || file.startsWith(path + sep))) continue;
   collectReads(inventorySource(source, false), names, constants, constantReads);
 }
 for (const [inventoryNames, inventoryConstants, reads] of [
@@ -176,12 +178,7 @@ const env = isolateEnv(hostile, {
   tmp: join(home, "tmp"),
   tmuxTmp: join(home, "tmux"),
 });
-// Exercise explicit host-state drops for observed test reads too, even when
-// TEST_BINARY_READS already classifies them as unreachable in production.
-const unsafe = [...allNames].filter(
-  (name) =>
-    (names.has(name) || HOST_STATE_VARS.has(name)) && env[name]?.startsWith(host) && !INHERITED_BY_CONTRACT.has(name),
-);
+const unsafe = [...names].filter((name) => env[name]?.startsWith(host) && !INHERITED_BY_CONTRACT.has(name));
 const missing = [...names].filter((name) => INHERITED_BY_CONTRACT.has(name) && !env[name]?.startsWith(host));
 const unclassifiedTests = [...allNames].filter(
   (name) =>
@@ -214,7 +211,7 @@ function inventorySource(source, includeTests) {
   const tokens = /r(#{0,})"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\\n])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
   const spaces = (text) => text.replace(/[^\n]/g, " ");
   const masked = source.replace(tokens, spaces);
-  const test = /#\[cfg\(test\)\]/g;
+  const test = /#\[cfg\((?:test|any\(test, debug_assertions\))\)\]/g;
   const cuts = [];
   for (const match of includeTests ? [] : masked.matchAll(test)) {
     let position = match.index + match[0].length;

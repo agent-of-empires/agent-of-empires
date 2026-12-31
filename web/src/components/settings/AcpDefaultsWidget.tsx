@@ -142,13 +142,13 @@ function AgentDefaultsCard({
         <span className="flex items-baseline gap-1.5">
           {agent.lifecycle?.state === "deprecated" && (
             <span
-              className="font-mono text-[11px] text-status-warning"
+              className="font-mono text-[11px] md:text-meta text-status-warning-text"
               data-testid={`acp-defaults-deprecated-${agent.name}`}
             >
               deprecated
             </span>
           )}
-          {!agent.installed && <span className="font-mono text-[11px] text-text-dim">not installed</span>}
+          {!agent.installed && <span className="text-meta text-text-secondary">not installed</span>}
         </span>
       </div>
       <PanelMessage>{freshness(entry)}</PanelMessage>
@@ -158,7 +158,7 @@ function AgentDefaultsCard({
         descriptor={modelDesc}
         value={defaults.model}
         onChange={(v) => set({ model: v || undefined })}
-        defaultLabel="Adapter default"
+        defaultLabel="Connector default"
         placeholder="e.g. openai/gpt-5.5"
       />
       <OptionField
@@ -166,7 +166,7 @@ function AgentDefaultsCard({
         descriptor={modeDesc}
         value={defaults.mode}
         onChange={(v) => set({ mode: v || undefined })}
-        defaultLabel="Adapter default"
+        defaultLabel="Connector default"
         placeholder="e.g. plan"
       />
       <OptionField
@@ -174,7 +174,7 @@ function AgentDefaultsCard({
         descriptor={effortDesc}
         value={defaults.effort}
         onChange={(v) => set({ effort: v || undefined })}
-        defaultLabel="Adapter default"
+        defaultLabel="Connector default"
         placeholder="e.g. high"
       />
 
@@ -187,7 +187,7 @@ function AgentDefaultsCard({
         </div>
         {perModel.map(([model, effort]) => (
           <div key={model} className="flex items-center gap-2" data-testid={`per-model-row-${model}`}>
-            <span className="flex-1 truncate font-mono text-[12px] text-text-secondary" title={model}>
+            <span className="flex-1 truncate font-mono text-[12px] md:text-meta text-text-secondary" title={model}>
               {model}
             </span>
             {effortChoices.length > 0 ? (
@@ -197,7 +197,7 @@ function AgentDefaultsCard({
                 onChange={(e) => setPerModel(model, e.target.value)}
                 className={ROW_INPUT}
               >
-                {selectOptions(effortDesc, effort, "Adapter default").map((o) => (
+                {selectOptions(effortDesc, effort, "Connector default").map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.label}
                   </option>
@@ -285,7 +285,7 @@ export function AcpDefaultsWidget({ value, save, row }: CustomWidgetProps) {
   return (
     <div {...rowGroupProps(row)} className="space-y-3">
       {acpAgents.length === 0 ? (
-        <PanelMessage>No ACP-capable agents detected.</PanelMessage>
+        <PanelMessage>No Agents with Structured view found.</PanelMessage>
       ) : (
         acpAgents.map((agent) => (
           <AgentDefaultsCard
@@ -309,7 +309,7 @@ export function AcpDefaultsWidget({ value, save, row }: CustomWidgetProps) {
           }
         }}
       >
-        <summary className="min-h-7 max-md:min-h-11 flex items-center cursor-pointer text-[13px] text-text-dim hover:text-text-primary">
+        <summary className="min-h-7 max-md:min-h-11 flex items-center cursor-pointer text-[13px] md:text-body text-text-secondary hover:text-text-primary">
           Advanced: edit raw JSON
         </summary>
         <div className="mt-2 space-y-1">

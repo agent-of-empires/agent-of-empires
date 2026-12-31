@@ -104,9 +104,12 @@ it("the committed Composer Stop cancels its current turn before SDK passive publ
               canSubmit={ctx.canSendQueuedNow}
               turnActive={ctx.state.turnActive}
               enqueuePrompt={ctx.sendPrompt}
+              queueClearState={ctx.queueClearState}
+              resumeAfterClear={ctx.resumeAfterClear}
               promptCapabilities={ctx.state.promptCapabilities}
               pendingAttachments={ctx.pendingAttachments}
               setPendingAttachments={ctx.setPendingAttachments}
+              clearSentAttachments={ctx.clearSentAttachments}
               operationRetryActive={ctx.operationRetryActive}
               compositionControlRef={ctx.compositionControlRef}
               attachmentReadGenerationRef={ctx.attachmentReadGenerationRef}
@@ -187,9 +190,12 @@ it("the committed Composer stops only its exact pending host message without Nat
             canSubmit={ctx.canSendQueuedNow}
             turnActive={ctx.state.turnActive}
             enqueuePrompt={ctx.sendPrompt}
+            queueClearState={ctx.queueClearState}
+            resumeAfterClear={ctx.resumeAfterClear}
             promptCapabilities={ctx.state.promptCapabilities}
             pendingAttachments={ctx.pendingAttachments}
             setPendingAttachments={ctx.setPendingAttachments}
+            clearSentAttachments={ctx.clearSentAttachments}
             operationRetryActive={ctx.operationRetryActive}
             compositionControlRef={ctx.compositionControlRef}
             attachmentReadGenerationRef={ctx.attachmentReadGenerationRef}

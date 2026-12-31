@@ -3,9 +3,10 @@
 
 A failure in the build step means main no longer builds under Nix, and alerts
 at once. A failure anywhere else (installing Nix, configuring or pushing to
-Cachix) is usually a runner or Cachix blip, so it only alerts when the previous
-completed run on main also failed; a missing secret fails every run and is
-still reported on the second one. A run this cannot classify alerts, so a
+Cachix), or a runner lost in the middle of the build, is usually a runner or
+Cachix blip, so it only alerts when the previous completed run on main also
+failed; a missing secret fails every run and is still reported on the second
+one. A run this cannot classify alerts, so a
 renamed build step cannot silence real breakage.
 
 Reads the `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs` payload on
@@ -27,6 +28,9 @@ FAILED = {"failure", "timed_out"}
 # A user cancel cancels the whole job, so a cancelled build step in a failed
 # job means the build was cut off, e.g. by the job timeout.
 BUILD_FAILED = FAILED | {"cancelled"}
+# RunsOn's last step. It fails when AWS takes the Spot instance away, which also
+# fails whichever step was running.
+RUNNER_STEP = "Complete runner"
 
 
 class ClassificationError(Exception):
@@ -46,7 +50,9 @@ def classify(payload, build_step):
     for job in failed:
         steps = job.get("steps") if isinstance(job.get("steps"), list) else []
         build = [s for s in steps if isinstance(s, dict) and s.get("name") == build_step]
-        if not build:
+        if any(isinstance(s, dict) and s.get("name") == RUNNER_STEP and s.get("conclusion") in FAILED for s in steps):
+            kinds.add("infra")
+        elif not build:
             kinds.add("unknown")
         elif build[0].get("conclusion") in BUILD_FAILED:
             kinds.add("build")
@@ -76,6 +82,9 @@ def self_test():
     push_failed = job("failure", (step, "success"), ("Push to Cachix", "failure"))
     timed_out = job("failure", (step, "cancelled"))
     renamed = job("failure", ("Build aoe", "failure"))
+    # Observed on 2026-12-17: AWS took the Spot instance away during the build.
+    runner_lost = job("failure", (step, "failure"), (RUNNER_STEP, "failure"))
+    build_failed_on_runs_on = job("failure", (step, "failure"), (RUNNER_STEP, "success"))
     # The notify job itself is still running when it lists the run's jobs.
     running = {"conclusion": None, "steps": []}
 
@@ -85,6 +94,9 @@ def self_test():
         ([timed_out], "build"),
         ([ok, install_failed, running], "infra"),
         ([push_failed], "infra"),
+        ([runner_lost], "infra"),
+        ([runner_lost, build_failed], "build"),
+        ([build_failed_on_runs_on], "build"),
         ([renamed], "unknown"),
         ([install_failed, renamed], "unknown"),
         ([{"conclusion": "failure"}], "unknown"),

@@ -38,6 +38,7 @@ pub(super) fn is_transcript_event(event: &Event) -> bool {
             // A replayed arm would read as a live watch or wakeup after every
             // respawn, a wakeup dated from the replay.
             | Event::MonitorArmed { .. }
+            | Event::MonitorTaskStarted { .. }
             | Event::WakeupScheduled { .. }
             // A replayed completion would re-run its side effects on every
             // reattach (a duplicate divider and summary, a re-based web

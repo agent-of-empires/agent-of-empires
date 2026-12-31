@@ -1,4 +1,4 @@
-//! Registered `Instance.launch_resolved_executable`, retired by v066.
+//! Registered `Instance.launch_resolved_executable`, retired by v064.
 
 use anyhow::Result;
 

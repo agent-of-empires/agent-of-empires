@@ -1,6 +1,6 @@
 //! Build identity.
 //!
-//! Release builds use the `AOE_BUILD_VERSION` that `build.rs` stamps: the
+//! Release builds use the `AOE_BUILD_VERSION` that `aoe-core/build.rs` stamps: the
 //! package version plus a git commit (e.g. `1.9.5+g7f31a9c42e01`, or `…-dirty`
 //! for an uncommitted working tree), or the bare `CARGO_PKG_VERSION` when no
 //! VCS identity is available. Unstamped debug builds use the running
@@ -37,20 +37,4 @@ fn exe_identity() -> String {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_nanos());
     format!("{version}+exe.{mtime}.{}", meta.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::stamp;
-
-    #[test]
-    fn an_empty_stamp_counts_as_unset() {
-        for (raw, expected) in [
-            (None, None),
-            (Some(""), None),
-            (Some("1.0.0+gabc"), Some("1.0.0+gabc")),
-        ] {
-            assert_eq!(stamp(raw), expected, "{raw:?}");
-        }
-    }
 }

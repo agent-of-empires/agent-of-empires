@@ -3,10 +3,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use serial_test::parallel;
 
-use crate::harness::{session_by_title, TuiTestHarness};
+use crate::harness::{session_by_title, wait_until, TuiTestHarness};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -36,77 +37,112 @@ fn init_repo(path: &Path) {
     git(path, &["commit", "-qm", "init"]);
 }
 
-/// The conversion, end to end: an in-place session becomes a multi-repo
-/// workspace with both repos side by side, its working directory moves into that
-/// workspace, and the user's own checkout is left exactly where it was.
 #[test]
 #[parallel]
-fn add_project_converts_the_session_into_a_workspace() {
-    let h = TuiTestHarness::new("add_project_happy");
+fn add_project_keeps_local_dirty_checkout_diagnostics_multiline() {
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_dirty_diagnostic");
+    h.use_codex_agent();
     let backend = h.home_path().join("backend");
     let frontend = h.home_path().join("frontend");
     init_repo(&backend);
     init_repo(&frontend);
-
     h.run_cli_ok(&[
         "add",
         backend.to_str().unwrap(),
         "--cmd",
-        "fake-agent",
+        "codex",
         "-t",
-        "Attach",
+        "Dirty",
     ]);
-    h.run_cli_ok(&[
+    std::fs::write(backend.join("README.md"), "work in progress").unwrap();
+    std::fs::write(backend.join("plan\x07.txt"), "untracked").unwrap();
+
+    let stderr = h.run_cli_err(&[
         "session",
         "add-project",
-        "Attach",
+        "Dirty",
         frontend.to_str().unwrap(),
     ]);
-
-    let sessions = h.read_sessions();
-    let session = session_by_title(&sessions, "Attach");
-    let workspace = &session["workspace_info"];
-    let repos = workspace["repos"]
-        .as_array()
-        .expect("workspace_info.repos recorded");
-    let names: Vec<&str> = repos.iter().filter_map(|r| r["name"].as_str()).collect();
-    assert_eq!(
-        names,
-        vec!["backend", "frontend"],
-        "the session's own repo comes first, then the attached one"
-    );
-
-    // Both worktrees really exist, side by side under the workspace directory.
-    let workspace_dir = workspace["workspace_dir"].as_str().expect("workspace_dir");
-    for repo in repos {
-        let worktree = repo["worktree_path"].as_str().expect("worktree_path");
-        assert!(
-            Path::new(worktree).join(".git").exists(),
-            "worktree should exist on disk at {worktree}"
-        );
-        assert!(
-            worktree.starts_with(workspace_dir),
-            "{worktree} should sit under the workspace {workspace_dir}"
-        );
-        assert_eq!(
-            repo["managed_by_aoe"].as_bool(),
-            Some(true),
-            "aoe created both worktrees and may remove them"
-        );
-    }
-
-    // The session now works in the workspace, not the original checkout
-    // (canonicalized: the temp home is under macOS's `/var` symlink).
-    let recorded = Path::new(session["project_path"].as_str().unwrap())
-        .canonicalize()
-        .expect("recorded project_path exists");
-    assert_eq!(recorded, Path::new(workspace_dir).canonicalize().unwrap());
-
-    // The conversion creates a fresh worktree of the session's own repo rather
-    // than adopting the checkout, so the user's directory is still theirs.
     assert!(
-        backend.join(".git").is_dir(),
-        "the user's own checkout must not be moved or removed"
+        stderr.contains("leave them behind.\n\nCommit or stash them first, then attach.\n\n"),
+        "{stderr}"
+    );
+    for line in ["  modified README.md", "  untracked plan.txt"] {
+        assert!(stderr.lines().any(|actual| actual == line), "{stderr}");
+    }
+    assert!(!stderr.contains('\x07'));
+}
+
+#[test]
+#[parallel]
+fn failed_worktree_checkout_releases_branch_and_restores_agent() {
+    crate::harness::require_tmux!();
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_checkout_failure");
+    h.use_codex_agent();
+    let backend = h.home_path().join("backend");
+    let frontend = h.home_path().join("frontend");
+    init_repo(&backend);
+    init_repo(&frontend);
+    std::fs::write(frontend.join(".gitattributes"), "*.md filter=broken\n").unwrap();
+    git(&frontend, &["add", ".gitattributes"]);
+    git(&frontend, &["commit", "-qm", "require checkout filter"]);
+    git(&frontend, &["config", "filter.broken.smudge", "false"]);
+    git(&frontend, &["config", "filter.broken.required", "true"]);
+
+    h.run_cli_ok(&["hooks", "approve"]);
+    let id = h.add_session(&[
+        backend.to_str().unwrap(),
+        "-t",
+        "Live",
+        "-w",
+        "feat/recovery",
+        "-b",
+        "--no-workspace",
+        "--cmd-override",
+        "sleep 600",
+    ]);
+    h.run_cli_ok(&["session", "start", &id]);
+    let tmux = agent_of_empires::tmux::Session::generate_name(&id, "Live");
+    assert!(h.tmux_has_session(&tmux));
+    wait_until(Duration::from_secs(8), Duration::from_millis(100), || {
+        let row: serde_json::Value =
+            serde_json::from_str(&h.run_cli_ok(&["session", "show", "--json", &id])).unwrap();
+        let status = row["status"].as_str().unwrap();
+        matches!(status, "idle" | "unknown")
+            .then_some(())
+            .ok_or_else(|| format!("agent status is {status}"))
+    });
+    let before = h.read_sessions();
+    let old = session_by_title(&before, "Live")["project_path"]
+        .as_str()
+        .unwrap();
+    std::fs::write(Path::new(old).join("uncommitted"), "keep").unwrap();
+    let stderr = h.run_cli_err(&["session", "add-project", &id, frontend.to_str().unwrap()]);
+    let branch_left = agent_of_empires::git::GitWorktree::new(frontend.clone())
+        .unwrap()
+        .branch_exists("feat/recovery")
+        .unwrap();
+    let pane_restored = h.tmux_has_session(&tmux);
+    assert!(
+        !branch_left && pane_restored,
+        "branch left: {branch_left}; agent restored: {pane_restored}; {stderr}"
+    );
+    assert!(stderr.contains("smudge filter broken failed"), "{stderr}");
+    let after = h.read_sessions();
+    let session = session_by_title(&after, "Live");
+    assert_eq!(session["project_path"], old);
+    assert!(session["workspace_info"].is_null());
+    assert_eq!(
+        std::fs::read_to_string(Path::new(old).join("uncommitted")).unwrap(),
+        "keep"
     );
 }
 
@@ -120,7 +156,7 @@ fn add_project_converts_the_session_into_a_workspace() {
 #[parallel]
 fn add_project_gates_an_existing_branch_behind_the_opt_in() {
     let mut h = TuiTestHarness::new("add_project_branch");
-    h.use_claude_agent();
+    h.use_codex_agent();
     let backend = h.home_path().join("backend");
     let frontend = h.home_path().join("frontend");
     init_repo(&backend);
@@ -132,7 +168,7 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         "add",
         backend.to_str().unwrap(),
         "--cmd",
-        "claude",
+        "codex",
         "-t",
         "Branchy",
         "-w",
@@ -154,13 +190,22 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         "a refusal must not half-convert the session"
     );
 
-    h.run_cli_ok(&[
-        "session",
-        "add-project",
-        "Branchy",
-        frontend.to_str().unwrap(),
-        "--attach-existing-branch",
-    ]);
+    let attached = h
+        .cli_command(&[
+            "session",
+            "add-project",
+            "Branchy",
+            "./frontend",
+            "--attach-existing-branch",
+        ])
+        .current_dir(h.home_path())
+        .output()
+        .unwrap();
+    assert!(
+        attached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
 
     let sessions = h.read_sessions();
     let session = session_by_title(&sessions, "Branchy");
@@ -198,58 +243,40 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
     );
 }
 
-/// `--workspace` starts a worktree session as a one-repo workspace, so a later
-/// attach appends beside it and the session's working directory never moves.
 #[test]
 #[parallel]
-fn a_workspace_session_attaches_a_project_without_moving() {
-    let mut h = TuiTestHarness::new("add_project_workspace_start");
-    h.use_claude_agent();
+fn add_project_accepts_path_shaped_registry_names() {
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_path_shaped_names");
+    h.use_codex_agent();
     let backend = h.home_path().join("backend");
-    let frontend = h.home_path().join("frontend");
     init_repo(&backend);
-    init_repo(&frontend);
-
     h.run_cli_ok(&[
         "add",
         backend.to_str().unwrap(),
         "--cmd",
-        "claude",
+        "codex",
         "-t",
-        "Solo",
-        "-w",
-        "feat/solo",
-        "-b",
-        "--workspace",
+        "Registered",
     ]);
+    for (name, dir) in [("~frontend", "frontend"), ("team/tools", "tools")] {
+        let path = h.home_path().join(dir);
+        init_repo(&path);
+        h.run_cli_ok(&["project", "add", path.to_str().unwrap(), "--name", name]);
+        h.run_cli_ok(&["session", "add-project", "Registered", name]);
+    }
     let sessions = h.read_sessions();
-    let before = session_by_title(&sessions, "Solo");
-    let workspace_dir = before["workspace_info"]["workspace_dir"]
-        .as_str()
-        .expect("--workspace records a workspace")
-        .to_string();
-    assert_eq!(
-        before["project_path"].as_str(),
-        Some(workspace_dir.as_str())
-    );
-    assert_eq!(
-        before["workspace_info"]["repos"].as_array().unwrap().len(),
-        1
-    );
-    assert!(before["worktree_info"].is_null());
-
-    h.run_cli_ok(&["session", "add-project", "Solo", frontend.to_str().unwrap()]);
-    let sessions = h.read_sessions();
-    let after = session_by_title(&sessions, "Solo");
-    assert_eq!(after["project_path"].as_str(), Some(workspace_dir.as_str()));
-    let names: Vec<&str> = after["workspace_info"]["repos"]
+    let attached = session_by_title(&sessions, "Registered")["workspace_info"]["repos"]
         .as_array()
-        .unwrap()
+        .unwrap();
+    let names: Vec<_> = attached
         .iter()
-        .filter_map(|r| r["name"].as_str())
+        .map(|repo| repo["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["backend", "frontend"]);
-    assert!(Path::new(&workspace_dir).join("frontend/.git").exists());
+    assert_eq!(names, ["backend", "frontend", "tools"]);
 }
 
 /// `worktree.workspace_by_default` is resolved by the Daemon, and only worktree
@@ -258,7 +285,7 @@ fn a_workspace_session_attaches_a_project_without_moving() {
 #[parallel]
 fn workspace_by_default_applies_on_the_daemon() {
     let mut h = TuiTestHarness::new("add_workspace_by_default");
-    h.use_claude_agent();
+    h.use_codex_agent();
     h.append_config("[worktree]\nworkspace_by_default = true");
     let repo = h.home_path().join("backend");
     init_repo(&repo);
@@ -267,7 +294,7 @@ fn workspace_by_default_applies_on_the_daemon() {
             "add",
             repo.to_str().unwrap(),
             "--cmd",
-            "claude",
+            "codex",
             "-t",
             title,
             "-w",
@@ -301,7 +328,7 @@ fn workspace_by_default_applies_on_the_daemon() {
         "add",
         repo.to_str().unwrap(),
         "--cmd",
-        "claude",
+        "codex",
         "-t",
         "Attached",
         "-w",

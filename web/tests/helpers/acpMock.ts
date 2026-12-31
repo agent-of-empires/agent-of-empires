@@ -9,10 +9,13 @@ import {
   revokeNativeAuthority,
   type AcpConnectionUnavailability,
   type AcpEvent,
+  type AcpState,
+  type RateLimitInfo,
   type SessionRecovery,
 } from "../../src/lib/acpTypes";
 import { currentControlSnapshot } from "./acpControlSnapshot";
-import { CLAUDE_PROFILE } from "../../src/lib/__tests__/agentProfileFixtures";
+import { profileFor } from "../../src/lib/__tests__/agentProfileFixtures";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 
 /** `prompt_id` is the client-minted id echoed on `UserPromptSent`. */
 export interface AcpPromptBody {
@@ -26,6 +29,9 @@ export interface AcpSessionMockOptions {
   initialEvents?: unknown[];
   /** Events replayed after a prompt POST, standing in for the agent's turn. */
   onPrompt?: (body: AcpPromptBody) => unknown[];
+  /** Refuse every prompt POST with this status, before admission; a list is used in order and
+   *  its last entry repeats, so each refusal can say something different. */
+  refusePrompt?: { status: number; body?: string } | Array<{ status: number; body?: string }>;
   onConfigOption?: (body: { config_id: string; value: string }) => unknown[];
   about?: Record<string, unknown>;
   /** Report the session trashed with a stopped worker (#2529). */
@@ -34,18 +40,18 @@ export interface AcpSessionMockOptions {
   archivedAt?: string;
   /** Report the worker as still starting. */
   workerStarting?: boolean;
-  /** The starting Session's `acp_agent`; defaults to claude. */
-  startingAgent?: string;
   /** Overrides the reported `acp_worker_state`. */
   workerState?: "absent" | "resuming" | "running" | "stopping";
-  /** The Session's `acp_session_id`, set once its Agent session exists. */
+  /** The Session's `acp_session_id`, set once its Agent session exists. Defaults to one, so the Session is ready. */
   acpSessionId?: string;
-  /** An import whose history hasn't loaded yet; its `acp_session_id` is set from creation. */
-  importPending?: boolean;
+  /** No Agent session yet, as a new or `/new`-cleared Session: the client reads a running Worker as starting. */
+  unassigned?: boolean;
   /** The profile's rate-limit auto-resume setting; omitted means unknown. */
   rateLimitAutoResume?: boolean;
   /** Initial daemon control state; native receipts remain independently declared. */
   reducedState?: Record<string, unknown>;
+  /** The Session's Agent. Defaults to the neutral `fake-agent`; pass "claude" for a spec that asserts Claude's own behavior. */
+  agent?: string;
   recovery?: SessionRecovery | null;
   /** This fixture's current native receipt, independent of historical events/SIDs. */
   nativeAvailable?: boolean;
@@ -53,8 +59,10 @@ export interface AcpSessionMockOptions {
   promptWakeEligible?: boolean;
   /** Let a spec hold current authority while the socket/replay is already open. */
   emitNativeSnapshot?: boolean;
-  /** Extra `SessionResponse` fields, such as `agent_profile` (Claude's by default). */
+  /** Extra `SessionResponse` fields, such as `agent_profile` (the `agent`'s by default). */
   sessionFields?: Record<string, unknown>;
+  /** A second listed session, to leave the first one for. */
+  otherTitle?: string;
 }
 
 export interface AcpSessionMock {
@@ -65,6 +73,17 @@ export interface AcpSessionMock {
   telemetryPings: Array<{ surface?: string }>;
   /** Deliver events as frames, buffered until the WS connects. */
   pushEvents: (events: unknown[]) => void;
+  /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
+  sendReducedState: (patch: Record<string, unknown>) => void;
+  setRateLimit: (rateLimit: RateLimitInfo | null) => void;
+  /** Replace fields on the listed Session row that the next poll returns. */
+  setSessionFields: (patch: Record<string, unknown>) => void;
+  /** Close the open ACP socket and, while `refuse` holds, close every redial at once. */
+  dropSocket: (refuse: boolean) => void;
+  /** Redials connect again; counts the connections made since. */
+  acceptSockets: () => void;
+  /** ACP socket connections made, redials included. */
+  socketConnections: () => number;
   setNativeState: (receipt: Parameters<typeof currentControlSnapshot>[1], atSeq?: number) => void;
   /** A delayed transport frame: it cannot mutate the mock daemon's current fold. */
   sendRawFrame: (atSeq: number, event: unknown) => void;
@@ -102,6 +121,24 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
     };
   }
   openMessageGroup.id = null;
+  if (ev.ConversationCompactionSummary) {
+    return {
+      id: `compaction-summary-${String(ev.ConversationCompactionSummary.compaction_id)}`,
+      group_id: nextGroup(),
+      kind: "compaction_summary",
+      at: now,
+      text: String(ev.ConversationCompactionSummary.text ?? ""),
+    };
+  }
+  if (ev.AgentThoughtChunk) {
+    return {
+      id: `think-${seq}`,
+      group_id: nextGroup(),
+      kind: "thinking",
+      at: now,
+      text: String(ev.AgentThoughtChunk.text ?? ""),
+    };
+  }
   if (ev.UserPromptSent) {
     const promptId = ev.UserPromptSent.prompt_id;
     return {
@@ -110,6 +147,7 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
       kind: "user_prompt",
       at: now,
       text: String(ev.UserPromptSent.text ?? ""),
+      prompt_seq: seq,
       attachments: ev.UserPromptSent.attachments ?? [],
     };
   }
@@ -145,9 +183,14 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
 export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {}): Promise<AcpSessionMock> {
   const sessionId = opts.sessionId ?? "sess-1";
   const title = opts.title ?? "acp-mock";
+  const sessionAgent = opts.sessionFields?.acp_agent;
+  const agent = opts.agent ?? (typeof sessionAgent === "string" ? sessionAgent : "fake-agent");
+  const sessionFieldPatch: Record<string, unknown> = {};
 
   let seq = 0;
   let ws: WebSocketRoute | null = null;
+  let refuseSockets = false;
+  let connections = 0;
   const frameLog: string[] = [];
   const queuedPrompts: Array<{ id: string; seq: number; text: string; created_at: string }> = [];
   // Rows keep their seq so replay pages rows over the same window as frames.
@@ -155,15 +198,20 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   let groupCounter = 0;
   const nextGroup = () => `g${++groupCounter}`;
   const openMessageGroup: { id: string | null } = { id: null };
-  let controlState: ReturnType<typeof emptyAcpState> = { ...emptyAcpState(), agent: opts.startingAgent ?? "claude" };
+  let controlState: AcpState = { ...emptyAcpState(), agent };
   let nativeReceipt: Parameters<typeof currentControlSnapshot>[1] = {
     ready: opts.nativeAvailable ?? !(opts.workerStarting || opts.trashedAt || opts.archivedAt),
     unavailable: opts.nativeUnavailability ?? null,
     wakeEligible: opts.promptWakeEligible ?? false,
+    rateLimitPark:
+      opts.reducedState?.rate_limit_park === "armed" || opts.reducedState?.rate_limit_park === "exhausted"
+        ? opts.reducedState.rate_limit_park
+        : "none",
     recovery: opts.recovery,
   };
-  const sendNativeSnapshot = (atSeq = seq) => {
-    ws?.send(JSON.stringify(currentControlSnapshot(controlState, nativeReceipt, atSeq)));
+  const sendNativeSnapshot = (atSeq = seq, patch: Record<string, unknown> = {}) => {
+    const snapshot = currentControlSnapshot(controlState, nativeReceipt, atSeq);
+    ws?.send(JSON.stringify({ ...snapshot, state: { ...snapshot.state, ...patch } }));
   };
   const retireHistoricalControls = (observation: AcpConnectionUnavailability, atSeq: number) => {
     const snapshot = currentControlSnapshot(controlState, { ready: false, unavailable: observation }, atSeq);
@@ -172,6 +220,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   const pushEvents = (events: unknown[]) => {
     for (const event of events) {
       const at = ++seq;
+      const failed = (event as { PromptHandoffFailed?: { row_id: string; failure: Record<string, unknown> } })
+        .PromptHandoffFailed;
+      const prompt = failed && rowLog.find((r) => r.row.id === failed.row_id)?.row;
+      if (failed) failed.failure.attempt = prompt?.prompt_seq;
       const frame = JSON.stringify({ session_id: sessionId, seq: at, event });
       if (typeof event === "string" || (typeof event === "object" && event !== null)) {
         // Specs supply in-process event shapes; delayed raw transport uses sendRawFrame.
@@ -183,6 +235,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       }
       frameLog.push(frame);
       ws?.send(frame);
+      if (prompt) {
+        prompt.handoff_failure = failed.failure;
+        ws?.send(JSON.stringify({ kind: "transcript_delta", delta: { Patch: { id: prompt.id, row: prompt } } }));
+      }
       const row = foldEventToRow(event, at, nextGroup, openMessageGroup);
       if (row) {
         rowLog.push({ seq: at, row });
@@ -199,6 +255,23 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     configOptionBodies: [],
     telemetryPings: [],
     pushEvents,
+    sendReducedState: (patch) => sendNativeSnapshot(seq, { ...opts.reducedState, ...patch }),
+    setRateLimit: (rateLimit) => {
+      controlState = { ...controlState, rateLimit };
+      sendNativeSnapshot();
+    },
+    setSessionFields: (patch) => {
+      Object.assign(sessionFieldPatch, patch);
+    },
+    dropSocket: (refuse) => {
+      refuseSockets = refuse;
+      void ws?.close();
+      ws = null;
+    },
+    acceptSockets: () => {
+      refuseSockets = false;
+    },
+    socketConnections: () => connections,
     setNativeState: (receipt, atSeq) => {
       if (atSeq !== undefined) seq = Math.max(seq, atSeq);
       nativeReceipt = receipt;
@@ -231,10 +304,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       r.fulfill({
         json: [
           {
-            name: "claude",
-            display_name: "Claude Code",
+            name: agent,
+            display_name: agent === "claude" ? "Claude Code" : "Fake Agent",
             kind: "builtin",
-            binary: "claude",
+            binary: agent,
             host_only: false,
             installed: true,
             install_hint: "",
@@ -258,41 +331,44 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   });
   await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
     if (r.request().method() === "POST") return r.fulfill({ status: 400 });
+    const session = {
+      id: sessionId,
+      title,
+      project_path: `/tmp/${title}`,
+      group_path: "/tmp",
+      tool: agent,
+      status: opts.trashedAt || opts.archivedAt ? "Stopped" : "Running",
+      yolo_mode: false,
+      created_at: new Date().toISOString(),
+      last_accessed_at: null,
+      last_error: null,
+      branch: null,
+      main_repo_path: null,
+      is_sandboxed: false,
+      has_terminal: true,
+      profile: "default",
+      trashed_at: opts.trashedAt ?? null,
+      archived_at: opts.archivedAt ?? null,
+      workspace_repos: [],
+      view: "structured",
+      acp_worker_state:
+        opts.workerState ??
+        (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
+      ...(opts.workerStarting ? { acp_agent: agent } : {}),
+      ...(opts.acpSessionId || !(opts.unassigned || opts.workerStarting)
+        ? { acp_session_id: opts.acpSessionId ?? "acp-mock" }
+        : {}),
+      ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
+      agent_profile: profileFor(agent),
+      ...opts.sessionFields,
+      ...sessionFieldPatch,
+    };
     return r.fulfill({
       headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
       json: {
         sessions: [
-          {
-            id: sessionId,
-            title,
-            project_path: `/tmp/${title}`,
-            group_path: "/tmp",
-            tool: "claude",
-            status: opts.trashedAt || opts.archivedAt ? "Stopped" : "Running",
-            yolo_mode: false,
-            created_at: new Date().toISOString(),
-            last_accessed_at: null,
-            last_error: null,
-            branch: null,
-            main_repo_path: null,
-            is_sandboxed: false,
-            has_terminal: true,
-            profile: "default",
-            trashed_at: opts.trashedAt ?? null,
-            archived_at: opts.archivedAt ?? null,
-            workspace_repos: [],
-            view: "structured",
-            acp_worker_state:
-              opts.workerState ??
-              (opts.trashedAt || opts.archivedAt ? "stopped" : opts.workerStarting ? "resuming" : "running"),
-            ...(opts.workerStarting ? { acp_agent: opts.startingAgent ?? "claude" } : {}),
-            ...(opts.acpSessionId ? { acp_session_id: opts.acpSessionId } : {}),
-            ...(opts.importPending ? { import_pending: true } : {}),
-            ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
-            agent_profile: CLAUDE_PROFILE,
-            ...opts.sessionFields,
-            claude_fullscreen: false,
-          },
+          session,
+          ...(opts.otherTitle ? [{ ...session, id: `${sessionId}-other`, title: opts.otherTitle }] : []),
         ],
         workspace_ordering: [],
       },
@@ -362,6 +438,12 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   await page.route("**/api/sessions/*/acp/prompt", async (r) => {
     const body = JSON.parse(r.request().postData() ?? "{}") as AcpPromptBody;
     handle.promptBodies.push(body);
+    if (opts.refusePrompt) {
+      // Refused before admission, so nothing is published and the client reads the failure from HTTP alone.
+      const refusals = Array.isArray(opts.refusePrompt) ? opts.refusePrompt : [opts.refusePrompt];
+      const refusal = refusals[Math.min(handle.promptBodies.length - 1, refusals.length - 1)]!;
+      return r.fulfill({ status: refusal.status, body: refusal.body ?? "refused" });
+    }
     if (nativeReceipt.unavailable) {
       await r.fulfill({ status: 409, json: { disposition: "unavailable", unavailability: nativeReceipt.unavailable } });
       return;
@@ -399,7 +481,13 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     // no-op
   });
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    connections++;
+    if (refuseSockets) {
+      void route.close();
+      return;
+    }
     ws = route;
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
     const since = Number(new URL(route.url()).searchParams.get("since") ?? "0");
     for (const frame of frameLog) {
       // pushEvents owns these serialized sequence envelopes.
@@ -410,6 +498,8 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       JSON.stringify({
         kind: "transcript_snapshot",
         rows: rowLog.filter((entry) => entry.seq > since).map((entry) => entry.row),
+        base_seq: since,
+        has_more_history: false,
       }),
     );
     if (opts.emitNativeSnapshot !== false) sendNativeSnapshot();

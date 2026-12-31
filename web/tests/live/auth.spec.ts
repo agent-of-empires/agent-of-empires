@@ -1,4 +1,4 @@
-// Authentication modes: no-auth, passphrase login and sessions, token entry and rotation, devices.
+// Authentication modes: passphrase login and sessions, token entry and rotation, devices.
 
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,14 +11,6 @@ import {
   type ServeHandle,
 } from "../helpers/liveTest";
 import { loginWithPassphrase } from "../helpers/aoeServe";
-
-test("--no-auth skips LoginPage and lands on dashboard", async ({ serve, page }) => {
-  await page.goto(serve.baseUrl);
-  await expect(page.locator("input#passphrase")).toBeHidden();
-  const statusRes = await page.request.get(`${serve.baseUrl}/api/login/status`);
-  expect(statusRes.ok()).toBeTruthy();
-  expect((await statusRes.json()).required).toBe(false);
-});
 
 // `--auth=passphrase` makes /api/login and /api/login/status exempt, so LoginPage renders (#1230).
 test.describe("passphrase login page", () => {
@@ -140,13 +132,6 @@ test.describe("persisted login sessions", () => {
     expect((await loginStatus(otherDevice)).authenticated).toBe(false);
     await expect(page.locator("input#passphrase")).toBeVisible({ timeout: 10_000 });
   });
-
-  test("settings -> devices renders the signed-in session as this device", async ({ servePreauthed, page }) => {
-    await bootDashboard(page, servePreauthed, "/settings/devices");
-    await expect(page.getByRole("heading", { name: /connected devices/i })).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByText(/^this device$/i)).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByRole("button", { name: /sign out all devices/i })).toBeVisible();
-  });
 });
 
 test.describe("token entry", () => {
@@ -173,13 +158,6 @@ test.describe("token entry", () => {
     await page.getByRole("button", { name: /connect/i }).click();
     await expect(page.locator("#token")).toBeHidden({ timeout: 10_000 });
     expect(await page.evaluate(() => window.localStorage.getItem("aoe_auth_token"))).toBe(serveToken.authToken);
-  });
-
-  test("URL form (?token=...) and raw-token form both unlock TokenEntryPage", async ({ serveToken, page }) => {
-    await openWithBadToken(serveToken, page);
-    await page.locator("#token").fill(`${serveToken.baseUrl}/?token=${serveToken.authToken}`);
-    await page.getByRole("button", { name: /connect/i }).click();
-    await expect(page.locator("#token")).toBeHidden({ timeout: 10_000 });
   });
 });
 

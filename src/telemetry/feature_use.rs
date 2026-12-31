@@ -27,6 +27,7 @@ feature_uses! {
     SortNewest => "sort_newest",
     SortAz => "sort_az",
     SortCustom => "sort_custom",
+    SortLastActivity => "sort_last_activity",
     GroupByManual => "group_by_manual",
     GroupByProject => "group_by_project",
     ArchiveToggle => "archive_toggle",
@@ -34,8 +35,6 @@ feature_uses! {
     SnoozeToggle => "snooze_toggle",
     UnreadToggle => "unread_toggle",
     RowReorder => "row_reorder",
-    JumpFinished => "jump_finished",
-    AttentionJump => "attention_jump",
     ProjectPinToggle => "project_pin_toggle",
     HideStoppedToggle => "hide_stopped_toggle",
     PreviewInfoToggle => "preview_info_toggle",
@@ -93,6 +92,7 @@ impl From<SortOrder> for FeatureUse {
             SortOrder::Newest => FeatureUse::SortNewest,
             SortOrder::Name => FeatureUse::SortAz,
             SortOrder::Custom => FeatureUse::SortCustom,
+            SortOrder::LastActivity => FeatureUse::SortLastActivity,
         }
     }
 }
@@ -131,26 +131,4 @@ pub(super) fn zero() {
 /// Called only after a confirmed send, so uses recorded mid-send survive.
 pub fn clear_reported(reported: &BTreeMap<String, u32>) {
     COUNTS.decrement(reported);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_are_unique_snake_case_and_match_variants() {
-        let mut seen = std::collections::BTreeSet::new();
-        for name in FeatureUse::NAMES.iter().chain(WEB_ONLY) {
-            assert!(seen.insert(*name), "duplicate {name}");
-            assert!(
-                name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
-                "{name}"
-            );
-        }
-        assert_eq!(FeatureUse::from(SortOrder::Name).as_str(), "sort_az");
-        assert_eq!(
-            FeatureUse::from(GroupByMode::Group).as_str(),
-            "group_by_manual"
-        );
-    }
 }

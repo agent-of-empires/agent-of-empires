@@ -40,8 +40,11 @@ jobs:
           git init --quiet
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           git sparse-checkout set --no-cone '/.github/scripts/' '/.github/CODEOWNERS'
-          git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_REF"
-          git checkout --quiet --detach FETCH_HEAD
+          # A stalled connection holds git for 300 s. Both commands download:
+          # the checkout gets the file contents the filter left out.
+          retry() { timeout 60 "$@" || timeout 60 "$@" || timeout 60 "$@"; }
+          retry git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_REF"
+          retry git checkout --quiet --detach FETCH_HEAD
       - uses: actions/github-script@v9.0.0
         id: evaluate
         with:

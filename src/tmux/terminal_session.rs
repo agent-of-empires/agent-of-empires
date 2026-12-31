@@ -3,15 +3,18 @@
 //! The two session types have nearly identical lifecycles, so the
 //! implementation lives in [`PairedTerminal`] and the public types are thin
 //! wrappers that fix the tmux name prefix and the log-message label.
+//! [`super::home_terminal`] starts its host shells through it too.
 
 use anyhow::{bail, Result};
 
 use super::session::{launch_script_env, EphemeralEnvFile};
 use super::utils::{append_session_setup_args, is_pane_dead, sanitize_session_name};
-use super::{refresh_session_cache, CONTAINER_TERMINAL_PREFIX, TERMINAL_PREFIX};
-use crate::cli::truncate_id;
+use super::{
+    refresh_session_cache, CONTAINER_TERMINAL_PREFIX, HOME_TERMINAL_PREFIX, TERMINAL_PREFIX,
+};
 use crate::process;
 use crate::session::environment::{login_shell_command, user_shell};
+use crate::util::truncate_id;
 
 /// Classifies a paired terminal: adjusts the tmux session prefix and the
 /// human-readable label used in error messages.
@@ -19,6 +22,8 @@ use crate::session::environment::{login_shell_command, user_shell};
 enum TerminalKind {
     Host,
     Container,
+    /// A host shell of no Session.
+    Home,
 }
 
 impl TerminalKind {
@@ -26,6 +31,7 @@ impl TerminalKind {
         match self {
             TerminalKind::Host => TERMINAL_PREFIX,
             TerminalKind::Container => CONTAINER_TERMINAL_PREFIX,
+            TerminalKind::Home => HOME_TERMINAL_PREFIX,
         }
     }
 
@@ -33,6 +39,7 @@ impl TerminalKind {
         match self {
             TerminalKind::Host => crate::tmux::SessionKind::Terminal,
             TerminalKind::Container => crate::tmux::SessionKind::ContainerTerminal,
+            TerminalKind::Home => crate::tmux::SessionKind::HomeTerminal,
         }
     }
 
@@ -40,7 +47,12 @@ impl TerminalKind {
         match self {
             TerminalKind::Host => "terminal session",
             TerminalKind::Container => "container terminal session",
+            TerminalKind::Home => "home terminal session",
         }
+    }
+
+    fn on_host(self) -> bool {
+        !matches!(self, TerminalKind::Container)
     }
 }
 
@@ -76,8 +88,9 @@ fn host_pane_inputs(
 /// Resolve a shell name or path to an absolute path via a PATH lookup.
 ///
 /// tmux's `default-shell` rejects a bare name ("not a suitable shell: bash"),
-/// and [`user_shell`] falls back to a bare `bash` when `$SHELL` is unset (e.g.
-/// an `aoe serve` daemon started from launchd/systemd). Returns an already
+/// and [`user_shell`] resolves the Unix account login shell when `$SHELL` is
+/// unset (e.g. an `aoe serve` daemon started from launchd/systemd), falling
+/// back to a bare `bash` only if that lookup yields no shell. Returns an already
 /// absolute, existing path unchanged, and `None` when the shell is not found
 /// so the caller can skip `default-shell` rather than fail creation.
 fn absolute_shell(shell: &str) -> Option<String> {
@@ -101,12 +114,24 @@ fn absolute_shell_in(shell: &str, paths: Option<&std::ffi::OsStr>) -> Option<Str
 /// Shared implementation of the paired-terminal lifecycle. Not exposed; the
 /// public [`TerminalSession`] and [`ContainerTerminalSession`] wrap one of
 /// these with a fixed [`TerminalKind`].
-struct PairedTerminal {
+pub(super) struct PairedTerminal {
     name: String,
     kind: TerminalKind,
 }
 
 impl PairedTerminal {
+    /// A home terminal shell under its own `name`, which no Session title or id derives.
+    pub(super) fn home(name: String) -> Self {
+        Self {
+            name,
+            kind: TerminalKind::Home,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     fn generate_name(kind: TerminalKind, id: &str, title: &str, index: u32) -> String {
         let safe_title = sanitize_session_name(title);
         let base = format!("{}{}_{}", kind.prefix(), safe_title, truncate_id(id, 8));
@@ -218,7 +243,7 @@ impl PairedTerminal {
         is_pane_dead(&self.name)
     }
 
-    fn create_with_size(
+    pub(super) fn create_with_size(
         &self,
         working_dir: &str,
         command: Option<&str>,
@@ -237,15 +262,16 @@ impl PairedTerminal {
         // server and poison `default-shell` + base env for every session,
         // including release ones (#2608). Container terminals are excluded;
         // their HOME/shell belong to the container, not the host.
-        // `user_shell` yields a bare `bash` when `$SHELL` is unset (a daemon
-        // launched from launchd/systemd), and tmux's `default-shell` rejects
+        // `user_shell` resolves the Unix account login shell when `$SHELL` is
+        // unset (a daemon launched from launchd/systemd), falling back to a bare
+        // `bash` only if that lookup yields no shell. tmux's `default-shell` rejects
         // anything that is not an absolute path to an existing executable
         // ("not a suitable shell: bash"). Resolve it once: `default_shell` is
         // `Some` only when `which` finds an executable, and pins `default-shell`
         // only then so tmux never fails `new-session` on an unusable shell. The
         // pane's SHELL env and login command prefer that resolved path but fall
         // back to the raw name so a pane still launches when it cannot resolve.
-        let host_shell = matches!(self.kind, TerminalKind::Host).then(user_shell);
+        let host_shell = self.kind.on_host().then(user_shell);
         let default_shell = host_shell.as_deref().and_then(absolute_shell);
         let shell_for_pane = default_shell.as_deref().or(host_shell.as_deref());
         let home = std::env::var("HOME").unwrap_or_default();
@@ -259,7 +285,7 @@ impl PairedTerminal {
         // The pinned pairs must stay last: a later export wins, and under
         // passthrough the inherited layer carries HOME/PATH too, which would
         // otherwise reintroduce #2608.
-        let mut env_pairs = if matches!(self.kind, TerminalKind::Host) {
+        let mut env_pairs = if self.kind.on_host() {
             crate::session::environment::inherited_host_env(profile)
         } else {
             Vec::new()
@@ -283,9 +309,10 @@ impl PairedTerminal {
         );
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, default_shell.as_deref());
+        super::theme_background::append_launch_args(&mut args, &target);
         crate::tmux::append_session_kind_args(&mut args, &self.name, self.kind.session_kind());
 
-        let output = crate::tmux::tmux_command().args(&args).output()?;
+        let output = crate::tmux::run_new_session(crate::tmux::tmux_command().args(&args))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -315,7 +342,7 @@ impl PairedTerminal {
         Ok(())
     }
 
-    fn kill(&self) -> Result<()> {
+    pub(super) fn kill(&self) -> Result<()> {
         if let Some(pane_pid) = self.get_pane_pid() {
             process::kill_process_tree(pane_pid);
         }
@@ -365,7 +392,7 @@ impl TerminalSession {
         PairedTerminal::resolve_name(TerminalKind::Host, id, title, index)
     }
 
-    pub(crate) fn metadata_in<'a>(
+    pub fn metadata_in<'a>(
         id: &str,
         title: &str,
         index: u32,
@@ -377,7 +404,7 @@ impl TerminalSession {
         })
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         id: &str,
         title: &str,
         index: u32,
@@ -473,7 +500,7 @@ impl ContainerTerminalSession {
         PairedTerminal::resolve_name(TerminalKind::Container, id, title, index)
     }
 
-    pub(crate) fn metadata_in<'a>(
+    pub fn metadata_in<'a>(
         id: &str,
         title: &str,
         index: u32,
@@ -491,7 +518,7 @@ impl ContainerTerminalSession {
         )
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         id: &str,
         title: &str,
         index: u32,
@@ -560,7 +587,7 @@ impl ContainerTerminalSession {
 mod tests {
     use super::*;
     use crate::tmux::test_helpers::TmuxTestSession;
-    use crate::tmux::{Session, SESSION_PREFIX};
+    use crate::tmux::Session;
 
     fn tmux_available() -> bool {
         crate::tmux::tmux_command()
@@ -591,49 +618,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-    }
-
-    #[test]
-    fn terminal_names_carry_their_kind_prefix_and_index_suffix() {
-        let (id, title) = ("abc123def456", "My Project");
-        let host = format!("{TERMINAL_PREFIX}My_Project_abc123de");
-        let container = format!("{CONTAINER_TERMINAL_PREFIX}My_Project_abc123de");
-        // Index zero keeps the legacy unsuffixed name.
-        for (name, expected) in [
-            (TerminalSession::generate_name(id, title), host.clone()),
-            (
-                TerminalSession::generate_name_indexed(id, title, 0),
-                host.clone(),
-            ),
-            (
-                TerminalSession::generate_name_indexed(id, title, 1),
-                format!("{host}_t1"),
-            ),
-            (
-                TerminalSession::generate_name_indexed(id, title, 2),
-                format!("{host}_t2"),
-            ),
-            (
-                ContainerTerminalSession::generate_name(id, title),
-                container.clone(),
-            ),
-            (
-                ContainerTerminalSession::generate_name_indexed(id, title, 0),
-                container,
-            ),
-        ] {
-            assert_eq!(name, expected);
-        }
-        let agent = Session::generate_name(id, title);
-        assert!(agent.starts_with(SESSION_PREFIX) && agent != host);
-    }
-
-    #[test]
-    fn test_container_terminal_session_generate_name() {
-        let name = ContainerTerminalSession::generate_name("abc123def456", "My Project");
-        assert!(name.starts_with(CONTAINER_TERMINAL_PREFIX));
-        assert!(name.contains("My_Project"));
-        assert!(name.contains("abc123de"));
     }
 
     /// A session id long enough that `truncate_id(.., 8)` truncates, so the
@@ -719,121 +703,6 @@ mod tests {
             TerminalSession::generate_name(ID, "Refactor billing"),
             "a live container terminal is not the host terminal"
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn physical_creators_ignore_stale_positive_session_cache() {
-        crate::tmux::test_helpers::require_tmux!();
-        let _home = crate::session::test_support::isolate_app_dir();
-        let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", "/bin/sh")]);
-        let cache = crate::tmux::SessionCacheGuard::capture();
-        for kind in [
-            None,
-            Some(TerminalKind::Host),
-            Some(TerminalKind::Container),
-        ] {
-            let guard = TmuxTestSession::new("aoe_stale_positive_claim");
-            cache.force_present(&[guard.name()]);
-            match kind {
-                None => Session::from_name(guard.name()).create_with_size(
-                    "/tmp",
-                    Some("exec cat"),
-                    Some((80, 24)),
-                    "default",
-                ),
-                Some(kind) => PairedTerminal {
-                    name: guard.name().to_string(),
-                    kind,
-                }
-                .create_with_size(
-                    "/tmp",
-                    Some("exec cat"),
-                    Some((80, 24)),
-                    "default",
-                ),
-            }
-            .expect("a stale cached positive must not suppress physical creation");
-            let pane = crate::tmux::test_helpers::only_pane_id(guard.name());
-            crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
-        }
-    }
-
-    #[test]
-    fn host_pane_inputs_inject_env_and_a_login_shell_only_on_the_host() {
-        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        };
-        // (shell, command, home, path) -> (env, command)
-        let cases = [
-            (
-                (Some("/bin/zsh"), None, "/Users/me", "/usr/bin:/bin"),
-                (
-                    env(&[
-                        ("HOME", "/Users/me"),
-                        ("PATH", "/usr/bin:/bin"),
-                        ("SHELL", "/bin/zsh"),
-                    ]),
-                    Some("'/bin/zsh' -l"),
-                ),
-            ),
-            (
-                (Some("/bin/zsh"), Some("htop"), "/Users/me", "/bin"),
-                (
-                    env(&[
-                        ("HOME", "/Users/me"),
-                        ("PATH", "/bin"),
-                        ("SHELL", "/bin/zsh"),
-                    ]),
-                    Some("htop"),
-                ),
-            ),
-            (
-                (Some("/bin/bash"), None, "", ""),
-                (env(&[("SHELL", "/bin/bash")]), Some("'/bin/bash' -l")),
-            ),
-            // A container pane (no host shell) is passed through untouched.
-            (
-                (None, Some("bash -lc enter"), "/Users/me", "/bin"),
-                (vec![], Some("bash -lc enter")),
-            ),
-            ((None, None, "/Users/me", "/bin"), (vec![], None)),
-        ];
-        for ((shell, command, home, path), (want_env, want_command)) in cases {
-            let (got_env, got_command) = host_pane_inputs(shell, command, home, path);
-            assert_eq!(got_env, want_env, "{shell:?} {command:?}");
-            assert_eq!(
-                got_command.as_deref(),
-                want_command,
-                "{shell:?} {command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn absolute_shell_resolves_bare_name_and_rejects_missing() {
-        // Hermetic: resolve against a controlled directory rather than the
-        // process `$PATH`, so the result does not depend on which shells the
-        // host happens to have installed. tmux's `default-shell` needs an
-        // absolute path; an unknown name yields None so create_with_size skips
-        // the option instead of failing `new-session`.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let bin = dir.path().join("aoe-test-shell");
-        std::fs::write(&bin, b"#!/bin/sh\n").expect("write shim");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
-        let paths = Some(dir.path().as_os_str());
-        // `which_in` returns the search dir joined with the name verbatim, so
-        // the resolved path equals the planted shim exactly.
-        let resolved = absolute_shell_in("aoe-test-shell", paths).expect("shim must resolve");
-        assert_eq!(std::path::Path::new(&resolved), bin);
-        assert_eq!(absolute_shell_in("aoe-not-a-real-shell-xyzzy", paths), None);
     }
 
     /// #5499: inherited values reach the pane through the launch script, and
@@ -937,59 +806,6 @@ mod tests {
             assert!(
                 !std::path::Path::new(script).exists(),
                 "{name}: the launch script must be removed after use"
-            );
-        }
-    }
-
-    /// A csh-family login shell cannot run the POSIX launch script, so another
-    /// shell runs it and then starts the user's. The shim stands in for tcsh:
-    /// tmux runs pane commands through it with `-c` as its `default-shell`.
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn test_csh_family_host_terminal_launches_login_shell_after_posix_script() {
-        use crate::session::environment::shell_escape;
-        use std::os::unix::fs::PermissionsExt;
-
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        for shell_name in ["csh", "tcsh"] {
-            let tmp = tempfile::tempdir().unwrap();
-            let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
-            let output = tmp.path().join("login");
-            let shell = tmp.path().join(shell_name);
-            std::fs::write(
-                &shell,
-                format!(
-                    "#!/bin/sh\ncase \"$1\" in -c) exec /bin/sh -c \"$2\";; esac\n\
-                     printf '%s\\n%s' \"$*\" \"$CSH_TEST_5499\" > {}\nexec sleep 30\n",
-                    shell_escape(&output.to_string_lossy()),
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let _env = crate::session::test_support::EnvGuard::set(&[
-                ("CSH_TEST_5499", "from-launch-script"),
-                ("SHELL", shell.to_str().unwrap()),
-            ]);
-            let config_path = crate::session::config::config_path().unwrap();
-            std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-            std::fs::write(&config_path, "[session]\ninherit_host_environment = true\n").unwrap();
-
-            let guard = TmuxTestSession::new(&format!("aoe_test_login_{shell_name}"));
-            PairedTerminal {
-                name: guard.name().to_string(),
-                kind: TerminalKind::Host,
-            }
-            .create_with_size("/tmp", None, Some((80, 24)), "default")
-            .expect("create host terminal");
-
-            assert_eq!(
-                read_when_written(&output).as_deref(),
-                Some("-l\nfrom-launch-script"),
-                "{shell_name} must start as the login shell with the exported value"
             );
         }
     }

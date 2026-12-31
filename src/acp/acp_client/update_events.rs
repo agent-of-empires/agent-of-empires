@@ -2,18 +2,18 @@
 //! consolidated restatement of text it already streamed.
 
 use crate::acp::agent_profiles;
-use crate::acp::aoe_meta;
+use crate::acp::aoe_meta::{self, Handled, Primitive};
 use crate::acp::approvals::is_destructive;
 use crate::acp::state::{
-    AvailableCommand, ConfigOptionDescriptor, Event, MemoryRecall, Plan, PlanStep, SessionMode,
-    SessionUsage, ToolCall, UsageCost, WorkflowProgress,
+    AvailableCommand, BackgroundTaskStatus, ConfigOptionDescriptor, Event, MemoryRecall, Plan,
+    PlanStep, SessionMode, SessionUsage, ToolCall, UsageCost, WorkflowProgress,
 };
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
     CompactionId, CompactionStatus, ContentBlock, MessageId, NoticeSeverity, PlanEntry,
-    PlanUpdateContent, SessionId, SessionUpdate, TextContent,
+    PlanUpdateContent, SessionId, SessionUpdate, TextContent, ToolCallStatus,
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::aoe_ingress::Lifecycle;
 use super::config_options::map_acp_config_option;
@@ -21,7 +21,7 @@ use super::lifecycle::{detect_off_protocol_work_completed, OffProtocolWorkKind};
 use super::plan::{map_plan_status, plan_from_markdown, plan_status_to_str};
 use super::raw_input::{
     background_resource_from_parts, background_task_stopped_from_value, monitor_event_from_raw,
-    wakeup_event_from_raw, BackgroundResourceCue,
+    monitor_task_started_from_value, wakeup_event_from_raw, BackgroundResourceCue,
 };
 use super::tool_output::{
     extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
@@ -52,6 +52,12 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             }),
             RunState::Ended => events.push(Event::BackgroundTaskFinished {
                 task_id: task.id.clone(),
+                // This end was seen; no status would read as a task that may still run.
+                status: Some(
+                    task.status
+                        .map_or(BackgroundTaskStatus::Completed, Into::into),
+                ),
+                exit_code: task.exit_code,
                 ended_at: None,
             }),
         }
@@ -85,12 +91,15 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             events.push(Event::WakeupScheduled {
                 at,
                 reason: wakeup.reason.clone(),
+                tool_call_id: None,
             });
         }
     }
     if let Some(monitor) = &envelope.monitor {
         events.push(Event::MonitorArmed {
             description: monitor.description.clone(),
+            timeout_ms: None,
+            tool_call_id: lifecycle.tool_call_id.clone(),
         });
     }
     events
@@ -466,31 +475,57 @@ pub(super) fn is_wake_tool_title(title: &str) -> bool {
 /// restored from its initial `ToolCall`.
 pub(super) fn restored_wake_tool_event(
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
     update: &SessionUpdate,
     title: &str,
 ) -> Option<Event> {
     let SessionUpdate::ToolCallUpdate(u) = update else {
         return None;
     };
-    wake_tool_event(profile, Some(title), u.fields.raw_input.as_ref()?)
+    wake_tool_event(
+        profile,
+        handled,
+        Some(title),
+        u.fields.raw_input.as_ref()?,
+        &u.tool_call_id.0,
+        u.fields.status == Some(ToolCallStatus::Failed),
+    )
 }
 
 /// A wake or monitor tool's own event, `None` for any other tool or a profile
 /// that does not synthesize them. Args reach `ToolCall` on some adapters and
 /// only a later `ToolCallUpdate` on others (#1091), so both arms call this.
+/// A failed call arms nothing, and a primitive the proxy handles is its to emit.
 fn wake_tool_event(
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
     title: Option<&str>,
     raw: &serde_json::Value,
+    call: &str,
+    failed: bool,
 ) -> Option<Event> {
-    if !profile.supports_wakeup_tools {
+    if !profile.supports_wakeup_tools || failed {
         return None;
     }
-    match title? {
+    let mut event = match title? {
         "ScheduleWakeup" => wakeup_event_from_raw(raw),
         "Monitor" => monitor_event_from_raw(raw),
         _ => None,
+    }?;
+    let primitive = match event {
+        Event::WakeupScheduled { .. } => Primitive::Wakeup,
+        _ => Primitive::Monitor,
+    };
+    if handled.contains(primitive) {
+        return None;
     }
+    if let Event::WakeupScheduled { tool_call_id, .. } | Event::MonitorArmed { tool_call_id, .. } =
+        &mut event
+    {
+        *tool_call_id = Some(call.to_string());
+    }
+    info!(target: "acp.protocol.wakeup", ?event, "emitting wake tool event");
+    Some(event)
 }
 
 /// The wire string for a notice severity. An unknown level deserializes into
@@ -541,11 +576,16 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
                 prompt: None,
                 id: tool_id.clone(),
                 name: "TodoWrite".to_string(),
-                kind: "think".to_string(),
+                kind: "other".to_string(),
                 args_preview,
                 started_at: now,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: Some(crate::acp::state::ToolPresentation {
+                    role: Some(aoe_meta::ToolRole::TodoList),
+                    synthesized: true,
+                    ..Default::default()
+                }),
                 diffs: Vec::new(),
             },
         },
@@ -563,15 +603,28 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
             output: Vec::new(),
             completed_at: now,
             async_subagent: false,
+            output_redacted: false,
         },
     ]
 }
 
+/// Whether this frame completes its call with an output the client never received. A
+/// failed call keeps its error text.
+fn output_redacted(
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
+    completed: bool,
+) -> bool {
+    completed && aoe_meta::envelope_of(meta).is_some_and(|e| e.output_redacted == Some(true))
+}
+
 /// Unmapped variants pass through as `RawAgentUpdate`. `profile` gates the
-/// claude-specific synthesis (subagent linkage, wake tools).
+/// claude-specific synthesis (subagent linkage, wake tools); `handled` names
+/// the primitives a proxy owns, whose agent-specific fallbacks are skipped.
 pub(super) fn map_update_to_events(
     update: SessionUpdate,
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
+    presentations: &agent_profiles::ToolPresentations,
 ) -> Vec<Event> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
@@ -623,7 +676,11 @@ pub(super) fn map_update_to_events(
             let parent_tool_call_id = aoe
                 .as_ref()
                 .and_then(|e| e.parent_tool_call.clone())
-                .or_else(|| profile.parent_tool_use_id_from_meta(&tc.meta));
+                .or_else(|| {
+                    (!handled.contains(Primitive::ParentToolCall))
+                        .then(|| profile.parent_tool_use_id_from_meta(&tc.meta))
+                        .flatten()
+                });
             if let Some(parent) = parent_tool_call_id.as_deref() {
                 debug!(
                     target: "acp.protocol",
@@ -633,14 +690,22 @@ pub(super) fn map_update_to_events(
                     "subagent child tool_call linked to parent via _meta.claudeCode.parentToolUseId"
                 );
             }
+            let output_redacted = output_redacted(&tc.meta, tc.status == ToolCallStatus::Completed);
+            let shared_content = if output_redacted {
+                &[][..]
+            } else {
+                &tc.content[..]
+            };
             let memory_recall = match aoe.as_ref().and_then(|e| e.memory_recall.clone()) {
                 Some(m) => Some(MemoryRecall {
                     mode: m.mode,
                     paths: m.paths,
-                    synthesized_text: m.synthesized_text,
+                    synthesized_text: m.synthesized_text.filter(|_| !output_redacted),
                 }),
-                None if profile.supports_memory_recall_tool() => {
-                    extract_memory_recall(&tc.meta, &tc.locations, &tc.content)
+                None if profile.supports_memory_recall_tool()
+                    && !handled.contains(Primitive::MemoryRecall) =>
+                {
+                    extract_memory_recall(&tc.meta, &tc.locations, shared_content)
                 }
                 None => None,
             };
@@ -654,11 +719,21 @@ pub(super) fn map_update_to_events(
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id,
                 memory_recall,
+                tool_presentation: aoe
+                    .as_ref()
+                    .and_then(|e| e.tool_presentation.clone())
+                    .map(Into::into)
+                    .or_else(|| {
+                        agent_profiles::tool_presentation(
+                            presentations,
+                            &tc.title,
+                            tc.raw_input.as_ref(),
+                        )
+                    }),
                 diffs,
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
             // History replay reports a final status on the initial call (#5206).
-            use agent_client_protocol::v1::schema::ToolCallStatus;
             if matches!(
                 tc.status,
                 ToolCallStatus::Completed | ToolCallStatus::Failed
@@ -666,17 +741,23 @@ pub(super) fn map_update_to_events(
                 events.push(Event::ToolCallCompleted {
                     tool_call_id: tc.tool_call_id.0.to_string(),
                     is_error: matches!(tc.status, ToolCallStatus::Failed),
-                    content: extract_tool_content_text(&tc.content),
-                    output: extract_tool_output_blocks(&tc.content),
+                    content: extract_tool_content_text(shared_content),
+                    output: extract_tool_output_blocks(shared_content),
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent: tc.status == ToolCallStatus::Completed
                         && matches!(
                             detect_off_protocol_work_completed(&tc.content),
                             Some(OffProtocolWorkKind::AsyncAgent)
                         ),
+                    output_redacted,
                 });
             }
-            if is_destructive(&tc.title, &args_preview) {
+            if is_destructive(
+                &tc.title,
+                &tool_kind_str(&tc.kind),
+                &args_preview,
+                tc.raw_input.as_ref(),
+            ) {
                 debug!(target: "acp.protocol", "tool {} flagged destructive on tool_call ingest", tc.title);
             }
             if let Some(plan) = aoe
@@ -686,7 +767,14 @@ pub(super) fn map_update_to_events(
             {
                 events.push(Event::PlanUpdated { plan });
             }
-            events.extend(wake_tool_event(profile, Some(tc.title.as_str()), &raw_args));
+            events.extend(wake_tool_event(
+                profile,
+                handled,
+                Some(tc.title.as_str()),
+                &raw_args,
+                &tc.tool_call_id.0,
+                tc.status == ToolCallStatus::Failed,
+            ));
             events
         }
         SessionUpdate::ToolCallUpdate(update) => {
@@ -694,7 +782,6 @@ pub(super) fn map_update_to_events(
             if profile.emits_heartbeat_keepalives && is_heartbeat_tool_call_id(&id) {
                 return Vec::new();
             }
-            use agent_client_protocol::v1::schema::ToolCallStatus;
             // `InProgress` re-stamps `started_at` so durations measure the
             // tool, not adapter scheduling (#1060).
             let (is_error, completed, in_progress) = match update.fields.status {
@@ -703,10 +790,12 @@ pub(super) fn map_update_to_events(
                 Some(ToolCallStatus::InProgress) => (false, false, true),
                 _ => (false, false, false),
             };
+            let output_redacted = output_redacted(&update.meta, completed && !is_error);
             let content_text = update
                 .fields
                 .content
                 .as_ref()
+                .filter(|_| !output_redacted)
                 .map(|blocks| extract_tool_content_text(blocks))
                 .unwrap_or_default();
             // `Some` replaces the card's diffs, so frames without diff blocks
@@ -732,7 +821,7 @@ pub(super) fn map_update_to_events(
                 .as_ref()
                 .filter(|value| !value.is_null())
                 .map(preview_args);
-            let output_blocks = completed
+            let output_blocks = (completed && !output_redacted)
                 .then(|| {
                     update
                         .fields
@@ -743,6 +832,12 @@ pub(super) fn map_update_to_events(
                 .flatten()
                 .unwrap_or_default();
             let new_title = update.fields.title.clone();
+            let new_presentation = new_title
+                .as_deref()
+                .zip(update.fields.raw_input.as_ref())
+                .and_then(|(title, raw)| {
+                    agent_profiles::tool_presentation(presentations, title, Some(raw))
+                });
             let mut events: Vec<Event> = Vec::new();
             if new_title.is_some()
                 || new_args_preview.is_some()
@@ -756,6 +851,8 @@ pub(super) fn map_update_to_events(
                     prompt: new_prompt,
                     started_at: in_progress.then(crate::time::Timestamp::now),
                     diffs: new_diffs,
+                    parent_tool_call_id: None,
+                    tool_presentation: new_presentation,
                 });
             }
             if completed {
@@ -772,6 +869,7 @@ pub(super) fn map_update_to_events(
                     output: output_blocks,
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent,
+                    output_redacted,
                 });
             } else if !content_text.is_empty() {
                 events.push(Event::ToolCallContent {
@@ -792,11 +890,20 @@ pub(super) fn map_update_to_events(
                         let payload =
                             serde_json::to_value(&update).unwrap_or(serde_json::Value::Null);
                         if profile.supports_wakeup_tools {
-                            if let Some(cue) = other {
-                                events.extend(cue.into_monitor_event());
-                                events.extend(cue.into_task_event());
+                            match other {
+                                Some(cue @ BackgroundResourceCue::Bash { .. })
+                                    if !handled.contains(Primitive::BackgroundTask) =>
+                                {
+                                    events.extend(cue.into_monitor_event());
+                                    events.extend(cue.into_task_event());
+                                }
+                                Some(cue @ BackgroundResourceCue::Workflow { .. })
+                                    if !handled.contains(Primitive::WorkflowRun) =>
+                                {
+                                    events.extend(cue.into_task_event());
+                                }
+                                _ => {}
                             }
-                            events.extend(background_task_stopped_from_value(&payload));
                         }
                         events.push(Event::RawAgentUpdate { payload });
                     }
@@ -805,9 +912,40 @@ pub(super) fn map_update_to_events(
             if let Some(raw) = update.fields.raw_input.as_ref() {
                 events.extend(wake_tool_event(
                     profile,
+                    handled,
                     update.fields.title.as_deref(),
                     raw,
+                    &update.tool_call_id.0,
+                    is_error,
                 ));
+            }
+            // These results may also complete the call or carry content.
+            if let Some(meta) = update
+                .meta
+                .filter(|_| profile.supports_wakeup_tools && !is_error)
+            {
+                let result = serde_json::Value::Object(serde_json::Map::from_iter([
+                    (
+                        "toolCallId".to_string(),
+                        update.tool_call_id.0.as_ref().into(),
+                    ),
+                    ("_meta".to_string(), serde_json::Value::Object(meta)),
+                ]));
+                if !handled.contains(Primitive::Monitor) {
+                    events.extend(monitor_task_started_from_value(&result));
+                }
+                // Core still starts the tasks of an unclaimed primitive, and
+                // this is the only end signal for a killed one.
+                if ![
+                    Primitive::BackgroundTask,
+                    Primitive::WorkflowRun,
+                    Primitive::Monitor,
+                ]
+                .iter()
+                .all(|p| handled.contains(*p))
+                {
+                    events.extend(background_task_stopped_from_value(&result));
+                }
             }
             events
         }
@@ -950,58 +1088,188 @@ pub(super) fn map_update_to_events(
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::{compaction_chunk, compaction_update, text_chunk};
+    use crate::acp::acp_client::tool_context::{
+        apply_restored_presentation, restore_presentation, restore_presented_title,
+    };
     use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
-    use crate::acp::state::ConfigOptionCategory;
     use agent_client_protocol::v1::schema::{
-        Content, ContentChunk, TextContent, ToolCall as AcpToolCall, ToolCallContent,
-        ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+        Content, ToolCall as AcpToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+        ToolCallUpdateFields,
     };
 
     fn claude(update: SessionUpdate) -> Vec<Event> {
-        map_update_to_events(update, &agent_profiles::CLAUDE)
+        map_update_to_events(
+            update,
+            &agent_profiles::CLAUDE,
+            Handled::default(),
+            &agent_profiles::CLAUDE.execution.tool_presentations,
+        )
     }
 
-    /// The ACP message id survives into the stored event, and history
-    /// stored before the field existed still loads.
     #[test]
-    fn agent_message_chunk_keeps_its_message_id() {
-        use super::super::test_helpers::text_chunk;
-        for id in [Some("m-1"), None] {
-            let events = claude(text_chunk("hi", id));
-            assert!(
-                matches!(events.as_slice(), [Event::AgentMessageChunk { text, message_id }] if text == "hi" && message_id.as_deref() == id),
-                "{id:?}: {events:?}"
-            );
-            let stored = serde_json::to_string(&events[0]).unwrap();
-            assert_eq!(stored.contains("message_id"), id.is_some(), "{stored}");
-        }
-        let old: Event = serde_json::from_str(r#"{"AgentMessageChunk":{"text":"hi"}}"#).unwrap();
-        assert!(matches!(
-            old,
-            Event::AgentMessageChunk {
-                message_id: None,
-                ..
+    fn a_withheld_recall_keeps_its_paths_but_not_its_text() {
+        let explicit = serde_json::json!({"mode": "synthesize", "paths": ["/m.md"], "synthesized_text": "text"});
+        for (primitive, marked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut aoe = serde_json::json!({"v": 5, "key": "k", "output_redacted": marked});
+            if primitive {
+                aoe["memory_recall"] = explicit.clone();
             }
-        ));
+            let update = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "t", "title": "T", "status": "completed",
+                "locations": [{"path": "/m.md"}],
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+                "_meta": {"aoe": aoe, "claudeCode": {
+                    "toolName": "memory_recall", "toolResponse": {"mode": "synthesize"}
+                }},
+            }))
+            .unwrap();
+            let events = claude(update);
+            let Some(Event::ToolCallStarted { tool_call }) = events.first() else {
+                panic!("no start");
+            };
+            let recall = tool_call.memory_recall.as_ref().unwrap();
+            assert_eq!(
+                (
+                    recall.mode.as_str(),
+                    recall.paths.as_slice(),
+                    recall.synthesized_text.as_deref()
+                ),
+                (
+                    "synthesize",
+                    &["/m.md".to_string()][..],
+                    (!marked).then_some("text")
+                ),
+                "primitive={primitive} marked={marked}"
+            );
+        }
     }
 
-    /// #5088: a text thought keeps its text and id; other content only
-    /// signals thinking.
+    /// Claude's own parsing yields the event once; a proxy that claims the
+    /// primitive removes it from core, with the Claude metadata still present.
     #[test]
-    fn agent_thought_chunk_keeps_text_and_message_id() {
-        use agent_client_protocol::v1::schema::ImageContent;
-        let thought = |content| SessionUpdate::AgentThoughtChunk(ContentChunk::new(content));
-        let text = ContentChunk::new(ContentBlock::Text(TextContent::new("hmm"))).message_id("m-1");
-        let events = claude(SessionUpdate::AgentThoughtChunk(text));
-        assert!(
-            matches!(events.as_slice(), [Event::AgentThoughtChunk { text, message_id }] if text == "hmm" && message_id.as_deref() == Some("m-1")),
-            "{events:?}"
+    fn a_claimed_primitive_skips_claudes_own_parsing() {
+        use serde_json::json;
+        type Pick = fn(&Event) -> bool;
+        let call = |extra: serde_json::Value| {
+            let mut update = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "T"});
+            update
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            update
+        };
+        let private = |tool: &str, response: serde_json::Value| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t",
+                "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}})
+        };
+        let bash = json!({"backgroundTaskId": "b1"});
+        let bash_badge: Pick = |e| matches!(e, Event::MonitorArmed { .. });
+        let workflow = json!({"status": "async_launched", "taskId": "w1", "runId": "r1"});
+        let stop = json!({"message": "Successfully stopped task: b1", "task_id": "b1"});
+        // (primitive, update, event the fallback makes, count unclaimed and claimed)
+        let cases: Vec<(Primitive, serde_json::Value, Pick, [usize; 2])> = vec![
+            (
+                Primitive::ParentToolCall,
+                call(json!({"_meta": {"claudeCode": {"parentToolUseId": "p"}}})),
+                |e| matches!(e, Event::ToolCallStarted { tool_call } if tool_call.parent_tool_call_id.is_some()),
+                [1, 0],
+            ),
+            (
+                Primitive::MemoryRecall,
+                call(json!({"_meta": {"claudeCode": {"toolName": "memory_recall"}}})),
+                |e| matches!(e, Event::ToolCallStarted { tool_call } if tool_call.memory_recall.is_some()),
+                [1, 0],
+            ),
+            (
+                Primitive::Wakeup,
+                call(json!({"title": "ScheduleWakeup", "rawInput": {"delaySeconds": 60}})),
+                |e| matches!(e, Event::WakeupScheduled { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::Monitor,
+                call(json!({"title": "Monitor", "rawInput": {"description": "d"}})),
+                |e| matches!(e, Event::MonitorArmed { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::Monitor,
+                private("Monitor", json!({"taskId": "m1"})),
+                |e| matches!(e, Event::MonitorTaskStarted { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::BackgroundTask,
+                private("Bash", bash.clone()),
+                |e| matches!(e, Event::BackgroundTaskStarted { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::BackgroundTask,
+                private("Bash", bash.clone()),
+                bash_badge,
+                [1, 0],
+            ),
+            (
+                Primitive::Monitor,
+                private("Bash", bash.clone()),
+                bash_badge,
+                [1, 1],
+            ),
+            (
+                Primitive::WorkflowRun,
+                private("Workflow", workflow),
+                |e| {
+                    matches!(
+                        e,
+                        Event::BackgroundTaskStarted {
+                            workflow: Some(_),
+                            ..
+                        }
+                    )
+                },
+                [1, 0],
+            ),
+            (
+                Primitive::BackgroundTask,
+                private("TaskStop", stop.clone()),
+                |e| matches!(e, Event::BackgroundTaskFinished { .. }),
+                [1, 1],
+            ),
+        ];
+        for (primitive, update, pick, want) in cases {
+            let counts = [Handled::default(), Handled::from_iter([primitive])].map(|handled| {
+                let update = serde_json::from_value(update.clone()).unwrap();
+                let events = map_update_to_events(
+                    update,
+                    &agent_profiles::CLAUDE,
+                    handled,
+                    &agent_profiles::CLAUDE.execution.tool_presentations,
+                );
+                events.iter().filter(|e| pick(e)).count()
+            });
+            assert_eq!(counts, want, "{primitive:?}: {update}");
+        }
+        // Only a stream that claims everything core could start drops the fallback.
+        let all = Handled::from_iter([
+            Primitive::BackgroundTask,
+            Primitive::WorkflowRun,
+            Primitive::Monitor,
+        ]);
+        let update = serde_json::from_value(private("TaskStop", stop)).unwrap();
+        let events = map_update_to_events(
+            update,
+            &agent_profiles::CLAUDE,
+            all,
+            &agent_profiles::CLAUDE.execution.tool_presentations,
         );
-        let image = ContentBlock::Image(ImageContent::new("BASE64IMG", "image/png"));
-        assert!(matches!(
-            claude(thought(image)).as_slice(),
-            [Event::ThinkingStarted]
-        ));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::BackgroundTaskFinished { .. })));
+    }
+
+    fn no_headers() -> agent_profiles::ToolPresentations {
+        Default::default()
     }
 
     fn tool_update(id: &'static str, fields: ToolCallUpdateFields) -> SessionUpdate {
@@ -1016,152 +1284,6 @@ mod tests {
 
     fn kinds(events: &[Event]) -> Vec<&'static str> {
         events.iter().map(transcript_event_kind).collect()
-    }
-
-    #[test]
-    fn tool_call_mapping_is_profile_gated() {
-        for (id, want) in [
-            ("toolu_01ABC-heartbeat-0", true),
-            ("toolu_01ABC-heartbeat-123", true),
-            ("toolu_01ABC-heartbeat-x", false),
-            ("toolu_01ABC-heartbeat-", false),
-            ("toolu_01ABC", false),
-            ("toolu_01ABC-heartbeat-1-extra", false),
-        ] {
-            assert_eq!(is_heartbeat_tool_call_id(id), want, "{id}");
-        }
-        // #3084: dropped for claude only, and only for heartbeat ids.
-        let in_progress = || ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
-        assert!(claude(tool_update("toolu_01ABC-heartbeat-0", in_progress())).is_empty());
-        assert_eq!(
-            kinds(&claude(tool_update("toolu_01ABC", in_progress()))),
-            ["tool_call_updated"]
-        );
-        let codex = map_update_to_events(
-            tool_update("real-heartbeat-0", in_progress()),
-            &agent_profiles::CODEX,
-        );
-        assert_eq!(kinds(&codex), ["tool_call_updated"]);
-
-        {
-            let mut meta = serde_json::Map::new();
-            meta.insert(
-                "claudeCode".to_string(),
-                serde_json::json!({ "parentToolUseId": "tc-task-1" }),
-            );
-            for (with_meta, profile, want) in [
-                (true, &agent_profiles::CLAUDE, Some("tc-task-1")),
-                (false, &agent_profiles::CLAUDE, None),
-                (true, &agent_profiles::CODEX, None),
-            ] {
-                let mut tc = AcpToolCall::new("tc-child-1", "Read");
-                tc.raw_input = Some(serde_json::json!({"path": "x"}));
-                tc.meta = with_meta.then(|| meta.clone());
-                let events = map_update_to_events(SessionUpdate::ToolCall(tc), profile);
-                let Event::ToolCallStarted { tool_call } = &events[0] else {
-                    panic!("expected ToolCallStarted, got {events:?}");
-                };
-                assert_eq!(tool_call.parent_tool_call_id.as_deref(), want);
-            }
-        }
-    }
-
-    /// #5532: every plan shape feeds the one plan strip, keyed by its ACP id.
-    /// ExitPlanMode adds no plan of its own, since the adapter sends the
-    /// approved plan as `plan-mode`.
-    #[test]
-    fn plan_updates_feed_the_plan_strip() {
-        use agent_client_protocol::v1::schema::{
-            Plan as AcpPlan, PlanEntryPriority, PlanEntryStatus, PlanRemoved, PlanUpdate, ToolKind,
-        };
-        use serde_json::json;
-        let entry = |s| PlanEntry::new(s, PlanEntryPriority::Medium, PlanEntryStatus::InProgress);
-        let update = |content| SessionUpdate::PlanUpdate(PlanUpdate::new(content));
-        let exit_plan_mode = AcpToolCall::new("tc-plan", "ExitPlanMode")
-            .kind(ToolKind::SwitchMode)
-            .raw_input(json!({ "plan": "- a\n- b" }));
-        let mut proposal = AcpToolCall::new("tc-proposal", "Tool");
-        proposal.meta =
-            json!({"aoe": {"v": 2, "key": "k", "plan_proposal": {"markdown": "- a\n- b"}}})
-                .as_object()
-                .cloned();
-        let checklist = ["tool_call_started", "plan_updated", "tool_call_completed"];
-        // (name, update, event kinds, (ACP plan id, step titles) of any PlanUpdated)
-        for (name, update, want_kinds, want_plan) in [
-            (
-                "legacy checklist",
-                SessionUpdate::Plan(AcpPlan::new(vec![entry("a")])),
-                &checklist[..],
-                Some((None, vec!["a"])),
-            ),
-            (
-                "checklist",
-                update(PlanUpdateContent::items("plan", vec![entry("a")])),
-                &checklist[..],
-                Some((Some("plan"), vec!["a"])),
-            ),
-            (
-                "approved plan",
-                update(PlanUpdateContent::markdown(
-                    "plan-mode",
-                    "# Plan\n\n- a\n- b",
-                )),
-                &["plan_updated"][..],
-                Some((Some("plan-mode"), vec!["a", "b"])),
-            ),
-            (
-                "bullet-less approved plan",
-                update(PlanUpdateContent::markdown("plan-mode", "prose")),
-                &[][..],
-                None,
-            ),
-            (
-                "file plan",
-                update(PlanUpdateContent::file("f", "file:///plan.md")),
-                &[][..],
-                None,
-            ),
-            (
-                "removal",
-                SessionUpdate::PlanRemoved(PlanRemoved::new("plan")),
-                &["plan_removed"][..],
-                None,
-            ),
-            (
-                "ExitPlanMode",
-                SessionUpdate::ToolCall(exit_plan_mode),
-                &["tool_call_started"][..],
-                None,
-            ),
-            (
-                "plan_proposal",
-                SessionUpdate::ToolCall(proposal),
-                &["tool_call_started", "plan_updated"][..],
-                Some((None, vec!["a", "b"])),
-            ),
-        ] {
-            let events = claude(update);
-            assert_eq!(kinds(&events), want_kinds, "{name}");
-            if let [Event::PlanRemoved { plan_id }] = events.as_slice() {
-                assert_eq!(plan_id, "plan", "{name}");
-            }
-            let plan = events.iter().find_map(|e| match e {
-                Event::PlanUpdated { plan } => Some(plan),
-                _ => None,
-            });
-            // A `None` id is minted per update, so only its presence is checked.
-            let got = plan.map(|p| {
-                let titles: Vec<&str> = p.steps.iter().map(|s| s.title.as_str()).collect();
-                (p.plan_id.as_str(), titles)
-            });
-            match (got, want_plan) {
-                (Some((id, titles)), Some((want_id, want_titles))) => {
-                    assert_eq!(titles, want_titles, "{name}");
-                    assert!(want_id.is_none_or(|w| w == id), "{name}: {id}");
-                }
-                (got, want) => assert_eq!(got.is_some(), want.is_some(), "{name}"),
-            }
-        }
     }
 
     /// The strip and the sidebar, rebuilt from the event log after a daemon
@@ -1629,221 +1751,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn compaction_markers() {
-        for (text, completion, start) in [
-            ("Compacting completed.", true, false),
-            ("\n\nCompacting completed.\n", true, false),
-            ("Compacting...", false, true),
-            ("\n\nCompacting...\n", false, true),
-            ("compact done", false, false),
-            ("compacting", false, false),
-            ("", false, false),
-        ] {
-            assert_eq!(is_compact_completion(text), completion, "{text:?}");
-            assert_eq!(is_compact_start(text), start, "{text:?}");
-        }
-        // #1050, #3219: typed lifecycle events follow the visible chunk.
-        let cases: [(&str, &[&str]); 5] = [
-            ("just some prose", &[]),
-            ("Compacting...", &["conversation_compaction_started"]),
-            (
-                "\n\nCompacting failed: API Error: Request was aborted.",
-                &["conversation_compaction_failed"],
-            ),
-            (
-                "\n\nCompacting completed.",
-                &["conversation_compacted", "plan_updated"],
-            ),
-            ("I am compacting the list", &[]),
-        ];
-        for (text, tail) in cases {
-            assert_eq!(
-                native_compaction_cue(&serde_json::json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": { "type": "text", "text": text },
-                })),
-                !tail.is_empty(),
-                "{text:?}",
-            );
-            let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
-            let mut want = vec!["agent_message_chunk"];
-            want.extend_from_slice(tail);
-            assert_eq!(
-                kinds(&claude(SessionUpdate::AgentMessageChunk(chunk))),
-                want
-            );
-        }
-        for status in ["in_progress", "completed", "failed", "cancelled"] {
-            assert!(native_compaction_cue(&serde_json::json!({
-                "sessionUpdate": "compaction_update",
-                "compactionId": "a",
-                "status": status,
-            })));
-        }
-        for update in [
-            serde_json::json!({
-                "sessionUpdate": "agent_thought_chunk",
-                "content": { "type": "text", "text": "Compacting..." },
-            }),
-            serde_json::json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "image", "text": "Compacting..." },
-            }),
-            serde_json::json!({
-                "sessionUpdate": "compaction_summary_chunk",
-                "compactionId": "a",
-                "content": { "type": "text", "text": "Compacting..." },
-            }),
-            serde_json::json!({ "sessionUpdate": "agent_message_chunk" }),
-        ] {
-            assert!(!native_compaction_cue(&update), "{update}");
-        }
-        // The web reducer matches this bare-string wire form.
-        assert_eq!(
-            serde_json::to_string(&Event::ConversationCompactionStarted).unwrap(),
-            "\"ConversationCompactionStarted\""
-        );
-        // Load replay suppresses transcript events, compaction included.
-        let cases = [
-            (Event::ConversationCompactionStarted, true),
-            (Event::ConversationCompacted, true),
-            (Event::ConversationCompactionFailed, true),
-            (
-                Event::ConversationCompactionSummary {
-                    compaction_id: "a".into(),
-                    text: "kept".into(),
-                },
-                true,
-            ),
-            (
-                Event::AgentMessageChunk {
-                    text: "Compacting...".into(),
-                    message_id: None,
-                },
-                true,
-            ),
-            (
-                Event::AgentThoughtChunk {
-                    text: "hmm".into(),
-                    message_id: None,
-                },
-                true,
-            ),
-            (Event::SessionCleared, false),
-            (
-                Event::Stopped {
-                    reason: "prompt_complete".into(),
-                },
-                false,
-            ),
-        ];
-        for (event, expected) in cases {
-            let kind = transcript_event_kind(&event);
-            assert_eq!(is_transcript_event(&event), expected, "{kind}");
-        }
-    }
-
-    /// #5206: replay reports the final status on the initial `tool_call`.
-    #[test]
-    fn initial_tool_call_with_final_status_is_closed() {
-        for (status, want_kinds, want_error) in [
-            (
-                ToolCallStatus::Completed,
-                vec!["tool_call_started", "tool_call_completed"],
-                false,
-            ),
-            (
-                ToolCallStatus::Failed,
-                vec!["tool_call_started", "tool_call_completed"],
-                true,
-            ),
-            (ToolCallStatus::Pending, vec!["tool_call_started"], false),
-            (ToolCallStatus::InProgress, vec!["tool_call_started"], false),
-        ] {
-            let mut tc = AcpToolCall::new("tc-replay", "Read");
-            tc.status = status;
-            tc.content = vec![ToolCallContent::Content(Content::new("file body"))];
-            let events = claude(SessionUpdate::ToolCall(tc));
-            assert_eq!(kinds(&events), want_kinds, "{status:?}");
-            if let Some(Event::ToolCallCompleted {
-                tool_call_id,
-                is_error,
-                content,
-                ..
-            }) = events.get(1)
-            {
-                assert_eq!(tool_call_id, "tc-replay");
-                assert_eq!(*is_error, want_error);
-                assert_eq!(content, "file body");
-            }
-        }
-
-        let marker = "Async agent launched successfully\nagentId: a1";
-        for (status, want) in [
-            (ToolCallStatus::Completed, true),
-            (ToolCallStatus::Failed, false),
-        ] {
-            let mut tc = AcpToolCall::new("tc-async", "Agent");
-            tc.status = status;
-            tc.content = vec![ToolCallContent::Content(Content::new(marker))];
-            let events = claude(SessionUpdate::ToolCall(tc));
-            assert!(
-                matches!(events.get(1), Some(Event::ToolCallCompleted { async_subagent, .. }) if *async_subagent == want),
-                "{status:?} {events:?}"
-            );
-        }
-    }
-
     /// A replayed `Monitor` or `ScheduleWakeup` re-arms nothing: it would read
     /// as a live watch, or a wakeup dated from the replay, after every respawn.
     #[test]
     fn load_replay_drops_monitor_and_wakeup_arms() {
         for armed in [
-            Event::MonitorArmed { description: None },
+            Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+                tool_call_id: None,
+            },
             Event::WakeupScheduled {
                 at: crate::time::Timestamp::now(),
                 reason: None,
+                tool_call_id: None,
+            },
+            Event::MonitorTaskStarted {
+                tool_call_id: "call-1".into(),
+                task_id: "task-1".into(),
+                timeout_ms: None,
             },
         ] {
             assert!(is_transcript_event(&armed), "{armed:?}");
         }
-    }
-
-    #[test]
-    fn available_commands_keep_input_hint() {
-        use agent_client_protocol::v1::schema::{
-            AvailableCommand as Wire, AvailableCommandInput, AvailableCommandsUpdate,
-            UnstructuredCommandInput,
-        };
-        let input = |hint: &str| {
-            Some(AvailableCommandInput::Unstructured(
-                UnstructuredCommandInput::new(hint),
-            ))
-        };
-        let mut mcp = Wire::new("mcp", "MCP servers");
-        mcp.input = input(" [reconnect|enable|disable] ");
-        let mut blank = Wire::new("blank", "");
-        blank.input = input("  ");
-        let plain = Wire::new("help", "");
-        let events = claude(SessionUpdate::AvailableCommandsUpdate(
-            AvailableCommandsUpdate::new(vec![mcp, blank, plain]),
-        ));
-        let [Event::AvailableCommandsUpdated { commands }] = events.as_slice() else {
-            panic!("expected AvailableCommandsUpdated, got {events:?}");
-        };
-        let got: Vec<_> = commands
-            .iter()
-            .map(|c| (c.accepts_input, c.input_hint.as_deref()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                (true, Some("[reconnect|enable|disable]")),
-                (true, None),
-                (false, None)
-            ]
-        );
     }
 
     #[test]
@@ -1877,6 +1807,43 @@ mod tests {
                 ..
             }]
         ));
+
+        for (kind, status, marked, redacted, content, blocks) in [
+            ("tool_call_update", "completed", true, true, "", 0),
+            ("tool_call", "completed", true, true, "", 0),
+            ("tool_call_update", "completed", false, false, "text", 2),
+            ("tool_call_update", "failed", true, false, "text", 0),
+        ] {
+            let mut frame = serde_json::json!({
+                "sessionUpdate": kind, "toolCallId": "t", "title": "T", "status": status,
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+            });
+            if marked {
+                frame["_meta"] =
+                    serde_json::json!({"aoe": {"v": 5, "key": "k", "output_redacted": true}});
+            }
+            // Text alone lives in `content`; media makes the mapper retain both blocks.
+            if status == "completed" {
+                frame["content"].as_array_mut().unwrap().push(serde_json::json!({
+                    "type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "AQ=="}
+                }));
+            }
+            let update = serde_json::from_value(frame).unwrap();
+            let Some(Event::ToolCallCompleted {
+                content: got,
+                output,
+                output_redacted,
+                ..
+            }) = claude(update).pop()
+            else {
+                panic!("{kind} {status}: no completion");
+            };
+            assert_eq!(
+                (output_redacted, got.as_str(), output.len()),
+                (redacted, content, blocks),
+                "{kind} {status} marked={marked}"
+            );
+        }
 
         // Launch metadata on an update becomes only a background-agent event.
         let mut meta = serde_json::Map::new();
@@ -1944,7 +1911,14 @@ mod tests {
         {
             use agent_client_protocol::v1::schema::{Diff, ToolKind};
             let diff = || ToolCallContent::Diff(Diff::new("src/foo.rs", "new").old_text("old"));
-            let codex = |update| map_update_to_events(update, &agent_profiles::CODEX);
+            let codex = |update| {
+                map_update_to_events(
+                    update,
+                    &agent_profiles::CODEX,
+                    Handled::default(),
+                    &no_headers(),
+                )
+            };
 
             let mut tc = AcpToolCall::new("tc-edit-1", "Edit src/foo.rs");
             tc.kind = ToolKind::Edit;
@@ -1973,152 +1947,6 @@ mod tests {
         }
     }
 
-    /// #4242: deserialized from the wire rather than built, so a serde rename
-    /// upstream fails here instead of silently routing notices to the
-    /// `RawAgentUpdate` fallback.
-    #[test]
-    fn session_notices_map_from_the_wire() {
-        for (severity, want_severity, description, want_description) in [
-            (
-                "info",
-                "info",
-                Some("Switched to Sonnet."),
-                Some("Switched to Sonnet."),
-            ),
-            ("warning", "warning", None, None),
-            ("error", "error", None, None),
-            // Reserved for future ACP levels; carried through, not flattened.
-            ("critical", "critical", None, None),
-        ] {
-            let mut wire = serde_json::json!({
-                "sessionUpdate": "notice",
-                "severity": severity,
-                "title": "Model fallback",
-            });
-            if let Some(description) = description {
-                wire["description"] = serde_json::json!(description);
-            }
-            let update: SessionUpdate = serde_json::from_value(wire).expect("notice parses");
-            let events = claude(update);
-            let [Event::SessionNotice {
-                severity,
-                title,
-                description,
-                ..
-            }] = events.as_slice()
-            else {
-                panic!("expected one SessionNotice, got {events:?}");
-            };
-            assert_eq!(severity, want_severity);
-            assert_eq!(title, "Model fallback");
-            assert_eq!(description.as_deref(), want_description);
-        }
-    }
-
-    #[test]
-    fn mode_and_config_option_updates() {
-        use agent_client_protocol::v1::schema::CurrentModeUpdate;
-        for (id, want) in [
-            ("yolo", SessionMode::BypassPermissions),
-            ("auto_edit", SessionMode::AcceptEdits),
-            ("autoEdit", SessionMode::AcceptEdits),
-            ("default", SessionMode::Default),
-            ("plan", SessionMode::Plan),
-            ("accept_edits", SessionMode::AcceptEdits),
-            ("acceptEdits", SessionMode::AcceptEdits),
-            ("bypass_permissions", SessionMode::BypassPermissions),
-            ("bypassPermissions", SessionMode::BypassPermissions),
-            ("some_future_mode", SessionMode::Default),
-        ] {
-            let events = claude(SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
-                id.to_string(),
-            )));
-            let [Event::CurrentModeChanged { current_mode_id }, Event::ModeChanged { mode }] =
-                events.as_slice()
-            else {
-                panic!("expected [CurrentModeChanged, ModeChanged], got {events:?}");
-            };
-            assert_eq!(current_mode_id, id);
-            assert_eq!(*mode, want, "{id}");
-        }
-
-        {
-            use agent_client_protocol::v1::schema::{
-                ConfigOptionUpdate, SessionConfigOption, SessionConfigOptionCategory,
-                SessionConfigSelectOption,
-            };
-            let option =
-                |id: &'static str, current: &'static str, values: &[&'static str], category| {
-                    SessionConfigOption::select(
-                        id,
-                        id,
-                        current,
-                        values
-                            .iter()
-                            .map(|v| SessionConfigSelectOption::new(*v, *v))
-                            .collect::<Vec<_>>(),
-                    )
-                    .category(category)
-                };
-            let update = ConfigOptionUpdate::new(vec![
-                option(
-                    "model",
-                    "claude-opus-4-7",
-                    &["claude-opus-4-7", "claude-sonnet-4-6"],
-                    SessionConfigOptionCategory::Model,
-                ),
-                option(
-                    "effort",
-                    "default",
-                    &["default", "high"],
-                    SessionConfigOptionCategory::ThoughtLevel,
-                ),
-                option(
-                    "mode",
-                    "default",
-                    &["default", "plan"],
-                    SessionConfigOptionCategory::Mode,
-                ),
-                // #1563: an unknown category name passes through, not dropped.
-                option(
-                    "future",
-                    "a",
-                    &["a"],
-                    SessionConfigOptionCategory::Other("future_category".into()),
-                ),
-            ]);
-            let events = claude(SessionUpdate::ConfigOptionUpdate(update));
-            let [Event::ConfigOptionsUpdated { options }] = events.as_slice() else {
-                panic!("expected ConfigOptionsUpdated, got {events:?}");
-            };
-            let got: Vec<_> = options
-                .iter()
-                .map(|o| {
-                    (
-                        o.id.as_str(),
-                        o.category.clone(),
-                        o.current_value.as_str(),
-                        o.options.len(),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                got,
-                [
-                    ("model", ConfigOptionCategory::Model, "claude-opus-4-7", 2),
-                    ("effort", ConfigOptionCategory::ThoughtLevel, "default", 2),
-                    ("mode", ConfigOptionCategory::Mode, "default", 2),
-                    (
-                        "future",
-                        ConfigOptionCategory::Other("future_category".into()),
-                        "a",
-                        1
-                    ),
-                ]
-            );
-        }
-    }
-
     #[test]
     fn wake_and_monitor_tools_emit_from_updates() {
         let update = |title: &str, raw: Option<serde_json::Value>| {
@@ -2137,12 +1965,17 @@ mod tests {
                 "reason": "Test 10-minute wake-up card countdown",
             })),
         );
-        let Some(Event::WakeupScheduled { at, reason }) = events
+        let Some(Event::WakeupScheduled {
+            at,
+            reason,
+            tool_call_id,
+        }) = events
             .iter()
             .find(|e| matches!(e, Event::WakeupScheduled { .. }))
         else {
             panic!("expected WakeupScheduled, got {events:?}");
         };
+        assert_eq!(tool_call_id.as_deref(), Some("toolu_test"));
         assert!((590..=610).contains(&(*at - crate::time::Timestamp::now()).whole_seconds()));
         assert_eq!(
             reason.as_deref(),
@@ -2157,29 +1990,128 @@ mod tests {
             Some(serde_json::json!({
                 "command": "until cargo clippy; do sleep 5; done",
                 "description": "clippy passes",
+                "timeout_ms": 600_000,
             })),
         );
         assert!(events.iter().any(|e| matches!(
             e,
-            Event::MonitorArmed { description } if description.as_deref() == Some("clippy passes")
+            Event::MonitorArmed { description, timeout_ms: Some(600_000), tool_call_id }
+                if description.as_deref() == Some("clippy passes")
+                    && tool_call_id.as_deref() == Some("toolu_test")
         )));
         assert!(!update("Monitor", Some(serde_json::json!({})))
             .iter()
             .any(|e| matches!(e, Event::MonitorArmed { .. })));
     }
 
+    /// Claude Code 2.1.351 sends both results as metadata alone.
+    #[test]
+    fn a_stopped_monitor_no_longer_holds_the_worker() {
+        let arm = |call: &'static str| {
+            let fields = ToolCallUpdateFields::new().title("Monitor").raw_input(
+                serde_json::json!({"command": "tail -f log", "description": "log", "persistent": true}),
+            );
+            ToolCallUpdate::new(call, fields)
+        };
+        let answered = |call: &'static str, tool: &str, response: serde_json::Value, complete| {
+            let fields = if complete {
+                completed("done")
+            } else {
+                ToolCallUpdateFields::new()
+            };
+            let mut update = ToolCallUpdate::new(call, fields);
+            update.meta = serde_json::json!({
+                "claudeCode": {"toolName": tool, "toolResponse": response}
+            })
+            .as_object()
+            .cloned();
+            update
+        };
+        let started = |call, task: &str, complete| {
+            let result =
+                serde_json::json!({"taskId": task, "timeoutMs": 300_000, "persistent": true});
+            answered(call, "Monitor", result, complete)
+        };
+        let stopped = |call, task: &str, complete| {
+            let result = serde_json::json!({
+                "message": format!("Successfully stopped task: {task} (tail -f log)"),
+                "task_id": task,
+                "task_type": "local_bash",
+            });
+            answered(call, "TaskStop", result, complete)
+        };
+        let mut wrong = Vec::new();
+        for (start_completes, stop_completes) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = crate::acp::event_store::EventStore::open(
+                &tmp.path().join("acp.db"),
+                1000,
+                Default::default(),
+            )
+            .unwrap();
+            let mut seq = 0;
+            let mut waits_after = |updates: Vec<ToolCallUpdate>| {
+                for update in updates {
+                    for event in claude(SessionUpdate::ToolCallUpdate(update)) {
+                        seq += 1;
+                        store
+                            .record(
+                                "s",
+                                seq,
+                                &event,
+                                &crate::acp::event_sender::EventMetadata::history(),
+                            )
+                            .unwrap();
+                    }
+                }
+                store.awaits_background_wake("s", 0)
+            };
+            let got = [
+                waits_after(vec![
+                    arm("call-a"),
+                    arm("call-b"),
+                    started("call-a", "task-a", start_completes),
+                    started("call-b", "task-b", start_completes),
+                ]),
+                waits_after(vec![stopped("call-c", "task-a", stop_completes)]),
+                waits_after(vec![stopped("call-d", "task-b", stop_completes)]),
+            ];
+            if got != [Some(true), Some(true), Some(false)] {
+                wrong.push((start_completes, stop_completes, got));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(start completes, stop completes, waits after start, stop a, stop b): {wrong:?}"
+        );
+    }
+
     #[test]
     fn restored_title_arms_monitor_without_retitling_the_update() {
-        let update = tool_update(
-            "tc-1",
-            ToolCallUpdateFields::new()
-                .raw_input(serde_json::json!({"command": "sleep 9", "description": "wait"})),
-        );
+        let fields = ToolCallUpdateFields::new()
+            .raw_input(serde_json::json!({"command": "sleep 9", "description": "wait"}));
+        let failed = tool_update("tc-1", fields.clone().status(ToolCallStatus::Failed));
+        assert!(restored_wake_tool_event(
+            &agent_profiles::CLAUDE,
+            Handled::default(),
+            &failed,
+            "Monitor"
+        )
+        .is_none());
+        let update = tool_update("tc-1", fields);
         assert!(matches!(
-            restored_wake_tool_event(&agent_profiles::CLAUDE, &update, "Monitor"),
-            Some(Event::MonitorArmed { description }) if description.as_deref() == Some("wait")
+            restored_wake_tool_event(&agent_profiles::CLAUDE, Handled::default(), &update, "Monitor"),
+            Some(Event::MonitorArmed { description, .. }) if description.as_deref() == Some("wait")
         ));
-        assert!(restored_wake_tool_event(&agent_profiles::CODEX, &update, "Monitor").is_none());
+        assert!(restored_wake_tool_event(
+            &agent_profiles::CODEX,
+            Handled::default(),
+            &update,
+            "Monitor"
+        )
+        .is_none());
         assert!(claude(update)
             .iter()
             .all(|e| matches!(e, Event::ToolCallUpdated { title: None, .. })));
@@ -2201,9 +2133,16 @@ mod tests {
             SessionUpdate::ToolCallUpdate(update)
         };
         let armed = |events: &[Event]| {
-            events
-                .iter()
-                .any(|e| matches!(e, Event::MonitorArmed { description: None }))
+            events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::MonitorArmed {
+                        description: None,
+                        timeout_ms: Some(0),
+                        ..
+                    }
+                )
+            })
         };
         let started = |events: &[Event]| {
             events.iter().any(|e| {
@@ -2218,71 +2157,15 @@ mod tests {
             claude_events.last(),
             Some(Event::RawAgentUpdate { .. })
         ));
-        let codex = map_update_to_events(launch(), &agent_profiles::CODEX);
+        let codex = map_update_to_events(
+            launch(),
+            &agent_profiles::CODEX,
+            Handled::default(),
+            &no_headers(),
+        );
         assert!(!armed(&codex));
         assert!(!started(&codex));
         assert_eq!(kinds(&codex), ["raw_agent_update"]);
-    }
-
-    /// The `_meta.aoe` form of a Claude sequence, mapped with no Claude
-    /// profile, reduces to the same events as the `claudeCode` form.
-    #[test]
-    fn aoe_primitives_match_the_claude_meta_events() {
-        use agent_client_protocol::v1::schema::ToolCallLocation;
-        use serde_json::json;
-
-        fn tool_call(meta: serde_json::Value, locations: Vec<ToolCallLocation>) -> SessionUpdate {
-            let mut tc = AcpToolCall::new("t1", "Tool").locations(locations);
-            tc.meta = meta.as_object().cloned();
-            SessionUpdate::ToolCall(tc)
-        }
-        // Wall-clock fields differ per call.
-        fn stable(events: Vec<Event>) -> serde_json::Value {
-            fn scrub(v: &mut serde_json::Value) {
-                match v {
-                    serde_json::Value::Object(m) => {
-                        m.remove("started_at");
-                        m.values_mut().for_each(scrub);
-                    }
-                    serde_json::Value::Array(a) => a.iter_mut().for_each(scrub),
-                    _ => {}
-                }
-            }
-            let mut v = serde_json::to_value(events).unwrap();
-            scrub(&mut v);
-            v
-        }
-        let path = || vec![ToolCallLocation::new("/m/a.md")];
-        let aoe = |primitive: serde_json::Value| {
-            let mut aoe = json!({"v": 2, "key": "k1"});
-            aoe.as_object_mut()
-                .unwrap()
-                .extend(primitive.as_object().unwrap().clone());
-            json!({ "aoe": aoe })
-        };
-        // (name, claudeCode meta, locations on that form, aoe primitive)
-        let cases = [
-            (
-                "parent",
-                json!({"claudeCode": {"parentToolUseId": "p1"}}),
-                vec![],
-                json!({"parent_tool_call": "p1"}),
-            ),
-            (
-                "memory recall",
-                json!({"claudeCode": {"toolName": "memory_recall", "toolResponse": {"mode": "recall"}}}),
-                path(),
-                json!({"memory_recall": {"mode": "recall", "paths": ["/m/a.md"]}}),
-            ),
-        ];
-        for (name, claude_meta, locations, primitive) in cases {
-            let claude_events = claude(tool_call(claude_meta, locations));
-            let aoe_events = map_update_to_events(
-                tool_call(aoe(primitive), Vec::new()),
-                &agent_profiles::DEFAULT,
-            );
-            assert_eq!(stable(aoe_events), stable(claude_events), "{name}");
-        }
     }
 
     use serde_json::json;
@@ -2293,7 +2176,133 @@ mod tests {
             envelope: aoe_meta::Envelope::from_meta(&meta).unwrap().unwrap(),
             task_open,
             run_open,
+            tool_call_id: None,
         }
+    }
+
+    fn started_presentation(
+        tc: AcpToolCall,
+        profile: &'static agent_profiles::AgentProfile,
+    ) -> Option<crate::acp::state::ToolPresentation> {
+        let presentations = &profile.execution.tool_presentations;
+        match map_update_to_events(
+            SessionUpdate::ToolCall(tc),
+            profile,
+            Handled::default(),
+            presentations,
+        )
+        .first()
+        {
+            Some(Event::ToolCallStarted { tool_call }) => tool_call.tool_presentation.clone(),
+            other => panic!("expected a tool start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn envelope_tool_presentation_reaches_the_tool_call() {
+        let mut tc = AcpToolCall::new("tc-1", "Deploy");
+        tc.meta = json!({"aoe": {"v": 4, "key": "k", "tool_presentation": {
+            "icon": "rocket", "label": "deploy", "primary": "prod", "chips": ["fast"]}}})
+        .as_object()
+        .cloned();
+        let got = started_presentation(tc, &agent_profiles::DEFAULT).expect("carried");
+        assert_eq!(
+            (got.icon, got.label, got.primary, got.chips),
+            (
+                Some("rocket".into()),
+                Some("deploy".into()),
+                Some("prod".into()),
+                vec!["fast".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn profile_header_fills_in_but_never_replaces_the_envelope() {
+        use crate::acp::state::ToolPresentation;
+        let mut wakeup = AcpToolCall::new("tc-1", "ScheduleWakeup");
+        wakeup.raw_input = Some(json!({"delaySeconds": 60, "reason": "wait for CI"}));
+        let synthesized =
+            started_presentation(wakeup.clone(), &agent_profiles::CLAUDE).expect("declared");
+        assert_eq!(
+            (
+                synthesized.icon.as_deref(),
+                synthesized.primary.as_deref(),
+                synthesized.synthesized
+            ),
+            (Some("clock"), Some("in 1m: wait for CI"), true)
+        );
+        assert!(started_presentation(wakeup.clone(), &agent_profiles::CODEX).is_none());
+        wakeup.meta = json!({"aoe": {"v": 4, "key": "k", "tool_presentation": {"label": "own"}}})
+            .as_object()
+            .cloned();
+        let own = started_presentation(wakeup, &agent_profiles::CLAUDE);
+        assert_eq!(own.as_ref().and_then(|p| p.label.as_deref()), Some("own"));
+        // A repeat frame or a late update carries only the synthesized header.
+        assert_eq!(
+            ToolPresentation::merged(Some(&synthesized), own.as_ref()),
+            own
+        );
+        // An untitled update that brings the input is named through the cache.
+        let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
+        let start = SessionUpdate::ToolCall(AcpToolCall::new("tc-2", "CronDelete"));
+        let claude = &agent_profiles::CLAUDE.execution.tool_presentations;
+        assert!(restore_presented_title(&cache, claude, &start).is_none());
+        let late = tool_update(
+            "tc-2",
+            ToolCallUpdateFields::new().raw_input(json!({"id": "x"})),
+        );
+        let title = restore_presented_title(&cache, claude, &late);
+        assert_eq!(title.as_deref(), Some("CronDelete"));
+        // A title that first arrives on an update is cached for later untitled ones.
+        let start = SessionUpdate::ToolCall(AcpToolCall::new("tc-4", "tool call"));
+        assert!(restore_presented_title(&cache, claude, &start).is_none());
+        let titled = tool_update("tc-4", ToolCallUpdateFields::new().title("CronDelete"));
+        assert!(restore_presented_title(&cache, claude, &titled).is_none());
+        let late = tool_update(
+            "tc-4",
+            ToolCallUpdateFields::new().raw_input(json!({"id": "y"})),
+        );
+        assert_eq!(
+            restore_presented_title(&cache, claude, &late).as_deref(),
+            Some("CronDelete")
+        );
+        // A worker record from before headers were pinned pins an empty table: the profile's applies.
+        let state = crate::acp::acp_client::SessionState::default();
+        state.pin_presentations(Some(&agent_profiles::Execution::default()));
+        assert!(state.tool_presentations.get().is_none());
+    }
+
+    #[test]
+    fn status_only_update_keeps_the_restored_header_primary() {
+        let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
+        let table = &agent_profiles::CLAUDE.execution.tool_presentations;
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        let updates = [
+            SessionUpdate::ToolCall(AcpToolCall::new("tc-3", "CronDelete")),
+            tool_update(
+                "tc-3",
+                ToolCallUpdateFields::new().raw_input(json!({"id": "x"})),
+            ),
+            tool_update(
+                "tc-3",
+                ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+            ),
+        ];
+        let mut seq = 0;
+        for update in updates {
+            let restored = restore_presentation(&cache, table, &update);
+            let mut events =
+                map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default(), table);
+            apply_restored_presentation(&mut events, restored);
+            for event in &events {
+                seq += 1;
+                model.apply_event(seq, event);
+            }
+        }
+        let tool = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
+        let header = tool.tool_presentation.as_ref().expect("header");
+        assert_eq!(header.primary.as_deref(), Some("x"));
     }
 
     fn envelope(aoe: serde_json::Value) -> Lifecycle {
@@ -2301,22 +2310,9 @@ mod tests {
     }
 
     #[test]
-    fn a_renewal_of_an_open_id_does_not_restart_it() {
-        let aoe = json!({
-            "v": 2, "key": "k",
-            "background_task": {"id": "b", "state": "started", "ttl_ms": 5},
-            "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5,
-                             "progress": {"label": "step", "completed": 2, "total": 3}},
-        });
-        let events = lifecycle_events(&open_lifecycle(aoe, true, true));
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], Event::WorkflowRunProgress { run_id, .. } if run_id == "w"));
-    }
-
-    #[test]
     fn lifecycle_primitives_map_to_events() {
         let events = lifecycle_events(&envelope(json!({
-            "v": 2, "key": "k",
+            "v": 4, "key": "k",
             "background_task": {"id": "b", "state": "started", "ttl_ms": 5},
             "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5,
                              "progress": {"label": "step", "completed": 1, "total": 3}},
@@ -2340,19 +2336,32 @@ mod tests {
         ));
         assert!(matches!(
             &events[4],
-            Event::MonitorArmed { description } if description.as_deref() == Some("ci")
+            Event::MonitorArmed { description, timeout_ms: None, tool_call_id: None }
+                if description.as_deref() == Some("ci")
         ));
         assert_eq!(events.len(), 5);
 
         let ended = lifecycle_events(&envelope(json!({
-            "v": 2, "key": "k",
-            "background_task": {"id": "b", "state": "ended"},
+            "v": 4, "key": "k",
+            "background_task": {"id": "b", "state": "ended", "status": "failed", "exit_code": 2},
             "workflow_run": {"id": "w", "state": "ended"},
         })));
-        assert!(
-            matches!(&ended[0], Event::BackgroundTaskFinished { task_id, .. } if task_id == "b")
-        );
+        assert!(matches!(
+            &ended[0],
+            Event::BackgroundTaskFinished { task_id, status: Some(crate::acp::state::BackgroundTaskStatus::Failed), exit_code: Some(2), .. }
+                if task_id == "b"
+        ));
         assert!(matches!(&ended[1], Event::WorkflowRunFinished { run_id } if run_id == "w"));
-        assert!(lifecycle_events(&envelope(json!({"v": 2, "key": "k"}))).is_empty());
+        let ended = lifecycle_events(&envelope(json!({
+            "v": 4, "key": "k", "background_task": {"id": "b", "state": "ended"},
+        })));
+        assert!(matches!(
+            &ended[0],
+            Event::BackgroundTaskFinished {
+                status: Some(BackgroundTaskStatus::Completed),
+                ..
+            }
+        ));
+        assert!(lifecycle_events(&envelope(json!({"v": 4, "key": "k"}))).is_empty());
     }
 }

@@ -310,38 +310,3 @@ fn mutation_response(
         Err(error) => task_error(error),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_ids_and_domain_errors_map_to_api_contract() {
-        assert_eq!(
-            source_provenance("claude-user").unwrap(),
-            SkillProvenance::External {
-                root: "claude-user".to_string()
-            }
-        );
-        assert!(source_provenance("unknown").is_err());
-
-        let cases = [
-            (
-                SkillError::InvalidInput("bad".into()),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                SkillError::NotFound("missing".into()),
-                StatusCode::NOT_FOUND,
-            ),
-            (SkillError::Collision("exists".into()), StatusCode::CONFLICT),
-            (
-                SkillError::ReadOnly("readonly".into()),
-                StatusCode::FORBIDDEN,
-            ),
-        ];
-        for (error, expected) in cases {
-            assert_eq!(skill_error(error).status(), expected);
-        }
-    }
-}

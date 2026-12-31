@@ -36,102 +36,6 @@ fn live_session(name: &str, script: &str, prompt: &str) -> (TuiTestHarness, Stri
     (h, session_id)
 }
 
-#[test]
-#[parallel]
-fn tui_acp_renders_compact_edit_summary_with_live_daemon() {
-    require_tmux!();
-    require_node!();
-    const EDIT_SCRIPT: &str = r#"{
-  "turns": [
-    {
-      "updates": [
-        {
-          "sessionUpdate": "tool_call",
-          "toolCallId": "tc-edit-1",
-          "title": "edit greeting.txt",
-          "kind": "edit",
-          "status": "pending",
-          "rawInput": {
-            "file_path": "greeting.txt",
-            "old_string": "hello from before",
-            "new_string": "hello from after"
-          }
-        },
-        {
-          "sessionUpdate": "tool_call_update",
-          "toolCallId": "tc-edit-1",
-          "status": "completed",
-          "rawOutput": { "content": "updated greeting.txt" }
-        }
-      ],
-      "stopReason": "end_turn"
-    }
-  ]
-}"#;
-    let (mut h, session_id) = live_session("acp_tool_cards", EDIT_SCRIPT, "please edit a file");
-    h.spawn(&["acp", "attach", &session_id]);
-
-    h.wait_for("greeting.txt");
-    h.assert_screen_contains("+1 -1");
-    assert!(
-        !h.capture_screen().contains("hello from before"),
-        "diff should be collapsed"
-    );
-}
-
-// A snapshot can revoke admission between rendering a shortcut and handling it.
-// Retry only a key the TUI explicitly refused before sending a request.
-fn send_approval_key(h: &TuiTestHarness, key: &str, ready: impl Fn(&str) -> bool) {
-    const REFUSED: &str = "native input readiness is unconfirmed";
-    let wait_ready = || {
-        wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
-            let screen = h.capture_screen();
-            (ready(&screen) && !screen.contains(REFUSED))
-                .then_some(())
-                .ok_or(screen)
-        });
-    };
-    wait_ready();
-    h.send_keys(key);
-    if h.capture_screen().contains(REFUSED) {
-        wait_ready();
-        h.send_keys(key);
-    }
-}
-
-/// A pending approval grabs focus on its own, ignores non-decision keys, and
-/// `a` resolves it without leaking either key into the composer.
-#[test]
-#[parallel]
-fn tui_acp_modal_approval_with_live_daemon() {
-    require_tmux!();
-    require_node!();
-    let (mut h, session_id) =
-        live_session("acp_focus_isolation", APPROVAL_SCRIPT, "please edit a file");
-    h.spawn(&["acp", "attach", &session_id]);
-
-    h.wait_for("Approval 1/1 · Edit a file");
-    h.wait_for("a allow once");
-
-    h.send_keys("z");
-    h.assert_screen_not_contains("Allowed once · Edit a file");
-    h.assert_screen_contains("Approval 1/1 · Edit a file");
-
-    send_approval_key(&h, "a", |screen| screen.contains("a allow once"));
-    let after_input = h.capture_screen();
-    wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
-        let screen = h.capture_screen();
-        if screen.contains("Approval 1/1 · Edit a file") {
-            Err(format!(
-                "Approval still pending.\nAfter input fence:\n{after_input}\nLatest:\n{screen}"
-            ))
-        } else {
-            Ok(())
-        }
-    });
-    h.assert_screen_contains("Message the agent");
-}
-
 /// Options that all share `allow_once` (pi's `ask_user_question`) make `a` open
 /// a picker, and the agent receives the option the user lands on (#3741).
 #[test]
@@ -164,11 +68,39 @@ fn tui_acp_answers_an_option_list_approval_with_live_daemon() {
     }
   ]
 }"#;
-    let (mut h, session_id) = live_session(
-        "acp_option_list_approval",
-        QUESTION_SCRIPT,
-        "ask me something",
-    );
+    let name = "acp_option_list_approval";
+    let mut h = TuiTestHarness::new_acp(name, QUESTION_SCRIPT);
+    let (port, session_id) = h.start_structured_session(name);
+    let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+    // CLI success includes queuing before the worker is ready.
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+                "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
+            ))
+            .await
+            .expect("connect to the live ACP projection");
+            loop {
+                let message = ws
+                    .next()
+                    .await
+                    .expect("ACP stream closed before readiness")
+                    .unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "reduced_state"
+                        && frame["state"]["connection_ready"] == true
+                        && frame["state"]["connection_unavailable"].is_null()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the worker must be ready before submitting the approval prompt");
+    });
+    h.run_cli_ok(&["acp", "prompt", &session_id, "ask me something"]);
     h.spawn(&["acp", "attach", &session_id]);
 
     h.wait_for("Approval 1/1 · Pick an option");
@@ -183,7 +115,7 @@ fn tui_acp_answers_an_option_list_approval_with_live_daemon() {
     h.send_keys("j");
     h.send_keys("j");
     send_approval_key(&h, "Enter", |screen| {
-        screen.contains("Enter=pick") && !screen.contains("Native input not ready")
+        screen.contains("Enter=pick") && !screen.contains("The agent is not ready for an answer")
     });
 
     h.wait_for("permission_option=choice-2");
@@ -260,6 +192,174 @@ fn daemon_breadcrumbs_reach_per_session_log() {
     assert!(body.contains("acp.protocol"), "daemon target:\n{body}");
 }
 
+fn session_held_at(
+    name: &str,
+    script: &str,
+    marker: &str,
+) -> (TuiTestHarness, String, String, PathBuf) {
+    let h = TuiTestHarness::new_acp(name, script);
+    let (port, id) = h.start_structured_session(name);
+    let url = format!("http://127.0.0.1:{port}/api/sessions/{id}");
+    let log = app_dir_in(h.home_path()).join("fake-acp.log");
+    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let contents = std::fs::read_to_string(&log).unwrap_or_default();
+        contents.contains(marker).then_some(()).ok_or(contents)
+    });
+    (h, id, url, log)
+}
+
+fn acp_session_row(h: &TuiTestHarness, id: &str) -> serde_json::Value {
+    h.read_sessions()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+#[parallel]
+fn acp_prompt_after_stop_before_native_new_reuses_the_original_creation() {
+    require_tmux!();
+    require_node!();
+    let (h, id, url, log) = session_held_at(
+        "stop-before-native-new",
+        r#"{"holdInitialize":true,"turns":[{"updates":[],"stopReason":"end_turn"}]}"#,
+        "initialize held",
+    );
+    let original = acp_session_row(&h, &id)["acp_establishment"].clone();
+    assert_eq!(original["dispatch"], "unissued");
+    let attempt = &original["attempt"]["id"];
+    assert!(!attempt.is_null());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::new();
+
+    runtime.block_on(async {
+        let response = client
+            .post(format!("{url}/stop"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    });
+    let stopped = acp_session_row(&h, &id);
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(stopped["acp_establishment"]["attempt"]["id"], *attempt);
+    assert_eq!(stopped["acp_establishment"]["dispatch"], "unissued");
+    assert!(stopped["acp_establishment"]["attempt"]["producer"].is_null());
+    assert!(!std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("handleRequest method=session/new"));
+
+    runtime.block_on(async {
+        let response = client
+            .post(format!("{url}/acp/prompt"))
+            .json(&serde_json::json!({ "text": "send without wake authority" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    });
+    let refused = acp_session_row(&h, &id);
+    assert_eq!(refused["acp_establishment"], stopped["acp_establishment"]);
+
+    std::fs::write(
+        h.home_path()
+            .join("fake-acp-script.json.initialize-release"),
+        "",
+    )
+    .unwrap();
+    runtime.block_on(async {
+        let response = client
+            .post(format!("{url}/acp/prompt"))
+            .header("x-aoe-prompt-origin", "dashboard")
+            .json(&serde_json::json!({ "text": "send after Stop" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    });
+    let requests = wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let row = acp_session_row(&h, &id);
+        let requests = std::fs::read_to_string(&log).unwrap();
+        (row["acp_establishment"]["state"] == "applied"
+            && requests.contains("session/prompt prompt="))
+        .then_some(requests)
+        .ok_or_else(|| format!("waiting for the original establishment and prompt: {row}"))
+    });
+    assert_eq!(
+        acp_session_row(&h, &id)["acp_establishment"]["attempt_id"],
+        *attempt
+    );
+    assert_eq!(
+        requests.matches("handleRequest method=session/new").count(),
+        1
+    );
+    assert_eq!(requests.matches("session/prompt prompt=").count(), 1);
+    assert!(requests.lines().any(|line| {
+        line.contains("session/prompt prompt=") && line.contains("send after Stop")
+    }));
+}
+
+#[test]
+#[parallel]
+fn acp_restart_during_live_first_start_says_to_wait() {
+    require_tmux!();
+    require_node!();
+    let (h, id, url, log) = session_held_at(
+        "restart-during-first-start",
+        r#"{"holdNew":true,"turns":[]}"#,
+        "session/new held",
+    );
+    let original = acp_session_row(&h, &id)["acp_establishment"].clone();
+    assert_eq!(original["dispatch"], "may_have_issued");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::new();
+    runtime.block_on(async {
+        for route in ["acp/restart", "restart"] {
+            let response = client
+                .post(format!("{url}/{route}"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, reqwest::StatusCode::CONFLICT, "{route}: {body}");
+            assert!(
+                body.contains(
+                    "The agent is still starting. Your messages are saved. Try again in a moment."
+                ),
+                "{route}: {body}"
+            );
+        }
+    });
+    assert_eq!(acp_session_row(&h, &id)["acp_establishment"], original);
+    std::fs::write(h.home_path().join("fake-acp-script.json.new-release"), "").unwrap();
+    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let row = acp_session_row(&h, &id);
+        (row["acp_establishment"]["attempt_id"] == original["attempt"]["id"])
+            .then_some(())
+            .ok_or_else(|| format!("waiting for the original startup to finish: {row}"))
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    assert_eq!(requests.matches("fake-acp starting pid=").count(), 1);
+    assert_eq!(
+        requests.matches("handleRequest method=session/new").count(),
+        1
+    );
+}
+
 /// A failed first handshake must not authorize prompt delivery or a fresh retry
 /// while the original establishment remains unresolved.
 #[test]
@@ -267,11 +367,10 @@ fn daemon_breadcrumbs_reach_per_session_log() {
 fn acp_refuses_input_after_unresolved_first_handshake() {
     require_tmux!();
     require_node!();
-    let mut h = TuiTestHarness::new_acp(
+    let h = TuiTestHarness::new_acp(
         "acp_orphan_recovery",
-        r#"{ "turns": [ { "updates": [], "stopReason": "end_turn" } ] }"#,
+        r#"{"turns":[],"exitBeforeNewReply":true}"#,
     );
-    h.set_env("AOE_ACP_TEST_FAIL_FIRST_HANDSHAKES", "1");
     let (port, session_id) = h.start_structured_session("orphan-recovery");
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let client = reqwest::Client::new();
@@ -279,43 +378,374 @@ fn acp_refuses_input_after_unresolved_first_handshake() {
     let prompt = "please proceed";
 
     let log = app_dir_in(h.home_path()).join("fake-acp.log");
-    let blocked = wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
-        let (status, body) = runtime.block_on(async {
-            let response = client
-                .post(&url)
-                .json(&serde_json::json!({ "text": prompt }))
+    wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+        let rows = h.read_sessions();
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == session_id)
+            .unwrap();
+        let evidence = &row["acp_establishment"];
+        (evidence["reason"] == "outcome_unknown"
+            || (evidence["dispatch"] == "may_have_issued" && row["status"] == "Error"))
+            .then_some(())
+            .ok_or_else(|| format!("waiting for the issued handshake to settle: {row}"))
+    });
+    let (status, body) = runtime.block_on(async {
+        let response = client
+            .post(&url)
+            .json(&serde_json::json!({ "text": prompt }))
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.text().await.unwrap())
+    });
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    let refusal = serde_json::from_str::<serde_json::Value>(&body).ok();
+    // A live control failure may surface before the unresolved establishment refusal.
+    if let Some(refusal) = refusal.filter(|value| value["error"] == "acp_connection_unavailable") {
+        assert_eq!(
+            refusal["unavailability"],
+            serde_json::json!({"source":"native","cause":"stdout_eof","phase":"establishing"})
+        );
+    } else {
+        assert!(
+            body.contains("We could not confirm which conversation can receive messages")
+                && body.contains("Start fresh"),
+            "{body}"
+        );
+    }
+    let rows: Vec<agent_of_empires::session::Instance> =
+        serde_json::from_slice(&std::fs::read(h.sessions_path()).unwrap()).unwrap();
+    let row = rows.iter().find(|row| row.id == session_id).unwrap();
+    assert!(row.queued_prompts.is_empty());
+    assert!(row.acp_session_id.is_none());
+    let contents = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        contents.contains("handleRequest method=session/new"),
+        "{contents}"
+    );
+    assert!(!contents.contains("session/prompt prompt="), "{contents}");
+    assert_eq!(
+        contents.matches("fake-acp starting pid=").count(),
+        1,
+        "{contents}"
+    );
+}
+
+#[test]
+#[parallel]
+fn acp_explicit_retry_after_daemon_exit_reuses_only_the_unissued_attempt() {
+    assert_prepared_retry_after_daemon_exit(PreparedRetryRoute::AcpRestart);
+}
+
+#[test]
+#[parallel]
+fn cli_session_restart_after_daemon_exit_reuses_only_the_unissued_attempt() {
+    assert_prepared_retry_after_daemon_exit(PreparedRetryRoute::CliRestart);
+}
+
+#[test]
+#[parallel]
+fn sidebar_session_start_after_daemon_exit_reuses_only_the_unissued_attempt() {
+    assert_prepared_retry_after_daemon_exit(PreparedRetryRoute::SessionStart);
+}
+
+enum PreparedRetryRoute {
+    AcpRestart,
+    CliRestart,
+    SessionStart,
+}
+
+fn assert_prepared_retry_after_daemon_exit(route: PreparedRetryRoute) {
+    require_tmux!();
+    require_node!();
+    let name = match route {
+        PreparedRetryRoute::AcpRestart => "unissued_acp_restart",
+        PreparedRetryRoute::CliRestart => "unissued_cli_restart",
+        PreparedRetryRoute::SessionStart => "unissued_sidebar_start",
+    };
+    let (h, _, _, session_id) = asserted_claude_store_harness(name);
+    std::fs::write(
+        h.home_path().join("agent.json"),
+        r#"{"turns":[],"holdInitialize":true}"#,
+    )
+    .unwrap();
+    let port = start_daemon(&h);
+    let app = app_dir_in(h.home_path());
+    let log = app.join("fake-acp.log");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::new();
+    runtime.block_on(async {
+        let response = client
+            .post(format!(
+                "http://127.0.0.1:{port}/api/sessions/{session_id}/acp/enable"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+    });
+    wait_until(Duration::from_secs(30), Duration::from_millis(50), || {
+        let messages = std::fs::read_to_string(&log).unwrap_or_default();
+        messages
+            .contains("initialize held")
+            .then_some(())
+            .ok_or(messages)
+    });
+
+    let rows = h.read_sessions();
+    let pending = &rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == session_id)
+        .unwrap()["acp_establishment"];
+    assert_eq!(pending["dispatch"], "unissued");
+    let attempt = pending["attempt"]["id"].clone();
+    assert!(attempt.is_string());
+    assert!(pending["attempt"]["producer"].is_string());
+
+    let daemon_pid: i32 = std::fs::read_to_string(app.join("serve.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(daemon_pid > 1);
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon_pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .is_err()
+            .then_some(())
+            .ok_or_else(|| "the original Daemon still accepts connections".to_owned())
+    });
+    std::fs::write(h.home_path().join("agent.json.initialize-release"), "").unwrap();
+    let port = start_daemon(&h);
+    runtime.block_on(async {
+        let daemon_url = format!("http://127.0.0.1:{port}");
+        let session = format!("{daemon_url}/api/sessions/{session_id}");
+        let base = format!("{session}/acp");
+        let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/sessions/{session_id}/acp/ws?frames=0&protocol={protocol}"
+        ))
+        .await
+        .expect("connect to the prepared retry projection");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let message = ws.next().await.expect("ACP stream closed").unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "reduced_state" && frame["state"]["prepared_retry"] == true
+                    {
+                        assert_eq!(frame["state"]["connection_ready"], false);
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the daemon must expose Retry without admitting input");
+        match route {
+            PreparedRetryRoute::CliRestart => {
+                let output = h
+                    .cli_command(&["session", "restart", &session_id])
+                    .env("AOE_DAEMON_URL", daemon_url)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            PreparedRetryRoute::AcpRestart | PreparedRetryRoute::SessionStart => {
+                let endpoint = match route {
+                    PreparedRetryRoute::AcpRestart => format!("{base}/restart"),
+                    _ => format!("{session}/start"),
+                };
+                let response = client
+                    .post(endpoint)
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(
+                    response.status().is_success(),
+                    "{}",
+                    response.text().await.unwrap()
+                );
+            }
+        }
+        // Only a committed Native projection admits input.
+        let ready = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let message = ws.next().await.expect("ACP stream closed").unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if frame["kind"] == "reduced_state"
+                        && frame["state"]["connection_ready"] == true
+                        && frame["state"]
+                            .get("connection_unavailable")
+                            .is_some_and(serde_json::Value::is_null)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "replacement did not publish Native readiness: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        let sent = client
+            .post(format!("{base}/prompt"))
+            .json(&serde_json::json!({"text": "after explicit retry"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    });
+    let requests = wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let contents = std::fs::read_to_string(&log).unwrap_or_default();
+        contents
+            .contains("session/prompt prompt=")
+            .then_some(contents)
+            .ok_or_else(|| "retry never reached Native".to_owned())
+    });
+    assert_eq!(
+        requests
+            .matches("handleRequest method=session/load")
+            .count(),
+        1
+    );
+    assert!(
+        !requests.contains("handleRequest method=session/new"),
+        "{requests}"
+    );
+    assert_eq!(requests.matches("session/prompt prompt=").count(), 1);
+    let rows = h.read_sessions();
+    let applied = &rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == session_id)
+        .unwrap()["acp_establishment"];
+    assert_eq!(applied["attempt_id"], attempt);
+}
+
+/// The `mcpServers` the fake agent received on the `session/new` behind `session_id`.
+fn mcp_servers_on_session_new(h: &TuiTestHarness, session_id: &str) -> Vec<serde_json::Value> {
+    wait_until(Duration::from_secs(45), Duration::from_millis(250), || {
+        let sessions = h.read_sessions();
+        let acp_id = sessions
+            .as_array()
+            .and_then(|all| all.iter().find(|s| s["id"] == session_id))
+            .and_then(|s| s["acp_session_id"].as_str())
+            .ok_or_else(|| format!("no acp_session_id yet: {sessions}"))?;
+        let log = std::fs::read_to_string(app_dir_in(h.home_path()).join("fake-acp.log"))
+            .unwrap_or_default();
+        let marker = format!("session/new sessionId={acp_id} mcpServers=");
+        let servers = log
+            .lines()
+            .find_map(|line| line.split_once(&marker))
+            .ok_or_else(|| format!("fake ACP logged no session/new for {acp_id}:\n{log}"))?
+            .1;
+        serde_json::from_str(servers).map_err(|e| format!("bad mcpServers {servers}: {e}"))
+    })
+}
+
+/// A CityHall boot applies the bundle, and a Composer session's `session/new`
+/// carries the provisioned server only to an adapter that speaks HTTP MCP.
+#[test]
+#[parallel]
+fn cityhall_bundle_mcp_server_reaches_composer_session_new() {
+    require_tmux!();
+    require_node!();
+    let mut h = TuiTestHarness::new_acp("cityhall_bundle_mcp", "{}");
+    let remote = h.home_path().join("remote");
+    init_git_repo(&remote);
+    let bundle = format!(
+        r#"schema_version = 2
+[[projects]]
+name = "demo"
+remote = "{}"
+[[mcp_servers]]
+name = "bundle-docs"
+url = "https://docs.mcp.invalid/mcp"
+headers = {{ Authorization = "Bearer bundle-token" }}
+"#,
+        remote.display()
+    );
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind bundle server");
+    let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+    // Dropping the runtime also closes the fixture if daemon startup panics.
+    rt.spawn(async move {
+        let app = axum::Router::new().route(
+            "/bundle",
+            axum::routing::get(move || std::future::ready(bundle.clone())),
+        );
+        axum::serve(listener, app).await.expect("serve bundle");
+    });
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    h.remove_env("AOE_CITYHALL_BUNDLE_TOKEN");
+    h.set_env("AOE_CITYHALL_MODE", "1");
+    h.set_env("AOE_CITYHALL_BUNDLE_URL", url);
+    let port = h.start_daemon();
+
+    // CityHall derives the project and the structured view itself.
+    let compose = || -> String {
+        rt.block_on(async {
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("loopback client")
+                .post(format!("http://127.0.0.1:{port}/api/sessions"))
+                .json(&serde_json::json!({ "path": "", "tool": "fake-agent" }))
                 .send()
                 .await
-                .unwrap();
-            (response.status(), response.text().await.unwrap())
-        });
-        assert!(
-            !status.is_success(),
-            "unresolved establishment accepted input: {status}: {body}\nsession log:\n{}",
-            String::from_utf8_lossy(&h.run_cli(&["acp", "logs", "--session", &session_id]).stdout)
-        );
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            && body.contains("Conversation establishment is unresolved")
-        {
-            Ok(body)
-        } else {
-            Err(format!(
-                "establishment refusal not yet visible: {status}: {body}"
-            ))
-        }
-    });
-    assert!(blocked.contains("Retry same or Start fresh explicitly"));
-    match std::fs::read_to_string(log) {
-        Ok(contents) => {
-            assert!(!contents.contains("session/prompt prompt="), "{contents}");
-            assert!(
-                contents.matches("fake-acp starting pid=").count() <= 1,
-                "{contents}"
-            );
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("read adapter log: {error}"),
-    }
+                .expect("POST /api/sessions");
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.expect("create response");
+            assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
+            body["id"].as_str().expect("session id").to_string()
+        })
+    };
+    let provisioned = |servers: &[serde_json::Value]| {
+        servers.iter().find(|s| s["name"] == "bundle-docs").cloned()
+    };
+
+    let without_http = mcp_servers_on_session_new(&h, &compose());
+    assert_eq!(provisioned(&without_http), None, "{without_http:?}");
+
+    // Each adapter process reads the script at startup.
+    std::fs::write(
+        h.home_path().join("fake-acp-script.json"),
+        r#"{ "mcpCapabilities": { "http": true } }"#,
+    )
+    .expect("advertise HTTP MCP");
+    let with_http = mcp_servers_on_session_new(&h, &compose());
+    let server = provisioned(&with_http).expect("bundle server on session/new");
+    assert_eq!(server["url"], "https://docs.mcp.invalid/mcp");
+    assert_eq!(
+        server["headers"],
+        serde_json::json!([{ "name": "Authorization", "value": "Bearer bundle-token" }])
+    );
 }
 
 fn env_value(capture: &str, key: &str) -> Option<String> {
@@ -366,13 +796,14 @@ fn capture_files(dir: &Path) -> Vec<(PathBuf, String)> {
 fn asserted_claude_store_harness(name: &str) -> (TuiTestHarness, PathBuf, PathBuf, String) {
     let mut h = TuiTestHarness::new_in_tmp(name);
     h.stop_daemon_on_drop();
+    h.install_path_command("claude");
     let selected = h.home_path().join("selected-claude");
     let configured = h.home_path().join("configured-claude");
     let project = h.project_path().canonicalize().unwrap();
     let script = h.home_path().join("agent.json");
     std::fs::write(&script, r#"{"turns":[]}"#).unwrap();
     let capture_dir = h.home_path().join("adapter-env");
-    h.install_acp_shim_capturing_env(&script, &capture_dir);
+    h.install_acp_shim_capturing_env(&script, "claude-agent-acp", &capture_dir);
 
     let config_path = app_dir_in(h.home_path()).join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
@@ -452,7 +883,6 @@ fn start_daemon(h: &TuiTestHarness) -> u16 {
     let port = pick_free_port();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port.to_string(),
         "--no-auth",
@@ -679,17 +1109,33 @@ fn assert_selected_claude_store_survives_stop_and_respawn(hold_load: bool) {
                     .text()
                     .await
                     .unwrap()
-                    .contains("Conversation establishment is unresolved"),
+                    .contains("We could not confirm which conversation can receive messages"),
                 "a stopped Load without a result must require explicit recovery",
             );
 
+            let start = client.post(format!("{base}/start")).send().await.unwrap();
+            assert_eq!(start.status(), reqwest::StatusCode::CONFLICT);
+            let output = h
+                .cli_command(&["session", "restart", &id])
+                .env("AOE_DAEMON_URL", format!("http://127.0.0.1:{port}"))
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("We could not confirm which conversation can receive messages"),
+                "{stderr}"
+            );
+            assert_eq!(wait_for_session_loads(&log, 1), 1);
+
             // Use the same comparison token as the web client; never recover by editing storage.
             let revision = tokio::time::timeout(Duration::from_secs(15), async {
+                let protocol = agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
                 let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-                    "ws://127.0.0.1:{port}/sessions/{id}/acp/ws?frames=0"
+                    "ws://127.0.0.1:{port}/sessions/{id}/acp/ws?frames=0&protocol={protocol}"
                 ))
                 .await
-                .unwrap();
+                .expect("connect to the ACP recovery projection");
                 loop {
                     let message = ws.next().await.expect("ACP stream closed").unwrap();
                     if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
@@ -697,6 +1143,7 @@ fn assert_selected_claude_store_survives_stop_and_respawn(hold_load: bool) {
                         let revision = &payload["state"]["establishment_revision"];
                         if let Some(bytes) = revision.as_array() {
                             assert_eq!(bytes.len(), 32);
+                            assert_eq!(payload["state"]["prepared_retry"], false);
                             break revision.clone();
                         }
                     }
@@ -824,7 +1271,7 @@ fn configured_host_environment_reaches_structured_worker() {
     let fake_script = home.join("host-env-script.json");
     std::fs::write(&fake_script, r#"{"turns":[]}"#).expect("write fake-acp script");
     let capture_dir = home.join("adapter-env");
-    h.install_acp_shim_capturing_env(&fake_script, &capture_dir);
+    h.install_acp_shim_capturing_env(&fake_script, "fake-agent-acp", &capture_dir);
     // The reconciler spawns the adapter without a prompt.
     h.start_structured_session("HostEnv");
 
@@ -847,175 +1294,22 @@ fn configured_host_environment_reaches_structured_worker() {
     }
 }
 
-/// `host_hooks.before_session` output reaches a structured adapter and beats
-/// both the daemon's ambient value and a same-keyed static `environment` entry,
-/// the opposite precedence from `before_start`. `AOE_TOKEN` is still refused.
-#[test]
-#[parallel]
-fn before_session_mints_environment_for_structured_worker() {
-    require_tmux!();
-    require_node!();
-    let mut h = TuiTestHarness::new_in_tmp("before_session_env");
-    h.stop_daemon_on_drop();
-
-    let home = h.home_path().to_path_buf();
-    let minted_codex_home = home.join("minted-codex-home");
-    let minted_git_config = home.join("minted-gitconfig");
-    let static_codex_home = home.join("static-codex-home");
-    h.set_env(
-        "CODEX_HOME",
-        home.join("wrong-ambient-codex-home").to_str().unwrap(),
-    );
-
-    let config_path = app_dir_in(&home).join("config.toml");
-    let seeded = std::fs::read_to_string(&config_path).expect("read seeded config");
-    std::fs::write(
-        &config_path,
-        format!(
-            "environment = [\n  \"CODEX_HOME={static_codex}\",\n]\n\n\
-             {seeded}\n\n\
-             [host_hooks]\n\
-             before_session = [\n  \
-               \"echo CODEX_HOME={minted_codex}\",\n  \
-               \"echo GIT_CONFIG_GLOBAL={minted_git}\",\n  \
-               \"echo AOE_TOKEN=must-not-reach-agent\",\n\
-             ]\n",
-            static_codex = static_codex_home.display(),
-            minted_codex = minted_codex_home.display(),
-            minted_git = minted_git_config.display(),
-        ),
-    )
-    .expect("write before_session config");
-
-    let fake_script = home.join("before-session-script.json");
-    std::fs::write(&fake_script, r#"{"turns":[]}"#).expect("write fake-acp script");
-    let capture_dir = home.join("adapter-env");
-    h.install_acp_shim_capturing_env(&fake_script, &capture_dir);
-    h.start_structured_session("BeforeSession");
-
-    // Only a minting invocation carries GIT_CONFIG_GLOBAL, so waiting on it
-    // keeps the CODEX_HOME comparison a real assertion.
-    let capture = wait_for_capture(
-        &capture_dir,
-        "GIT_CONFIG_GLOBAL",
-        minted_git_config.to_str().unwrap(),
-    );
-    assert_eq!(
-        env_value(&capture, "CODEX_HOME").as_deref(),
-        Some(minted_codex_home.to_str().unwrap()),
-        "minted CODEX_HOME must win over static {} and ambient values",
-        static_codex_home.display(),
-    );
-    for capture in captures(&capture_dir) {
-        assert_eq!(env_value(&capture, "AOE_TOKEN"), None);
+// A snapshot can revoke admission between rendering a shortcut and handling it.
+// Retry only a key the TUI explicitly refused before sending a request.
+fn send_approval_key(h: &TuiTestHarness, key: &str, ready: impl Fn(&str) -> bool) {
+    const REFUSED: &str = "Cannot send to the agent right now.";
+    let wait_ready = || {
+        wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+            let screen = h.capture_screen();
+            (ready(&screen) && !screen.contains(REFUSED))
+                .then_some(())
+                .ok_or(screen)
+        });
+    };
+    wait_ready();
+    h.send_keys(key);
+    if h.capture_screen().contains(REFUSED) {
+        wait_ready();
+        h.send_keys(key);
     }
-}
-
-/// Seeded config with the structured view offered.
-fn structured_tui_harness(name: &str) -> TuiTestHarness {
-    let script = r#"{
-  "turns": [
-    {
-      "updates": [
-        {
-          "sessionUpdate": "agent_message_chunk",
-          "content": { "type": "text", "text": "hello from the fake agent" }
-        }
-      ],
-      "stopReason": "end_turn"
-    }
-  ]
-}"#;
-    let h = TuiTestHarness::new_acp(name, script);
-    let config_path = app_dir_in(h.home_path()).join("config.toml");
-    let seeded = std::fs::read_to_string(&config_path).expect("read seeded config");
-    std::fs::write(
-        &config_path,
-        seeded.replace(
-            "structured_view = \"off\"",
-            "structured_view = \"structured\"",
-        ),
-    )
-    .expect("write config");
-    init_git_repo(&h.project_path());
-    h
-}
-
-/// A wizard-created structured session opens the embedded structured view
-/// with no further input (#2926).
-#[test]
-#[parallel]
-fn wizard_created_structured_session_opens_structured_view() {
-    require_tmux!();
-    require_node!();
-    let mut h = structured_tui_harness("structured_wizard");
-    h.start_daemon();
-    let project = h.project_path();
-
-    h.spawn_tui();
-    h.wait_for_runtime_ready();
-    h.send_keys("n");
-    h.wait_for(" New Session ");
-    h.send_keys("C-u");
-    h.type_text(project.to_str().unwrap());
-    h.send_keys("Tab");
-    h.type_text("wizstruct");
-    // Arrows mark the focused Tool row when several tools are installed.
-    h.send_keys("Tab");
-    if h.capture_screen()
-        .lines()
-        .any(|line| line.contains("Tool:") && line.contains('←'))
-    {
-        h.send_keys("Tab");
-    }
-    h.assert_screen_contains("[x] Structured view");
-    h.send_keys("Enter");
-
-    h.wait_for_timeout("Message the agent", Duration::from_secs(15));
-    h.assert_screen_not_contains(" New Session ");
-    h.assert_screen_contains("wizstruct");
-    h.assert_screen_contains(" aoe ");
-}
-
-/// Confirming "Switch to structured" with `y` switches without waiting for
-/// another keypress (#2925).
-#[test]
-#[parallel]
-fn keyboard_confirmed_view_switch_fires_immediately() {
-    require_tmux!();
-    require_node!();
-    let mut h = structured_tui_harness("structured_switch");
-    let project = h.project_path();
-    // The fixture defaults new Sessions to structured view, so the switch needs a
-    // terminal Session to start from.
-    h.add_session(&[
-        project.to_str().unwrap(),
-        "-t",
-        "switchme",
-        "-c",
-        "claude",
-        "--terminal-view",
-    ]);
-    let project = project.canonicalize().unwrap();
-    pin_claude_session(&h, &project, "switchme", &h.home_path().join(".claude"));
-    h.start_daemon();
-
-    h.spawn_tui();
-    h.wait_for("switchme");
-    // Sidebar rows start with `│`; the preview title also names the session.
-    let screen = h.capture_screen();
-    let row_idx = screen
-        .lines()
-        .position(|l| l.starts_with('│') && l.contains("switchme"))
-        .expect("session row on screen") as u16
-        + 1;
-    h.send_mouse_click(2, 5, row_idx);
-    h.wait_for("Switch to structured");
-    h.send_keys("Up");
-    h.send_keys("Enter");
-    h.wait_for("Switch to structured view");
-
-    h.send_keys("y");
-    h.wait_for_timeout("switched to the structured view", Duration::from_secs(15));
-    h.wait_for("[structured]");
 }

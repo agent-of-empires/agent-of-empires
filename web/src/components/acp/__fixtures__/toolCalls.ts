@@ -153,13 +153,23 @@ export const fixtures = {
     args_preview: JSON.stringify({
       delaySeconds: 300,
       reason: "checking deploy",
+      prompt: "<<autonomous-loop>>",
     }),
+    // As the daemon synthesizes it from Claude's built-in table.
+    tool_presentation: {
+      icon: "clock",
+      label: "scheduled wakeup",
+      primary: "in 5m: checking deploy",
+      omit_args: ["prompt"],
+      synthesized: true,
+    },
   }),
   toolSearch: makeToolCall({
     id: "toolsearch-1",
     name: "ToolSearch",
     kind: "other",
     args_preview: JSON.stringify({ query: "select:Read,Edit", max_results: 5 }),
+    tool_presentation: { icon: "search", label: "tool search", primary: "select:Read,Edit", synthesized: true },
   }),
   monitor: makeToolCall({
     id: "monitor-1",
@@ -170,12 +180,20 @@ export const fixtures = {
       command: "tail -f deploy.log",
       persistent: true,
     }),
+    tool_presentation: {
+      icon: "activity",
+      label: "monitor",
+      primary: "errors in deploy.log",
+      chips: ["persistent"],
+      synthesized: true,
+    },
   }),
   taskStop: makeToolCall({
     id: "taskstop-1",
     name: "TaskStop",
     kind: "other",
     args_preview: JSON.stringify({ task_id: "task-abc123" }),
+    tool_presentation: { icon: "square", label: "task stop", primary: "task-abc123", synthesized: true },
   }),
   sendMessage: makeToolCall({
     id: "sendmessage-1",
@@ -186,6 +204,12 @@ export const fixtures = {
       summary: "Fix graph diff bug",
       message: "Follow-up fix details",
     }),
+    tool_presentation: {
+      icon: "send",
+      label: "send message",
+      primary: "ace246fde7e3ac073: Fix graph diff bug",
+      synthesized: true,
+    },
   }),
   mcp: makeToolCall({
     id: "mcp-1",

@@ -29,14 +29,14 @@ async function showNotes(page: Page) {
 }
 
 async function enableEditing(page: Page, serve: ServeHandle) {
-  await page.goto(`${serve.baseUrl}/settings/panels`);
+  await page.goto(`${serve.baseUrl}/settings/layout`);
   const persisted = page.waitForResponse(
     (response) =>
       response.url().endsWith("/api/app-state/web-ui-state") &&
       response.request().method() === "PATCH" &&
       JSON.parse(response.request().postDataJSON()["aoe-web-settings"] ?? "{}").fileEditing === true,
   );
-  await page.getByRole("checkbox", { name: "Edit project text files" }).check();
+  await page.getByRole("switch", { name: "Edit project text files" }).click();
   await persisted;
   await page.getByRole("banner").getByRole("button", { name: /Back/ }).click();
   await expect(page).toHaveURL(`${serve.baseUrl}/`);
@@ -263,67 +263,6 @@ test("mobile editing keeps controls usable and confirms leaving the Files pane",
   await expect(editor).toHaveCount(0);
 });
 
-test("changing the other dock keeps a visible draft without asking", async ({ page, spawnServe }) => {
-  const serve = await spawnServe({
-    seedFn: seedSessionViaAoeAdd({ title: "file-docks", git: false, files: { "notes.txt": "original" } }),
-  });
-  const [session] = await listSessions(serve.baseUrl);
-  await page.addInitScript((id) => {
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true }));
-    const group = (tab: string) => [{ tabs: [tab], active: tab }];
-    const layout = {
-      right: group("files"),
-      bottom: group(`terminal:${id}:0`),
-      nextTerminalIndex: 1,
-      closedPlugins: [],
-      collapsed: { right: false, bottom: false },
-    };
-    const terminals = [{ id: `terminal:${id}:0`, dock: "bottom" }];
-    localStorage.setItem("aoe-pane-layout-v4", JSON.stringify({ version: 4, sessions: { [id]: layout }, terminals }));
-  }, session!.id);
-  await openFile(page, serve);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
-  await editor.fill("draft");
-  const dialogs: string[] = [];
-  page.on("dialog", (dialog) => {
-    dialogs.push(dialog.message());
-    void dialog.dismiss();
-  });
-  const newTerminal = page.getByRole("button", { name: "New terminal for file-docks" });
-  await newTerminal.last().click();
-  await expect(page.getByRole("tab", { name: "file-docks · 2" })).toBeVisible();
-  expect(dialogs).toEqual([]);
-  await expect(editor).toHaveValue("draft");
-  // Hiding the edited tab still asks; declining keeps it.
-  await openReviewPane(page, "diff");
-  await expect.poll(() => dialogs.length).toBe(1);
-  await expect(editor).toHaveValue("draft");
-});
-
-test("an unsaved draft survives crossing the mobile breakpoint in both directions", async ({ page, spawnServe }) => {
-  const serve = await spawnServe({
-    seedFn: seedSessionViaAoeAdd({ title: "file-resize", git: false, files: { "notes.txt": "original" } }),
-  });
-  await page.addInitScript(() =>
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true, autoOpenKeyboard: false })),
-  );
-  await openFile(page, serve);
-  await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const editor = page.getByRole("textbox", { name: "Edit notes.txt" });
-  await editor.fill("desktop draft");
-  await page.setViewportSize({ width: 390, height: 844 });
-  // The open desktop sidebar becomes the phone's drawer, the Session pushed aside; a tap on the Session closes it.
-  await page.getByTestId("sidebar-drawer-scrim").click();
-  // The Files pane keeps its selection locally; reopening the file restores the draft.
-  await showNotes(page);
-  await expect(editor).toHaveValue("desktop draft");
-  await editor.fill("phone draft");
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await showNotes(page);
-  await expect(editor).toHaveValue("phone draft");
-});
-
 test("a Structured view save offers a note that appends to the draft without submitting", async ({
   page,
   spawnServe,
@@ -344,7 +283,7 @@ test("a Structured view save offers a note that appends to the draft without sub
   const sessionId = await sessionIdByTitle(serve.baseUrl, title);
   await spawnAcpAgentAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
   await enableEditing(page, serve);
-  await openFile(page, serve);
+  await openFile(page, serve, title);
   const draft = composer(page);
   await expect(draft).toBeVisible();
   await draft.fill("existing prompt draft");

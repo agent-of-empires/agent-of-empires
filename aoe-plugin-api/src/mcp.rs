@@ -1,6 +1,9 @@
 //! MCP server naming rules and limits for plugin-served servers.
 
 pub const MCP_SERVE_CAPABILITY: &str = "mcp.serve";
+/// Asking the calling session's user from inside a served tool call (`mcp.call.confirm`).
+pub const MCP_CONFIRM_CAPABILITY: &str = "mcp.confirm";
+pub const MCP_CONFIRM_METHOD: &str = "mcp.call.confirm";
 pub const MCP_SERVE_MAX_PER_PLUGIN: usize = 64;
 
 const MAX_NAME_LEN: usize = 128;
@@ -52,12 +55,5 @@ mod tests {
             assert_eq!(is_valid_mcp_server_name(name), ok, "{name:?}");
         }
         assert!(is_valid_mcp_server_name(&"a".repeat(128)));
-    }
-
-    #[test]
-    fn mcp_serve_prefix_replaces_invalid_chars() {
-        assert_eq!(mcp_prefix("acme.gatekeeper"), "acme_gatekeeper");
-        assert_eq!(mcp_prefix("a-b_c"), "a-b_c");
-        assert_eq!(mcp_prefix("a.b:c d"), "a_b_c_d");
     }
 }

@@ -2,53 +2,28 @@
 
 pub use aoe_daemon_client::*;
 
-pub(crate) mod host_transport;
-pub(crate) mod lifecycle;
+pub mod access_token;
+pub mod host_transport;
+pub mod lifecycle;
 pub mod live;
 mod runtime;
 mod runtime_connection;
+pub mod serve_files;
+pub mod serve_launch;
+pub mod serve_lock;
+pub mod status;
 pub(crate) mod websocket;
 
 pub use host_transport::{local_unix_client, local_unix_endpoint};
 pub use runtime::{CreationPhase, CreationProgress, RuntimeFrame, SandboxProgress};
-pub(crate) use runtime::{NamespaceMutation, NamespaceOutcome};
+pub use runtime::{NamespaceMutation, NamespaceOutcome};
 pub use runtime_connection::{RuntimeConnection, RuntimeConnectionError, RuntimeEvent};
 pub use websocket::WsError;
 
 use thiserror::Error;
 
-pub(crate) trait NativePreparationExt {
-    fn from_instance(instance: &crate::session::Instance, profile_identity: (u64, u64)) -> Self;
-    fn matches(&self, instance: &crate::session::Instance) -> bool;
-    fn matches_source(&self, storage: &crate::session::Storage) -> bool;
-}
-
-impl NativePreparationExt for NativePreparationIdentity {
-    fn from_instance(instance: &crate::session::Instance, profile_identity: (u64, u64)) -> Self {
-        Self {
-            created_at: instance.created_at.to_rfc3339(),
-            lifecycle_generation: instance.lifecycle_generation,
-            profile: instance.source_profile.clone(),
-            profile_identity: Some(profile_identity),
-            selection: instance.native_preparation_selection().ok(),
-        }
-    }
-
-    fn matches(&self, instance: &crate::session::Instance) -> bool {
-        crate::time::Timestamp::parse_rfc3339(&self.created_at).ok() == Some(instance.created_at)
-            && self.lifecycle_generation == instance.lifecycle_generation
-            && self.profile == instance.source_profile
-    }
-
-    fn matches_source(&self, storage: &crate::session::Storage) -> bool {
-        self.profile_identity.is_some()
-            && storage.verify_bound_profile().is_ok()
-            && self.profile_identity == storage.bound_profile_identity().ok()
-    }
-}
-
 #[derive(Debug, Error)]
-pub(crate) enum LocalRuntimeError {
+pub enum LocalRuntimeError {
     #[error(transparent)]
     Client(#[from] DaemonClientError),
     #[error("Local daemon protocol {actual} does not match {expected}; run `aoe serve --restart`")]
@@ -66,20 +41,20 @@ pub(crate) enum LocalRuntimeError {
 
 /// How a reachable local Daemon's protocol differs from this client's.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProtocolSkew {
-    pub(crate) daemon_older: bool,
-    pub(crate) summary: String,
+pub struct ProtocolSkew {
+    pub daemon_older: bool,
+    pub summary: String,
 }
 
 /// One process incarnation of the local Daemon; a PID alone can be reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DaemonIncarnation {
-    pub(crate) pid: u32,
-    pub(crate) birth: crate::process::ProcessBirthFingerprint,
+    pub pid: u32,
+    pub birth: crate::process::ProcessBirthFingerprint,
 }
 
 impl DaemonIncarnation {
-    pub(crate) fn of(pid: u32) -> anyhow::Result<Option<Self>> {
+    pub fn of(pid: u32) -> anyhow::Result<Option<Self>> {
         Ok(
             crate::process::process_birth_identity(pid)?.map(|birth| Self {
                 pid,
@@ -88,8 +63,8 @@ impl DaemonIncarnation {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn sample(start_id: &str) -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn sample(start_id: &str) -> Self {
         let birth = crate::process::ProcessBirthIdentity {
             boot_id: "boot".into(),
             start_id: start_id.into(),
@@ -103,7 +78,7 @@ impl DaemonIncarnation {
 
 /// What can bring an older local Daemon back in step with this aoe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutdatedDaemonRemedy {
+pub enum OutdatedDaemonRemedy {
     /// This aoe may restart this incarnation in place.
     Restart(DaemonIncarnation),
     /// aoe launched it, but restarting is left to `aoe serve --restart`.
@@ -116,14 +91,14 @@ pub(crate) enum OutdatedDaemonRemedy {
 /// that reported it. `remedy` is `None` for a Daemon newer than this aoe.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
-pub(crate) struct PinnedProtocolSkew {
-    pub(crate) message: String,
-    pub(crate) summary: String,
-    pub(crate) remedy: Option<OutdatedDaemonRemedy>,
+pub struct PinnedProtocolSkew {
+    pub message: String,
+    pub summary: String,
+    pub remedy: Option<OutdatedDaemonRemedy>,
 }
 
 impl LocalRuntimeError {
-    pub(crate) fn protocol_skew(&self) -> Option<ProtocolSkew> {
+    pub fn protocol_skew(&self) -> Option<ProtocolSkew> {
         match *self {
             Self::Protocol { expected, actual } => Some(ProtocolSkew {
                 daemon_older: actual < expected,
@@ -138,7 +113,7 @@ impl LocalRuntimeError {
     }
 }
 
-pub(crate) async fn local_runtime_ready(
+pub async fn local_runtime_ready(
     client: &DaemonClient,
     profile: Option<&str>,
 ) -> Result<RuntimeInfo, LocalRuntimeError> {
@@ -163,7 +138,7 @@ pub(crate) async fn local_runtime_ready(
     Ok(info)
 }
 
-pub(crate) async fn local_daemon_ready(
+pub async fn local_daemon_ready(
     client: &DaemonClient,
     pid: u32,
 ) -> Result<bool, DaemonClientError> {

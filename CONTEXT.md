@@ -7,7 +7,7 @@ A session manager for AI coding agents. It runs many agents in parallel, each in
 ### Sessions
 
 **Session**:
-One managed agent run together with its saved state: title, project, status, view, flags. The unit the user creates, attaches to, trashes and restores.
+One managed agent run together with its saved state: title, project, status, runtime, flags. The unit the user creates, attaches to, trashes and restores.
 _Avoid_: Instance, agent session
 
 **tmux session**:
@@ -69,11 +69,19 @@ A Session whose `parent_session_id` names the Session that created or drives it.
 A Session that is trashed, snoozed, archived or ignored. The "do not bother me" states as one set.
 
 **Pin**:
-A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore and Snooze; Archive, Ignore and Snooze clear it.
+A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore, Snooze and the Session's own Hidden mark, and each of them clears it. A hidden Group leaves its members' Pins alone, and pinning a member does not take it out of Hidden.
 _Avoid_: favorite, star
+
+**Hidden**:
+A place in the list, not a state: a Session hidden on its own or by a hidden Group above it is listed in the folded Hidden section, below every Group and above the Archived ones. It keeps running and takes every send, and using it does not unhide it, but it goes quiet: no sound and no push, and no Client counts it for needs-you, the Hidden section included, except a window that shows that Session alone; its row keeps its marker, a plugin's in-app toast still shows, and status hooks still run. A Group's hide follows the whole Group to another Profile, not a single Session moved there. Archive and Trash outrank it while set and keep the mark. Snooze keeps it too: a snoozed Session stays in Hidden, unless the Client lists snoozed Sessions in a section of their own.
+_Avoid_: dismissed, ignored
 
 **Unread**:
 A Session with output the user has not looked at since it last changed.
+
+**Unused**:
+A Session that for 3 days nobody opened and whose Agent did nothing. The Daemon decides it, and the dashboard and the TUI show it. A Session never counts while its workspace holds a Pin, while it is hidden, dismissed or needs the user, while it or one of its side terminals is open, while its Agent works or is stopped at a usage limit, while a message waits in it, or while it manages a Session in the list. Unarchive, Restore and the end of a Snooze start its days over.
+_Avoid_: idle (a Status), inactive, stale
 
 ### Where sessions run
 
@@ -113,9 +121,30 @@ _Avoid_: Docker (as the generic word)
 A named, isolated set of Sessions, Projects and setting overrides. One Profile is the default.
 _Avoid_: workspace, separate workspace
 
+**MCP access level**:
+How far a Session's own `aoe` tools reach over `/mcp`: `tree` (itself, the Sessions it started and its siblings), `profile` (every live Session in its Profile) or `full`. Set by the `mcp.access` setting at global, Profile, Project and Session level, `inherit` deferring upward.
+_Avoid_: permission level, scope (for the setting), role
+
+**Access request**:
+What a Session asks its user for with `request_access` (a wider MCP access level) `request_link` (a link to another Session of its Profile) `request_adopt` (to take a Session of its Profile as a child) or `find_session` (to learn the id and title of Sessions by title). The asking tool call waits for the answer. It waits in memory, one per Session, until the user grants or denies it in the Session's transcript. A **link** the user grants is stored on both Sessions and lets each reach the other at `tree`, without making either the other's parent and without approval authority.
+_Avoid_: permission prompt, escalation (for a link)
+
+**Plugin prompt**:
+What a plugin's MCP tool asks the user of the calling Session to allow, from inside one tool call (`mcp.call.confirm`). It shows in that Session's transcript, separate from an Access request, and the tool call waits for the answer; the plugin applies an allowed one, the Daemon applies nothing.
+_Avoid_: approval (that names an agent's tool approval), access request
+
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)
+
+### MCP servers
+
+**MCP toggle**:
+A per-key on or off switch for an AoE-owned MCP server: one from the global or Profile `mcp.json`, one a plugin serves, or the built-in `aoe` server. Toggles are stored sparsely at four layers, and the first layer that has an entry for a key decides: Session, then Project, then Profile, then global, else on. A same-name server from the agent's own config or a repository `.mcp.json` is not AoE-owned and is not switched. A layer that cannot be read leaves undecided servers off.
+_Avoid_: disable list, MCP enabled (that is the `mcp.enabled` setting, which turns the daemon's `/mcp` endpoint on)
+
+**Unknown server**:
+A stored MCP toggle whose key matches no current server. It is kept, never pruned, and offers a remove action.
 
 ### Agents
 
@@ -130,11 +159,11 @@ An Agent not built in, defined only through settings. Detect-as maps it onto a b
 Agent Client Protocol. The JSON-RPC protocol AoE speaks to an Agent in Structured view. AoE is the client, the ACP adapter is the server.
 
 **ACP adapter**:
-The ACP-speaking program for an Agent, either native or a bundled shim.
+The ACP-speaking program for an Agent: native, a bundled shim, or one a plugin supplies through its `acp` declaration. The Web dashboard and the messages it shows call it the **connector**; commands, flags and settings keep `adapter`.
 _Avoid_: ACP server, agent (for the adapter process)
 
 **Proxy**:
-A plugin-shipped per-session process between the Worker and an ACP adapter that translates the adapter's own `_meta` into Primitives. It announces itself with a hello on `initialize`.
+A plugin-shipped per-session process between the Worker and an ACP adapter that translates the adapter's own `_meta` into Primitives. A plugin declares it in the `acp` table of an agent integration. It announces itself with a hello on `initialize`.
 
 **Primitive**:
 A generic, versioned `_meta.aoe` annotation core consumes in place of any agent-specific `_meta`.
@@ -165,17 +194,29 @@ _Avoid_: hook (unqualified), git hook
 
 ### Turns and views
 
+**Runtime**:
+How a Session's agent process is held: a tmux pane, or a detached ACP runner. One per Session, owned by the Daemon.
+_Avoid_: container runtime (that is the Sandbox's engine), backend, mode
+
+**Surface**:
+What a Client draws for a Session, its Structured view or its Terminal view. Today a Client reaches one directly. The target is that the Daemon serves the surfaces a Session offers, reports what each can do, and a Client attaches to one (ADR 0009).
+_Avoid_: Client (that is the program), frontend
+
 **Structured view**:
-A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. The Agent runs under a Worker instead of a tmux pane.
+A Session rendered from cards rather than terminal output: plan, tool-call cards, diffs, approvals. A Worker runtime serves one from its own ACP log; a pane runtime serves one where its agent integration feeds the transcript (ADR 0009). A Session does not need a Worker to be drawn this way.
 _Avoid_: web dashboard (that is a Client), ACP-native, structured session
 
 **Terminal view**:
-A Session rendered as its raw tmux pane.
+A Session rendered as its raw tmux pane. Today it exists only over a pane runtime.
 _Avoid_: terminal (unqualified)
 
 **Paired terminal**:
 A shell tmux session attached to a Session, on the host or inside its Sandbox.
 _Avoid_: terminal (unqualified), cterm, host terminal
+
+**Home terminal**:
+Shell tmux sessions that belong to no Session: they run on the Daemon's host, outside any Sandbox, and start in the home folder. The dashboard labels it "This computer", the TUI "Terminal".
+_Avoid_: host terminal, global terminal, orchestrator
 
 **Tool session**:
 A persistent tmux session running a user-configured dev tool such as lazygit in a Session's Working directory.
@@ -202,14 +243,14 @@ A pending permission request from the Agent for one tool call, settled once.
 _Avoid_: permission request, approval card
 
 **Elicitation**:
-A form-style request from the Agent asking the user for structured input. Not an Approval.
+A request from the Agent for the user, either structured input (form mode) or to open a link (URL mode). Opening the link of a URL-mode Elicitation (an explicit `open` resolution; a generic accept is rejected) records consent to open the link, not completion of what the link does. Not an Approval.
 
 **Wakeup**:
 A scheduled re-invocation of an Agent, started by the Agent itself rather than by a user Prompt.
 _Avoid_: monitor
 
 **Attach**:
-Entering a Session's tmux pane from the TUI. Unrelated to attaching a Worktree to an existing branch.
+Entering a Session's tmux pane from the TUI or CLI. Unrelated to attaching a Worktree to an existing branch.
 
 **Live-send**:
 An attach mode that keeps the TUI on the home view and forwards keystrokes to whichever pane is on screen: agent, Paired terminal or Tool session.
@@ -222,7 +263,11 @@ _Avoid_: server, agent daemon
 
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
-_Avoid_: surface, frontend
+_Avoid_: surface (that is what a Client draws), frontend
+
+**Phone app**:
+The app in `mobile/`: a list of Daemons and, for each, its Web dashboard in a web view. The dashboard is the Client; the app adds what a page can't do on a phone, and never sees a passphrase.
+_Avoid_: mobile client, native client
 
 **Client-only build**:
 An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.
@@ -272,7 +317,7 @@ Target (#4394): who a request to the Daemon acts as: the local owner over the Un
 _Avoid_: user, owner, account
 
 **Push subscription**:
-A browser's Web Push registration, bound to the current access token and dropped when it rotates.
+A browser's Web Push registration, or the phone app's with Expo, bound to its login session and dropped when that login ends. Without a passphrase login it belongs to the access token it was made with. Each registration also carries a random id so a notification button from before an unsubscribe or re-register stops resolving.
 _Avoid_: device
 
 ### Plugins and events
@@ -289,6 +334,14 @@ A Plugin's declarative descriptor, versioned by API version.
 
 **Contribution**:
 One typed thing a Manifest adds to AoE: command, keybind, setting, UI slot, status, theme.
+
+**Agent declaration**:
+A Contribution under `agent_integrations` that gives one tool its launch command, flags and ready markers, capture and reply contract, status hooks, trust record and structured-view profile, each gated by API version. Agent support migrates from the bundled `AgentDef` table to these declarations (ADR 0008).
+_Avoid_: agent integration (for the entry), AgentDef
+
+**Agent integration plugin**:
+A Plugin that contributes one or more Agent declarations, plus, where the provider needs them, the agent-side extension they install and a Plugin worker for what static fields cannot express. A plugin that declares only launch detail needs neither: a launch makes no worker call, so dynamic launch logic lives in the executable the declaration's `command` names. A plugin that builds that executable with `[[runtime.build]]` still declares a `[runtime]` and the `runtime.worker` capability, because the host builds it at install; neither runs at launch.
+_Avoid_: agent plugin, agent support
 
 **Capability**:
 A named permission a Plugin requests in its Manifest and is granted at install.

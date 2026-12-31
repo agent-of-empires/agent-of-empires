@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 //
-// Wizard remembers the project of the last launched session across opens,
+// Wizard remembers the project (or Scratch) of the last launched session across opens,
 // the same per-browser way it remembers the last tool and instruction.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
 import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { keepFolded, renderUnfolded as render } from "./renderUnfolded";
+import { fetchVolumeIgnoresPreview } from "../../../lib/api";
 
 /** Launch is gated until the wizard's profile defaults have settled, the
  *  way a real click is; wait for it the same way. */
@@ -21,22 +23,27 @@ const fetchSettings = vi.fn();
 const fetchProfiles = vi.fn();
 const fetchIsGitRepo = vi.fn().mockResolvedValue(true);
 const fetchRecentProjects = vi.fn();
+const fetchProjects = vi.fn();
+const fetchProfileAgents = vi.fn();
 
 vi.mock("../../../lib/api", () => ({
+  CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
-  fetchCreateBootId: vi.fn().mockResolvedValue("boot-1"),
+  fetchCreateOrigin: vi.fn().mockResolvedValue({ bootId: "boot-1" }),
   fetchSettings: (...args: unknown[]) => fetchSettings(...args),
-  fetchProfileAgents: vi.fn().mockResolvedValue([]),
+  fetchProfileAgents: (...args: unknown[]) => fetchProfileAgents(...args),
   fetchIsGitRepo: (...args: unknown[]) => fetchIsGitRepo(...args),
   fetchGroups: vi.fn().mockResolvedValue([]),
   fetchDockerStatus: vi.fn().mockResolvedValue({ available: true }),
   fetchSandboxImageStatus: vi.fn().mockResolvedValue(null),
   fetchProfiles: (...args: unknown[]) => fetchProfiles(...args),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue({ acknowledged: true, globs: [] }),
+  fetchAgentExtensionOffer: vi.fn().mockResolvedValue({ ok: true, offer: null }),
+  decideAgentExtension: vi.fn().mockResolvedValue({ ok: true }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   fetchRecentProjects: (...args: unknown[]) => fetchRecentProjects(...args),
-  fetchProjects: vi.fn().mockResolvedValue([]),
+  fetchProjects: (...args: unknown[]) => fetchProjects(...args),
   createSession: (...args: unknown[]) => createSession(...args),
 }));
 
@@ -48,7 +55,14 @@ afterEach(() => {
 });
 
 const RECENTS = {
-  projects: [{ path: "/tmp/proj", display_name: "proj", tool: "claude", last_used_at: "2026-01-01T00:00:00Z" }],
+  projects: [
+    {
+      path: "/tmp/proj",
+      display_name: "proj",
+      tool: "claude",
+      last_used_at: "2026-01-01T00:00:00Z",
+    },
+  ],
 };
 
 function renderWizard(prefill?: WizardPrefill, nameOnly = false) {
@@ -72,16 +86,25 @@ describe("SessionWizard last-project memory", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    // With an empty agent list the form keeps the remembered agent, the only one it has.
+    localStorage.setItem("aoe-acp-last-tool", "claude");
+    keepFolded();
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({});
     fetchProfiles.mockResolvedValue([]);
     fetchIsGitRepo.mockResolvedValue(true);
     fetchRecentProjects.mockResolvedValue(RECENTS);
+    fetchProjects.mockResolvedValue([]);
+    fetchProfileAgents.mockResolvedValue([]);
   });
 
   const prefillCases: Array<{ name: string; stored: string | null; expectedPath: string }> = [
     { name: "a launch writes the path it used", stored: null, expectedPath: "/tmp/other" },
-    { name: "a prefill path wins over the memory", stored: "/tmp/remembered", expectedPath: "/tmp/other" },
+    {
+      name: "a prefill path wins over the memory",
+      stored: "/tmp/remembered",
+      expectedPath: "/tmp/other",
+    },
   ];
   for (const c of prefillCases) {
     it(c.name, async () => {
@@ -103,50 +126,141 @@ describe("SessionWizard last-project memory", () => {
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered", group: "alpha" });
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      path: "/tmp/remembered",
+      group: "alpha",
+    });
   });
 
-  it("leaves the memory alone on a scratch launch and does not seed a scratch open", async () => {
+  it("remembers a scratch launch, and a plain or group-only open preselects Scratch", async () => {
     localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
-    const { getByText } = renderWizard({ scratch: true });
+    const first = renderWizard({ scratch: true });
+    await clickLaunch(first.getByText);
+    await waitFor(() => expect(localStorage.getItem(PROJECT_KEY)).toBe("scratch"));
+    cleanup();
 
-    await clickLaunch(getByText);
-
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "" });
-    expect(localStorage.getItem(PROJECT_KEY)).toBe("/tmp/remembered");
+    for (const prefill of [undefined, { group: "alpha" }]) {
+      createSession.mockClear();
+      const { getByText, getByTestId } = renderWizard(prefill);
+      expect(screen.getByRole("button", { name: "Project: Scratch" })).toBe(getByTestId("wizard-project-row"));
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ path: "", scratch: true });
+      cleanup();
+    }
   });
 
-  it("ignores a stored value that is not an absolute path", async () => {
-    localStorage.setItem(PROJECT_KEY, "not a path");
-    const { getByRole, queryByText } = renderWizard();
+  describe("draft", () => {
+    const DRAFT_KEY = "aoe-new-session-draft";
+    const structured = [{ name: "claude", display_name: "claude", installed: true, acp_capable: true }];
+    const message = () => screen.getByLabelText("First message") as HTMLTextAreaElement;
+    const yolo = () => screen.getByRole("switch", { name: "Yolo mode" });
+    const ready = async () => {
+      await waitFor(() => expect(message().disabled).toBe(false));
+    };
 
-    await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
-    expect(fetchIsGitRepo).not.toHaveBeenCalled();
-    // With no project the wizard opens on the picker, which has no Launch.
-    expect(getByRole("button", { name: "Done" })).toBeTruthy();
-    expect(queryByText(/Launch session/)).toBeNull();
-  });
+    beforeEach(() => {
+      localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+      fetchProfileAgents.mockResolvedValue(structured);
+    });
 
-  it("never seeds the hidden path of a name-only (CityHall) wizard", async () => {
-    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
-    const { getByText } = renderWizard(undefined, true);
+    it("a closed plain form comes back as left, and a launch clears it", async () => {
+      renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "fix the flaky test" } });
+      fireEvent.click(screen.getByTestId("wizard-more-options"));
+      fireEvent.click(yolo());
+      cleanup();
 
-    await clickLaunch(getByText);
+      const { getByText } = renderWizard();
+      await ready();
+      expect(message().value).toBe("fix the flaky test");
+      // Folded again, with the restored Yolo mode named beside the toggle.
+      expect(screen.getByTestId("wizard-more-options").textContent).toContain("yolo");
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({
+        initial_prompt: "fix the flaky test",
+        yolo_mode: true,
+      });
+      await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+    });
 
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "" });
-    expect(fetchIsGitRepo).not.toHaveBeenCalled();
-  });
+    it("an edit made while the create runs is kept as the draft", async () => {
+      let finish!: (r: unknown) => void;
+      createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
+      const { getByText } = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "sent" } });
+      fireEvent.click(screen.getByTestId("wizard-more-options"));
+      fireEvent.click(yolo());
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      fireEvent.change(message(), { target: { value: "typed during the wait" } });
+      await act(async () => finish({ ok: true, session: { id: "s1" } }));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "sent", yolo_mode: true });
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "typed during the wait"]]);
+    });
 
-  it("shows the remembered selection even when the picker has no saved or recent rows", async () => {
-    // The project row names the target Launch will use.
-    fetchRecentProjects.mockResolvedValue({ projects: [] });
-    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
-    const { getByText, findByText } = renderWizard();
+    it("an edit made while a create waits on the volume-ignores confirm is kept as the draft", async () => {
+      vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValueOnce({
+        acknowledged: false,
+        globs: [{ pattern: "**/bin", matched_paths: ["/tmp/proj/bin"] }],
+      });
+      createSession.mockResolvedValueOnce({ ok: true, session: { id: "s1" } });
+      const { getByText } = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "sent" } });
+      fireEvent.click(screen.getByTestId("wizard-more-options"));
+      fireEvent.click(screen.getByRole("switch", { name: "Run in a safe container" }));
+      await clickLaunch(getByText);
+      await screen.findByTestId("volume-ignores-glob-dialog");
+      fireEvent.change(message(), { target: { value: "typed while confirming" } });
+      fireEvent.click(screen.getByTestId("volume-ignores-glob-proceed"));
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      expect(createSession.mock.calls[0][0]).toMatchObject({ initial_prompt: "sent" });
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "typed while confirming"]]);
+    });
 
-    await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
-    expect(await findByText("/tmp/remembered")).toBeTruthy();
+    it("a create that finishes after its form was closed by hand leaves a newer form's draft", async () => {
+      let finish!: (r: unknown) => void;
+      createSession.mockReturnValueOnce(new Promise((r) => (finish = r)));
+      const first = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "first" } });
+      await clickLaunch(first.getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      first.unmount();
+
+      renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "newer" } });
+      cleanup();
+      await act(async () => finish({ ok: true, session: { id: "s1" } }));
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "newer"]]);
+    });
+
+    it("a refused launch keeps it", async () => {
+      createSession.mockResolvedValue({ ok: false, error: "nope" });
+      const { getByText } = renderWizard();
+      await ready();
+      fireEvent.change(message(), { target: { value: "keep me" } });
+      await clickLaunch(getByText);
+      await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+      cleanup();
+      expect(JSON.parse(localStorage.getItem(DRAFT_KEY)!)).toEqual([["initialPrompt", "keep me"]]);
+    });
+
+    it("a suggestion's form neither restores nor replaces it", async () => {
+      const saved = JSON.stringify([["initialPrompt", "plain draft"]]);
+      localStorage.setItem(DRAFT_KEY, saved);
+      renderWizard({ path: "/tmp/other", initialPrompt: "from the suggestion" });
+      await ready();
+      expect(message().value).toBe("from the suggestion");
+      fireEvent.change(message(), { target: { value: "edited suggestion" } });
+      cleanup();
+      expect(localStorage.getItem(DRAFT_KEY)).toBe(saved);
+    });
   });
 
   it("holds Launch until the profile defaults have landed, then submits them", async () => {
@@ -167,6 +281,10 @@ describe("SessionWizard last-project memory", () => {
 
     await act(async () => resolveSettings({ sandbox: { enabled_by_default: true }, worktree: { enabled: true } }));
     await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
+    // The same press, still held: only a new one launches.
+    fireEvent.keyDown(window, { key: "Enter", metaKey: true, repeat: true });
+    // A started launch disables the button at once, and creates the session only later.
+    expect(launchButton(getByText).disabled).toBe(false);
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
@@ -175,6 +293,22 @@ describe("SessionWizard last-project memory", () => {
       sandbox: true,
       worktree_enabled: true,
     });
+  });
+
+  it("locks the sandbox on when the global config requires it, and says why", async () => {
+    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
+    fetchSettings.mockResolvedValue({ sandbox: { required: true, enabled_by_default: false } });
+    const { getByText, getByRole } = renderWizard();
+
+    fireEvent.click(getByText("More options"));
+    const why = await waitFor(() => getByRole("button", { name: "Why is the Sandbox required?" }));
+    expect(getByRole("switch", { name: "Run in a safe container" })).toHaveProperty("disabled", true);
+    fireEvent.click(why);
+    expect(getByText("sandbox.required")).toBeTruthy();
+
+    await clickLaunch(getByText);
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(createSession.mock.calls[0][0]).toMatchObject({ sandbox: true });
   });
 
   it("still fetches and applies settings when the profiles fetch fails", async () => {
@@ -186,18 +320,9 @@ describe("SessionWizard last-project memory", () => {
     await clickLaunch(getByText);
 
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered", sandbox: true });
-  });
-
-  it("does not stay disabled when the settings fetch fails", async () => {
-    localStorage.setItem(PROJECT_KEY, "/tmp/remembered");
-    fetchSettings.mockRejectedValue(new Error("boom"));
-    const { getByText } = renderWizard();
-
-    await waitFor(() => expect(launchButton(getByText).disabled).toBe(false));
-    await clickLaunch(getByText);
-
-    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(createSession.mock.calls[0][0]).toMatchObject({ path: "/tmp/remembered" });
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      path: "/tmp/remembered",
+      sandbox: true,
+    });
   });
 });

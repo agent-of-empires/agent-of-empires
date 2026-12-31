@@ -49,7 +49,7 @@ export function ToolDensityToggle({ density, onToggle }: { density: ToolDensity;
       }
       className={[
         "ml-auto inline-flex items-center gap-1.5 rounded-md border px-2 py-1",
-        "text-[11px] uppercase tracking-wider transition-colors",
+        "text-[11px] md:text-meta uppercase tracking-wider transition-colors",
         compact
           ? "border-brand-700/50 bg-brand-700/10 text-brand-400"
           : "border-surface-700 bg-surface-800 text-text-dim hover:bg-surface-700",

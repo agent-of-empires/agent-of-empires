@@ -1,8 +1,9 @@
-// Import order matters: logging, then token capture, then legacy URL redirect.
+// Import order matters: logging, then token and code capture, then legacy URL redirect.
 import "./logging-init";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./lib/token";
+import "./lib/deviceCode";
 import "./lib/legacySessionRedirect";
 import { BrowserRouter } from "react-router-dom";
 import App from "./App";
@@ -10,7 +11,10 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ToastBusBridge, ToastProvider } from "./components/Toasts";
 import { installFetchErrorToasts } from "./lib/fetchInterceptor";
 import { installFileEditGuards } from "./lib/fileEditGuard";
-import { installEditingFocus } from "./lib/editingFocus";
+import { markIosStandalone } from "./lib/editingFocus";
+import { recordStoredSessions } from "./hooks/useOrphanSweep";
+import { warnOfStaleIosInstall } from "./lib/staleIosInstall";
+import { fillCachedCountColours } from "./lib/theme";
 import "./index.css";
 
 if ("serviceWorker" in navigator) {
@@ -18,8 +22,12 @@ if ("serviceWorker" in navigator) {
 }
 
 installFetchErrorToasts();
-installEditingFocus();
+markIosStandalone();
+// Before App renders, so before the first session list is requested.
+recordStoredSessions();
+warnOfStaleIosInstall();
 installFileEditGuards();
+fillCachedCountColours();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

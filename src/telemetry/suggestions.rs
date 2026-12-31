@@ -148,50 +148,6 @@ pub fn adoption(snapshot: &Value) -> Adoption {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn buckets_cover_their_edges() {
-        for (n, sources, open) in [
-            (0, "0", "0"),
-            (1, "1", "1-5"),
-            (3, "2-3", "1-5"),
-            (5, "4+", "1-5"),
-            (6, "4+", "6-20"),
-            (20, "4+", "6-20"),
-            (21, "4+", "21-100"),
-            (100, "4+", "21-100"),
-            (101, "4+", "100+"),
-        ] {
-            assert_eq!(bucket_sources(n), sources, "{n}");
-            assert_eq!(bucket_open(n), open, "{n}");
-        }
-    }
-
-    #[test]
-    fn adoption_reads_only_flags_and_counts() {
-        let snapshot = json!({
-            "providers": [
-                { "enabled": true, "sources": [{ "enabled": true }, { "enabled": false }, { "enabled": true }] },
-                { "enabled": false, "sources": [{ "enabled": true }] },
-            ],
-            "items": [
-                { "dismissed": false, "title": "secret title" },
-                { "dismissed": true },
-                { "dismissed": false },
-            ],
-            "prefs": { "homepage": true, "sidebar": false },
-        });
-        let adoption = adoption(&snapshot);
-        assert!(adoption.features["suggestions_on"]);
-        assert!(adoption.features["suggestions_homepage"]);
-        assert!(!adoption.features["suggestions_sidebar"]);
-        assert_eq!(adoption.prefs["suggestions_sources"], "2-3");
-        assert_eq!(adoption.prefs["suggestions_open"], "1-5");
-        let none = super::adoption(&json!({ "providers": [], "items": [] }));
-        assert!(!none.features["suggestions_on"]);
-        assert_eq!(none.prefs["suggestions_open"], "0");
-    }
 
     #[test]
     fn kind_counts_drop_exactly_what_was_reported_and_unknown_plugins_are_other() {

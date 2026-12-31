@@ -15,15 +15,17 @@ function HoldButton({
   fire,
   className,
   tabIndex,
+  disabled,
   children,
 }: {
   label: string;
   fire: () => void;
   className: string;
   tabIndex?: number;
+  disabled: boolean;
   children?: ReactNode;
 }) {
-  const hold = useHoldRepeat(fire);
+  const hold = useHoldRepeat(fire, disabled);
   return (
     <button type="button" aria-label={label} tabIndex={tabIndex} className={className} {...hold}>
       {children}
@@ -77,7 +79,15 @@ export function ForwardScrollbar({
     setOffset(null);
     cancelScroll();
   }, [cancelScroll]);
-  useEffect(() => stopDrag, [stopDrag]);
+  // Runs on unmount and when `disabled` turns on: a drag in progress, or notches already queued, would keep
+  // scrolling a terminal that has gone inactive. A drag can't start while disabled.
+  useEffect(() => {
+    if (disabled) return;
+    return () => {
+      if (dragRef.current) stopDrag();
+      else cancelScroll();
+    };
+  }, [disabled, stopDrag, cancelScroll]);
 
   const onThumbDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled || dragRef.current || e.button !== 0) return;
@@ -145,6 +155,7 @@ export function ForwardScrollbar({
     >
       <HoldButton
         label="Scroll up"
+        disabled={disabled}
         fire={() => step(-1)}
         className={`${HOLD_BUTTON} h-[18px] shrink-0 flex items-center justify-center`}
       >
@@ -156,12 +167,14 @@ export function ForwardScrollbar({
         <HoldButton
           label="Page up"
           tabIndex={-1}
+          disabled={disabled}
           fire={() => step(-pageNotches())}
           className={`${HOLD_BUTTON} absolute inset-x-0 top-0 bottom-1/2`}
         />
         <HoldButton
           label="Page down"
           tabIndex={-1}
+          disabled={disabled}
           fire={() => step(pageNotches())}
           className={`${HOLD_BUTTON} absolute inset-x-0 top-1/2 bottom-0`}
         />
@@ -181,6 +194,7 @@ export function ForwardScrollbar({
       </div>
       <HoldButton
         label="Scroll down"
+        disabled={disabled}
         fire={() => step(1)}
         className={`${HOLD_BUTTON} h-[18px] shrink-0 flex items-center justify-center`}
       >

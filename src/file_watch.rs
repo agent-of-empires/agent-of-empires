@@ -121,7 +121,7 @@ struct DirState {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WatchInstallFailure {
+pub struct WatchInstallFailure {
     pub kind: WatchErrorKind,
     pub message: String,
     retry_after: Instant,
@@ -209,6 +209,7 @@ pub struct FileWatchService {
     #[cfg(any(test, debug_assertions))]
     kernel_observers: Mutex<HashMap<PathBuf, Vec<tokio::sync::oneshot::Sender<()>>>>,
     dispatcher_dead: AtomicBool,
+    shutdown: tokio_util::sync::CancellationToken,
     tokio_tx: mpsc::UnboundedSender<DispatchMsg>,
     last_kernel_warn_unix_ms: AtomicI64,
     dropped_kernel_err_count: AtomicU64,
@@ -235,8 +236,21 @@ impl FileWatchService {
         watcher: Option<std::sync::mpsc::Sender<WatchRequest>>,
         tokio_tx: mpsc::UnboundedSender<DispatchMsg>,
     ) -> Arc<Self> {
+        Self::build_with_shutdown(
+            watcher,
+            tokio_tx,
+            tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    fn build_with_shutdown(
+        watcher: Option<std::sync::mpsc::Sender<WatchRequest>>,
+        tokio_tx: mpsc::UnboundedSender<DispatchMsg>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(FileWatchService {
             dispatcher_dead: AtomicBool::new(watcher.is_none()),
+            shutdown,
             inner: Mutex::new(Inner {
                 watcher,
                 subscriptions: HashMap::new(),
@@ -256,6 +270,16 @@ impl FileWatchService {
     /// Falls back to `noop()` when the backend fails or `AOE_FILE_WATCH=off`.
     #[track_caller]
     pub fn new() -> Result<Arc<Self>, WatchError> {
+        Self::new_with_shutdown(tokio_util::sync::CancellationToken::new())
+    }
+
+    /// `shutdown` is the daemon's token. Cancelling it returns the dispatcher
+    /// without latching `dispatcher_dead`. A runtime drop with the token still
+    /// open still latches.
+    #[track_caller]
+    pub fn new_with_shutdown(
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Result<Arc<Self>, WatchError> {
         if std::env::var("AOE_FILE_WATCH").as_deref() == Ok("off") {
             tracing::info!(
                 target: "file_watch.service",
@@ -291,7 +315,7 @@ impl FileWatchService {
                 message: format!("could not spawn file_watch_backend thread: {e}"),
                 source: None,
             })?;
-        let svc = Self::build(Some(watch_tx), tokio_tx.clone());
+        let svc = Self::build_with_shutdown(Some(watch_tx), tokio_tx.clone(), shutdown.clone());
 
         // The drain thread holds the only kernel sender and a `Weak` service, so dropping the
         // last `Arc` shuts it down.
@@ -304,7 +328,10 @@ impl FileWatchService {
                         if tokio_tx.send(DispatchMsg::Kernel(res)).is_ok() {
                             continue;
                         }
-                        ("dispatcher_channel_closed", None)
+                        if let Some(svc) = svc_weak_for_drain.upgrade() {
+                            on_dispatcher_channel_closed(&svc, "dispatcher_channel_closed", None);
+                        }
+                        return;
                     }
                     Err(e) => ("notify_channel_closed", Some(e)),
                 };
@@ -330,6 +357,7 @@ impl FileWatchService {
                 Arc::downgrade(&svc),
                 tokio_rx,
                 std::panic::Location::caller(),
+                shutdown,
             ),
         );
 
@@ -341,14 +369,14 @@ impl FileWatchService {
         Self::build(None, tokio_tx)
     }
 
-    pub(crate) fn notify_local_change(&self, path: &Path) {
+    pub fn notify_local_change(&self, path: &Path) {
         if self.dispatcher_dead.load(Ordering::Acquire) {
             return;
         }
         // Canonicalize so the debounce key matches the kernel echo (`/private/var/...` on macOS).
         let final_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         if self.tokio_tx.send(DispatchMsg::Local(final_path)).is_err() {
-            log_dispatcher_dead_once(self, "local_send_failed", Some(&"channel closed"));
+            on_dispatcher_channel_closed(self, "local_send_failed", Some(&"channel closed"));
         }
     }
 
@@ -363,7 +391,7 @@ impl FileWatchService {
 
     /// Register without waiting for native watch setup. A refresh after installation
     /// covers writes between the caller's initial read and the watch becoming live.
-    pub(crate) fn subscribe_channel_deferred(
+    pub fn subscribe_channel_deferred(
         self: &Arc<Self>,
         spec: WatchSpec,
         capacity: usize,
@@ -511,14 +539,20 @@ pub mod test_support {
         FileWatchService::noop()
     }
 
-    #[cfg(test)]
-    pub(crate) struct ManualBackend {
+    /// Test hook for the in-process change notification, so tests can wake a
+    /// consumer deterministically without depending on kernel file events.
+    pub fn notify_local_change(svc: &FileWatchService, path: &Path) {
+        svc.notify_local_change(path);
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub struct ManualBackend {
         service: std::sync::Weak<FileWatchService>,
         requests: std::sync::mpsc::Receiver<super::WatchRequest>,
     }
 
-    #[cfg(test)]
-    pub(crate) fn manual_filewatch() -> (Arc<FileWatchService>, ManualBackend) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn manual_filewatch() -> (Arc<FileWatchService>, ManualBackend) {
         let (tx, requests) = std::sync::mpsc::channel();
         let (dispatch, _) = tokio::sync::mpsc::unbounded_channel();
         let service = FileWatchService::build(Some(tx), dispatch);
@@ -529,9 +563,9 @@ pub mod test_support {
         (service, backend)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     impl ManualBackend {
-        pub(crate) fn complete_watch(&self, result: notify::Result<()>) -> std::path::PathBuf {
+        pub fn complete_watch(&self, result: notify::Result<()>) -> std::path::PathBuf {
             loop {
                 match self
                     .requests
@@ -557,7 +591,7 @@ pub mod test_support {
             }
         }
 
-        pub(crate) fn allow_retry(&self, dir: &Path) {
+        pub fn allow_retry(&self, dir: &Path) {
             let service = self.service.upgrade().unwrap();
             let mut inner = service.inner.lock().unwrap();
             inner
@@ -588,6 +622,18 @@ fn classify_io_err_kind(k: std::io::ErrorKind) -> WatchErrorKind {
         std::io::ErrorKind::PermissionDenied => WatchErrorKind::Permission,
         _ => WatchErrorKind::Backend,
     }
+}
+
+/// A closed dispatcher channel after shutdown is the receiver going away on purpose.
+fn on_dispatcher_channel_closed(
+    svc: &FileWatchService,
+    reason: &'static str,
+    err: Option<&dyn std::fmt::Display>,
+) {
+    if svc.shutdown.is_cancelled() {
+        return;
+    }
+    log_dispatcher_dead_once(svc, reason, err);
 }
 
 fn log_dispatcher_dead_once(
@@ -658,6 +704,7 @@ async fn dispatcher_loop(
     svc: Weak<FileWatchService>,
     mut rx: mpsc::UnboundedReceiver<DispatchMsg>,
     origin: &'static std::panic::Location<'static>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     tracing::debug!(
         target: "file_watch.service",
@@ -665,25 +712,29 @@ async fn dispatcher_loop(
         thread = ?std::thread::current().name(),
         "file watch dispatcher started"
     );
-    // Flips `dispatcher_dead` on every exit path of `run_dispatcher`, including panic and
-    // the future being dropped (runtime shutdown or task abort).
+    // Panic, abort, and a runtime drop latch the service dead. A daemon
+    // shutdown does not, even when the runtime drops this future before its
+    // next poll.
     struct ExitLatch<'a> {
         svc: &'a Weak<FileWatchService>,
         origin: &'static std::panic::Location<'static>,
+        shutdown: &'a tokio_util::sync::CancellationToken,
         returned: bool,
     }
     impl Drop for ExitLatch<'_> {
         fn drop(&mut self) {
-            if !self.returned {
-                tracing::error!(
-                    target: "file_watch.service",
-                    origin = %self.origin,
-                    thread = ?std::thread::current().name(),
-                    panicking = std::thread::panicking(),
-                    in_runtime = tokio::runtime::Handle::try_current().is_ok(),
-                    "file watch dispatcher future dropped before run_dispatcher returned"
-                );
+            let panicking = std::thread::panicking();
+            if self.returned || (self.shutdown.is_cancelled() && !panicking) {
+                return;
             }
+            tracing::error!(
+                target: "file_watch.service",
+                origin = %self.origin,
+                thread = ?std::thread::current().name(),
+                panicking,
+                in_runtime = tokio::runtime::Handle::try_current().is_ok(),
+                "file watch dispatcher future dropped before run_dispatcher returned"
+            );
             if let Some(arc) = self.svc.upgrade() {
                 log_dispatcher_dead_once(&arc, "dispatcher_loop_exit", None);
             }
@@ -692,18 +743,24 @@ async fn dispatcher_loop(
     let mut guard = ExitLatch {
         svc: &svc,
         origin,
+        shutdown: &shutdown,
         returned: false,
     };
-    let exit_reason = run_dispatcher(svc.clone(), &mut rx).await;
+    let exit_reason = run_dispatcher(svc.clone(), &mut rx, &shutdown).await;
     guard.returned = true;
-    if let Some(arc) = svc.upgrade() {
-        log_dispatcher_dead_once(&arc, exit_reason, None);
+    if exit_reason == "shutdown" {
+        return;
     }
+    let Some(arc) = svc.upgrade() else {
+        return;
+    };
+    log_dispatcher_dead_once(&arc, exit_reason, None);
 }
 
 async fn run_dispatcher(
     svc: Weak<FileWatchService>,
     rx: &mut mpsc::UnboundedReceiver<DispatchMsg>,
+    shutdown: &tokio_util::sync::CancellationToken,
 ) -> &'static str {
     loop {
         let Some(arc) = svc.upgrade() else {
@@ -720,6 +777,7 @@ async fn run_dispatcher(
         drop(arc);
         tokio::select! {
             biased;
+            _ = shutdown.cancelled() => return "shutdown",
             msg = rx.recv() => {
                 let Some(msg) = msg else { return "channel_closed" };
                 let Some(arc) = svc.upgrade() else { return "service_dropped" };
@@ -798,14 +856,14 @@ fn watch_ready(
 }
 
 impl SubscriptionHandle {
-    pub(crate) fn installation_failure(&self) -> Option<WatchInstallFailure> {
+    pub fn installation_failure(&self) -> Option<WatchInstallFailure> {
         let svc = self.service.upgrade()?;
         let inner = svc.inner.lock().ok()?;
         let sub = inner.subscriptions.get(&self.id)?;
         inner.dirs.get(&sub.spec.dir)?.failure.clone()
     }
 
-    pub(crate) fn installation_pending(&self) -> bool {
+    pub fn installation_pending(&self) -> bool {
         let Some(svc) = self.service.upgrade() else {
             return false;
         };
@@ -819,7 +877,7 @@ impl SubscriptionHandle {
             .is_some_and(|state| state.pending.is_some())
     }
 
-    pub(crate) fn installation_retry_due(&self) -> bool {
+    pub fn installation_retry_due(&self) -> bool {
         self.installation_failure()
             .is_some_and(|failure| Instant::now() >= failure.retry_after)
     }
@@ -1028,100 +1086,6 @@ mod tests {
     const NEG_WAIT: Duration = Duration::from_millis(300);
 
     #[tokio::test]
-    async fn deferred_watch_does_not_wait_and_refreshes_after_installation() {
-        let dir = TempDir::new().unwrap();
-        let (backend_tx, backend_rx) = std::sync::mpsc::channel();
-        let (dispatch_tx, _dispatch_rx) = mpsc::unbounded_channel();
-        let svc = FileWatchService::build(Some(backend_tx), dispatch_tx);
-        let (mut rx, handle) = svc
-            .subscribe_channel_deferred(exact(dir.path(), "config.toml"), 4)
-            .expect("registration does not need a running backend");
-        let WatchRequest::Watch {
-            dir: watched,
-            generation,
-            reply,
-        } = backend_rx.recv().unwrap()
-        else {
-            panic!("native watch queued");
-        };
-        assert!(reply.is_none());
-        assert_empty(&mut rx);
-
-        write_file(
-            dir.path(),
-            "config.toml",
-            "edited before native watch was ready",
-        );
-        watch_ready(&svc, &watched, generation, Ok(()));
-        let event = rx
-            .try_recv()
-            .expect("installation triggers a catch-up refresh");
-        assert_eq!(event.path, watched.join("config.toml"));
-        assert_eq!(event.source, EventSource::Local);
-
-        drop(handle);
-        assert!(
-            matches!(backend_rx.recv().unwrap(), WatchRequest::Unwatch(path) if path == watched)
-        );
-        watch_ready(&svc, &watched, generation, Ok(()));
-        assert!(matches!(
-            rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
-        ));
-    }
-
-    #[test]
-    fn synchronous_subscriber_waits_for_a_shared_pending_watch() {
-        for success in [true, false] {
-            let dir = TempDir::new().unwrap();
-            let (backend_tx, backend_rx) = std::sync::mpsc::channel();
-            let (dispatch_tx, _dispatch_rx) = mpsc::unbounded_channel();
-            let svc = FileWatchService::build(Some(backend_tx), dispatch_tx);
-            let (_rx, _handle) = svc
-                .subscribe_channel_deferred(exact(dir.path(), "a"), 4)
-                .unwrap();
-            let _pending = backend_rx.recv().unwrap();
-            let worker_service = svc.clone();
-            let worker_dir = dir.path().to_owned();
-            let (completed_tx, completed_rx) = std::sync::mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                let result = worker_service.subscribe_channel(exact(&worker_dir, "b"), 4);
-                completed_tx.send(result.is_ok()).unwrap();
-            });
-            let WatchRequest::Watch {
-                reply: Some(reply), ..
-            } = backend_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-            else {
-                panic!("synchronous subscriber needs a native-watch acknowledgement");
-            };
-            assert!(matches!(
-                completed_rx.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ));
-            reply
-                .send(if success {
-                    Ok(())
-                } else {
-                    Err(notify::Error::generic("fixture error"))
-                })
-                .unwrap();
-            assert_eq!(
-                completed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                success
-            );
-            worker.join().unwrap();
-            assert_eq!(
-                svc.subscriber_count(),
-                1,
-                "original deferred subscriber survives"
-            );
-        }
-    }
-
-    // Environment-disabled construction lives in tests/filewatch_degradation.rs so its
-    // process-wide switch cannot disable concurrent live-watch tests.
-
-    #[tokio::test]
     #[serial(file_watch)]
     async fn subscribe_channel_demuxes_and_filters_real_writes() {
         let dir = TempDir::new().unwrap();
@@ -1154,100 +1118,6 @@ mod tests {
             rx_b.try_recv().is_err(),
             "b subscription must not see a's event"
         );
-    }
-
-    #[tokio::test]
-    #[serial(file_watch)]
-    async fn subscribe_channel_capacity_drops_on_full() {
-        let dir = TempDir::new().unwrap();
-        let svc = FileWatchService::new().expect("init");
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let paths = ["first", "dropped", "after-drain"].map(|name| canonical.join(name));
-        let (mut rx, _h) = svc
-            .subscribe_channel(spec(dir.path(), FileMatcher::AnyOf(paths.to_vec())), 1)
-            .unwrap();
-        svc.notify_local_change(&paths[0]);
-        timeout(KERNEL_WAIT, test_support::dispatch_barrier(&svc))
-            .await
-            .expect("first dispatch fills channel");
-        svc.notify_local_change(&paths[1]);
-        timeout(KERNEL_WAIT, test_support::dispatch_barrier(&svc))
-            .await
-            .expect("full channel must not block dispatcher");
-        assert_eq!(rx.try_recv().expect("first event retained").path, paths[0]);
-        assert_empty(&mut rx);
-
-        svc.notify_local_change(&paths[2]);
-        timeout(KERNEL_WAIT, test_support::dispatch_barrier(&svc))
-            .await
-            .expect("dispatcher remains usable after drop");
-        assert_eq!(rx.try_recv().expect("delivery resumes").path, paths[2]);
-        assert_empty(&mut rx);
-    }
-
-    #[tokio::test]
-    #[serial(file_watch)]
-    async fn subscription_handle_drop_refcounts_the_dir_watch() {
-        let dir = TempDir::new().unwrap();
-        let svc = FileWatchService::new().expect("init");
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let refcount = || {
-            let inner = svc.inner.lock().unwrap();
-            inner.dirs.get(&canonical).map(|d| d.refcount)
-        };
-        let (mut rx_a, ha) = svc.subscribe_channel(exact(dir.path(), "a"), 4).unwrap();
-        let (_rx_b, hb) = svc.subscribe_channel(exact(dir.path(), "b"), 4).unwrap();
-        assert_eq!(refcount(), Some(2));
-        drop(ha);
-        assert!(timeout(KERNEL_WAIT, rx_a.recv())
-            .await
-            .expect("dropping subscription closes its sender")
-            .is_none());
-        assert_eq!(refcount(), Some(1));
-        drop(hb);
-        assert_eq!(refcount(), None);
-    }
-
-    #[tokio::test]
-    async fn noop_service_is_silent() {
-        let svc = FileWatchService::noop();
-        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer_buf = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || TestBufWriter {
-                buf: writer_buf.clone(),
-            })
-            .with_ansi(false)
-            .finish();
-        let (mut rx, h) = svc
-            .subscribe_channel(exact(Path::new("/nowhere"), "x"), 4)
-            .expect("noop subscribe");
-        tracing::subscriber::with_default(subscriber, || {
-            svc.notify_local_change(Path::new("/nowhere/x"));
-        });
-        assert!(matches!(timeout(NEG_WAIT, rx.recv()).await, Ok(None)));
-        drop(h);
-        let captured = buf.lock().unwrap();
-        assert!(
-            captured.is_empty(),
-            "noop notify_local_change must emit no log lines, got: {}",
-            String::from_utf8_lossy(&captured)
-        );
-    }
-
-    struct TestBufWriter {
-        buf: Arc<Mutex<Vec<u8>>>,
-    }
-
-    impl std::io::Write for TestBufWriter {
-        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
-            self.buf.lock().unwrap().extend_from_slice(src);
-            Ok(src.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
     }
 
     #[tokio::test]
@@ -1299,117 +1169,39 @@ mod tests {
         assert_empty(&mut rx);
     }
 
-    #[test]
-    fn debounce_per_subscription_per_path_independent() {
-        let svc = FileWatchService::noop();
-        let dir = PathBuf::from("/watched");
-        let paths = [dir.join("a"), dir.join("b")];
-        let receivers = [SubscriptionId(1), SubscriptionId(2)].map(|id| {
-            let (tx, rx) = mpsc::channel(2);
-            let spec = WatchSpec {
-                debounce: Some(Duration::ZERO),
-                ..spec(&dir, FileMatcher::AnyOf(paths.to_vec()))
-            };
-            svc.inner
-                .lock()
-                .unwrap()
-                .subscriptions
-                .insert(id, Subscription { spec, sink: tx });
-            rx
-        });
-
-        for path in &paths {
-            dispatch_path(&svc, path, FileEventKind::Upserted, EventSource::Local);
-        }
-        fire_due(&svc);
-
-        for mut rx in receivers {
-            let mut received = [
-                rx.try_recv().expect("first path delivered").path,
-                rx.try_recv().expect("second path delivered").path,
-            ];
-            received.sort();
-            assert_eq!(received, paths);
-        }
+    fn closed_dispatch(shutdown: tokio_util::sync::CancellationToken) -> Arc<FileWatchService> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let (watch_tx, _watch_rx) = std::sync::mpsc::channel();
+        FileWatchService::build_with_shutdown(Some(watch_tx), tx, shutdown)
     }
 
-    #[test]
-    fn debounce_local_origin_survives_kernel_events_in_either_order() {
-        for kernel_kind in [FileEventKind::Upserted, FileEventKind::Removed] {
-            for local_first in [false, true] {
-                let svc = FileWatchService::noop();
-                let dir = PathBuf::from("/watched");
-                let target = dir.join("coalesced");
-                let id = SubscriptionId(1);
-                let (tx, mut rx) = mpsc::channel(2);
-                let spec = WatchSpec {
-                    debounce: Some(Duration::ZERO),
-                    ..spec(&dir, FileMatcher::Exact(target.clone()))
-                };
-                svc.inner
-                    .lock()
-                    .unwrap()
-                    .subscriptions
-                    .insert(id, Subscription { spec, sink: tx });
-                let local = (FileEventKind::Upserted, EventSource::Local);
-                let kernel = (kernel_kind, EventSource::Kernel);
-                let events = if local_first {
-                    [local, kernel]
-                } else {
-                    [kernel, local]
-                };
-                for (kind, source) in events {
-                    dispatch_path(&svc, &target, kind, source);
-                }
-                fire_due(&svc);
-
-                let delivered = rx.try_recv().expect("coalesced event delivered");
-                assert_eq!(delivered.path, target);
-                assert_eq!(delivered.kind, FileEventKind::Upserted);
-                assert_eq!(
-                    delivered.source,
-                    EventSource::Local,
-                    "kernel_kind={kernel_kind:?}, local_first={local_first}"
-                );
-                assert!(matches!(
-                    rx.try_recv(),
-                    Err(mpsc::error::TryRecvError::Empty)
-                ));
-            }
+    /// Polls a dispatcher once, then drops it the way a runtime teardown does.
+    async fn drop_polled_dispatcher(cancel: bool) -> bool {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let svc = closed_dispatch(shutdown.clone());
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut dispatcher = Box::pin(super::dispatcher_loop(
+            Arc::downgrade(&svc),
+            rx,
+            std::panic::Location::caller(),
+            shutdown.clone(),
+        ));
+        assert!(futures_util::poll!(dispatcher.as_mut()).is_pending());
+        if cancel {
+            shutdown.cancel();
         }
-    }
-
-    #[test]
-    fn dispatcher_dead_when_its_runtime_shuts_down() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let svc = runtime.block_on(async {
-            let svc = FileWatchService::new().expect("init");
-            // The barrier ack proves the dispatcher was polled, so its exit guard exists.
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                super::test_support::dispatch_barrier(&svc),
-            )
-            .await
-            .expect("dispatcher acknowledges the barrier");
-            svc
-        });
-        assert!(!svc.dispatcher_dead.load(Ordering::Acquire));
-        drop(runtime);
-        assert!(svc.dispatcher_dead.load(Ordering::Acquire));
+        drop(dispatcher);
+        svc.dispatcher_dead.load(Ordering::Acquire)
     }
 
     #[tokio::test]
-    async fn dispatcher_dead_latch_is_one_way() {
-        let svc = FileWatchService::new().expect("init");
-        let path = TempDir::new().unwrap().path().join("dead-latch");
-        log_dispatcher_dead_once(&svc, "first", None);
-        assert!(svc.dispatcher_dead.load(Ordering::Acquire));
-        log_dispatcher_dead_once(&svc, "second", Some(&"boom"));
-        svc.notify_local_change(&path);
-        assert!(svc.dispatcher_dead.load(Ordering::Acquire));
+    async fn dispatcher_dropped_before_it_sees_the_shutdown_does_not_latch() {
+        assert!(!drop_polled_dispatcher(true).await);
+        assert!(
+            drop_polled_dispatcher(false).await,
+            "a drop without shutdown must latch"
+        );
     }
 
     #[tokio::test]
@@ -1427,57 +1219,6 @@ mod tests {
             .subscribe_channel(exact(dir.path(), "y"), 4)
             .expect("sibling subscribe must succeed");
         assert!(!svc.inner.lock().unwrap().dirs.contains_key(&bogus));
-    }
-
-    #[tokio::test]
-    #[serial(file_watch)]
-    async fn notify_local_change_delivers_local_first_under_debounce() {
-        let dir = TempDir::new().unwrap();
-        let svc = FileWatchService::new().expect("init");
-        let target = write_file(dir.path(), "local-coalesce", "seed");
-        let (mut rx, _h) = svc
-            .subscribe_channel(
-                WatchSpec {
-                    debounce: Some(Duration::from_millis(75)),
-                    ..exact(dir.path(), "local-coalesce")
-                },
-                8,
-            )
-            .expect("subscribe");
-        svc.notify_local_change(&target);
-        std::fs::write(&target, "mutated").expect("mutate");
-        let first = timeout(KERNEL_WAIT, rx.recv())
-            .await
-            .expect("debounced delivery")
-            .expect("channel open");
-        assert_eq!(first.path.file_name(), target.file_name());
-        assert_eq!(first.source, EventSource::Local);
-    }
-
-    #[tokio::test]
-    #[serial(file_watch)]
-    async fn notify_local_change_delivers_only_to_matching_subscribers() {
-        let dir = TempDir::new().unwrap();
-        let svc = FileWatchService::new().expect("init");
-        let canonical = std::fs::canonicalize(dir.path()).unwrap();
-        let watched = canonical.join("watched");
-        let (mut rx, _h) = svc
-            .subscribe_channel(exact(dir.path(), "watched"), 4)
-            .unwrap();
-        svc.notify_local_change(&watched);
-        timeout(KERNEL_WAIT, test_support::dispatch_barrier(&svc))
-            .await
-            .expect("matching Local publish processed");
-        let delivered = rx.try_recv().expect("matching publish delivered");
-        assert_eq!(delivered.path, watched);
-        assert_eq!(delivered.source, EventSource::Local);
-
-        svc.notify_local_change(&canonical.join("missed"));
-        timeout(KERNEL_WAIT, test_support::dispatch_barrier(&svc))
-            .await
-            .expect("unmatched Local publish processed");
-        assert_empty(&mut rx);
-        assert!(!svc.dispatcher_dead.load(Ordering::Acquire));
     }
 
     #[cfg(unix)]

@@ -22,7 +22,7 @@ use super::{civilizations, Instance, SandboxInfo, WorkspaceInfo, WorkspaceRepo, 
 /// `instance.tool`. Empty strings and `None` count as unset. Command priority:
 /// per-session > `agent_command_override` > `custom_agents` > the value already
 /// on `instance`.
-pub(crate) fn apply_agent_launch_config(
+pub fn apply_agent_launch_config(
     instance: &mut Instance,
     session: &super::config::SessionConfig,
     extra_args: &str,
@@ -57,6 +57,8 @@ pub struct InstanceParams {
     pub title: String,
     /// `title` was typed by the user, so the agent may be given it as its own session name.
     pub title_typed: bool,
+    /// `title` came from the first message, whose `/` is prose, not a branch namespace.
+    pub titled_by_prompt: bool,
     pub path: String,
     pub group: String,
     pub tool: String,
@@ -120,9 +122,13 @@ pub struct BuildResult {
     pub warnings: Vec<String>,
 }
 
-pub(crate) struct InstancePlan {
+pub struct InstancePlan {
     pub result: BuildResult,
     provisioning: Provisioning,
+    /// The image of the sandbox a host fork's conversation is copied out of.
+    fork_source_image: Option<String>,
+    /// When the create was requested; a fetch that started earlier is not reused.
+    pub requested: Option<std::time::Instant>,
 }
 
 enum Provisioning {
@@ -137,7 +143,14 @@ enum Provisioning {
 
 impl InstancePlan {
     pub fn provision(mut self) -> std::result::Result<BuildResult, Box<BuildFailure>> {
+        let requested = self.requested;
         let outcome = (|| -> Result<()> {
+            if let Some(image) = &self.fork_source_image {
+                super::conversation_carry::copy_sandboxed_fork_parent(
+                    &mut self.result.instance,
+                    image,
+                )?;
+            }
             match self.provisioning {
                 Provisioning::None => {}
                 Provisioning::Scratch => {
@@ -163,14 +176,15 @@ impl InstancePlan {
                         create_new_branch,
                         info.base_branch.as_deref(),
                         &mut created,
+                        requested,
                     );
-                    if created.checkout_created || created.branch_created {
+                    if created.checkout_created || created.branch_created.is_some() {
                         info.managed_by_aoe = true;
                         self.result.created_worktree = Some(CreatedWorktree {
                             path,
                             main_repo_path,
                             checkout_created: created.checkout_created,
-                            owned_branch: created.branch_created.then(|| info.branch.clone()),
+                            owned_branch: created.branch_created.map(|_| info.branch.clone()),
                         });
                     }
                     self.result.warnings.extend(outcome?);
@@ -184,6 +198,7 @@ impl InstancePlan {
                             .expect("workspace plan metadata"),
                         &mut self.result.created_workspace_worktrees,
                         &mut self.result.warnings,
+                        requested,
                     )?;
                 }
             }
@@ -199,7 +214,7 @@ impl InstancePlan {
     }
 }
 
-pub(crate) struct BuildFailure {
+pub struct BuildFailure {
     pub result: BuildResult,
     pub error: anyhow::Error,
 }
@@ -271,7 +286,7 @@ fn resolve_repo_base_branch(
 /// An unmatched or ambiguous selector is an error rather than a silent
 /// no-op: a typo would otherwise fork the worktree from the wrong base and
 /// only show up as a confusing diff much later. See #3329.
-pub(crate) fn resolve_repo_base_selectors(
+pub fn resolve_repo_base_selectors(
     repos: &[PathBuf],
     pairs: &[(String, String)],
 ) -> Result<std::collections::HashMap<PathBuf, String>> {
@@ -431,6 +446,7 @@ pub fn create_workspace(
         &mut result.workspace_info,
         &mut result.created_worktrees,
         &mut result.warnings,
+        None,
     ) {
         cleanup_workspace(
             &result.workspace_info,
@@ -560,6 +576,7 @@ impl WorkspacePlan {
         info: &mut WorkspaceInfo,
         created_worktrees: &mut Vec<CreatedWorktree>,
         warnings: &mut Vec<String>,
+        requested: Option<std::time::Instant>,
     ) -> Result<()> {
         let Self {
             workspace_path,
@@ -589,6 +606,7 @@ impl WorkspacePlan {
                                 create_new_branch,
                                 plan.base_branch.as_deref(),
                                 &mut plan.created,
+                                requested,
                             )
                             .map_err(|error| format!("{}: {error}", plan.repo_name))
                         })
@@ -605,13 +623,13 @@ impl WorkspacePlan {
         let mut errors = Vec::new();
         for ((plan, result), repo) in plans.iter().zip(parallel_results).zip(&mut info.repos) {
             repo.managed_by_aoe = plan.created.checkout_created;
-            repo.branch_preexisting = !plan.created.branch_created;
-            if plan.created.checkout_created || plan.created.branch_created {
+            repo.branch_preexisting = plan.created.branch_created.is_none();
+            if plan.created.checkout_created || plan.created.branch_created.is_some() {
                 created_worktrees.push(CreatedWorktree {
                     path: plan.worktree_subdir.clone(),
                     main_repo_path: plan.main_repo_path.clone(),
                     checkout_created: plan.created.checkout_created,
-                    owned_branch: plan.created.branch_created.then(|| branch.to_string()),
+                    owned_branch: plan.created.branch_created.map(|_| branch.to_string()),
                 });
             }
             match result {
@@ -681,14 +699,14 @@ pub fn build_instance(
 }
 
 /// A checkout marked for purging is about to be removed, so no new session may take it.
-pub(crate) fn ensure_not_purging(path: &std::path::Path) -> Result<()> {
+pub fn ensure_not_purging(path: &std::path::Path) -> Result<()> {
     if crate::git::GitWorktree::is_within_purging(path) {
         bail!("Project path is being purged: {}", path.display());
     }
     Ok(())
 }
 
-pub(crate) fn generated_worktree_title(
+pub fn generated_worktree_title(
     path: &Path,
     branch: &str,
     create_new_branch: bool,
@@ -723,19 +741,19 @@ pub(crate) fn generated_worktree_title(
     })
 }
 
-pub(crate) enum SandboxReadiness {
+pub enum SandboxReadiness {
     RequireRunning,
     InstalledOnly,
 }
 
-pub(crate) fn plan_instance(
+pub fn plan_instance(
     params: InstanceParams,
     sandbox_readiness: SandboxReadiness,
     existing_titles: &[&str],
     existing_branches: &[&str],
     profile: &str,
 ) -> Result<InstancePlan> {
-    // Host-only agents (e.g. settl) cannot run in a sandbox or use worktrees.
+    // Host-only agents cannot run in a sandbox or use worktrees.
     let is_host_only = crate::agents::get_agent(&params.tool).is_some_and(|a| a.host_only);
     if is_host_only && params.sandbox {
         bail!(
@@ -762,6 +780,7 @@ pub(crate) fn plan_instance(
         bail!("Workspace mode requires worktree mode");
     }
 
+    super::config::enforce_sandbox(params.sandbox)?;
     if params.sandbox {
         let runtime = containers::get_container_runtime();
         if !runtime.is_available() {
@@ -879,6 +898,7 @@ pub(crate) fn plan_instance(
         params.worktree_enabled,
         params.worktree_branch.as_deref(),
         &final_title,
+        params.titled_by_prompt,
     );
 
     let effective_worktree_branch: Option<String> = match branch_source {
@@ -1151,28 +1171,36 @@ pub(crate) fn plan_instance(
         });
     }
 
+    let mut fork_source_image = None;
     if let Some(seed) = params.fork_seed {
         match seed {
             crate::session::ForkSeed::Terminal {
                 parent,
                 child_session_id,
                 unattributed_parent_agent,
-            } => crate::session::fork::apply_terminal_fork_seed(
-                &mut instance,
-                &config.session,
-                profile,
-                *parent,
-                child_session_id,
-                unattributed_parent_agent.as_deref(),
-            )?,
+                source_image,
+            } => {
+                crate::session::fork::apply_terminal_fork_seed(
+                    &mut instance,
+                    &config.session,
+                    profile,
+                    *parent,
+                    child_session_id,
+                    unattributed_parent_agent.as_deref(),
+                    source_image.as_deref(),
+                )?;
+                fork_source_image = source_image.filter(|_| !instance.is_sandboxed());
+            }
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                source_store,
             } => {
                 // Structured fork: force the structured view, seed the parent for the ACP
                 // session/fork handshake, and replay history into the (empty) event store on first
                 // connect.
-                instance.view = crate::session::View::Structured;
+                instance.runtime = crate::session::View::Structured;
                 instance.fork_pending = Some(parent_acp_session_id);
+                instance.fork_source_store = source_store;
                 instance.import_pending = Some(true);
             }
         }
@@ -1188,6 +1216,8 @@ pub(crate) fn plan_instance(
             warnings,
         },
         provisioning,
+        fork_source_image,
+        requested: None,
     })
 }
 
@@ -1342,7 +1372,7 @@ pub mod structured {
     /// would make every tool look capable.
     pub fn tool_acp_capable(tool: &str, config: &crate::session::Config) -> bool {
         crate::acp::agent_registry::AgentRegistry::with_defaults()
-            .get(tool)
+            .for_tool(tool)
             .is_some()
             || config
                 .session
@@ -1454,30 +1484,59 @@ pub mod structured {
         if choice.sandboxed {
             return Ok(());
         }
+        let spec = launched_adapter(choice, agent, config)?;
+        let command = spec.command.as_str();
+        if adapter_reachable_with(
+            &spec,
+            choice.project_path,
+            config,
+            host_environment,
+            inherited_path,
+        ) || (choice.preparation_hooks)()
+        {
+            return Ok(());
+        }
+        if let Some(reason) = pinned_block(&spec, config, host_environment, choice.project_path) {
+            return Err(StructuredChoiceError::AdapterMissing(format!(
+                "{reason}. Or turn Structured off for a terminal session."
+            )));
+        }
+        let hint = crate::acp::install_hints::install_hint_for(command)
+            .unwrap_or("install via your package manager and retry");
+        Err(StructuredChoiceError::AdapterMissing(format!(
+            "Connector `{command}` is not installed or not on $PATH. Install: {hint}. \
+             Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
+        )))
+    }
+
+    /// The adapter command a create of `choice` launches on the host.
+    fn launched_adapter(
+        choice: &StructuredChoice<'_>,
+        agent: &str,
+        config: &crate::session::Config,
+    ) -> Result<crate::acp::AgentSpec, StructuredChoiceError> {
+        // Check the adapter a spawn runs: the picker's key, which `agent_acp_cmd` and
+        // `agent_detect_as` can resolve to a different row than the tool's own name.
         let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-        let (mut spec, spec_from_registry) = match registry.get(agent) {
-            Some(spec) => (spec.clone(), true),
-            None => match config.session.agent_acp_cmd.get(agent) {
-                Some(cmd) => (
-                    crate::acp::AgentSpec::from_acp_cmd(agent, cmd).map_err(|e| {
-                        StructuredChoiceError::NotCapable(format!(
-                            "invalid [session.agent_acp_cmd] for `{agent}`: {e}"
-                        ))
-                    })?,
-                    false,
-                ),
-                // A custom agent that inherits a registry-backed base runs the
-                // base agent's adapter, so the check targets that.
-                None => {
-                    match crate::acp::inherited_acp_base(agent, &config.session.agent_detect_as)
-                        .and_then(|base| registry.get(&base).cloned())
-                    {
-                        Some(spec) => (spec, true),
-                        None => unreachable!("tool_acp_capable implies a resolvable spec"),
-                    }
-                }
-            },
-        };
+        let picked = crate::acp::pick_acp_agent_name(
+            &registry,
+            &config.session,
+            &config.acp,
+            choice.tool,
+            choice.agent_name,
+        );
+        let resolved = registry
+            .resolve_spec(&picked, &config.session)
+            .map_err(|e| {
+                StructuredChoiceError::NotCapable(format!("cannot start `{picked}`: {e}"))
+            })?
+            .ok_or_else(|| {
+                StructuredChoiceError::NotCapable(format!(
+                    "tool `{agent}` is not ACP-capable: its agent registry entry changed while \
+                     it was checked. Try again."
+                ))
+            })?;
+        let (mut spec, spec_from_registry) = (resolved.spec, resolved.from_registry);
         // The spawn runs the session's command in place of an adapter that is the
         // agent's own CLI, so check what it will launch.
         let command = match choice.command_override.trim() {
@@ -1487,7 +1546,7 @@ pub mod structured {
         if let Some(ovr) = crate::acp::supervisor::command_override_for_spawn(choice.tool, &command)
         {
             crate::acp::supervisor::apply_agent_command_override(
-                agent,
+                &picked,
                 spec_from_registry,
                 &ovr,
                 &mut spec,
@@ -1496,23 +1555,7 @@ pub mod structured {
                 StructuredChoiceError::NotCapable(format!("invalid command for `{agent}`: {e}"))
             })?;
         }
-        if adapter_reachable_with(
-            &spec.command,
-            choice.project_path,
-            config,
-            host_environment,
-            inherited_path,
-        ) || (choice.preparation_hooks)()
-        {
-            return Ok(());
-        }
-        let hint = crate::acp::install_hints::install_hint_for(&spec.command)
-            .unwrap_or("install via your package manager and retry");
-        Err(StructuredChoiceError::AdapterMissing(format!(
-            "ACP adapter `{}` is not installed or not on $PATH. Install: {hint}. \
-             Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session.",
-            spec.command
-        )))
+        Ok(spec)
     }
 
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent
@@ -1546,12 +1589,12 @@ pub mod structured {
     /// when that can't be known yet: any `before_session` hook may install it or set PATH at
     /// spawn, and a relative PATH entry resolves in a directory that hooks may still fill.
     pub fn adapter_reachable(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         project_path: Option<&std::path::Path>,
         config: &crate::session::Config,
     ) -> bool {
         adapter_reachable_with(
-            command,
+            spec,
             project_path,
             config,
             &crate::session::environment::resolve_host_environment_pairs(&config.environment),
@@ -1559,8 +1602,28 @@ pub mod structured {
         )
     }
 
+    /// Why an adapter aoe installs can't start here, `None` for one that can or that aoe
+    /// doesn't install.
+    fn pinned_block(
+        spec: &crate::acp::AgentSpec,
+        config: &crate::session::Config,
+        host_environment: &[(String, String)],
+        cwd: Option<&std::path::Path>,
+    ) -> Option<String> {
+        let adapter = spec.adapter_ref()?;
+        // As at spawn: an inherited CLI override counts, and the configured pairs win.
+        let mut environment = crate::session::environment::inherited_host_env_for(config);
+        environment.extend_from_slice(host_environment);
+        crate::acp::adapters::pinned_launch_block(
+            &adapter,
+            &environment,
+            cwd,
+            config.acp.auto_install_adapters,
+        )
+    }
+
     fn adapter_reachable_with(
-        command: &str,
+        spec: &crate::acp::AgentSpec,
         project_path: Option<&std::path::Path>,
         config: &crate::session::Config,
         host_environment: &[(String, String)],
@@ -1570,18 +1633,22 @@ pub mod structured {
         if !config.host_hooks.before_session.is_empty() {
             return true;
         }
+        let command = spec.command.as_str();
         if !is_bare_command(command) {
             let path = std::path::Path::new(command);
             if command.contains("${aoe_data_dir}") || path.is_absolute() {
-                return crate::cli::acp::command_present(command);
+                return crate::acp::command_lookup::command_present(spec);
             }
             // Spawned from the project, so a relative path resolves there; a launch
             // directory that doesn't exist yet may still gain it.
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
         }
+        if spec.adapter_ref().is_some() {
+            return pinned_block(spec, config, host_environment, project_path).is_none();
+        }
         let app_dir = crate::session::get_app_dir().ok();
-        if resolve_agent_command(command, app_dir.as_deref()).is_ok() {
+        if resolve_agent_command(spec, app_dir.as_deref()).is_ok() {
             return true;
         }
         match project_path {
@@ -1625,7 +1692,7 @@ pub mod structured {
             );
             return;
         }
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         // Pin the per-agent default model so the composer shows it and the session stays on it
         // (mirrors the CLI and web create paths).
         let defaults = config.acp.acp_defaults_for(&instance.tool);
@@ -1638,9 +1705,72 @@ pub mod structured {
     }
 }
 
+const PROMPT_TITLE_MAX_CHARS: usize = 50;
+
+/// The title an untitled session takes from its first message. A name the
+/// create already has wins: a generated one, or an explicit worktree branch,
+/// which `resolve_title` uses as the title.
+pub fn untitled_prompt_title(
+    params: &InstanceParams,
+    prompt: &str,
+    existing_titles: &[&str],
+) -> Option<String> {
+    let branch_named = params.worktree_enabled
+        && params
+            .worktree_branch
+            .as_deref()
+            .is_some_and(|branch| !branch.trim().is_empty());
+    if !params.title.trim().is_empty() || params.generated_name || branch_named {
+        return None;
+    }
+    title_from_prompt(prompt, existing_titles)
+}
+
+/// A title for an untitled session from the first line of its first message:
+/// whitespace collapsed, cut at a word boundary within the cap, and suffixed
+/// when another session already has it. `None` for a blank message.
+pub(crate) fn title_from_prompt(prompt: &str, existing_titles: &[&str]) -> Option<String> {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    // A title is a display label, so control and bidi characters split words like spaces.
+    let line: String = line
+        .chars()
+        .map(|c| {
+            if c.is_control() || super::BIDI_CONTROL_CHARS.contains(&c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut title = String::new();
+    for word in words {
+        let sep = usize::from(!title.is_empty());
+        if title.chars().count() + sep + word.chars().count() > PROMPT_TITLE_MAX_CHARS {
+            if title.is_empty() {
+                title = word.chars().take(PROMPT_TITLE_MAX_CHARS).collect();
+            }
+            break;
+        }
+        if sep == 1 {
+            title.push(' ');
+        }
+        title.push_str(word);
+    }
+    if !existing_titles.contains(&title.as_str()) {
+        return Some(title);
+    }
+    (2..)
+        .map(|n| format!("{title} {n}"))
+        .find(|candidate| !existing_titles.contains(&candidate.as_str()))
+}
+
 /// Resolve the session title: use the provided title, then an explicit worktree
 /// branch name, then fall back to a random civilization name.
-pub(crate) fn resolve_title(
+pub fn resolve_title(
     title: &str,
     worktree_branch: Option<&str>,
     worktree_enabled: bool,
@@ -1672,7 +1802,7 @@ pub(crate) fn resolve_title(
     Ok(resolved)
 }
 
-pub(crate) fn collect_taken_branches_for_derived_dedupe(
+pub fn collect_taken_branches_for_derived_dedupe(
     existing_branches: &[&str],
     path: &str,
     extra_repo_paths: &[String],
@@ -1711,6 +1841,7 @@ fn resolve_worktree_branch(
     worktree_enabled: bool,
     worktree_branch: Option<&str>,
     final_title: &str,
+    titled_by_prompt: bool,
 ) -> Option<BranchSource> {
     if !worktree_enabled {
         return None;
@@ -1721,6 +1852,11 @@ fn resolve_worktree_branch(
             // a CLI/API user typing a title-shaped string into the branch field), sanitise here so
             // libgit2 never sees a value it'll reject with InvalidSpec.
             Some(b) => BranchSource::Explicit(git_sanitize_branch_name(b)),
+            // A namespace git may refuse (`docs/...` beside a `docs` branch) is no suffix away
+            // from free, so a first message's `/` becomes a word break.
+            None if titled_by_prompt => {
+                BranchSource::Derived(branch_name_from_title(&final_title.replace('/', " ")))
+            }
             None => BranchSource::Derived(branch_name_from_title(final_title)),
         },
     )
@@ -1730,7 +1866,7 @@ fn resolve_worktree_branch(
 /// `git-check-ref-format(1)`) with '-'. Unlike `branch_name_from_title`
 /// this keeps the user's casing and preserves '/' so `feat/auth`-style
 /// branches survive when the user types them explicitly.
-pub(crate) fn git_sanitize_branch_name(s: &str) -> String {
+pub fn git_sanitize_branch_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_was_dash = false;
     for ch in s.trim().chars() {
@@ -1834,7 +1970,7 @@ fn expand_ligature(c: char) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn branch_name_from_title(title: &str) -> String {
+pub fn branch_name_from_title(title: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
     let mut branch = String::new();
@@ -1898,489 +2034,73 @@ pub(crate) fn branch_name_from_title(title: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The pre-create refusal follows the runner's lookup, so it never
-    /// refuses an adapter the spawn would find.
+    /// A CLI override the Daemon passes on counts for a pinned adapter's create check, as
+    /// at spawn; one it doesn't pass on doesn't.
     #[test]
     #[serial_test::serial]
-    fn validate_structured_choice_cases() {
-        use std::os::unix::fs::PermissionsExt;
-        use structured::{StructuredChoice, StructuredChoiceError};
-        let _home = crate::session::test_support::isolate_app_dir();
-        let adapter = format!("aoe-test-adapter-{}", std::process::id());
-        let project = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        // Only a PATH entry for `agent-bin` finds the adapter; as a relative
-        // entry it resolves from the project, not the daemon's cwd.
-        let bin = project.path().join("agent-bin");
-        std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join(&adapter), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(bin.join(&adapter), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        let config = |environment: &[String], hooks: bool, configured_command: Option<&str>| {
-            let mut config = crate::session::Config::default();
-            for (name, cmd) in [
-                ("fake", adapter.clone()),
-                ("fake-path", "/nonexistent/aoe-test-adapter".to_string()),
-                (
-                    "fake-present-path",
-                    bin.join(&adapter).display().to_string(),
-                ),
-                ("fake-rel-present", format!("agent-bin/{adapter}")),
-                ("fake-rel-missing", "agent-bin/aoe-test-missing".to_string()),
-            ] {
-                config.session.agent_acp_cmd.insert(name.into(), cmd);
-            }
-            config.environment = environment.to_vec();
-            if let Some(command) = configured_command {
-                config
-                    .session
-                    .agent_command_override
-                    .insert("gemini".into(), command.into());
-            }
-            if hooks {
-                config.host_hooks.before_session = vec!["true".into()];
-            }
-            config
-        };
-        let configured = vec![format!("PATH={}", bin.display())];
-        let present_wrapper = bin.join(&adapter).display().to_string();
-        let not_created = project.path().join("not-created");
-        let missing_text = "is not installed or not on $PATH";
-        let missing = Some(missing_text);
-        let not_capable = Some("is not ACP-capable");
-        struct Case<'a> {
-            label: &'a str,
-            tool: &'a str,
-            agent_name: Option<&'a str>,
-            command_override: &'a str,
-            sandboxed: bool,
-            /// `None`: a worktree, scratch or multi-repo session checked before it exists.
-            project: Option<&'a std::path::Path>,
-            environment: Vec<String>,
-            /// `agent_command_override` for gemini.
-            configured_command: Option<&'a str>,
-            before_session_hook: bool,
-            /// An `on_create` or `on_launch` hook runs before launch
-            /// (see `preparation_hooks_apply`).
-            preparation_hooks: bool,
-            inherited_path: Option<&'a str>,
-            /// `None` passes; otherwise a substring of the refusal.
-            expected: Option<&'a str>,
-        }
-        let base = || Case {
-            label: "",
-            tool: "fake",
+    fn an_inherited_agent_cli_override_passes_the_structured_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let _home = crate::session::test_support::isolate_home(tmp.path())
+            .and_set("PATH", &empty)
+            .and_set("CODEX_PATH", tmp.path().join("codex"));
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let choice = structured::StructuredChoice {
+            tool: "codex",
             agent_name: None,
             command_override: "",
             sandboxed: false,
-            project: Some(project.path()),
-            environment: Vec::new(),
-            configured_command: None,
-            before_session_hook: false,
-            preparation_hooks: false,
-            inherited_path: None,
-            expected: None,
+            project_path: Some(tmp.path()),
+            preparation_hooks: &|| false,
         };
-        let cases = [
-            Case {
-                label: "found nowhere",
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "on the configured PATH",
-                environment: configured.clone(),
-                ..base()
-            },
-            Case {
-                label: "relative inherited entry, from the project",
-                inherited_path: Some("agent-bin"),
-                ..base()
-            },
-            Case {
-                label: "relative inherited entry, from another directory",
-                project: Some(elsewhere.path()),
-                inherited_path: Some("agent-bin"),
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "a session command doesn't replace a custom agent's ACP command",
-                command_override: "my-wrapper acp",
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "a session command replaces an adapter that is the agent's own CLI",
-                tool: "gemini",
-                command_override: &present_wrapper,
-                ..base()
-            },
-            Case {
-                label: "the replacing session command is checked too",
-                tool: "gemini",
-                command_override: "/nonexistent/aoe-test-gemini-wrapper",
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "a configured command override replaces it the same way",
-                tool: "gemini",
-                configured_command: Some(&present_wrapper),
-                ..base()
-            },
-            Case {
-                label: "sandboxed skips the check",
-                sandboxed: true,
-                ..base()
-            },
-            Case {
-                label: "a before_session hook may set PATH",
-                before_session_hook: true,
-                ..base()
-            },
-            Case {
-                label: "an on_create hook may install the adapter",
-                preparation_hooks: true,
-                ..base()
-            },
-            Case {
-                label: "agent_name overrides the tool",
-                tool: "claude",
-                agent_name: Some("fake"),
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "not ACP-capable",
-                tool: "aoe-test-not-acp",
-                expected: not_capable,
-                ..base()
-            },
-            Case {
-                label: "absolute command, missing",
-                tool: "fake-path",
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "a before_session hook may install an absolute command",
-                tool: "fake-path",
-                before_session_hook: true,
-                ..base()
-            },
-            Case {
-                label: "relative command, present in the project",
-                tool: "fake-rel-present",
-                ..base()
-            },
-            Case {
-                label: "relative command, missing from an existing project",
-                tool: "fake-rel-missing",
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "relative command, launch dir not created yet",
-                tool: "fake-rel-missing",
-                project: None,
-                ..base()
-            },
-            Case {
-                label: "relative command, project dir absent on disk",
-                tool: "fake-rel-missing",
-                project: Some(&not_created),
-                ..base()
-            },
-            Case {
-                label: "a before_session hook may install a relative command",
-                tool: "fake-rel-missing",
-                before_session_hook: true,
-                ..base()
-            },
-            Case {
-                label: "an on_create hook may install a relative command",
-                tool: "fake-rel-missing",
-                preparation_hooks: true,
-                ..base()
-            },
-            Case {
-                label: "absolute command, present",
-                tool: "fake-present-path",
-                ..base()
-            },
-            Case {
-                label: "a configured PATH replaces the inherited one, as at spawn",
-                environment: vec![format!("PATH={}", elsewhere.path().display())],
-                inherited_path: Some("agent-bin"),
-                expected: missing,
-                ..base()
-            },
-            Case {
-                label: "launch dir not created yet: a relative entry may resolve there",
-                project: None,
-                inherited_path: Some("agent-bin"),
-                ..base()
-            },
-            Case {
-                label: "launch dir not created yet: absolute entries are still searched",
-                project: None,
-                environment: configured.clone(),
-                ..base()
-            },
-            Case {
-                label: "launch dir not created yet: absolute entries without the adapter",
-                project: None,
-                environment: vec![format!("PATH={}", elsewhere.path().display())],
-                expected: missing,
-                ..base()
-            },
-        ];
-        for case in cases {
-            let label = case.label;
-            let asked = std::cell::Cell::new(false);
-            let config = config(
-                &case.environment,
-                case.before_session_hook,
-                case.configured_command,
-            );
-            let choice = StructuredChoice {
-                tool: case.tool,
-                agent_name: case.agent_name,
-                command_override: case.command_override,
-                sandboxed: case.sandboxed,
-                project_path: case.project,
-                preparation_hooks: &|| {
-                    asked.set(true);
-                    case.preparation_hooks
+        for inherit in [true, false] {
+            let mut config = crate::session::Config::default();
+            config.session.inherit_host_environment = inherit;
+            let got = structured::validate_structured_choice_with(&choice, &config, &[], None);
+            assert_eq!(got.is_ok(), inherit, "inherit {inherit}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn an_untitled_session_takes_its_first_message_unless_already_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = custom_agent_params(dir.path(), "claude");
+        let untitled = InstanceParams {
+            title: " ".into(),
+            ..base.clone()
+        };
+        let branch = |enabled: bool, name: &str| InstanceParams {
+            worktree_enabled: enabled,
+            worktree_branch: Some(name.into()),
+            ..untitled.clone()
+        };
+        for (label, params, expected) in [
+            ("untitled", untitled.clone(), Some("Fix it")),
+            ("typed title", base.clone(), None),
+            (
+                "generated name",
+                InstanceParams {
+                    generated_name: true,
+                    ..untitled.clone()
                 },
-            };
-            let got = structured::validate_structured_choice_with(
-                &choice,
-                &config,
-                &crate::session::environment::resolve_host_environment_pairs(&config.environment),
-                case.inherited_path.map(std::ffi::OsStr::new),
-            );
-            match (got, case.expected) {
-                (Ok(()), None) => {}
-                (Err(StructuredChoiceError::AdapterMissing(msg)), Some(want))
-                    if want == missing_text =>
-                {
-                    assert!(msg.contains(want), "{label}: {msg}");
-                }
-                (Err(StructuredChoiceError::NotCapable(msg)), Some(want)) => {
-                    assert!(msg.contains(want), "{label}: {msg}");
-                }
-                (got, expected) => panic!("{label}: got {got:?}, expected {expected:?}"),
-            }
-            // Hooks are asked about only when the adapter isn't otherwise found.
-            if case.expected.is_none() && !case.preparation_hooks {
-                assert!(
-                    !asked.get(),
-                    "{label}: asked about hooks for a reachable adapter"
-                );
-            }
-        }
-    }
-
-    /// Repository hooks count only while their trust isn't declined, and never for scratch.
-    #[test]
-    #[serial_test::serial]
-    fn preparation_hooks_apply_cases() {
-        use crate::session::config::repo_config::{compute_hooks_hash, trust_repo};
-        use crate::session::HooksConfig;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let on_launch = HooksConfig {
-            on_launch: vec!["npm install".into()],
-            ..Default::default()
-        };
-        let on_create = HooksConfig {
-            on_create: vec!["npm install".into()],
-            ..Default::default()
-        };
-        let repo_with_on_launch = || {
-            let repo = tempfile::tempdir().unwrap();
-            let dir = repo.path().join(".agent-of-empires");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("config.toml"),
-                "[hooks]\non_launch = [\"npm install\"]\n",
-            )
-            .unwrap();
-            repo
-        };
-        let plain = tempfile::tempdir().unwrap();
-        let untrusted = repo_with_on_launch();
-        let trusted = repo_with_on_launch();
-        trust_repo(trusted.path(), Some(&compute_hooks_hash(&on_launch)), None).unwrap();
-        let none = HooksConfig::default();
-        struct Case<'a> {
-            label: &'static str,
-            profile: &'a HooksConfig,
-            project: &'a std::path::Path,
-            scratch: bool,
-            trust_hooks: Option<bool>,
-            skip_on_create: bool,
-            want: bool,
-        }
-        let cases = [
-            Case {
-                label: "profile on_launch",
-                profile: &on_launch,
-                project: plain.path(),
-                scratch: false,
-                trust_hooks: None,
-                skip_on_create: false,
-                want: true,
-            },
-            Case {
-                label: "profile on_create",
-                profile: &on_create,
-                project: plain.path(),
-                scratch: false,
-                trust_hooks: None,
-                skip_on_create: false,
-                want: true,
-            },
-            Case {
-                label: "no hooks",
-                profile: &none,
-                project: plain.path(),
-                scratch: false,
-                trust_hooks: None,
-                skip_on_create: false,
-                want: false,
-            },
-            Case {
-                label: "repo on_launch awaiting trust",
-                profile: &none,
-                project: untrusted.path(),
-                scratch: false,
-                trust_hooks: None,
-                skip_on_create: false,
-                want: true,
-            },
-            Case {
-                label: "repo on_launch, trust declined",
-                profile: &none,
-                project: untrusted.path(),
-                scratch: false,
-                trust_hooks: Some(false),
-                skip_on_create: false,
-                want: false,
-            },
-            Case {
-                label: "repo on_launch, scratch",
-                profile: &none,
-                project: untrusted.path(),
-                scratch: true,
-                trust_hooks: None,
-                skip_on_create: false,
-                want: false,
-            },
-            Case {
-                label: "repo on_launch trusted",
-                profile: &none,
-                project: trusted.path(),
-                scratch: false,
-                trust_hooks: Some(false),
-                skip_on_create: false,
-                want: true,
-            },
-            Case {
-                label: "profile on_create, skipped",
-                profile: &on_create,
-                project: plain.path(),
-                scratch: false,
-                trust_hooks: None,
-                skip_on_create: true,
-                want: false,
-            },
-            Case {
-                label: "profile on_launch, on_create skipped",
-                profile: &on_launch,
-                project: plain.path(),
-                scratch: false,
-                trust_hooks: None,
-                skip_on_create: true,
-                want: true,
-            },
-        ];
-        for case in cases {
-            assert_eq!(
-                structured::preparation_hooks_apply(
-                    case.profile,
-                    case.project,
-                    case.scratch,
-                    case.trust_hooks,
-                    case.skip_on_create,
-                ),
-                case.want,
-                "{}",
-                case.label
-            );
-        }
-    }
-
-    fn roman_for_test(n: u32) -> String {
-        let mut remaining = n;
-        let mut result = String::new();
-        for (value, numeral) in [
-            (1000, "M"),
-            (900, "CM"),
-            (500, "D"),
-            (400, "CD"),
-            (100, "C"),
-            (90, "XC"),
-            (50, "L"),
-            (40, "XL"),
-            (10, "X"),
-            (9, "IX"),
-            (5, "V"),
-            (4, "IV"),
-            (1, "I"),
+                None,
+            ),
+            ("explicit worktree branch", branch(true, "feat/x"), None),
+            ("blank worktree branch", branch(true, " "), Some("Fix it")),
+            (
+                "branch without a worktree",
+                branch(false, "feat/x"),
+                Some("Fix it"),
+            ),
         ] {
-            while remaining >= value {
-                result.push_str(numeral);
-                remaining -= value;
-            }
+            assert_eq!(
+                untitled_prompt_title(&params, "Fix it", &[]).as_deref(),
+                expected,
+                "{label}"
+            );
         }
-        result
-    }
-
-    #[test]
-    fn test_empty_title_with_worktree_uses_branch_name() {
-        let title = resolve_title("", Some("feature-auth"), true, &[], &HashSet::new()).unwrap();
-        assert_eq!(title, "feature-auth");
-    }
-
-    #[test]
-    fn test_empty_title_without_worktree_uses_civilization() {
-        let title = resolve_title("", None, false, &[], &HashSet::new()).unwrap();
-        assert!(
-            civilizations::CIVILIZATIONS.contains(&title.as_str()),
-            "Expected a civilization name, got: {}",
-            title
-        );
-    }
-
-    #[test]
-    fn test_provided_title_with_worktree_keeps_title() {
-        let title = resolve_title(
-            "My Session",
-            Some("feature-auth"),
-            true,
-            &[],
-            &HashSet::new(),
-        )
-        .unwrap();
-        assert_eq!(title, "My Session");
-    }
-
-    #[test]
-    fn test_provided_title_without_worktree_keeps_title() {
-        let title = resolve_title("Custom Name", None, false, &[], &HashSet::new()).unwrap();
-        assert_eq!(title, "Custom Name");
     }
 
     #[test]
@@ -2403,68 +2123,20 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_worktree_title_errors_when_generation_exhausts() {
-        let existing: Vec<&str> = civilizations::CIVILIZATIONS.to_vec();
-        let mut taken = HashSet::new();
-
-        for civ in civilizations::CIVILIZATIONS {
-            for n in 2..=1000 {
-                taken.insert(branch_name_from_title(&format!(
-                    "{} {}",
-                    civ,
-                    roman_for_test(n)
-                )));
-            }
-        }
-
-        let timestamp = crate::time::Timestamp::now().as_unix_secs();
-        for civ in civilizations::CIVILIZATIONS {
-            for n in timestamp - 60..timestamp + 1060 {
-                taken.insert(branch_name_from_title(&format!("{} {}", civ, n)));
-            }
-        }
-
-        let err = resolve_title("", None, true, &existing, &taken).unwrap_err();
-
-        assert!(
-            err.to_string().contains("please enter one manually"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn test_worktree_branch_derived_from_title_when_name_empty() {
-        let branch = resolve_worktree_branch(true, None, "Fix Login Flow").unwrap();
-        assert!(matches!(branch, BranchSource::Derived(ref s) if s == "fix-login-flow"));
-    }
-
-    #[test]
-    fn test_worktree_branch_preserves_explicit_name() {
-        // The git-safe sanitiser leaves valid refs alone: '/' is a legal
-        // namespace separator, so `feat/auth` survives unchanged.
-        let branch = resolve_worktree_branch(true, Some("feat/auth"), "Fix Login Flow").unwrap();
-        assert!(matches!(branch, BranchSource::Explicit(ref s) if s == "feat/auth"));
-    }
-
-    #[test]
-    fn test_worktree_branch_sanitizes_explicit_with_spaces() {
-        // Without this, the value reaches libgit2 and surfaces as the opaque
-        // 'reference name … is not valid' InvalidSpec error in the dashboard.
-        let branch =
-            resolve_worktree_branch(true, Some("Exploration and issues v2"), "Fix Login Flow")
-                .unwrap();
-        assert!(
-            matches!(branch, BranchSource::Explicit(ref s) if s == "Exploration-and-issues-v2")
-        );
-    }
-
-    #[test]
-    fn test_git_sanitize_branch_name_passes_through_valid_refs() {
-        assert_eq!(git_sanitize_branch_name("feat/auth"), "feat/auth");
-        assert_eq!(git_sanitize_branch_name("release-1.2.3"), "release-1.2.3");
+        let derived = |title: &str, by_prompt: bool| match resolve_worktree_branch(
+            true, None, title, by_prompt,
+        ) {
+            Some(BranchSource::Derived(name)) => name,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(derived("Fix Login Flow", false), "fix-login-flow");
+        // A typed title keeps its namespace; a first message's `/` cannot land under an
+        // existing `docs` branch, where git refuses `docs/...`.
+        assert_eq!(derived("jacob/feature-1", false), "jacob/feature-1");
         assert_eq!(
-            git_sanitize_branch_name("user_name/topic"),
-            "user_name/topic"
+            derived("fix docs/api.md links", true),
+            "fix-docs-api-md-links"
         );
     }
 
@@ -2476,109 +2148,6 @@ mod tests {
         assert_eq!(git_sanitize_branch_name("ref^name"), "ref-name");
         assert_eq!(git_sanitize_branch_name("a..b"), "a-b");
         assert_eq!(git_sanitize_branch_name("a@{b"), "a-b");
-    }
-
-    #[test]
-    fn test_git_sanitize_branch_name_trims_edges() {
-        assert_eq!(git_sanitize_branch_name("  hello  "), "hello");
-        assert_eq!(git_sanitize_branch_name("-leading"), "leading");
-        assert_eq!(git_sanitize_branch_name(".hidden"), "hidden");
-        assert_eq!(git_sanitize_branch_name("/foo"), "foo");
-        assert_eq!(git_sanitize_branch_name("foo/"), "foo");
-        assert_eq!(git_sanitize_branch_name("foo.lock"), "foo");
-        assert_eq!(git_sanitize_branch_name(""), "session");
-    }
-
-    #[test]
-    fn test_git_sanitize_branch_name_strips_interior_lock_suffix() {
-        // git-check-ref-format rejects ANY slash-separated component ending
-        // in ".lock", not just the trailing one.
-        assert_eq!(git_sanitize_branch_name("foo.lock/bar"), "foo/bar");
-        assert_eq!(
-            git_sanitize_branch_name("feat/release.lock/v2"),
-            "feat/release/v2"
-        );
-        assert_eq!(git_sanitize_branch_name("foo.lock.lock"), "foo");
-        assert_eq!(
-            git_sanitize_branch_name("feat/release.lock.lock/v2.lock.lock"),
-            "feat/release/v2"
-        );
-    }
-
-    #[test]
-    fn test_git_sanitize_branch_name_rejects_special_complete_refs() {
-        // git-check-ref-format also rejects special complete ref names; fall
-        // back to "session" rather than producing a name libgit2 will refuse.
-        assert_eq!(git_sanitize_branch_name("@"), "session");
-        assert_eq!(git_sanitize_branch_name("HEAD"), "session");
-    }
-
-    #[test]
-    fn test_worktree_branch_disabled_without_worktree() {
-        assert!(resolve_worktree_branch(false, Some("feat/auth"), "Fix Login Flow").is_none());
-    }
-
-    #[test]
-    fn test_branch_name_from_title_sanitizes_git_hostile_chars() {
-        assert_eq!(
-            branch_name_from_title("Fix: login @ mobile #42"),
-            "fix-login-mobile-42"
-        );
-        // '/' is the legal git namespace separator and is preserved; '.' is
-        // still folded to '-'.
-        assert_eq!(
-            branch_name_from_title("feat/auth.refactor"),
-            "feat/auth-refactor"
-        );
-    }
-
-    #[test]
-    fn test_branch_name_from_title_preserves_slashes() {
-        // The motivating case: a `user/topic` title keeps its slash in the
-        // branch, while the worktree folder leaf is sanitized elsewhere.
-        assert_eq!(branch_name_from_title("jacob/feature-1"), "jacob/feature-1");
-        // No leading, trailing, or doubled slash; dashes around a slash are
-        // trimmed.
-        assert_eq!(branch_name_from_title("/leading"), "leading");
-        assert_eq!(branch_name_from_title("trailing/"), "trailing");
-        assert_eq!(branch_name_from_title("a//b"), "a/b");
-        assert_eq!(branch_name_from_title("a / b"), "a/b");
-    }
-
-    #[test]
-    fn test_branch_name_from_title_folds_latin_diacritics() {
-        assert_eq!(branch_name_from_title("café fix"), "cafe-fix");
-        assert_eq!(branch_name_from_title("naïve solution"), "naive-solution");
-        assert_eq!(branch_name_from_title("Straße"), "strasse");
-        assert_eq!(branch_name_from_title("Łódź"), "lodz");
-        assert_eq!(branch_name_from_title("crème brûlée"), "creme-brulee");
-        assert_eq!(branch_name_from_title("œuvre"), "oeuvre");
-    }
-
-    #[test]
-    fn test_branch_name_from_title_drops_unsupported_scripts() {
-        // CJK and emoji are not in the Latin transliteration table, so they're
-        // stripped (current best-effort behavior). The "session" fallback kicks in
-        // when nothing usable remains.
-        assert_eq!(branch_name_from_title("测试"), "session");
-        assert_eq!(branch_name_from_title("🚀 ship"), "ship");
-    }
-
-    #[test]
-    fn test_dedupe_branch_name_returns_base_when_free() {
-        let taken = std::collections::HashSet::new();
-        assert_eq!(dedupe_branch_name("fix-bug", &taken), "fix-bug");
-    }
-
-    #[test]
-    fn test_dedupe_branch_name_appends_suffix_on_collision() {
-        let mut taken = HashSet::new();
-        taken.insert("fix-bug".to_string());
-        assert_eq!(dedupe_branch_name("fix-bug", &taken), "fix-bug-2");
-
-        taken.insert("fix-bug-2".to_string());
-        taken.insert("fix-bug-3".to_string());
-        assert_eq!(dedupe_branch_name("fix-bug", &taken), "fix-bug-4");
     }
 
     #[test]
@@ -2711,33 +2280,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_base_branch_precedence() {
-        // Explicit session base wins over everything.
-        assert_eq!(
-            resolve_base_branch(Some("session"), Some("project"), Some("global")),
-            Some("session".to_string())
-        );
-        // Per-project default fills in when there is no session base.
-        assert_eq!(
-            resolve_base_branch(None, Some("project"), Some("global")),
-            Some("project".to_string())
-        );
-        // Global/profile default is the last configured layer.
-        assert_eq!(
-            resolve_base_branch(None, None, Some("global")),
-            Some("global".to_string())
-        );
-        // Nothing set means auto-detect.
-        assert_eq!(resolve_base_branch(None, None, None), None);
-        // Empty/whitespace at any layer is treated as unset and skipped.
-        assert_eq!(
-            resolve_base_branch(Some("   "), Some(""), Some("global")),
-            Some("global".to_string())
-        );
-        assert_eq!(resolve_base_branch(Some("  "), None, None), None);
-    }
-
-    #[test]
     fn resolve_repo_base_branch_keys_launch_repo_by_root() {
         let (parent, _tip) = init_repo_with_branch("proj", "release");
         let root = parent.path().join("proj");
@@ -2806,66 +2348,6 @@ mod tests {
                 start.display()
             );
         }
-    }
-
-    #[test]
-    fn merge_base_branches_prefers_profile_and_root_over_aliases() {
-        use crate::session::projects::{Project, ProjectScope};
-        let (parent, _tip) = init_repo_with_branch("repo", "release");
-        let root = parent.path().join("repo");
-        let wt = parent.path().join("repo-wt");
-        GitWorktree::new(root.clone())
-            .unwrap()
-            .create_worktree("wt-branch", &wt, true, None)
-            .unwrap();
-        let proj = |path: &std::path::Path, base: &str, scope| {
-            let mut p = Project::new("p", path.to_string_lossy(), scope);
-            p.default_base_branch = Some(base.to_string()).filter(|b| !b.is_empty());
-            p
-        };
-        let key = project_root_key(&root.to_string_lossy());
-        let g = ProjectScope::Global;
-        let pr = ProjectScope::Profile;
-
-        // Profile root default beats a global worktree alias, in either insertion order.
-        for global in [
-            vec![proj(&root, "main", g), proj(&wt, "release", g)],
-            vec![proj(&wt, "release", g), proj(&root, "main", g)],
-        ] {
-            let bases = merge_base_branches(global.clone(), vec![proj(&root, "develop", pr)]);
-            assert_eq!(bases.get(&key).map(String::as_str), Some("develop"));
-            // Without a profile entry, the global root wins over the alias.
-            let bases = merge_base_branches(global, vec![]);
-            assert_eq!(bases.get(&key).map(String::as_str), Some("main"));
-        }
-
-        // An unset worktree alias never replaces or hides a configured base.
-        let bases = merge_base_branches(vec![proj(&root, "release", g)], vec![proj(&wt, "", pr)]);
-        assert_eq!(bases.get(&key).map(String::as_str), Some("release"));
-        // An unset root row does not hide a configured worktree alias.
-        let bases = merge_base_branches(vec![proj(&root, "", g), proj(&wt, "release", g)], vec![]);
-        assert_eq!(bases.get(&key).map(String::as_str), Some("release"));
-    }
-
-    #[test]
-    fn merge_base_branches_lets_unset_profile_shadow_same_path_global() {
-        use crate::session::projects::{Project, ProjectScope};
-        let dir = tempfile::Builder::new()
-            .prefix("aoe-test-")
-            .tempdir()
-            .unwrap();
-        let bare = dir.path().join(".git");
-        git2::Repository::init_bare(&bare).unwrap();
-        let proj = |base: Option<&str>, scope| {
-            let mut p = Project::new("p", bare.to_string_lossy(), scope);
-            p.default_base_branch = base.map(str::to_string);
-            p
-        };
-        let bases = merge_base_branches(
-            vec![proj(Some("release"), ProjectScope::Global)],
-            vec![proj(None, ProjectScope::Profile)],
-        );
-        assert!(bases.is_empty());
     }
 
     /// Create a repo with `main` plus a second branch holding a distinct
@@ -3050,92 +2532,6 @@ mod tests {
         git.delete_branch("rollback-branch").unwrap();
     }
 
-    #[test]
-    fn resolve_repo_base_selectors_matches_name_or_path() {
-        let repos = vec![
-            PathBuf::from("/src/app"),
-            PathBuf::from("/src/api"),
-            PathBuf::from("/elsewhere/web"),
-        ];
-
-        // Directory name and full path both resolve, and whitespace is trimmed.
-        let out = resolve_repo_base_selectors(
-            &repos,
-            &[
-                ("api".to_string(), "epic/checkout".to_string()),
-                ("/elsewhere/web".to_string(), " develop ".to_string()),
-            ],
-        )
-        .expect("both selectors resolve");
-        assert_eq!(
-            out.get(&PathBuf::from("/src/api")).map(String::as_str),
-            Some("epic/checkout")
-        );
-        assert_eq!(
-            out.get(&PathBuf::from("/elsewhere/web"))
-                .map(String::as_str),
-            Some("develop")
-        );
-        assert!(!out.contains_key(&PathBuf::from("/src/app")));
-
-        // No pairs is the common case and must stay cheap and quiet.
-        assert!(resolve_repo_base_selectors(&repos, &[]).unwrap().is_empty());
-
-        let cases = [
-            // A typo would otherwise fork from the wrong base and only show up
-            // much later as a confusing diff.
-            (
-                vec![("nope".to_string(), "develop".to_string())],
-                "No repo named",
-            ),
-            // Empty base.
-            (
-                vec![("api".to_string(), "  ".to_string())],
-                "No base branch",
-            ),
-            // Same repo twice.
-            (
-                vec![
-                    ("api".to_string(), "develop".to_string()),
-                    ("/src/api".to_string(), "main".to_string()),
-                ],
-                "twice",
-            ),
-        ];
-        for (pairs, expected) in cases {
-            let err = resolve_repo_base_selectors(&repos, &pairs)
-                .expect_err("should reject")
-                .to_string();
-            assert!(err.contains(expected), "got: {err}");
-        }
-
-        // A selector matches on the leaf of whatever path it is given, so
-        // callers must pass repo roots. Handing it a subdirectory would make
-        // the documented selector (the repo's own name) fail to match, which
-        // is exactly what `aoe add` got wrong when it keyed by the launch path
-        // rather than `find_main_repo`'s result.
-        let subdir = vec![PathBuf::from("/src/api/crates/core")];
-        assert!(
-            resolve_repo_base_selectors(&subdir, &[("api".to_string(), "develop".to_string())])
-                .is_err(),
-            "a repo name must not resolve against a subdirectory path"
-        );
-        assert!(resolve_repo_base_selectors(
-            &subdir,
-            &[("core".to_string(), "develop".to_string())]
-        )
-        .is_ok());
-
-        // Two repos sharing a directory name are ambiguous by name. The
-        // workspace builder rejects that pair later anyway, but the base
-        // selector must not silently pick one.
-        let dupes = vec![PathBuf::from("/a/api"), PathBuf::from("/b/api")];
-        let err = resolve_repo_base_selectors(&dupes, &[("api".to_string(), "x".to_string())])
-            .expect_err("ambiguous name")
-            .to_string();
-        assert!(err.contains("ambiguous"), "got: {err}");
-    }
-
     fn isolated_app_dir(temp_home: &std::path::Path) -> std::path::PathBuf {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -3153,6 +2549,7 @@ mod tests {
         InstanceParams {
             title: "custom session".to_string(),
             title_typed: false,
+            titled_by_prompt: false,
             path: project_path.to_string_lossy().to_string(),
             group: String::new(),
             tool: tool.to_string(),
@@ -3239,6 +2636,50 @@ mod tests {
             .unwrap();
         assert_eq!(sandbox.before_start_hook_env, ["TOKEN", "H=2"]);
         assert_eq!(sandbox.extra_env, Some(vec!["A=1".to_string()]));
+    }
+
+    /// The host's `agent` is Cursor's, the image's is Grok's, and one setting serves both.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_created_after_v081_still_runs_the_images_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            home.path(),
+            "docker",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let bin = home.path().join("bin");
+        std::fs::copy(bin.join("docker"), bin.join("cursor-agent")).unwrap();
+        std::os::unix::fs::symlink("cursor-agent", bin.join("agent")).unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        std::fs::write(
+            app.join("config.toml"),
+            "[session.custom_agents]\ngrok-work = \"agent\"\n\
+             [sandbox]\ncontainer_runtime = \"docker\"\ndefault_image = \"grok:latest\"\n",
+        )
+        .unwrap();
+        std::fs::write(app.join(".schema_version"), "80").unwrap();
+        crate::migrations::run_migrations().unwrap();
+
+        let project = tempfile::tempdir().unwrap();
+        for image in ["", "other-grok:1"] {
+            let mut params = custom_agent_params(project.path(), "grok-work");
+            params.sandbox = true;
+            params.sandbox_image = image.into();
+            let built = build_instance(params, &[], &[], "default")
+                .unwrap()
+                .instance;
+            assert_eq!(built.command, "agent", "{image:?}");
+            let want = if image.is_empty() {
+                "grok:latest"
+            } else {
+                image
+            };
+            assert_eq!(built.sandbox_info.unwrap().image, want);
+        }
     }
 
     #[test]
@@ -3466,6 +2907,7 @@ mod tests {
         let params = InstanceParams {
             title: "Forked".into(),
             title_typed: false,
+            titled_by_prompt: false,
             path: "/tmp".into(),
             group: String::new(),
             tool: "claude".into(),
@@ -3486,6 +2928,7 @@ mod tests {
             scratch: false,
             fork_seed: Some(ForkSeed::Structured {
                 parent_acp_session_id: "parent-acp-id".into(),
+                source_store: None,
             }),
             generated_name: false,
             no_submodules: false,
@@ -3501,7 +2944,7 @@ mod tests {
         // and import_pending replays history into the fresh event store. A
         // regression on any of the three should fail here, not only in the
         // aggregate structured e2e.
-        assert_eq!(inst.view, crate::session::View::Structured);
+        assert_eq!(inst.runtime, crate::session::View::Structured);
         assert_eq!(inst.fork_pending.as_deref(), Some("parent-acp-id"));
         assert_eq!(inst.import_pending, Some(true));
         // Structured fork does not pre-pin an agent id (the adapter mints the
@@ -3545,6 +2988,7 @@ mod tests {
         let params = InstanceParams {
             title: "Forked".into(),
             title_typed: false,
+            titled_by_prompt: false,
             path: "/tmp".into(),
             group: String::new(),
             tool: "claude".into(),
@@ -3567,6 +3011,7 @@ mod tests {
                 parent: Box::new(parent.clone()),
                 child_session_id: "child-conversation".into(),
                 unattributed_parent_agent: None,
+                source_image: None,
             }),
             generated_name: false,
             no_submodules: false,
@@ -3693,6 +3138,7 @@ mod tests {
             parent: Box::new(parent),
             child_session_id: "child-conversation".into(),
             unattributed_parent_agent: None,
+            source_image: None,
         });
 
         let child = build_instance(params, &[], &[], "work").unwrap().instance;
@@ -3725,7 +3171,7 @@ mod tests {
         let seed = crate::session::fork::terminal_fork_seed(
             parent.fork_parent_ref().unwrap(),
             "child-uuid".into(),
-            false,
+            &parent,
         )
         .expect("an unattributed parent is admitted");
 
@@ -3752,5 +3198,91 @@ mod tests {
             refused.contains("codex") && refused.contains("claude"),
             "the refusal must name both agents: {refused}"
         );
+    }
+
+    #[test]
+    fn resolve_repo_base_selectors_matches_name_or_path() {
+        let repos = vec![
+            PathBuf::from("/src/app"),
+            PathBuf::from("/src/api"),
+            PathBuf::from("/elsewhere/web"),
+        ];
+
+        // Directory name and full path both resolve, and whitespace is trimmed.
+        let out = resolve_repo_base_selectors(
+            &repos,
+            &[
+                ("api".to_string(), "epic/checkout".to_string()),
+                ("/elsewhere/web".to_string(), " develop ".to_string()),
+            ],
+        )
+        .expect("both selectors resolve");
+        assert_eq!(
+            out.get(&PathBuf::from("/src/api")).map(String::as_str),
+            Some("epic/checkout")
+        );
+        assert_eq!(
+            out.get(&PathBuf::from("/elsewhere/web"))
+                .map(String::as_str),
+            Some("develop")
+        );
+        assert!(!out.contains_key(&PathBuf::from("/src/app")));
+
+        // No pairs is the common case and must stay cheap and quiet.
+        assert!(resolve_repo_base_selectors(&repos, &[]).unwrap().is_empty());
+
+        let cases = [
+            // A typo would otherwise fork from the wrong base and only show up
+            // much later as a confusing diff.
+            (
+                vec![("nope".to_string(), "develop".to_string())],
+                "No repo named",
+            ),
+            // Empty base.
+            (
+                vec![("api".to_string(), "  ".to_string())],
+                "No base branch",
+            ),
+            // Same repo twice.
+            (
+                vec![
+                    ("api".to_string(), "develop".to_string()),
+                    ("/src/api".to_string(), "main".to_string()),
+                ],
+                "twice",
+            ),
+        ];
+        for (pairs, expected) in cases {
+            let err = resolve_repo_base_selectors(&repos, &pairs)
+                .expect_err("should reject")
+                .to_string();
+            assert!(err.contains(expected), "got: {err}");
+        }
+
+        // A selector matches on the leaf of whatever path it is given, so
+        // callers must pass repo roots. Handing it a subdirectory would make
+        // the documented selector (the repo's own name) fail to match, which
+        // is exactly what `aoe add` got wrong when it keyed by the launch path
+        // rather than `find_main_repo`'s result.
+        let subdir = vec![PathBuf::from("/src/api/crates/core")];
+        assert!(
+            resolve_repo_base_selectors(&subdir, &[("api".to_string(), "develop".to_string())])
+                .is_err(),
+            "a repo name must not resolve against a subdirectory path"
+        );
+        assert!(resolve_repo_base_selectors(
+            &subdir,
+            &[("core".to_string(), "develop".to_string())]
+        )
+        .is_ok());
+
+        // Two repos sharing a directory name are ambiguous by name. The
+        // workspace builder rejects that pair later anyway, but the base
+        // selector must not silently pick one.
+        let dupes = vec![PathBuf::from("/a/api"), PathBuf::from("/b/api")];
+        let err = resolve_repo_base_selectors(&dupes, &[("api".to_string(), "x".to_string())])
+            .expect_err("ambiguous name")
+            .to_string();
+        assert!(err.contains("ambiguous"), "got: {err}");
     }
 }

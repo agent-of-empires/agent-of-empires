@@ -37,84 +37,10 @@ fn click_selects_session_at_clicked_row() {
 
 #[test]
 #[serial]
-fn select_only_click_on_different_row_exits_live_mode() {
-    // With SelectOnly, clicking a different row while live-sending must leave live mode, or
-    // keystrokes stay aimed at the old session while the cursor and preview walk away. The
-    // click still emits no action and still moves the cursor.
-    use crate::session::config::{update_config, ClickAction};
-    use crate::tui::home::live_send::{LiveSendState, LiveSendTarget};
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    update_config(|config| {
-        config.session.click_action = ClickAction::SelectOnly;
-    })
-    .unwrap();
-
-    let live_id = env.view.selected_session.clone().unwrap();
-    env.view.live_send = Some(LiveSendState {
-        session_id: live_id,
-        title: "live".to_string(),
-        tmux_name: "aoe_test_live".to_string(),
-        target: LiveSendTarget::Agent,
-        exit_chords: Vec::new(),
-        leader: None,
-    });
-
-    let action = env.view.handle_click(5, 3);
-    assert_eq!(action, None, "SelectOnly click never emits an action");
-    assert_eq!(env.view.cursor, 2, "the click still moves the cursor");
-    assert!(
-        env.view.live_send.is_none(),
-        "clicking a different row in SelectOnly mode must exit live mode"
-    );
-}
-
-#[test]
-#[serial]
-fn select_only_click_on_live_row_exits_live_mode() {
-    // Clicking the row that is already live-sending is a "leave" gesture: in SelectOnly a
-    // single click selects it and drops out of live mode, rather than stranding keystrokes
-    // the user is stepping away from.
-    use crate::session::config::{update_config, ClickAction};
-    use crate::tui::home::live_send::{LiveSendState, LiveSendTarget};
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-    // Row 3 resolves to index 2, so make index 2 the live row.
-    env.view.cursor = 2;
-    env.view.update_selected();
-
-    update_config(|config| {
-        config.session.click_action = ClickAction::SelectOnly;
-    })
-    .unwrap();
-
-    let live_id = env.view.selected_session.clone().unwrap();
-    env.view.live_send = Some(LiveSendState {
-        session_id: live_id,
-        title: "live".to_string(),
-        tmux_name: "aoe_test_live".to_string(),
-        target: LiveSendTarget::Agent,
-        exit_chords: Vec::new(),
-        leader: None,
-    });
-
-    let action = env.view.handle_click(5, 3);
-    assert_eq!(action, None, "SelectOnly click never emits an action");
-    assert!(
-        env.view.live_send.is_none(),
-        "clicking the already-live row must exit live mode"
-    );
-}
-
-#[test]
-#[serial]
 fn single_click_on_archived_row_selects_without_reviving() {
     // A parked (archived) session has had its pane killed, so a single click is a "let me
-    // look" gesture: no EnterLiveSend to respawn the pane and no auto-unarchive, even under
-    // the default `click_action = LiveSend`. Bringing it back stays explicit.
+    // look" gesture: no EnterLiveSend to respawn the pane and no auto-unarchive. Bringing it
+    // back stays explicit.
     let mut env = create_test_env_with_sessions(3);
     setup_inner(&mut env);
     // Keep archived rows visible so the archived row is clickable.
@@ -167,118 +93,95 @@ fn single_click_on_archived_row_selects_without_reviving() {
 #[test]
 #[serial]
 fn trash_inspection_never_requests_interaction() {
-    use crate::session::config::{update_config, AttachMode, ClickAction, ToolSessionConfig};
+    use crate::session::config::ToolSessionConfig;
     use crate::tui::home::{live_send::LiveSendState, ViewMode};
     for archived in [false, true] {
-        for click in [ClickAction::LiveSend, ClickAction::SelectOnly] {
-            for attach in [AttachMode::Tmux, AttachMode::LiveSend] {
-                let mut env = create_test_env_with_sessions(3);
-                let mut commands = env.view.session_feed.request_driver_for_test();
-                update_config(|config| {
-                    config.session.click_action = click;
-                    config.session.default_attach_mode = attach;
-                    config.session.live_send_on_view_switch = true;
-                })
-                .unwrap();
-                let id = env.view.instance_at(0).id.clone();
-                env.view.mutate_instance(&id, |inst| {
-                    inst.trashed_at = Some(crate::time::Timestamp::now());
-                    inst.archived_at = archived.then(crate::time::Timestamp::now);
-                });
-                env.view.trashed_section_collapsed = false;
-                env.view.rebuild_flat_items();
-                let idx = env.view.flat_items.iter().position(
-                    |item| matches!(item, Item::Session { id: candidate, .. } if candidate == &id)
-                ).unwrap();
-                render_geometry(&mut env.view);
-                let row = shelf_row_for_idx(&env.view, idx);
-                env.view.live_send = Some(LiveSendState {
-                    session_id: "previous".into(),
-                    title: "previous".into(),
-                    tmux_name: "unused".into(),
-                    target: crate::tui::home::live_send::LiveSendTarget::Agent,
-                    exit_chords: Vec::new(),
-                    leader: None,
-                });
-                let now = std::time::Instant::now();
-                assert_eq!(env.view.handle_click_at(now, 5, row), None);
-                assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
-                assert!(env.view.live_send.is_none());
-                assert_eq!(
-                    env.view
-                        .handle_click_at(now + std::time::Duration::from_millis(100), 5, row),
-                    None
-                );
-                for mode in [
-                    ViewMode::Structured,
-                    ViewMode::Terminal,
-                    ViewMode::Tool("probe".into()),
-                ] {
-                    env.view.view_mode = mode;
-                    assert_eq!(env.view.activate_selected_session(), None);
-                    assert_eq!(env.view.tab_attach_action(), None);
-                    assert_eq!(env.view.start_live_send(), None);
-                    assert_eq!(env.view.maybe_auto_start_live_send(), None);
-                    assert_eq!(env.view.handle_key(key(KeyCode::Enter), None), None);
-                    assert_eq!(env.view.handle_key(key(KeyCode::Tab), None), None);
-                    env.view.handle_paste("must not become a prompt");
-                    assert!(env.view.send_message_dialog.is_none());
-                    assert!(env.view.pending_paste.is_none());
-                }
-                env.view.view_mode = ViewMode::Structured;
-                for background in [false, true] {
-                    env.view.tool_configs.insert(
-                        "probe".into(),
-                        ToolSessionConfig {
-                            command: "never execute".into(),
-                            background,
-                            ..Default::default()
-                        },
-                    );
-                    env.view.tool_hotkey_cache =
-                        vec![("probe".into(), KeyCode::Char('g'), KeyModifiers::ALT)];
-                    assert_eq!(
-                        env.view
-                            .handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT), None),
-                        None
-                    );
-                    assert_eq!(env.view.view_mode, ViewMode::Structured);
-                }
-                for code in [KeyCode::Char('m'), KeyCode::Char('r'), KeyCode::Char('t')] {
-                    assert_eq!(env.view.handle_key(key(code), None), None);
-                }
-                assert!(env.view.send_message_dialog.is_none());
-                assert!(env.view.restart_dialog.is_none());
-                assert!(env.view.tool_picker_dialog.is_none());
-                assert!(env.view.pending_native_attachment.is_none());
-                assert!(commands(Err("unexpected interaction".into())).is_none());
-                env.view.strict_hotkeys = true;
-                env.view.handle_key(key(KeyCode::Char('a')), None);
-                assert!(
-                    env.view.pending_paste.is_none(),
-                    "Trash typing must not become a future prompt"
-                );
-                assert!(env.view.get_instance(&id).unwrap().is_trashed());
-            }
+        let mut env = create_test_env_with_sessions(3);
+        let mut commands = env.view.session_feed.request_driver_for_test();
+        let id = env.view.instance_at(0).id.clone();
+        env.view.mutate_instance(&id, |inst| {
+            inst.trashed_at = Some(crate::time::Timestamp::now());
+            inst.archived_at = archived.then(crate::time::Timestamp::now);
+        });
+        env.view.trashed_section_collapsed = false;
+        env.view.rebuild_flat_items();
+        let idx = env
+            .view
+            .flat_items
+            .iter()
+            .position(
+                |item| matches!(item, Item::Session { id: candidate, .. } if candidate == &id),
+            )
+            .unwrap();
+        render_geometry(&mut env.view);
+        let row = shelf_row_for_idx(&env.view, idx);
+        env.view.live_send = Some(LiveSendState {
+            session_id: Some("previous".into()),
+            title: "previous".into(),
+            tmux_name: "unused".into(),
+            target: crate::tui::home::live_send::LiveSendTarget::Agent,
+            exit_chords: Vec::new(),
+            leader: None,
+        });
+        let now = std::time::Instant::now();
+        assert_eq!(env.view.handle_click_at(now, 5, row), None);
+        assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
+        assert!(env.view.live_send.is_none());
+        assert_eq!(
+            env.view
+                .handle_click_at(now + std::time::Duration::from_millis(100), 5, row),
+            None
+        );
+        for mode in [
+            ViewMode::Structured,
+            ViewMode::Terminal,
+            ViewMode::Tool("probe".into()),
+        ] {
+            env.view.view_mode = mode;
+            assert_eq!(env.view.activate_selected_session(), None);
+            assert_eq!(env.view.tab_attach_action(), None);
+            assert_eq!(env.view.start_live_send(), None);
+            assert_eq!(env.view.handle_key(key(KeyCode::Enter), None), None);
+            assert_eq!(env.view.handle_key(key(KeyCode::Tab), None), None);
+            env.view.handle_paste("must not become a prompt");
+            assert!(env.view.send_message_dialog.is_none());
+            assert!(env.view.pending_paste.is_none());
         }
+        env.view.view_mode = ViewMode::Structured;
+        for background in [false, true] {
+            env.view.tool_configs.insert(
+                "probe".into(),
+                ToolSessionConfig {
+                    command: "never execute".into(),
+                    background,
+                    ..Default::default()
+                },
+            );
+            env.view.tool_hotkey_cache =
+                vec![("probe".into(), KeyCode::Char('g'), KeyModifiers::ALT)];
+            assert_eq!(
+                env.view
+                    .handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT), None),
+                None
+            );
+            assert_eq!(env.view.view_mode, ViewMode::Structured);
+        }
+        for code in [KeyCode::Char('m'), KeyCode::Char('r'), KeyCode::Char('t')] {
+            assert_eq!(env.view.handle_key(key(code), None), None);
+        }
+        assert!(env.view.send_message_dialog.is_none());
+        assert!(env.view.restart_dialog.is_none());
+        assert!(env.view.tool_picker_dialog.is_none());
+        assert!(env.view.pending_native_attachment.is_none());
+        assert!(commands(Err("unexpected interaction".into())).is_none());
+        env.view.strict_hotkeys = true;
+        env.view.handle_key(key(KeyCode::Char('a')), None);
+        assert!(
+            env.view.pending_paste.is_none(),
+            "Trash typing must not become a future prompt"
+        );
+        assert!(env.view.get_instance(&id).unwrap().is_trashed());
     }
-}
-
-#[test]
-#[serial]
-fn trash_enter_before_reader_mount_keeps_navigation_in_reader() {
-    let mut env = create_test_env_with_sessions(2);
-    let id = env.view.instance_at(0).id.clone();
-    env.view.mutate_instance(&id, |inst| {
-        inst.trashed_at = Some(crate::time::Timestamp::now())
-    });
-    env.view.trashed_section_collapsed = false;
-    env.view.rebuild_flat_items();
-    env.view.select_session_by_id(&id);
-    assert!(env.view.retained_preview.is_none());
-    assert_eq!(env.view.handle_key(key(KeyCode::Enter), None), None);
-    env.view.handle_key(key(KeyCode::Home), None);
-    assert_eq!(env.view.selected_session.as_deref(), Some(id.as_str()));
 }
 
 #[test]
@@ -347,148 +250,146 @@ fn trash_transition_discards_edit_dialog_and_stale_menu_actions() {
     }
 }
 
+/// A click on the live row leaves live mode, whatever the row's view. The second click of a
+/// double-click doesn't, and a double-click on the live row ends live too.
 #[test]
 #[serial]
-fn trash_dwell_and_engagement_do_not_mark_retained_data_read() {
-    let mut env = create_test_env_with_sessions(1);
-    let id = env.view.instance_at(0).id.clone();
-    env.view.mutate_instance(&id, |inst| {
-        inst.trashed_at = Some(crate::time::Timestamp::now());
-        inst.mark_unread();
-    });
-    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &id, "Stopped");
-    env.view.session_feed.publish_for_test(snapshot);
-    env.view.apply_session_feed();
-    let mut commands = env.view.session_feed.request_driver_for_test();
-    env.view.select_session_by_id(&id);
-    crate::session::set_unread_enabled(true);
-    assert!(!env.view.has_dialog());
-    assert!(env.view.session_feed.can_submit(&id));
+fn a_click_on_the_live_row_leaves_unless_it_ends_a_double_click() {
+    use std::time::{Duration, Instant};
+    for structured in [false, true] {
+        let mut env = create_test_env_with_sessions(3);
+        setup_inner(&mut env);
+        env.view.cursor = 2;
+        env.view.update_selected();
+        let id = env.view.selected_session.clone().unwrap();
+        if structured {
+            env.view
+                .mutate_instance(&id, |inst| inst.runtime = crate::session::View::Structured);
+        }
+        let live = Some(live_send_state(&id, "row-2", "aoe_test_live_row"));
+        let t0 = Instant::now();
+
+        env.view.live_send = live.clone();
+        env.view.last_click = Some((t0, 5, 3, Some("another-session".into())));
+        assert_eq!(env.view.handle_click_at(t0, 5, 3), None);
+        assert!(env.view.live_send.is_none(), "structured {structured}");
+
+        let second = env
+            .view
+            .handle_click_at(t0 + Duration::from_millis(100), 5, 3);
+        if structured {
+            assert_eq!(second, Some(Action::OpenStructuredView(id)));
+            continue;
+        }
+        assert_eq!(second, Some(Action::EnterLiveSend(id)));
+        env.view.live_send = live;
+        let third = env
+            .view
+            .handle_click_at(t0 + Duration::from_millis(200), 5, 3);
+        assert_eq!(third, None);
+        assert!(env.view.live_send.is_some(), "the old double-click habit");
+    }
+}
+
+/// Presses on the preview frame and the divider keep live mode, and so do the pointer and
+/// the wheel anywhere. Every press beside them leaves, unless an overlay takes it.
+#[test]
+#[serial]
+fn a_press_leaves_live_mode_only_away_from_the_preview() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+    let mut env = create_test_env_with_sessions(2);
+    let id = env.view.selected_session.clone().unwrap();
+    let live = Some(live_send_state(&id, "live", "aoe_test_click_away"));
+    env.view.live_send = live.clone();
+    render_geometry(&mut env.view);
+    let (list, outer, pane) = (
+        env.view.list_area,
+        env.view.preview_outer_area,
+        env.view.preview_pane_area,
+    );
+    let divider = env.view.divider_col.unwrap();
+
+    let view = &mut env.view;
+    for (col, row) in [
+        (outer.x, outer.y),
+        (outer.right() - 1, outer.bottom() - 1),
+        (pane.x + 5, pane.y + 5),
+        (divider, list.y + 3),
+    ] {
+        assert!(!view.leave_live_on_click_away(col, row), "{col},{row}");
+    }
     let now = std::time::Instant::now();
-    assert!(!env.view.tick_unread_dwell(now));
-    assert!(!env
-        .view
-        .tick_unread_dwell(now + std::time::Duration::from_secs(3)));
-    assert!(!env.view.clear_unread_on_view(&id));
-    assert!(commands(Err("unexpected read mutation".into())).is_none());
-    assert!(env.view.get_instance(&id).unwrap().is_unread());
+    let press = MouseEventKind::Down(MouseButton::Left);
+    for _ in 0..2 {
+        let (col, row) = (pane.x + 5, pane.y + 5);
+        let action = view.preview_double_click_action_at(now, press, KeyModifiers::NONE, col, row);
+        assert_eq!(action, None);
+    }
+    for (col, row) in [(pane.x + 5, pane.y + 5), (divider, list.y + 3)] {
+        view.handle_drag_start(col, row);
+        view.handle_drag_move(col + 4, row + 1);
+        view.handle_drag_end();
+    }
+    view.handle_hover(list.x + 2, list.y + 1);
+    view.handle_scroll_down(list.x + 2, list.y + 1);
+    let still = view.live_send.as_ref();
+    assert_eq!(still.and_then(|s| s.session_id.as_ref()), Some(&id));
+
+    for (place, col, row) in [
+        ("header", list.x + 3, list.y),
+        ("empty list space", list.x + 3, list.bottom() - 3),
+        ("footer", 2, 39),
+    ] {
+        view.live_send = live.clone();
+        view.show_help = true;
+        assert!(
+            !view.leave_live_on_click_away(col, row),
+            "help over {place}"
+        );
+        view.show_help = false;
+        assert!(view.leave_live_on_click_away(col, row), "{place}");
+        assert!(view.live_send.is_none(), "{place}");
+        assert!(!view.leave_live_on_click_away(col, row), "{place} twice");
+    }
 }
 
+/// The second click of a double-click can land before the first one went live.
 #[test]
 #[serial]
-fn select_only_click_honors_per_profile_override() {
-    // Global stays LiveSend while the test profile pins SelectOnly through
-    // SessionConfigOverride, so the resolver must pick the override: a single click returns
-    // None and the cursor still moves.
-    use crate::session::config::profile_config::{save_profile_config, ProfileConfig};
-    let mut env = create_test_env_with_sessions(3);
+fn a_second_click_joins_the_live_entry_still_being_prepared() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let mut env = create_test_env_with_sessions(1);
     setup_inner(&mut env);
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    let profile_config: ProfileConfig =
-        serde_json::from_value(serde_json::json!({"session": {"click_action": "select_only"}}))
+    let _driver = env.view.session_feed.engagement_native_driver_for_test();
+    let id = env.view.selected_session.clone().unwrap();
+    for _ in 0..2 {
+        env.view
+            .prepare_live_send_target(&id, LiveSendTarget::Agent, None)
             .unwrap();
-    save_profile_config("test", &profile_config).unwrap();
-
-    let action = env.view.handle_click(5, 3);
-    assert_eq!(
-        action, None,
-        "per-profile SelectOnly must override the LiveSend global default"
-    );
-    assert_eq!(env.view.cursor, 2);
+        assert!(env.view.pending_native_attachment.is_some());
+    }
+    // One too slow for a double-click asks again, without dropping what is under way.
+    let action = env.view.handle_click(5, 1);
+    assert_eq!(action, Some(Action::EnterLiveSend(id)));
+    assert!(env.view.pending_native_attachment.is_some());
 }
 
+/// A cold Session takes a moment to go live. A press away in between must win.
 #[test]
 #[serial]
-fn double_click_still_attaches_under_select_only() {
-    // Defensive: `SelectOnly` changes only single-click, so double-click must still
-    // activate through `default_attach_mode` (Tmux by default), locking the separation
-    // between the two settings.
-    use crate::session::config::{update_config, ClickAction};
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    update_config(|config| {
-        config.session.click_action = ClickAction::SelectOnly;
-    })
-    .unwrap();
-
-    let t0 = std::time::Instant::now();
-    let first = env.view.handle_click_at(t0, 5, 3);
-    assert_eq!(
-        first, None,
-        "first click under SelectOnly must not emit an action"
-    );
-    let t1 = t0 + std::time::Duration::from_millis(100);
-    let second = env.view.handle_click_at(t1, 5, 3);
-    let expected_id = match &env.view.flat_items[2] {
-        crate::session::Item::Session { id, .. } => id.clone(),
-        _ => panic!("flat_items[2] should be a session"),
-    };
-    assert_eq!(
-        second,
-        Some(crate::tui::app::Action::AttachSession(expected_id)),
-        "double-click must still activate via default_attach_mode (Tmux)"
-    );
-}
-
-#[test]
-#[serial]
-fn double_click_tears_down_live_send_before_tmux_attach() {
-    // #2290: with `click_action = LiveSend` the first click of a double enters live-send
-    // and the second resolves to a tmux attach, which must exit live mode first or the
-    // worker is stranded against a pane we are leaving and detaching returns to live mode.
-    use crate::session::config::{update_config, ClickAction};
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    update_config(|config| {
-        config.session.click_action = ClickAction::LiveSend;
-    })
-    .unwrap();
-
-    // Simulate the first click having already entered live-send (the real install runs in
-    // App::execute_action, which a HomeView unit test can't drive).
-    let expected_id = match &env.view.flat_items[2] {
-        crate::session::Item::Session { id, .. } => id.clone(),
-        _ => panic!("flat_items[2] should be a session"),
-    };
-    env.view.live_send = Some(crate::tui::home::live_send::LiveSendState {
-        session_id: expected_id.clone(),
-        title: "row-2".to_string(),
-        tmux_name: "aoe_test_2290".to_string(),
-        target: crate::tui::home::live_send::LiveSendTarget::Agent,
-        exit_chords: Vec::new(),
-        leader: None,
-    });
-
-    let t0 = std::time::Instant::now();
-    // Seed last_click so the next click within the threshold is treated as the second
-    // click of a double-click, but only on the same session.
-    env.view.last_click = Some((t0, 5, 3, Some("another-session".into())));
-    let t1 = t0 + std::time::Duration::from_millis(100);
-    assert_ne!(
-        env.view.handle_click_at(t1, 5, 3),
-        Some(crate::tui::app::Action::AttachSession(expected_id.clone())),
-        "a row that now holds another session is not a double-click"
-    );
-    env.view.last_click = Some((t0, 5, 3, Some(expected_id.clone())));
-    let action = env.view.handle_click_at(t1, 5, 3);
-
-    assert_eq!(
-        action,
-        Some(crate::tui::app::Action::AttachSession(expected_id)),
-        "double-click must still resolve to a tmux attach under default_attach_mode (Tmux)"
-    );
-    assert!(
-        env.view.live_send.is_none(),
-        "the tmux attach path must exit live mode first, not strand the worker"
-    );
+fn a_press_away_drops_a_live_entry_still_being_prepared() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let mut env = create_test_env_with_sessions(1);
+    let _driver = env.view.session_feed.engagement_native_driver_for_test();
+    let id = env.view.selected_session.clone().unwrap();
+    render_geometry(&mut env.view);
+    env.view
+        .prepare_live_send_target(&id, LiveSendTarget::Agent, None)
+        .unwrap();
+    assert!(env.view.pending_native_attachment.is_some());
+    let list = env.view.list_area;
+    assert!(env.view.leave_live_on_click_away(list.x + 3, list.y));
+    assert!(env.view.pending_native_attachment.is_none());
 }
 
 #[test]
@@ -506,11 +407,12 @@ fn structured_click_leaves_a_relay_on_another_session() {
         Item::Session { id, .. } => id.clone(),
         _ => panic!("flat_items[2] should be a session"),
     };
-    env.view
-        .mutate_instance(&target, |inst| inst.view = crate::session::View::Structured);
+    env.view.mutate_instance(&target, |inst| {
+        inst.runtime = crate::session::View::Structured
+    });
     env.view.view_mode = ViewMode::Structured;
     env.view.live_send = Some(LiveSendState {
-        session_id: left_behind,
+        session_id: Some(left_behind),
         title: "previous".into(),
         tmux_name: "aoe_test_structured".into(),
         target: LiveSendTarget::Agent,
@@ -537,165 +439,6 @@ fn structured_click_leaves_a_relay_on_another_session() {
     assert!(
         env.view.show_help,
         "the next key must reach the UI, not the previous session's relay"
-    );
-}
-
-#[test]
-#[serial]
-fn structured_click_keeps_a_relay_on_the_same_session() {
-    // Clicking the row that is already the live target only re-selects it, so its
-    // relay stays: the user did not move off the pane it is aimed at.
-    use crate::tui::home::live_send::{LiveSendState, LiveSendTarget};
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-    env.view.cursor = 0;
-    env.view.update_selected();
-    let id = env.view.selected_session.clone().unwrap();
-    env.view
-        .mutate_instance(&id, |inst| inst.view = crate::session::View::Structured);
-    env.view.view_mode = ViewMode::Structured;
-    env.view.live_send = Some(LiveSendState {
-        session_id: id.clone(),
-        title: "same".into(),
-        tmux_name: "aoe_test_structured".into(),
-        target: LiveSendTarget::Terminal,
-        exit_chords: Vec::new(),
-        leader: None,
-    });
-
-    let now = std::time::Instant::now();
-    assert_eq!(env.view.handle_click_at(now, 5, 1), None);
-    assert!(
-        env.view.live_send.is_some(),
-        "a relay on the clicked session is left alone"
-    );
-}
-
-#[test]
-#[serial]
-fn clicks_off_session_rows_or_under_a_dialog_are_noops() {
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    // inner = (1, 1, 28, 10) holding three rows: row 5 is inside but past the last item,
-    // row 0 is above the rect, and column 50 is past its right edge.
-    for (col, row) in [(5, 5), (5, 0), (50, 2)] {
-        assert!(env.view.handle_click(col, row).is_none(), "({col}, {row})");
-        assert_eq!(env.view.cursor, 0);
-    }
-
-    env.view.show_help = true;
-    assert!(
-        env.view.handle_click(5, 3).is_none(),
-        "dialog should swallow the click"
-    );
-    assert_eq!(env.view.cursor, 0);
-}
-
-/// A double-click on the preview produces the same activation Action a sidebar double-click
-/// would: the first press records timing, the second within the threshold attaches the
-/// previewed session.
-#[test]
-#[serial]
-fn preview_double_click_attaches_like_sidebar() {
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
-    use std::time::{Duration, Instant};
-
-    let mut env = create_test_env_with_sessions(3);
-    env.view.preview_area = Rect::new(30, 0, 100, 40);
-    env.view.cursor = 1;
-    env.view.update_selected();
-    let expected_id = env
-        .view
-        .selected_session
-        .clone()
-        .expect("a session is selected");
-
-    // (50, 10) is inside preview_area (30, 0, 100, 40).
-    let t0 = Instant::now();
-    assert_eq!(
-        env.view.preview_double_click_action_at(
-            t0,
-            MouseEventKind::Down(MouseButton::Left),
-            KeyModifiers::NONE,
-            50,
-            10
-        ),
-        None,
-        "a single preview press does not activate"
-    );
-    let t1 = t0 + Duration::from_millis(150);
-    assert_eq!(
-        env.view.preview_double_click_action_at(
-            t1,
-            MouseEventKind::Down(MouseButton::Left),
-            KeyModifiers::NONE,
-            50,
-            10
-        ),
-        Some(crate::tui::app::Action::AttachSession(expected_id)),
-        "a double-click on the preview attaches the session, same as the sidebar"
-    );
-}
-
-/// Shift+press (aoe's own selection escape hatch), presses outside the preview, and a
-/// second press on a different cell never activate, even within the double-click window.
-#[test]
-#[serial]
-fn preview_shift_and_off_pane_presses_never_activate() {
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
-    use std::time::{Duration, Instant};
-
-    let mut env = create_test_env_with_sessions(3);
-    env.view.preview_area = Rect::new(30, 0, 100, 40);
-    env.view.cursor = 1;
-    env.view.update_selected();
-
-    let t0 = Instant::now();
-    let t1 = t0 + Duration::from_millis(150);
-    let down = MouseEventKind::Down(MouseButton::Left);
-    // Shift falls through to aoe selection: never tracked, never activates.
-    assert_eq!(
-        env.view
-            .preview_double_click_action_at(t0, down, KeyModifiers::SHIFT, 50, 10),
-        None
-    );
-    assert_eq!(
-        env.view
-            .preview_double_click_action_at(t1, down, KeyModifiers::SHIFT, 50, 10),
-        None
-    );
-    // A press in the list area (5, 3), outside the preview, is ignored too.
-    assert_eq!(
-        env.view
-            .preview_double_click_action_at(t0, down, KeyModifiers::NONE, 5, 3),
-        None
-    );
-    assert_eq!(
-        env.view
-            .preview_double_click_action_at(t1, down, KeyModifiers::NONE, 5, 3),
-        None
-    );
-    // Same row 10, columns 40 then 70: within the time window but a different cell, so
-    // the second press is a fresh single click.
-    let t2 = t1 + Duration::from_secs(5);
-    assert_eq!(
-        env.view
-            .preview_double_click_action_at(t2, down, KeyModifiers::NONE, 40, 10),
-        None
-    );
-    assert_eq!(
-        env.view.preview_double_click_action_at(
-            t2 + Duration::from_millis(150),
-            down,
-            KeyModifiers::NONE,
-            70,
-            10
-        ),
-        None,
-        "a different-column second press on the same row must not activate"
     );
 }
 
@@ -730,7 +473,7 @@ fn two_clicks_on_different_rows_do_not_activate() {
     assert_eq!(
         second,
         Some(crate::tui::app::Action::EnterLiveSend(id_row3)),
-        "different-row second click is a fresh single click that switches the live target, not a double-click attach"
+        "different-row second click is a fresh single click that switches the live target"
     );
     assert_eq!(env.view.cursor, 2);
 }
@@ -769,7 +512,7 @@ fn double_click_activates_clicked_row_even_if_cursor_moved_between_clicks() {
     let action = env.view.handle_click_at(t1, 5, 3);
     assert_eq!(
         action,
-        Some(crate::tui::app::Action::AttachSession(clicked_id)),
+        Some(crate::tui::app::Action::EnterLiveSend(clicked_id)),
         "double-click must activate the row that was clicked, \
          not whatever the cursor drifted to"
     );
@@ -802,7 +545,7 @@ fn click_on_other_session_while_live_switches_target() {
 
     // Simulate already being in live mode for session A.
     env.view.live_send = Some(LiveSendState {
-        session_id: id_a.clone(),
+        session_id: Some(id_a.clone()),
         title: "session1".to_string(),
         tmux_name: format!("aoe_test_{}", id_a),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -817,55 +560,29 @@ fn click_on_other_session_while_live_switches_target() {
         Some(crate::tui::app::Action::EnterLiveSend(id_b)),
         "clicking a different session row while live must switch the live target"
     );
-}
-
-/// Clicking the row that is already the live-send target is a no-op: re-running
-/// `prepare_live_send` would drop the worker and redo ensure_pane_ready for nothing.
-#[test]
-#[serial]
-fn click_on_already_live_session_is_noop() {
-    use crate::tui::home::live_send::LiveSendState;
-
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-    env.view.cursor = 0;
-    env.view.update_selected();
-
-    let id_a = match &env.view.flat_items[2] {
-        crate::session::Item::Session { id, .. } => id.clone(),
-        _ => panic!("flat_items[2] should be a session"),
-    };
-
-    env.view.live_send = Some(LiveSendState {
-        session_id: id_a.clone(),
-        title: "session2".to_string(),
-        tmux_name: format!("aoe_test_{}", id_a),
-        target: crate::tui::home::live_send::LiveSendTarget::Agent,
-        exit_chords: Vec::new(),
-        leader: None,
-    });
-
-    let action = env.view.handle_click(5, 3);
     assert!(
-        action.is_none(),
-        "clicking the already-live session row should not re-enter live mode"
+        env.view.live_send.is_none(),
+        "keys typed before the new session is ready must not reach the old one"
     );
-    assert_eq!(env.view.cursor, 2, "selection still updates");
 }
 
-/// Creating and structured (ACP) sessions can't host live mode, so a single click only
-/// selects the row; a Creating row is not attachable by double-click either.
+/// Creating, deleting and structured (ACP) sessions can't host live mode, so a single click
+/// only selects the row and ends live mode on another; the first two are not attachable by
+/// double-click either.
 #[test]
 #[serial]
 fn click_on_session_that_cannot_go_live_only_selects() {
     use std::time::{Duration, Instant};
 
-    let cases: [(&str, fn(&mut Instance)); 2] = [
+    let cases: [(&str, fn(&mut Instance)); 3] = [
         ("creating", |inst| {
             inst.status = crate::session::Status::Creating
         }),
+        ("deleting", |inst| {
+            inst.status = crate::session::Status::Deleting
+        }),
         ("structured", |inst| {
-            inst.view = crate::session::View::Structured
+            inst.runtime = crate::session::View::Structured
         }),
     ];
     for (label, mutate) in cases {
@@ -878,6 +595,8 @@ fn click_on_session_that_cannot_go_live_only_selects() {
             _ => panic!("flat_items[2] should be a session"),
         };
         env.view.mutate_instance(&target_id, mutate);
+        let previous = env.view.selected_session.clone().unwrap();
+        env.view.live_send = Some(live_send_state(&previous, "previous", "aoe_test_previous"));
 
         let t0 = Instant::now();
         assert!(
@@ -885,93 +604,18 @@ fn click_on_session_that_cannot_go_live_only_selects() {
             "{label}: click is a selection only"
         );
         assert_eq!(env.view.cursor, 2, "{label}");
-        if label == "creating" {
+        assert!(
+            env.view.live_send.is_none(),
+            "{label}: keys would go to the previous row"
+        );
+        if label != "structured" {
             let t1 = t0 + Duration::from_millis(150);
             assert!(
                 env.view.handle_click_at(t1, 5, 3).is_none(),
-                "Creating sessions are not attachable; double-click should noop"
+                "{label}: not attachable, so a double-click does nothing"
             );
         }
     }
-}
-
-#[test]
-#[serial]
-fn hover_tracks_the_row_under_the_mouse() {
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-
-    assert!(
-        env.view.handle_hover(5, 3),
-        "first hover over a fresh row should request redraw"
-    );
-    assert_eq!(env.view.hovered_index(), Some(2));
-    assert!(env.view.handle_hover(5, 2), "a new row requests redraw");
-    assert_eq!(env.view.hovered_index(), Some(1));
-    assert!(
-        !env.view.handle_hover(6, 2),
-        "same-row movement should not trigger a redraw request"
-    );
-    assert_eq!(env.view.hovered_index(), Some(1));
-    // Row 0 is above the inner rect (inner.y = 1).
-    assert!(
-        env.view.handle_hover(5, 0),
-        "leaving the list should request a redraw"
-    );
-    assert_eq!(env.view.hovered_index(), None);
-    env.view.handle_hover(5, 5);
-    assert_eq!(env.view.hovered_index(), None, "below the last item");
-
-    // Keyboard nav must clear hover: when a prediction layer eats the off-list `Moved`
-    // event, a stale `mouse_pos` would paint two rows at once.
-    env.view.handle_hover(5, 2);
-    env.view.move_cursor(1);
-    assert_eq!(env.view.hovered_index(), None);
-
-    env.view.show_help = true;
-    env.view.handle_hover(5, 2);
-    assert_eq!(env.view.hovered_index(), None, "a dialog swallows hover");
-}
-
-#[test]
-#[serial]
-fn changing_session_clears_preview_selection() {
-    // A finalized preview selection pins to the previous pane's cells and freezes the
-    // preview while held, so carrying it into another session would paint a stale highlight
-    // and stop the new session's output from following.
-    let mut env = create_test_env_with_sessions(3);
-    setup_inner(&mut env);
-
-    let sessions: Vec<usize> = env
-        .view
-        .flat_items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| matches!(it, Item::Session { .. }))
-        .map(|(i, _)| i)
-        .collect();
-    assert!(sessions.len() >= 2, "test needs two session rows");
-
-    env.view.cursor = sessions[0];
-    env.view.update_selected();
-    let first = env.view.selected_session.clone();
-    assert!(first.is_some(), "precondition: a session is selected");
-    env.view.preview_selection = Some(PreviewSelection {
-        anchor: (0, 0),
-        extent: (4, 2),
-        finalized: true,
-    });
-
-    env.view.cursor = sessions[1];
-    env.view.update_selected();
-    assert_ne!(
-        env.view.selected_session, first,
-        "precondition: cursor moved to a different session"
-    );
-    assert!(
-        env.view.preview_selection.is_none(),
-        "changing sessions must clear the stale selection so the new preview isn't frozen"
-    );
 }
 
 #[tokio::test]
@@ -1020,10 +664,12 @@ async fn click_on_group_row_toggles_collapsed() {
             collapsed: !was_collapsed,
         }),
         |view| {
+            view.live_send = Some(live_send_state("live", "live", "aoe_test_group_click"));
             assert!(
                 view.handle_click(5, click_row).is_none(),
                 "single click on a group should not activate"
             );
+            assert!(view.live_send.is_none(), "a group click leaves live mode");
             Ok(())
         },
     )

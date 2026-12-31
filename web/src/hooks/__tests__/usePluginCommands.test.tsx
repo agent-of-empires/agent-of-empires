@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { fireEvent, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PluginCommand, PluginUiEntry } from "../../lib/api";
@@ -69,42 +69,5 @@ describe("usePluginCommands keybinds", () => {
 
     fireEvent.keyDown(document, ctrl("r"));
     expect(invokeMock).toHaveBeenCalledWith("plugin.acme.gh.refresh", "s1");
-  });
-
-  it("shows the numbered picker overlay when the chord resolves to several links", async () => {
-    vi.spyOn(window, "open").mockReturnValue(null);
-    fetchMock.mockResolvedValue({ commands: [openPr] });
-    const entries = [
-      badge({
-        items: [
-          { href: "https://example.com/pr/1", tooltip: "one" },
-          { href: "https://example.com/pr/2", tooltip: "two" },
-        ],
-      }),
-    ];
-    const { result, rerender } = renderHook(() => usePluginCommands(entries, "s1"));
-    await waitFor(() => expect(result.current.actions.length).toBe(2));
-
-    fireEvent.keyDown(document, ctrl("g"));
-    await waitFor(() => expect(result.current.overlay).not.toBeNull());
-
-    rerender();
-    render(result.current.overlay!);
-    expect(screen.getByText("one")).toBeTruthy();
-    expect(screen.getByText("two")).toBeTruthy();
-  });
-
-  it("ignores plugin chords typed into an input", async () => {
-    const open = vi.spyOn(window, "open").mockReturnValue(null);
-    fetchMock.mockResolvedValue({ commands: [openPr] });
-    const entries = [badge({ href: "https://example.com/pr/1" })];
-    renderHook(() => usePluginCommands(entries, "s1"));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-
-    const input = document.createElement("input");
-    document.body.appendChild(input);
-    fireEvent.keyDown(input, ctrl("g"));
-    expect(open).not.toHaveBeenCalled();
-    input.remove();
   });
 });

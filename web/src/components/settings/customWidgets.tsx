@@ -1,17 +1,21 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { fetchAgents, fetchThemes, type ThemeChoice } from "../../lib/api";
-import { dispatchThemePickerChanged } from "../../hooks/useResolvedTheme";
+import { dispatchThemePickerChanged, useCurrentTheme } from "../../hooks/useResolvedTheme";
+import { ThemeSwatchGrid } from "../ThemeSwatchGrid";
+import { forgetThemeSwatches } from "../../lib/themeSwatches";
 import type { AgentInfo, SettingsFieldDescriptor } from "../../lib/types";
 import { CAPTION_INLINE } from "../../lib/surfaces";
 import { PanelMessage } from "../panelParts";
-import { SelectField, SliderField, TextField } from "./FormFields";
-import { rowGroupProps, type RowLabel } from "./rowLabel";
+import { SelectField, SliderField, TextField, ToggleField } from "./FormFields";
+import { CONTROL_CLASS, rowGroupProps, type RowLabel } from "./rowLabel";
 
 export interface CustomWidgetProps {
   descriptor: SettingsFieldDescriptor;
   /** The row draws the label and plain line; the widget draws only its control. */
   row: RowLabel;
   value: unknown;
+  /** The whole section, for a widget that draws another of its fields too. */
+  values?: Record<string, unknown>;
   /** Returns the save result so a widget can gate side effects on success. */
   save: (value: unknown) => Promise<boolean> | unknown;
 }
@@ -34,26 +38,60 @@ function useOneshotAgents(): AgentInfo[] {
   return agents.filter((a) => a.installed && a.oneshot_capable);
 }
 
-/** Theme picker; repaints only after the save succeeds. */
-export function ThemeNameWidget({ descriptor, value, save, row }: CustomWidgetProps) {
+/** Saves a theme field, then repaints if that succeeded. */
+async function saveTheme(save: CustomWidgetProps["save"], name: string) {
+  if (await didSave(save(name))) dispatchThemePickerChanged();
+}
+
+/** What the Daemon and the terminal app use while no theme is picked. */
+const DEFAULT_THEME = "zinc";
+
+/** Theme picker. Until a theme is picked, the default one shows as checked. */
+export function ThemeNameWidget({ value, save, row }: Pick<CustomWidgetProps, "value" | "save" | "row">) {
   const [themes, setThemes] = useState<ThemeChoice[]>([]);
   useEffect(() => {
+    // Each visit reads the palettes again, so one changed since the last visit (a plugin update) shows.
+    forgetThemeSwatches();
     fetchThemes()
       .then(setThemes)
       .catch(() => setThemes([]));
   }, []);
   return (
-    <SelectField
-      label={descriptor.label}
-      row={row}
-      value={typeof value === "string" ? value : ""}
-      onChange={async (v) => {
-        if (await didSave(save(v))) {
-          dispatchThemePickerChanged(v || undefined);
-        }
-      }}
-      options={themes.map((t) => ({ value: t.name, label: t.label }))}
+    <ThemeSwatchGrid
+      themes={themes}
+      value={typeof value === "string" && value ? value : DEFAULT_THEME}
+      labelledBy={row.labelId}
+      describedBy={row.describedBy}
+      onChange={(name) => void saveTheme(save, name)}
     />
+  );
+}
+
+/** The web's own theme, empty while it shares the terminal app's. Turning it on starts from the painted theme. */
+export function WebThemeWidget({ descriptor, value, save, row }: CustomWidgetProps) {
+  const painted = useCurrentTheme()?.name;
+  const on = typeof value === "string" && value !== "";
+  const gridLabel = useId();
+  return (
+    <>
+      <div className={CONTROL_CLASS.toggle}>
+        <ToggleField
+          label={descriptor.label}
+          row={row}
+          checked={on}
+          disabled={!on && !painted}
+          onChange={(next) => void saveTheme(save, next && painted ? painted : "")}
+        />
+      </div>
+      {on && (
+        <div className={CONTROL_CLASS.block}>
+          <span id={gridLabel} className="sr-only">
+            Web theme
+          </span>
+          <ThemeNameWidget value={value} save={save} row={{ ...row, labelId: gridLabel }} />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -121,6 +159,7 @@ const KNOWN_TARGETS: { value: string; group: string }[] = [
   { value: "auth.rate_limit", group: "Auth" },
   { value: "auth.passphrase", group: "Auth" },
   { value: "auth.passkey", group: "Auth" },
+  { value: "auth.device_code", group: "Auth" },
   { value: "process.signal", group: "Process" },
   { value: "process.tree", group: "Process" },
   { value: "process.reap", group: "Process" },
@@ -150,6 +189,8 @@ const KNOWN_TARGETS: { value: string; group: string }[] = [
   { value: "session.rename", group: "Sessions" },
   { value: "session.status_change", group: "Sessions" },
   { value: "session.sync", group: "Sessions" },
+  { value: "voice.session", group: "Voice" },
+  { value: "voice.provider", group: "Voice" },
   { value: "file_watch.service", group: "File watch" },
   { value: "file_watch.subscriber", group: "File watch" },
   { value: "push.wake_fired", group: "Push" },

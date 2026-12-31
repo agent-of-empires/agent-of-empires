@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aoe_plugin_api::suggestions::{MAX_KEY_BYTES, SUGGESTIONS_FIX_PREFIX};
 use aoe_plugin_api::{
-    SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionFix, SuggestionsError,
-    SuggestionsSpec,
+    SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionDraft, SuggestionFix,
+    SuggestionsError, SuggestionsSpec,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -37,16 +37,20 @@ const STALE_TTL_SECS: i64 = 24 * 60 * 60;
 const MAX_CHECK_TEXT_BYTES: usize = 2048;
 /// The payload `api_version` a suggestion's `author` field needs.
 const AUTHOR_API_VERSION: u32 = 33;
-pub(crate) const MAX_MAPPING_PROJECTS: usize = 16;
+/// The payload `api_version` a suggestion's `previous_ids` field needs.
+const PREVIOUS_IDS_API_VERSION: u32 = 75;
+const MAX_PREVIOUS_IDS: usize = 32;
+pub const MAX_MAPPING_PROJECTS: usize = 16;
 
 /// An active plugin that declares `[suggestions]` and has a worker.
-pub(crate) struct Provider {
+#[derive(Clone)]
+pub struct Provider {
     pub id: String,
     pub name: String,
     pub spec: SuggestionsSpec,
 }
 
-pub(crate) fn providers() -> Vec<Provider> {
+pub fn providers() -> Vec<Provider> {
     let registry = crate::plugin::registry();
     std::iter::once(agent::provider())
         .chain(
@@ -64,12 +68,68 @@ pub(crate) fn providers() -> Vec<Provider> {
         .collect()
 }
 
+/// Display name of the provider with `id`, or the built-in agent provider's name.
+pub fn provider_name(id: &str) -> Option<String> {
+    if id == AGENT_PROVIDER_ID {
+        return Some(agent::provider().name);
+    }
+    crate::plugin::registry()
+        .active()
+        .find(|p| p.id() == id)
+        .map(|p| p.manifest.name.clone())
+}
+
 /// Identifies the manifest spec a publication was validated against. Reads show
 /// only items stamped with the provider's current spec, so a worker that
 /// publishes late under an older manifest never surfaces under a newer one.
-pub(crate) fn spec_hash(spec: &SuggestionsSpec) -> String {
+pub fn spec_hash(spec: &SuggestionsSpec) -> String {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(spec).unwrap_or_default();
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |acc, b| acc + &format!("{b:02x}"))
+}
+
+/// What a dismissal hides. `Item` hides the suggestion until the user restores
+/// it; `Trigger` hides only the published occurrence, so the item returns once
+/// the provider publishes it with different content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissScope {
+    #[default]
+    Item,
+    Trigger,
+}
+
+/// The parts of an item that make it the occurrence the user dismissed: what
+/// it shows and what starting it would do. Named fields rather than the whole
+/// item, so routing metadata, provenance and a field added later do not pass
+/// for a new occurrence.
+#[derive(serde::Serialize)]
+struct Occurrence<'a> {
+    title: &'a str,
+    reason: &'a str,
+    preview: &'a str,
+    source_url: &'a str,
+    source_ref: &'a str,
+    variables: &'a BTreeMap<String, String>,
+    draft: &'a SuggestionDraft,
+}
+
+/// Identifies the published occurrence of an item. A trigger-scoped dismissal
+/// holds while this stays the same.
+pub fn trigger_hash(item: &Suggestion) -> String {
+    use sha2::{Digest, Sha256};
+    let occurrence = Occurrence {
+        title: &item.title,
+        reason: &item.reason,
+        preview: &item.preview,
+        source_url: &item.source_url,
+        source_ref: &item.source_ref,
+        variables: &item.variables,
+        draft: &item.draft,
+    };
+    let bytes = serde_json::to_vec(&occurrence).unwrap_or_default();
     Sha256::digest(bytes)
         .iter()
         .fold(String::new(), |acc, b| acc + &format!("{b:02x}"))
@@ -104,6 +164,8 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              profile     TEXT NOT NULL,
              provider_id TEXT NOT NULL,
              item_id     TEXT NOT NULL,
+             -- `''` is a permanent dismissal; otherwise the occurrence's hash.
+             trigger     TEXT NOT NULL DEFAULT '',
              PRIMARY KEY (profile, provider_id, item_id)
          );
          CREATE TABLE IF NOT EXISTS suggestion_presets (
@@ -155,7 +217,22 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              pending     INTEGER NOT NULL,
              started_via TEXT NOT NULL DEFAULT 'wizard',
              started_prompt TEXT,
+             displaced_holder TEXT,
+             displaced_pending INTEGER,
+             displaced_started_via TEXT,
+             displaced_started_prompt TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
+         );
+         CREATE TABLE IF NOT EXISTS suggestion_auto_sessions (
+             session_id   TEXT PRIMARY KEY,
+             profile      TEXT NOT NULL,
+             provider_id  TEXT NOT NULL,
+             item_id      TEXT NOT NULL,
+             criterion    TEXT NOT NULL,
+             -- The Project path the sweep admitted it under; absent on rows
+             -- adopted from a build that did not record one.
+             project_path TEXT,
+             pending      INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS suggestion_provider_prefs (
              profile     TEXT NOT NULL,
@@ -169,6 +246,7 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              provider_id TEXT NOT NULL,
              criterion   TEXT NOT NULL,
              cap         INTEGER NOT NULL,
+             in_flight   INTEGER NOT NULL DEFAULT 3,
              PRIMARY KEY (profile, provider_id, criterion)
          );
          CREATE TABLE IF NOT EXISTS suggestion_auto_started (
@@ -230,15 +308,17 @@ mod prefs;
 mod prepare;
 mod preset;
 mod store;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support;
 
-pub(crate) use agent::{push as push_agent, Push as AgentPush, PROVIDER_ID as AGENT_PROVIDER_ID};
-pub(crate) use auto::*;
+pub use agent::{push as push_agent, Push as AgentPush, PROVIDER_ID as AGENT_PROVIDER_ID};
+pub use auto::*;
 pub(crate) use ingest::*;
-pub(crate) use links::*;
-pub(crate) use prefs::*;
-pub(crate) use prepare::*;
-pub(crate) use preset::*;
-pub(crate) use store::*;
+pub use links::*;
+pub use prefs::*;
+pub use prepare::*;
+pub use preset::*;
+pub use store::*;
 
 #[cfg(test)]
 mod fixtures {
@@ -265,6 +345,7 @@ mod fixtures {
     pub(super) fn item(id: &str, criterion: &str) -> Suggestion {
         Suggestion {
             id: id.into(),
+            previous_ids: Vec::new(),
             title: "Work".into(),
             reason: "Assigned".into(),
             source_url: "https://example.com/1".into(),
@@ -349,10 +430,12 @@ mod tests {
         init(&conn).unwrap();
         assert_eq!(publish(&conn, "p", &[item("a", "assigned")])["accepted"], 1);
         conn.execute_batch(
-            "INSERT INTO suggestion_dismissals VALUES ('p', 'acme.github', 'a');
+            "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', 'acme.github', 'a');
              INSERT INTO suggestion_presets VALUES ('p', 'acme.github', 'assigned', '{}');
              INSERT INTO suggestion_mappings VALUES ('p', 'acme.github', 'k', '[]');
-             INSERT INTO suggestion_links VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard', NULL);",
+             INSERT INTO suggestion_links
+                 (profile, provider_id, item_id, holder, pending, started_via)
+             VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard');",
         )
         .unwrap();
         init(&conn).unwrap();

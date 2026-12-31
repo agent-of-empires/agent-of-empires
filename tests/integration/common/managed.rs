@@ -1,8 +1,33 @@
 //! Private real-runner composition for the managed SDK consumer suites.
 
+#[path = "../acp_mcp.rs"]
+mod acp_mcp;
+#[path = "../acp_midturn_resume.rs"]
+mod acp_midturn_resume;
+#[path = "../acp_model_respawn.rs"]
+mod acp_model_respawn;
+#[path = "../acp_provider_respawn.rs"]
+mod acp_provider_respawn;
+#[cfg(all(unix, debug_assertions))]
+#[path = "../acp_proxy_managed.rs"]
+mod acp_proxy_managed;
+#[path = "../acp_runner_managed_control.rs"]
+mod acp_runner_managed_control;
+#[path = "../acp_runner_managed_replay.rs"]
+mod acp_runner_managed_replay;
+#[path = "../acp_session_delete.rs"]
+mod acp_session_delete;
+#[path = "../acp_session_import.rs"]
+mod acp_session_import;
+#[path = "../acp_silent_orphan.rs"]
+mod acp_silent_orphan;
+#[path = "../acp_smoke.rs"]
+mod acp_smoke;
 #[path = "node.rs"]
 mod node;
-pub use node::shim_node;
+#[path = "runtime.rs"]
+mod runtime;
+pub use runtime::shim_node;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -18,48 +43,21 @@ use axum::Json;
 use futures_util::FutureExt;
 use tokio::sync::broadcast;
 
-use super::spawn_request;
 use crate::acp::acp_client::{AcpClient, SdkTestOptions, SpawnConfig};
 use crate::acp::event_store::EventStore;
 use crate::acp::runner_lifecycle::{Lease, ProcessControl, SystemProcessControl};
 use crate::acp::state::Event;
+use crate::acp::supervisor::launch::overlay_env;
+use crate::acp::supervisor::test_support::{runner_config, spawn_request, wait_original_reaped};
 use crate::acp::supervisor::{ChannelSink, Launcher, Supervisor, SupervisorError};
 use crate::process::runner::test_support::managed_runner::{
     child_if_requested, ManagedRunnerCommand, NativeSpawnProof, RunnerInspection,
 };
 use crate::server::{AcpBroadcastFrame, AppState};
 
-/// Node shim used by the managed consumer suites.
-pub fn shim_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("acp-worker")
-        .join("test-shim")
-        .join("shim.mjs")
-}
-
-/// Reports missing Node/shim dependencies before isolated setup.
-pub fn shim_ready() -> Result<(), String> {
-    shim_node()?;
-    let shim = shim_path();
-    if !shim.exists() {
-        return Err(format!("shim missing at {}", shim.display()));
-    }
-    let node_modules = shim.parent().unwrap().join("node_modules");
-    if !node_modules.exists() {
-        return Err(
-            "shim deps not installed; run `cd acp-worker/test-shim && npm ci` first".into(),
-        );
-    }
-    Ok(())
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct IssuedOriginal {
-    pub(crate) request_id: i64,
-    pub(crate) scope: crate::acp::establishment::NativeRequestScope,
-    pub(crate) receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
-}
+#[path = "shim.rs"]
+mod shim;
+pub use shim::{shim_path, shim_ready};
 
 pub struct ManagedClient {
     client: Arc<AcpClient>,
@@ -71,6 +69,13 @@ pub struct ManagedClient {
     retirement: Arc<ManagedRetirement>,
     state: Arc<AppState>,
     drain: tokio::task::AbortHandle,
+}
+
+#[cfg(unix)]
+pub(crate) struct CrashPredecessor {
+    pub(crate) physical: Lease,
+    receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+    applied: Arc<crate::acp::establishment::EstablishmentPostimage>,
 }
 
 impl Deref for ManagedClient {
@@ -437,17 +442,9 @@ struct ManagedRetirement {
 
 impl ManagedRetirement {
     fn capture(state: Arc<AppState>, lease: Lease) -> Self {
-        let (identity, prime) = lease.constructed_ownership();
-        let scopes = lease.scopes();
         Self {
             state,
-            target: crate::acp::supervisor::RetirementTarget {
-                lease: Some(lease),
-                identity,
-                scopes,
-                prime,
-                journalled: true,
-            },
+            target: crate::acp::supervisor::RetirementTarget::from_lease_for_test(lease),
             prepared: std::sync::OnceLock::new(),
             completed: std::sync::atomic::AtomicBool::new(false),
             active: std::sync::atomic::AtomicBool::new(true),
@@ -837,7 +834,8 @@ async fn with_managed_configured<F>(
         std::fs::write(&path, &wrapper).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let mut paths = node::EnvGuard::new(&["PATH"]);
+    let mut paths = node::EnvGuard::new(&["PATH", "AOE_ACP_ADAPTERS_DIR"]);
+    paths.set("AOE_ACP_ADAPTERS_DIR", &bin);
     let mut entries = vec![bin];
     entries.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -894,16 +892,10 @@ async fn with_managed_configured<F>(
                     actual.proxy = template.proxy;
                 }
                 actual.additional_dirs = template.additional_dirs;
-                super::super::launch::overlay_env(&mut actual.provider_env, template.provider_env);
-                super::super::launch::overlay_env(
-                    &mut actual.provider_routing,
-                    template.provider_routing,
-                );
-                super::super::launch::overlay_env(
-                    &mut actual.host_environment,
-                    template.host_environment,
-                );
-                super::super::launch::overlay_env(
+                overlay_env(&mut actual.provider_env, template.provider_env);
+                overlay_env(&mut actual.provider_routing, template.provider_routing);
+                overlay_env(&mut actual.host_environment, template.host_environment);
+                overlay_env(
                     &mut actual.base_host_environment,
                     template.base_host_environment,
                 );
@@ -950,7 +942,7 @@ async fn with_managed_configured<F>(
         configure,
         |supervisor| {
             let mut supervisor = supervisor.with_launcher(launcher);
-            supervisor.max_concurrent_workers = max_concurrent_workers;
+            supervisor.test_set_max_concurrent_workers(max_concurrent_workers);
             supervisor
         },
     );
@@ -1382,6 +1374,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             "codex" => "codex-acp",
             "pi" => "pi-acp",
             "gemini" => "gemini",
+            "opencode" | "omp" | "kimi" => agent_key,
             _ => "managed-custom-acp",
         };
         let wrapper = self.bin.join(command);
@@ -1410,7 +1403,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             })
             .unwrap();
         }
-        let mut config = super::runner_config(PathBuf::new());
+        let mut config = runner_config(PathBuf::new());
         config.agent_key = agent_key.into();
         config.tool = tool.into();
         config.spec = crate::acp::agent_registry::AgentSpec {
@@ -1421,6 +1414,8 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             ],
             description: "original unit peer over real owned native transport".into(),
             env_allowlist: None,
+            plugin_env: None,
+            plugin_adapter: None,
         };
         config.cwd = cwd;
         config.socket_path = None;
@@ -1628,6 +1623,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
                 Query(crate::server::api::sessions::CreateSessionQuery { wait: None }),
                 None,
                 None,
+                None,
                 axum::http::HeaderMap::new(),
                 Ok(Json(body)),
             )
@@ -1830,91 +1826,6 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         adopted
     }
 
-    pub(crate) async fn adopt_pending(
-        &mut self,
-        original: ManagedClient,
-        inspection: &RunnerInspection,
-        issued: IssuedOriginal,
-        in_flight_turn: bool,
-    ) -> ManagedClient {
-        use crate::acp::establishment::{AcpEstablishment, NativeRequestScope};
-        let options = self.options.lock().unwrap().take().unwrap_or_default();
-        let expected = &issued.receipt.attempt;
-        let storage = crate::session::Storage::open_unwatched("test").unwrap();
-        let row = storage
-            .load_instances_complete()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.id == original.id)
-            .expect("actual pending native row");
-        assert!(matches!(&row.acp_establishment,
-        Some(AcpEstablishment::Pending { attempt })
-            if attempt.same_source(expected) && attempt.destination == expected.destination
-                && attempt.matches_pending(&row, &storage).unwrap()));
-        assert_eq!(expected.session_id, row.id);
-        assert_eq!(expected.producer, Some(original.lease.producer_id()));
-        let owner = original
-            .lease
-            .spawned_runner()
-            .expect("original launched owner");
-        assert!(owner.birth_fingerprint.is_some());
-        assert_eq!(issued.receipt.owner, owner);
-        assert_eq!(original.actual().connected_runner(), Some(owner));
-        assert!(
-            matches!(&issued.scope, NativeRequestScope::Original { attempt, owner: actual, store, .. }
-        if attempt.as_ref() == expected.as_ref() && *actual == owner
-            && issued.receipt.same_store(store.as_deref()))
-        );
-        let verify_owner = || async {
-            let record = {
-                let registry = crate::process::worker_registry::registry_lock_until(
-                    &row.id,
-                    tokio::time::Instant::now() + Duration::from_secs(10),
-                )
-                .await
-                .expect("the actual producer releases registry admission");
-                registry
-                    .record()
-                    .unwrap()
-                    .expect("original registry custody still exists")
-            };
-            assert_eq!(
-                crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record),
-                owner
-            );
-            let birth = crate::process::process_birth_identity(owner.pid)
-                .unwrap()
-                .expect("original physical runner is still live");
-            assert_eq!(
-                Some(crate::process::process_birth_fingerprint(&birth)),
-                owner.birth_fingerprint
-            );
-        };
-        verify_owner().await;
-        let before: IssuedOriginal =
-            serde_json::from_value(inspection.query("pending-original").await).unwrap();
-        assert_eq!(before.request_id, issued.request_id);
-        assert_eq!(before.scope, issued.scope);
-        assert_eq!(before.receipt.as_ref(), issued.receipt.as_ref());
-        original.supervisor.detach_all().await;
-        verify_owner().await;
-        let after: IssuedOriginal =
-            serde_json::from_value(inspection.query("pending-original").await).unwrap();
-        assert_eq!(after.request_id, issued.request_id);
-        assert_eq!(after.scope, issued.scope);
-        assert_eq!(after.receipt.as_ref(), issued.receipt.as_ref());
-        let adopted = self
-            .attach_retained_parent(original, row, options, in_flight_turn)
-            .await;
-        assert_eq!(adopted.actual().connected_runner(), Some(owner));
-        let attached: IssuedOriginal =
-            serde_json::from_value(inspection.query("pending-original").await).unwrap();
-        assert_eq!(attached.request_id, issued.request_id);
-        assert_eq!(attached.scope, issued.scope);
-        assert_eq!(attached.receipt.as_ref(), issued.receipt.as_ref());
-        adopted
-    }
-
     pub async fn spawn(
         &mut self,
         mut config: SpawnConfig,
@@ -1929,7 +1840,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         let load = config.stored_acp_session_id.take().is_some();
         let mut measured = self.take_inputs(config);
         if !load && !fork {
-            return Ok(self.create_with_inputs(measured, label, None, None).await);
+            return Ok(Box::pin(self.create_with_inputs(measured, label, None, None)).await);
         }
         // Establish a genuinely absent original first. The literal old test ID
         // only selects the Load scenario; it never becomes native authority.
@@ -1942,9 +1853,8 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             template: prime,
             first: Some(CaseOneShot::default()),
         };
-        let original = self
-            .create_with_inputs(prime, &format!("{label}-prime"), None, None)
-            .await;
+        let original =
+            Box::pin(self.create_with_inputs(prime, &format!("{label}-prime"), None, None)).await;
         original.ready().await;
         if load && !fork && measured.template.seed_history_replay {
             let selected = original.selected_native_session();
@@ -1971,11 +1881,9 @@ socket.on('error', error => { console.error(error); process.exit(1); });
                 }])
                 .to_string(),
             ));
-            return Ok(self.import_with_inputs(measured, label, selected).await);
+            return Ok(Box::pin(self.import_with_inputs(measured, label, selected)).await);
         }
-        Ok(self
-            .relaunch_with_inputs(original, measured, label, fork)
-            .await)
+        Ok(Box::pin(self.relaunch_with_inputs(original, measured, label, fork)).await)
     }
 
     pub(crate) async fn retained_after(
@@ -2016,8 +1924,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         fork: bool,
     ) -> ManagedClient {
         let inputs = self.take_inputs(config);
-        self.relaunch_with_inputs(original, inputs, label, fork)
-            .await
+        Box::pin(self.relaunch_with_inputs(original, inputs, label, fork)).await
     }
 
     async fn relaunch_with_inputs(
@@ -2080,7 +1987,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             );
             return child;
         }
-        self.resume_stopped_with_inputs(row.id, inputs).await
+        Box::pin(self.resume_stopped_with_inputs(row.id, inputs)).await
     }
 
     pub(crate) async fn resume_stopped(&mut self, id: &str, config: SpawnConfig) -> ManagedClient {
@@ -2116,6 +2023,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             &self.state,
             stopped,
             Some(crate::acp::supervisor::ResumeKind::Spawn),
+            None,
         )
         .await;
         let (row, reservation) = match resumed {
@@ -2354,7 +2262,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             }
         }
         for proof in &self.native_births {
-            if std::panic::AssertUnwindSafe(super::wait_original_reaped(
+            if std::panic::AssertUnwindSafe(wait_original_reaped(
                 proof.pid,
                 crate::process::process_birth_fingerprint(&proof.birth),
             ))
@@ -2398,7 +2306,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
                     control.kill_group(owner);
                 }
                 if let Some(birth) = owner.birth_fingerprint {
-                    if std::panic::AssertUnwindSafe(super::wait_original_reaped(owner.pid, birth))
+                    if std::panic::AssertUnwindSafe(wait_original_reaped(owner.pid, birth))
                         .catch_unwind()
                         .await
                         .is_err()
@@ -2555,6 +2463,164 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         events: broadcast::Receiver<AcpBroadcastFrame>,
     ) -> ManagedClient {
         self.installed(id, events).await
+    }
+
+    /// Freeze the physical launch's proof before adoption or retirement can change its projection.
+    #[cfg(unix)]
+    pub(crate) fn capture_crash_predecessor(&self, original: &ManagedClient) -> CrashPredecessor {
+        let physical = original.lease.clone();
+        let projection = original
+            .client
+            .establishment_projection()
+            .expect("original projection");
+        let receipt = projection.receipt_snapshot().expect("original receipt");
+        let applied = projection.applied().expect("original Applied");
+        assert_eq!(receipt.attempt.session_id, original.id);
+        assert_eq!(receipt.attempt.producer, Some(physical.producer_id()));
+        assert_eq!(physical.spawned_runner(), Some(receipt.owner));
+        assert_eq!(original.client.connected_runner(), Some(receipt.owner));
+        assert_eq!(applied.attempt_id, receipt.attempt.id);
+        original
+            .state
+            .acp_event_store
+            .establishment_seal(&receipt)
+            .expect("durable seal for the original's exact receipt");
+        CrashPredecessor {
+            physical,
+            receipt,
+            applied,
+        }
+    }
+
+    /// Observe a completed replacement without replaying Stop against its predecessor.
+    /// The adopting lease owns control; the original launcher owns the Child.
+    #[cfg(unix)]
+    pub(crate) async fn observe_crash_replacement(
+        &self,
+        original: &ManagedClient,
+        predecessor: &CrashPredecessor,
+        replacement: &ManagedClient,
+    ) -> Arc<crate::acp::establishment::NativeEstablishmentReceipt> {
+        use crate::acp::establishment::EstablishmentTarget;
+
+        let physical = &predecessor.physical;
+        let retirement = &original.retirement;
+        let _operation = retirement.operation.lock().await;
+        assert!(Arc::ptr_eq(&original.supervisor, &replacement.supervisor));
+        assert_eq!(original.id, replacement.id);
+        assert_ne!(original.lease, replacement.lease);
+        let owner = predecessor.receipt.owner;
+        assert_eq!(original.lease.spawned_runner(), Some(owner));
+        assert_eq!(retirement.target.identity, Some(owner));
+        assert_eq!(physical.session_id(), original.id);
+        assert_eq!(physical.spawned_runner(), Some(owner));
+        let launch = self
+            .retirements
+            .iter()
+            .find(|candidate| candidate.target.lease.as_ref() == Some(physical))
+            .expect("the exact original constructor is tracked");
+
+        tokio::time::timeout(Duration::from_secs(5), launch.wait_original_constructor())
+            .await
+            .expect("the predecessor's original constructor completed");
+        let mut waited = physical.test_child_wait_completed();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), waited.wait_for(Option::is_some))
+                .await
+                .expect("the predecessor's Child owner completed its wait")
+                .unwrap();
+        assert_eq!(*outcome, Some(true), "the exact predecessor was reaped");
+        wait_original_reaped(
+            owner.pid,
+            owner.birth_fingerprint.expect("attested predecessor"),
+        )
+        .await;
+        let native = self.original_native_proof(physical);
+        assert_eq!(native.runner, owner);
+        wait_original_reaped(
+            native.pid,
+            crate::process::process_birth_fingerprint(&native.birth),
+        )
+        .await;
+
+        let retired = original.lease.retirement();
+        assert!(retirement.prepared.get().is_none());
+        assert!(!original.lease.stop_completion_pending());
+        let previous = &predecessor.applied;
+        let checkpoint = retired.binding_checkpoint();
+        if let Some(checkpoint) = &checkpoint {
+            assert_eq!(checkpoint.source.authority, previous.choice.authority);
+        }
+        if checkpoint.is_some()
+            || retired.binding_checkpoint_delegated()
+            || physical != &original.lease
+        {
+            // Acknowledgment settles the projection but can leave the old checkpoint attached
+            // to this retained lease. Its presence does not imply unanswered retirement debt.
+            let retired_projection = retired
+                .establishment_projection()
+                .expect("the retiring controller retained the Native projection");
+            assert!(!retired_projection.retirement_checkpoint_pending());
+            assert!(!retired_projection.has_unsettled_completion());
+        }
+
+        let projection = replacement.client.establishment_projection().unwrap();
+        let receipt = projection.receipt_snapshot().expect("replacement receipt");
+        let applied = projection.applied().expect("replacement Applied");
+        assert_eq!(applied.attempt_id, receipt.attempt.id);
+        assert_ne!(receipt.attempt.id, previous.attempt_id);
+        assert_eq!(
+            receipt.attempt.preimage.authority,
+            previous.choice.authority
+        );
+        assert_eq!(
+            receipt.attempt.producer,
+            Some(replacement.lease.producer_id())
+        );
+        assert_eq!(
+            receipt.session_id(),
+            previous.choice.acp_session_id.as_deref()
+        );
+        assert!(matches!(
+            &receipt.attempt.target,
+            EstablishmentTarget::Load { session_id, import: false }
+                if Some(session_id.as_str()) == receipt.session_id()
+        ));
+        assert_eq!(replacement.lease.spawned_runner(), Some(receipt.owner));
+        assert_ne!(receipt.owner, owner);
+        assert_eq!(
+            replacement
+                .supervisor
+                .current_lease(&replacement.id)
+                .as_ref(),
+            Some(&replacement.lease)
+        );
+        replacement
+            .state
+            .acp_event_store
+            .establishment_seal(&receipt)
+            .expect("durable seal for the replacement's exact receipt");
+        assert!(!original
+            .supervisor
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retirement_ack_required(&original.lease));
+        assert!(replacement
+            .lease
+            .retirement()
+            .binding_checkpoint()
+            .is_none());
+        assert!(!replacement
+            .lease
+            .retirement()
+            .binding_checkpoint_delegated());
+
+        // The successor is current and the old controller has no outstanding retirement debt.
+        retirement
+            .completed
+            .store(true, std::sync::atomic::Ordering::Release);
+        receipt
     }
 
     pub(crate) async fn stop_observed_original(&mut self, lease: &Lease) {
@@ -2787,7 +2853,7 @@ mod safety_tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn concurrent_case_inputs_bind_exact_creation_and_cancel_only_their_waiter() {
-        const NAME: &str = "acp::supervisor::test_support::managed::safety_tests::concurrent_case_inputs_bind_exact_creation_and_cancel_only_their_waiter";
+        const NAME: &str = "server::managed::safety_tests::concurrent_case_inputs_bind_exact_creation_and_cancel_only_their_waiter";
         if child_if_requested(NAME).await {
             return;
         }
@@ -3012,7 +3078,7 @@ mod safety_tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn historical_native_birth_never_adopts_or_signals_foreign_sentinel() {
-        const NAME: &str = "acp::supervisor::test_support::managed::safety_tests::historical_native_birth_never_adopts_or_signals_foreign_sentinel";
+        const NAME: &str = "server::managed::safety_tests::historical_native_birth_never_adopts_or_signals_foreign_sentinel";
         if child_if_requested(NAME).await {
             return;
         }
@@ -3063,7 +3129,7 @@ mod safety_tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn helper_failures_survive_ignored_join_and_fail_after_real_cleanup() {
-        const NAME: &str = "acp::supervisor::test_support::managed::safety_tests::helper_failures_survive_ignored_join_and_fail_after_real_cleanup";
+        const NAME: &str = "server::managed::safety_tests::helper_failures_survive_ignored_join_and_fail_after_real_cleanup";
         if child_if_requested(NAME).await {
             return;
         }

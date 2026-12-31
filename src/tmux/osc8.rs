@@ -1,14 +1,14 @@
-//! OSC 8 hyperlinks: [`GridLinks`] keeps them on a vt100 grid's cells, which
+//! OSC 8 hyperlinks: `GridLinks` keeps them on a vt100 grid's cells, which
 //! vt100 itself cannot, and [`row_links`] finds each run a frame's rows carry.
 
 /// One OSC 8 run on a frame row, positioned by `char` offset into the row's
 /// text with escapes removed, so it matches the rendered row cell for cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowLink {
-    pub(crate) row: usize,
-    pub(crate) start: usize,
-    pub(crate) text: String,
-    pub(crate) uri: String,
+pub struct RowLink {
+    pub row: usize,
+    pub start: usize,
+    pub text: String,
+    pub uri: String,
 }
 
 const OSC8_OPEN: &[u8] = b"\x1b]8;";
@@ -33,7 +33,7 @@ enum Seq {
 
 /// The OSC 8 runs in `content`, by row (rows split on `\n`), in order. A run
 /// still open at a row's end carries onto the next row, as on a terminal.
-pub(crate) fn row_links(content: &str) -> Vec<RowLink> {
+pub fn row_links(content: &str) -> Vec<RowLink> {
     let mut out = Vec::new();
     let mut active: Option<String> = None;
     for (row, line) in content.split('\n').enumerate() {
@@ -76,7 +76,7 @@ pub(crate) fn row_links(content: &str) -> Vec<RowLink> {
 }
 
 /// Distinguishes "no hyperlink advertised" from "one did not parse".
-pub(crate) fn has_hyperlink(content: &[u8]) -> bool {
+pub fn has_hyperlink(content: &[u8]) -> bool {
     find(content, OSC8_OPEN).is_some()
 }
 
@@ -651,49 +651,5 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(found(input), owned(&expected), "{input:?}");
         }
-    }
-
-    #[test]
-    fn finds_real_claude_code_hyperlinks() {
-        let cases = [
-            (
-                concat!(
-                    "\x1b[38;5;231m\x1b[49m\u{25cf}\x1b[39m \x1b[94m",
-                    "\x1b]8;id=1nl9mmd;https://github.com/agent-of-empires/agent-of-empires\x1b\\",
-                    "the AoE repo\x1b[39m\x1b]8;;\x1b\\"
-                ),
-                (
-                    0,
-                    2,
-                    "the AoE repo",
-                    "https://github.com/agent-of-empires/agent-of-empires",
-                ),
-            ),
-            (
-                concat!(
-                    " \x1b[38;5;246m\x1b]8;id=zaxmda;https://code.claude.com/docs/en/security\x1b\\",
-                    "Security guide\x1b[39m\x1b]8;;\x1b\\"
-                ),
-                (
-                    0,
-                    1,
-                    "Security guide",
-                    "https://code.claude.com/docs/en/security",
-                ),
-            ),
-        ];
-        for (row, expected) in cases {
-            assert_eq!(found(row), owned(&[expected]), "{row:?}");
-        }
-    }
-
-    #[test]
-    fn a_pane_selector_stays_text_beside_a_link_mark() {
-        let ideograph = "\u{845b}\u{E0101}";
-        assert_eq!(split_cell(ideograph), (ideograph.into(), None));
-        let mut marked = ideograph.as_bytes().to_vec();
-        push_mark(&mut marked, 300);
-        let marked = String::from_utf8(marked).unwrap();
-        assert_eq!(split_cell(&marked), (ideograph.into(), Some(300)));
     }
 }

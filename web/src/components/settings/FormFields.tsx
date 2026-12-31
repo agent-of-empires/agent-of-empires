@@ -1,7 +1,9 @@
 import { useId, useState, type ReactNode } from "react";
 import { CARD, FIELD_DESCRIPTION, FIELD_LABEL, INPUT } from "../../lib/surfaces";
+import type { SettingsSelectOption } from "../../lib/types";
 
-import { rowGroupProps, rowInputProps, type RowLabel } from "./rowLabel";
+import { choiceAsRadios, rowGroupProps, rowInputProps, type RowLabel } from "./rowLabel";
+import { PlainRow } from "./SettingRow";
 import { isImeComposing } from "../../lib/ime";
 
 // INPUT carries focus and placeholder styling itself.
@@ -32,23 +34,26 @@ function FieldShell({
   );
 }
 
-/** Edits a local draft while focused and commits on blur, so typing never fights the saved value. */
+/** A local draft from the first keystroke until it commits, so typing never fights the saved value. Until then
+ *  it follows the saved value, focused or not, and commits nothing: a stale draft never overwrites a newer value. */
 function useDraft(value: string, onCommit: (draft: string) => void) {
   const [local, setLocal] = useState(value);
-  const [focused, setFocused] = useState(false);
+  const [editing, setEditing] = useState(false);
 
-  if (!focused && local !== value) setLocal(value);
+  if (!editing && local !== value) setLocal(value);
 
   const commit = () => {
-    onCommit(local);
-    setFocused(false);
+    if (editing) onCommit(local);
+    setEditing(false);
   };
   return {
     commit,
     props: {
       value: local,
-      onChange: (e: { target: { value: string } }) => setLocal(e.target.value),
-      onFocus: () => setFocused(true),
+      onChange: (e: { target: { value: string } }) => {
+        setLocal(e.target.value);
+        setEditing(true);
+      },
       onBlur: commit,
     },
   };
@@ -60,12 +65,15 @@ export function CollapsibleSection({
   badge,
   children,
   defaultOpen = false,
+  onToggle,
 }: {
   title: string;
   subtitle?: string;
   badge?: string;
   children: React.ReactNode;
   defaultOpen?: boolean;
+  /** Lets a parent restore the fold after it unmounts it. */
+  onToggle?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
@@ -73,7 +81,10 @@ export function CollapsibleSection({
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          setOpen(!open);
+          onToggle?.(!open);
+        }}
         className="flex items-center justify-between w-full min-h-12 px-4 py-3 hover:bg-surface-700/30 cursor-pointer transition-colors text-left"
       >
         <div className="flex items-center gap-2">
@@ -90,10 +101,12 @@ export function CollapsibleSection({
           </svg>
           <div>
             <span className="text-sm font-medium text-text-primary">{title}</span>
-            {subtitle && <div className="text-[11px] text-text-dim mt-0.5">{subtitle}</div>}
+            {subtitle && <div className="text-meta text-text-secondary mt-0.5">{subtitle}</div>}
           </div>
           {badge && (
-            <span className="text-[10px] font-mono text-text-dim bg-surface-700 px-1.5 py-0.5 rounded">{badge}</span>
+            <span className="text-[10px] md:text-meta font-mono text-text-dim bg-surface-700 px-1.5 py-0.5 rounded">
+              {badge}
+            </span>
           )}
         </div>
       </button>
@@ -102,36 +115,34 @@ export function CollapsibleSection({
   );
 }
 
-/** Checkbox row used by the per-browser preference panels. */
-export function CheckboxRow({
-  title,
-  description,
+/** The on/off control alone; `name` gives its accessible name. */
+export function Switch({
   checked,
   onChange,
-  anchor,
+  disabled,
+  name,
 }: {
-  title: string;
-  description: string;
   checked: boolean;
   onChange: (v: boolean) => void;
-  /** Marks the row for a settings-search jump. */
-  anchor?: string;
+  disabled?: boolean;
+  name: Record<string, string | undefined>;
 }) {
   return (
-    <div data-settings-anchor={anchor}>
-      <label className="flex items-center justify-between gap-3 cursor-pointer">
-        <div>
-          <div className="text-[15px] md:text-sm text-text-primary">{title}</div>
-          <p className="text-[13px] leading-normal text-text-secondary mt-0.5">{description}</p>
-        </div>
-        <input
-          type="checkbox"
-          checked={checked}
-          onChange={(e) => onChange(e.target.checked)}
-          className="accent-brand-600 w-4 h-4 shrink-0"
-        />
-      </label>
-    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      {...name}
+      onClick={() => onChange(!checked)}
+      // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row. The `before` box takes taps
+      // 9px above and below, a 44px target.
+      className={`relative inline-flex before:absolute before:inset-x-0 before:-inset-y-[9px] before:content-[''] h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${checked ? "bg-brand-600" : "bg-surface-600"}`}
+    >
+      <span
+        className={`inline-block h-[22px] w-[22px] rounded-full bg-white shadow-(--bubble-shadow) transition-transform duration-200 ${checked ? "translate-x-[20px]" : "translate-x-[2px]"}`}
+      />
+    </button>
   );
 }
 
@@ -140,35 +151,30 @@ export function ToggleField({
   description,
   checked,
   onChange,
+  disabled,
   row,
 }: {
   label: string;
   description?: string;
   checked: boolean;
   onChange: (v: boolean) => void;
+  disabled?: boolean;
   row?: RowLabel;
 }) {
   const toggle = (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      {...(row ? rowInputProps(row) : { "aria-label": label })}
-      onClick={() => onChange(!checked)}
-      // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row.
-      className={`relative inline-flex h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer ${checked ? "bg-brand-600" : "bg-surface-600"}`}
-    >
-      <span
-        className={`inline-block h-[22px] w-[22px] rounded-full bg-white shadow-(--bubble-shadow) transition-transform duration-200 ${checked ? "translate-x-[20px]" : "translate-x-[2px]"}`}
-      />
-    </button>
+    <Switch
+      checked={checked}
+      onChange={onChange}
+      disabled={disabled}
+      name={row ? rowInputProps(row) : { "aria-label": label }}
+    />
   );
   if (row) return toggle;
   return (
     <div className="flex items-center justify-between gap-3">
       <div>
         <div className="text-sm text-text-primary">{label}</div>
-        {description && <div className="text-xs text-text-dim mt-0.5">{description}</div>}
+        {description && <div className="text-meta text-text-secondary mt-0.5">{description}</div>}
       </div>
       {toggle}
     </div>
@@ -184,6 +190,7 @@ export function TextField({
   mono,
   multiline,
   row,
+  onDraft,
 }: {
   label: string;
   description?: string;
@@ -193,10 +200,22 @@ export function TextField({
   mono?: boolean;
   multiline?: boolean;
   row?: RowLabel;
+  /** Called with the text the field shows while it is being edited, and with null when it shows the saved value. */
+  onDraft?: (draft: string | null) => void;
 }) {
   const draft = useDraft(value, (next) => {
+    onDraft?.(null);
     if (next !== value) onChange(next);
   });
+  const inputProps = onDraft
+    ? {
+        ...draft.props,
+        onChange: (e: { target: { value: string } }) => {
+          draft.props.onChange(e);
+          onDraft(e.target.value);
+        },
+      }
+    : draft.props;
 
   const cls = `${CONTROL} placeholder:text-text-dim ${FOCUS} ${mono ? "font-mono" : ""}`;
   return (
@@ -204,7 +223,7 @@ export function TextField({
       {multiline ? (
         <textarea
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
               e.preventDefault();
@@ -219,7 +238,7 @@ export function TextField({
         <input
           type="text"
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e)) draft.commit();
           }}
@@ -267,6 +286,46 @@ export function SelectField({
   );
 }
 
+/** A schema choice: radio rows, each with its own line, or a dropdown (see `choiceAsRadios`). */
+export function ChoiceField({
+  label,
+  value,
+  onChange,
+  options,
+  row,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  options: SettingsSelectOption[];
+  row?: RowLabel;
+}) {
+  const name = useId();
+  if (!choiceAsRadios(options)) {
+    return <SelectField label={label} value={value} onChange={onChange} options={options} row={row} />;
+  }
+  return (
+    <div {...(row ? rowGroupProps(row) : { "aria-label": label })} role="radiogroup">
+      {options.map((o) => (
+        <label key={o.value} className="flex cursor-pointer items-start gap-3 py-1.5 max-md:py-2.5">
+          <input
+            type="radio"
+            name={name}
+            value={o.value}
+            checked={value === o.value}
+            onChange={() => onChange(o.value)}
+            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-brand-600"
+          />
+          <span className="min-w-0">
+            <span className="block text-[15px] md:text-sm text-text-primary">{o.label}</span>
+            <span className="block text-[13px] md:text-body leading-normal text-text-secondary">{o.description}</span>
+          </span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
 export function NumberField({
   label,
   description,
@@ -286,7 +345,8 @@ export function NumberField({
 }) {
   const draft = useDraft(String(value), (next) => {
     const n = Number(next);
-    if (!isNaN(n) && n !== value) onChange(n);
+    // A cleared box isn't 0: it reverts to the saved value.
+    if (next.trim() !== "" && !isNaN(n) && n !== value) onChange(n);
   });
 
   return (
@@ -300,9 +360,29 @@ export function NumberField({
         }}
         min={min}
         max={max}
-        className={`${CONTROL} ${FOCUS}`}
+        // No spin buttons: on hover they cover the value in a 64px box; arrow keys and unit pickers step it.
+        className={`${CONTROL} ${FOCUS} text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none`}
       />
     </FieldShell>
+  );
+}
+
+/** An on/off preference in the row every Settings setting uses. */
+export function ToggleRow({
+  label,
+  description,
+  checked,
+  onChange,
+}: {
+  label: string;
+  description?: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <PlainRow label={label} summary={description} placement="toggle">
+      {(row) => <ToggleField label={label} checked={checked} onChange={onChange} row={row} />}
+    </PlainRow>
   );
 }
 
@@ -442,20 +522,26 @@ export function ListField({
         />
         <button
           onClick={submit}
-          className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-sm font-medium text-surface-950 cursor-pointer"
+          className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-hover text-sm font-medium text-text-on-brand cursor-pointer"
         >
           {editing === null ? "Add" : "Save"}
         </button>
-        <button onClick={cancel} className="px-2 py-1.5 text-sm text-text-dim hover:text-text-primary cursor-pointer">
+        <button
+          onClick={cancel}
+          className="px-2 py-1.5 text-sm text-text-secondary hover:text-text-primary cursor-pointer"
+        >
           Cancel
         </button>
       </div>
-      {error && <div className="text-xs text-red-400 mt-1">{error}</div>}
+      {error && <div className="text-xs md:text-meta text-red-400 mt-1">{error}</div>}
     </div>
   );
 
   const addButton = !adding && editing === null && (
-    <button onClick={() => setAdding(true)} className="text-xs text-brand-500 hover:text-brand-400 cursor-pointer">
+    <button
+      onClick={() => setAdding(true)}
+      className="text-xs md:text-meta text-brand-500 hover:text-brand-400 cursor-pointer"
+    >
       + Add
     </button>
   );
@@ -471,10 +557,12 @@ export function ListField({
             </label>
             {addButton}
           </div>
-          {description && <div className="text-xs text-text-dim mb-2">{description}</div>}
+          {description && <div className="text-meta text-text-secondary mb-2">{description}</div>}
         </>
       )}
-      {items.length === 0 && !adding && <div className="text-xs text-text-dim italic py-2">No items configured</div>}
+      {items.length === 0 && !adding && (
+        <div className="text-meta text-text-secondary italic py-2">No items configured</div>
+      )}
       <div className="space-y-1 max-h-[320px] overflow-y-auto">
         {items.map((item, i) =>
           editing === i ? (

@@ -1,0 +1,55 @@
+// @vitest-environment jsdom
+import { cleanup } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
+import { setupServer } from "msw/node";
+import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { setTelemetryConsent } from "../../lib/api";
+
+const server = setupServer();
+beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+afterEach(() => {
+  cleanup();
+  server.resetHandlers();
+});
+afterAll(() => server.close());
+
+it("overlapping saves reach the Daemon in the order they were made, so the last choice holds", async () => {
+  let held = { enabled: false, responded: false, do_not_track: false };
+  const sent: boolean[] = [];
+  let answerShare!: () => void;
+  let declineSent!: () => void;
+  const declineArrived = new Promise<void>((r) => (declineSent = r));
+  const shareSent = new Promise<void>((started) => {
+    server.use(
+      http.post("*/api/telemetry/consent", async ({ request }) => {
+        const { enabled } = (await request.json()) as { enabled: boolean };
+        sent.push(enabled);
+        if (!enabled) declineSent();
+        if (enabled) {
+          started();
+          await new Promise<void>((r) => (answerShare = r));
+        }
+        held = { enabled, responded: true, do_not_track: false };
+        return HttpResponse.json(held);
+      }),
+    );
+  });
+  const shown: boolean[] = [];
+  const record = (e: Event) => shown.push((e as CustomEvent<{ enabled: boolean }>).detail.enabled);
+  window.addEventListener("aoe:telemetry-consent", record);
+  try {
+    const share = setTelemetryConsent(true);
+    const decline = setTelemetryConsent(false);
+    await shareSent;
+    // Unserialized, Decline reaches the Daemon while Share is held and Share then commits after it.
+    await Promise.race([declineArrived, new Promise((r) => setTimeout(r, 200))]);
+    expect(sent).toEqual([true]);
+    answerShare();
+    await Promise.all([share, decline]);
+    expect(sent).toEqual([true, false]);
+    expect(held.enabled).toBe(false);
+    expect(shown).toEqual([true, false]);
+  } finally {
+    window.removeEventListener("aoe:telemetry-consent", record);
+  }
+});

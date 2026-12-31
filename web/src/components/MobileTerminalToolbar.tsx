@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import type { Ref, RefObject } from "react";
 import { useHoldRepeat } from "../hooks/useHoldRepeat";
 import { readClipboardText } from "../lib/clipboard";
+import { reportInfo } from "../lib/toastBus";
 import { invalidateRetainedImeContext } from "../lib/mobileKeyboardProxy";
 import { MAX_TOOLBAR_KEYS, toolbarKeySpec, type ToolbarKeyId, type ToolbarKeySpec } from "../lib/terminalToolbarKeys";
 import { StrokeIcon } from "./icons";
@@ -22,6 +23,8 @@ interface Props {
   captureWriteAdmission: () => () => boolean;
   /** Opens the compose sheet, also the fallback when the clipboard cannot be read. */
   onCompose: () => void;
+  /** This terminal has a Compose draft: the Compose key carries a dot and says so. */
+  hasDraft?: boolean;
   /** At a password prompt the Compose key is disabled: the sheet would show and learn the secret. */
   secretPrompt?: boolean;
   keyboardOpen: boolean;
@@ -32,6 +35,9 @@ interface Props {
   onCtrlClear: () => void;
   /** The live view's hidden input element, which owns keyboard focus. */
   inputElRef: RefObject<HTMLTextAreaElement | null>;
+  /** Asked inside Enter's tap while the keyboard is closed: whether Enter picks a choice that wants typed text, so
+   *  focus moves in the same tap, the only time iOS opens the keyboard. */
+  enterOpensKeyboard?: () => boolean;
   /** The row's element, for a parent that measures it. */
   rowRef?: Ref<HTMLDivElement>;
   /** Before the socket opens: the row holds its height, and no key acts. */
@@ -79,7 +85,7 @@ function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
         </StrokeIcon>
       );
     default:
-      return <span className="font-mono text-[12px] font-medium tracking-tight">{spec.label}</span>;
+      return <span className="font-mono text-[12px] md:text-meta font-medium tracking-tight">{spec.label}</span>;
   }
 }
 
@@ -107,6 +113,7 @@ export function MobileTerminalToolbar({
   sendPaste,
   captureWriteAdmission,
   onCompose,
+  hasDraft = false,
   secretPrompt = false,
   keyboardOpen,
   compact,
@@ -114,6 +121,7 @@ export function MobileTerminalToolbar({
   onCtrlToggle,
   onCtrlClear,
   inputElRef,
+  enterOpensKeyboard,
   rowRef,
   disabled = false,
 }: Props) {
@@ -132,9 +140,10 @@ export function MobileTerminalToolbar({
     (data: string) => {
       haptic();
       invalidateRetainedImeContext(inputElRef.current);
-      sendData(data);
+      const sent = sendData(data);
       onCtrlClear();
       refocusTerminal();
+      return sent;
     },
     [sendData, inputElRef, onCtrlClear, refocusTerminal, haptic],
   );
@@ -152,7 +161,10 @@ export function MobileTerminalToolbar({
       return;
     }
     const text = await readClipboardText();
-    if (!canWrite()) return;
+    if (!canWrite()) {
+      reportInfo("Paste cancelled. Try again or use Compose.");
+      return;
+    }
     if (!text) {
       // The compose sheet's native long-press paste still works.
       onCompose();
@@ -202,18 +214,41 @@ export function MobileTerminalToolbar({
           <button
             key={spec.id}
             type="button"
-            aria-label={spec.name}
+            aria-label={hasDraft ? "Compose, draft saved. Tap to continue" : spec.name}
             disabled={disabled || secretPrompt}
-            className={`${COMPOSE_KEY_CLASS} disabled:opacity-40`}
+            className={`${COMPOSE_KEY_CLASS} relative disabled:opacity-40`}
             onClick={() => {
               haptic();
               onCompose();
             }}
           >
             <StrokeIcon size={18} strokeWidth="1.75" hidden>
-              <path d="M12 20h9" />
-              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+              <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+              <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
             </StrokeIcon>
+            {hasDraft && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-[calc(50%-14px)] size-[7px] rounded-full bg-text-secondary"
+              />
+            )}
+          </button>
+        );
+      case "enter":
+        return (
+          <button
+            key={spec.id}
+            type="button"
+            aria-label={spec.name}
+            className={KEY_CLASS}
+            disabled={disabled}
+            onClick={() => {
+              const openKeyboard = !keyboardOpen && (enterOpensKeyboard?.() ?? false);
+              // Focus only once the Enter went out: a refused write leaves the keyboard closed.
+              if (send(spec.data!) && openKeyboard) inputElRef.current?.focus();
+            }}
+          >
+            <KeyFace spec={spec} />
           </button>
         );
       case "ctrl-c":

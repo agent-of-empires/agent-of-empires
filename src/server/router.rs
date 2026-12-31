@@ -10,7 +10,7 @@ use super::access::{access_policy, cityhall_gate, security_headers};
 use super::assets::{serve_asset, serve_index, serve_public_file};
 use super::state::AppState;
 use crate::server::{
-    acp_ws, api, auth, live_ws, login, passkeys, push, runtime_ws, session_status_ws,
+    acp_ws, api, auth, device_code, live_ws, login, passkeys, push, runtime_ws, session_status_ws,
 };
 
 pub(super) fn build_router(state: Arc<AppState>) -> Router {
@@ -38,10 +38,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::create_session)
                 .layer(read_only.clone()),
         )
+        .route("/api/sessions/summary", get(api::get_sessions_summary))
         .route(
             "/api/sessions/creation-trust",
             post(api::review_creation_trust).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/creation", get(api::creation_outcome))
         .route(
             "/api/sessions/{id}/creation/cancel",
             post(api::cancel_creation).layer(read_only.clone()),
@@ -88,6 +90,31 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/mcp/servers/{name}/drop",
             post(api::drop_mcp_server).layer(read_only.clone()),
         )
+        .route("/api/mcp/toggles", get(api::get_mcp_toggles))
+        .route(
+            "/api/mcp/toggles/{layer}",
+            put(api::put_mcp_toggle).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth", get(api::list_mcp_logins))
+        .route(
+            "/api/mcp/auth/start",
+            post(api::start_mcp_login).layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/complete",
+            post(api::complete_mcp_login).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth/callback", get(api::mcp_login_callback))
+        .route(
+            "/api/mcp/auth/attempts/{attempt_id}",
+            get(api::mcp_login_attempt)
+                .delete(api::cancel_mcp_login_attempt)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/{id}",
+            delete(api::delete_mcp_login).layer(read_only.clone()),
+        )
         // Unified skills management surface (#3050).
         .route("/api/skills", get(api::list_skills).post(api::create_skill))
         // Static, so it wins over `/api/skills/{directory}` and a managed skill
@@ -103,6 +130,43 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             put(api::edit_skill).delete(api::delete_skill),
         )
         .route(
+            "/api/sessions/restart-all",
+            post(api::restart_all_sessions).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/orphan-cleanup/plan",
+            post(super::orphan_session_cleanup::plan_orphan_sessions),
+        )
+        .route("/api/sessions/import/plan", post(api::plan_session_import))
+        .route(
+            "/api/sessions/import/apply",
+            post(api::apply_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/import/launch",
+            post(api::launch_session_import).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/plan",
+            post(api::plan_worktree_cleanup),
+        )
+        .route(
+            "/api/sessions/worktree-cleanup/apply",
+            post(api::apply_worktree_cleanup).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/resume-target",
+            patch(api::set_resume_target).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/orphan-cleanup/apply",
+            post(super::orphan_session_cleanup::apply_orphan_session_plan).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/archive-unused",
+            post(api::archive_unused_sessions).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/empty-trash",
             post(api::empty_trash).layer(read_only.clone()),
         )
@@ -115,6 +179,23 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/group",
             patch(api::update_session_group).layer(read_only.clone()),
+        )
+        .route("/api/sessions/{id}/surfaces", get(api::session_surfaces))
+        .route(
+            "/api/sessions/{id}/mcp-access",
+            patch(api::update_session_mcp_access).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/access-request",
+            post(api::resolve_access_request).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/plugin-prompts/{prompt_id}",
+            post(api::resolve_plugin_prompt).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-links/{peer}",
+            delete(api::remove_session_link).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/diff/files",
@@ -133,6 +214,17 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route("/api/sessions/{id}/file/raw", get(api::session_file_raw))
+        .route(
+            "/api/sessions/{id}/files",
+            get(api::list_session_dir)
+                .post(api::create_session_entry)
+                .delete(api::delete_session_entry)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/files/move",
+            post(api::move_session_entry).layer(read_only.clone()),
+        )
         // Read-only runtime read: one Hello, one Snapshot, one clean close.
         .route("/api/runtime/read/ws", get(runtime_ws::runtime_ws))
         .route(
@@ -144,6 +236,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::serve_session_artifact),
         )
         .route("/api/sessions/{id}/ensure", post(api::ensure_session))
+        .route(
+            "/api/sessions/terminal-attach",
+            get(api::terminal_attach_target),
+        )
         .route(
             "/api/sessions/{id}/send",
             post(api::send_message).layer(read_only.clone()),
@@ -183,6 +279,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::update_session_ignored).layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/hidden",
+            patch(api::update_session_hidden).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/reclaim-ownership",
             post(api::reclaim_session_ownership).layer(read_only.clone()),
         )
@@ -193,10 +293,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/access",
             patch(api::touch_session_access).layer(read_only.clone()),
-        )
-        .route(
-            "/api/sessions/{id}/input-recency",
-            patch(api::touch_session_input_recency).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/snooze",
@@ -218,6 +314,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/stop",
             post(api::stop_session).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/stop-terminal",
+            post(api::stop_terminal_session).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/smart-rename",
@@ -298,10 +398,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/git/worktrees", get(api::list_worktrees))
         .route("/api/git/is-repo", get(api::is_git_repo))
         .route(
-            "/api/git/clone",
-            post(api::clone_repo).layer(read_only.clone()),
-        )
-        .route(
             "/api/groups",
             get(api::list_groups)
                 .post(api::create_group)
@@ -312,6 +408,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/groups/collapse",
             patch(api::collapse_group).layer(read_only.clone()),
+        )
+        .route(
+            "/api/groups/hide",
+            patch(api::hide_group).layer(read_only.clone()),
         )
         .route("/api/reorder", post(api::reorder).layer(read_only.clone()))
         .route(
@@ -349,11 +449,20 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .patch(api::update_settings)
                 .layer(read_only.clone()),
         )
+        .route(
+            "/api/settings/serve",
+            patch(api::update_serve_settings).layer(read_only.clone()),
+        )
         .route("/api/settings/schema", get(api::get_settings_schema))
         .route("/api/settings/resolved", get(api::get_settings_resolved))
         // The CityHall config bundle an admin hands to CityHall.
         .route("/api/cityhall/bundle", get(api::get_cityhall_bundle))
         .route("/api/cityhall/apply", post(api::apply_cityhall_bundle))
+        .route(
+            "/api/daemon/replaced-binary",
+            post(api::report_replaced_binary),
+        )
+        .route("/api/daemon/restart", post(api::restart_daemon))
         .route("/api/tips", get(api::get_tips))
         .route(
             "/api/tips/show",
@@ -374,6 +483,19 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/plugins/{id}/pages/{page_id}/ticket",
             post(api::mint_plugin_page_ticket),
+        )
+        .route(
+            "/api/plugins/{id}/pages/{page_id}/search",
+            get(api::search_plugin_page),
+        )
+        .route(
+            "/api/plugins/{id}/pages/{page_id}/terminal",
+            post(api::open_plugin_page_terminal).layer(read_only.clone()),
+        )
+        // Without sign-in, see `access::CREDENTIAL_FREE_ROUTES`.
+        .route(
+            "/api/plugins/{id}/files/{key}/{*path}",
+            get(api::serve_plugin_page_file),
         )
         .route("/api/suggestions", get(api::get_suggestions))
         .route(
@@ -449,6 +571,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/plugins/discover", get(api::plugin_discover))
         .route("/api/plugins/details", get(api::plugin_details))
         .route(
+            "/api/plugins/agent-extensions/offer",
+            get(api::agent_extension_offer),
+        )
+        .route(
+            "/api/plugins/agent-extensions/decision",
+            post(api::decide_agent_extension).layer(read_only.clone()),
+        )
+        .route(
             "/api/plugins/{id}/enabled",
             post(api::set_plugin_enabled).layer(read_only.clone()),
         )
@@ -500,16 +630,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::dismiss_plugin_update).layer(read_only.clone()),
         )
         .route(
-            "/api/app-state/web-tour-seen",
-            post(api::mark_web_tour_seen),
-        )
-        .route(
             "/api/setup",
             get(api::get_setup)
                 .patch(api::patch_setup)
                 .layer(read_only.clone()),
         )
-        .route("/api/setup/runtimes", get(api::get_setup_runtimes))
+        .route("/api/hooks/approve", post(api::approve_agent_hooks))
         .route(
             "/api/app-state/dismiss-update",
             post(api::dismiss_update).layer(read_only.clone()),
@@ -571,11 +697,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/push/subscribe",
             post(push::subscribe).layer(read_only.clone()),
         )
-        .route(
-            "/api/push/unsubscribe",
-            post(push::unsubscribe).layer(read_only.clone()),
-        )
+        .route("/api/push/unsubscribe", post(push::unsubscribe))
         .route("/api/push/test", post(push::test).layer(read_only.clone()))
+        .route(
+            "/api/push/action",
+            post(push::action).layer(read_only.clone()),
+        )
         // Login (second-factor auth)
         .route("/api/login", post(login::login_handler))
         .route("/api/login/elevate", post(login::elevate_handler))
@@ -609,6 +736,25 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/passkeys/{id}", delete(passkeys::delete_handler))
         // Devices.
         .route("/api/devices", get(login::devices_handler))
+        // One-time codes for a new device; making and allowing one are elevation-gated.
+        .route(
+            "/api/login/device-codes",
+            post(device_code::create_handler).layer(read_only.clone()),
+        )
+        .route(
+            "/api/login/device-codes/{id}",
+            get(device_code::status_handler).delete(device_code::close_handler),
+        )
+        .route(
+            "/api/login/device-codes/{id}/allow",
+            post(device_code::allow_handler).layer(read_only.clone()),
+        )
+        // Without sign-in, see `access::CREDENTIAL_FREE_ROUTES`.
+        .route("/api/login/device/claim", post(device_code::claim_handler))
+        .route(
+            "/api/login/device/collect",
+            post(device_code::collect_handler),
+        )
         // About (version, auth status, read-only state)
         .route("/api/about", get(api::get_about))
         // Update status (latest release, available flag)
@@ -620,6 +766,62 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route("/api/client-log", post(api::post_client_log))
+        .route(
+            "/api/speech",
+            get(api::get_speech)
+                .put(api::put_speech)
+                .delete(api::delete_speech)
+                .layer(read_only.clone()),
+        )
+        .route("/api/speech/models", get(api::get_speech_models))
+        .route(
+            "/api/speech/words",
+            get(api::get_speech_words)
+                .put(api::put_speech_word)
+                .delete(api::delete_speech_word)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/speech/suggestions",
+            get(api::get_speech_suggestions)
+                .post(api::post_speech_suggestions)
+                .patch(api::patch_speech_suggestions)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/speech/transcriptions",
+            post(api::transcribe_speech)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    super::speech::MAX_WAV_BYTES,
+                ))
+                .layer(read_only.clone()),
+        )
+        // Voice configuration and session lifecycle.
+        .route(
+            "/api/voice",
+            get(api::get_voice)
+                .put(api::put_voice)
+                .delete(api::delete_voice)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions",
+            get(api::get_voice_session)
+                .post(api::post_voice_session)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/sdp",
+            post(api::post_voice_sdp).layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/end",
+            post(api::post_voice_end).layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/ws",
+            get(api::voice_call_ws).layer(read_only.clone()),
+        )
         // Telemetry consent (browser manages opt-in via the daemon; it never
         // posts to the telemetry backend directly).
         .route("/api/telemetry/status", get(api::get_telemetry_status))
@@ -639,6 +841,18 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/telemetry/structured-interaction",
             post(api::post_telemetry_structured_interaction).layer(read_only.clone()),
+        )
+        // Under `/api/`, so its socket gets the 401 of a machine endpoint too.
+        .route(
+            "/api/home-terminal",
+            get(api::list_home_terminals)
+                .post(api::open_home_terminal)
+                .delete(api::close_home_terminal)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/home-terminal/live-ws",
+            get(live_ws::live_home_terminal_ws),
         )
         // Terminal WebSockets (capture-streaming live view; the agent pane and
         // the paired host/container shells). The xterm PTY relay was removed.
@@ -660,7 +874,9 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/sessions/{id}/acp/restart",
-            post(api::restart_acp).layer(read_only.clone()),
+            post(api::restart_acp)
+                .layer(axum::middleware::from_fn(acp_restart_json))
+                .layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/acp/install-agent",
@@ -671,6 +887,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::agent_install_info),
         )
         .route("/api/sessions/{id}/acp", delete(api::shutdown_acp))
+        .route(
+            "/api/sessions/{id}/acp/stop-worker",
+            post(api::stop_acp_worker).layer(read_only.clone()),
+        )
         .route(
             "/api/sessions/{id}/acp/switch-agent",
             post(api::switch_acp_agent).layer(read_only.clone()),
@@ -743,10 +963,16 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::acp_terminal_check),
         )
         .route(
+            "/api/sessions/{id}/acp/scheduled-prompts",
+            post(api::scheduled_prompts_update)
+                .layer(read_only.clone())
+                .get(api::scheduled_prompts_list),
+        )
+        .route(
             "/api/sessions/{id}/queue",
             post(api::queue_enqueue)
                 .get(api::queue_list)
-                .delete(api::queue_clear)
+                .patch(api::queue_clear)
                 .layer(read_only.clone()),
         )
         .route(
@@ -754,6 +980,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::queue_edit)
                 .delete(api::queue_remove)
                 .layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            post(api::queue_keep).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/acp/approvals/{nonce}",
@@ -764,6 +994,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::resolve_elicitation).layer(read_only.clone()),
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
+        .route("/api/acp/prune/plan", post(api::plan_acp_prune))
+        .route(
+            "/api/acp/prune/apply",
+            post(api::apply_acp_prune).layer(read_only.clone()),
+        )
+        .route("/api/acp/launches", get(api::list_acp_launches))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
         .route(
             "/api/acp/quickstart",
@@ -784,6 +1020,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         app.route_service(
             "/mcp/plugins/{plugin}/{server}",
             super::mcp_plugins::service(state.clone()),
+        )
+    } else {
+        app
+    };
+    let app = if state.mcp_oauth_proxy_secret.is_some() {
+        app.route_service(
+            "/mcp/oauth/{key_id}",
+            super::mcp_oauth_proxy::service(state.clone()),
         )
     } else {
         app
@@ -830,6 +1074,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
     .layer(axum::middleware::from_fn(http_request_span))
     .layer(compression_layer())
     .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+    // Outermost, so a refusal from any layer above still drains its body.
+    .layer(axum::middleware::from_fn_with_state(
+        state.shutdown.clone(),
+        super::body_drain::drain_unread_body,
+    ))
     .with_state(state)
 }
 
@@ -907,6 +1156,23 @@ pub(super) fn is_log_safe_request_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(super) async fn acp_restart_json(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{header::CONTENT_TYPE, HeaderValue};
+    if request
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value == crate::acp::protocol::ACP_RESTART_CONTENT_TYPE)
+    {
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    next.run(request).await
 }
 
 /// The request's `X-Request-Id`, generated or echoed, for handlers that report it.

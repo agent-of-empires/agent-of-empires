@@ -1,9 +1,9 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type Ref } from "react";
 import { ChevronDown, PanelRight, SquareTerminal } from "lucide-react";
 
+import { CornerCount } from "./CornerCount";
 import type { PaneDisplay } from "./Dock";
 import { PaneIcon } from "./PaneIcon";
-import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { DropdownMenu, MenuItem } from "./ContextMenu";
 import { useOutsideDismiss } from "./useOutsideDismiss";
 import { formatShortcut, IS_MAC, SHORTCUTS_BY_ID, type ShortcutId } from "../lib/shortcuts";
@@ -58,22 +58,13 @@ export function PanelControl({
         onClick={onToggle}
         aria-pressed={open}
         data-testid="right-dock-toggle"
-        {...tourAnchor(TOUR_ANCHORS.diffToggle)}
         className={`${half} w-7 rounded-l-md ${tone}`}
         title={titled(`${open ? "Hide" : "Show"} review panel`, "rightPanel")}
         aria-label={`Toggle review panel${shown > 0 ? `, ${shown} changed` : ""}`}
       >
         <span className="relative">
           <PanelRight className="size-4" strokeWidth={1.5} aria-hidden />
-          {shown > 0 && (
-            <span
-              aria-hidden="true"
-              data-testid="right-dock-badge"
-              className="absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
-            >
-              {shown > 99 ? "99+" : shown}
-            </span>
-          )}
+          <CornerCount count={shown} testId="right-dock-badge" />
         </span>
       </button>
       <button
@@ -122,10 +113,17 @@ export function PanelControl({
   );
 }
 
-/** Shows or hides the active Session's paired terminal. */
-export function TerminalToggle({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+export interface TerminalToggleProps {
+  open: boolean;
+  onToggle: () => void;
+  buttonRef?: Ref<HTMLButtonElement>;
+}
+
+/** Shows or hides the active Session's paired terminal, or the home terminal's panel on a page without one. */
+export function TerminalToggle({ open, onToggle, buttonRef }: TerminalToggleProps) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onToggle}
       aria-pressed={open}

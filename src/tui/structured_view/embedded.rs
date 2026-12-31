@@ -5,12 +5,11 @@
 //! stays visible, the way live-send drives a terminal agent.
 //!
 //! [`EmbeddedView::next_event`] is the cancel-safe await the App's `select!`
-//! races: it only awaits channel receives, so dropping the future loses nothing.
+//! races: dropping the future loses nothing.
 //! [`EmbeddedView::apply_event`] runs in the winning arm's body and may do HTTP
-//! work (replay rehydration, queue drains, reconnect). Terminal input routes
-//! through [`EmbeddedView::handle_event`], sharing the parent module's intent
-//! dispatcher so keybindings cannot drift.
-//!   cannot drift from the full-screen view.
+//! work (replay rehydration, queue drains). Terminal input routes through
+//! [`EmbeddedView::handle_event`], sharing the parent module's intent dispatcher
+//! so keybindings cannot drift from the full-screen view.
 
 use anyhow::Result;
 use crossterm::event::Event as CrosstermEvent;
@@ -20,20 +19,17 @@ use tokio::time::Instant;
 
 use super::state::{StructuredViewState, ToastKind};
 use super::{
-    apply_ws_burst, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
-    PluginPoll, ViewSetup,
+    apply_reconnect, apply_ws_burst, drain_plugin_toast, handle_terminal_event, next_socket_event,
+    render, set_toast, setup_view, PluginPoll, PromptDraft, SocketEvent, ViewSetup,
 };
-use crate::acp::client::WsMessage;
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::WsError;
 use crate::tui::styles::Theme;
 
 /// One event surfaced by [`EmbeddedView::next_event`], applied by
 /// [`EmbeddedView::apply_event`]. The two-phase shape exists for
 /// cancellation safety; see the module docs.
 pub enum EmbeddedEvent {
-    /// A WebSocket message, or `None` when the ws channel closed.
-    Ws(Option<Result<WsMessage, WsError>>),
+    Socket(SocketEvent),
     Plugin(PluginPoll),
     SessionInfo(super::ViewSideInfo),
 }
@@ -44,6 +40,7 @@ struct RetainedTextCache {
     width: u16,
     theme: Theme,
     roots: Option<crate::acp::session_paths::SessionPathRoots>,
+    message_day: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     text: ratatui::text::Text<'static>,
 }
 
@@ -58,8 +55,9 @@ pub struct RetainedView {
     unfinished_outputs: Vec<crate::acp::transcript::UnfinishedToolOutput>,
     text_cache: Option<RetainedTextCache>,
     load: Option<tokio::task::JoinHandle<()>>,
+    /// A changed transcript, with the daemon's message time setting when it was read.
     result: tokio::sync::oneshot::Receiver<
-        Result<Option<crate::acp::client::http::RetainedReplay>, String>,
+        Result<Option<(crate::acp::client::http::RetainedReplay, Option<bool>)>, String>,
     >,
     known_highest: Option<u64>,
     known_identity: Option<String>,
@@ -67,6 +65,9 @@ pub struct RetainedView {
     known_incomplete: bool,
     next_read: Instant,
     message: String,
+    /// The daemon's message time setting, read once with the first transcript, so a
+    /// reconnect never moves times under a reader.
+    show_message_times: Option<bool>,
 }
 
 impl RetainedView {
@@ -114,6 +115,7 @@ impl RetainedView {
             known_incomplete: false,
             next_read: now,
             message: "Daemon unavailable; retained transcript could not be read.".into(),
+            show_message_times: None,
         };
         let Some(endpoint) = endpoint else {
             return view;
@@ -162,6 +164,7 @@ impl RetainedView {
         let http = state.http.clone();
         let id = self.session_id.clone();
         let known_identity = self.known_identity.clone();
+        let read_times = self.show_message_times.is_none();
         let (tx, result) = tokio::sync::oneshot::channel();
         self.result = result;
         self.load = Some(tokio::spawn(async move {
@@ -177,7 +180,17 @@ impl RetainedView {
                         return Ok(None);
                     }
                 }
-                http.replay_retained_paged(&id, 1000).await.map(Some)
+                let times = async {
+                    if !read_times {
+                        return None;
+                    }
+                    Some(http.show_message_times().await.unwrap_or_else(|e| {
+                        tracing::warn!(target: "acp.tui", "message time setting fetch failed; times stay hidden: {e}");
+                        false
+                    }))
+                };
+                let (replay, show_times) = tokio::join!(http.replay_retained_paged(&id, 1000), times);
+                Ok(Some((replay?, show_times)))
             }
             .await
             .map_err(|error: crate::acp::client::HttpError| error.to_string());
@@ -209,7 +222,10 @@ impl RetainedView {
         let now = Instant::now();
         self.next_read = now + RETAINED_REFRESH_INTERVAL;
         match result {
-            Ok(Some(replay)) => {
+            Ok(Some((replay, show_times))) => {
+                if show_times.is_some() {
+                    self.show_message_times = show_times;
+                }
                 let changed = self.known_identity.as_deref()
                     != Some(replay.history_identity.as_str())
                     || self.known_highest != Some(replay.highest_seq)
@@ -238,6 +254,7 @@ impl RetainedView {
                     );
                 }
                 if let Some(state) = self.state.as_mut() {
+                    state.set_message_times(self.show_message_times == Some(true));
                     state.transcript.set_rows(snapshot.rows);
                 }
                 self.unfinished_outputs = snapshot.unfinished_outputs;
@@ -261,8 +278,12 @@ impl RetainedView {
             .state
             .as_ref()
             .and_then(|state| state.path_roots.as_ref());
+        let message_day = self.state.as_ref().and_then(render::message_day);
         if self.text_cache.as_ref().is_some_and(|cache| {
-            cache.width == width && &cache.theme == theme && cache.roots.as_ref() == roots
+            cache.width == width
+                && &cache.theme == theme
+                && cache.roots.as_ref() == roots
+                && cache.message_day == message_day
         }) {
             return false;
         }
@@ -284,6 +305,7 @@ impl RetainedView {
             width,
             theme: theme.clone(),
             roots: roots.cloned(),
+            message_day,
             text,
         });
         true
@@ -445,13 +467,16 @@ impl EmbeddedView {
         );
         let http =
             crate::acp::client::HttpClient::new(endpoint.clone()).expect("fake endpoint client");
-        let mut state = crate::tui::structured_view::StructuredViewState::new(
+        Self::over(StructuredViewState::new(
             session_id.into(),
             endpoint,
             http,
             None,
-        );
-        state.prompt_intent_available_for_test = true;
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn over(state: StructuredViewState) -> Self {
         Self {
             state,
             toast_deadline: None,
@@ -459,6 +484,11 @@ impl EmbeddedView {
             session_info_rx: tokio::sync::mpsc::channel(1).1,
             active: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &StructuredViewState {
+        &self.state
     }
 
     /// Toast the view is showing, for the paste handoff's submit assertion.
@@ -508,34 +538,35 @@ impl EmbeddedView {
         self.state.composer.lines().join("\n")
     }
 
-    /// Take the prompt a refused send restored to the composer, so the replay
-    /// submits it on its own Enter instead of appending the next segment to it.
-    /// Empty once the composer holds anything else: that is the reader's own
-    /// draft, not the refused segment.
-    pub(crate) fn take_restored_prompt(&mut self) -> String {
-        let restored = self.state.restored_prompt.take();
+    /// Take back an unchanged draft from an earlier submit.
+    pub(in crate::tui) fn take_restored_prompt(&mut self) -> Option<PromptDraft> {
         self.state.submit_rejected = false;
-        match restored {
-            Some(text) if text == self.state.composer.lines().join("\n") => {
-                self.state.take_composer_text()
-            }
-            _ => String::new(),
+        let restored = self
+            .state
+            .restored_prompt
+            .take()
+            .filter(|prompt| prompt.text == self.state.composer.lines().join("\n"))?;
+        self.state.take_composer_raw();
+        Some(restored)
+    }
+
+    /// Park the draft with its submission ID while the preview is away.
+    pub(in crate::tui) fn take_held_draft(&mut self) -> PromptDraft {
+        let text = self.state.take_composer_raw();
+        let id = self.state.take_retry_id(&text);
+        PromptDraft { text, id }
+    }
+
+    pub(in crate::tui) async fn paste_draft(&mut self, draft: PromptDraft) {
+        self.paste_text_with_file_load(&draft.text).await;
+        if draft.id.is_some() && draft.text == self.state.composer.lines().join("\n") {
+            self.state.restored_prompt = Some(draft);
         }
     }
 
-    /// Drain the composer into the caller's buffer, whitespace intact. The
-    /// replay parks text the composer already holds, so it lands on an empty
-    /// composer and a blocked send takes only the segment it pasted.
-    pub(crate) fn take_held_text(&mut self) -> String {
-        self.state.take_composer_raw()
-    }
-
-    /// Submit one frozen replay segment as its own prompt. A paste can open the
-    /// `/` or `@` completion pickers, whose Enter accepts the completion instead
-    /// of sending, so the segment goes through the composer's submit path
-    /// directly and the picker never sees the key.
-    pub(crate) async fn submit_replayed_segment(&mut self, segment: &str) {
-        self.paste_text_with_file_load(segment).await;
+    /// Submit a frozen Enter directly so a completion picker cannot claim it.
+    pub(in crate::tui) async fn submit_replayed_segment(&mut self, segment: PromptDraft) {
+        self.paste_draft(segment).await;
         let text = self.state.take_composer_text();
         // The submit lock holds the segment as a draft, matching a live Enter.
         if self.state.in_flight {
@@ -545,13 +576,14 @@ impl EmbeddedView {
         super::send_prompt_now(&mut self.state, &mut self.toast_deadline, &text).await;
     }
 
-    /// Take back whatever the view left in its composer after an Enter it did not
-    /// submit, whether the daemon refused it or the submit lock held it, so the
-    /// caller's buffer is the segment's only owner.
-    pub(crate) fn take_unsubmitted_text(&mut self) {
-        self.state.take_composer_text();
+    pub(in crate::tui) fn take_unsubmitted_draft(&mut self) -> PromptDraft {
         self.state.submit_rejected = false;
-        self.state.restored_prompt = None;
+        self.take_held_draft()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retry_prompt_id_for_test(&self) -> Option<&str> {
+        self.state.restored_prompt.as_ref()?.id.as_deref()
     }
 
     /// Accept the next `count` submits without a daemon, holding the submit lock
@@ -583,6 +615,7 @@ impl EmbeddedView {
     /// shows. A pending approval re-grabs focus on the next reconcile.
     pub fn activate(&mut self) {
         self.active = true;
+        self.state.set_opened(true);
         if matches!(self.state.focus, super::input::Focus::Transcript) {
             self.state.focus = super::input::Focus::Composer;
         }
@@ -595,34 +628,27 @@ impl EmbeddedView {
     /// leaving it up would paint an unclosable panel over the home preview.
     pub fn deactivate(&mut self) {
         self.active = false;
+        self.state.set_opened(false);
         self.state.close_plugin_pane();
     }
 
-    /// Await the next daemon-side event. Cancel-safe: only channel receives are
-    /// awaited. With no live WebSocket that arm pends forever and only the side
-    /// channels wake us, mirroring the full-screen loop.
+    /// Await the next daemon-side event. Cancel-safe.
     pub async fn next_event(&mut self) -> EmbeddedEvent {
-        let ws = self.state.ws.as_mut();
         tokio::select! {
-            msg = async {
-                match ws {
-                    Some(handle) => handle.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => EmbeddedEvent::Ws(msg),
+            event = next_socket_event(&mut self.state) => EmbeddedEvent::Socket(event),
             Some(poll) = self.plugin_rx.recv() => EmbeddedEvent::Plugin(poll),
             Some(side) = self.session_info_rx.recv() => EmbeddedEvent::SessionInfo(side),
         }
     }
 
     /// Apply an event from [`Self::next_event`]. May perform HTTP work
-    /// (replay, drain, reconnect); do not race this against other futures.
+    /// (replay, queue refresh); do not race this against other futures.
     pub async fn apply_event(&mut self, event: EmbeddedEvent) {
         match event {
-            EmbeddedEvent::Ws(Some(msg)) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(Some(msg))) => {
                 apply_ws_burst(&mut self.state, &mut self.toast_deadline, msg).await;
             }
-            EmbeddedEvent::Ws(None) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(None)) => {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
                 self.state.disconnect_management();
@@ -632,6 +658,12 @@ impl EmbeddedView {
                     "ws closed".into(),
                     ToastKind::Error,
                 );
+            }
+            EmbeddedEvent::Socket(SocketEvent::Reconnected(result)) => {
+                apply_reconnect(&mut self.state, &mut self.toast_deadline, result);
+            }
+            EmbeddedEvent::Socket(SocketEvent::Queue(entries)) => {
+                self.state.set_queue_snapshot(entries);
             }
             EmbeddedEvent::Plugin(poll) => {
                 if let Some(commands) = poll.commands {
@@ -706,6 +738,9 @@ impl EmbeddedView {
     /// index when the paste leaves an open `@`-mention, so a paste forwarded from
     /// the home view lands in the same state a direct one would.
     pub async fn paste_text_with_file_load(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.state.restored_prompt = None;
+        }
         super::paste_into_composer(&mut self.state, text);
         super::ensure_files_loaded(&mut self.state, &mut self.toast_deadline).await;
     }
@@ -776,6 +811,7 @@ mod retained_tests {
                         started_at: at,
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: vec![DiffPreview {
                             path: original.join("src/test.rs").to_string_lossy().into_owned(),
                             old_text: Some("before".into()),
@@ -799,6 +835,7 @@ mod retained_tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 },
                 &crate::acp::event_sender::EventMetadata::history(),
             )
@@ -975,6 +1012,7 @@ mod retained_tests {
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: vec![DiffPreview {
                         path: "/repo/src/test.rs".into(),
                         old_text: Some("before".into()),
@@ -994,6 +1032,7 @@ mod retained_tests {
                 output: Vec::new(),
                 completed_at: at,
                 async_subagent: false,
+                output_redacted: false,
             },
             &crate::acp::event_sender::EventMetadata::history(),
         );
@@ -1110,6 +1149,7 @@ mod retained_tests {
                             started_at: at,
                             parent_tool_call_id: None,
                             memory_recall: None,
+                            tool_presentation: None,
                             diffs: if kind == "edit" {
                                 vec![crate::acp::state::DiffPreview {
                                     path: "/tmp/retained.txt".into(),
@@ -1155,6 +1195,7 @@ mod retained_tests {
                         output: blocks,
                         completed_at: at,
                         async_subagent: false,
+                        output_redacted: false,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
                 );
@@ -1296,6 +1337,7 @@ mod retained_tests {
                         output: blocks.clone(),
                         completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
+                        output_redacted: false,
                     },
                     &crate::acp::event_sender::EventMetadata::history(),
                 );
@@ -1362,17 +1404,20 @@ mod retained_tests {
                 view.result = rx;
                 view.load = Some(tokio::spawn(async {}));
                 let highest_seq = model.last_seq();
-                tx.send(Ok(Some(crate::acp::client::http::RetainedReplay {
-                    transcript: model.into_retained(),
-                    highest_seq,
-                    coverage: if highest_seq == 0 {
-                        Vec::new()
-                    } else {
-                        vec![(1, highest_seq)]
+                tx.send(Ok(Some((
+                    crate::acp::client::http::RetainedReplay {
+                        transcript: model.into_retained(),
+                        highest_seq,
+                        coverage: if highest_seq == 0 {
+                            Vec::new()
+                        } else {
+                            vec![(1, highest_seq)]
+                        },
+                        incomplete,
+                        history_identity: "fixture".into(),
                     },
-                    incomplete,
-                    history_identity: "fixture".into(),
-                })))
+                    Some(false),
+                ))))
                 .unwrap();
                 assert!(view.tick());
                 for width in [32, 100] {
@@ -1429,6 +1474,7 @@ mod retained_tests {
                                 started_at: crate::time::Timestamp::now(),
                                 parent_tool_call_id: None,
                                 memory_recall: None,
+                                tool_presentation: None,
                                 diffs: Vec::new(),
                             },
                         },
@@ -1524,6 +1570,7 @@ mod retained_tests {
                             started_at: crate::time::Timestamp::now(),
                             parent_tool_call_id: None,
                             memory_recall: None,
+                            tool_presentation: None,
                             diffs: Vec::new(),
                         },
                     },
@@ -1599,6 +1646,7 @@ mod retained_tests {
                     if summary_races { 3 } else { 4 },
                     &Event::Stopped {
                         reason: "teardown complete".into(),
+                        initiator: None,
                     },
                     crate::time::Timestamp::now().as_millis(),
                 )
@@ -1849,6 +1897,7 @@ mod retained_tests {
                         1,
                         &Event::Stopped {
                             reason: "done".into(),
+                            initiator: None,
                         },
                         &crate::acp::event_sender::EventMetadata::history(),
                     )

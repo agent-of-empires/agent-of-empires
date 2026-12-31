@@ -2,9 +2,11 @@ import { useMemo } from "react";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
 import type { SessionResponse } from "../lib/types";
+import type { Surface } from "../lib/sessionSurface";
 import type { ConversationSearchHit } from "../lib/api";
 import type { CommandAction } from "../components/command-palette/types";
 import { useLivePanes } from "../lib/liveControl";
+import { sessionStateText } from "../lib/statusLegend";
 
 export type ConversationActionData = Omit<CommandAction, "perform"> & { sessionId: string };
 
@@ -16,24 +18,19 @@ export function buildConversationActions(
   return hits.flatMap((hit) => {
     const session = sessions.find((s) => s.id === hit.session_id);
     if (!session || session.id === activeSessionId) return [];
-    const state = session.trashed_at
-      ? "trashed"
-      : session.archived_at
-        ? "archived"
-        : session.snoozed_until
-          ? "snoozed"
-          : null;
-    const title = session.title || session.branch || "(untitled)";
-    const count = hit.match_count > 1 ? ` (${hit.match_count} matches)` : "";
     return [
       {
         id: `conversation:${session.id}`,
         sessionId: session.id,
-        title: state ? `${title} · ${state}` : title,
-        subtitle: `${hit.snippet}${count}`,
+        title: session.title || session.branch || "(untitled)",
+        detail: hit.snippet,
+        meta: hit.match_count > 1 ? `${hit.match_count} matches` : undefined,
+        state: sessionStateText(session),
         group: "Conversations" as const,
         status: session.status,
         statusCreatedAt: session.created_at,
+        idleEnteredAt: session.idle_entered_at,
+        dormant: session.dormant,
       },
     ];
   });
@@ -59,8 +56,6 @@ interface Args {
   onNewSession: () => void;
   onNewScratch: () => void;
   onSelectSession: (sessionId: string) => void;
-  onJumpToAttention: () => void;
-  hasAttentionSession: boolean;
   onSessionStateAction: (sessionId: string, action: SessionStateAction) => void;
   onToggleDiff: () => void;
   onOpenSettings: () => void;
@@ -76,6 +71,8 @@ interface Args {
   /** Opens the given session in a new focus-mode window; absent where a second window cannot open (phones). */
   onOpenFocusWindow?: (sessionId: string) => void;
   onExitFocusMode: () => void;
+  /** What this device draws for the active session, when its runtime serves both surfaces. */
+  deviceSurface?: { surface: Surface; choose: (surface: Surface) => void } | null;
 }
 
 export function useCommandActions({
@@ -88,8 +85,6 @@ export function useCommandActions({
   onNewSession,
   onNewScratch,
   onSelectSession,
-  onJumpToAttention,
-  hasAttentionSession,
   onSessionStateAction,
   onToggleDiff,
   onOpenSettings,
@@ -102,6 +97,7 @@ export function useCommandActions({
   onEnterFocusMode,
   onOpenFocusWindow,
   onExitFocusMode,
+  deviceSurface,
 }: Args): CommandAction[] {
   // The agent pane first, so Take control claims the terminal the Session is about.
   const viewOnlyPane = useLivePanes(activeSessionId).find((p) => p.viewOnly);
@@ -180,14 +176,15 @@ export function useCommandActions({
       });
     }
 
-    if (hasAttentionSession && !focusMode) {
+    if (deviceSurface) {
+      const other = deviceSurface.surface === "structured" ? "terminal" : "structured";
       actions.push({
-        id: "action:jump-attention",
-        title: "Go to next attention session",
+        id: "action:choose-device-surface",
+        title: other === "structured" ? "Default this device to structured view" : "Default this device to terminal",
+        subtitle: "every Session on this browser",
         group: "Actions",
-        keywords: ["attention", "waiting", "error", "next", "needs", "input", "urgent"],
-        shortcut: "a",
-        perform: onJumpToAttention,
+        keywords: ["view", "surface", "structured", "terminal", "cards", "device", "phone", "desktop", "switch"],
+        perform: () => deviceSurface.choose(other),
       });
     }
 
@@ -246,7 +243,7 @@ export function useCommandActions({
       id: "action:help",
       title: "Show help",
       group: "Actions",
-      keywords: ["help", "keys", "shortcuts", "gestures", "?"],
+      keywords: ["help", "keys", "shortcuts", "gestures", "symbols", "legend", "glyphs", "?"],
       shortcut: "?",
       perform: onOpenHelp,
     });
@@ -281,6 +278,9 @@ export function useCommandActions({
         keywords: [s.tool, s.status, s.branch ?? "", repo, s.group_path].filter(Boolean) as string[],
         status: s.status,
         statusCreatedAt: s.created_at,
+        idleEnteredAt: s.idle_entered_at,
+        dormant: s.dormant,
+        state: sessionStateText(s),
         perform: () => onSelectSession(s.id),
       });
     }
@@ -305,8 +305,6 @@ export function useCommandActions({
     onNewSession,
     onNewScratch,
     onSelectSession,
-    onJumpToAttention,
-    hasAttentionSession,
     onSessionStateAction,
     onToggleDiff,
     onOpenSettings,
@@ -319,6 +317,7 @@ export function useCommandActions({
     onEnterFocusMode,
     onOpenFocusWindow,
     onExitFocusMode,
+    deviceSurface,
     takeControl,
   ]);
 }

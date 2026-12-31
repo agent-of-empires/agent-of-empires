@@ -2,16 +2,22 @@
 // shell. Layout and binding logic: paneLayout.test.ts; the list: pairedShells.test.ts, TerminalSwitcher.test.tsx.
 
 import type { Page } from "@playwright/test";
-import { expectPhoneView, pickPhoneView } from "./helpers/phoneViews";
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
+import {
+  diffFileResponse,
+  diffFilesResponse,
+  openDiffFile,
+  openDiffSession,
+  setupDiffSession,
+} from "./helpers/diffMocks";
 import { mockSessionsList } from "./helpers/sessions";
 import { clickSidebarSession } from "./helpers/sidebar";
 
 const alive = (index: number) => ({ target: { kind: "host", index }, state: "alive" });
 
-async function boot(page: Page, width = 1280, path = "/") {
+async function boot(page: Page) {
   await mockStaticApis(page);
   await mockSessionShellApis(page);
   await page.route(/\/api\/sessions\/[^/]+\/(container-)?terminal(\?.*)?$/, (r) =>
@@ -23,8 +29,8 @@ async function boot(page: Page, width = 1280, path = "/") {
   ]);
   const sockets: string[] = [];
   page.on("websocket", (ws) => sockets.push(new URL(ws.url()).pathname + new URL(ws.url()).search));
-  await page.setViewportSize({ width, height: 720 });
-  await page.goto(path);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
   return sockets;
 }
 
@@ -51,8 +57,8 @@ test("a terminal tab keeps its Session's shell across a sidebar switch, and the 
 
   await page.getByTestId("terminal-switcher-toggle").click();
   const menu = page.getByTestId("terminal-switcher-menu");
-  // The selected Session lists first.
-  await expect(menu.getByRole("group")).toHaveText([/^beta/, /^alpha/]);
+  // The selected Session lists first, then the home terminal.
+  await expect(menu.getByRole("group")).toHaveText([/^beta/, /^This computer/, /^alpha/]);
   await expect(menu.getByTestId("terminal-switcher-item-alpha-0-host")).toContainText("open");
   await expect(menu.getByTestId("terminal-switcher-item-beta-2-host")).toBeVisible();
   await expect(menu.getByTestId("terminal-switcher-new")).toHaveText("New terminal for beta");
@@ -71,25 +77,114 @@ test("a terminal tab keeps its Session's shell across a sidebar switch, and the 
   await expect(alphaTab).toHaveAttribute("aria-selected", "true");
 });
 
-test("on a phone More opens another Session's live shell", async ({ page }) => {
-  const sockets = await boot(page, 390, "/session/alpha");
-  await pickPhoneView(page, "More panes…");
-  // A full-width sheet resting on the bottom edge, leaving out the views the ⋯ lists itself.
-  const sheet = page.getByTestId("mobile-right-panel-picker");
-  await expect
-    .poll(async () => {
-      const box = await sheet.boundingBox();
-      return box && { left: box.x, width: box.width, bottom: Math.round(box.y + box.height) };
-    })
-    .toEqual({ left: 0, width: 390, bottom: page.viewportSize()!.height });
-  // Tailwind v4 `translate-y-*` sets `translate`, so a transition on `transform` alone would snap it.
-  expect(await sheet.evaluate((el) => getComputedStyle(el).transitionProperty)).toContain("translate");
-  await expect(page.getByTestId("mobile-right-panel-pick-agent")).toHaveCount(0);
-  const pick = page.getByTestId("mobile-shell-pick-beta-2-host");
-  await expect(pick).toContainText("beta · 3");
-  await pick.click();
-  await expect(page.getByTestId("mobile-paired-layer")).toBeVisible();
-  await expect(page.getByTestId("mobile-paired-bar")).toContainText("beta · 3");
-  await expectPhoneView(page, "Terminal");
-  await expect.poll(() => pairedSocket(sockets, "beta", 2)).toBe(true);
+test("Escape closes the keyboard switcher in front of a group menu first", async ({ page }) => {
+  await boot(page);
+  await clickSidebarSession(page, "alpha");
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.getByTestId("sidebar-group-header").first().click({ button: "right" });
+  const groupMenu = page.getByTestId("sidebar-group-context-menu");
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("ControlOrMeta+Shift+Backquote");
+  const switcher = page.getByTestId("terminal-switcher-menu");
+  await expect(switcher).toBeVisible();
+  // Focus can leave the switcher while it stays open; it is still in front.
+  await switcher.locator(":focus").blur();
+
+  await page.keyboard.press("Escape");
+  await expect(switcher).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+});
+
+test("Escape closes the keyboard switcher first while a group menu item holds focus", async ({ page }) => {
+  await boot(page);
+  await clickSidebarSession(page, "alpha");
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+  await page.getByTestId("sidebar-group-header").first().click({ button: "right" });
+  const groupMenu = page.getByTestId("sidebar-group-context-menu");
+  await page.keyboard.press("ControlOrMeta+Shift+Backquote");
+  const switcher = page.getByTestId("terminal-switcher-menu");
+  await expect(switcher).toBeVisible();
+  const item = groupMenu.getByRole("button").first();
+  await item.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(switcher).toBeHidden();
+  await expect(groupMenu).toBeVisible();
+
+  await item.focus();
+  await page.keyboard.press("Escape");
+  await expect(groupMenu).toBeHidden();
+  await expect(page.locator("body")).not.toBeFocused();
+});
+
+for (const opener of ["group header", "Session row"] as const) {
+  test(`Escape closes the keyboard switcher first while the ${opener} that opened a menu holds focus`, async ({
+    page,
+  }) => {
+    await boot(page);
+    await clickSidebarSession(page, "alpha");
+    await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+    const inHeader = opener === "group header";
+    const button = inHeader
+      ? page.getByTestId("sidebar-group-header").first().locator("[aria-keyshortcuts='Shift+F10']")
+      : page.getByTestId("sidebar-row-actions").first();
+    await button.focus();
+    await page.keyboard.press("Shift+F10");
+    const menu = page.getByTestId(inHeader ? "sidebar-group-context-menu" : "sidebar-context-menu");
+    await expect(menu.locator(":focus")).toHaveCount(1);
+    await page.keyboard.press("ControlOrMeta+Shift+Backquote");
+    const switcher = page.getByTestId("terminal-switcher-menu");
+    await expect(switcher).toBeVisible();
+    await button.focus();
+
+    await page.keyboard.press("Escape");
+    await expect(switcher).toBeHidden();
+    await expect(menu).toBeVisible();
+
+    await button.focus();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+  });
+}
+
+test("Escape closes the keyboard switcher, not the file behind it, while a Session link holds focus", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await setupDiffSession(page, {
+    files: diffFilesResponse([{ path: "src/example.ts" }]),
+    contents: diffFileResponse({ path: "src/example.ts" }, "const before = 1;\n", "const after = 2;\n"),
+  });
+  await openDiffSession(page);
+  await openDiffFile(page, "example.ts");
+  const file = page.getByText("const after = 2;").first();
+  await expect(file).toBeVisible({ timeout: 15000 });
+  await expect(page.locator("html[data-shortcuts-ready='true']")).toHaveCount(1);
+
+  const link = page.getByTestId("sidebar-session-row").first();
+  await link.focus();
+  await page.keyboard.press("Shift+F10");
+  const menu = page.getByTestId("sidebar-context-menu");
+  await expect(menu.locator(":focus")).toHaveCount(1);
+  await page.keyboard.press("ControlOrMeta+Shift+Backquote");
+  const switcher = page.getByTestId("terminal-switcher-menu");
+  await expect(switcher).toBeVisible();
+  await link.focus();
+
+  await page.keyboard.press("Escape");
+  await expect(switcher).toBeHidden();
+  await expect(menu).toBeVisible();
+  await expect(file).toBeVisible();
+
+  await link.focus();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(file).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(file).toBeHidden();
 });

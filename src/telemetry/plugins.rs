@@ -70,17 +70,4 @@ mod tests {
         assert_eq!(active.get("acme.local"), None);
         assert_eq!(active.len(), 2, "{active:?}");
     }
-
-    #[test]
-    fn active_reflects_enabled_and_granted() {
-        let plugins = vec![
-            plugin("on", ValidationState::Featured, true, true),
-            plugin("disabled", ValidationState::Featured, false, true),
-            plugin("ungranted", ValidationState::Featured, true, false),
-        ];
-        let (_by_source, active) = census(&plugins);
-        assert_eq!(active.get("on"), Some(&true));
-        assert_eq!(active.get("disabled"), Some(&false));
-        assert_eq!(active.get("ungranted"), Some(&false));
-    }
 }

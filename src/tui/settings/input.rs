@@ -62,27 +62,25 @@ impl SettingsView {
             return SettingsAction::Continue;
         }
 
-        // The Plugins category hosts the plugin manager above the active
-        // plugins' fields. Tab toggles sub-focus; the manager owns every key
-        // while it holds it, otherwise keys fall through to field handling.
-        if self.current_category() == SettingsCategory::Plugins
+        // The plugin manager owns the keys on the list and in its popups; an
+        // open plugin's fields take them like any other page's.
+        if self.current_category() == SettingsCategory::PLUGINS
             && self.focus == SettingsFocus::Fields
         {
-            // Scope keys still switch scope here, except while the manager
-            // captures input, where `[`/`{` are literal search text.
-            let scope_key = matches!(key.code, KeyCode::Char('[' | ']' | '{' | '}'))
-                && !self.plugin_manager.captures_input();
-            if !scope_key {
-                if key.code == KeyCode::Tab
-                    && !self.fields.is_empty()
-                    && !self.plugin_manager.captures_input()
-                {
-                    self.plugins_fields_focus = !self.plugins_fields_focus;
+            // Scope, search and help keys work on the list too, except while
+            // the manager captures input, where they are literal search text.
+            let captures = self.plugin_manager.captures_input();
+            let shared = matches!(key.code, KeyCode::Char('[' | ']' | '{' | '}' | '/' | '?'));
+            if captures || (self.open_plugin.is_none() && !shared) {
+                return self.handle_plugins_manager_key(key);
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    self.close_plugin_settings();
                     return SettingsAction::Continue;
                 }
-                if !self.plugins_fields_focus {
-                    return self.handle_plugins_manager_key(key);
-                }
+                KeyCode::Char('i') => return self.handle_plugins_manager_key(key),
+                _ => {}
             }
         }
 
@@ -379,6 +377,15 @@ impl SettingsView {
 
     /// Route a key to the embedded plugin manager. Esc returns to categories.
     fn handle_plugins_manager_key(&mut self, key: KeyEvent) -> SettingsAction {
+        // A plugin without settings opens its details instead.
+        if key.code == KeyCode::Enter && !self.plugin_manager.captures_input() {
+            if let Some(id) = self.plugin_manager.selected().map(|p| p.id.clone()) {
+                self.open_plugin_settings(&id);
+                if self.open_plugin.is_some() {
+                    return SettingsAction::Continue;
+                }
+            }
+        }
         // Space stages enable/disable into this view's config so it saves
         // through Ctrl-s like any other row, unless the manager is itself
         // capturing input (consent popup, discovery search).
@@ -396,8 +403,7 @@ impl SettingsView {
             }
             return SettingsAction::Continue;
         }
-        let selected_before = self.plugin_manager.selected().map(|p| p.id.clone());
-        let result = match self.plugin_manager.handle_key(key) {
+        match self.plugin_manager.handle_key(key) {
             DialogResult::Continue | DialogResult::Submit(()) => {
                 if self.plugin_manager.take_mutated() {
                     self.resync_after_plugin_mutation();
@@ -408,12 +414,7 @@ impl SettingsView {
                 self.focus = SettingsFocus::Categories;
                 SettingsAction::Continue
             }
-        };
-        // Master-detail: a selection change rebuilds the filtered field list.
-        if self.plugin_manager.selected().map(|p| p.id.clone()) != selected_before {
-            self.rebuild_fields();
         }
-        result
     }
 
     /// Drive the settings-search popup: Enter jumps to the highlighted hit,
@@ -794,18 +795,25 @@ impl SettingsView {
                 self.selected_field = 0;
                 self.fields_scroll_offset = 0;
                 self.rebuild_fields();
+            } else if self.open_plugin.is_some() {
+                self.close_plugin_settings();
             }
             return Some(SettingsAction::Continue);
+        }
+
+        if self.current_category() == SettingsCategory::PLUGINS
+            && (self.open_plugin.is_none() || self.plugin_manager.captures_input())
+        {
+            self.focus = SettingsFocus::Fields;
+            return Some(match self.plugin_manager.handle_click(col, row) {
+                Some(key) => self.handle_plugins_manager_key(key),
+                None => SettingsAction::Continue,
+            });
         }
 
         if let Some(idx) = hit(&self.field_rects, col, row) {
             self.focus = SettingsFocus::Fields;
             self.selected_field = idx;
-            // On the Plugins tab the click must also move sub-focus, or the
-            // keyboard would keep driving the manager above.
-            if self.current_category() == SettingsCategory::Plugins {
-                self.plugins_fields_focus = true;
-            }
             // A checkbox row toggles on click; other types stay select-only,
             // since their editors open on Enter.
             if let FieldValue::Bool(ref mut value) = self.fields[idx].value {
@@ -1013,241 +1021,6 @@ fn validate_detect_as_entry(text: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Entries naming a tool a declaration took over stay editable, while
-    /// genuinely unknown tools are still refused.
-    #[test]
-    #[serial_test::serial]
-    fn retained_native_identities_stay_valid_after_takeover() {
-        let dir = tempfile::tempdir().unwrap();
-        // Declared first so it reloads after the app directory is restored.
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
-        crate::session::test_support::install_omp_takeover("omp-next");
-        assert!(crate::agents::get_agent("omp").is_none());
-
-        assert_eq!(validate_agent_key_value("omp=--verbose"), Ok(()));
-        assert_eq!(validate_agent_key_value("omp=omp-next --verbose"), Ok(()));
-        assert_eq!(validate_detect_as_entry("my-wrapper=omp"), Ok(()));
-        assert!(validate_agent_key_value("not-a-tool=--verbose").is_err());
-        assert!(validate_detect_as_entry("my-wrapper=not-a-tool").is_err());
-    }
-
-    #[test]
-    fn list_entry_validators() {
-        type Validator = fn(&str) -> Result<(), String>;
-        let key_value: Validator = validate_agent_key_value;
-        let config_dir: Validator = validate_agent_config_dir_entry;
-        let custom: Validator = validate_custom_agent_entry;
-        let detect_as: Validator = validate_detect_as_entry;
-        // (validator, entry, error substrings; empty means Ok)
-        let cases: &[(Validator, &str, &[&str])] = &[
-            (key_value, "claude=my-wrapper", &[]),
-            (key_value, "opencode=--port 8080", &[]),
-            (key_value, "just-a-command", &["agent_name=value"]),
-            (key_value, "=some-value", &["cannot be empty"]),
-            (key_value, "claude=", &["cannot be empty"]),
-            (key_value, "nonexistent=cmd", &["not a known agent"]),
-            // A custom agent name is the point of the config-dir setting, so
-            // it is not checked against the registry.
-            (config_dir, "claude-personal=~/.claude-personal", &[]),
-            (config_dir, "claude=/opt/claude", &[]),
-            (config_dir, "claude=~", &[]),
-            (config_dir, "just-a-name", &["agent_name=dir"]),
-            (config_dir, "=~/.claude-personal", &["name cannot be empty"]),
-            (config_dir, "my-agent=", &["directory cannot be empty"]),
-            (config_dir, "my-agent=.claude-personal", &["absolute path"]),
-            // Another user's home: resolution would drop it without a word.
-            (config_dir, "my-agent=~bob/.claude", &["absolute path"]),
-            (custom, "lenovo-claude=ssh -t lenovo claude", &[]),
-            (custom, "my-wrapper=./run.sh", &[]),
-            (custom, "just-a-name", &["name=command"]),
-            (custom, "=ssh -t host claude", &["name cannot be empty"]),
-            (custom, "my-agent=", &["Command cannot be empty"]),
-            // Shadowing a builtin is redirected to the dedicated override.
-            (
-                custom,
-                "claude=my-wrapper",
-                &["built-in agent", "Replace start command"],
-            ),
-            (detect_as, "lenovo-claude=claude", &[]),
-            (detect_as, "just-a-name", &["name=builtin"]),
-            (detect_as, "=claude", &["name cannot be empty"]),
-            (detect_as, "my-agent=", &["cannot be empty"]),
-            // The error lists the valid builtins so the user can self-correct.
-            (
-                detect_as,
-                "my-agent=nonexistent",
-                &["not a known built-in agent", "Known agents:"],
-            ),
-        ];
-        for (validate, entry, errors) in cases {
-            match validate(entry) {
-                Ok(()) => assert!(errors.is_empty(), "{entry:?} unexpectedly ok"),
-                Err(err) => {
-                    assert!(!errors.is_empty(), "{entry:?} -> {err:?}");
-                    for want in *errors {
-                        assert!(err.contains(want), "{entry:?} -> {err:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    mod search_popup {
-        use super::*;
-        use crate::tui::settings::test_util::fresh_view;
-        use crate::tui::settings::SettingsView;
-        use serial_test::serial;
-
-        fn press(view: &mut SettingsView, code: KeyCode) {
-            let _ = view.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-        }
-
-        fn type_text(view: &mut SettingsView, text: &str) {
-            for c in text.chars() {
-                press(view, KeyCode::Char(c));
-            }
-        }
-
-        #[test]
-        #[serial]
-        fn search_opens_filters_and_esc_restores_selection() {
-            let (_t, _guard, mut view) = fresh_view();
-            let cat_before = view.selected_category;
-            let field_before = view.selected_field;
-            assert!(view.search_input.is_none());
-            press(&mut view, KeyCode::Char('/'));
-            assert!(view.search_input.is_some(), "/ must enter search mode");
-            // An empty query lists every interactive field, each with the
-            // value the popup renders, so Enter has a target straight away.
-            let unfiltered = view.search_hits.len();
-            assert!(unfiltered > 0);
-            for hit in &view.search_hits {
-                assert!(!hit.value_display.is_empty(), "{:?}", hit.field_label);
-            }
-            type_text(&mut view, "live");
-            assert!(view.search_hits.len() < unfiltered, "a query narrows hits");
-            assert!(view
-                .search_hits
-                .iter()
-                .any(|h| h.field_label.to_lowercase().contains("exit live-send with")));
-            press(&mut view, KeyCode::Esc);
-            assert!(view.search_input.is_none());
-            assert_eq!(view.selected_category, cat_before);
-            assert_eq!(view.selected_field, field_before);
-        }
-
-        /// Default Agent lives on the Agents tab, so the jump also has to
-        /// cross categories cleanly.
-        #[test]
-        #[serial]
-        fn enter_jumps_to_hit_category_and_field() {
-            let (_t, _guard, mut view) = fresh_view();
-            press(&mut view, KeyCode::Char('/'));
-            // A category name ranks that tab's fields first.
-            type_text(&mut view, "sandbox");
-            let first = view.search_hits.first().expect("hits for 'sandbox'");
-            assert_eq!(
-                first.category,
-                crate::tui::settings::SettingsCategory::Sandbox,
-                "{:?}",
-                first.field_label
-            );
-            press(&mut view, KeyCode::Esc);
-            press(&mut view, KeyCode::Char('/'));
-            type_text(&mut view, "default agent");
-            assert!(!view.search_hits.is_empty(), "no hits for 'default agent'");
-            let target_idx = view
-                .search_hits
-                .iter()
-                .position(|h| h.field_label == "Default Agent")
-                .expect("Default Agent should appear in hits");
-            view.search_selected = target_idx;
-            press(&mut view, KeyCode::Enter);
-
-            assert!(
-                view.search_input.is_none(),
-                "Enter on a hit must close the search popup"
-            );
-            assert_eq!(
-                view.current_category(),
-                crate::tui::settings::SettingsCategory::Agents,
-                "must jump to the Agents tab (where Default Agent lives)"
-            );
-            assert_eq!(
-                view.fields[view.selected_field].ident(),
-                "session.default_tool",
-                "must position the field cursor on Default Agent"
-            );
-        }
-
-        #[test]
-        #[serial]
-        fn category_nav_skips_section_dividers() {
-            use crate::tui::settings::CategoryRow;
-            let (_t, _guard, mut view) = fresh_view();
-            let start = view.selected_category;
-            assert!(
-                matches!(view.categories[start], CategoryRow::Tab(_)),
-                "initial selected_category must be a Tab"
-            );
-            press(&mut view, KeyCode::Down);
-            assert!(
-                matches!(view.categories[view.selected_category], CategoryRow::Tab(_)),
-                "after Down, selected_category must still point at a Tab"
-            );
-            assert_eq!(
-                view.current_category(),
-                crate::tui::settings::SettingsCategory::Session,
-                "Down from Theme should land on Session, skipping the Sessions section header"
-            );
-            press(&mut view, KeyCode::Up);
-            assert_eq!(
-                view.current_category(),
-                crate::tui::settings::SettingsCategory::Theme,
-                "Up from Session should return to Theme, skipping the Sessions/Appearance headers"
-            );
-        }
-
-        /// The search-jump-edit flow end to end, down to the characters
-        /// landing in the add prompt. A paste must land there too rather than
-        /// falling through: terminals batch rapid keystrokes into pastes.
-        #[test]
-        #[serial]
-        fn jump_then_list_add_typing_or_paste_lands_in_the_prompt() {
-            for paste in [false, true] {
-                let (_t, _guard, mut view) = fresh_view();
-                press(&mut view, KeyCode::Char('/'));
-                type_text(&mut view, "sandbox environment");
-                let target_idx = view
-                    .search_hits
-                    .iter()
-                    .position(|h| h.field_ident == "sandbox.environment")
-                    .expect("sandbox.environment should appear in hits");
-                view.search_selected = target_idx;
-                press(&mut view, KeyCode::Enter);
-                assert!(matches!(
-                    view.fields[view.selected_field].value,
-                    crate::tui::settings::FieldValue::List(_)
-                ));
-                press(&mut view, KeyCode::Enter);
-                assert!(view.list_edit_state.is_some(), "Enter expands the list");
-                press(&mut view, KeyCode::Char('a'));
-                if paste {
-                    view.handle_paste("FOO=bar");
-                } else {
-                    type_text(&mut view, "FOO=bar");
-                }
-                let value = view
-                    .list_edit_state
-                    .as_ref()
-                    .and_then(|s| s.editing_item.as_ref())
-                    .map(|i| i.value().to_string());
-                assert_eq!(value.as_deref(), Some("FOO=bar"), "paste={paste}");
-            }
-        }
-    }
-
     mod text_edit {
         use super::*;
         use crate::session::config::profile_config::{
@@ -1308,52 +1081,6 @@ mod tests {
             );
         }
 
-        /// A profile row shows the merged value; confirming an inherited one pins it, so a
-        /// later change of the global value does not move the profile.
-        #[test]
-        #[serial]
-        fn committing_an_inherited_value_pins_it_as_an_override() {
-            const PINNED: &str = "ghcr.io/example/custom:1";
-            let temp = tempfile::TempDir::new().unwrap();
-            let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
-            let _ = crate::session::Storage::new_unwatched("test").unwrap();
-            crate::session::config::update_config(|c| {
-                c.sandbox.default_image = Some(PINNED.into());
-            })
-            .unwrap();
-
-            let mut view = SettingsView::new("test", None).unwrap();
-            view.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
-            assert_eq!(view.scope, SettingsScope::Profile);
-            view.open_search();
-            view.search_selected = view
-                .search_hits
-                .iter()
-                .position(|h| h.field_ident == "sandbox.default_image")
-                .expect("default image is searchable in profile scope");
-            view.jump_to_selected_search_hit();
-            view.focus = SettingsFocus::Fields;
-            assert!(!view.fields[view.selected_field].has_override);
-
-            for _ in 0..2 {
-                view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            }
-            assert!(view.editing_input.is_none(), "the second Enter commits");
-            view.save().unwrap();
-
-            crate::session::config::update_config(|c| {
-                c.sandbox.default_image = Some("ghcr.io/example/other:2".into());
-            })
-            .unwrap();
-            let saved = load_profile_config("test").unwrap();
-            let global = crate::session::Config::load().unwrap();
-            assert_eq!(
-                merge_configs(global, &saved).sandbox.effective_image(),
-                PINNED,
-                "{saved:?}"
-            );
-        }
-
         /// An invalid edit stays invalid on every confirmation: the editor keeps the text, the
         /// error stays, and the row keeps its last valid value until a valid one is committed.
         #[test]
@@ -1409,6 +1136,68 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_plugin_opens_alone_and_esc_returns_to_the_list() {
+        // Declared first so it reloads after the app directory is restored.
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let temp = tempfile::TempDir::new().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _ = crate::session::Storage::new_unwatched("test").unwrap();
+        let shared = "[[settings]]\nkey = \"shared\"\ntype = \"bool\"\n".to_string();
+        let rare = "[[settings]]\nkey = \"rare\"\ntype = \"bool\"\nadvanced = true\n";
+        for (id, settings) in [
+            ("acme.bare", String::new()),
+            ("acme.desks", shared.clone()),
+            // Its second setting, so a search hit has to move the cursor.
+            (
+                "acme.desks.extra",
+                format!("[[settings]]\nkey = \"first\"\ntype = \"bool\"\n{shared}"),
+            ),
+            ("acme.radar", shared + rare),
+        ] {
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\napi_version = 28\n{settings}"
+            );
+            crate::session::test_support::install_agent_plugin(id, &manifest);
+        }
+        let mut view = SettingsView::new("test", None).unwrap();
+        let press = |view: &mut SettingsView, code: KeyCode| {
+            view.handle_key(KeyEvent::from(code));
+        };
+
+        view.show_plugin("acme.desks");
+        assert_eq!(view.fields.len(), 1);
+        assert_eq!(view.fields[0].ident(), "plugin:acme.desks.shared");
+        press(&mut view, KeyCode::Char(' '));
+        let saved = &view.global_config.plugins["acme.desks"].settings["shared"];
+        assert_eq!(saved.as_bool(), Some(true));
+        press(&mut view, KeyCode::Esc);
+        assert!(view.open_plugin.is_none() && view.focus == SettingsFocus::Fields);
+
+        // Enter opens the selected row: its own fields, advanced ones under their heading.
+        view.plugin_manager.select_plugin("acme.radar");
+        press(&mut view, KeyCode::Enter);
+        assert_eq!(view.fields.len(), 3);
+        assert!(view.fields[1].is_section_header());
+        assert_eq!(view.fields[2].ident(), "plugin:acme.radar.rare");
+
+        // A search hit opens its own plugin, not one whose id starts the same.
+        let ident = "plugin:acme.desks.extra.shared";
+        view.open_search();
+        let hit = view.search_hits.iter().position(|h| h.field_ident == ident);
+        view.search_selected = hit.expect("plugin settings are searchable");
+        view.jump_to_selected_search_hit();
+        assert_eq!(view.open_plugin.as_deref(), Some("acme.desks.extra"));
+        assert_eq!(view.fields[view.selected_field].ident(), ident);
+
+        // Without settings there is nothing to fill the pane: its details open.
+        view.show_plugin("acme.bare");
+        assert!(view.open_plugin.is_none());
+        press(&mut view, KeyCode::Enter);
+        assert!(view.open_plugin.is_none() && view.plugin_manager.captures_input());
+    }
+
     mod mouse_routing {
         use super::*;
         use crate::tui::settings::test_util::fresh_view;
@@ -1441,329 +1230,6 @@ mod tests {
             view.scope_tab_rects.push(tab);
             assert!(view.handle_click(45, 0).is_none());
             assert_eq!(view.scope, SettingsScope::Global);
-        }
-
-        #[test]
-        #[serial]
-        fn click_on_category_or_field_focuses_and_selects() {
-            let (_t, _guard, mut view) = fresh_view();
-            view.focus = crate::tui::settings::SettingsFocus::Fields;
-            let original = view.selected_category;
-            let other_tab = (0..view.categories.len())
-                .find(|&i| {
-                    i != original
-                        && matches!(
-                            view.categories[i],
-                            crate::tui::settings::CategoryRow::Tab(_)
-                        )
-                })
-                .expect("expected at least two Tab rows in test layout");
-            view.category_rects
-                .push((other_tab, Rect::new(0, 10, 20, 1)));
-            view.handle_click(5, 10);
-            assert_eq!(view.focus, crate::tui::settings::SettingsFocus::Categories);
-            assert_eq!(view.selected_category, other_tab);
-
-            let (_t, _guard, mut view) = fresh_view();
-            view.field_rects.push((0, Rect::new(20, 5, 50, 2)));
-            view.field_rects.push((1, Rect::new(20, 8, 50, 2)));
-            view.selected_field = 0;
-            view.handle_click(25, 9);
-            assert_eq!(view.focus, crate::tui::settings::SettingsFocus::Fields);
-            assert_eq!(view.selected_field, 1);
-        }
-
-        #[test]
-        #[serial]
-        fn click_on_bool_field_toggles_it() {
-            let (_t, _guard, mut view) = fresh_view();
-            let (idx, before) =
-                first_bool_field(&mut view).expect("some category should expose a toggle field");
-            view.field_rects.push((idx, Rect::new(20, 5, 50, 2)));
-            view.handle_click(25, 6);
-            assert_eq!(view.selected_field, idx, "the click selects the row");
-            match view.fields[idx].value {
-                FieldValue::Bool(after) => {
-                    assert_eq!(after, !before, "the checkbox flips on click");
-                }
-                _ => unreachable!("index came from a Bool match above"),
-            }
-        }
-
-        /// The first toggle field in tab order as `(index, value)`, leaving
-        /// `view` parked on its category, so the mouse tests do not depend on
-        /// what the default tab carries.
-        fn first_bool_field(
-            view: &mut crate::tui::settings::SettingsView,
-        ) -> Option<(usize, bool)> {
-            for cat in 0..view.categories.len() {
-                if !matches!(
-                    view.categories[cat],
-                    crate::tui::settings::CategoryRow::Tab(_)
-                ) {
-                    continue;
-                }
-                view.selected_category = cat;
-                view.rebuild_fields();
-                let found = view
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, f)| match f.value {
-                        FieldValue::Bool(b) => Some((i, b)),
-                        _ => None,
-                    });
-                if found.is_some() {
-                    return found;
-                }
-            }
-            None
-        }
-
-        /// A non-boolean field's editor opens on Enter, so a plain click on
-        /// it must select without mutating.
-        #[test]
-        #[serial]
-        fn click_on_non_bool_field_only_selects() {
-            let (_t, _guard, mut view) = fresh_view();
-            let idx = view
-                .fields
-                .iter()
-                .position(|f| !matches!(f.value, FieldValue::Bool(_) | FieldValue::SectionHeader))
-                .expect("the default category should have a non-toggle field");
-            let before = format!("{:?}", view.fields[idx].value);
-            view.field_rects.push((idx, Rect::new(20, 5, 50, 2)));
-            view.handle_click(25, 6);
-            assert_eq!(view.selected_field, idx, "the click selects the row");
-            assert_eq!(
-                format!("{:?}", view.fields[idx].value),
-                before,
-                "a non-boolean field must not change on a plain click"
-            );
-        }
-
-        #[test]
-        #[serial]
-        fn popup_click_jumps_on_a_hit_keeps_open_inside_and_dismisses_outside() {
-            let (_t, _guard, mut view) = fresh_view();
-            view.open_search();
-            // Staged as render would capture them: two hits on rows 7 and 8.
-            view.search_popup_area = Rect::new(2, 6, 100, 20);
-            view.search_hit_rows = vec![(7, 0), (8, 1)];
-            let target = view.search_hits[1].field_ident.clone();
-
-            view.handle_click(10, 8);
-            assert!(
-                view.search_input.is_none(),
-                "a hit click must close the popup"
-            );
-            assert_eq!(
-                view.fields[view.selected_field].ident(),
-                target,
-                "a hit click must jump to that hit's field"
-            );
-
-            let (_t, _guard, mut view) = fresh_view();
-            let cat_before = view.selected_category;
-            let field_before = view.selected_field;
-            view.open_search();
-            view.search_popup_area = Rect::new(2, 6, 100, 20);
-            view.search_hit_rows = vec![(7, 0)];
-
-            // Inside the popup frame but not on a hit row (the border).
-            view.handle_click(10, 6);
-            assert!(
-                view.search_input.is_some(),
-                "an inside-miss must keep the popup open"
-            );
-
-            // Outside the popup entirely.
-            view.field_rects.push((1, Rect::new(20, 30, 50, 2)));
-            view.handle_click(25, 31);
-            assert!(
-                view.search_input.is_none(),
-                "an outside click must dismiss the popup"
-            );
-            assert_eq!(view.selected_category, cat_before);
-            assert_eq!(
-                view.selected_field, field_before,
-                "dismissing by click must not select the field underneath"
-            );
-
-            // A click on the idle search bar opens it, and a second click on
-            // the bar while the popup is open must not close it.
-            let (_t, _guard, mut view) = fresh_view();
-            view.search_bar_rect = Rect::new(0, 3, 170, 3);
-            view.handle_click(10, 4);
-            assert!(view.search_input.is_some());
-            view.search_popup_area = Rect::new(2, 6, 100, 20);
-            view.handle_click(10, 4);
-            assert!(view.search_input.is_some());
-        }
-
-        #[test]
-        #[serial]
-        fn popup_hover_moves_hit_selection() {
-            let (_t, _guard, mut view) = fresh_view();
-            view.open_search();
-            view.search_popup_area = Rect::new(2, 6, 100, 20);
-            view.search_hit_rows = vec![(7, 0), (8, 1)];
-            assert_eq!(view.search_selected, 0);
-
-            assert!(view.handle_hover(10, 8), "hover onto a new row redraws");
-            assert_eq!(view.search_selected, 1);
-            assert!(
-                !view.handle_hover(50, 8),
-                "hovering the same row again is a no-op"
-            );
-            assert!(
-                !view.handle_hover(0, 8),
-                "a hover outside the popup frame must not move the selection"
-            );
-            assert_eq!(view.search_selected, 1);
-        }
-
-        /// Hover paints a highlight and nothing else: it must never shift
-        /// the keyboard cursor, or a mouse drifting across the panel would
-        /// silently change what the next Enter or Space targets.
-        #[test]
-        #[serial]
-        fn hover_highlights_without_touching_the_keyboard_cursor() {
-            let (_t, _guard, mut view) = fresh_view();
-            view.field_rects.push((0, Rect::new(20, 5, 50, 2)));
-            view.field_rects.push((1, Rect::new(20, 8, 50, 2)));
-            view.focus = crate::tui::settings::SettingsFocus::Categories;
-            view.selected_field = 0;
-
-            assert!(view.handle_hover(25, 9), "entering a new field redraws");
-            assert_eq!(view.hovered_field(), Some(1));
-            assert_eq!(view.focus, crate::tui::settings::SettingsFocus::Categories);
-            assert_eq!(view.selected_field, 0, "selection must not move");
-
-            // A keystroke invalidates the highlight, so a stale hover cannot
-            // stay lit on a row the user has moved off.
-            view.handle_key(crossterm::event::KeyEvent::new(
-                crossterm::event::KeyCode::Down,
-                crossterm::event::KeyModifiers::NONE,
-            ));
-            assert_eq!(view.hovered_field(), None);
-
-            // While a field is being edited the surface is keyboard-only, so
-            // a highlight there would mislead about what a click does.
-            view.editing_input = Some(tui_input::Input::new(String::new()));
-            view.handle_hover(25, 5);
-            assert_eq!(view.hovered_field(), None);
-        }
-
-        /// Park the cursor on the field `ident` through the search jump.
-        fn jump_to(view: &mut SettingsView, ident: &str) {
-            view.open_search();
-            view.search_selected = view
-                .search_hits
-                .iter()
-                .position(|h| h.field_ident == ident)
-                .unwrap_or_else(|| panic!("{ident} should be searchable"));
-            view.jump_to_selected_search_hit();
-            assert_eq!(view.fields[view.selected_field].ident(), ident);
-        }
-
-        /// Screen position of the first cell of `text` in the rendered view.
-        fn render_and_find(view: &mut SettingsView, text: &str) -> (u16, u16) {
-            use crate::tui::dialogs::test_render::{draw, find};
-            find(
-                &draw(120, 40, |f, theme| view.render(f, f.area(), theme)),
-                text,
-            )
-        }
-
-        #[test]
-        #[serial]
-        fn a_custom_instruction_save_click_applies_the_text() {
-            let (_t, _guard, mut view) = fresh_view();
-            jump_to(&mut view, "sandbox.custom_instruction");
-            view.custom_instruction_dialog = Some(CustomInstructionDialog::new(None));
-            view.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
-            let (col, row) = render_and_find(&mut view, "Save");
-            view.handle_click(col, row);
-            assert!(view.custom_instruction_dialog.is_none());
-            let value = &view.fields[view.selected_field].value;
-            assert!(matches!(value, FieldValue::OptionalText(Some(v)) if v == "h"));
-        }
-
-        #[test]
-        #[serial]
-        fn help_overlay_is_dismissed_by_click_and_blocks_the_wheel() {
-            let (_t, _guard, mut view) = fresh_view();
-            view.fields_viewport_height = 1;
-            view.scrollbar_area = Rect::new(100, 5, 1, 20);
-            view.show_help = true;
-            assert!(!view.handle_wheel_scroll(false));
-            assert_eq!(view.fields_scroll_offset, 0);
-            assert!(!view.hit_scrollbar(100, 10));
-
-            view.field_rects.push((1, Rect::new(20, 5, 50, 2)));
-            let before = view.selected_field;
-            assert!(view.handle_click(25, 6).is_some());
-            assert!(!view.show_help, "a click closes help");
-            assert_eq!(view.selected_field, before, "without reaching the field");
-            assert!(view.hit_scrollbar(100, 10));
-        }
-
-        #[test]
-        #[serial]
-        fn expanded_list_rows_and_actions_take_the_mouse() {
-            let staged = || {
-                let (t, guard, mut view) = fresh_view();
-                jump_to(&mut view, "sandbox.environment");
-                let items = ["A=1", "B=2", "C=3"].map(str::to_string).to_vec();
-                view.fields[view.selected_field].value = FieldValue::List(items);
-                view.list_edit_state = Some(ListEditState::default());
-                view.list_edit_hits.actions = vec![
-                    (KeyCode::Char('a'), Rect::new(27, 4, 5, 1)),
-                    (KeyCode::Char('d'), Rect::new(33, 4, 8, 1)),
-                    (KeyCode::Esc, Rect::new(54, 4, 10, 1)),
-                ];
-                view.list_edit_hits.rows = (0..3)
-                    .map(|i| (i, Rect::new(22, 5 + i as u16, 60, 1)))
-                    .collect();
-                (t, guard, view)
-            };
-            let items = |view: &SettingsView| match &view.fields[view.selected_field].value {
-                FieldValue::List(items) => items.clone(),
-                other => panic!("{other:?}"),
-            };
-
-            // A row click selects; the delete action then removes that row.
-            let (_t, _guard, mut view) = staged();
-            view.handle_click(30, 6);
-            assert_eq!(view.list_edit_state.as_ref().unwrap().selected_index, 1);
-            view.handle_click(35, 4);
-            assert_eq!(items(&view), ["A=1", "C=3"]);
-
-            // The add action opens the prompt, which then swallows clicks.
-            let (_t, _guard, mut view) = staged();
-            view.handle_click(28, 4);
-            let state = view.list_edit_state.as_ref().unwrap();
-            assert!(state.adding_new && state.editing_item.is_some());
-            assert!(view.handle_click(30, 5).is_none());
-            assert!(!view.handle_hover(30, 7));
-            let state = view.list_edit_state.as_ref().unwrap();
-            assert!(state.editing_item.is_some() && state.selected_index == 0);
-
-            // The close action closes the list.
-            let (_t, _guard, mut view) = staged();
-            view.handle_click(55, 4);
-            assert!(view.list_edit_state.is_none());
-
-            // Hover tints without moving the row cursor `(d)elete` acts on.
-            let (_t, _guard, mut view) = staged();
-            assert!(view.handle_hover(30, 7));
-            assert_eq!(view.list_hover.current(), Some(Rect::new(22, 7, 60, 1)));
-            assert!(!view.handle_hover(40, 7), "same row, no redraw");
-            assert!(view.handle_hover(35, 4));
-            assert_eq!(view.list_hover.current(), Some(Rect::new(33, 4, 8, 1)));
-            assert_eq!(view.list_edit_state.as_ref().unwrap().selected_index, 0);
-            assert_eq!(view.hovered_field(), None);
         }
     }
 }

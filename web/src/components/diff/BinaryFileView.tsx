@@ -49,7 +49,7 @@ function DownloadView({ sessionId, filePath }: { sessionId: string; filePath: st
         <button type="button" onClick={() => void download()} className={BUTTON_SECONDARY_SM}>
           Download
         </button>
-        {failed && <span className="text-[12px] text-status-error-text">Download failed</span>}
+        {failed && <span className="text-[12px] md:text-meta text-status-error-text">Download failed</span>}
       </div>
     </Centered>
   );

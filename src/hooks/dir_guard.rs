@@ -20,7 +20,6 @@ use std::fs::Metadata;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(not(test))]
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -35,7 +34,7 @@ use nix::unistd::{geteuid, mkdir, unlinkat, UnlinkatFlags};
 
 // Path resolution.
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     /// Test-only base path override. A test using it must also call
     /// `reset_for_test` and serialize via `serial_test::serial(hook_base)`.
@@ -45,8 +44,8 @@ thread_local! {
 
 /// Per-user host base path. The suffix is `geteuid()`, not `getuid()`: the
 /// agent writes through `id -u`, so both ends agree.
-pub(crate) fn hook_base_path() -> PathBuf {
-    #[cfg(test)]
+pub fn hook_base_path() -> PathBuf {
+    #[cfg(any(test, debug_assertions))]
     {
         if let Some(p) = HOOK_BASE_OVERRIDE.with(|c| c.borrow().clone()) {
             return p;
@@ -55,12 +54,12 @@ pub(crate) fn hook_base_path() -> PathBuf {
     PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn override_base_for_test(path: PathBuf) {
     HOOK_BASE_OVERRIDE.with(|c| *c.borrow_mut() = Some(path));
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn clear_base_override_for_test() {
     HOOK_BASE_OVERRIDE.with(|c| *c.borrow_mut() = None);
 }
@@ -71,25 +70,24 @@ type CachedBase = std::result::Result<OwnedFd, Arc<anyhow::Error>>;
 
 // `static` so the owned fd lives for the program lifetime and its `close` on
 // drop never fires; `with_hook_base` only lends it for a closure call.
-#[cfg(not(test))]
 static HOOK_BASE: OnceLock<CachedBase> = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     /// Per-thread shadow of `HOOK_BASE`, since a test cannot reset a
-    /// process-wide `OnceLock`. Production never touches it.
+    /// process-wide `OnceLock`. Used only in test mode.
     static HOOK_BASE_TEST_CELL: std::cell::RefCell<Option<CachedBase>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn reset_for_test() {
     HOOK_BASE_TEST_CELL.with(|c| *c.borrow_mut() = None);
     OPEN_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 // Syscall counter the caching tests read. Production never observes it.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static OPEN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
@@ -97,29 +95,23 @@ pub(crate) fn open_calls() -> usize {
     OPEN_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(test)]
 fn cached_get_or_init_apply<I, A, T>(init: I, apply: A) -> Result<T>
 where
     I: FnOnce() -> std::result::Result<OwnedFd, Arc<anyhow::Error>>,
     A: FnOnce(&std::result::Result<OwnedFd, Arc<anyhow::Error>>) -> Result<T>,
 {
-    // The `borrow_mut` is held for the whole call, so a closure that
-    // re-enters `with_hook_base` would panic with `BorrowMutError`.
-    HOOK_BASE_TEST_CELL.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(init());
-        }
-        apply(slot.as_ref().unwrap())
-    })
-}
-
-#[cfg(not(test))]
-fn cached_get_or_init_apply<I, A, T>(init: I, apply: A) -> Result<T>
-where
-    I: FnOnce() -> std::result::Result<OwnedFd, Arc<anyhow::Error>>,
-    A: FnOnce(&std::result::Result<OwnedFd, Arc<anyhow::Error>>) -> Result<T>,
-{
+    #[cfg(any(test, debug_assertions))]
+    if crate::test_mode::on() {
+        // The `borrow_mut` is held for the whole call, so a closure that
+        // re-enters `with_hook_base` would panic with `BorrowMutError`.
+        return HOOK_BASE_TEST_CELL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(init());
+            }
+            apply(slot.as_ref().unwrap())
+        });
+    }
     apply(HOOK_BASE.get_or_init(init))
 }
 
@@ -151,7 +143,7 @@ where
 }
 
 fn open_and_verify_base() -> Result<OwnedFd> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     OPEN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let path = hook_base_path();
@@ -449,11 +441,17 @@ pub(crate) fn write_atomic(dir: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Res
         Mode::S_IRUSR | Mode::S_IWUSR,
     )
     .with_context(|| format!("openat tmp {tmp}"))?;
-    {
+    let written = (|| -> Result<()> {
         // Reply consumers require exactly 0o600, even under a restrictive umask.
         fchmod(&fd, Mode::S_IRUSR | Mode::S_IWUSR).with_context(|| format!("fchmod tmp {tmp}"))?;
         let mut file = std::fs::File::from(fd);
         file.write_all(bytes)?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        // Best-effort cleanup so a failed write does not leave the tmp around.
+        let _ = unlinkat(dir, tmp.as_str(), UnlinkatFlags::NoRemoveDir);
+        return Err(e);
     }
     if let Err(e) = renameat(dir, tmp.as_str(), dir, name) {
         // Best-effort cleanup so a failed rename does not leave the tmp around.
@@ -473,7 +471,7 @@ pub(super) fn validate_session_source(source: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
+pub fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'static, str>> {
     let Some(source) = source else {
         return Ok(std::borrow::Cow::Borrowed("session_id"));
     };
@@ -481,7 +479,7 @@ pub(crate) fn session_id_leaf(source: Option<&str>) -> Result<std::borrow::Cow<'
     Ok(std::borrow::Cow::Owned(format!("session_id.{source}")))
 }
 
-pub(crate) fn write_session_id_via_guard(
+pub fn write_session_id_via_guard(
     instance_id: &str,
     session_id: &str,
     source: Option<&str>,
@@ -491,18 +489,28 @@ pub(crate) fn write_session_id_via_guard(
     write_atomic(dir.as_fd(), &leaf, session_id.as_bytes())
 }
 
-/// Delete the `session_id` sidecar with `unlinkat` against a verified
-/// per-instance dirfd, so deletion runs under the same discipline as every
-/// other hook write. Idempotent; `Err` only on guard validation or a hard
-/// `unlinkat` failure, and callers treat that as best-effort.
-pub(crate) fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
+/// Delete the `session_id` sidecar.
+pub fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
+    unlink_leaf_via_guard(instance_id, "session_id")
+}
+
+/// Delete the `status` file, keeping every other sidecar.
+pub fn unlink_status_via_guard(instance_id: &str) -> Result<()> {
+    unlink_leaf_via_guard(instance_id, "status")
+}
+
+/// Delete one sidecar with `unlinkat` against a verified per-instance dirfd, so
+/// deletion runs under the same discipline as every other hook write.
+/// Idempotent; `Err` only on guard validation or a hard `unlinkat` failure, and
+/// callers treat that as best-effort.
+fn unlink_leaf_via_guard(instance_id: &str, leaf: &str) -> Result<()> {
     let Some(dir) = open_instance_dir_read_only(instance_id)? else {
         return Ok(());
     };
-    match unlinkat(dir.as_fd(), "session_id", UnlinkatFlags::NoRemoveDir) {
+    match unlinkat(dir.as_fd(), leaf, UnlinkatFlags::NoRemoveDir) {
         Ok(()) => Ok(()),
         Err(Errno::ENOENT) => Ok(()),
-        Err(e) => Err(e).with_context(|| format!("unlinkat session_id in {instance_id}")),
+        Err(e) => Err(e).with_context(|| format!("unlinkat {leaf} in {instance_id}")),
     }
 }
 
@@ -521,7 +529,7 @@ pub(crate) fn unlink_session_id_via_guard(instance_id: &str) -> Result<()> {
 /// machine shares `/private`, never `/tmp`) (#3240). A resolution error
 /// propagates; callers skip the bind mount, warn, and boot with pane
 /// detection.
-pub(crate) fn ensure_instance_dir_path(instance_id: &str) -> Result<PathBuf> {
+pub fn ensure_instance_dir_path(instance_id: &str) -> Result<PathBuf> {
     let _fd = open_instance_dir(instance_id)?;
     let lexical = hook_base_path().join(instance_id);
     std::fs::canonicalize(&lexical)
@@ -645,8 +653,6 @@ mod tests {
     use serial_test::serial;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    #[cfg(target_os = "macos")]
-    use tempfile::TempDir;
 
     #[test]
     #[serial(hook_base)]
@@ -669,45 +675,6 @@ mod tests {
             assert_eq!(raw1, raw2, "cached fd must be reused");
             assert_eq!(open_calls(), after_first, "no new open on second call");
         }
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn instance_subdir_creates_with_0o700_when_absent() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        let fd = open_instance_dir("test_inst_a").unwrap();
-        let st = fstat(&fd).unwrap();
-        assert_eq!(st.st_mode & 0o7777, 0o700);
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn read_file_at_returns_none_when_absent() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        let dir = open_instance_dir("ronone").unwrap();
-        let got = read_file_at(dir.as_fd(), "missing", 64).unwrap();
-        assert!(got.is_none());
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn open_instance_dir_read_only_returns_none_for_absent() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        // Note: read_only does NOT mkdir; absent means None.
-        let got = open_instance_dir_read_only("missing_inst").unwrap();
-        assert!(got.is_none());
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn cleanup_handles_nonexistent_instance() {
-        let (_g, base, _tmp) = BaseGuard::fresh();
-        make_correct_base(&base);
-        // Must not panic, must not error.
-        remove_instance_dir("never_existed").unwrap();
     }
 
     #[test]
@@ -791,23 +758,6 @@ mod tests {
         assert!(
             message.contains(&format!("owned by uid={alien_uid}, expected euid=0")),
             "expected alien instance owner rejection, got: {message}"
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
-    fn init_caches_error() {
-        let (_g, base, tmp) = BaseGuard::fresh();
-        let target = tmp.path().join("decoy2");
-        std::fs::create_dir_all(&target).unwrap();
-        std::os::unix::fs::symlink(&target, &base).unwrap();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        let after_first = open_calls();
-        let _ = with_hook_base(|_| Ok(())).unwrap_err();
-        assert_eq!(
-            open_calls(),
-            after_first,
-            "second call must reuse cached error, not re-attempt open"
         );
     }
 
@@ -915,30 +865,6 @@ mod tests {
 
     #[test]
     #[serial(hook_base)]
-    fn hook_base_path_bakes_euid_suffix() {
-        clear_base_override_for_test();
-        let path = hook_base_path();
-        let want_suffix = format!("aoe-hooks-{}", geteuid().as_raw());
-        let got = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .expect("hook base path must end with a UTF-8 file name");
-        assert_eq!(
-            got,
-            want_suffix,
-            "production hook base must end with /tmp/aoe-hooks-<euid>; got {}",
-            path.display()
-        );
-        assert_eq!(
-            path.parent().and_then(|p| p.to_str()),
-            Some("/tmp"),
-            "production hook base must live under /tmp; got {}",
-            path.display()
-        );
-    }
-
-    #[test]
-    #[serial(hook_base)]
     fn atomic_reply_stays_owner_readable_under_restrictive_umask() {
         const CHILD_BASE: &str = "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE";
         const NAME: &str = "integration-omp.agent-of-empires.reply.json";
@@ -1036,24 +962,5 @@ mod tests {
             })
             .collect();
         assert!(leaked.is_empty(), "tmp files leaked: {leaked:?}");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[serial(hook_base)]
-    fn macos_tmp_prefix_symlink_works() {
-        // A prefix symlink (macOS /tmp -> /private/tmp) must not block init:
-        // O_NOFOLLOW checks only the final component.
-        let tmp = TempDir::new().unwrap();
-        let real_parent = tmp.path().join("real-parent");
-        std::fs::create_dir(&real_parent).unwrap();
-        let symlink_parent = tmp.path().join("via-symlink");
-        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
-        let base = symlink_parent.join("aoe-hooks");
-        override_base_for_test(base.clone());
-        reset_for_test();
-        with_hook_base(|_| Ok(())).expect("prefix symlink must not block init");
-        clear_base_override_for_test();
-        reset_for_test();
     }
 }

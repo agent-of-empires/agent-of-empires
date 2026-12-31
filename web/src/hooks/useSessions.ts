@@ -16,7 +16,16 @@ import {
   type WriteResult,
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
-import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import {
+  isServerDown,
+  noteDaemonChanged,
+  setAuthLockout,
+  setServerDown,
+  wasAuthRejected,
+} from "../lib/connectionState";
+import { reportError } from "../lib/logger";
+import { pauseMs, READ_RETRY_PAUSE_MS, RESUME_RETRY_WINDOW_MS } from "../lib/readRetry";
+import { LIVENESS_INTERVAL_MS, listen, RESUME_DIAL_GRACE_MS, SUSPEND_GAP_MS } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -31,6 +40,7 @@ import {
 
 const POLL_INTERVAL = 3000;
 const POLL_DEADLINE_MS = 15000;
+const POLL_STALL_MS = 10000;
 
 const keepIfSame = (next: string[]) => (prev: string[]) => (sameList(prev, next) ? prev : next);
 const keepIfSameOrder = (next: GroupOrder) => (prev: GroupOrder) => {
@@ -67,20 +77,34 @@ function mergeSession(session: SessionResponse, previous: SessionResponse): Sess
     structured_view_off: session.structured_view_off ?? previous.structured_view_off,
     // Only the list sets it.
     queue_reason: session.queue_reason ?? previous.queue_reason,
+    // Likewise only the list overlays the subagent rows.
+    subagents: session.subagents ?? previous.subagents,
+    subagents_total: session.subagents_total ?? previous.subagents_total,
   };
 }
 
 interface PushedStatus {
   status: SessionResponse["status"];
   cursor: RuntimeCursor;
+  /** The published row's, so Last activity ranks it by the Daemon's Idle time until a list read covers the push. */
+  lastIdleAt?: string;
 }
 
 /** A pushed status wins over a row observation of the same epoch only while it is newer than that observation. */
 const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
   held.cursor.epoch === observed.epoch && held.cursor.revision > observed.revision;
 
+/** The Daemon's Idle stamp only moves forward, so a delayed frame never replaces a later one a mutation installed. */
+const laterIdle = (row: string | null | undefined, pushed: string) =>
+  row && Date.parse(row) > Date.parse(pushed) ? row : pushed;
+
+const applyHeld = (row: SessionResponse, held: PushedStatus): SessionResponse =>
+  held.lastIdleAt
+    ? { ...row, status: held.status, last_idle_at: laterIdle(row.last_idle_at, held.lastIdleAt) }
+    : { ...row, status: held.status };
+
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
-  return held && outranks(held, observed) ? { ...row, status: held.status } : row;
+  return held && outranks(held, observed) ? applyHeld(row, held) : row;
 }
 
 export function useSessions() {
@@ -97,6 +121,7 @@ export function useSessions() {
   // What the Daemon last served, apart from this browser's own picks shown ahead of it.
   const [polledSidebarView, setPolledSidebarView] = useState<SidebarView | null>(null);
   const [groupOrder, setGroupOrder] = useState<GroupOrder>({});
+  const [hiddenGroups, setHiddenGroups] = useState<Record<string, string[]>>({});
   // This Client's own writes of each shared value, so a poll that predates one cannot undo it.
   const orderHold = useRef(newWriteHold());
   const repositoryHold = useRef(newWriteHold());
@@ -113,6 +138,7 @@ export function useSessions() {
   const [error, setError] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [trashedCount, setTrashedCount] = useState(0);
+  const [incomplete, setIncomplete] = useState(false);
   const [trashEpoch, setTrashEpoch] = useState<string | null>(null);
   // The last trash read failed or timed out; cleared by the next one that lands.
   const [trashError, setTrashError] = useState(false);
@@ -133,6 +159,8 @@ export function useSessions() {
   // GET admission is global; only installed rows attest individual mutation receipts.
   const floorGet = useRef<RuntimeCursor | null>(null);
   const abandonedEpochs = useRef(new Set<string>());
+  // A read this Client gave up for a newer one, or one refused for sign-in, is not a failure.
+  const readFailed = useRef(false);
 
   // A receipt from a restarted Daemon abandons the installed epoch, so a read of it still in flight cannot
   // replace what this Client just wrote.
@@ -238,17 +266,21 @@ export function useSessions() {
   );
 
   const applyResult = useCallback(
-    (data: SessionsEnvelope | null) => {
+    (data: SessionsEnvelope | null, authRejected = false) => {
       setLoaded(true);
       if (data !== null) {
         setError(false);
-        setServerDown(false);
+        if (isServerDown()) {
+          setServerDown(false);
+          reportError("server up", { level: "info", target: "sessions.lifecycle" });
+        }
         const cursor = data.cursor;
         const floor = floorGet.current;
         if (abandonedEpochs.current.has(cursor.epoch)) return;
         if (floor?.epoch === cursor.epoch && cursor.revision < floor.revision) return;
-        const newEpoch = !!floor && floor.epoch !== cursor.epoch;
-        if (newEpoch) abandonedEpochs.current.add(floor.epoch);
+        // Before the first epoch, a failed read may be all that showed of a restart.
+        const newEpoch = floor ? floor.epoch !== cursor.epoch : readFailed.current;
+        if (floor && newEpoch) abandonedEpochs.current.add(floor.epoch);
         floorGet.current = cursor;
         if (newEpoch) noteDaemonChanged();
         const present = new Set(data.sessions.map((s) => s.id));
@@ -264,16 +296,19 @@ export function useSessions() {
         for (const id of present) noteSeen(id, cursor);
         liveIdsRef.current = present;
         setTrashedCount(data.trashed_count ?? 0);
+        setIncomplete(data.incomplete ?? false);
         setState((prev) => {
           const sessions = data.sessions
             .filter((s) => !gone(s.id))
             .map((s) => withPushedStatus(s, cursor, prev.pushed.get(s.id)));
           const rowById = new Map(sessions.map((s) => [s.id, s]));
           let pushed: Map<string, PushedStatus> | undefined;
+          let awaitingEpoch = false;
           for (const [id, held] of prev.pushed) {
+            const waiting = held.cursor.epoch !== cursor.epoch && !abandonedEpochs.current.has(held.cursor.epoch);
+            awaitingEpoch ||= waiting;
             // A trash read must observe rows omitted by the live list.
             if (trashWantedRef.current && !present.has(id)) continue;
-            const waiting = held.cursor.epoch !== cursor.epoch && !abandonedEpochs.current.has(held.cursor.epoch);
             if (!present.has(id) || !(outranks(held, cursor) || waiting)) {
               pushed ??= new Map(prev.pushed);
               pushed.delete(id);
@@ -317,7 +352,7 @@ export function useSessions() {
             observedById,
             epoch: cursor.epoch,
             pushed: pushed ?? prev.pushed,
-            observationCurrent: true,
+            observationCurrent: !awaitingEpoch,
           };
         });
         const read: SharedRead = { cursor };
@@ -333,6 +368,7 @@ export function useSessions() {
           read.groups = data.group_order ?? {};
           setGroupOrder(keepIfSameOrder(read.groups));
         }
+        setHiddenGroups(keepIfSameOrder(data.hidden_groups ?? {}));
         const polledView = data.sidebar_view ?? DEFAULT_SIDEBAR_VIEW;
         setPolledSidebarView((prev) => (prev && sameView(prev, polledView) ? prev : polledView));
         if (pollMayReplace(viewHold.current, cursor)) {
@@ -343,7 +379,14 @@ export function useSessions() {
         for (const listener of sharedReadListeners.current) listener(read);
       } else {
         setError(true);
-        setServerDown(true);
+        if (!authRejected) {
+          readFailed.current = true;
+          setAuthLockout(null);
+          if (!isServerDown()) {
+            setServerDown(true);
+            reportError("server down", { level: "info", target: "sessions.lifecycle" });
+          }
+        }
         setState((previous) => (previous.observationCurrent ? { ...previous, observationCurrent: false } : previous));
       }
     },
@@ -437,32 +480,48 @@ export function useSessions() {
   }, [syncTrash]);
 
   const refreshList = useRef<(() => void) | null>(null);
+  const retryList = useRef<(() => void) | null>(null);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
     let refreshQueued = false;
+    let lastReadStartedAt = 0;
+    // When the page last came back, so a read it fails before its network is up gets a pause instead of the banner.
+    let resumedAt = 0;
+    let nextPollAt = 0;
     const scheduleNext = () => {
       controller = undefined;
       if (refreshQueued) {
         refreshQueued = false;
         void readList(false);
       } else {
+        nextPollAt = Date.now() + POLL_INTERVAL;
         timer = setTimeout(() => void readList(true), POLL_INTERVAL);
       }
     };
     const readList = async (poll: boolean) => {
+      lastReadStartedAt = Date.now();
       const request = new AbortController();
       controller = request;
       deadline = setTimeout(() => {
         request.abort();
-        applyResult(null);
+        reportError("poll deadline", { level: "info", target: "sessions.lifecycle" });
+        applyResult(null, wasAuthRejected(request.signal));
         scheduleNext();
       }, POLL_DEADLINE_MS);
-      const data = await fetchSessions(request.signal);
+      let data = await fetchSessions(request.signal);
+      // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
+      // same deadline, before saying down. A known auth rejection is not a connection cut. A phone's return fails
+      // its first read before the network is back, so that one waits for the network first.
+      if (data === null && controller === request && !wasAuthRejected(request.signal)) {
+        readFailed.current = true;
+        if (Date.now() - resumedAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS);
+        if (controller === request) data = await fetchSessions(request.signal);
+      }
       if (controller !== request) return;
       clearTimeout(deadline);
-      applyResult(data);
+      applyResult(data, wasAuthRejected(request.signal));
       if (poll) void syncTrash();
       scheduleNext();
     };
@@ -474,9 +533,73 @@ export function useSessions() {
         void readList(false);
       }
     };
+    // A read still in flight may be the one hanging, so it is dropped rather than waited on.
+    const retry = () => {
+      refreshQueued = false;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      const active = controller;
+      controller = undefined;
+      active?.abort();
+      void readList(false);
+    };
+    retryList.current = retry;
+    const logLifecycle = (message: string) => reportError(message, { level: "info", target: "sessions.lifecycle" });
+    // A suspended page's timers may not fire on return, so any return always redials and restarts the poll loop.
+    // A burst of resume events is deduped by when the last read actually started.
+    const onResume = (event: string) => {
+      logLifecycle(`${event} ${document.visibilityState}`);
+      if (document.visibilityState !== "visible") return;
+      resumedAt = Date.now();
+      // A read in flight across a network change may be hanging, so online always redials.
+      // When the Daemon is marked down, the first resume redials even inside the grace window, but a probe it
+      // just started stays in flight: a later event in the same burst must not abort it and start another.
+      if (
+        event !== "online" &&
+        Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS &&
+        (!isServerDown() || controller !== undefined)
+      ) {
+        logLifecycle("resume skip deduped");
+        return;
+      }
+      logLifecycle(`resume retry inflight=${controller !== undefined} down=${isServerDown()}`);
+      retry();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        logLifecycle(`visibility ${document.visibilityState}`);
+        return;
+      }
+      onResume("visibility");
+    };
+    const onPageshow = () => onResume("pageshow");
+    const onOnline = () => onResume("online");
+    const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    const stopPageshow = listen(onPageshow, [window, "pageshow"]);
+    const stopOnline = listen(onOnline, [window, "online"]);
+    // Recovery must not depend on page events while visible: a skipped interval means the page was suspended, and a
+    // visible page with no read started for POLL_STALL_MS has a dead poll loop. A hidden page redials on its return.
+    let lastTick = Date.now();
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      const gap = now - lastTick;
+      lastTick = now;
+      if (document.visibilityState !== "visible") return;
+      if (
+        gap > SUSPEND_GAP_MS ||
+        (controller === undefined && now > nextPollAt && now - lastReadStartedAt > POLL_STALL_MS)
+      ) {
+        onResume("watchdog");
+      }
+    }, LIVENESS_INTERVAL_MS);
     void readList(true);
     return () => {
+      stopOnline();
+      stopVisibility();
+      stopPageshow();
+      clearInterval(watchdog);
       refreshList.current = null;
+      retryList.current = null;
       clearTimeout(timer);
       clearTimeout(deadline);
       const active = controller;
@@ -491,24 +614,34 @@ export function useSessions() {
     void syncTrash();
   }, [syncTrash]);
 
+  /** Reads the list now, dropping a read still in flight instead of queueing behind it. */
+  const retry = useCallback(() => retryList.current?.(), []);
+
   // The server sends a move only after publishing a snapshot that includes it, and stamps it with that cursor.
-  const applyPushedStatus = useCallback((id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
-    if (abandonedEpochs.current.has(cursor.epoch)) return;
-    setState((prev) => {
-      const held = prev.pushed.get(id);
-      if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return prev;
-      const observed = prev.observedById[id];
-      if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-      const pushed = new Map(prev.pushed);
-      pushed.set(id, { status, cursor });
-      return {
-        ...prev,
-        pushed,
-        sessions:
-          prev.epoch === cursor.epoch ? prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) : prev.sessions,
-      };
-    });
-  }, []);
+  const applyPushedStatus = useCallback(
+    (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
+      if (abandonedEpochs.current.has(cursor.epoch)) return;
+      setState((prev) => {
+        const held = prev.pushed.get(id);
+        if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return prev;
+        const observed = prev.observedById[id];
+        if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
+        const pushed = new Map(prev.pushed);
+        const update = { status, cursor, lastIdleAt };
+        pushed.set(id, update);
+        return {
+          ...prev,
+          pushed,
+          observationCurrent: prev.observationCurrent && prev.epoch === cursor.epoch,
+          sessions:
+            prev.epoch === cursor.epoch
+              ? prev.sessions.map((s) => (s.id === id ? applyHeld(s, update) : s))
+              : prev.sessions,
+        };
+      });
+    },
+    [],
+  );
 
   const setSessionStatus = useCallback((id: string, status: SessionResponse["status"]) => {
     setState((prev) => ({ ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) }));
@@ -599,6 +732,7 @@ export function useSessions() {
     sidebarView,
     polledSidebarView,
     groupOrder,
+    hiddenGroups,
     moveGroup,
     changeOrdering,
     orderingSaving,
@@ -607,6 +741,7 @@ export function useSessions() {
     error,
     loaded,
     trashedCount,
+    incomplete,
     // A restart installs a new epoch whose trash is unread, so a link to a trashed session must wait for it.
     trashLoaded: trashEpoch !== null && trashEpoch === state.epoch,
     trashError,
@@ -617,6 +752,7 @@ export function useSessions() {
     applySession,
     applySessionMutation,
     refresh,
+    retry,
     applyPushedStatus,
   };
 }

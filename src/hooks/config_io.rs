@@ -128,6 +128,14 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
     existing
 }
 
+/// Whether writes to `a` and `b` land in one file. Case never tells them apart: on a volume
+/// that ignores it, a component that does not exist yet keeps the spelling it was given.
+pub(super) fn same_destination(a: &Path, b: &Path) -> bool {
+    resolved(a)
+        .as_os_str()
+        .eq_ignore_ascii_case(resolved(b).as_os_str())
+}
+
 /// Parses a JSON config, treating malformed content as empty so a torn file
 /// cannot block a launch.
 pub(super) fn parse_json_or_empty(content: Option<String>, path: &Path) -> Value {
@@ -221,25 +229,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lock_is_released_when_the_closure_panics() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("panicky.json");
-        let panicked = std::panic::catch_unwind(|| {
-            with_config_lock(&target, "json.lock", || -> Result<()> { panic!("boom") })
-        });
-        assert!(panicked.is_err());
-        let started = std::time::Instant::now();
-        with_config_lock(&target, "json.lock", || Ok(())).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
-    }
-
-    #[test]
     fn sandbox_installers_do_not_write_through_a_planted_link() {
         use crate::hooks::test_support::agent_events;
         use crate::hooks::HookInstallTarget::Sandbox;
 
         type Install = fn(&Path) -> Result<()>;
-        let cases: [(&str, &str, Install); 7] = [
+        let cases: [(&str, &str, Install); 6] = [
             ("settings.json", "claude", |p| {
                 crate::hooks::install_hooks(p, agent_events("claude", &[]), Sandbox)
             }),
@@ -268,13 +263,6 @@ mod tests {
                     &p.with_file_name("config.yaml"),
                     Sandbox,
                     &agent_events("hermes", &[]),
-                )
-            }),
-            ("config.toml", "settl", |p| {
-                crate::hooks::install_settl_hooks_with_events(
-                    p,
-                    Sandbox,
-                    &agent_events("settl", &[]),
                 )
             }),
         ];

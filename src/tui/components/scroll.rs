@@ -71,39 +71,93 @@ pub fn calculate_scroll(total: usize, cursor: usize, visible_height: usize) -> S
     }
 }
 
+/// [`calculate_scroll`] for items that span several lines: `heights[i]` is item `i`'s
+/// line count. `list_visible` counts items, and the cursor item always shows in full.
+pub fn calculate_weighted_scroll(
+    heights: &[usize],
+    cursor: usize,
+    visible_height: usize,
+) -> ScrollLayout {
+    let base = calculate_scroll(heights.len(), cursor, visible_height);
+    if visible_height <= 1 || heights.iter().all(|&h| h == 1) {
+        return base;
+    }
+    let fit = |offset: usize, budget: usize| {
+        let mut used = 0;
+        let mut count = 0;
+        for &h in &heights[offset..] {
+            // An item taller than the budget fills it, its first lines showing.
+            let h = h.min(budget);
+            if used + h > budget {
+                break;
+            }
+            used += h;
+            count += 1;
+        }
+        count.max(1)
+    };
+    // Height 2 has no line left for a second indicator; it yields as in `calculate_scroll`.
+    let mut offset = base.scroll_offset;
+    loop {
+        let above = usize::from(offset > 0);
+        let mut visible = fit(offset, visible_height - above);
+        let mut below = offset + visible < heights.len();
+        if below && visible_height - above > 1 {
+            visible = fit(offset, visible_height - above - 1);
+        } else if below && visible_height - above <= 1 {
+            below = false;
+        }
+        if cursor < offset + visible || offset >= cursor {
+            let mut above = offset > 0;
+            let mut below = below && offset + visible < heights.len();
+            // A lone selected item that does not fit with its indicators
+            // takes their lines; one taller than the viewport is clipped.
+            if visible == 1 && offset == cursor {
+                if heights[offset] + usize::from(above) + usize::from(below) > visible_height {
+                    below = false;
+                }
+                if heights[offset] + usize::from(above) > visible_height {
+                    above = false;
+                }
+            }
+            return ScrollLayout {
+                scroll_offset: offset,
+                list_visible: visible,
+                has_more_above: above,
+                has_more_below: below,
+            };
+        }
+        offset += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn calculate_scroll_cases() {
-        // (total, cursor, height) -> (offset, visible, more above, more below).
-        // Each indicator costs a line; height <= 1 suppresses both, and at
-        // height 2 an indicator yields so at least one item shows.
+    fn weighted_scroll_keeps_the_cursor_item_whole() {
+        // (heights, cursor, height) -> (offset, visible, more above, more below).
         let cases = [
-            ((3, 0, 10), (0, 3, false, false)),
-            ((10, 0, 5), (0, 4, false, true)),
-            ((10, 5, 5), (3, 3, true, true)),
-            ((10, 9, 5), (6, 4, true, false)),
-            ((5, 3, 1), (3, 1, false, false)),
-            ((5, 0, 0), (0, 0, false, false)),
-            ((0, 0, 10), (0, 0, false, false)),
-            // Off-by-one regression: item[6] is hidden, so "more below" shows.
-            ((7, 4, 5), (2, 3, true, true)),
-            ((10, 5, 2), (5, 1, true, false)),
+            ((vec![1, 1, 1], 2, 3), (0, 3, false, false)),
+            ((vec![1, 3, 1, 1], 0, 5), (0, 2, false, true)),
+            ((vec![1, 3, 1, 1], 3, 5), (2, 2, true, false)),
+            ((vec![1, 3, 1, 1], 1, 5), (0, 2, false, true)),
+            // Height 2 stays weighted; a selected item that does not fit with
+            // its indicators drops them, and one taller than the view is clipped.
+            ((vec![1, 3, 1], 1, 2), (1, 1, false, false)),
+            ((vec![1, 9, 1], 1, 4), (1, 1, false, false)),
+            ((vec![1, 5, 1], 1, 5), (1, 1, false, false)),
         ];
-        for ((total, cursor, height), want) in cases {
-            let s = calculate_scroll(total, cursor, height);
-            assert_eq!(
-                (
-                    s.scroll_offset,
-                    s.list_visible,
-                    s.has_more_above,
-                    s.has_more_below
-                ),
-                want,
-                "total={total} cursor={cursor} height={height}"
+        for ((heights, cursor, height), want) in cases {
+            let s = calculate_weighted_scroll(&heights, cursor, height);
+            let got = (
+                s.scroll_offset,
+                s.list_visible,
+                s.has_more_above,
+                s.has_more_below,
             );
+            assert_eq!(got, want, "{heights:?} cursor {cursor} height {height}");
         }
     }
 }

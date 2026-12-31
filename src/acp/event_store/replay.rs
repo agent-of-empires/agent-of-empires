@@ -6,21 +6,263 @@ use anyhow::{Context, Result};
 use rusqlite::types::Type;
 use tracing::{trace, warn};
 
-use super::{EventStore, StoredEvent};
+use super::{EventStore, StoredCheckpoint, StoredEvent};
 use crate::acp::event_sender::EventMetadata;
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
 
+use crate::time::Timestamp;
+use std::collections::HashMap;
+/// The first event after the last gap in this batch, including a gap after the cursor.
+pub fn last_replay_gap_end(mut previous: u64, rows: &[StoredEvent]) -> Option<u64> {
+    let mut gap_end = None;
+    for row in rows {
+        let seq = row.seq;
+        if seq > previous.saturating_add(1) {
+            gap_end = Some(seq);
+        }
+        // Transcript pages can start before the control checkpoint.
+        previous = previous.max(seq);
+    }
+    gap_end
+}
+
 pub struct ReplayPage {
+    pub recorded_at: HashMap<u64, Timestamp>,
     pub events: Vec<StoredEvent>,
     pub last_scanned_seq: Option<u64>,
     pub has_more: bool,
     pub highest_seq: u64,
     pub lowest_seq: Option<u64>,
-    pub(crate) autonomous: Option<super::establishment::AutonomousCommit>,
+    pub autonomous: Option<super::establishment::AutonomousCommit>,
+}
+
+/// True when the cursor predates the replay floor: events it missed were evicted.
+pub fn cursor_evicted(since: u64, floor: Option<u64>) -> bool {
+    floor.is_some_and(|lo| since < lo.saturating_sub(1))
+}
+
+/// True when a forward cursor cannot resume from the retained rows: it is evicted or
+/// past the head. An empty store only accepts 0.
+pub fn cursor_outside_retained(since: u64, floor: Option<u64>, highest_seq: u64) -> bool {
+    match floor {
+        None => since != 0,
+        Some(_) => cursor_evicted(since, floor) || since > highest_seq,
+    }
+}
+
+/// A replay page with the replay floor read in the same snapshot, so retention cannot move
+/// between the rows, the head and the floor.
+pub struct ReplaySnapshot {
+    pub page: ReplayPage,
+    /// Lowest seq a forward cursor can resume from; see `events::replay_floor`.
+    pub floor: Option<u64>,
+}
+
+impl std::ops::Deref for ReplaySnapshot {
+    type Target = ReplayPage;
+    fn deref(&self) -> &ReplayPage {
+        &self.page
+    }
+}
+
+pub(in crate::acp) struct ControlReplay<'a> {
+    pub session_id: &'a str,
+    pub checkpoint: Option<StoredCheckpoint>,
+    pub head: u64,
+    pub switched_to: Option<String>,
+    pub pruned: bool,
+    pub autonomous: Option<super::establishment::AutonomousCommit>,
+    store: &'a EventStore,
+    snapshot: &'a rusqlite::Connection,
+}
+
+impl ControlReplay<'_> {
+    pub fn page(&self, since: u64, through: u64) -> Result<Vec<StoredEvent>> {
+        self.store
+            .try_replay_through_on(Some(self.snapshot), self.session_id, since, through)
+    }
 }
 
 impl EventStore {
+    /// Like `replay_through`, reading all pages from one snapshot.
+    #[track_caller]
+    fn try_replay_through_on(
+        &self,
+        snapshot: Option<&rusqlite::Connection>,
+        session_id: &str,
+        since: u64,
+        through: u64,
+    ) -> Result<Vec<StoredEvent>> {
+        #[cfg(any(test, debug_assertions))]
+        if self.through_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("bounded replay failed");
+        }
+        let scan = |conn: &rusqlite::Connection| {
+            events::scan_projected(
+                conn,
+                &self.schema,
+                session_id,
+                events::ScanWindow {
+                    bound: SeqBound::AfterThrough(since, through),
+                    order: Order::Asc,
+                    limit: None,
+                },
+                "seq,event_json,scope,qualification_json,created_at",
+                |row| {
+                    let seq = u64::try_from(row.get::<_, i64>(0)?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Integer, Box::new(error))
+                    })?;
+                    let qualification = row.get_ref(3)?.as_str_or_null().map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(3, Type::Text, Box::new(error))
+                    })?;
+                    let metadata = EventMetadata::decode_private(row.get(2)?, qualification)
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(3, Type::Text, error.into())
+                        })?;
+                    let json = row.get_ref(1)?.as_str().map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+                    })?;
+                    match serde_json::from_str::<Event>(json) {
+                        Ok(event) => {
+                            metadata.validate_for_event(&event).map_err(|error| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    3,
+                                    Type::Text,
+                                    error.into(),
+                                )
+                            })?;
+                            Ok(Some(StoredEvent {
+                                seq,
+                                event: Arc::new(event),
+                                metadata,
+                            }))
+                        }
+                        Err(error) if metadata.availability_denial => {
+                            Err(rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                Type::Text,
+                                Box::new(error),
+                            ))
+                        }
+                        Err(error) => {
+                            warn!(target: "acp.event_store", session = %session_id, seq, %error,
+                                "unknown or malformed historical event");
+                            Ok(None)
+                        }
+                    }
+                },
+            )
+        };
+        let events = match snapshot {
+            Some(conn) => scan(conn)?,
+            None => scan(&self.reader())?,
+        };
+        #[cfg(test)]
+        self.pause_retained_read(
+            session_id,
+            super::test_support::RetainedReadStage::Through(through),
+        );
+        #[cfg(any(test, debug_assertions))]
+        self.count_read(events.len());
+        Ok(events)
+    }
+
+    /// Keep all control-replay pages in one snapshot across retention and session clears.
+    /// On writer fallback, `fold` holds the writer lock and must not reacquire it.
+    #[track_caller]
+    pub(in crate::acp) fn with_control_replay<T>(
+        &self,
+        session_id: &str,
+        fold: impl FnOnce(ControlReplay<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let conn = self.reader();
+        let snapshot = conn.unchecked_transaction()?;
+        let checkpoint = Self::try_load_checkpoint(&conn, session_id)?;
+        let since = checkpoint.as_ref().map_or(0, |stored| stored.last_seq);
+        let (retained, autonomous) = Self::retained_publication_state(&conn, session_id)?;
+        let head = events::try_highest_seq(&conn, &self.schema, session_id)?.max(retained);
+        let pruned = since > 0
+            && since < head
+            && events::try_pruned_past(
+                &conn,
+                &self.schema,
+                session_id,
+                since,
+                super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+            )?;
+        let switched_to = self.try_last_switch(&conn, session_id, since)?;
+        fold(ControlReplay {
+            session_id,
+            checkpoint,
+            head,
+            switched_to,
+            pruned,
+            autonomous,
+            store: self,
+            snapshot: &snapshot,
+        })
+    }
+
+    fn try_last_switch(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        since: u64,
+    ) -> Result<Option<String>> {
+        let mut statement = conn.prepare(&format!(
+            "SELECT event_json FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'
+             AND seq > ?2 ORDER BY seq DESC",
+            self.schema.events_table()
+        ))?;
+        let mut rows = statement.query(rusqlite::params![
+            session_id,
+            i64::try_from(since).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(Event::AgentSwitched { to, .. }) =
+                serde_json::from_str(&row.get::<_, String>(0)?)
+            {
+                return Ok(Some(to));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The highest seq stored and the agent the last decodable
+    /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    #[track_caller]
+    pub fn try_head_and_last_switch(
+        &self,
+        session_id: &str,
+        since: u64,
+    ) -> Result<(
+        u64,
+        Option<String>,
+        Option<super::establishment::AutonomousCommit>,
+    )> {
+        let conn = self.reader();
+        let _snapshot = conn.unchecked_transaction()?;
+        let (retained, autonomous) = Self::retained_publication_state(&conn, session_id)?;
+        let head = events::try_highest_seq(&conn, &self.schema, session_id)?.max(retained);
+        let mut statement = conn.prepare(&format!(
+            "SELECT event_json FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'
+             AND seq > ?2 ORDER BY seq DESC",
+            self.schema.events_table()
+        ))?;
+        let mut rows = statement.query(rusqlite::params![
+            session_id,
+            i64::try_from(since).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(Event::AgentSwitched { to, .. }) =
+                serde_json::from_str(&row.get::<_, String>(0)?)
+            {
+                return Ok((head, Some(to), autonomous));
+            }
+        }
+        Ok((head, None, autonomous))
+    }
     pub fn replay_before(&self, session_id: &str, before: u64) -> Result<Vec<StoredEvent>> {
         Ok(self
             .page(session_id, SeqBound::Before(before), Order::Asc, None)?
@@ -32,12 +274,16 @@ impl EventStore {
     }
 
     /// Events with `since < seq <= through`, oldest first.
-    pub(crate) fn replay_through(
+    pub fn replay_through(
         &self,
         session_id: &str,
         since: u64,
         through: u64,
     ) -> Result<Vec<StoredEvent>> {
+        #[cfg(any(test, debug_assertions))]
+        if self.through_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("bounded replay failed");
+        }
         Ok(self
             .page(
                 session_id,
@@ -75,7 +321,9 @@ impl EventStore {
                 .position(|stored| is_user_turn_boundary(&stored.event))
                 .filter(|&i| i > 0)
             {
-                page.events.drain(0..i);
+                for stored in page.events.drain(0..i) {
+                    page.recorded_at.remove(&stored.seq);
+                }
             }
         }
         page.last_scanned_seq = page
@@ -87,7 +335,7 @@ impl EventStore {
     }
 
     /// Read one coherent retained page; `None` means the expected identity changed.
-    pub(crate) fn retained_page(
+    pub fn retained_page(
         &self,
         session_id: &str,
         since: u64,
@@ -102,7 +350,7 @@ impl EventStore {
             if expected_identity.is_some_and(|expected| expected != identity) {
                 return Ok(None);
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             self.pause_retained_read(session_id, super::test_support::RetainedReadStage::Snapshot);
             let table = self.schema.events_table();
             let (highest, lowest): (Option<i64>, Option<i64>) = tx.query_row(
@@ -123,7 +371,7 @@ impl EventStore {
             };
             let rows = {
                 let mut statement = tx.prepare(&format!(
-                    "SELECT seq, event_json, scope, qualification_json FROM {table}
+                    "SELECT seq, event_json, scope, qualification_json, created_at FROM {table}
                  WHERE session_id = ?1 AND seq {comparison} ?2
                  ORDER BY seq {order} LIMIT ?3"
                 ))?;
@@ -139,6 +387,7 @@ impl EventStore {
                             row.get::<_, String>(1)?,
                             row.get::<_, i64>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, i64>(4)?,
                         ))
                     },
                 )?;
@@ -150,15 +399,16 @@ impl EventStore {
             tx.commit()?;
             (rows, highest_seq, lowest_seq, identity, autonomous)
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.pause_retained_read(
             session_id,
             super::test_support::RetainedReadStage::BeforeDecode,
         );
+        let mut recorded_at = HashMap::new();
         let mut events = Vec::with_capacity(rows.len().min(limit));
         let mut last_scanned_seq = None;
         let mut has_more = false;
-        for (scanned, (seq, json, scope, qualification)) in rows.into_iter().enumerate() {
+        for (scanned, (seq, json, scope, qualification, ms)) in rows.into_iter().enumerate() {
             let seq = u64::try_from(seq).context("negative retained ACP sequence")?;
             let metadata = EventMetadata::decode_private(scope, qualification.as_deref())?;
             if scanned >= limit {
@@ -169,6 +419,9 @@ impl EventStore {
             match serde_json::from_str::<Event>(&json) {
                 Ok(event) => {
                     metadata.validate_for_event(&event)?;
+                    if let Some(at) = Timestamp::from_millis(ms) {
+                        recorded_at.insert(seq, at);
+                    }
                     events.push(StoredEvent {
                         seq,
                         event: Arc::new(event),
@@ -187,6 +440,7 @@ impl EventStore {
         }
         Ok(Some((
             ReplayPage {
+                recorded_at,
                 events,
                 last_scanned_seq,
                 has_more,
@@ -198,6 +452,14 @@ impl EventStore {
         )))
     }
 
+    pub fn replay_page_with_floor(
+        &self,
+        session_id: &str,
+        since: u64,
+        limit: Option<usize>,
+    ) -> Result<ReplaySnapshot> {
+        self.snapshot(session_id, SeqBound::After(since), Order::Asc, limit, true)
+    }
     fn page(
         &self,
         session_id: &str,
@@ -205,8 +467,32 @@ impl EventStore {
         order: Order,
         limit: Option<usize>,
     ) -> Result<ReplayPage> {
+        Ok(self.snapshot(session_id, bound, order, limit, false)?.page)
+    }
+    fn snapshot(
+        &self,
+        session_id: &str,
+        bound: SeqBound,
+        order: Order,
+        limit: Option<usize>,
+        with_floor: bool,
+    ) -> Result<ReplaySnapshot> {
         let conn = self.reader();
         let tx = conn.unchecked_transaction()?;
+        let floor = if with_floor {
+            #[cfg(any(test, debug_assertions))]
+            if self.floor_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("replay floor unavailable");
+            }
+            events::replay_floor(
+                &tx,
+                &self.schema,
+                session_id,
+                super::RETENTION_PINNED_EVENT_DISCRIMINANTS,
+            )?
+        } else {
+            None
+        };
         let (lowest, highest): (Option<i64>, Option<i64>) = tx.query_row(
             "SELECT MIN(seq),MAX(seq) FROM acp_events WHERE session_id=?1",
             [session_id],
@@ -223,6 +509,7 @@ impl EventStore {
             .context("negative lowest ACP sequence")?;
         #[cfg(test)]
         tests::AFTER_BOUNDS.with(|hook| hook.take().map(|run| run()));
+        let mut recorded_at = HashMap::new();
         let mut scanned = 0usize;
         let mut last_scanned_seq = None;
         let mut has_more = false;
@@ -235,7 +522,7 @@ impl EventStore {
                 order,
                 limit: limit.map(|n| n.saturating_add(1)),
             },
-            "seq,event_json,scope,qualification_json",
+            "seq,event_json,scope,qualification_json,created_at",
             |row| {
                 let seq = u64::try_from(row.get::<_, i64>(0)?).map_err(|error| {
                     rusqlite::Error::FromSqlConversionFailure(0, Type::Integer, Box::new(error))
@@ -261,6 +548,11 @@ impl EventStore {
                         metadata.validate_for_event(&event).map_err(|error| {
                             rusqlite::Error::FromSqlConversionFailure(3, Type::Text, error.into())
                         })?;
+                        if !matches!(bound, SeqBound::AfterThrough(..)) {
+                            if let Some(at) = Timestamp::from_millis(row.get(4)?) {
+                                recorded_at.insert(seq, at);
+                            }
+                        }
                         Ok(Some(StoredEvent {
                             seq,
                             event: Arc::new(event),
@@ -285,13 +577,19 @@ impl EventStore {
         let (retained_frontier, autonomous) = Self::retained_publication_state(&tx, session_id)?;
         let highest_seq = highest_seq.max(retained_frontier);
         tx.commit()?;
-        Ok(ReplayPage {
-            events,
-            last_scanned_seq,
-            has_more,
-            highest_seq,
-            lowest_seq,
-            autonomous,
+        #[cfg(any(test, debug_assertions))]
+        self.count_read(scanned);
+        Ok(ReplaySnapshot {
+            floor,
+            page: ReplayPage {
+                recorded_at,
+                events,
+                last_scanned_seq,
+                has_more,
+                highest_seq,
+                lowest_seq,
+                autonomous,
+            },
         })
     }
 }
@@ -308,252 +606,200 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
 
-    #[tokio::test]
-    async fn fixture_event_store_survives_app_state_drop() {
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
-        let store = std::sync::Arc::clone(&state.acp_event_store);
-        store
-            .record(
-                "retained",
-                1,
-                &agent_chunk("retained needle"),
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
+    fn bounds(store: &EventStore, session_id: &str) -> (Option<u64>, u64) {
+        let snapshot = store
+            .replay_page_with_floor(session_id, 0, Some(1))
             .unwrap();
-        drop(state);
-        store
-            .record(
-                "retained",
-                2,
-                &Event::ThinkingEnded,
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        let (page, _) = store
-            .retained_page("retained", 0, None, 8, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(seqs(&page.events), [1, 2]);
-        assert_eq!((page.highest_seq, page.lowest_seq), (2, Some(1)));
-        let hits = store.search_content("needle", 1);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].session_id, "retained");
+        (snapshot.floor, snapshot.highest_seq)
     }
 
-    #[tokio::test]
-    async fn retained_snapshot_reads_do_not_block_publication_or_other_readers() {
-        use crate::acp::supervisor::{BroadcastSink, ChannelSink};
-        use axum::{body::Body, http::Request, routing::get, Router};
-        use std::sync::{mpsc, Arc};
-        use std::time::Duration;
-        use tower::ServiceExt;
+    #[test]
+    fn cold_replay_keeps_answers_across_a_paired_retention_sweep() {
+        use crate::acp::control_cache::{hydrate, CheckpointGate, CHECKPOINT_INTERVAL};
+        use crate::acp::state::AgentName;
+        use crate::session::Status;
 
-        for stage in [RetainedReadStage::Snapshot, RetainedReadStage::BeforeDecode] {
-            let instance = crate::session::Instance::new("concurrent retained snapshot", "/tmp");
-            let id = instance.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![instance]);
-            let store = Arc::clone(&state.acp_event_store);
-            store
-                .record(
-                    &id,
-                    1,
-                    &user_prompt("original snapshot"),
-                    &crate::acp::event_sender::EventMetadata::history(),
+        for (answered, stale) in [(false, false), (true, false), (true, true)] {
+            let store = EventStore::temporary_for_test(2).unwrap();
+            let events = (1..=1023).map(|seq| match seq {
+                1..=996 => Event::AcpSessionAssigned {
+                    acp_session_id: "a".into(),
+                    connection_ready: false,
+                    native_subject: None,
+                },
+                997 => approval("a"),
+                998 => elicitation("q"),
+                1001 if answered => approval_resolved("a"),
+                1002 if answered => elicitation_resolved("q"),
+                _ => agent_chunk("x"),
+            });
+            record_projection(&store, "s", 1, events);
+            let gate = CheckpointGate::default();
+            let read = |agent: &str| {
+                let agent = AgentName(agent.into());
+                let (fold, _) = hydrate(&store, "s", agent, None, None, &gate);
+                let state = fold.state;
+                (
+                    state.sidebar_status(),
+                    state.pending_approvals.len(),
+                    state.pending_elicitations.len(),
                 )
-                .unwrap();
-            let (_, initial_identity) =
-                store.retained_page(&id, 0, None, 8, None).unwrap().unwrap();
-            let (entered, release) = gate_retained_read(&store, &id, stage);
-            let reader_store = Arc::clone(&store);
-            let reader_id = id.clone();
-            let reader = std::thread::spawn(move || {
-                reader_store.retained_page(&reader_id, 0, None, 8, Some(&initial_identity))
-            });
-            let deadline = Duration::from_secs(5);
-            entered
-                .recv_timeout(deadline)
-                .expect("retained reader must reach its gate");
-
-            let (tx, mut broadcasts) = tokio::sync::broadcast::channel(4);
-            let sink = ChannelSink::new(tx, Arc::clone(&store));
-            let (done, completed) = mpsc::channel();
-            let writer_id = id.clone();
-            let writer = std::thread::spawn(move || {
-                let persisted = sink.publish_persisted(
-                    "unrelated",
-                    1,
-                    &crate::acp::event_sender::AcpEventData::from_history(Event::ThinkingStarted),
-                ) && sink.publish_persisted(
-                    &writer_id,
-                    2,
-                    &crate::acp::event_sender::AcpEventData::from_history(Event::ThinkingEnded),
-                );
-                done.send(persisted).unwrap();
-            });
-            let publication = completed.recv_timeout(deadline);
-            let second = (stage == RetainedReadStage::BeforeDecode).then(|| {
-                let store = Arc::clone(&store);
-                let id = id.clone();
-                let (done, completed) = mpsc::channel();
-                let reader = std::thread::spawn(move || {
-                    let page = store.retained_page(&id, 0, None, 8, None);
-                    done.send(()).unwrap();
-                    page
-                });
-                let completion = completed.recv_timeout(deadline);
-                (reader, completion)
-            });
-            release.send(()).unwrap();
-            let (page, identity) = reader.join().unwrap().unwrap().unwrap();
-            writer.join().unwrap();
-            assert!(publication.expect("publication must finish before the reader is released"));
-            assert_eq!(broadcasts.try_recv().unwrap().session_id, "unrelated");
-            let published = broadcasts.try_recv().unwrap();
-            assert_eq!(
-                (published.session_id.as_str(), published.seq),
-                (id.as_str(), 2)
-            );
-            assert!(matches!(published.event.as_ref(), Event::ThinkingEnded));
-            assert_eq!(seqs(&store.replay_from("unrelated", 0).unwrap()), [1]);
-            assert_eq!(seqs(&page.events), [1]);
-            assert!(matches!(
-                page.events[0].event.as_ref(),
-                Event::UserPromptSent { .. }
-            ));
-            assert_eq!(
-                (page.highest_seq, page.lowest_seq, page.last_scanned_seq),
-                (1, Some(1), Some(1))
-            );
-            assert!(!page.has_more);
-            if let Some((reader, completion)) = second {
-                let (latest, latest_identity) = reader.join().unwrap().unwrap().unwrap();
-                completion.expect("another retained read must finish before decoding resumes");
-                assert_eq!(seqs(&latest.events), [1, 2]);
-                assert_ne!(latest_identity, identity);
+            };
+            let expected = if answered {
+                (Status::Running, 0, 0)
+            } else {
+                (Status::Waiting, 1, 1)
+            };
+            assert_eq!(read("old"), expected);
+            if !stale {
+                store.delete_checkpoint("s");
             }
-            let app = Router::new()
-                .route(
-                    "/api/sessions/{id}/acp/replay",
-                    get(crate::server::api::acp_replay),
-                )
-                .with_state(state);
-            let response = app.oneshot(Request::builder()
-                .uri(format!("/api/sessions/{id}/acp/replay?view=retained&history_identity={identity}"))
-                .body(Body::empty()).unwrap()).await.unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+            let raced = std::thread::scope(|scope| {
+                let (entered, release) = gate_retained_read(
+                    &store,
+                    "s",
+                    RetainedReadStage::Through(CHECKPOINT_INTERVAL),
+                );
+                let reader = scope.spawn(|| read("current"));
+                entered
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let pairs = || seqs(&store.try_replay_through_on(None, "s", 996, 1002).unwrap());
+                if answered {
+                    assert_eq!(pairs(), [997, 998, 1001, 1002]);
+                }
+                store
+                    .record("s", 1024, &agent_chunk("x"), &EventMetadata::history())
+                    .unwrap();
+                assert_eq!(pairs(), if answered { vec![] } else { vec![997, 998] });
+                release.send(()).unwrap();
+                reader.join().unwrap()
+            });
+            assert_eq!(store.load_checkpoint("s").unwrap().last_seq, 1023);
+            let before = store.rows_read();
+            let resumed = read("current");
+            assert_eq!(store.rows_read() - before, 1);
+            assert!(store.largest_read() <= CHECKPOINT_INTERVAL);
+            assert_eq!([raced, resumed], [expected; 2]);
         }
     }
 
     #[test]
-    fn retained_and_search_reads_share_private_memory_and_temporary_databases() {
-        for name in [":memory:", ""] {
-            let store =
-                EventStore::open(std::path::Path::new(name), 0, Default::default()).unwrap();
-            store
-                .record(
-                    "private",
-                    1,
-                    &agent_chunk("private needle"),
-                    &crate::acp::event_sender::EventMetadata::history(),
-                )
+    fn full_history_seed_keeps_the_checkpoint_tail_across_a_session_clear() {
+        use crate::acp::control_cache::{ControlStateCache, CHECKPOINT_INTERVAL};
+
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let cache = ControlStateCache::new();
+        let seed = || cache.seed(&store, "s", Default::default(), None).unwrap();
+        record_projection(&store, "s", 1, [agent_chunk("x"), approval("a")]);
+        assert_eq!(seed().state.pending_approvals.len(), 1);
+        let checkpoint = store.load_checkpoint("s").unwrap().last_seq;
+        let through = checkpoint + CHECKPOINT_INTERVAL;
+        store
+            .record(
+                "s",
+                checkpoint + 1,
+                &agent_chunk("y"),
+                &EventMetadata::history(),
+            )
+            .unwrap();
+        record_projection(&store, "s", through + 1, [approval_resolved("a")]);
+
+        let fold = std::thread::scope(|scope| {
+            let (entered, release) =
+                gate_retained_read(&store, "s", RetainedReadStage::Through(through));
+            let reader = scope.spawn(seed);
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
-            let (page, identity) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), [1]);
-            assert_eq!((page.highest_seq, page.lowest_seq), (1, Some(1)));
-            let hits = store.search_content("needle", 1);
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].session_id, "private");
-            store
-                .record(
-                    "private",
-                    2,
-                    &Event::ThinkingEnded,
-                    &crate::acp::event_sender::EventMetadata::history(),
-                )
-                .unwrap();
-            assert!(store
-                .retained_page("private", 0, None, 8, Some(&identity))
-                .unwrap()
-                .is_none());
-            let (latest, _) = store
-                .retained_page("private", 0, None, 8, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&latest.events), [1, 2]);
-        }
+            store.delete_session("s");
+            cache.forget("s");
+            assert!(store.replay_from("s", 0).unwrap().is_empty());
+            release.send(()).unwrap();
+            reader.join().unwrap()
+        });
+        assert!(fold.state.pending_approvals.is_empty());
+        assert_eq!(fold.last_seq, through + 1);
+        assert!(store.load_checkpoint("s").is_none());
     }
 
     #[test]
-    fn backward_cursors_above_sqlite_max_include_maximum_sequence() {
+    fn cursor_validity_follows_the_retained_window() {
         let (_tmp, store) = open_store(0);
-        let max = i64::MAX as u64;
-        store
-            .record(
-                "boundary",
-                max - 1,
-                &Event::ThinkingStarted,
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        store
-            .record(
-                "boundary",
-                max,
-                &Event::ThinkingEnded,
-                &crate::acp::event_sender::EventMetadata::history(),
-            )
-            .unwrap();
-        for (cursor, expected) in [
-            (max, vec![max - 1]),
-            (max + 1, vec![max - 1, max]),
-            (u64::MAX, vec![max - 1, max]),
+        assert_eq!(bounds(&store, "s-1"), (None, 0));
+        record_from(&store, "s-1", 5, (5..=8).map(|_| Event::ThinkingStarted));
+        let (lowest, highest) = bounds(&store, "s-1");
+        assert_eq!((lowest, highest), (Some(5), 8));
+        // (since, outside) at and around each edge of the window.
+        // (since, evicted, outside): `evicted` ignores a cursor past the head.
+        for (since, evicted, outside) in [
+            (3, true, true),
+            (4, false, false),
+            (8, false, false),
+            (9, false, true),
+            (u64::MAX, false, true),
         ] {
+            assert_eq!(cursor_evicted(since, lowest), evicted, "since {since}");
             assert_eq!(
-                seqs(&store.replay_before("boundary", cursor).unwrap()),
-                expected
+                cursor_outside_retained(since, lowest, highest),
+                outside,
+                "since {since}"
             );
-            let (page, _) = store
-                .retained_page("boundary", 0, Some(cursor), 10, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(seqs(&page.events), expected);
-            assert!(!page.has_more);
         }
+        for (since, outside) in [(0, false), (1, true)] {
+            assert!(!cursor_evicted(since, None), "empty {since}");
+            assert_eq!(
+                cursor_outside_retained(since, None, 0),
+                outside,
+                "empty {since}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_rows_do_not_hide_a_pruned_gap() {
+        let (_tmp, store) = open_store(10);
+        let pinned = Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+            connection_ready: false,
+            native_subject: None,
+        };
+        store
+            .record("s-1", 1, &Event::ThinkingStarted, &EventMetadata::history())
+            .unwrap();
+        store
+            .record("s-1", 2, &pinned, &EventMetadata::history())
+            .unwrap();
+        record_from(&store, "s-1", 3, (3..=40).map(|_| Event::ThinkingStarted));
+        let lowest = store.lowest_seq("s-1").unwrap();
+        assert!(lowest <= 2, "the pinned row outlives pruning");
+        let (floor, highest) = bounds(&store, "s-1");
+        let floor = floor.unwrap();
+        assert!(floor > 10, "floor skips the pinned row: {floor}");
+        assert!(cursor_outside_retained(10, Some(floor), highest));
+        assert!(!cursor_outside_retained(floor - 1, Some(floor), highest));
+
+        // Nothing pruned: a pinned first row does not make cursor 0 invalid.
+        let (_tmp, store) = open_store(1000);
+        store
+            .record("s-2", 1, &pinned, &EventMetadata::history())
+            .unwrap();
+        record_from(&store, "s-2", 2, (2..=5).map(|_| Event::ThinkingStarted));
+        let (floor, highest) = bounds(&store, "s-2");
+        assert!(!cursor_outside_retained(0, floor, highest));
+    }
+
+    #[test]
+    fn a_failed_bounds_read_fails_the_snapshot() {
+        let (_tmp, store) = open_store(1000);
+        store.test_set_unavailable(true);
+        assert!(store.replay_page_with_floor("s-1", 0, Some(10)).is_err());
     }
     thread_local! {
         /// Runs once between a page's bounds queries and its row scan.
         pub(super) static AFTER_BOUNDS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::Cell::new(None) };
         pub(super) static BOUNDED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    #[test]
-    fn bounded_replay_reads_only_rows_in_the_requested_range() {
-        let (_tmp, store) = open_store(0);
-        record_from(
-            &store,
-            "bounded",
-            1,
-            (1..=1002).map(|_| Event::ThinkingStarted),
-        );
-        store
-            .record("other", 3, &Event::ThinkingEnded, &EventMetadata::history())
-            .unwrap();
-        for (since, through, expected) in [
-            (2, 3, vec![3]),
-            (2, 4, vec![3, 4]),
-            (3, 3, vec![]),
-            (4, 3, vec![]),
-            (1000, u64::MAX, vec![1001, 1002]),
-            (u64::MAX, u64::MAX, vec![]),
-        ] {
-            let replay = store.replay_through("bounded", since, through).unwrap();
-            assert_eq!(seqs(&replay), expected);
-            BOUNDED_ROWS.with(|count| assert_eq!(count.get(), expected.len()));
-        }
     }
 
     #[test]
@@ -750,30 +996,6 @@ mod tests {
             4,
             "the concurrent commit landed"
         );
-    }
-
-    #[test]
-    fn replays_do_not_wait_for_the_writer_connection() {
-        let (_tmp, store) = open_store(1000);
-        record_from(&store, "s-1", 1, (1..=3).map(|_| Event::ThinkingStarted));
-        let writer = store.conn();
-        let (done, replayed) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let page = store.replay_page("s-1", 0, Some(10)).unwrap();
-                let _ = done.send((
-                    seqs(&page.events),
-                    page.highest_seq,
-                    store.lowest_seq("s-1"),
-                ));
-            });
-            let result = replayed.recv_timeout(std::time::Duration::from_secs(5));
-            drop(writer);
-            assert_eq!(
-                result.expect("a replay must not wait while the writer is held"),
-                (vec![1, 2, 3], 3, Some(1))
-            );
-        });
     }
 
     #[test]

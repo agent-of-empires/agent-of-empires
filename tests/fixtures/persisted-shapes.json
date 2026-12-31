@@ -1,5 +1,5 @@
 {
-  "current_version": 73,
+  "current_version": 94,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -12,29 +12,35 @@
       "has_responded_to_telemetry": "boolean",
       "has_seen_custom_instruction_warning": "boolean",
       "has_seen_non_git_project_warning": "boolean",
-      "has_seen_web_tour": "boolean",
       "has_seen_welcome": "boolean",
+      "hidden_section_collapsed": "boolean",
       "home_list_height": "number",
       "home_list_width": "number",
       "home_sidebar_collapsed": "boolean",
       "home_split_terminal": "boolean",
       "last_browse_dir": "string",
       "last_seen_version": "string",
+      "new_session_last_path": "string",
+      "new_session_last_tool": "string",
+      "new_session_more_options": "boolean",
       "new_session_with_selection_count": "number",
       "project_group_collapsed": [
         "string"
       ],
+      "projects_more_options": "boolean",
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
-      "setup_banner_dismissed": "boolean",
-      "setup_confirmed_steps": [
-        "string"
+      "setting_notices": [
+        {
+          "from": "string",
+          "key": "string",
+          "to": "string",
+          "version": "string"
+        }
       ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
-      "setup_skipped_steps": [
-        "string"
-      ],
+      "setup_project_path": "string",
       "show_preview_info": "boolean",
       "sidebar_view_changed_by": "string",
       "sort_order": "string",
@@ -65,9 +71,11 @@
         "allowed_agents": [
           "string"
         ],
+        "auto_install_adapters": "boolean",
         "auto_stop_idle_secs": "number",
         "compaction_reminder": "boolean",
         "compaction_reminder_percent": "number",
+        "default_agent": "string",
         "max_concurrent_workers": "number",
         "node_path": "string",
         "notice_display": "string",
@@ -77,8 +85,10 @@
         "rate_limit_failover_accounts": [
           "string"
         ],
+        "rate_limit_prefer_first_account": "boolean",
         "replay_events": "number",
         "restrict_agents": "boolean",
+        "show_message_times": "boolean",
         "show_tool_durations": "boolean",
         "silent_orphan_grace_secs": "number",
         "structured_view": "string",
@@ -150,7 +160,11 @@
         }
       },
       "mcp": {
-        "enabled": "boolean"
+        "access": "string",
+        "enabled": "boolean",
+        "toggles": {
+          "docs": "boolean"
+        }
       },
       "plugins": {
         "aoe.web": {
@@ -161,8 +175,13 @@
             "capabilities": [
               "string"
             ],
+            "env_policy": "string",
             "granted_at": "string",
-            "manifest_hash": "string"
+            "manifest_hash": "string",
+            "run_files": {
+              "bin/worker": "string"
+            },
+            "takeover_policy": "string"
           },
           "settings": {
             "key": "string"
@@ -201,6 +220,7 @@
           "string"
         ],
         "privileged": "boolean",
+        "required": "boolean",
         "security_opt": [
           "string"
         ],
@@ -212,11 +232,28 @@
         "volume_ignores_strategy": "string"
       },
       "serve": {
+        "bootstrap": {
+          "allowed_host": [
+            "string"
+          ],
+          "allowed_origin": [
+            "string"
+          ],
+          "auth": "string",
+          "behind_proxy": "boolean",
+          "cityhall": "boolean",
+          "host": "string",
+          "read_only": "boolean",
+          "require_passphrase": "boolean",
+          "tailnet": "boolean"
+        },
+        "enabled": "boolean",
         "funnel_port": "string",
         "no_tailscale": "boolean",
         "port": "number",
         "remote": "boolean",
         "tunnel_name": "string",
+        "tunnel_opt_in": "boolean",
         "tunnel_url": "string"
       },
       "session": {
@@ -241,17 +278,16 @@
         "agent_extra_args": {
           "claude": "string"
         },
-        "agent_status_hooks": "boolean",
+        "agent_hooks": "boolean",
         "auto_resume_on_restart": "boolean",
         "auto_stop_idle_secs": "number",
-        "click_action": "string",
         "confirm_before_quit": "boolean",
         "confirm_delete": "boolean",
         "conversation_summary": "boolean",
         "custom_agents": {
           "mine": "string"
         },
-        "default_attach_mode": "string",
+        "default_instructions": "string",
         "default_tool": "string",
         "delete_to_trash": "boolean",
         "hide_snoozed_with_stopped": "boolean",
@@ -259,13 +295,11 @@
         "inherit_host_environment": "boolean",
         "live_send_exit_chord": "string",
         "live_send_leader": "string",
-        "live_send_on_view_switch": "boolean",
         "merge_hooks_into_selected_agent": "boolean",
         "mouse_capture": "boolean",
         "name_agent_session": "boolean",
         "narrow_breakpoint": "number",
         "narrow_layout": "string",
-        "new_session_mode": "string",
         "opencode_preassign_session_id": "boolean",
         "plugin_staging_sandbox": "boolean",
         "pre_trust_agent_folders": "boolean",
@@ -281,6 +315,7 @@
         "show_diagnostics_pane": "boolean",
         "show_shortcut_bar": "boolean",
         "show_structured_badge": "boolean",
+        "show_terminal_row": "boolean",
         "show_tips": "boolean",
         "sidebar_position": "string",
         "smart_rename": "boolean",
@@ -296,6 +331,7 @@
         "tie_workdir_to_name": "boolean",
         "trash_retention_minutes": "number",
         "unread_indicator": "boolean",
+        "unused_sessions": "string",
         "yolo_mode_default": "boolean"
       },
       "skills": {
@@ -317,6 +353,9 @@
         "server_start_enabled": "boolean",
         "server_volume": "number",
         "server_waiting_enabled": "boolean"
+      },
+      "speech": {
+        "suggest_words": "boolean"
       },
       "status_hooks": {
         "enabled": "boolean",
@@ -340,7 +379,8 @@
       "theme": {
         "color_mode": "string",
         "idle_decay_minutes": "number",
-        "name": "string"
+        "name": "string",
+        "web_name": "string"
       },
       "tmux": {
         "clipboard": "string",
@@ -360,16 +400,30 @@
         "auto_update_plugins": "boolean",
         "update_check_mode": "string"
       },
+      "voice": {
+        "enabled": "boolean"
+      },
       "web": {
         "auto_open_diff_pane": "boolean",
         "auto_open_plugin_panes": "boolean",
         "auto_open_terminal_pane": "boolean",
         "mobile_key_bar": "string",
         "notifications_enabled": "boolean",
+        "notify_inline_actions": "boolean",
+        "notify_muted_plugins": [
+          "string"
+        ],
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
-        "notify_on_wake_fire": "boolean"
+        "notify_on_wake_fire": "boolean",
+        "notify_show_request_details": "boolean",
+        "notify_wait_for_response_secs": "number",
+        "server_name": "string",
+        "servers": [
+          "string"
+        ],
+        "show_sidebar_counts": "boolean"
       },
       "worktree": {
         "auto_cleanup": "boolean",
@@ -384,7 +438,12 @@
       }
     },
     "Instance": {
+      "account_pinned": "boolean",
       "acp_effort": "string",
+      "acp_establishment": {
+        "attempt_id": "string",
+        "state": "string"
+      },
       "acp_mode_id": "string",
       "acp_model_config": {
         "k": "string"
@@ -422,6 +481,7 @@
             "routing_fingerprint": "string"
           }
         },
+        "capture_plugin": "string",
         "container": {
           "id": "string",
           "mounts": [
@@ -489,7 +549,9 @@
       "command": "string",
       "created_at": "string",
       "created_by_plugin": "string",
+      "created_from": "string",
       "created_without_setup": "boolean",
+      "default_instructions_sent": "boolean",
       "detect_as": "string",
       "diff_base_generation": "number",
       "extra_args": "string",
@@ -501,7 +563,10 @@
       },
       "first_launch_names_agent": "boolean",
       "fork_pending": "string",
+      "fork_source_store": "string",
       "group_path": "string",
+      "hidden_at": "string",
+      "host_terminal_takeover_owner": "string",
       "id": "string",
       "idempotency_key": "string",
       "idle_dormant_since": "string",
@@ -510,18 +575,379 @@
       "import_pending": "boolean",
       "last_accessed_at": "string",
       "last_auto_title": "string",
+      "last_idle_at": "string",
+      "launch_declaration": {
+        "command": "string",
+        "plugin": "string"
+      },
       "launch_executable": "string",
+      "launched_startup_turns": {
+        "command": [
+          "string"
+        ],
+        "extra_args": [
+          "string"
+        ]
+      },
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
         "at": "string",
         "generation": "number",
         "op": "string"
       },
+      "mcp_links": [
+        "string"
+      ],
+      "mcp_toggles": {
+        "docs": "boolean"
+      },
+      "minted_launch": {
+        "confirmed": "boolean",
+        "launch_id": "string",
+        "session_id": "string"
+      },
+      "native_birth_checkpoint": {
+        "capture_started_at": {
+          "nanos_since_epoch": "number",
+          "secs_since_epoch": "number"
+        },
+        "generation": "number",
+        "launch_declaration": {
+          "command": "string",
+          "plugin": "string"
+        },
+        "launch_executable": "string",
+        "launched": {
+          "active": {
+            "binding": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "capture": {
+              "Omp": {
+                "container_runtime": "string",
+                "launch_id": "string",
+                "launch_marker": "string",
+                "launched_at_ms": "number",
+                "layout": {
+                  "kind": "string",
+                  "managed_sessions": "string",
+                  "sessions": "string",
+                  "terminal_sessions": "string"
+                },
+                "routing_fingerprint": "string"
+              }
+            },
+            "capture_plugin": "string",
+            "container": {
+              "id": "string",
+              "mounts": [
+                {
+                  "container_path": "string",
+                  "host_path": "string",
+                  "read_only": "boolean"
+                }
+              ],
+              "name": "string",
+              "runtime": {
+                "cwd": "string",
+                "endpoint": "string",
+                "global_arguments": [
+                  "string"
+                ],
+                "kind": "string",
+                "local_mounts": "boolean",
+                "program": "string",
+                "routing": [
+                  [
+                    "string"
+                  ]
+                ]
+              },
+              "shadow_mounts": [
+                "string"
+              ]
+            },
+            "container_cwd": "string",
+            "launch_id": "string"
+          },
+          "binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "intent": {
+            "kind": "string",
+            "value": "string"
+          },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
+          },
+          "pi_session_path": "string",
+          "resume_binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "session_id": "string",
+          "tool": "string"
+        },
+        "omp_capture_metadata": {
+          "container_runtime": "string",
+          "launch_id": "string",
+          "launch_marker": "string",
+          "launched_at_ms": "number",
+          "layout": {
+            "kind": "string",
+            "managed_sessions": "string",
+            "sessions": "string",
+            "terminal_sessions": "string"
+          },
+          "routing_fingerprint": "string"
+        },
+        "prior": {
+          "active": {
+            "binding": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "capture": {
+              "Omp": {
+                "container_runtime": "string",
+                "launch_id": "string",
+                "launch_marker": "string",
+                "launched_at_ms": "number",
+                "layout": {
+                  "kind": "string",
+                  "managed_sessions": "string",
+                  "sessions": "string",
+                  "terminal_sessions": "string"
+                },
+                "routing_fingerprint": "string"
+              }
+            },
+            "capture_plugin": "string",
+            "container": {
+              "id": "string",
+              "mounts": [
+                {
+                  "container_path": "string",
+                  "host_path": "string",
+                  "read_only": "boolean"
+                }
+              ],
+              "name": "string",
+              "runtime": {
+                "cwd": "string",
+                "endpoint": "string",
+                "global_arguments": [
+                  "string"
+                ],
+                "kind": "string",
+                "local_mounts": "boolean",
+                "program": "string",
+                "routing": [
+                  [
+                    "string"
+                  ]
+                ]
+              },
+              "shadow_mounts": [
+                "string"
+              ]
+            },
+            "container_cwd": "string",
+            "launch_id": "string"
+          },
+          "binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "intent": {
+            "kind": "string",
+            "value": "string"
+          },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
+          },
+          "pi_session_path": "string",
+          "resume_binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "session_id": "string",
+          "tool": "string"
+        },
+        "receipt": {
+          "identity": {
+            "pane_id": "string",
+            "pane_pid": "number",
+            "session_id": "string"
+          },
+          "server": {
+            "birth": {
+              "boot_id": "string",
+              "start_id": "string"
+            },
+            "pid": "number",
+            "socket": "string"
+          }
+        },
+        "session_name": "string"
+      },
       "notify_on_error": "boolean",
       "notify_on_idle": "boolean",
       "notify_on_waiting": "boolean",
       "omp_capture_generation": "string",
       "parent_session_id": "string",
+      "pending_attach_move": {
+        "from": "string",
+        "main_repo": "string",
+        "primary": {
+          "dev": "number",
+          "ino": "number"
+        },
+        "repair": {
+          "admin": "string",
+          "admin_identity": {
+            "dev": "number",
+            "ino": "number"
+          },
+          "backlink": [
+            "number"
+          ],
+          "gitfile": [
+            "number"
+          ],
+          "relative": "boolean",
+          "submodules": [
+            {
+              "admin_identity": {
+                "dev": "number",
+                "ino": "number"
+              },
+              "checkout": {
+                "gitdir": [
+                  "number"
+                ],
+                "relative": [
+                  "number"
+                ]
+              },
+              "gitfile": [
+                "number"
+              ],
+              "worktree_identity": {
+                "dev": "number",
+                "ino": "number"
+              }
+            }
+          ]
+        },
+        "source_parent": {
+          "dev": "number",
+          "ino": "number"
+        },
+        "to": "string",
+        "workspace": {
+          "dev": "number",
+          "ino": "number"
+        }
+      },
       "pending_initial_turn": {
         "attachments": [
           {
@@ -536,6 +962,7 @@
         "error_code": "string",
         "id": "string",
         "origin": "string",
+        "origin_session": "string",
         "synthesized": "boolean",
         "text": "string"
       },
@@ -580,6 +1007,9 @@
         }
       },
       "project_path": "string",
+      "prompt_receipts": {
+        "prompt-id": "string"
+      },
       "queued_prompt_next_seq": "number",
       "queued_prompts": [
         {
@@ -652,6 +1082,7 @@
           "transcript_path": "string"
         }
       ],
+      "runtime": "string",
       "sandbox_content_policy": "number",
       "sandbox_content_resets": [
         {
@@ -773,6 +1204,15 @@
           "source": "string"
         }
       ],
+      "scheduled_prompts": [
+        {
+          "delivery_attempt": "string",
+          "delivery_started": "boolean",
+          "due_at": "string",
+          "id": "string",
+          "text": "string"
+        }
+      ],
       "scratch": "boolean",
       "smart_rename_attempted": "boolean",
       "snoozed_until": "string",
@@ -780,7 +1220,8 @@
       "suggestion": {
         "id": "string",
         "profile": "string",
-        "provider_id": "string"
+        "provider_id": "string",
+        "source_url": "string"
       },
       "terminal_handoff": {
         "context": {
@@ -836,6 +1277,10 @@
           },
           "confirm_desired_conversation": "boolean",
           "generation": "number",
+          "launch_declaration": {
+            "command": "string",
+            "plugin": "string"
+          },
           "launched": {
             "active": {
               "binding": {
@@ -869,6 +1314,7 @@
                   "routing_fingerprint": "string"
                 }
               },
+              "capture_plugin": "string",
               "container": {
                 "id": "string",
                 "mounts": [
@@ -925,6 +1371,11 @@
             "intent": {
               "kind": "string",
               "value": "string"
+            },
+            "minted_launch": {
+              "confirmed": "boolean",
+              "launch_id": "string",
+              "session_id": "string"
             },
             "pi_session_path": "string",
             "resume_binding": {
@@ -997,6 +1448,7 @@
                   "routing_fingerprint": "string"
                 }
               },
+              "capture_plugin": "string",
               "container": {
                 "id": "string",
                 "mounts": [
@@ -1054,6 +1506,11 @@
               "kind": "string",
               "value": "string"
             },
+            "minted_launch": {
+              "confirmed": "boolean",
+              "launch_id": "string",
+              "session_id": "string"
+            },
             "pi_session_path": "string",
             "resume_binding": {
               "execution": {
@@ -1098,6 +1555,7 @@
         "launch_required": "boolean",
         "launch_started": "boolean",
         "outcome": "string",
+        "preserve_native_history": "boolean",
         "profile": "string",
         "profile_identity": [
           "number"
@@ -1187,6 +1645,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -1243,6 +1702,11 @@
           "intent": {
             "kind": "string",
             "value": "string"
+          },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
           },
           "pi_session_path": "string",
           "resume_binding": {
@@ -1305,6 +1769,7 @@
                 "routing_fingerprint": "string"
               }
             },
+            "capture_plugin": "string",
             "container": {
               "id": "string",
               "mounts": [
@@ -1362,6 +1827,11 @@
             "kind": "string",
             "value": "string"
           },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
+          },
           "pi_session_path": "string",
           "resume_binding": {
             "execution": {
@@ -1411,8 +1881,13 @@
       "tool": "string",
       "trash_lifecycle_id": "string",
       "trashed_at": "string",
+      "unproven_native_birth_generation": "number",
       "unread": "boolean",
-      "view": "string",
+      "unused_reset_at": "string",
+      "unwritten_pin": {
+        "launch_id": "string",
+        "session_id": "string"
+      },
       "workspace_info": {
         "branch": "string",
         "cleanup_on_delete": "boolean",
@@ -1443,6 +1918,11 @@
       "yolo_mode": "boolean"
     },
     "WorkerRecord": {
+      "adapter_compat": {
+        "expected_agent_name": "string",
+        "min_version": "string",
+        "steering_min_version": "string"
+      },
       "additional_dirs": [
         "string"
       ],
@@ -1452,6 +1932,18 @@
       "cwd": "string",
       "degraded": "string",
       "detached_at": "number",
+      "execution": {
+        "clear_aliases": [
+          "string"
+        ],
+        "clear_requires_driven_reset": "boolean",
+        "compact_aliases": [
+          "string"
+        ],
+        "legacy_mode_fallback": "boolean",
+        "own_command": "boolean",
+        "yolo_mode_id": "string"
+      },
       "generation": "number",
       "last_attached_at": "number",
       "model": "string",
@@ -1485,6 +1977,11 @@
         "string"
       ],
       "proxy": {
+        "adapter": {
+          "expected_agent_name": "string",
+          "min_version": "string",
+          "steering_min_version": "string"
+        },
         "args": [
           "string"
         ],
@@ -1493,7 +1990,7 @@
           "agent_names": [
             "string"
           ],
-          "version_req": "string"
+          "min_version": "string"
         },
         "display_name": "string",
         "failure_policy": "string",

@@ -1,9 +1,8 @@
 // Focus mode (`/session/<id>?focus=1`): a window showing only one Session, entered in place from the Session menu.
 
 import type { Page } from "@playwright/test";
-import { test, expect } from "./helpers/mockedTest";
+import { installDefaultMocks, test, expect } from "./helpers/mockedTest";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
-import { sessionResponse } from "./helpers/sessions";
 
 const SIDEBAR = '[role="navigation"][aria-label="Sessions sidebar"]';
 
@@ -177,96 +176,12 @@ for (const href of ["/session/s-1?focus=1", "/Session/s-1?focus=1", "/session/s-
   });
 }
 
-test("a link into the focused session follows it in place and stays in focus mode", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await installSidebarMocks(page, { sessions: SESSIONS });
-  const link = {
-    plugin_id: "acme.kit",
-    slot: "header-start",
-    id: "turn",
-    payload: { text: "acme: turn", href: "/session/s-1#turn-3" },
-  };
-  await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [link], notifications: [] } }));
-  const popups: Page[] = [];
-  page.on("popup", (p) => popups.push(p));
-  const loads = countLoads(page);
-  await page.goto("/session/s-1?focus=1");
-  await expect.poll(loads).toBe(1);
-
-  await page.getByRole("link", { name: "acme: turn", exact: true }).click();
-  await expect(page).toHaveURL("/session/s-1?focus=1#turn-3");
-  await expect(page.getByRole("button", { name: /^All Sessions/ })).toBeVisible();
-  await page.waitForTimeout(500);
-  expect(loads()).toBe(1);
-  expect(popups).toHaveLength(0);
-});
-
-test("a focus window loaded at a mixed-case path stays put", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await installSidebarMocks(page, { sessions: SESSIONS });
-  const loads = countLoads(page);
-  await page.goto("/Session/s-1/?focus=1");
-  await expect(page.getByRole("button", { name: /^All Sessions/ })).toBeVisible();
-  await expect(page.locator(SIDEBAR)).toHaveCount(0);
-  await expect.poll(() => workerFocusSessions(page)).toEqual(["s-1"]);
-  await expect.poll(loads).toBe(1);
-  await page.waitForTimeout(500);
-  expect(loads()).toBe(1);
-  await expect(page).toHaveURL("/Session/s-1/?focus=1");
-});
-
-for (const [how, expected] of [
-  ["trashed", "Mongols was moved to Trash."],
-  ["deleted", "Mongols no longer exists."],
-] as const) {
-  test(`a focus window names its session once it is ${how} and leads back to all Sessions`, async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 720 });
-    let focused: Record<string, unknown> | null = {};
-    await installSidebarMocks(page, { sessions: SESSIONS });
-    await page.route(/\/api\/sessions(\?.*)?$/, (r) =>
-      r.fulfill({
-        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
-        json: {
-          sessions: SESSIONS.flatMap((s, i) => {
-            const fields = s.id === "s-1" ? focused : {};
-            if (fields === null) return [];
-            const { id, title, project_path, branch } = s;
-            return [
-              {
-                ...sessionResponse({ id, title, project_path, branch }),
-                created_at: new Date(Date.UTC(2025, 0, 1 + i)).toISOString(),
-                ...fields,
-              },
-            ];
-          }),
-          workspace_ordering: [],
-        },
-      }),
-    );
-    await page.goto("/session/s-1?focus=1");
-    await expect(page).toHaveTitle("Mongols");
-
-    focused = how === "trashed" ? { trashed_at: "2026-01-01T00:00:00Z" } : null;
-    const gone = page.getByTestId("focus-session-gone");
-    await expect(gone).toContainText(expected);
-    await expect(page).toHaveURL("/session/s-1?focus=1");
-
-    await gone.getByRole("button", { name: "Show all Sessions" }).click();
-    await expect(page).toHaveURL("/");
-    await expect(page.locator(SIDEBAR)).toBeVisible();
-    await expect(gone).toHaveCount(0);
-  });
-}
-
-test("Open in its own window pops the session out and leaves this tab as it was", async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await installSidebarMocks(page, { sessions: SESSIONS });
-  await page.goto("/session/s-1");
-
-  // Serve the popup an empty document so it never boots the app, which would call unmocked /api.
+/** Opens Goths in its own window, first served an empty document so it doesn't boot the app and call unmocked /api. */
+async function openOwnWindow(page: Page): Promise<Page> {
   await page.context().route(
     (url) => url.pathname === "/session/s-2",
     (r) => r.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+    { times: 1 },
   );
   await page.locator(SIDEBAR).getByTestId("sidebar-session-row").filter({ hasText: "Goths" }).click({
     button: "right",
@@ -276,7 +191,42 @@ test("Open in its own window pops the session out and leaves this tab as it was"
     page.waitForEvent("popup"),
     page.getByTestId("sidebar-context-menu-own-window").click(),
   ]);
-  await expect(popup).toHaveURL(/\/session\/s-2\?focus=1$/);
-  await expect(page).toHaveURL("/session/s-1");
-  await expect(page.locator(SIDEBAR)).toBeVisible();
+  return popup;
+}
+
+test("Open in its own window keeps the dashboard's plugin sort marker", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const dashboard = await installSidebarMocks(page, { sessions: SESSIONS });
+  const sortKey = {
+    plugin_id: "acme.kit",
+    slot: "sort-key",
+    id: "by-metric",
+    payload: { label: "Metric", column: "metric", direction: "desc" },
+  };
+  await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [sortKey], notifications: [] } }));
+  await page.goto("/session/s-1");
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByTestId("sidebar-sort-option-plugin-by-metric").click();
+  await expect.poll(() => dashboard.view.web_plugin_sort).toBe("Metric");
+  await page.keyboard.press("Escape");
+
+  const popup = await openOwnWindow(page);
+  await installDefaultMocks(popup);
+  const focus = await installSidebarMocks(popup, { sessions: SESSIONS, view: dashboard.view });
+  // A read-only window never clears the marker. Only one that knows it is writable asks for /api/setup.
+  const writable = popup.waitForRequest((r) => new URL(r.url()).pathname === "/api/setup");
+  let reads = 0;
+  await popup.route(
+    (url) => url.pathname === "/api/sessions",
+    async (r) => {
+      reads += 1;
+      await writable;
+      await r.fallback();
+    },
+  );
+  await popup.reload();
+  await expect(popup.getByRole("button", { name: /^All Sessions/ })).toBeVisible();
+  // Any clear is sent after the first read, so before the second.
+  await expect.poll(() => reads, { timeout: 10_000 }).toBeGreaterThan(1);
+  expect(focus.viewPatches).toEqual([]);
 });

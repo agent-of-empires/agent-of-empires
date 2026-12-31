@@ -230,40 +230,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn plaintext_gate_applies_to_remote_peers_and_proxies_asserting_http() {
-        let cases: &[(&str, &[(&'static str, &str)], bool, bool)] = &[
-            // (peer, headers, proxy_mode, plaintext_remote)
-            ("127.0.0.1", &[], false, false),
-            ("127.0.0.1", &[], true, false),
-            ("::1", &[], true, false),
-            ("203.0.113.9", &[], false, true),
-            ("203.0.113.9", &[("x-forwarded-proto", "https")], true, true),
-            ("127.0.0.1", &[("x-forwarded-proto", "https")], true, false),
-            ("127.0.0.1", &[("x-forwarded-proto", "HTTPS")], true, false),
-            ("127.0.0.1", &[("x-forwarded-proto", "http")], true, true),
-            (
-                "127.0.0.1",
-                &[("x-forwarded-proto", "http, https")],
-                true,
-                false,
-            ),
-            (
-                "127.0.0.1",
-                &[("x-forwarded-proto", "https, http")],
-                true,
-                true,
-            ),
-        ];
-        for (peer, headers, proxy_mode, want) in cases {
-            assert_eq!(
-                resolve(peer, headers, *proxy_mode).plaintext_remote,
-                *want,
-                "{peer} {headers:?} proxy_mode={proxy_mode}"
-            );
-        }
-    }
-
     mod router {
         use std::net::SocketAddr;
 

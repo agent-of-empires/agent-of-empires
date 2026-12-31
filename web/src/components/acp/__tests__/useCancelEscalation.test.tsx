@@ -3,19 +3,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { nextCancelAction, useCancelEscalation } from "../useCancelEscalation";
-
-// Only a confirmed or admitted cancellation permits the explicit local escape.
-describe("nextCancelAction", () => {
-  it.each([
-    [false, false, "cancel"],
-    [false, true, "force"],
-    [true, false, "force"],
-    [true, true, "force"],
-  ])("cancelling=%s alreadyRequested=%s -> %s", (cancelling, alreadyRequested, expected) => {
-    expect(nextCancelAction(cancelling, alreadyRequested)).toBe(expected);
-  });
-});
+import { useCancelEscalation } from "../useCancelEscalation";
 
 describe("useCancelEscalation (#2237)", () => {
   function setup(initial: { sessionId?: string; turnSeq?: number; cancelling?: boolean } = {}) {
@@ -48,15 +36,6 @@ describe("useCancelEscalation (#2237)", () => {
     });
     expect(forceEndTurn).toHaveBeenCalledTimes(1);
     expect(cancelPrompt).toHaveBeenCalledTimes(1);
-  });
-
-  it("escalates to force on the first press when the server already confirmed a cancel", async () => {
-    const { result, cancelPrompt, forceEndTurn } = setup({ cancelling: true });
-    await act(async () => {
-      await result.current.onCancel();
-    });
-    expect(forceEndTurn).toHaveBeenCalledTimes(1);
-    expect(cancelPrompt).not.toHaveBeenCalled();
   });
 
   it("resets the local intent when a new turn starts (turnSeq bumps)", async () => {

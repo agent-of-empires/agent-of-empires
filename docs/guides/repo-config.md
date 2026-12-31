@@ -50,10 +50,10 @@ A repo config is code you did not write, so the keys that decide what AoE launch
 |---|---|---|
 | `[hooks]` | everything, behind the trust prompt | |
 | `[session]` | `agent_detect_as` | `custom_agents`, `default_tool`, `agent_command_override`, `agent_extra_args`, `agent_acp_cmd`, `yolo_mode_default`, and the rest |
-| `[sandbox]` | `volume_ignores`, `port_mappings`, `cpu_limit`, `memory_limit`, `auto_cleanup`, `default_terminal_mode` | `enabled_by_default`, `default_image`, `container_runtime`, `environment`, `extra_volumes`, `mount_ssh`, `selinux_relabel`, `shared_credential`, `privileged`, `cap_add`, `cap_drop`, `security_opt`, `extra_run_args` |
+| `[sandbox]` | `volume_ignores`, `port_mappings`, `cpu_limit`, `memory_limit`, `auto_cleanup`, `default_terminal_mode` | `enabled_by_default`, `required`, `default_image`, `container_runtime`, `environment`, `extra_volumes`, `mount_ssh`, `selinux_relabel`, `shared_credential`, `privileged`, `cap_add`, `cap_drop`, `security_opt`, `extra_run_args` |
 | `[worktree]` | `auto_cleanup`, `delete_branch_on_cleanup` | `enabled`, `path_template`, `bare_repo_path_template`, `workspace_path_template`, `workspace_by_default` |
 
-`[tmux]`, `[sound]`, and `[diff]` are personal settings and are not read from a repo at all; from `[updates]` a repo may set only `update_check_mode`. `sandbox.environment` is denied because its bare `KEY` and `KEY=$VAR` forms copy host variables into the container, and `default_tool` because session launch prefers an exact `custom_agents` match, which would let a repo select a user-defined host command. `container_runtime` and `shared_credential` are global-only everywhere.
+`[tmux]`, `[sound]`, and `[diff]` are personal settings and are not read from a repo at all; from `[updates]` a repo may set only `update_check_mode`. `sandbox.environment` is denied because its bare `KEY` and `KEY=$VAR` forms copy host variables into the container, and `default_tool` because session launch prefers an exact `custom_agents` match, which would let a repo select a user-defined host command. `required`, `container_runtime` and `shared_credential` are global-only everywhere.
 
 List fields such as `volume_ignores` and `port_mappings` accept either an array or a single string. A `volume_ignores` entry must be a relative path or glob inside the project: entries with `:`, a `..` component, or a leading `/` are rejected (a `:` would make the mount a host bind). A `port_mappings` entry must be `port:port`.
 
@@ -73,7 +73,7 @@ auto_cleanup = true
 
 ## Hook trust system
 
-AoE prompts before running repo hooks and stores trust decisions globally, shared across profiles. Changed commands require approval again. The same gate covers [project-local MCP servers](mcp-servers.md#project-local-servers-need-repo-trust).
+AoE prompts before running repo hooks and stores trust decisions globally, shared across profiles. Changed commands require approval again. The same gate covers [project-local MCP servers](mcp-servers.md#project-local-servers-need-repo-trust). When approved repository `on_create` hooks run on the host in the checkout AoE reads for trust, they can add or replace project servers without another prompt. AoE checks that `.mcp.json` matches the creation review before the hooks and records the new fingerprint immediately after they succeed. That check does not cover writes while the hooks run: any process that writes `.mcp.json` while `on_create` runs still gets its servers trusted, including a sandboxed session of the same repository. This window is accepted as the cost of letting hooks generate project servers. Sandboxed creates and linked worktree sessions use the normal approval process for changes in the source checkout; a `.mcp.json` generated inside a linked worktree is never read.
 
 `aoe add --trust-hooks .` skips this gate for CI or repos you control. It does not grant [agent hook approval](configuration.md#agent-hook-approval), which covers hooks AoE writes into the agent's own config.
 

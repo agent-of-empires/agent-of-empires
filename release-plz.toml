@@ -25,6 +25,7 @@ name = "agent-of-empires"
 release = true
 version_group = "aoe"
 changelog_include = [
+  "aoe-core",
   "aoe-daemon-client",
   "aoe-featured-pins",
   "aoe-plugin-api",
@@ -33,12 +34,18 @@ changelog_include = [
 ]
 
 [[package]]
+name = "aoe-core"
+# Delete once a `v*` tag contains this crate (docs/development/releases.md).
+git_tag_name = "aoe-core-v{{ version }}"
+release = true
+version_group = "aoe"
+git_tag_enable = false
+changelog_update = false
+
+[[package]]
 name = "aoe-daemon-client"
 release = true
 version_group = "aoe"
-# Absent from v1.26.0. A pattern matching no tag makes this an initial release instead
-# of a lookup in that tag; delete it once a `v*` tag contains the crate.
-git_tag_name = "aoe-daemon-client-v{{ version }}"
 git_tag_enable = false
 changelog_update = false
 
@@ -46,8 +53,6 @@ changelog_update = false
 name = "aoe-featured-pins"
 release = true
 version_group = "aoe"
-# Absent from v1.26.0, as aoe-daemon-client above.
-git_tag_name = "aoe-featured-pins-v{{ version }}"
 git_tag_enable = false
 changelog_update = false
 

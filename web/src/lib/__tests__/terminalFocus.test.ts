@@ -1,15 +1,14 @@
 // @vitest-environment jsdom
-//
-// Unit tests for requestSessionInputFocus (#1454): the pure dispatch +
-// pending-latch helper the sidebar select handlers delegate to. Covers the
-// coarse-pointer suppression and the structured view / non-structured view target choice,
-// asserting both the dispatched event and the stashed latch.
+// A sidebar click focuses the clicked Session's input, now or once it mounts (#1454).
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
+  cancelPendingSessionInputFocus,
+  focusSidebarFallback,
   requestSessionInputFocus,
+  setPendingTerminalFocus,
   type FocusTerminalDetail,
 } from "../terminalFocus";
 
@@ -26,44 +25,60 @@ function captureDispatch(): () => FocusTerminalDetail[] {
 }
 
 afterEach(() => {
-  consumePendingTerminalFocus("agent");
+  consumePendingTerminalFocus("agent", undefined, "picked");
   consumePendingTerminalFocus("composer");
   consumePendingTerminalFocus("paired");
   vi.restoreAllMocks();
 });
 
 describe("requestSessionInputFocus", () => {
-  it("does nothing on a coarse pointer", () => {
+  it("targets the selected session's agent terminal for non-structured view sessions on a fine pointer", () => {
     const done = captureDispatch();
-    requestSessionInputFocus({ view: "structured" }, true);
-    requestSessionInputFocus({ view: "terminal" }, true);
+    requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
     const events = done();
-    expect(events).toHaveLength(0);
-    expect(consumePendingTerminalFocus("composer")).toBe(false);
-    expect(consumePendingTerminalFocus("agent")).toBe(false);
+    expect(events).toEqual([{ target: "agent", sessionId: "picked" }]);
+    expect(consumePendingTerminalFocus("agent", undefined, "outgoing")).toBe(false);
+    expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
   });
 
-  it("does nothing when there is no session", () => {
-    const done = captureDispatch();
-    requestSessionInputFocus(undefined, false);
-    expect(done()).toHaveLength(0);
-    expect(consumePendingTerminalFocus("agent")).toBe(false);
-  });
+  it.each(["agent", "paired"] as const)(
+    "does not revive the focus of a %s terminal once another control had it",
+    (target) => {
+      const editor = document.createElement("textarea");
+      document.body.append(editor);
+      try {
+        setPendingTerminalFocus(target, undefined, "picked");
+        editor.focus();
+        editor.blur();
+        expect(consumePendingTerminalFocus(target, undefined, "picked")).toBe(false);
+      } finally {
+        editor.remove();
+      }
+    },
+  );
+});
 
-  it("targets the composer for structured view sessions on a fine pointer", () => {
-    const done = captureDispatch();
-    requestSessionInputFocus({ view: "structured" }, false);
-    const events = done();
-    expect(events).toEqual([{ target: "composer" }]);
-    expect(consumePendingTerminalFocus("composer")).toBe(true);
-    expect(consumePendingTerminalFocus("composer")).toBe(false);
-  });
+it("a synchronous redirect from the fallback still cancels the selected terminal's intent", () => {
+  const fallback = document.createElement("button");
+  const other = document.createElement("button");
+  document.body.append(fallback, other);
+  try {
+    fallback.addEventListener("focus", () => other.focus(), { once: true });
+    requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+    focusSidebarFallback(fallback);
+    expect(document.activeElement).toBe(other);
+    expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
+  } finally {
+    fallback.remove();
+    other.remove();
+  }
+});
 
-  it("targets the agent terminal for non-structured view sessions on a fine pointer", () => {
-    const done = captureDispatch();
-    requestSessionInputFocus({ view: "terminal" }, false);
-    const events = done();
-    expect(events).toEqual([{ target: "agent" }]);
-    expect(consumePendingTerminalFocus("agent")).toBe(true);
-  });
+it("settles only the failed selected Session's own pending terminal intent", () => {
+  requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+  cancelPendingSessionInputFocus("outgoing");
+  expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
+  requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+  cancelPendingSessionInputFocus("picked");
+  expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
 });

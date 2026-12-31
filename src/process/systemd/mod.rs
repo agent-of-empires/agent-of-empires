@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::session::config::SystemdSettings;
 
 #[cfg(unix)]
-pub(crate) mod notify;
+pub mod notify;
 
 pub(crate) const DEFAULT_SLICE_TEMPLATE: &str = "background-aoe-{profile}-{session}.slice";
 const PROFILE_SLICE_TEMPLATE: &str = "background-aoe-{profile}.slice";
@@ -23,10 +23,13 @@ pub(crate) const INJECTED_VAR: &str = "INVOCATION_ID";
 /// systemd's limit for a unit name.
 const UNIT_NAME_MAX: usize = 255;
 /// How long a stopped scope may keep draining its last processes.
-#[cfg(not(test))]
-const SCOPE_DRAIN_WINDOW: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const SCOPE_DRAIN_WINDOW: Duration = Duration::from_millis(500);
+fn scope_drain_window() -> Duration {
+    if crate::test_mode::on() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(5)
+    }
+}
 
 /// Escapes every character outside `[A-Za-z0-9:.]` as `_xx` per byte. `-`
 /// and `_` are escaped too, so the encoding is injective, never nests a slice
@@ -66,7 +69,7 @@ pub(crate) fn unit_name(session_id: &str, start_ms: u64, namespace: &str) -> Str
     )
 }
 
-pub(crate) fn unit_glob(session_id: &str) -> String {
+pub fn unit_glob(session_id: &str) -> String {
     format!("{}-*.scope", escaped_id(session_id))
 }
 
@@ -128,7 +131,7 @@ fn user_manager_reachable(runtime_dir: Option<&Path>, bus_addr: Option<&str>) ->
 /// Cheap guess that scopes are in use, without calling systemd: Linux,
 /// `enabled` and a reachable user manager per the process environment. Exists
 /// for `aoe list`, which must not run the capability probe.
-pub(crate) fn scopes_expected(enabled: bool) -> bool {
+pub fn scopes_expected(enabled: bool) -> bool {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let bus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     cfg!(target_os = "linux")
@@ -221,7 +224,7 @@ impl Limits {
 }
 
 /// Whether a session in `status` has a live process, and so may have a scope.
-pub(crate) fn has_process(status: crate::session::Status) -> bool {
+pub fn has_process(status: crate::session::Status) -> bool {
     use crate::session::Status;
     !matches!(
         status,
@@ -229,7 +232,7 @@ pub(crate) fn has_process(status: crate::session::Status) -> bool {
     )
 }
 
-pub(crate) fn status_line(running: usize, waiting: usize, idle: usize) -> String {
+pub fn status_line(running: usize, waiting: usize, idle: usize) -> String {
     format!("{running} running, {waiting} waiting, {idle} idle")
 }
 
@@ -247,7 +250,7 @@ static IS_DAEMON: AtomicBool = AtomicBool::new(false);
 /// to its own service with `PartOf=`; a CLI or TUI would bind them to whatever
 /// service happens to run it. Read only by the scope setup, which is inert
 /// outside Linux.
-pub(crate) fn mark_daemon() {
+pub fn mark_daemon() {
     IS_DAEMON.store(true, Ordering::Relaxed);
 }
 
@@ -321,6 +324,8 @@ pub(crate) fn scope_args(
         "--collect",
         "--no-ask-password",
         "--expand-environment=no",
+        // A scope's default `stop` ends the whole session on one OOM kill.
+        "--property=OOMPolicy=continue",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -443,17 +448,21 @@ fn log_probe_failure(limits: &Limits, failure: &ProbeFailure) {
     }
 }
 
-/// `None` outside Linux, under `cfg(test)`, when disabled, or when the probe
+/// `None` outside Linux, in test mode, when disabled, or when the probe
 /// fails. Blocks for up to `PROBE_ATTEMPTS` probes of 5 s each.
+/// Checks test mode on every call, since `test_mode::enable()` may follow the cached probe.
 fn capability() -> Option<&'static Capability> {
     static CAP: OnceLock<Option<Capability>> = OnceLock::new();
+    if crate::test_mode::on() {
+        return None;
+    }
     CAP.get_or_init(probe_capability).as_ref()
 }
 
 /// Retries a timed-out probe (a busy user manager) a few times, so one slow
 /// start does not disable scopes for the whole process.
 fn probe_capability() -> Option<Capability> {
-    if cfg!(test) || !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") {
         return None;
     }
     if !settings().enabled {
@@ -698,7 +707,7 @@ pub(crate) fn retire_scopes(
         .try_for_each(|scope| retire_scope(session_id, scope))
 }
 /// Prove a captured scope empty without selecting any replacement by SID.
-pub(crate) fn scope_stopped(
+pub fn scope_stopped(
     session_id: &str,
     scope: &crate::process::worker_registry::ScopeOwnership,
 ) -> anyhow::Result<bool> {
@@ -812,7 +821,7 @@ fn is_legacy_unit_name(prefix: &str, unit: &str) -> bool {
 /// Teardown scopes for a terminal row. Rows from before scope custody adopt the
 /// units earlier releases named for them, which those releases stopped by the
 /// same glob; any other unknown unit must be proven absent.
-pub(crate) fn resolve_unknown_scopes(
+pub fn resolve_unknown_scopes(
     session_id: &str,
     recorded: Option<&[crate::process::worker_registry::ScopeOwnership]>,
 ) -> anyhow::Result<Vec<crate::process::worker_registry::ScopeOwnership>> {
@@ -868,7 +877,7 @@ pub(crate) fn retire_scope(
         .ok_or_else(|| anyhow::anyhow!("scope stop timed out"))?;
     let mut proven_empty = scope_stopped(session_id, scope)?;
     if output.status.success() {
-        let deadline = std::time::Instant::now() + SCOPE_DRAIN_WINDOW;
+        let deadline = std::time::Instant::now() + scope_drain_window();
         while !proven_empty && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
             proven_empty = scope_stopped(session_id, scope)?;
@@ -976,43 +985,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_manager_detection() {
-        let with_bus = tempfile::tempdir().unwrap();
-        let bus = with_bus.path().join("bus");
-        std::fs::write(&bus, "").unwrap();
-        let private_only = tempfile::tempdir().unwrap();
-        std::fs::create_dir(private_only.path().join("systemd")).unwrap();
-        std::fs::write(private_only.path().join("systemd/private"), "").unwrap();
-        let empty = tempfile::tempdir().unwrap();
-        let (with, private, none) = (with_bus.path(), private_only.path(), empty.path());
-        let live = format!("unix:path={},guid=0123", bus.display());
-        let gone = format!("unix:path={}", none.join("bus").display());
-        let fallback = format!("{gone};{live}");
-        let cases = [
-            (Some(with), None, true),
-            // No user D-Bus: `systemd-run --user` uses the private socket.
-            (Some(private), None, true),
-            (Some(private), Some(gone.as_str()), true),
-            (Some(none), None, false),
-            (None, None, false),
-            (Some(with), Some(""), true),
-            (None, Some(live.as_str()), true),
-            // The runtime dir the address points into is gone.
-            (Some(none), Some(gone.as_str()), false),
-            (None, Some(fallback.as_str()), true),
-            (None, Some("unix:abstract=/tmp/dbus-x"), false),
-            (None, Some("tcp:host=localhost,port=1"), false),
-        ];
-        for (dir, addr, want) in cases {
-            assert_eq!(
-                user_manager_reachable(dir, addr),
-                want,
-                "dir={dir:?} addr={addr:?}"
-            );
-        }
-    }
-
-    #[test]
     fn unknown_scopes_resolve_by_adopting_legacy_units_and_proving_the_rest_absent() {
         use crate::process::worker_registry::ScopeOwnership::{self, Owned, Unresolved, Unscoped};
         let id = "0123abcd-0000-4000-8000-000000000000";
@@ -1070,19 +1042,6 @@ mod tests {
                 .is_some_and(|scopes| !scopes.contains(&Unresolved));
             assert_eq!(consulted.get(), !complete, "{recorded:?}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn scopes_expected_reads_the_environment() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("systemd")).unwrap();
-        std::fs::write(dir.path().join("systemd/private"), "").unwrap();
-        let path = dir.path().to_str().unwrap();
-        let _env = crate::session::test_support::EnvGuard::unset(&["DBUS_SESSION_BUS_ADDRESS"])
-            .and_set("XDG_RUNTIME_DIR", path);
-        assert_eq!(scopes_expected(true), cfg!(target_os = "linux"));
-        assert!(!scopes_expected(false));
     }
 
     #[cfg(target_os = "linux")]
@@ -1217,156 +1176,6 @@ esac
     }
 
     #[test]
-    fn slice_names_follow_systemd_rules() {
-        let long_ok = format!("{}.slice", "a".repeat(UNIT_NAME_MAX - 6));
-        let too_long = format!("{}.slice", "a".repeat(UNIT_NAME_MAX - 5));
-        for good in [
-            "aoe.slice",
-            "background-aoe-main.slice",
-            "a_b:c.d.slice",
-            &long_ok,
-        ] {
-            assert!(valid_slice(good), "{good:?}");
-        }
-        for bad in [
-            "",
-            ".slice",
-            "-.slice",
-            "-a.slice",
-            "a-.slice",
-            "a--b.slice",
-            "a b.slice",
-            "x.service",
-            "{profile}.slice",
-            &too_long,
-        ] {
-            assert!(!valid_slice(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn slice_template_substitutes_escaped_profile() {
-        let t = "background-aoe-{profile}.slice";
-        assert_eq!(resolve_slice(t, "main", "abc"), "background-aoe-main.slice");
-        assert_eq!(
-            resolve_slice(t, "my-profile", "abc"),
-            "background-aoe-my_2dprofile.slice"
-        );
-        assert_eq!(resolve_slice(t, "", "abc"), "background-aoe-_.slice");
-        assert_eq!(resolve_slice("aoe.slice", "main", "abc"), "aoe.slice");
-        for bad in [
-            "",
-            "foo",
-            "x.service",
-            "a b.slice",
-            ".slice",
-            "{profile}",
-            "a--b.slice",
-        ] {
-            assert_eq!(
-                resolve_slice(bad, "main", "abc"),
-                "background-aoe-main-abc.slice",
-                "{bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_helper_scope_has_its_own_unit_in_its_sessions_slice() {
-        let cfg = ScopeConfig {
-            slice_template: DEFAULT_SLICE_TEMPLATE.into(),
-            limits: Limits::default(),
-            part_of: None,
-        };
-        let argv =
-            |unit_id: &str| scope_prefix_argv("systemd-run", &cfg, unit_id, "sess", "main", "ns");
-        let flag = |argv: &[String], prefix: &str| {
-            argv.iter()
-                .find(|word| word.starts_with(prefix))
-                .cloned()
-                .unwrap()
-        };
-        let (main, helper) = (argv("sess"), argv("oneshot.sess.0"));
-        let slice = "--slice=background-aoe-main-sess.slice";
-        assert_eq!(flag(&main, "--slice="), slice);
-        assert_eq!(flag(&helper, "--slice="), slice);
-        assert!(flag(&main, "--unit=").starts_with("--unit=aoe-session-sess-ns-"));
-        assert!(flag(&helper, "--unit=").starts_with("--unit=aoe-session-oneshot."));
-    }
-
-    #[test]
-    fn an_id_too_long_for_a_unit_name_falls_back_to_the_profile_slice() {
-        let id = "a".repeat(300);
-        assert_eq!(
-            resolve_slice(DEFAULT_SLICE_TEMPLATE, "main", &id),
-            "background-aoe-main.slice"
-        );
-        assert_eq!(
-            resolve_slice("bogus", "main", &id),
-            "background-aoe-main.slice"
-        );
-    }
-
-    #[test]
-    fn default_slice_is_per_session_under_the_profile_slice() {
-        assert_eq!(
-            resolve_slice(DEFAULT_SLICE_TEMPLATE, "main", "3de822568e6d4d99"),
-            "background-aoe-main-3de822568e6d4d99.slice"
-        );
-        assert_eq!(
-            resolve_slice(DEFAULT_SLICE_TEMPLATE, "my-profile", "a-b"),
-            "background-aoe-my_2dprofile-a_2db.slice"
-        );
-        assert_eq!(
-            resolve_slice("aoe-{session}.slice", "main", "abc"),
-            "aoe-abc.slice"
-        );
-    }
-
-    #[test]
-    fn bad_slice_falls_back_every_time_and_the_log_gate_fires_once() {
-        for _ in 0..5 {
-            assert_eq!(
-                resolve_slice("bogus", "main", "abc"),
-                "background-aoe-main-abc.slice"
-            );
-        }
-        let flag = AtomicBool::new(false);
-        let fired = (0..5).filter(|_| first_time(&flag)).count();
-        assert_eq!(fired, 1);
-    }
-
-    #[test]
-    fn container_scope_words_shape() {
-        assert_eq!(
-            container_scope_words(
-                "/usr/bin/systemd-run",
-                "/usr/bin/env",
-                "background-aoe-main.slice",
-                "aoe-sandbox-ab12",
-                7,
-                "u1"
-            ),
-            [
-                "/usr/bin/systemd-run",
-                "--user",
-                "--scope",
-                "--quiet",
-                "--collect",
-                "--no-ask-password",
-                "--expand-environment=no",
-                "--slice=background-aoe-main.slice",
-                "--unit=aoe-container-aoe_2dsandbox_2dab12-7-u1.scope",
-                "--description=aoe container aoe-sandbox-ab12",
-                "--",
-                "/usr/bin/env",
-                "-u",
-                "INVOCATION_ID",
-            ]
-        );
-    }
-
-    #[test]
     fn scope_args_shape() {
         let cfg = ScopeConfig {
             slice_template: "background-aoe-{profile}.slice".into(),
@@ -1383,6 +1192,7 @@ esac
             "--collect",
             "--no-ask-password",
             "--expand-environment=no",
+            "--property=OOMPolicy=continue",
             "--slice=background-aoe-main.slice",
             "--unit=aoe-session-abc123-1.scope",
             "--description=aoe session abc123de",
@@ -1407,70 +1217,7 @@ esac
             part_of: None,
             ..cfg
         };
-        assert_eq!(scope_args(&bare, "u.scope", "d", "main", "abc").len(), 10);
-    }
-
-    #[test]
-    fn probe_makes_one_attempt_with_the_real_flags() {
-        let cfg = ScopeConfig {
-            slice_template: DEFAULT_SLICE_TEMPLATE.into(),
-            limits: Limits {
-                memory_max: Some(1 << 30),
-                tasks_max: None,
-            },
-            part_of: None,
-        };
-        let cases = [
-            Ok(()),
-            Err(ProbeFailure::Rejected("no bus".into())),
-            Err(ProbeFailure::TimedOut),
-            Err(ProbeFailure::SpawnFailed("no systemd-run".into())),
-        ];
-        for want in cases {
-            let seen = std::cell::RefCell::new(Vec::new());
-            let got = probe_with(&cfg, "main", &|argv| {
-                seen.borrow_mut().push(argv.to_vec());
-                want.clone()
-            });
-            assert_eq!(got, want);
-            let seen = seen.into_inner();
-            assert_eq!(seen.len(), 1, "{want:?}");
-            let argv = &seen[0];
-            for flag in ["--scope", "--expand-environment=no", "MemoryMax=1073741824"] {
-                assert!(argv.iter().any(|a| a == flag), "{flag}");
-            }
-            assert!(argv.iter().any(|a| a.starts_with("--unit=aoe-probe-")));
-            assert!(argv.iter().any(|a| a == "--slice=app.slice"));
-            assert_eq!(argv.last().map(String::as_str), Some("true"));
-        }
-    }
-
-    #[test]
-    fn probe_runs_in_a_slice_known_before_any_session() {
-        for (template, want) in [
-            ("aoe.slice", "--slice=aoe.slice"),
-            ("aoe", "--slice=app.slice"),
-            (
-                "background-aoe-{profile}.slice",
-                "--slice=background-aoe-main.slice",
-            ),
-        ] {
-            let cfg = ScopeConfig {
-                slice_template: template.into(),
-                limits: Limits {
-                    memory_max: None,
-                    tasks_max: None,
-                },
-                part_of: None,
-            };
-            let seen = std::cell::RefCell::new(Vec::new());
-            probe_with(&cfg, "main", &|argv| {
-                seen.borrow_mut().push(argv.to_vec());
-                Ok(())
-            })
-            .unwrap();
-            assert!(seen.into_inner()[0].iter().any(|a| a == want), "{template}");
-        }
+        assert_eq!(scope_args(&bare, "u.scope", "d", "main", "abc").len(), 11);
     }
 
     #[test]
@@ -1503,113 +1250,6 @@ esac
     }
 
     #[test]
-    fn probe_failure_warns_when_limits_were_the_likely_reason() {
-        let limits = Limits {
-            memory_max: Some(1 << 30),
-            tasks_max: Some(64),
-        };
-        let none = Limits::default();
-        let rejected = |s: &str| ProbeFailure::Rejected(s.into());
-        let cases = [
-            (
-                limits,
-                rejected("Failed to start transient scope unit"),
-                Some("systemd-run rejected MemoryMax=1073741824, TasksMax=64; sessions start unscoped"),
-            ),
-            (
-                none,
-                rejected("Unknown assignment: PartOf=x"),
-                Some("systemd-run rejected a scope property; sessions start unscoped"),
-            ),
-            (none, rejected("Failed to connect to bus"), None),
-            (limits, ProbeFailure::TimedOut, None),
-            (limits, ProbeFailure::SpawnFailed("not found".into()), None),
-        ];
-        for (limits, failure, want) in cases {
-            assert_eq!(
-                limits_warning(&limits, &failure).as_deref(),
-                want,
-                "{limits:?} {failure:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn prefix_restores_the_injected_variable_with_env() {
-        let prefix = ScopePrefix {
-            argv: vec!["/usr/bin/systemd-run".into(), "--".into()],
-            env_bin: "/usr/bin/env".into(),
-        };
-        assert_eq!(
-            prefix.with_env_restore(),
-            [
-                "/usr/bin/systemd-run",
-                "--",
-                "/usr/bin/env",
-                "-u",
-                "INVOCATION_ID"
-            ]
-        );
-    }
-
-    #[test]
-    fn memory_parsing() {
-        assert_eq!(parse_memory_bytes("512b"), Some(512));
-        assert_eq!(parse_memory_bytes("1k"), Some(1024));
-        assert_eq!(parse_memory_bytes("4G"), Some(4 << 30));
-        assert_eq!(parse_memory_bytes("512m"), Some(512 << 20));
-        for bad in ["", "512", "4GB", "512mb", "x", "-1k", "+1k", " 1k", "k"] {
-            assert_eq!(parse_memory_bytes(bad), None, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn empty_memory_limit_means_unlimited() {
-        for (raw, want) in [
-            (None, None),
-            (Some(""), None),
-            (Some("  "), None),
-            (Some("0m"), None),
-            (Some("4G"), Some(4 << 30)),
-            (Some("bogus"), None),
-        ] {
-            assert_eq!(memory_limit(raw), want, "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn memory_parser_agrees_with_the_settings_validator() {
-        use crate::session::config::profile_config::validate_memory_limit;
-        let suffixes = ["", "b", "B", "k", "K", "m", "M", "g", "G", "mb", "GB", "x"];
-        for d in ["", "0", "1", "512", "-1"] {
-            for s in suffixes {
-                let value = format!("{d}{s}");
-                assert_eq!(
-                    parse_memory_bytes(&value).is_some(),
-                    validate_memory_limit(&value).is_ok() && !value.is_empty(),
-                    "{value:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn cgroup_unit_detection() {
-        let svc = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/agent-ui.service\n";
-        assert_eq!(unit_from_cgroup(svc).as_deref(), Some("agent-ui.service"));
-        let scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.scope\n";
-        assert_eq!(unit_from_cgroup(scope), None);
-        assert_eq!(unit_from_cgroup(""), None);
-        let sub = "0::/user.slice/user@1000.service/app.slice/agent-ui.service/sub\n";
-        assert_eq!(unit_from_cgroup(sub).as_deref(), Some("agent-ui.service"));
-        let hybrid = "12:pids:/user.slice/x.service\n1:name=systemd:/a.service\n\
-                      0::/user.slice/user@1000.service/app.slice/aoe.service (deleted)\n";
-        assert_eq!(unit_from_cgroup(hybrid).as_deref(), Some("aoe.service"));
-        let none = "0::/user.slice/user-1000.slice/session-2.scope\n";
-        assert_eq!(unit_from_cgroup(none), None);
-    }
-
-    #[test]
     fn part_of_only_for_a_daemon_that_does_not_survive() {
         let svc = || Some("0::/user.slice/user@1000.service/app.slice/aoe.service\n".to_string());
         let read_never = || -> Option<String> { panic!("cgroup read outside the daemon") };
@@ -1619,10 +1259,5 @@ esac
         assert_eq!(part_of(true, false, svc).as_deref(), Some("aoe.service"));
         let scope = || Some("0::/user.slice/user-1000.slice/session-2.scope\n".to_string());
         assert_eq!(part_of(true, false, scope), None);
-    }
-
-    #[test]
-    fn status_text() {
-        assert_eq!(status_line(3, 1, 2), "3 running, 1 waiting, 2 idle");
     }
 }

@@ -79,3 +79,17 @@ fn rewrite_inner(
     crate::session::atomic_write(path, toml::to_string_pretty(&doc)?.as_bytes())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Most callers move a value and have no record of a skipped file, so skipping would lose it.
+    #[test]
+    fn a_file_that_is_not_utf8_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, b"# \xff\n[session]\n").unwrap();
+        assert!(rewrite(&path, |_| true).is_err());
+    }
+}

@@ -5,6 +5,17 @@ use super::*;
 use crate::tui::dialogs::{CreateHookFailedAction, DialogResult};
 
 impl HomeView {
+    /// `tool`, or the profile's first available tool when the dialog chose none (it ignores
+    /// `session.default_tool`). The first listed agent when none is available.
+    pub(super) fn tool_or_default(&self, tool: &str, profile: &str) -> String {
+        let available = self.available_tools.for_profile(profile);
+        crate::agents::resolve_default_tool(
+            (!tool.is_empty()).then(|| tool.to_owned()),
+            available.available_list(),
+        )
+        .unwrap_or_default()
+    }
+
     /// Request session creation from the daemon. The stub is a display-only
     /// placeholder: the daemon provisions, runs the hooks, and commits the row,
     /// which then lands through the canonical feed.
@@ -22,6 +33,17 @@ impl HomeView {
             trust_review,
             skip_on_create,
         });
+    }
+
+    pub(super) fn refuse_missing_creation_profile(&mut self, profile: &str) -> bool {
+        if !self.session_feed.applied_profile_missing(profile) {
+            return false;
+        }
+        self.info_dialog = Some(InfoDialog::sized_to_fit(
+            "Profile Unavailable",
+            &format!("Profile '{profile}' is no longer available. Choose another profile to create a session."),
+        ));
+        true
     }
 
     /// Sends `request` under a new stub, whose id is also the idempotency key, so a resubmit
@@ -49,6 +71,9 @@ impl HomeView {
             self.flash_status("Wait for the canonical runtime before creating a session");
             return Err(Box::new(request));
         };
+        if self.refuse_missing_creation_profile(&data.profile) {
+            return Err(Box::new(request));
+        }
         // Pre-resolve the title with the same logic the daemon's builder runs,
         // so the placeholder and the committed row agree (otherwise an empty
         // title shows as the path basename here and a civilization name there).
@@ -83,11 +108,7 @@ impl HomeView {
         }
         let stub_title = data.title.clone();
         let mut stub = Instance::new(&stub_title, &data.path);
-        stub.tool = if data.tool.is_empty() {
-            "claude".to_string()
-        } else {
-            data.tool.clone()
-        };
+        stub.tool = self.tool_or_default(&data.tool, &data.profile);
         stub.group_path = data.group.clone();
         stub.status = crate::session::Status::Creating;
         stub.yolo_mode = data.yolo_mode;
@@ -133,20 +154,14 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        self.new_dialog = None;
+        if let Some(dialog) = self.new_dialog.take() {
+            dialog.remember_choices();
+        }
 
-        // The dialog owns the tool, so the ACP agent is the one it submitted.
-        // The wizard's agent only seeded that dialog's initial default.
-        let agent_name = request
-            .data
-            .structured
-            .then(|| request.data.tool.clone())
-            .filter(|tool| tool == crate::acp::quickstart::BUNDLED_AGENT);
         let mut body = wizard_create_body(
             &request.data,
             request.trust_hooks,
             request.trust_review.clone(),
-            agent_name,
         );
         body.idempotency_key = Some(stub_id.clone());
         body.skip_on_create = request.skip_on_create;
@@ -159,9 +174,6 @@ impl HomeView {
             ));
             return Err(Box::new(request));
         }
-        // Consumed: later sessions follow the tool, which is what an explicit
-        // choice on the dialog means.
-        self.first_session_agent = None;
         self.pending_creation = Some(PendingCreation {
             request,
             daemon_id: None,
@@ -533,6 +545,10 @@ impl HomeView {
             CreationConfirmation::Receipt(receipt) => &receipt.outcome,
             CreationConfirmation::Canonical(row) => row,
         };
+        crate::tui::dialogs::remember_launch(
+            &pending.request.data.tool,
+            &pending.request.data.path,
+        );
         let loaded = if self
             .active_profile
             .as_deref()
@@ -702,12 +718,17 @@ impl HomeView {
 /// Wizard output as the daemon's create request. `trust_hooks` carries the
 /// user's decision; approval is valid only with the fingerprint that the
 /// daemon recomputed for the exact configuration shown in the review.
-fn wizard_create_body(
+pub(super) fn wizard_create_body(
     data: &NewSessionData,
     trust_hooks: Option<bool>,
     trust_review: Option<crate::daemon::CreationTrustFingerprint>,
-    agent_name: Option<String>,
 ) -> crate::daemon::CreateSessionBody {
+    // The Daemon gives a Structured fork its source's sandbox. `true` only keeps the fork off
+    // the host when the source is gone by now.
+    let structured_fork = matches!(
+        data.fork_seed,
+        Some(crate::session::ForkSeed::Structured { .. })
+    );
     crate::daemon::CreateSessionBody {
         title: Some(data.title.clone()),
         title_typed: data.title_typed,
@@ -720,9 +741,10 @@ fn wizard_create_body(
         worktree_branch: data.worktree_branch.clone(),
         create_new_branch: data.create_new_branch,
         base_branch: data.base_branch.clone(),
-        sandbox: data.sandbox,
+        sandbox: (!structured_fork || data.sandbox).then_some(data.sandbox),
         extra_args: data.extra_args.clone(),
-        sandbox_image: (!data.sandbox_image.is_empty()).then(|| data.sandbox_image.clone()),
+        sandbox_image: (!structured_fork && !data.sandbox_image.is_empty())
+            .then(|| data.sandbox_image.clone()),
         pull_latest_image: false,
         extra_env: data.extra_env.clone(),
         hook_env: data.hook_env.clone(),
@@ -744,7 +766,7 @@ fn wizard_create_body(
         } else {
             crate::session::View::Terminal
         }),
-        agent_name,
+        agent_name: None,
         agent_model: None,
         agent_effort: None,
         scratch: data.scratch,
@@ -758,6 +780,7 @@ fn wizard_create_body(
         fork_from: match &data.fork_seed {
             Some(crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                ..
             }) => Some(parent_acp_session_id.clone()),
             Some(crate::session::ForkSeed::Terminal { parent, .. }) => {
                 Some(parent.session_id.clone())
@@ -769,6 +792,7 @@ fn wizard_create_body(
         idempotency_key: None,
         retry_origin: None,
         parent_session_id: None,
+        mcp_access: Some(data.mcp_access).filter(|level| !level.is_inherit()),
         cli: None,
     }
 }
@@ -839,6 +863,29 @@ impl HomeView {
             self.update_selected();
         } else {
             self.selected_session = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aoe_daemon_client::McpAccess;
+
+    #[test]
+    fn the_create_body_carries_a_chosen_level_and_leaves_inherit_unset() {
+        for (level, expected) in [
+            (McpAccess::Inherit, None),
+            (McpAccess::Tree, Some(McpAccess::Tree)),
+            (McpAccess::Profile, Some(McpAccess::Profile)),
+            (McpAccess::Full, Some(McpAccess::Full)),
+        ] {
+            let data = NewSessionData {
+                mcp_access: level,
+                ..NewSessionData::default()
+            };
+            let body = wizard_create_body(&data, None, None);
+            assert_eq!(body.mcp_access, expected, "{level:?}");
         }
     }
 }

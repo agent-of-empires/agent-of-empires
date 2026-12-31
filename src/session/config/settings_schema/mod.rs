@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod layout;
 mod merge;
 mod plugin;
 mod policy;
@@ -11,7 +12,11 @@ mod registry;
 mod resolved;
 mod validate;
 
-pub use merge::{apply_changed_leaves, clear_path, merge_json};
+pub use layout::{
+    page_for_descriptor, resolve_page_id, settings_page, tui_page_for_descriptor, SettingsGroup,
+    SettingsPage, SETTINGS_GROUPS, SLEEP_FIELDS, TRASH_FIELDS,
+};
+pub use merge::{apply_changed_leaves, clear_path, merge_json, resolve_string_sets};
 pub use plugin::{
     plugin_field_descriptors, plugin_section_id, resolve_plugin_setting, rewrite_plugin_sections,
     section_plugin_id, storage_leaf as plugin_storage_leaf, storage_value as plugin_storage_value,
@@ -21,6 +26,65 @@ pub use policy::{strip_local_only, validate_patch, validate_patch_with, PatchRej
 pub use registry::{descriptor, runtime_schema, schema, schema_ref, section_in_schema};
 pub use resolved::{resolve, resolve_all, Candidate, ResolvedSetting, SettingSource};
 pub use validate::{validate_value, ValidationError};
+
+/// The unit a number setting is stored in. Clients may show time and sizes in a larger unit, but save in this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberUnit {
+    Seconds,
+    Minutes,
+    Mib,
+    Percent,
+    Columns,
+    Rows,
+    Events,
+    /// systemd tasks: processes and their threads.
+    Tasks,
+    Sessions,
+    Files,
+    Lines,
+}
+
+impl NumberUnit {
+    /// The word shown after a stored value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Seconds => "sec",
+            Self::Minutes => "min",
+            Self::Mib => "MiB",
+            Self::Percent => "%",
+            Self::Columns => "columns",
+            Self::Rows => "rows",
+            Self::Events => "events",
+            Self::Tasks => "tasks",
+            Self::Sessions => "Sessions",
+            Self::Files => "files",
+            Self::Lines => "lines",
+        }
+    }
+}
+
+/// An OS a setting works on, for a setting that does nothing elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Macos,
+    Linux,
+}
+
+/// What a stored 0 means for a number setting whose 0 is not an amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZeroMeaning {
+    /// The feature is off.
+    Off,
+    /// There is no limit.
+    Unlimited,
+    /// Kept forever.
+    Forever,
+    /// The built-in default applies.
+    Default,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -43,6 +107,15 @@ pub enum WidgetKind {
         min: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         max: Option<i64>,
+        /// The unit the value is stored in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<NumberUnit>,
+        /// What a stored 0 means, when it is not an ordinary amount.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zero: Option<ZeroMeaning>,
+        /// The value a client fills in when it leaves `zero`, in the stored unit; unset uses the default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_default: Option<i64>,
     },
     Slider {
         min: i64,
@@ -154,6 +227,9 @@ pub enum ObjectFieldWidget {
 pub struct SelectOption {
     pub value: String,
     pub label: String,
+    /// What choosing this option does; lets a client draw it as a radio row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl SelectOption {
@@ -161,6 +237,14 @@ impl SelectOption {
         Self {
             value: value.to_string(),
             label: label.to_string(),
+            description: None,
+        }
+    }
+
+    pub fn described(value: &str, label: &str, description: &str) -> Self {
+        Self {
+            description: Some(description.to_string()),
+            ..Self::new(value, label)
         }
     }
 }
@@ -205,6 +289,8 @@ pub enum ValidationKind {
     /// Any array of strings; type-only check for host-resolved values.
     #[serde(rename = "str_list")]
     StringListValue,
+    /// A list of strings whose order has no meaning: the whole list, or `{add, remove}`.
+    StringSet,
     #[serde(rename = "bool")]
     BoolValue,
     /// Signed inclusive range with optional bounds.
@@ -220,6 +306,8 @@ pub enum ValidationKind {
     EnvList,
     /// `host:container` numeric port entries.
     PortMappingList,
+    /// `Name=https://host` entries, without a path, query or credentials, each on its own host name.
+    ServerList,
     /// Relative workspace paths or globs: no `:`, `..`, absolute paths, or NUL.
     VolumeIgnoreList,
     CapabilityList,
@@ -249,14 +337,14 @@ pub struct FieldDescriptor {
     /// The `[section]` table in `config.toml` and the profile override key.
     pub section: String,
     pub field: String,
-    /// TUI tab.
+    /// Additional grouping text for command-palette search.
     pub category: String,
     pub label: String,
     pub description: String,
     /// One user-facing line for the row; the doc-comment `description` stays for developers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Web dashboard tab id overriding the section's tab; unknown ids fall back to it.
+    /// Shared Settings page id overriding the section's page; unknown ids fall back to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_tab: Option<String>,
     pub widget: WidgetKind,
@@ -279,6 +367,9 @@ pub struct FieldDescriptor {
     /// restarts; both surfaces tag it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
+    /// The OSes it works on; empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<Platform>,
     /// Plugin fields: the manifest default. Core fields: the section's `Default` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,

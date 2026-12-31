@@ -1,10 +1,8 @@
 //! The long-lived connection task: initialize once, establish one session,
 //! then pump commands into ACP requests until shutdown.
 //!
-//! [`notifications::Shared`] is the turn state the notification handler and
-//! the command loop both touch; [`establish`] runs the handshake;
-//! [`command_loop::Session`] owns the established session, running each
-//! prompt through [`prompt`].
+//! `notifications::Shared` holds turn state. `establish` runs the handshake,
+//! then `command_loop::Session` owns the session and dispatches prompts.
 
 mod command_loop;
 mod establish;
@@ -13,8 +11,8 @@ mod prompt;
 mod subagents;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-pub(super) use prompt::{SelectProbe as TestSelectProbe, SELECT_PROBE as TEST_SELECT_PROBE};
+#[cfg(any(test, debug_assertions))]
+pub use prompt::{SelectProbe as TestSelectProbe, SELECT_PROBE as TEST_SELECT_PROBE};
 
 use super::commands::{ConnectMode, QueuedClientCmd};
 use super::control::DaemonControlClient;
@@ -35,14 +33,16 @@ use super::terminal_handlers::{
 use super::{SessionResources, SessionState};
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
+use crate::acp::elicitations::ElicitationRequest;
 use crate::acp::event_sender::EventSender;
 use crate::acp::state::{
-    AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource, AcpConnectionUnavailability, Event,
+    AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource, AcpConnectionUnavailability,
+    Event, StartupCause,
 };
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
-    CreateTerminalResponse, ElicitationScope, KillTerminalRequest, KillTerminalResponse, McpServer,
-    ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    CreateElicitationResponse, CreateTerminalRequest, CreateTerminalResponse, ElicitationScope,
+    KillTerminalRequest, KillTerminalResponse, McpServer, ReadTextFileRequest,
+    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionRequest, RequestPermissionResponse, SessionId, TerminalOutputRequest,
     TerminalOutputResponse, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
     WriteTextFileRequest, WriteTextFileResponse,
@@ -59,7 +59,7 @@ use tracing::{error, info, warn};
 
 /// After a cancel, declare the adapter unresponsive if no prompt response
 /// arrives. A transport-wedge defense even for adapters that cancel promptly.
-pub(crate) const CANCEL_ESCALATION_GRACE: Duration = Duration::from_secs(10);
+pub const CANCEL_ESCALATION_GRACE: Duration = Duration::from_secs(10);
 
 /// A detached runner's control channel, which owns the ACP handshake and the
 /// turn; everything else is relayed through the crate transport.
@@ -67,11 +67,12 @@ pub(crate) const CANCEL_ESCALATION_GRACE: Duration = Duration::from_secs(10);
 pub(super) type ReadyTx = Mutex<Option<oneshot::Sender<Result<(), AcpError>>>>;
 
 #[derive(Default)]
-pub(crate) struct ConnectionState {
+pub struct ConnectionState {
     phase: AtomicU8,
     managed_initialize_received: AtomicBool,
     unavailable: OnceLock<AcpConnectionUnavailability>,
     reported: AtomicBool,
+    proxy_sign_in_reported: AtomicBool,
     usable: AtomicBool,
     bootstrap_finished: AtomicBool,
     ordered_loss: AtomicBool,
@@ -82,64 +83,74 @@ pub(crate) struct ConnectionState {
         std::sync::Mutex<Option<(crate::acp::establishment::AttemptId, Arc<serde_json::Value>)>>,
     pub(super) admission: std::sync::Mutex<()>,
     pub(super) initial_prompt: std::sync::Mutex<Option<super::commands::InitialPromptState>>,
+    pub(super) native_prompt_window: std::sync::Mutex<Option<NativePromptWindow>>,
     sdk_closing: AtomicBool,
     unavailable_wake: tokio::sync::Notify,
     ordered_loss_wake: tokio::sync::Notify,
-    completed_outcomes: std::sync::atomic::AtomicUsize,
+    pub completed_outcomes: std::sync::atomic::AtomicUsize,
     pub(super) callback_duration: Arc<tokio::sync::RwLock<()>>,
     native_durations: std::sync::Mutex<NativeDurations>,
     completed_outcomes_wake: tokio::sync::Notify,
     pub(super) projection: OnceLock<Arc<crate::acp::event_sender::ProjectionState>>,
     pub(super) control: OnceLock<std::sync::Weak<DaemonControlClient>>,
-    #[cfg(test)]
-    pub(super) test_callback: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_reverse_send: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_default_publish: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_initialize_response_application: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_fresh_response_application: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_establishment_usable: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_fresh_write_pending: std::sync::Mutex<Option<oneshot::Sender<()>>>,
-    #[cfg(test)]
-    pub(super) test_prompt_admission: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_prompt_admission_busy: std::sync::Mutex<Option<oneshot::Sender<()>>>,
-    #[cfg(test)]
-    pub(super) test_queue: OnceLock<crate::acp::event_sender::WeakEventSender>,
-    #[cfg(test)]
-    pub(super) test_shim: OnceLock<Arc<Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>>>,
-    #[cfg(test)]
-    pub(super) test_relay_observer:
+    #[cfg(any(test, debug_assertions))]
+    pub test_callback: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_reverse_send: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_default_publish: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_initialize_response_application: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_fresh_response_application: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_establishment_usable: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_fresh_write_pending: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_fresh_before_issue: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_prompt_admission: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_prompt_admission_busy: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_queue: OnceLock<crate::acp::event_sender::WeakEventSender>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_shim: OnceLock<Arc<Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_relay_observer:
         std::sync::Mutex<Option<mpsc::UnboundedSender<super::control::TestRelayObservation>>>,
-    #[cfg(test)]
-    pub(super) test_sdk_output: std::sync::Mutex<Option<mpsc::UnboundedSender<serde_json::Value>>>,
-    #[cfg(test)]
-    pub(super) test_prompt_completed: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_control_output:
+    #[cfg(any(test, debug_assertions))]
+    pub test_sdk_output: std::sync::Mutex<Option<mpsc::UnboundedSender<serde_json::Value>>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_prompt_completed: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_control_output:
         std::sync::Mutex<Option<mpsc::UnboundedSender<crate::acp::control_protocol::ControlBody>>>,
-    #[cfg(test)]
-    pub(super) test_native_session_seen: std::sync::Mutex<Option<oneshot::Sender<()>>>,
-    #[cfg(test)]
-    pub(super) test_update: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(crate) test_connection_loss_published: std::sync::Mutex<Option<super::SdkTestGate>>,
-    #[cfg(test)]
-    pub(super) test_session_update: std::sync::Mutex<
+    #[cfg(any(test, debug_assertions))]
+    pub test_native_session_seen: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_update: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_connection_loss_published: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_session_update: std::sync::Mutex<
         Option<(
             agent_client_protocol::v1::schema::SessionId,
             super::SdkTestGate,
         )>,
     >,
-    #[cfg(test)]
-    pub(super) test_terminal: OnceLock<Arc<super::lifecycle::TerminalClaim>>,
-    #[cfg(test)]
-    pub(super) test_in_flight: OnceLock<Arc<AtomicBool>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_terminal: OnceLock<Arc<super::lifecycle::TerminalClaim>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_in_flight: OnceLock<Arc<AtomicBool>>,
+}
+
+pub(super) struct NativePromptWindow {
+    pub epoch: u64,
+    pub correlation: crate::acp::establishment::NativeOperationCorrelation,
+    pub origin: crate::acp::state::NativeEventOrigin,
+    pub id: Option<crate::acp::protocol::AcpPromptWindowId>,
 }
 
 #[derive(Default)]
@@ -337,7 +348,7 @@ impl ConnectionState {
         self.phase.store(2, Ordering::Release);
     }
 
-    pub(super) fn loss(&self) -> Option<AcpConnectionUnavailability> {
+    pub fn loss(&self) -> Option<AcpConnectionUnavailability> {
         self.unavailable.get().copied()
     }
 
@@ -372,6 +383,32 @@ impl ConnectionState {
             .expect("connection admission poisoned");
         self.establishment_declined.store(true, Ordering::Release);
         self.unavailable_wake.notify_waiters();
+    }
+
+    pub(super) fn restore_refused_fresh(
+        &self,
+        attempt: crate::acp::establishment::AttemptId,
+    ) -> bool {
+        let _admission = self
+            .admission
+            .lock()
+            .expect("connection admission poisoned");
+        let mut rejection = self
+            .original_establishment_rejection
+            .lock()
+            .expect("original establishment rejection");
+        if self.is_stopping()
+            || self.loss().is_some()
+            || self.driver_finished()
+            || !self.establishment_declined.load(Ordering::Acquire)
+            || !rejection.as_ref().is_some_and(|(id, _)| *id == attempt)
+        {
+            return false;
+        }
+        rejection.take();
+        self.establishment_declined.store(false, Ordering::Release);
+        self.record_usable();
+        true
     }
 
     pub(super) fn record_usable(&self) {
@@ -422,7 +459,15 @@ impl ConnectionState {
         self.sdk_closing.load(Ordering::Acquire)
     }
 
-    pub(super) async fn wait_unavailable(&self) -> AcpConnectionUnavailability {
+    pub(super) fn record_proxy_sign_in_on_loss(&self) {
+        self.proxy_sign_in_reported.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn proxy_sign_in_reported(&self) -> bool {
+        self.proxy_sign_in_reported.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_unavailable(&self) -> AcpConnectionUnavailability {
         loop {
             let unavailable = self.unavailable_wake.notified();
             tokio::pin!(unavailable);
@@ -531,12 +576,15 @@ pub(super) struct RunnerLink {
 }
 
 pub(super) struct ConnectionParams {
+    pub(super) pre_assignment: Arc<super::pre_assignment::PreAssignment>,
+    pub(super) carried_prompts: super::pre_assignment::CarriedPrompts,
+    pub(super) logged_subagents: std::collections::HashSet<String>,
     pub(super) event_tx: EventSender,
     pub(super) connection_state: Arc<ConnectionState>,
     pub(super) cmd_rx: mpsc::Receiver<QueuedClientCmd>,
     /// Killed when the task ends. `None` for a runner, which owns its agent
     /// and outlives this connection.
-    pub(super) child: Option<Arc<Mutex<tokio::process::Child>>>,
+    pub child: Option<Arc<Mutex<tokio::process::Child>>>,
     pub(super) pending_responders: PendingResponders,
     pub(super) resources: SessionResources,
     pub(super) mode: ConnectMode,
@@ -544,6 +592,7 @@ pub(super) struct ConnectionParams {
     pub(super) profile: &'static AgentProfile,
     pub(super) expected_agent: ExpectedAgent,
     pub(super) proxy: Option<ProxySpec>,
+    pub(super) adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     pub(super) source_profile: Option<String>,
     pub(super) default_effort: Option<String>,
     pub(super) default_model_config: std::collections::BTreeMap<String, String>,
@@ -555,138 +604,141 @@ pub(super) struct ConnectionParams {
     pub(super) state: Arc<SessionState>,
     pub(super) cancellation: tokio_util::sync::CancellationToken,
     pub(super) shutdown: tokio_util::sync::CancellationToken,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) tracking_observer: Option<oneshot::Sender<super::test_helpers::TrackingObservation>>,
 }
 
-#[cfg(test)]
-pub(super) async fn test_local_silent_orphan_cancel_recovery() {
-    use crate::acp::acp_client::commands::{ClientCmd, QueuedClientCmd};
+#[cfg(any(test, debug_assertions))]
+struct LocalActor {
+    peer: tokio::io::DuplexStream,
+    commands: mpsc::Sender<QueuedClientCmd>,
+    events: mpsc::Receiver<crate::acp::event_sender::SdkEvent>,
+    task: tokio::task::JoinHandle<agent_client_protocol::Result<()>>,
+    state: Arc<ConnectionState>,
+    in_flight: Arc<AtomicBool>,
+}
+
+#[cfg(any(test, debug_assertions))]
+async fn local_actor(
+    retained: Arc<SessionState>,
+    in_flight: bool,
+    adopted: bool,
+    configure: impl FnOnce(&mut Shared),
+) -> LocalActor {
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+    let (daemon, peer) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(daemon);
+    let (event_tx, events) = mpsc::channel(32);
+    let (lifecycle_tx, lifecycle_rx) = mpsc::channel(32);
+    let (commands, cmd_rx) = mpsc::channel(8);
+    let state = Arc::new(ConnectionState::default());
+    let in_flight = Arc::new(AtomicBool::new(in_flight));
+    let id = SessionId::from("local-orphan");
+    let ingress = Arc::new(SessionIngress::new(Some(id.clone())));
+    let mut shared = Shared::new(
+        event_tx.into(),
+        "local-orphan".into(),
+        &crate::acp::agent_profiles::GEMINI,
+        lifecycle_tx,
+        retained,
+        Arc::clone(&in_flight),
+        None,
+        ingress,
+        None,
+        Arc::clone(&state),
+        None,
+        Arc::default(),
+    );
+    configure(&mut shared);
+    let shared = Arc::new(shared);
+    shared.adopted_turn_active.store(adopted, Ordering::Release);
+    let notifications = Arc::clone(&shared);
+    let closed = Arc::clone(&state);
+    let (entered, connected) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        Client
+            .v1()
+            .name("local-orphan-actor-test")
+            .on_close(move |_connection| {
+                let closed = Arc::clone(&closed);
+                async move {
+                    closed.observe(AcpConnectionSource::Sdk, AcpConnectionCause::IncomingEnded);
+                    closed.mark_ordered_loss();
+                    Err(acp_internal_error(
+                        "local test peer closed its actual duplex".into(),
+                    ))
+                }
+            })
+            .on_receive_notification(
+                move |notification: SessionIngressNotification, _cx| {
+                    let shared = Arc::clone(&notifications);
+                    async move {
+                        let SessionIngressNotification::Update(params) = notification else {
+                            return Ok(());
+                        };
+                        let (notification, bytes) =
+                            SessionIngressNotification::decode_update(params, false)?;
+                        let notification = shared.ingress.capture_notification(notification, false);
+                        if let Some((notification, _guard)) =
+                            shared.ingress.notification(notification, bytes).await?
+                        {
+                            shared.handle_notification(notification, true).await;
+                        }
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(
+                ByteStreams::new(write.compat_write(), read.compat()),
+                move |connection: ConnectionTo<Agent>| async move {
+                    entered.send(()).expect("local actor starts");
+                    command_loop::Session {
+                        connection,
+                        shared,
+                        control: None,
+                        acp_session_id: id,
+                        channels: super::config_options::SessionChannels::default(),
+                        steering_capable: false,
+                        close_capable: false,
+                        source_profile: None,
+                        default_effort: None,
+                        default_model_config: Default::default(),
+                        default_mode: None,
+                        default_model: None,
+                        agent_cwd: std::env::temp_dir(),
+                        mcp_servers: Vec::new(),
+                        cmd_rx,
+                        lifecycle_rx,
+                        pending_prompts: Default::default(),
+                        pending_reset: None,
+                    }
+                    .run()
+                    .await
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), connected)
+        .await
+        .unwrap()
+        .unwrap();
+    LocalActor {
+        peer,
+        commands,
+        events,
+        task,
+        state,
+        in_flight,
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub async fn test_local_silent_orphan_cancel_recovery() {
+    use crate::acp::acp_client::commands::ClientCmd;
     use crate::acp::event_sender::SdkEvent;
     use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-
-    struct LocalActor {
-        peer: tokio::io::DuplexStream,
-        commands: mpsc::Sender<QueuedClientCmd>,
-        events: mpsc::Receiver<SdkEvent>,
-        task: tokio::task::JoinHandle<agent_client_protocol::Result<()>>,
-        state: Arc<ConnectionState>,
-        in_flight: Arc<AtomicBool>,
-    }
-
-    async fn local_actor(
-        retained: Arc<SessionState>,
-        in_flight: bool,
-        adopted: bool,
-    ) -> LocalActor {
-        let (daemon, peer) = tokio::io::duplex(64 * 1024);
-        let (read, write) = tokio::io::split(daemon);
-        let (event_tx, events) = mpsc::channel(32);
-        let (lifecycle_tx, lifecycle_rx) = mpsc::channel(32);
-        let (commands, cmd_rx) = mpsc::channel(8);
-        let state = Arc::new(ConnectionState::default());
-        let in_flight = Arc::new(AtomicBool::new(in_flight));
-        let id = SessionId::from("local-orphan");
-        let ingress = Arc::new(SessionIngress::new(Some(id.clone())));
-        let shared = Arc::new(Shared::new(
-            event_tx.into(),
-            "local-orphan".into(),
-            &crate::acp::agent_profiles::GEMINI,
-            lifecycle_tx,
-            retained,
-            Arc::clone(&in_flight),
-            None,
-            ingress,
-            None,
-            Arc::clone(&state),
-            None,
-            Arc::default(),
-        ));
-        shared.adopted_turn_active.store(adopted, Ordering::Release);
-        let notifications = Arc::clone(&shared);
-        let closed = Arc::clone(&state);
-        let (entered, connected) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            Client
-                .v1()
-                .name("local-orphan-actor-test")
-                .on_close(move |_connection| {
-                    let closed = Arc::clone(&closed);
-                    async move {
-                        closed.observe(AcpConnectionSource::Sdk, AcpConnectionCause::IncomingEnded);
-                        closed.mark_ordered_loss();
-                        Err(acp_internal_error(
-                            "local test peer closed its actual duplex".into(),
-                        ))
-                    }
-                })
-                .on_receive_notification(
-                    move |notification: SessionIngressNotification, _cx| {
-                        let shared = Arc::clone(&notifications);
-                        async move {
-                            let SessionIngressNotification::Update(params) = notification else {
-                                return Ok(());
-                            };
-                            let (notification, bytes) =
-                                SessionIngressNotification::decode_update(params, false)?;
-                            let notification =
-                                shared.ingress.capture_notification(notification, false);
-                            if let Some((notification, _guard)) =
-                                shared.ingress.notification(notification, bytes).await?
-                            {
-                                shared.handle_notification(notification, true).await;
-                            }
-                            Ok(())
-                        }
-                    },
-                    agent_client_protocol::on_receive_notification!(),
-                )
-                .connect_with(
-                    ByteStreams::new(write.compat_write(), read.compat()),
-                    move |connection: ConnectionTo<Agent>| async move {
-                        entered.send(()).expect("local actor starts");
-                        command_loop::Session {
-                            connection,
-                            shared,
-                            control: None,
-                            acp_session_id: id,
-                            channels: super::config_options::SessionChannels::default(),
-                            steering_capable: false,
-                            close_capable: false,
-                            source_profile: None,
-                            default_effort: None,
-                            default_model_config: Default::default(),
-                            default_mode: None,
-                            default_model: None,
-                            agent_cwd: std::env::temp_dir(),
-                            mcp_servers: Vec::new(),
-                            cmd_rx,
-                            lifecycle_rx,
-                            pending_prompts: Default::default(),
-                            pending_reset: None,
-                        }
-                        .run()
-                        .await
-                    },
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(5), connected)
-            .await
-            .unwrap()
-            .unwrap();
-        LocalActor {
-            peer,
-            commands,
-            events,
-            task,
-            state,
-            in_flight,
-        }
-    }
-
     async fn data(events: &mut mpsc::Receiver<SdkEvent>) -> Event {
         let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
@@ -707,7 +759,7 @@ pub(super) async fn test_local_silent_orphan_cancel_recovery() {
 
     let retained = Arc::new(SessionState::default());
     let send_gate = retained.cancel_send_gate.write().await;
-    let mut first = local_actor(Arc::clone(&retained), false, false).await;
+    let mut first = local_actor(Arc::clone(&retained), false, false, |_| {}).await;
     first
         .commands
         .send(QueuedClientCmd {
@@ -801,7 +853,7 @@ pub(super) async fn test_local_silent_orphan_cancel_recovery() {
         ));
     }
     drop(send_gate);
-    let mut second = local_actor(Arc::clone(&retained), captured_active, true).await;
+    let mut second = local_actor(Arc::clone(&retained), captured_active, true, |_| {}).await;
     let recovered = retained.cancel_deadline.lock().unwrap().clone().unwrap();
     assert_eq!(recovered.deadline, grace.deadline);
     assert_eq!(recovered.turn, grace.turn);
@@ -816,7 +868,7 @@ pub(super) async fn test_local_silent_orphan_cancel_recovery() {
         "local recovery preserves only the original remaining grace"
     );
     let stopped = data(&mut second.events).await;
-    assert!(matches!(stopped, Event::Stopped { reason } if reason == "agent_unresponsive"));
+    assert!(matches!(stopped, Event::Stopped {reason,..} if reason == "agent_unresponsive"));
     let result = tokio::time::timeout(Duration::from_secs(5), second.task)
         .await
         .unwrap()
@@ -904,6 +956,9 @@ pub(super) async fn run_connection_task<W, R>(
     R: futures_util::AsyncRead + Send + 'static,
 {
     let ConnectionParams {
+        pre_assignment,
+        carried_prompts,
+        logged_subagents,
         event_tx,
         connection_state,
         cmd_rx,
@@ -915,6 +970,7 @@ pub(super) async fn run_connection_task<W, R>(
         profile,
         expected_agent,
         proxy,
+        adapter_compat,
         source_profile,
         default_effort,
         default_model_config,
@@ -926,9 +982,10 @@ pub(super) async fn run_connection_task<W, R>(
         state,
         cancellation,
         shutdown,
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         tracking_observer,
     } = params;
+    let reattaching = matches!(mode, ConnectMode::Resume { .. });
     let label = resources.label.clone();
     let (lifecycle_tx, lifecycle_rx) = mpsc::channel(128);
     let (control, prompt_in_flight) = match runner {
@@ -958,7 +1015,7 @@ pub(super) async fn run_connection_task<W, R>(
         Some(control) => control.install_original_ingress(),
         None => Ok(()),
     };
-    let shared = Arc::new(Shared::new(
+    let mut shared = Shared::new(
         event_tx.clone(),
         label.clone(),
         profile,
@@ -971,8 +1028,12 @@ pub(super) async fn run_connection_task<W, R>(
         connection_state.clone(),
         control.clone(),
         pending_responders.clone(),
-    ));
-    #[cfg(test)]
+    );
+    shared.pre_assignment = pre_assignment;
+    shared.carried_prompts = carried_prompts;
+    shared.logged_subagents = std::sync::Mutex::new(logged_subagents);
+    let shared = Arc::new(shared);
+    #[cfg(any(test, debug_assertions))]
     if let Some(observer) = tracking_observer {
         let _ = observer.send(super::test_helpers::TrackingObservation {
             tasks: Arc::clone(&shared.bg_tasks),
@@ -1119,7 +1180,7 @@ pub(super) async fn run_connection_task<W, R>(
                         let notification = shared.ingress.capture_notification(
                             notification, shared.suppress_history_replay.load(Ordering::Relaxed),
                         );
-                        #[cfg(test)]
+                        #[cfg(any(test, debug_assertions))]
                         {
                             let gate = {
                                 let mut scoped = shared.connection_state.test_session_update.lock().unwrap();
@@ -1145,8 +1206,8 @@ pub(super) async fn run_connection_task<W, R>(
                             .notification(notification, wire_bytes)
                             .await?;
                         match admitted {
-                            Some((notification, _guard)) => {
-                                shared.handle_notification(notification, true).await;
+                            Some((admitted, _guard)) => {
+                                shared.handle_notification(admitted, true).await;
                             }
                             None => shared.settle_discarded().await,
                         }
@@ -1200,7 +1261,15 @@ pub(super) async fn run_connection_task<W, R>(
                                 };
                                 let native = captured.is_some();
                                 let handled = handle_permission_request(
-                                    request, sender, pending, profile, cache, captured,
+                                    request,
+                                    sender,
+                                    pending,
+                                    profile,
+                                    shared.aoe.handled(),
+                                    shared.aoe.is_proxied(),
+                                    &shared.tool_presentations,
+                                    cache,
+                                    captured,
                                 );
                                 let outcome = if native {
                                     handled.await
@@ -1221,7 +1290,7 @@ pub(super) async fn run_connection_task<W, R>(
                 let shared = shared.clone();
                 let pending = pending_responders.clone();
                 let control = control.clone();
-                move |request: CreateElicitationRequest,
+                move |request: ElicitationRequest,
                       responder: Responder<CreateElicitationResponse>,
                       conn: ConnectionTo<Agent>| {
                     let (shared, pending) = (shared.clone(), pending.clone());
@@ -1245,7 +1314,7 @@ pub(super) async fn run_connection_task<W, R>(
                                     Some(callback) => shared.event_tx.with_context(callback.context.clone()),
                                     None => shared.event_tx.clone(),
                                 };
-                                let id = match request.scope() {
+                                let id = match request.request.scope() {
                                     ElicitationScope::Session(scope) => Some(scope.session_id.clone()),
                                     _ => None,
                                 };
@@ -1324,6 +1393,7 @@ pub(super) async fn run_connection_task<W, R>(
         mode,
         expected_agent,
         proxy,
+        adapter_compat,
         mcp_servers,
         default_effort,
         default_model_config,
@@ -1483,6 +1553,24 @@ pub(super) async fn run_connection_task<W, R>(
 
     if let Err(e) = &result {
         if !shutdown.is_cancelled() && !cancellation.is_cancelled() {
+            if connection_state.loss().is_some() {
+                shared.qualify_proxy_sign_in_on_loss();
+            }
+            if ready_tx.lock().await.is_none()
+                && !connection_state
+                    .loss()
+                    .is_some_and(|loss| loss.source == AcpConnectionSource::Control)
+                && (!reattaching || connection_state.usable.load(Ordering::Acquire))
+                && shared.carried_prompts.clear()
+            {
+                let _ = shared
+                    .event_tx
+                    .send(Event::Stopped {
+                        reason: "user_stopped".into(),
+                        initiator: None,
+                    })
+                    .await;
+            }
             report_connection_error(e, &shared, &ready_tx).await;
         }
     } else {
@@ -1509,7 +1597,7 @@ pub(super) async fn run_connection_task<W, R>(
             _ = cancellation.cancelled() => {}
             _ = async {
                 if let Some(child) = child.as_ref() {
-                    let _ = child.lock().await.wait().await;
+                    super::spawn::wait_for_agent_exit(child).await;
                 } else if let Some(control) = control.as_ref() {
                     control.wait_peer_exit().await;
                 }
@@ -1517,25 +1605,18 @@ pub(super) async fn run_connection_task<W, R>(
         }
     }
     if let Some(child) = child.as_ref() {
-        let mut guard = child.lock().await;
-        match guard.try_wait() {
-            Ok(Some(status)) => info!(
+        match super::spawn::kill_agent(&mut *child.lock().await).await {
+            Some(status) => info!(
                 target: "acp.protocol",
                 session = %label,
-                "agent process already exited: status={status}"
+                "agent process ended with its connection: status={status}"
             ),
-            Ok(None) => info!(
+            None => warn!(
                 target: "acp.protocol",
                 session = %label,
-                "killing agent process after connection task end"
-            ),
-            Err(e) => warn!(
-                target: "acp.protocol",
-                session = %label,
-                "try_wait failed before kill: {e}"
+                "agent process did not end with its connection"
             ),
         }
-        let _ = guard.kill().await;
     }
 }
 
@@ -1551,12 +1632,25 @@ async fn report_connection_error(
         session = %label,
         "ACP connection task ended with error: {:?}", e
     );
-    let now = crate::time::Timestamp::now();
-    let captured = captured_rate_limit_reset(&shared.rate_limit_rejections, now);
-    let rate_limit = classify_rate_limit_error(e, captured.as_ref(), now);
     let established = shared.connection_state.phase.load(Ordering::Acquire) >= 2;
-    // Before a session exists, an explicit account rejection is not transport loss.
-    if (established || rate_limit.is_none())
+    let public_message = super::errors::public_error_message(e);
+    let needs_auth = if shared.control.is_some() {
+        super::errors::is_authentication_failure(&public_message)
+    } else if established {
+        shared.prompt_needs_auth(e)
+    } else {
+        shared.connection_needs_auth(&public_message)
+    };
+    let rate_limit = if needs_auth {
+        None
+    } else {
+        let now = crate::time::Timestamp::now();
+        let captured = captured_rate_limit_reset(&shared.rate_limit_rejections, now);
+        classify_rate_limit_error(e, captured.as_ref(), now)
+    };
+    // Structured account and login refusals are not transport loss.
+    if !needs_auth
+        && (established || rate_limit.is_none())
         && shared.connection_state.loss().is_none()
         && !shared
             .connection_state
@@ -1594,10 +1688,10 @@ async fn report_connection_error(
                 );
                 AcpError::RateLimited(Box::new(info))
             }
-            None => AcpError::Spawn(format!(
-                "ACP connection failed: {}",
-                super::errors::public_error_message(e)
-            )),
+            None if needs_auth => {
+                AcpError::AuthRequired(format!("Agent connection failed: {public_message}"))
+            }
+            None => AcpError::Spawn(format!("Agent connection failed: {public_message}")),
         };
         let _ = tx.send(Err(err));
     } else if let Some(info) = rate_limit {
@@ -1610,14 +1704,17 @@ async fn report_connection_error(
         let _ = event_tx
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             })
             .await;
     } else {
         let _ = event_tx
-            .send(Event::startup_error(format!(
-                "ACP connection failed: {}",
-                super::errors::public_error_message(e)
-            )))
+            .send(Event::AgentStartupError {
+                message: format!("Agent connection failed: {public_message}"),
+                cause: needs_auth.then_some(StartupCause::AuthRequired),
+                scheduled_wake: false,
+                native_subject: None,
+            })
             .await;
     }
 }

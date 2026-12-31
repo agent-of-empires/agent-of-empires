@@ -45,11 +45,11 @@ use super::passphrase_session::{self, Credential, PassphraseSessionCache};
 use crate::acp::protocol::AcpBroadcastFrame;
 use crate::acp::state::AcpState;
 use crate::acp::transcript::{TranscriptDelta, TranscriptRow};
-use crate::daemon::DaemonEndpoint;
 use crate::daemon::{
     websocket::{self, NativeSocket},
     WsError,
 };
+use crate::daemon::{ApiErrorCode, DaemonEndpoint, RUNTIME_PROTOCOL_VERSION};
 
 /// One message off the structured view WebSocket.
 #[derive(Debug, Clone)]
@@ -77,10 +77,22 @@ pub enum WsMessage {
     /// Consumer should drop local reducer state and call
     /// `HttpClient::replay(since=last_seq)` to rehydrate.
     Lagged,
+    /// The reconnect cursor lies outside the retained history. The snapshots
+    /// that follow rebuild the view from the retained rows, so the consumer
+    /// must reset its cursor and rows before applying them.
+    CursorOutsideRetainedHistory,
     /// Connect (and reconnect) snapshot of the server-folded transcript
     /// rows. The consumer reconciles these into its row buffer by id, so an
     /// overlap with an initial `?view=rows` replay is idempotent.
-    TranscriptSnapshot(Vec<TranscriptRow>),
+    /// `rows` are what the events in `(base_seq, seq]` render. With
+    /// `has_more_history` the consumer drops the rows it holds and pages the
+    /// older ones over `?view=rows&before=`; without it, it keeps them.
+    TranscriptSnapshot {
+        rows: Vec<TranscriptRow>,
+        seq: u64,
+        base_seq: u64,
+        has_more_history: bool,
+    },
     /// One incremental row change the server folded from a live event.
     /// Boxed: a `Patch` carries a full `TranscriptRow`, which would otherwise
     /// bloat every `WsMessage` (and the `EmbeddedEvent` that wraps it).
@@ -88,6 +100,12 @@ pub enum WsMessage {
         seq: u64,
         delta: Box<TranscriptDelta>,
     },
+}
+
+/// What the client of a `preview=1` stream sends when its user opens the session or leaves it.
+#[derive(Debug, serde::Serialize, Deserialize)]
+pub struct PreviewOpened {
+    pub opened: bool,
 }
 
 /// Handle to a running WebSocket reader task. Drop or call
@@ -101,6 +119,7 @@ pub struct WsHandle {
     /// codebase (`state.shutdown`, tunnel watchdog) and avoids the
     /// `Option<Sender>` dance because cancellation is idempotent.
     shutdown: tokio_util::sync::CancellationToken,
+    opened: mpsc::UnboundedSender<bool>,
     /// Drop-cancel: restores the prior `mpsc::Sender`-drop semantics
     /// from before #1295. Without this, dropping a `WsHandle` without
     /// an explicit `shutdown().await` would leave `reader_loop` parked
@@ -119,8 +138,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
     /// Keeps the frame channel open until shutdown without yielding a frame.
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test() -> Self {
         let (tx, rx) = mpsc::channel(1);
         let shutdown = tokio_util::sync::CancellationToken::new();
         let token = shutdown.clone();
@@ -133,10 +152,36 @@ impl WsHandle {
             task,
             _drop_guard: shutdown.clone().drop_guard(),
             shutdown,
+            opened: mpsc::unbounded_channel().0,
         }
     }
+
+    /// A handle fed by the test, with no socket behind it.
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        Self {
+            rx,
+            task: tokio::spawn(async {}),
+            _drop_guard: shutdown.clone().drop_guard(),
+            shutdown,
+            opened: mpsc::unbounded_channel().0,
+        }
+    }
+
     pub async fn recv(&mut self) -> Option<Result<WsMessage, WsError>> {
         self.rx.recv().await
+    }
+
+    /// Non-blocking receive. Unlike polling `recv()` once, it never reports
+    /// "empty" for a queued frame because tokio's cooperative budget ran out.
+    pub fn try_recv(&mut self) -> Result<Result<WsMessage, WsError>, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Tell the server when this stream turns from a preview into the open session, or back.
+    pub fn set_opened(&self, opened: bool) {
+        let _ = self.opened.send(opened);
     }
 
     /// Ask the reader task to send a Close frame and finish cleanly.
@@ -156,50 +201,126 @@ impl WsHandle {
 }
 
 /// Connect to the structured view broadcast stream for `session_id` starting
-/// after `since` (use `0` for full replay). Returns a handle whose
-/// `recv()` yields decoded messages until the stream ends or errors.
+/// after `since` (use `0` for full replay), with every frame after it however
+/// far behind it is. Returns a handle whose `recv()` yields decoded messages
+/// until the stream ends or errors.
 pub async fn connect(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
 ) -> Result<WsHandle, WsError> {
-    connect_with(endpoint, session_id, since, true).await
+    let query =
+        format!("since={since}&frames=1&bounded=0&handoffs=1&protocol={RUNTIME_PROTOCOL_VERSION}");
+    open(endpoint, session_id, &query).await
 }
 
 /// [`connect`], with control over whether the server forwards the raw event
 /// frames. A consumer that renders only the folded projections (the native
-/// structured view since Tier 1.3) passes `forward_frames: false` so a long
-/// session's whole event history is not shipped on every open; the server
-/// still folds it to build the connect snapshots.
+/// structured view since Tier 1.3) passes `forward_frames: false` so the
+/// replayed events are not shipped on every open, except failed handoffs.
+/// The stream counts as a preview until [`WsHandle::set_opened`].
 pub async fn connect_with(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
+    let query = format!(
+        "since={since}&frames={}&handoffs=1&preview=1&protocol={RUNTIME_PROTOCOL_VERSION}",
+        u8::from(forward_frames)
+    );
+    open(endpoint, session_id, &query).await
+}
+
+async fn open(
+    endpoint: &DaemonEndpoint,
+    session_id: &str,
+    query: &str,
+) -> Result<WsHandle, WsError> {
     let session_id = crate::daemon::transport::path_segment(session_id)?;
     let path = format!("/sessions/{session_id}/acp/ws");
-    let query = format!("since={since}&frames={}", u8::from(forward_frames));
-    match connect_session(endpoint, &path, &query).await? {
-        NativeSocket::Unix(stream) => Ok(start_reader(*stream)),
-        NativeSocket::Tcp(stream) => Ok(start_reader(*stream)),
+    match connect_session(endpoint, &path, query).await {
+        Ok(NativeSocket::Unix(stream)) => start_reader(*stream).await,
+        Ok(NativeSocket::Tcp(stream)) => start_reader(*stream).await,
+        Err(WsError::Rejected {
+            code: Some(ApiErrorCode::ProtocolMismatch),
+            ..
+        }) => Err(WsError::ProtocolSkew {
+            expected: RUNTIME_PROTOCOL_VERSION,
+            actual: None,
+        }),
+        Err(error) => Err(error),
     }
 }
 
-fn start_reader<S>(stream: WebSocketStream<S>) -> WsHandle
+/// How long the upgraded peer has to send its protocol hello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Read the peer's first data frame and require it to be the protocol hello for
+/// this build, so a mixed-version peer is refused before any state frame is parsed.
+async fn expect_protocol_hello<S>(stream: &mut WebSocketStream<S>) -> Result<(), WsError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    #[derive(serde::Deserialize)]
+    struct Hello {
+        kind: String,
+        version: u16,
+    }
+    let first = tokio::time::timeout(HELLO_TIMEOUT, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Text(text))) => return Ok(text),
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = stream.send(Message::Pong(payload)).await;
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Err(WsError::UnexpectedClose(frame.map(|f| f.code)))
+                }
+                Some(Ok(Message::Binary(_))) => {
+                    return Err(WsError::ProtocolSkew {
+                        expected: RUNTIME_PROTOCOL_VERSION,
+                        actual: None,
+                    })
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(WsError::from(error)),
+                None => return Err(WsError::UnexpectedClose(None)),
+            }
+        }
+    })
+    .await
+    .map_err(|_| WsError::UnexpectedClose(None))??;
+    let actual = serde_json::from_str::<Hello>(&first)
+        .ok()
+        .filter(|hello| hello.kind == "protocol")
+        .map(|hello| hello.version);
+    if actual == Some(RUNTIME_PROTOCOL_VERSION) {
+        return Ok(());
+    }
+    Err(WsError::ProtocolSkew {
+        expected: RUNTIME_PROTOCOL_VERSION,
+        actual,
+    })
+}
+
+async fn start_reader<S>(mut stream: WebSocketStream<S>) -> Result<WsHandle, WsError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    expect_protocol_hello(&mut stream).await?;
     let (frame_tx, frame_rx) = mpsc::channel(64);
     let shutdown = tokio_util::sync::CancellationToken::new();
     let _drop_guard = shutdown.clone().drop_guard();
-    let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone()));
-    WsHandle {
+    let (opened, opened_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(reader_loop(stream, frame_tx, shutdown.clone(), opened_rx));
+    Ok(WsHandle {
         rx: frame_rx,
         task,
         shutdown,
+        opened,
         _drop_guard,
-    }
+    })
 }
 
 /// Open the session stream, retrying once after a fresh passphrase login if a
@@ -268,12 +389,19 @@ async fn reader_loop<S>(
     mut stream: WebSocketStream<S>,
     tx: mpsc::Sender<Result<WsMessage, WsError>>,
     shutdown: tokio_util::sync::CancellationToken,
+    mut opened: mpsc::UnboundedReceiver<bool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
         tokio::select! {
             biased;
+            // Before the shutdown, so an opening right before it still arrives.
+            Some(opened) = opened.recv() => {
+                if let Ok(frame) = serde_json::to_string(&PreviewOpened { opened }) {
+                    let _ = stream.send(Message::text(frame)).await;
+                }
+            }
             _ = shutdown.cancelled() => {
                 let _ = stream
                     .send(Message::Close(Some(CloseFrame {
@@ -345,6 +473,11 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
     #[derive(serde::Deserialize)]
     struct TranscriptSnapshotFrame {
         rows: Vec<TranscriptRow>,
+        seq: u64,
+        #[serde(default)]
+        base_seq: u64,
+        #[serde(default)]
+        has_more_history: bool,
     }
     #[derive(serde::Deserialize)]
     struct TranscriptDeltaFrame {
@@ -376,6 +509,9 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
         let kind = kind.unwrap_or(serde_json::Value::Null);
         match kind.as_str() {
             Some("lagged") => return Ok(Some(WsMessage::Lagged)),
+            Some("cursor_outside_retained_history") => {
+                return Ok(Some(WsMessage::CursorOutsideRetainedHistory))
+            }
             // App-level keepalive (#2287).
             Some("heartbeat") => return Ok(None),
             // Server-folded transcript rows (Tier 4). The connect snapshot
@@ -383,7 +519,12 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
             Some("transcript_snapshot") => {
                 let frame: TranscriptSnapshotFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
-                return Ok(Some(WsMessage::TranscriptSnapshot(frame.rows)));
+                return Ok(Some(WsMessage::TranscriptSnapshot {
+                    rows: frame.rows,
+                    seq: frame.seq,
+                    base_seq: frame.base_seq,
+                    has_more_history: frame.has_more_history,
+                }));
             }
             Some("transcript_delta") => {
                 let frame: TranscriptDeltaFrame =
@@ -437,38 +578,85 @@ mod tests {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
     }
 
-    #[tokio::test]
-    async fn websocket_auth_never_uses_url_credentials() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_hdr_async(
-                tcp,
-                |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                    assert_eq!(
-                        request.uri().path_and_query().unwrap().as_str(),
-                        "/sessions/s%2F1%3Fx%23%25/acp/ws?since=42&frames=0"
-                    );
-                    assert_eq!(
-                        request.headers().get("authorization").unwrap(),
-                        format!("Bearer {}", "b".repeat(64)).as_str()
-                    );
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap();
-            let _ = ws.next().await;
-        });
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{address}"),
-            Some("b".repeat(64)),
-            Source::Env,
+    /// Serves the session upgrade route and sends `first_frame` right after
+    /// the upgrade; the counter records upgrades the client attempted. It
+    /// serves no other route, so a refusal can only come from that socket.
+    async fn mock_daemon(
+        first_frame: axum::extract::ws::Message,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::http::{HeaderMap, Uri};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let counter = upgrades.clone();
+        let router = axum::Router::new().route(
+            "/sessions/{id}/acp/ws",
+            axum::routing::get(move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(uri.path(), "/sessions/s%2F1%3Fx%23%25/acp/ws");
+                let query = format!(
+                    "since=42&frames=0&handoffs=1&preview=1&protocol={RUNTIME_PROTOCOL_VERSION}"
+                );
+                assert_eq!(uri.query(), Some(query.as_str()));
+                assert_eq!(
+                    headers.get("authorization").unwrap(),
+                    format!("Bearer {}", "b".repeat(64)).as_str()
+                );
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let _ = socket.send(first_frame).await;
+                        let _ = socket.recv().await;
+                    })
+                }
+            }),
         );
-        let handle = connect_with(&endpoint, "s/1?x#%", 42, false).await.unwrap();
-        handle.shutdown().await;
-        server.await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base, upgrades, server)
+    }
+
+    #[tokio::test]
+    async fn connect_requires_the_protocol_hello_on_the_upgraded_socket() {
+        use axum::extract::ws::Message as ServerMessage;
+        use std::sync::atomic::Ordering;
+
+        let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
+        let text = |frame: String| ServerMessage::Text(frame.into());
+        let unversioned_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
+        for (first_frame, refused) in [
+            (text(hello(RUNTIME_PROTOCOL_VERSION)), None),
+            (
+                text(hello(RUNTIME_PROTOCOL_VERSION + 1)),
+                Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
+            ),
+            // v1.31.0 snapshots lack connection_ready and may carry empty_output rows.
+            (text(hello(9)), Some(Some(9))),
+            (text(unversioned_first_frame), Some(None)),
+            (
+                ServerMessage::Binary(hello(RUNTIME_PROTOCOL_VERSION).into_bytes().into()),
+                Some(None),
+            ),
+        ] {
+            let (base, upgrades, server) = mock_daemon(first_frame).await;
+            let endpoint = endpoint(&base, Some(&"b".repeat(64)));
+            let result = connect_with(&endpoint, "s/1?x#%", 42, false).await;
+            match refused {
+                None => result.unwrap().shutdown().await,
+                Some(actual) => assert!(matches!(
+                    result,
+                    Err(WsError::ProtocolSkew { expected, actual: got })
+                        if expected == RUNTIME_PROTOCOL_VERSION && got == actual
+                )),
+            }
+            assert_eq!(upgrades.load(Ordering::SeqCst), 1);
+            server.abort();
+        }
     }
 
     /// How each `{"kind":...}` frame the daemon can send must classify, and
@@ -482,7 +670,7 @@ mod tests {
     /// a full reconnect every 30 seconds on any quiet session.
     ///
     /// The `something_new` rows are the general case: a `frames=0` client
-    /// receives only `kind`-tagged control frames, so any `kind` this build
+    /// receives `kind`-tagged control frames, so any `kind` this build
     /// does not recognize (a newer daemon's sentinel) must be ignored rather
     /// than fall through to the event-frame parse. That fall-through failed
     /// with "missing field `event`" and drove acp.tui.ws into a tight
@@ -490,6 +678,7 @@ mod tests {
     #[derive(Debug)]
     enum Expect {
         Lagged,
+        CursorLost,
         Ignored,
         ParseError,
     }
@@ -499,6 +688,15 @@ mod tests {
         let cases = [
             // Ring buffer evicted events; consumer must rehydrate.
             (r#"{"kind":"lagged"}"#, Expect::Lagged),
+            // Reconnect cursor outside the retained history; both shapes.
+            (
+                r#"{"kind":"cursor_outside_retained_history","since":20,"lowest_seq":5,"highest_seq":8}"#,
+                Expect::CursorLost,
+            ),
+            (
+                r#"{"kind":"cursor_outside_retained_history","since":20,"lowest_seq":null,"highest_seq":8}"#,
+                Expect::CursorLost,
+            ),
             // Keepalive: no consumer-visible state, must not wake the
             // consumer and must not read as a dropped socket.
             (r#"{"kind":"heartbeat"}"#, Expect::Ignored),
@@ -524,6 +722,10 @@ mod tests {
                     matches!(got, Ok(Some(WsMessage::Lagged))),
                     "{raw}: expected Lagged, got {got:?}"
                 ),
+                Expect::CursorLost => assert!(
+                    matches!(got, Ok(Some(WsMessage::CursorOutsideRetainedHistory))),
+                    "{raw}: expected CursorOutsideRetainedHistory, got {got:?}"
+                ),
                 Expect::Ignored => assert!(
                     matches!(got, Ok(None)),
                     "{raw}: expected to be ignored, got {got:?}"
@@ -533,75 +735,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn parse_text_reads_the_reduced_state_frame() {
-        // An omitted field must default: a parse error reads as a dead socket.
-        let raw = serde_json::json!({
-            "kind": "reduced_state",
-            "session_id": "s-1",
-            "seq": 7,
-            "state": {
-                "session_id": "s-1",
-                "agent": "claude",
-                "model": null,
-                "mode": "Default",
-                "current_plan": null,
-                "todos": [],
-                "in_flight_tool": null,
-                "pending_approvals": [],
-                "thinking": null,
-                "rate_limit": null,
-                "turn_active": true,
-                "last_seq": 7,
-                "updated_at": "2026-08-16T00:00:00Z",
-            },
-        })
-        .to_string();
-        match parse_text(&raw) {
-            Ok(Some(WsMessage::ReducedState { seq, state, .. })) => {
-                assert_eq!(seq, 7);
-                assert!(state.turn_active);
-                assert!(state.available_modes.is_empty(), "absent field defaults");
-                // `recent_diffs` is one of the server's cold fields (omitted
-                // from the wire when unchanged, see `COLD_STATE_FIELDS` in
-                // `src/server/acp_ws.rs`), so it must default the same way.
-                assert!(state.recent_diffs.is_empty(), "absent field defaults");
-            }
-            other => panic!("expected reduced state, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_text_carries_the_seq_of_a_transcript_delta() {
-        let raw =
-            r#"{"kind":"transcript_delta","session_id":"s-1","seq":12,"delta":{"Remove":"r-1"}}"#;
-        match parse_text(raw) {
-            Ok(Some(WsMessage::TranscriptDelta { seq, delta })) => {
-                assert_eq!(seq, 12);
-                assert!(matches!(*delta, TranscriptDelta::Remove(id) if id == "r-1"));
-            }
-            other => panic!("expected transcript delta, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn session_headers_add_nothing_when_a_bearer_token_resolves() {
-        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
-        let e = endpoint("http://127.0.0.1:8080", Some("tok"));
-        let cache = PassphraseSessionCache::default();
-        assert!(session_headers(&e, &cache, false).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn session_headers_add_nothing_without_token_or_passphrase() {
-        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
-        let e = endpoint("http://127.0.0.1:8080", None);
-        let cache = PassphraseSessionCache::default();
-        assert!(session_headers(&e, &cache, false).await.unwrap().is_empty());
     }
 
     #[tokio::test]

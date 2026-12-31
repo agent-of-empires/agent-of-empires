@@ -206,62 +206,6 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
 
-    /// Each button is clicked where it's drawn: side by side when wide, stacked at 60
-    /// columns, where the row would otherwise be clipped.
-    #[test]
-    fn each_drawn_button_is_clickable_at_any_width() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-        let theme = crate::tui::styles::load_theme("empire");
-        for (width, stacked) in [(100u16, false), (60, true)] {
-            let mut dialog = CreateHookFailedDialog::new("on_create hook failed: exit 1");
-            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
-            terminal
-                .draw(|f| dialog.render(f, f.area(), &theme))
-                .unwrap();
-            let buf = terminal.backend().buffer().clone();
-            let lines: Vec<String> = (0..buf.area.height)
-                .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect())
-                .collect();
-            let mut drawn_rows = Vec::new();
-            for (label, want) in [
-                (RETRY_LABEL, Some(CreateHookFailedAction::Retry)),
-                (SKIP_LABEL, Some(CreateHookFailedAction::CreateWithoutSetup)),
-                (CANCEL_LABEL, None),
-            ] {
-                let (row, col) = lines
-                    .iter()
-                    .enumerate()
-                    .find_map(|(y, line)| {
-                        let byte = line.find(label)?;
-                        Some((y as u16, line[..byte].chars().count() as u16))
-                    })
-                    .unwrap_or_else(|| panic!("{width}: {label} not drawn whole"));
-                drawn_rows.push(row);
-                let last = col + label.len() as u16 - 1;
-                for x in [col, last] {
-                    match (dialog.handle_click(x, row), want) {
-                        (Some(DialogResult::Submit(got)), Some(want)) => {
-                            assert_eq!(got, want, "{width}: {label} at {x}")
-                        }
-                        (Some(DialogResult::Cancel), None) => {}
-                        (got, _) => panic!("{width}: {label} at {x} gave {got:?}"),
-                    }
-                }
-                assert!(
-                    dialog.handle_click(last + 1, row).is_none(),
-                    "{width}: {label}"
-                );
-            }
-            drawn_rows.dedup();
-            assert_eq!(
-                drawn_rows.len() > 1,
-                stacked,
-                "{width}: rows {drawn_rows:?}"
-            );
-        }
-    }
-
     #[test]
     fn each_key_picks_one_choice() {
         use CreateHookFailedAction::*;

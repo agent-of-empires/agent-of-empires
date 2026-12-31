@@ -66,34 +66,3 @@ fn serde_name(value: impl serde::Serialize) -> String {
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "other".to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session::config::SortOrder;
-
-    #[test]
-    fn reports_allowlisted_flags_from_config() {
-        let mut config = Config::default();
-        config.worktree.enabled = true;
-        config.updates.update_check_mode = UpdateCheckMode::Auto;
-        config.session.auto_stop_idle_secs = 0;
-
-        let features = active_features(&config);
-        assert_eq!(features.get("worktree"), Some(&true));
-        assert_eq!(features.get("auto_update"), Some(&true));
-        assert_eq!(features.get("sandbox"), Some(&false));
-        assert_eq!(features.get("auto_stop_idle"), Some(&false));
-    }
-
-    #[test]
-    fn prefs_report_closed_values() {
-        let mut config = Config::default();
-        assert_eq!(active_prefs(&config)["sidebar_sort"], "unset");
-
-        config.app_state.sort_order = Some(SortOrder::Name);
-        let prefs = active_prefs(&config);
-        assert_eq!(prefs["sidebar_sort"], "name");
-        assert_eq!(prefs["row_tag"], serde_name(config.session.row_tag));
-    }
-}

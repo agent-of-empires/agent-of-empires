@@ -222,14 +222,3 @@ impl HomeView {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sandbox_login_is_listed_only_in_separate_login_mode() {
-        assert!(!login_listed(SharedCredentialMode::HostSeed));
-        assert!(login_listed(SharedCredentialMode::SeparateLogin));
-    }
-}

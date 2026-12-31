@@ -10,7 +10,7 @@ describe("agentDefaultsHref", () => {
     [
       "writable",
       { read_only: false, cityhall_mode: false },
-      "/settings/structured-view?profile=my%20work&field=acp.acp_defaults",
+      "/settings/defaults?profile=my%20work&field=acp.acp_defaults",
     ],
   ])("%s", (_label, about, want) => {
     expect(agentDefaultsHref("my work", about as Parameters<typeof agentDefaultsHref>[1])).toBe(want);

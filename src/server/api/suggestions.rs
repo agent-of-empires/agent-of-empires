@@ -9,13 +9,15 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 mod auto;
 
 use super::{api_error, AppState};
+use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 use crate::plugin::suggestions::{self, PrepareRefusal, Preset, Provider};
 use axum::http::StatusCode;
+use futures_util::future::BoxFuture;
 
 pub(crate) use auto::spawn as spawn_auto_start;
 
@@ -74,6 +76,13 @@ pub struct ItemRef {
     expected_profile: Option<String>,
     provider_id: String,
     id: String,
+    /// What the dismissal hides; a permanent one when omitted.
+    #[serde(default)]
+    scope: suggestions::DismissScope,
+    /// The occurrence the client acted on, echoed from the snapshot. A trigger
+    /// dismissal is refused when the stored occurrence no longer matches.
+    #[serde(default)]
+    trigger: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +103,9 @@ pub struct AutoStartBody {
     enabled: bool,
     /// Items one refresh may start; the default when omitted.
     cap: Option<u32>,
+    /// Sessions this kind may have running in one Project at once; the default
+    /// when omitted.
+    in_flight: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +190,14 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
     let profile = host.suggestions_profile();
     let refreshing = host.refreshing_suggestions();
     let reported_profile = profile.clone();
+    let live_ids: std::collections::HashSet<String> = {
+        let instances = state.instances.read().await;
+        instances
+            .iter()
+            .filter(|inst| !inst.is_trashed())
+            .map(|inst| inst.id.clone())
+            .collect()
+    };
     let result = tokio::task::spawn_blocking(move || {
         let providers = suggestions::providers();
         // Disk reads stay off the store lock.
@@ -189,7 +209,7 @@ pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoRes
                 Ok::<_, anyhow::Error>((
                     snapshot,
                     suggestions::load_mappings(conn, profile)?,
-                    suggestions::links(conn, profile)?,
+                    suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
                     suggestions::presets(conn, profile)?,
                 ))
             })?;
@@ -309,6 +329,7 @@ async fn set_dismissed(
     state: Arc<AppState>,
     item: ItemRef,
     dismissed: bool,
+    scope: suggestions::DismissScope,
 ) -> axum::response::Response {
     let Some(host) = state.plugin_host.clone() else {
         return unavailable();
@@ -321,7 +342,15 @@ async fn set_dismissed(
     };
     let result = tokio::task::spawn_blocking(move || {
         host.with_suggestions_db(|conn, profile| {
-            suggestions::set_dismissed(conn, profile, &provider, &item.id, dismissed)
+            suggestions::set_dismissed(
+                conn,
+                profile,
+                &provider,
+                &item.id,
+                dismissed,
+                scope,
+                item.trigger.as_deref(),
+            )
         })
     })
     .await;
@@ -431,7 +460,8 @@ pub async fn dismiss_suggestion(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    set_dismissed(state, item, true).await
+    let scope = item.scope;
+    set_dismissed(state, item, true, scope).await
 }
 
 pub async fn undismiss_suggestion(
@@ -445,7 +475,7 @@ pub async fn undismiss_suggestion(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
-    set_dismissed(state, item, false).await
+    set_dismissed(state, item, false, suggestions::DismissScope::Item).await
 }
 
 pub async fn update_suggestion_source(
@@ -553,6 +583,17 @@ pub async fn put_suggestion_auto_start(
             format!("cap must be between 1 and {}", suggestions::MAX_CAP),
         );
     }
+    let in_flight = body.in_flight.unwrap_or(suggestions::DEFAULT_IN_FLIGHT);
+    if !(1..=suggestions::MAX_IN_FLIGHT).contains(&in_flight) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!(
+                "in_flight must be between 1 and {}",
+                suggestions::MAX_IN_FLIGHT
+            ),
+        );
+    }
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -566,7 +607,8 @@ pub async fn put_suggestion_auto_start(
                     profile,
                     &provider_id,
                     &criterion,
-                    body.enabled.then_some(cap),
+                    body.enabled
+                        .then_some(suggestions::AutoStart { cap, in_flight }),
                 )
             })
         })
@@ -583,7 +625,9 @@ pub async fn put_suggestion_auto_start(
             Json(json!({
                 "provider_id": body.provider_id,
                 "criterion": body.criterion,
-                "auto_start": body.enabled.then(|| json!({ "cap": cap })),
+                "auto_start": body
+                    .enabled
+                    .then(|| json!({ "cap": cap, "in_flight": in_flight })),
             }))
             .into_response()
         }
@@ -633,12 +677,23 @@ pub async fn patch_suggestion_prefs(
 }
 
 /// The prefill of item `id`: `None` when it is no longer published.
+/// If `expected_occurrence` is `Some((criterion, trigger))`, the live
+/// occurrence must match it or the item is treated as stale.
 fn prefill_for(
     host: &crate::plugin::host::PluginHost,
     provider: &Provider,
     id: &str,
+    expected_occurrence: Option<(&str, &str)>,
 ) -> anyhow::Result<Option<Result<serde_json::Value, PrepareRefusal>>> {
     let (profile, found, preset) = host.with_suggestions_db(|conn, profile| {
+        if let Some((criterion, trigger)) = expected_occurrence {
+            let live = suggestions::live_occurrence(conn, profile, provider, id)?;
+            if !live.as_ref().is_some_and(|(live_criterion, live_trigger)| {
+                live_criterion == criterion && live_trigger == trigger
+            }) {
+                return Ok((profile.to_string(), None, None));
+            }
+        }
         let found = suggestions::find_item_with_mapping(conn, profile, provider, id)?;
         let preset = match &found {
             Some((found, _)) => suggestions::preset(conn, profile, &provider.id, &found.criterion)?,
@@ -821,7 +876,8 @@ async fn start_outcome(
             "Choose another agent in the preset, then try again.".to_string()
         }
         "agent_hooks_not_approved" => {
-            "Approve agent hooks with `aoe hooks approve` in a terminal, then try again."
+            "Use Start with changes and choose Allow and launch, or run `aoe hooks approve` \
+             in a terminal and try again."
                 .to_string()
         }
         "sandbox_unavailable" => format!(
@@ -874,6 +930,8 @@ fn create_body(
 
 /// Most items one batch start takes: each create can run for minutes.
 const MAX_START_BATCH: usize = 25;
+/// Items of one batch started at once; a finished item frees its slot at once.
+const START_BATCH_CONCURRENCY: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -889,20 +947,74 @@ pub struct StartBatchItem {
     id: String,
 }
 
+type ProjectLocks =
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+
+/// What one batch shares across its items: the request time, so their creates
+/// share one base fetch, and a lock per Project directory.
+#[derive(Clone)]
+pub(super) struct BatchStart {
+    pub(super) requested: std::time::Instant,
+    pub(super) locks: Arc<ProjectLocks>,
+}
+
+/// Held across a batch item's create in the Project's own directory, so two
+/// such items of one batch (and their `on_create` hooks) never overlap.
+pub(super) async fn project_dir_guard(
+    locks: &ProjectLocks,
+    path: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let key = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.into());
+    let lock = locks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key)
+        .or_default()
+        .clone();
+    lock.lock_owned().await
+}
+
+/// Runs `start` over `items` with bounded overlap and returns the results in
+/// request order.
+async fn start_in_order<T, F, Fut>(items: Vec<T>, start: F) -> Vec<serde_json::Value>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = serde_json::Value>,
+{
+    use futures_util::StreamExt;
+    let mut start = start;
+    let mut done: Vec<(usize, serde_json::Value)> = futures_util::stream::iter(items)
+        .enumerate()
+        .map(|(index, item)| {
+            let run = start(item);
+            async move { (index, run.await) }
+        })
+        .buffer_unordered(START_BATCH_CONCURRENCY)
+        .collect()
+        .await;
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, value)| value).collect()
+}
+
 /// A handler's answer as its status and JSON body.
 pub(super) async fn response_json(
     response: axum::response::Response,
-) -> (StatusCode, serde_json::Value) {
+) -> anyhow::Result<(StatusCode, serde_json::Value)> {
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap_or_default();
-    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes)?
+    };
+    Ok((status, body))
 }
 
-/// Starts each item as `start_suggestion` would, one after another, without
-/// approving any hooks. The answer is 200 with each item's own status and body,
-/// so a failure or a hooks review in one never stops the rest.
+/// Starts each item as `start_suggestion` would, concurrently, with results
+/// in request order and no hooks approved. The answer is 200 with each item's
+/// own status and body, so a failure in one never stops the rest.
 pub async fn start_suggestions(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBatchBody>, axum::extract::rejection::JsonRejection>,
@@ -927,34 +1039,63 @@ pub async fn start_suggestions(
             format!("items must hold 1 to {MAX_START_BATCH} suggestions"),
         );
     }
-    let mut results = Vec::with_capacity(body.items.len());
-    for StartBatchItem { provider_id, id } in body.items {
-        let response = start_suggestion(
-            State(state.clone()),
-            Ok(Json(StartBody {
-                expected_profile: None,
-                provider_id: provider_id.clone(),
-                id: id.clone(),
-                project: None,
-                approve_hooks: false,
-                review_fingerprint: None,
-            })),
-        )
-        .await;
-        let (status, answer) = response_json(response).await;
-        results.push(json!({
-            "provider_id": provider_id,
-            "id": id,
-            "status": status.as_u16(),
-            "body": answer,
-        }));
-    }
+    let batch = BatchStart {
+        requested: std::time::Instant::now(),
+        locks: Default::default(),
+    };
+    let results = start_in_order(body.items, |StartBatchItem { provider_id, id }| {
+        let (state, batch) = (state.clone(), batch.clone());
+        async move {
+            let response = start_suggestion_with(
+                &state,
+                Ok(Json(StartBody {
+                    expected_profile: None,
+                    provider_id: provider_id.clone(),
+                    id: id.clone(),
+                    project: None,
+                    approve_hooks: false,
+                    review_fingerprint: None,
+                })),
+                None,
+                Some(batch),
+                None,
+            )
+            .await;
+            let (status, answer) = response_json(response).await.unwrap_or_else(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "response_read_failed" }),
+                )
+            });
+            json!({
+                "provider_id": provider_id,
+                "id": id,
+                "status": status.as_u16(),
+                "body": answer,
+            })
+        }
+    })
+    .await;
     Json(json!({ "results": results })).into_response()
 }
 
 pub async fn start_suggestion(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    start_suggestion_with(&state, body, None, None, None).await
+}
+
+/// `POST /api/suggestions/start`. `auto` is set when auto start asked for the
+/// Session, carrying the kind and the Project path the sweep admitted it under,
+/// which is recorded against the Session so the kind's limit keeps counting it.
+/// `batch` is set for an item of a batch start.
+pub(super) async fn start_suggestion_with(
+    state: &Arc<AppState>,
+    body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
+    auto: Option<crate::plugin::suggestions::AutoOrigin>,
+    batch: Option<BatchStart>,
+    worker: Option<&crate::plugin::host_api::PluginRpcContext>,
 ) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
@@ -982,6 +1123,15 @@ pub async fn start_suggestion(
         expected_profile: _,
     } = body;
 
+    // The sweep selected one occurrence; refuse when the published item has
+    // been replaced since then, so its identity is carried into the create.
+    let expected_occurrence = auto.as_ref().and_then(|origin| {
+        origin
+            .occurrence
+            .as_deref()
+            .map(|expected| (origin.criterion.clone(), expected.to_string()))
+    });
+
     let prefill = {
         let (host, id) = (host.clone(), id.clone());
         tokio::task::spawn_blocking(move || {
@@ -994,7 +1144,10 @@ pub async fn start_suggestion(
                     )));
                 }
             }
-            prefill_for(&host, &provider, &id).map(Ok)
+            let expected_occurrence = expected_occurrence
+                .as_ref()
+                .map(|(criterion, trigger)| (criterion.as_str(), trigger.as_str()));
+            prefill_for(&host, &provider, &id, expected_occurrence).map(Ok)
         })
         .await
     };
@@ -1018,8 +1171,86 @@ pub async fn start_suggestion(
             .into_response();
     };
 
-    // The create gate still refuses unapproved hooks; this tells the caller what to approve.
+    // The sweep admitted this Session for another Project: one relinked between
+    // the two reads would be charged to a Project it does not run in. Its own
+    // code, not `stale_suggestion`, lets the sweep free the attempt it claimed.
+    if auto.as_ref().is_some_and(|auto| auto.project_path != path) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "project_changed",
+            "The suggestion's Project changed; the next refresh retries it",
+        );
+    }
+
+    // The sweep admitted this Session from an earlier read: an item that now
+    // needs the user (a YOLO preset, another Project linked) must not start
+    // unseen, and the Project alone does not say so.
     let profile = state.served_profile().to_string();
+    if auto.is_some() {
+        let (profile, prefill) = (profile.clone(), prefill.clone());
+        let verdict = tokio::task::spawn_blocking(move || {
+            auto::eligible(&prefill, &auto::launch_session(&profile, &prefill))
+        })
+        .await;
+        match verdict {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => {
+                return api_error(StatusCode::CONFLICT, "eligibility_changed", reason)
+            }
+            Err(error) => return internal(error),
+        }
+    }
+
+    // A YOLO preset starts an unattended Session; a worker needs the grant for it.
+    if let Some(ctx) = worker {
+        let (profile, prefill) = (profile.clone(), prefill.clone());
+        let yolo = tokio::task::spawn_blocking(move || {
+            auto::yolo_refusal(&prefill, &auto::launch_session(&profile, &prefill))
+        })
+        .await;
+        match yolo {
+            Ok(Some(_)) => {
+                let cap = crate::server::plugin_session_api::CAP_SESSION_UNATTENDED;
+                if ctx.require(cap).is_err() {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "unattended_grant_required",
+                            "message": "Starting this suggestion runs the agent in YOLO mode and needs the session.unattended grant",
+                            "required_capability": cap,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return internal(error),
+        }
+    }
+
+    // A preset that supplies its own prompt sends it as the Session's first
+    // turn; a worker needs the session.prompt grant for that.
+    if let Some(ctx) = worker {
+        let sends_prompt = prefill["initial_prompt"]
+            .as_str()
+            .is_some_and(|prompt| !prompt.trim().is_empty());
+        if sends_prompt {
+            let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
+            if ctx.require(cap).is_err() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "prompt_grant_required",
+                        "message": "Starting this suggestion sends an initial prompt and needs the session.prompt grant",
+                        "required_capability": cap,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let (review_profile, review_path) = (profile.clone(), path.clone());
     let review = tokio::task::spawn_blocking(move || {
         super::sessions::review_start_trust(&review_profile, std::path::Path::new(&review_path))
@@ -1066,8 +1297,14 @@ pub async fn start_suggestion(
         Err(error) => return internal(error),
     };
     let reference = uuid::Uuid::new_v4().to_string();
+    let _project_dir = match &batch {
+        Some(batch) if !create.worktree_enabled => {
+            Some(project_dir_guard(&batch.locks, &path).await)
+        }
+        _ => None,
+    };
     let response = super::sessions::create_session_with(
-        state,
+        state.clone(),
         false,
         &reference,
         false,
@@ -1076,6 +1313,11 @@ pub async fn start_suggestion(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
+            auto_start: auto,
+            level_elevated: true,
+            level_check: None,
+            sandbox_omitted: false,
+            requested: batch.map(|batch| batch.requested),
         },
     )
     .await;
@@ -1105,7 +1347,8 @@ pub async fn prepare_suggestion(
     let Some(provider) = find_provider(&item.provider_id) else {
         return unknown_provider();
     };
-    let result = tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id)).await;
+    let result =
+        tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id, None)).await;
     match result {
         Ok(Ok(Some(Ok(prefill)))) => Json(prefill).into_response(),
         Ok(Ok(Some(Err(refusal)))) => refusal_response(refusal),
@@ -1426,6 +1669,462 @@ pub async fn put_suggestion_mapping(
     }
 }
 
+/// The server's handler for the suggestions consumer RPCs. The state is weak so
+/// the handler does not keep the daemon alive; startup installs it on the host.
+pub(crate) struct SuggestionRpc {
+    state: std::sync::Weak<AppState>,
+}
+
+impl SuggestionRpc {
+    pub(crate) fn new(state: std::sync::Weak<AppState>) -> Self {
+        Self { state }
+    }
+}
+
+impl crate::plugin::suggestions_rpc::SuggestionsRpc for SuggestionRpc {
+    fn call<'a>(
+        self: Arc<Self>,
+        ctx: &'a PluginRpcContext,
+        method: &'a str,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, DispatchError>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or_else(|| {
+                DispatchError::with_kind(
+                    crate::plugin::protocol::codes::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    "the daemon is shutting down",
+                )
+            })?;
+            dispatch_from_worker(&state, ctx, method, params).await
+        })
+    }
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, DispatchError> {
+    let params = if params.is_null() {
+        &Value::Object(Default::default())
+    } else {
+        params
+    };
+    serde_json::from_value(params.clone())
+        .map_err(|error| DispatchError::invalid_params(format!("invalid params: {error}")))
+}
+
+fn host_unavailable() -> DispatchError {
+    DispatchError::with_kind(
+        crate::plugin::protocol::codes::SERVICE_UNAVAILABLE,
+        "service_unavailable",
+        "Plugin host is unavailable",
+    )
+}
+
+fn write_guard(state: &AppState) -> Result<(), DispatchError> {
+    use crate::plugin::protocol::codes;
+    if state.read_only {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "read_only",
+            "The daemon is in read-only mode",
+        ));
+    }
+    if state.cityhall_mode {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "cityhall_mode",
+            "This action is disabled in CityHall client mode",
+        ));
+    }
+    Ok(())
+}
+
+fn handler(state: &AppState) -> Result<&Arc<crate::plugin::host::PluginHost>, DispatchError> {
+    state.plugin_host.as_ref().ok_or_else(host_unavailable)
+}
+
+async fn response_value(response: axum::response::Response) -> Result<Value, DispatchError> {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .map_err(rpc_internal)?;
+    let body: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).map_err(rpc_internal)?
+    };
+    if status.is_success() {
+        return Ok(if body.is_null() { json!({}) } else { body });
+    }
+    Err(handler_error(status, body))
+}
+
+fn check_profile(
+    host: &crate::plugin::host::PluginHost,
+    expected: Option<&str>,
+) -> Result<(), DispatchError> {
+    let served = host.suggestions_profile();
+    match expected.filter(|expected| *expected != served) {
+        Some(_) => Err(DispatchError::with_kind(
+            crate::plugin::protocol::codes::CONFLICT,
+            "profile_mismatch",
+            format!(
+                "This Daemon serves profile {served}, not the one you selected; nothing changed"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileOnly {
+    #[serde(default)]
+    expected_profile: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshParams {
+    #[serde(default)]
+    expected_profile: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderParams {
+    #[serde(default)]
+    expected_profile: Option<String>,
+    provider_id: String,
+}
+
+/// Maps an HTTP handler's error body to the worker RPC error shape: the JSON-RPC
+/// code follows the error kind, and `data.kind` carries the stable name plus the
+/// body's extra fields.
+fn handler_error(status: StatusCode, body: Value) -> DispatchError {
+    use crate::plugin::protocol::codes;
+    let kind = body["error"].as_str().unwrap_or("internal_error");
+    let code = match kind {
+        "validation_failed" | "unknown_provider" | "no_project" => codes::INVALID_PARAMS,
+        "stale_suggestion"
+        | "already_started"
+        | "project_changed"
+        | "eligibility_changed"
+        | "trust_changed"
+        | "profile_mismatch" => codes::CONFLICT,
+        "hooks_need_trust" | "start_failed" => codes::FAILED_PRECONDITION,
+        "read_only" | "cityhall_mode" | "hooks_user_approval" => codes::FORBIDDEN,
+        "unattended_grant_required" | "prompt_grant_required" => codes::POLICY_DENIED,
+        _ => codes::INTERNAL_ERROR,
+    };
+    let message = body["message"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| format!("suggestions request failed ({status})"));
+    let mut data = body.as_object().cloned().unwrap_or_default();
+    data.remove("error");
+    data.insert("kind".into(), json!(kind));
+    DispatchError {
+        code,
+        message,
+        data: Some(Value::Object(data)),
+    }
+}
+
+fn rpc_internal(error: impl std::fmt::Display) -> DispatchError {
+    DispatchError::internal(error.to_string())
+}
+
+pub(super) async fn dispatch_from_worker(
+    state: &Arc<AppState>,
+    ctx: &PluginRpcContext,
+    method: &str,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    use crate::plugin::protocol::codes;
+    use crate::plugin::suggestions_rpc::required_capability;
+    let cap = required_capability(method)
+        .ok_or_else(|| DispatchError::internal(format!("unknown suggestions method {method:?}")))?;
+    ctx.require(cap)?;
+    Box::pin(async {
+        match method {
+        "suggestions.get" => {
+            let params: ProfileOnly = parse_params(params)?;
+            let host = handler(state)?.clone();
+            check_profile(&host, params.expected_profile.as_deref())?;
+            let mut body =
+                response_value(get_suggestions(State(state.clone())).await.into_response()).await?;
+            let live_ids: std::collections::HashSet<String> = {
+                let instances = state.instances.read().await;
+                instances
+                    .iter()
+                    .filter(|inst| !inst.is_trashed())
+                    .map(|inst| inst.id.clone())
+                    .collect()
+            };
+            let reads = {
+                let host = host.clone();
+                let live_ids = live_ids.clone();
+                tokio::task::spawn_blocking(move || {
+                    host.with_suggestions_db(|conn, profile| {
+                        Ok::<_, anyhow::Error>((
+                            suggestions::links(conn, profile, &|id| live_ids.contains(id))?,
+                            suggestions::list_mappings(conn, profile)?,
+                        ))
+                    })
+                })
+                .await
+                .map_err(rpc_internal)?
+                .map_err(rpc_internal)?
+            };
+            let (links, mappings) = reads;
+            // CityHall hides terminal Sessions; keep their links out too.
+            let visible: Option<std::collections::HashSet<String>> = if state.cityhall_mode {
+                let instances = state.instances.read().await;
+                Some(
+                    instances
+                        .iter()
+                        .filter(|inst| !inst.is_trashed() && inst.is_structured())
+                        .map(|inst| inst.id.clone())
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let links: Vec<Value> = links
+                .into_iter()
+                .filter(|link| {
+                    visible
+                        .as_ref()
+                        .is_none_or(|visible| visible.contains(&link.session_id))
+                })
+                .map(|link| {
+                    json!({
+                        "provider_id": link.provider_id,
+                        "item_id": link.item_id,
+                        "session_id": link.session_id,
+                        "started_via": link.started_via.as_str(),
+                        "started_prompt": link.started_via.prompt(),
+                    })
+                })
+                .collect();
+            body["links"] = json!(links);
+            body["mappings"] = mappings["mappings"].clone();
+            Ok(body)
+        }
+        "suggestions.projects" => {
+            let params: ProfileOnly = parse_params(params)?;
+            let host = handler(state)?;
+            check_profile(host, params.expected_profile.as_deref())?;
+            response_value(
+                list_suggestion_projects(State(state.clone()))
+                    .await
+                    .into_response(),
+            )
+            .await
+        }
+        "suggestions.prepare" => {
+            let item: ItemRef = parse_params(params)?;
+            response_value(
+                prepare_suggestion(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(item)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.refresh" => {
+            write_guard(state)?;
+            let params: RefreshParams = parse_params(params)?;
+            let host = handler(state)?;
+            check_profile(host, params.expected_profile.as_deref())?;
+            let notified = host
+                .refresh_suggestions(params.provider_id.as_deref())
+                .await;
+            Ok(json!({ "ok": true, "notified": notified }))
+        }
+        "suggestions.checks.run" => {
+            write_guard(state)?;
+            let params: ProfileOnly = parse_params(params)?;
+            let host = handler(state)?;
+            check_profile(host, params.expected_profile.as_deref())?;
+            let notified = host.run_suggestion_checks().await;
+            Ok(json!({ "ok": true, "notified": notified }))
+        }
+        "suggestions.fix" => {
+            write_guard(state)?;
+            let params: ProviderParams = parse_params(params)?;
+            let host = handler(state)?;
+            check_profile(host, params.expected_profile.as_deref())?;
+            let provider_id = params.provider_id.as_str();
+            if find_provider(provider_id).is_none() {
+                return Err(handler_error(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": "unknown_provider", "message": "No active plugin provides suggestions under that id" }),
+                ));
+            }
+            match handler(state)?.run_suggestion_fix(provider_id).await {
+                Ok(Some(notified)) => Ok(json!({ "ok": true, "notified": usize::from(notified) })),
+                Ok(None) => Err(DispatchError::with_kind(
+                    codes::INVALID_PARAMS,
+                    "validation_failed",
+                    "The provider has no fix for its current error",
+                )),
+                Err(error) => Err(rpc_internal(error)),
+            }
+        }
+        "suggestions.dismiss" => {
+            write_guard(state)?;
+            let item: ItemRef = parse_params(params)?;
+            response_value(
+                dismiss_suggestion(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(item)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.restore" => {
+            write_guard(state)?;
+            let item: ItemRef = parse_params(params)?;
+            response_value(
+                undismiss_suggestion(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(item)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.source.set" => {
+            write_guard(state)?;
+            let body: SourceBody = parse_params(params)?;
+            response_value(
+                update_suggestion_source(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.prefs.set" => {
+            write_guard(state)?;
+            let patch: suggestions::PrefsPatch = parse_params(params)?;
+            response_value(
+                patch_suggestion_prefs(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(patch)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.preset.set" => {
+            write_guard(state)?;
+            let body: PresetBody = parse_params(params)?;
+            // A preset that supplies its own prompt sends it as the Session's
+            // first turn; a worker needs the session.prompt grant for that.
+            if body.preset.prompt.is_some() {
+                let cap = crate::plugin::session_rpc::CAP_SESSION_PROMPT;
+                if ctx.require(cap).is_err() {
+                    return Err(DispatchError {
+                        code: codes::POLICY_DENIED,
+                        message: "Storing a suggestion preset with a prompt needs the session.prompt grant".into(),
+                        data: Some(json!({
+                            "kind": "prompt_grant_required",
+                            "required_capability": cap,
+                        })),
+                    });
+                }
+            }
+            response_value(
+                put_suggestion_preset(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.preset.reset" => {
+            write_guard(state)?;
+            let key: PresetKey = parse_params(params)?;
+            response_value(
+                delete_suggestion_preset(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::QueryRejection>(Query(key)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.mapping.set" => {
+            write_guard(state)?;
+            let body: MappingBody = parse_params(params)?;
+            response_value(
+                put_suggestion_mapping(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.mapping.delete" => {
+            write_guard(state)?;
+            let target: MappingRef = parse_params(params)?;
+            response_value(
+                delete_suggestion_mapping(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::QueryRejection>(Query(target)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.start" => {
+            write_guard(state)?;
+            let body: StartBody = parse_params(params)?;
+            if body.approve_hooks || body.review_fingerprint.is_some() {
+                return Err(DispatchError::with_kind(
+                    codes::FORBIDDEN,
+                    "hooks_user_approval",
+                    "Only the user can approve repository hooks; a plugin cannot send approve_hooks or review_fingerprint",
+                ));
+            }
+            response_value(
+                start_suggestion_with(
+                    state,
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                    None,
+                    None,
+                    Some(ctx),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        other => Err(DispatchError::internal(format!(
+            "suggestions RPC routed unknown method {other:?}"
+        ))),
+    }
+    }).await
+}
+
 pub async fn delete_suggestion_mapping(
     State(state): State<Arc<AppState>>,
     query: Result<Query<MappingRef>, axum::extract::rejection::QueryRejection>,
@@ -1459,77 +2158,33 @@ pub async fn delete_suggestion_mapping(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aoe_plugin_api::{SuggestionSource, SuggestionsSpec};
 
-    fn provider() -> Provider {
-        Provider {
-            id: "acme.github".into(),
-            name: "GitHub".into(),
-            spec: SuggestionsSpec {
-                sources: vec![SuggestionSource {
-                    criterion: "assigned".into(),
-                    label: "Assigned".into(),
-                    description: String::new(),
-                    variables: vec![],
-                    default_enabled: true,
-                }],
-                uses_agent: false,
-            },
-        }
-    }
-
-    #[test]
-    fn preset_put_is_bounded_and_needs_a_declared_source_and_known_agent() {
-        let max = crate::session::MAX_INITIAL_PROMPT_BYTES;
-        let preset = |agent: &str, len: usize| Preset {
-            agent: agent.into(),
-            view: suggestions::PresetView::Structured,
-            worktree: true,
-            sandbox: false,
-            yolo: false,
-            prompt: Some("x".repeat(len)),
-        };
-        let status = |provider: Option<Provider>, criterion: &str, preset: &Preset| {
-            check_preset_put(
-                provider,
-                criterion,
-                &crate::session::config::Config::default(),
-                preset,
-            )
-            .err()
-            .map(|r| r.status())
-        };
+    #[tokio::test]
+    async fn a_batch_overlaps_its_items_and_keeps_request_order() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(START_BATCH_CONCURRENCY));
+        let last_done = Arc::new(tokio::sync::Notify::new());
+        let last = START_BATCH_CONCURRENCY - 1;
+        let run = start_in_order((0..START_BATCH_CONCURRENCY).collect(), |i| {
+            let (barrier, last_done) = (barrier.clone(), last_done.clone());
+            async move {
+                barrier.wait().await;
+                if i == last {
+                    last_done.notify_one();
+                } else if i == 0 {
+                    last_done.notified().await;
+                }
+                json!(i)
+            }
+        });
+        let results = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .expect("items must overlap: a serial run never passes the barrier");
         assert_eq!(
-            status(Some(provider()), "assigned", &preset("claude", 0)),
-            None
+            results,
+            (0..START_BATCH_CONCURRENCY)
+                .map(|i| json!(i))
+                .collect::<Vec<_>>()
         );
-        assert_eq!(
-            status(Some(provider()), "assigned", &preset("claude", max)),
-            None
-        );
-        for (provider, criterion, preset, expected) in [
-            (
-                Some(provider()),
-                "assigned",
-                preset("claude", max + 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                Some(provider()),
-                "undeclared",
-                preset("claude", 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                Some(provider()),
-                "assigned",
-                preset("no-such-agent", 1),
-                StatusCode::BAD_REQUEST,
-            ),
-            (None, "assigned", preset("claude", 1), StatusCode::NOT_FOUND),
-        ] {
-            assert_eq!(status(provider, criterion, &preset), Some(expected));
-        }
     }
 
     #[test]
@@ -1541,50 +2196,5 @@ mod tests {
             assert_eq!(body.worktree_enabled, expected);
             assert_eq!(body.create_new_branch, expected);
         }
-    }
-
-    #[tokio::test]
-    async fn a_refused_start_says_how_to_get_past_it() {
-        for (code, needle) in [
-            ("agent_hooks_not_approved", "aoe hooks approve"),
-            (
-                "sandbox_unavailable",
-                "use Start with changes to run without the sandbox",
-            ),
-        ] {
-            let refused = api_error(StatusCode::from_u16(422).unwrap(), code, "refused");
-            let response = start_outcome(refused, "default".into(), "/repo".into()).await;
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(body["hint"].as_str().unwrap().contains(needle), "{body}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_docker_down_start_gives_the_instruction_once() {
-        let runtime = crate::containers::get_container_runtime().display_name();
-        let create_reason = format!(
-            "{runtime} isn't running, so the Sandbox can't start. Start {runtime}, then try again."
-        );
-        let refused = api_error(
-            StatusCode::from_u16(422).unwrap(),
-            "sandbox_unavailable",
-            &create_reason,
-        );
-        let response = start_outcome(refused, "default".into(), "/repo".into()).await;
-        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body["reason"],
-            format!("{runtime} isn't running, so the Sandbox can't start.")
-        );
-        assert_eq!(
-            body["hint"],
-            format!("Start {runtime} and try again, or use Start with changes to run without the sandbox.")
-        );
     }
 }

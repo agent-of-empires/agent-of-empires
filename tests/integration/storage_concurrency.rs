@@ -191,6 +191,9 @@ fn test_cross_process_blocking_acquire() -> Result<()> {
             .any(|i| i.id == id && i.snoozed_until.is_some()),
         "child's snooze must land after parent releases"
     );
+    assert!(temp.daemon_pid_file().exists(), "the write starts a Daemon");
+    temp.stop_daemon();
+    assert!(!temp.daemon_pid_file().exists());
     Ok(())
 }
 

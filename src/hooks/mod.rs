@@ -11,13 +11,12 @@ mod hermes_yaml;
 mod json_settings;
 mod kimi;
 mod kiro;
-mod settl;
 mod status_file;
 mod targets;
 mod trust;
 
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
@@ -26,28 +25,29 @@ pub(crate) use codex::{
     codex_hooks_disabled_at, install_codex_hooks_with_preserved_state, install_codex_json_hooks,
     restore_codex_hooks_state, snapshot_codex_hooks_state,
 };
-pub(crate) use command::HOOK_STATUS_BASE_IN_CONTAINER;
+pub use command::HOOK_STATUS_BASE_IN_CONTAINER;
 #[cfg(test)]
 pub(crate) use command::{hook_command, hook_command_session_id, status_command_for_event};
 pub(crate) use command::{identity_field_name, identity_publisher_arg};
 pub(crate) use config_io::with_config_lock_policy;
 pub use config_io::SymlinkPolicy;
-pub(crate) use dir_guard::{
+pub use dir_guard::{
     ensure_instance_dir_path, hook_base_path, session_id_leaf, unlink_session_id_via_guard,
-    write_session_id_via_guard,
+    unlink_status_via_guard, write_session_id_via_guard,
 };
-pub(crate) use status_file::{
+pub use status_file::{
     parse_status, read_hook_session_id_within, read_hook_sidecar_at, read_hook_status_for_launch,
     SESSION_ID_SIDECAR_MAX_AGE,
 };
 /// A launch's id, exported only to that launch's Agent exec and inherited by everything it starts.
 /// It names the launch's `session_id` sidecar and, in a sandbox, picks the processes a restart
-/// stops in the container ([`crate::containers::launch_stop`]); a change must keep both.
-pub(crate) const SESSION_SOURCE_ENV: &str = "AOE_SESSION_SOURCE";
+/// stops in the container (`crate::containers::launch_stop`); a change must keep both.
+pub const SESSION_SOURCE_ENV: &str = "AOE_SESSION_SOURCE";
 pub use hermes::{install_hermes_hooks_with_events, uninstall_hermes_hooks, HERMES_ALLOWLIST_FILE};
 pub use json_settings::{
     install_cursor_hooks_with_events, install_declared_hooks, install_hooks,
-    uninstall_cursor_hooks, uninstall_hooks,
+    install_named_group_hooks, uninstall_cursor_hooks, uninstall_hooks,
+    uninstall_named_group_hooks,
 };
 pub use kimi::{install_kimi_hooks_with_events, uninstall_kimi_hooks};
 pub use kiro::KIRO_DEFAULT_AGENT_NOTE;
@@ -55,7 +55,6 @@ pub use kiro::{
     install_kiro_hooks_with_events, resolve_kiro_agent_file, set_kiro_default_agent_if_builtin,
     uninstall_kiro_hooks, KIRO_HOOKS_AGENT_FILE,
 };
-pub use settl::{install_settl_hooks_with_events, uninstall_settl_hooks};
 pub use status_file::{
     cleanup_hook_status_dir, hook_status_dir, read_hook_observation, read_hook_session_id,
     read_hook_session_id_any_age, read_hook_session_path, read_hook_status, read_hook_status_age,
@@ -83,14 +82,16 @@ pub enum HookInstallTarget {
     Sandbox,
 }
 
-/// Installs JSON settings hooks, strictly for a plugin-declared file.
+/// Installs JSON settings or named-group hooks, strictly for a plugin-declared file.
 pub(crate) fn install_json_hooks(
     hook_cfg: &crate::agents::AgentHookConfig<'_>,
     settings_path: &Path,
     events: &[crate::agents::ResolvedHookEvent],
     target: HookInstallTarget,
 ) -> anyhow::Result<()> {
-    if hook_cfg.strict {
+    if hook_cfg.format == crate::agents::HookFormat::JsonNamedGroups {
+        install_named_group_hooks(settings_path, events, target)
+    } else if hook_cfg.strict {
         install_declared_hooks(settings_path, events, target)
     } else {
         install_hooks(settings_path, events, target)
@@ -147,6 +148,7 @@ pub fn uninstall_all_hooks() {
             HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
                 uninstall_hooks(&target.path)
             }
+            HookTargetKind::JsonNamedGroups => uninstall_named_group_hooks(&target.path),
             HookTargetKind::CodexToml => uninstall_codex_hooks(&target.path),
             HookTargetKind::Sidecar(sidecar) => (sidecar.uninstall)(&target.path),
         };
@@ -173,9 +175,7 @@ pub fn uninstall_all_hooks() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hooks::test_support::{agent_events, assert_not_rewritten};
     use crate::session::test_support::EnvGuard;
-    use tempfile::TempDir;
 
     #[test]
     #[serial_test::serial(shell_env)]
@@ -244,119 +244,5 @@ mod tests {
                 Path::new(codex_want)
             );
         }
-    }
-
-    /// Reinstalling identical hooks must leave every file untouched.
-    #[test]
-    fn reinstall_does_not_rewrite_config() {
-        type Install = fn(&Path) -> anyhow::Result<()>;
-        let cases: [(&str, Install); 7] = [
-            ("settings.json", |p| {
-                install_hooks(p, agent_events("claude", &[]), HookInstallTarget::Host)
-            }),
-            ("config.toml", |p| {
-                codex::install_codex_hooks(p, agent_events("codex", &[]))
-            }),
-            ("config.toml", |p| {
-                let state = snapshot_codex_hooks_state(p)?;
-                install_codex_hooks_with_preserved_state(
-                    p,
-                    agent_events("codex", &[]),
-                    state,
-                    HookInstallTarget::Host,
-                )
-            }),
-            ("config.toml", |p| {
-                install_settl_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("settl", &[]),
-                )
-            }),
-            ("config.toml", |p| {
-                install_kimi_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("kimi", &[]),
-                )
-            }),
-            ("config.yaml", |p| {
-                install_hermes_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("hermes", &[]),
-                )
-            }),
-            ("aoe-hooks.json", |p| {
-                install_kiro_hooks_with_events(
-                    p,
-                    HookInstallTarget::Host,
-                    &agent_events("kiro", &[]),
-                )
-            }),
-        ];
-        for (file, install) in cases {
-            let tmp = TempDir::new().unwrap();
-            let path = tmp.path().join(file);
-            install(&path).unwrap();
-            let allowlist = tmp.path().join("shell-hooks-allowlist.json");
-            assert_not_rewritten(&path, || {
-                if allowlist.exists() {
-                    assert_not_rewritten(&allowlist, || install(&path).unwrap());
-                } else {
-                    install(&path).unwrap();
-                }
-            });
-        }
-    }
-    #[test]
-    #[serial_test::serial]
-    fn iter_hook_targets_includes_declared_alias_config_dir() {
-        let tmp = TempDir::new().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let profile_dir = crate::session::get_profile_dir("alias-profile").unwrap();
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            format!(
-                "[session.custom_agents]\nremote-claude = \"ssh -t host claude\"\n\n[session.agent_detect_as]\nremote-claude = \"claude\"\n\n[session.agent_config_dir]\nremote-claude = \"{}\"\n",
-                tmp.path().join(".remote-claude").display()
-            ),
-        )
-        .unwrap();
-
-        let expected = tmp.path().join(".remote-claude/settings.json");
-        assert!(iter_hook_targets().iter().any(|target| {
-            matches!(target.kind, HookTargetKind::JsonSettings) && target.path == expected
-        }));
-        std::fs::write(profile_dir.join("sessions.json"), "not json").unwrap();
-        assert!(iter_hook_targets().iter().any(|target| {
-            matches!(target.kind, HookTargetKind::JsonSettings) && target.path == expected
-        }));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn iter_hook_targets_resolves_declared_roots_via_profile_home() {
-        let process_home = TempDir::new().unwrap();
-        let profile_home = TempDir::new().unwrap();
-        let _env = EnvGuard::set(&[
-            ("HOME", process_home.path().as_os_str()),
-            ("AOE_TEST_ALT_HOME", profile_home.path().as_os_str()),
-        ]);
-        let _app = crate::session::test_support::isolate_app_dir_at(process_home.path());
-        let profile_dir = crate::session::get_profile_dir("alias-home-profile").unwrap();
-        std::fs::write(
-            profile_dir.join("config.toml"),
-            "environment = [\"HOME=$AOE_TEST_ALT_HOME\"]\n\n[session.custom_agents]\nremote-claude = \"ssh -t host claude\"\n\n[session.agent_detect_as]\nremote-claude = \"claude\"\n\n[session.agent_config_dir]\nremote-claude = \"~/.remote-claude\"\n",
-        )
-        .unwrap();
-
-        let paths: Vec<_> = iter_hook_targets()
-            .into_iter()
-            .filter(|target| matches!(target.kind, HookTargetKind::JsonSettings))
-            .map(|target| target.path)
-            .collect();
-        assert!(paths.contains(&profile_home.path().join(".remote-claude/settings.json")));
-        assert!(!paths.contains(&process_home.path().join(".remote-claude/settings.json")));
     }
 }

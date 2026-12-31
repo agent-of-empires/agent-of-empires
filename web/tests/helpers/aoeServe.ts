@@ -183,7 +183,7 @@ export function seedSessionViaAoeAdd(opts: {
     }
     if (opts.files) writeFiles(projectDir, opts.files);
     opts.prepare?.(projectDir, env);
-    const args = ["add", projectDir, "-t", opts.title, "-c", opts.tool ?? "claude"];
+    const args = ["add", projectDir, "-t", opts.title, "-c", opts.tool ?? "fake-agent"];
     if (opts.structuredView) args.push("--structured-view");
     if (opts.agentScript) {
       const script = join(shimBin, `${opts.title}-agent`);
@@ -465,17 +465,17 @@ async function waitForServer(
   throw new Error(`aoe serve at ${baseUrl} not ready: ${lastErr}`);
 }
 
-function writeFakeClaudeShim(binDir: string): void {
+function writeFakeAgentShims(binDir: string): void {
   // The wizard only offers agents whose binary is on PATH.
   const script = "#!/bin/bash\nexec tail -f /dev/null\n";
-  for (const name of ["claude", "codex", "gemini", "opencode"]) {
+  for (const name of ["fake-agent", "claude", "codex", "gemini", "opencode"]) {
     const path = join(binDir, name);
     writeFileSync(path, script);
     chmodSync(path, 0o755);
   }
   // A structured create refuses an adapter it can't find. These exit at once, so the
   // create passes and its spawn fails fast with nothing left running.
-  for (const name of ["claude-agent-acp", "codex-acp"]) {
+  for (const name of ["fake-agent-acp", "claude-agent-acp", "codex-acp"]) {
     const path = join(binDir, name);
     writeFileSync(path, "#!/bin/sh\nexit 1\n");
     chmodSync(path, 0o755);
@@ -501,7 +501,7 @@ function writeFakeAcpShim(
   for (const [key, value] of Object.entries(extraEnv ?? {})) {
     scriptLines.push(`export ${key}=${JSON.stringify(value)}`);
   }
-  for (const name of ["claude", "claude-agent-acp", "aoe-agent", "opencode", "codex", "codex-acp"]) {
+  for (const name of ["fake-agent", "fake-agent-acp", "claude", "claude-agent-acp", "opencode", "codex", "codex-acp"]) {
     // The version gate keys off the binary name, so impersonate that agent's handshake. The native
     // `codex` shim makes the wizard offer codex even though the supervisor spawns `codex-acp`.
     const perName =
@@ -582,7 +582,13 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
       typeof opts.extraEnv === "function" ? opts.extraEnv(home) : opts.extraEnv,
     );
   } else {
-    writeFakeClaudeShim(shimBin);
+    writeFakeAgentShims(shimBin);
+  }
+
+  // Panes run the agent from a login shell, and Debian's /etc/profile resets PATH. Agents without native
+  // routing (fake-agent, codex) would then lose shimBin, so restore it from the HOME profiles.
+  for (const profile of [".profile", ".bash_profile", ".zprofile"]) {
+    writeFileSync(join(home, profile), `export PATH=${JSON.stringify(shimBin)}:"$PATH"\n`);
   }
 
   const authMode: AuthMode = opts.authMode ?? "none";
@@ -592,6 +598,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
     // read their config and data from. See `isolatedEnv.ts`.
     ...isolateEnv(process.env, { home, xdgConfig: xdg, xdgData, tmp, tmuxTmp }),
     PATH: `${shimBin}:${process.env.PATH ?? ""}`,
+    // aoe runs its pinned adapters only from its own install or this prebuilt dir.
+    AOE_ACP_ADAPTERS_DIR: shimBin,
     // Debug-only: a contended runner under coverage can take over 10s to bind its socket.
     AOE_ACP_RUNNER_SOCKET_TIMEOUT_MS: "60000",
     // Teardown revokes the registry lease and waits for this runner-owned watchdog.
@@ -601,6 +609,8 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
     AOE_LOG_LEVEL: process.env.AOE_LOG_LEVEL ?? "info",
     // Suppresses the telemetry consent modal, whose backdrop would intercept every click.
     DO_NOT_TRACK: process.env.DO_NOT_TRACK ?? "1",
+    // Debug-only: offers the neutral `fake-agent` tool. isolateEnv drops a host value, so set it here.
+    AOE_E2E_FAKE_AGENT: "1",
     // Debug builds ignore TMUX_TMPDIR, so pin the socket raw tmux calls use.
     AOE_TMUX_SOCKET: tmuxSocketPath(home),
   };
@@ -619,7 +629,7 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
   const spawnTimeoutMs = opts.spawnTimeoutMs ?? 10_000;
 
   function buildArgs(boundPort: number): string[] {
-    const args = ["serve", "--no-open", "--host", "127.0.0.1", "--port", String(boundPort)];
+    const args = ["serve", "--foreground", "--no-open", "--host", "127.0.0.1", "--port", String(boundPort)];
     if (authMode === "none") args.push("--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1");
     if (authMode === "token") args.push("--auth", "token");
     if (authMode === "passphrase") {

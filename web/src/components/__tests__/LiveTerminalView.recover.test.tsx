@@ -2,7 +2,7 @@
 
 import type { RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import type * as ApiModule from "../../lib/api";
 import type { SessionRecovery } from "../../lib/acpTypes";
@@ -19,7 +19,7 @@ const live = vi.hoisted(() => ({
     isOwner: true,
     ownerKnown: true,
     ownerKind: null,
-    transport: null,
+    transport: null as "snapshot" | null,
     transportReason: null as string | null,
     paneDead: true,
     stats: { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 },
@@ -81,6 +81,7 @@ const fetchSpy = vi.fn<typeof fetch>();
 beforeEach(() => {
   live.state.paneDead = true;
   live.state.connected = false;
+  live.state.transport = null;
   live.state.transportReason = null;
   live.state.isOwner = false;
   live.state.ownerKnown = false;
@@ -172,38 +173,18 @@ describe("terminal shared recovery", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("opens an empty recovery composition instead of restoring the saved prompt, then sends only new explicit input", async () => {
+  it("does not offer terminal retry without an existing writer, including on an observation socket", () => {
+    const session = makeSession({ id: "closed-writer", status: "Error", recovery: recovery() });
+    const view = render(<LiveTerminalView readOnly={false} recoveryCurrent session={session} />);
+    expect(screen.getByTestId("session-recovery-retry-operation")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("session-recovery-attach"));
     live.state.connected = true;
-    live.state.paneDead = false;
-    const session = makeSession({ id: "draft-recovery" });
-    const { rerender } = render(<LiveTerminalView readOnly={false} session={session} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
-    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "possibly accepted original prompt" } });
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    const failed = { ...session, recovery: recovery() };
-    rerender(<LiveTerminalView readOnly={false} recoveryCurrent session={failed} />);
-    fireEvent.click(screen.getByTestId("session-recovery-retry-operation"));
-    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("");
+    live.state.ownerKnown = true;
+    live.state.isOwner = true;
+    view.rerender(<LiveTerminalView readOnly={false} recoveryCurrent session={session} />);
+    expect(screen.getByTestId("session-recovery-retry-operation")).toBeDisabled();
+    expect(live.ensureSession).not.toHaveBeenCalled();
     expect(live.sendPaste).not.toHaveBeenCalled();
-    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "new explicit operation" } });
-    rerender(<LiveTerminalView readOnly={false} recoveryCurrent={false} session={failed} />);
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(live.sendPaste).not.toHaveBeenCalled();
-    rerender(
-      <LiveTerminalView
-        readOnly={false}
-        recoveryCurrent
-        session={{ ...failed, recovery: recovery({ expected: "different-native-binding" }) }}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(live.sendPaste).not.toHaveBeenCalled();
-    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("new explicit operation");
-    rerender(<LiveTerminalView readOnly={false} recoveryCurrent session={failed} />);
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(live.sendPaste).toHaveBeenCalledExactlyOnceWith("new explicit operation", true);
-    expect(live.ensureSession).toHaveBeenCalledOnce();
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("does not apply agent recovery to paired or tool terminals", async () => {
@@ -226,12 +207,10 @@ describe("terminal shared recovery", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
-
 describe("LiveTerminalView slower-updates notice in the top bar", () => {
-  const pipeNotice = () => document.querySelector("[data-live-slow-notice]");
   // The notice lives in the Session's top bar, outside the pane, so it never resizes a terminal this tab sizes.
-  const View = ({ id = "piped" }: { id?: string }) => {
-    const session = makeSession({ id, status: "Running" });
+  const View = () => {
+    const session = makeSession({ id: "piped", status: "Running" });
     return (
       <>
         <LiveTerminalView session={session} />
@@ -239,44 +218,15 @@ describe("LiveTerminalView slower-updates notice in the top bar", () => {
       </>
     );
   };
-  const holdControl = () => {
+  const mountPiped = async () => {
     live.state.paneDead = false;
     live.state.connected = true;
     live.state.ownerKnown = true;
     live.state.isOwner = true;
-  };
-
-  it("shows only while this tab holds control on the pipe_owned fallback", async () => {
-    holdControl();
-    const { rerender } = render(<View />);
-    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(1));
-    expect(pipeNotice()).toBeNull();
-
     live.state.transportReason = "pipe_owned";
-    rerender(<View />);
-    expect(pipeNotice()?.textContent).toContain("Updates are slower.");
-    expect(document.querySelector("[data-live-control-strip]")).toBeNull();
-
-    // View only: the docked strip says the updates lag instead.
-    live.state.isOwner = false;
-    rerender(<View />);
-    expect(pipeNotice()).toBeNull();
-    expect(document.querySelector("[data-live-control-strip]")?.textContent).toContain("Updates may lag");
-
-    live.state.isOwner = true;
-    live.state.connected = false;
-    rerender(<View />);
-    expect(pipeNotice()).toBeNull();
-  });
-
-  const mountPiped = async (id = "piped") => {
-    holdControl();
-    live.state.transportReason = "pipe_owned";
-    const utils = render(<View id={id} />);
+    render(<View />);
     await screen.findByRole("button", { name: "Dismiss slower updates notice" });
-    return utils;
   };
-  const dismiss = () => fireEvent.click(screen.getByRole("button", { name: "Dismiss slower updates notice" }));
 
   it("Reconnect redials with an explicit claim, not a wait for a free lock", async () => {
     await mountPiped();
@@ -284,61 +234,67 @@ describe("LiveTerminalView slower-updates notice in the top bar", () => {
     expect(live.reconnectAndClaim).toHaveBeenCalledTimes(1);
     expect(live.manualReconnect).not.toHaveBeenCalled();
   });
+});
 
-  it("remembers a dismissal per session across mounts", async () => {
-    const { unmount } = await mountPiped();
-    dismiss();
-    expect(pipeNotice()).toBeNull();
-    unmount();
-
-    render(<View />);
-    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(2));
-    expect(pipeNotice()).toBeNull();
-    cleanup();
-
-    await mountPiped("other");
-    expect(pipeNotice()).not.toBeNull();
-  });
-
-  it("forgets a dismissal once a grid transport arrives", async () => {
-    const { rerender, unmount } = await mountPiped();
-    dismiss();
-    act(() => live.onGridTransport?.());
-    rerender(<View />);
-    expect(pipeNotice()).not.toBeNull();
-    unmount();
-
-    await mountPiped();
-    expect(pipeNotice()).not.toBeNull();
-  });
-
-  it("clears a dismissal another tab stored when this view resets the notice", async () => {
-    const resets = {
-      grid: () => act(() => live.onGridTransport?.()),
-      reconnect: () => fireEvent.click(screen.getByRole("button", { name: "Reconnect" })),
-    };
-    for (const [name, reset] of Object.entries(resets)) {
-      const { unmount } = await mountPiped();
-      window.localStorage.setItem("aoe-live-pipe-notice-dismissed:piped:agent:0", "1");
-      reset();
-      unmount();
-
-      await mountPiped();
-      expect(pipeNotice(), name).not.toBeNull();
-      cleanup();
-    }
-  });
-
-  it("forgets a dismissal when the user reconnects from the connection banner", async () => {
-    const { rerender } = await mountPiped();
-    dismiss();
-    live.state.connected = false;
-    rerender(<View />);
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(live.manualReconnect).toHaveBeenCalledTimes(1);
-
+describe("LiveTerminalView after the agent exits", () => {
+  it("keeps the launch generation when a retry socket opens during Starting then reports a dead pane", async () => {
+    live.state.paneDead = false;
+    const running = makeSession({ status: "Running", lifecycle_generation: 4 });
+    const starting = makeSession({ status: "Starting", lifecycle_generation: 5 });
+    const { rerender } = render(<LiveTerminalView session={running} readOnly={false} />);
+    await screen.findByLabelText("Live terminal input");
+    rerender(<LiveTerminalView session={starting} readOnly={false} />);
     live.state.connected = true;
-    rerender(<View />);
-    expect(pipeNotice()).not.toBeNull();
+    rerender(<LiveTerminalView session={starting} readOnly={false} />);
+    live.state.connected = false;
+    live.state.paneDead = true;
+    rerender(<LiveTerminalView session={starting} readOnly={false} />);
+    expect(live.manualReconnect).not.toHaveBeenCalled();
+    rerender(<LiveTerminalView session={{ ...running, lifecycle_generation: 5 }} readOnly={false} />);
+    expect(live.manualReconnect).toHaveBeenCalledTimes(1);
+    expect(live.ensureSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the Start edge until the dead-pane close arrives", async () => {
+    live.state.paneDead = false;
+    live.state.connected = true;
+    const { rerender } = render(
+      <LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Stopped" })} />,
+    );
+    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(1));
+    rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
+    expect(live.ensureSession).toHaveBeenCalledTimes(1);
+    live.state.connected = false;
+    live.state.paneDead = true;
+    rerender(<LiveTerminalView readOnly={false} session={makeSession({ id: "dead", status: "Running" })} />);
+    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(2));
+  });
+
+  it("ignores a generation change and Idle to Running without a launch", async () => {
+    live.state.paneDead = false;
+    live.state.connected = true;
+    live.state.transport = "snapshot";
+    const running = makeSession({
+      id: "dead",
+      status: "Running",
+      agent_launch_at: "2026-01-01T00:00:00Z",
+    });
+    const { rerender } = render(<LiveTerminalView readOnly={false} session={{ ...running, status: "Idle" }} />);
+    await waitFor(() => expect(live.ensureSession).toHaveBeenCalledTimes(1));
+    rerender(<LiveTerminalView readOnly={false} session={running} />);
+    const auxiliary = { ...running, lifecycle_generation: 1 };
+    rerender(<LiveTerminalView readOnly={false} session={auxiliary} />);
+    live.state.connected = false;
+    live.state.paneDead = true;
+    rerender(<LiveTerminalView readOnly={false} session={auxiliary} />);
+    await screen.findByRole("button", { name: "Restart" });
+    expect(live.manualReconnect).not.toHaveBeenCalled();
+    rerender(<LiveTerminalView readOnly={false} session={{ ...running, lifecycle_generation: 2 }} />);
+    const paired = { ...running, lifecycle_generation: 3 };
+    const reservation = { op: "launch" as const, generation: 3, at: "2026-01-01T00:00:00Z" };
+    rerender(<LiveTerminalView readOnly={false} session={{ ...paired, lifecycle_reservation: reservation }} />);
+    rerender(<LiveTerminalView readOnly={false} session={paired} />);
+    expect(live.ensureSession).toHaveBeenCalledTimes(1);
+    expect(live.manualReconnect).not.toHaveBeenCalled();
   });
 });

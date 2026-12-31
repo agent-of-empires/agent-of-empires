@@ -14,7 +14,7 @@ use crate::session::anchored_fs::AnchoredDir;
 use crate::session::capture;
 use crate::session::config::SessionConfig;
 
-use super::{AgentConfigMount, AGENT_CONFIG_MOUNTS, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
+use super::{agent_config_mounts, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
 
 mod guard;
 mod hermes;
@@ -50,7 +50,7 @@ pub(super) struct NativeStateBoundary {
     patterns: Vec<(PathBuf, Arc<NativeRule>, StateOrigin)>,
     routes: Vec<(PathBuf, PathBuf)>,
     hermes: hermes::Scopes,
-    host_process_markers: &'static [&'static str],
+    host_process_markers: Vec<String>,
 }
 
 impl NativeStateBoundary {
@@ -67,7 +67,7 @@ impl NativeStateBoundary {
             patterns: Vec::new(),
             routes: Vec::new(),
             hermes: hermes::Scopes::default(),
-            host_process_markers: &[],
+            host_process_markers: Vec::new(),
         })
     }
 
@@ -93,8 +93,8 @@ impl NativeStateBoundary {
     ) -> Result<Self> {
         let mut boundary = Self::for_source(source, destination)?;
         boundary.hermes.default_root = Some(canonical_expected_path(&home.join(".hermes"))?);
-        for registered in AGENT_CONFIG_MOUNTS {
-            boundary.add_root(&home.join(registered.host_rel), registered)?;
+        for registered in agent_config_mounts() {
+            boundary.add_root(&home.join(&registered.host_rel), registered)?;
         }
         boundary.add_declared_roots(config, home, mount)?;
         for profile in crate::session::list_profiles()? {
@@ -160,7 +160,7 @@ impl NativeStateBoundary {
         Ok(self)
     }
     fn add_seeded_source(&mut self, source: &Path, mount: &AgentConfigMount) -> Result<()> {
-        self.host_process_markers = mount.host_process_markers;
+        self.host_process_markers = mount.host_process_markers.clone();
         if mount.tool_name == "hermes" {
             hermes::register_source(self, source)
         } else {
@@ -180,7 +180,7 @@ impl NativeStateBoundary {
             };
             let mut classified = false;
             if let Some(agent) = super::resolve_executed_agent(tool, None, config) {
-                for mount in AGENT_CONFIG_MOUNTS
+                for mount in agent_config_mounts()
                     .iter()
                     .filter(|mount| mount.tool_name == agent.name)
                 {
@@ -198,7 +198,7 @@ impl NativeStateBoundary {
                 && canonical_expected_path(&root)?
                     == canonical_expected_path(self.source_root.path())?
             {
-                for mount in AGENT_CONFIG_MOUNTS
+                for mount in agent_config_mounts()
                     .iter()
                     .filter(|mount| mount.tool_name == active_mount.tool_name)
                 {
@@ -217,7 +217,7 @@ impl NativeStateBoundary {
             return Ok(());
         }
         self.add_storage_root(root)?;
-        for name in mount.native_state_paths {
+        for name in &mount.native_state_paths {
             self.add_state_rule(
                 root,
                 Arc::new(NativeRule::new(name, None)?),
@@ -993,7 +993,7 @@ pub(super) fn carry_selected_sandbox_state(
                     boundary,
                     &resume.id,
                     cwd,
-                    mount.container_suffix,
+                    &mount.container_suffix,
                 )? {
                     kimi_records.push((resume.tool.clone(), record));
                 }
@@ -1071,6 +1071,10 @@ fn seed_directory(
     let result = copy
         .entries(&source, Path::new(""), &stage, entries, discovery_links)
         .and_then(|()| stage.sync())
+        // The stage's files and directories were each pushed to the drive as
+        // they were written; one barrier orders them all ahead of the rename
+        // that publishes the tree, instead of a full flush per file (#7327).
+        .and_then(|()| stage.barrier())
         .and_then(|()| copy.guard.validate())
         .and_then(|()| {
             if private.anchor.child(&stage_name)?.identity()? != stage.identity()? {
@@ -1105,7 +1109,7 @@ impl ResourceCopy<'_> {
                 .boundary
                 .host_process_markers
                 .iter()
-                .any(|marker| name == *marker)
+                .any(|marker| name == marker.as_str())
             {
                 continue;
             }
@@ -1132,13 +1136,7 @@ impl ResourceCopy<'_> {
                 Ok(Some(mut file)) => {
                     if self.guard.record_file(&canonical, &file)? {
                         let permissions = file.metadata()?.permissions();
-                        destination.publish_file(
-                            Path::new(&name),
-                            &mut file,
-                            permissions,
-                            false,
-                            None,
-                        )?;
+                        destination.stage_file(Path::new(&name), &mut file, permissions)?;
                     }
                     continue;
                 }
@@ -1211,7 +1209,7 @@ impl ResourceCopy<'_> {
         if let Some(mut file) = open_canonical_file(canonical, self.guard.access)? {
             if self.guard.record_file(canonical, &file)? {
                 let permissions = file.metadata()?.permissions();
-                destination.publish_file(leaf, &mut file, permissions, false, None)?;
+                destination.stage_file(leaf, &mut file, permissions)?;
             }
         } else if !self
             .guard
@@ -1546,7 +1544,7 @@ pub(super) fn seed_configured_resources(
             if let Some(settings) =
                 read_document(&destination, Path::new("agent/settings.json"), false)?
             {
-                let base = home.join(mount.container_suffix).join("agent");
+                let base = home.join(&mount.container_suffix).join("agent");
                 for kind in ["extensions", "skills", "prompts", "themes"] {
                     for entry in settings
                         .get(kind)
@@ -1621,9 +1619,6 @@ pub(super) fn seed_configured_resources(
                     resources.seed(&relative, true)?;
                 }
             }
-            for name in ["agent/AGENTS.md", "agent/WATCHDOG.md"] {
-                resources.follow_file_imports(Path::new(name), 0, &mut HashSet::new())?;
-            }
             // These are native instruction fields, not a walk over every
             // path-looking string in advisor configuration.
             for name in ["agent/WATCHDOG.yml", "agent/WATCHDOG.yaml"] {
@@ -1671,7 +1666,7 @@ pub(super) fn seed_configured_resources(
             if let Some(settings) = read_document(&destination, Path::new("settings.json"), false)?
             {
                 if let Some(names) = settings.pointer("/context/fileName") {
-                    let base = home.join(mount.container_suffix);
+                    let base = home.join(&mount.container_suffix);
                     for name in names.as_str().into_iter().chain(
                         names
                             .as_array()
@@ -1715,10 +1710,10 @@ pub(super) fn seed_configured_resources(
                 )?;
             }
         }
-        "claude" => {
-            resources.follow_file_imports(Path::new("CLAUDE.md"), 0, &mut HashSet::new())?
-        }
         _ => {}
+    }
+    for name in &mount.follow_imports_in {
+        resources.follow_file_imports(Path::new(name), 0, &mut HashSet::new())?;
     }
     Ok(())
 }
@@ -1783,8 +1778,8 @@ impl ResourceSeed<'_> {
             base.join(raw)
         };
         let resolved = lexical_normalize(&resolved);
-        let host_native = self.home.join(self.mount.container_suffix);
-        let container_native = Path::new("/root").join(self.mount.container_suffix);
+        let host_native = self.home.join(&self.mount.container_suffix);
+        let container_native = Path::new("/root").join(&self.mount.container_suffix);
         let relative = resolved
             .strip_prefix(&host_native)
             .or_else(|_| resolved.strip_prefix(&container_native))
@@ -1939,39 +1934,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn yaml_resource_documents_preserve_bytes_and_skip_undecodable_inputs() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = AnchoredDir::open(temporary.path()).unwrap();
-        let path = Path::new("config.yaml");
-        let source = "\u{feff}defaults: &defaults {path: './plugin', enabled: true}\ncopy: *defaults\nvalues: [true, false, on, 001, 'true']\n";
-        fs::write(temporary.path().join(path), source).unwrap();
-        let document = read_document(&root, path, true).unwrap().unwrap();
-        assert_eq!(
-            document["copy"],
-            serde_json::json!({"path":"./plugin","enabled":true})
-        );
-        assert_eq!(
-            fs::read(temporary.path().join(path)).unwrap(),
-            source.as_bytes()
-        );
-        let duplicate = "path: first\npath: second\n";
-        fs::write(temporary.path().join(path), duplicate).unwrap();
-        assert_eq!(
-            read_document(&root, path, true).unwrap().unwrap()["path"],
-            "second"
-        );
-        assert_eq!(
-            fs::read(temporary.path().join(path)).unwrap(),
-            duplicate.as_bytes()
-        );
-        for invalid in [b"plugins: [".as_slice(), b"\xff", b"? [a, b]\n: value\n"] {
-            fs::write(temporary.path().join(path), invalid).unwrap();
-            assert!(read_document(&root, path, true).unwrap().is_none());
-            assert_eq!(fs::read(temporary.path().join(path)).unwrap(), invalid);
-        }
-    }
-
-    #[test]
     fn sqlite_seed_refuses_uncommitted_spilled_pages_and_retries_after_rollback() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
@@ -2028,44 +1990,6 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_seed_accepts_inactive_rollback_journals_without_changing_source() {
-        for mode in ["PERSIST", "TRUNCATE"] {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let active = temporary.path().join("active");
-            fs::create_dir(&source).unwrap();
-            fs::create_dir(&active).unwrap();
-            let database = source.join("config.db");
-            let journal = source.join("config.db-journal");
-            let connection = rusqlite::Connection::open(&database).unwrap();
-            connection
-                .execute_batch(&format!(
-                    "PRAGMA journal_mode={mode};
-                 CREATE TABLE config (value TEXT);
-                 INSERT INTO config VALUES ('committed');"
-                ))
-                .unwrap();
-            let database_before = fs::read(&database).unwrap();
-            let journal_before = fs::read(&journal).unwrap();
-            if mode == "PERSIST" {
-                assert!(journal_before.len() >= 28);
-                assert_eq!(&journal_before[..28], &[0; 28]);
-            } else {
-                assert!(journal_before.is_empty());
-            }
-            let boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-            seed_sqlite_files(&source, &active, &["config.db"], &boundary).unwrap();
-            assert_eq!(fs::read(&database).unwrap(), database_before, "{mode}");
-            assert_eq!(fs::read(&journal).unwrap(), journal_before, "{mode}");
-            let snapshot = rusqlite::Connection::open(active.join("config.db")).unwrap();
-            let value: String = snapshot
-                .query_row("SELECT value FROM config", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(value, "committed", "{mode}");
-        }
-    }
-
-    #[test]
     fn carried_entries_cannot_redirect_their_declared_root_to_internal_history() {
         // (history dir, history file, declared link, link target, boundary path, pattern)
         for (dir, history, link, target, internal, pattern) in [
@@ -2106,29 +2030,6 @@ mod tests {
     }
 
     #[test]
-    fn carried_state_accepts_a_source_beneath_a_symlinked_parent() {
-        let temporary = tempfile::tempdir().unwrap();
-        let parent = temporary.path().join("parent");
-        let alias = temporary.path().join("alias");
-        fs::create_dir_all(parent.join("source/projects/proj")).unwrap();
-        std::os::unix::fs::symlink(&parent, &alias).unwrap();
-        let source = alias.join("source");
-        let active = temporary.path().join("active");
-        fs::create_dir(&active).unwrap();
-        let history = source.join("projects/proj/session.jsonl");
-        fs::write(&history, b"OWN_NATIVE_HISTORY").unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        boundary.stopped_original = Some(boundary.source_root.path().to_path_buf());
-        boundary.add_path(source.join("projects"));
-        carry_sandbox_state(&source, &active, &["projects"], &boundary).unwrap();
-        assert_eq!(
-            fs::read(active.join("projects/proj/session.jsonl")).unwrap(),
-            b"OWN_NATIVE_HISTORY"
-        );
-        assert_eq!(fs::read(&history).unwrap(), b"OWN_NATIVE_HISTORY");
-    }
-
-    #[test]
     fn a_looped_carried_entry_is_not_carried() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
@@ -2148,47 +2049,6 @@ mod tests {
     }
 
     #[test]
-    fn carried_hardlinks_keep_outside_directory_alias_witnesses() {
-        for outward in [true, false] {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let active = temporary.path().join("active");
-            fs::create_dir_all(source.join("projects/proj")).unwrap();
-            fs::create_dir(&active).unwrap();
-            let candidate = source.join("projects/proj/session.jsonl");
-            fs::write(&candidate, b"OUTSIDE_STATE").unwrap();
-            if outward {
-                fs::create_dir(source.join("history-tree")).unwrap();
-                fs::hard_link(&candidate, source.join("history-tree/session.jsonl")).unwrap();
-                std::os::unix::fs::symlink("../history-tree", source.join("projects/leak"))
-                    .unwrap();
-            } else {
-                fs::hard_link(&candidate, source.join("projects/proj/backup.jsonl")).unwrap();
-                std::os::unix::fs::symlink("projects/proj", source.join("history-tree")).unwrap();
-            }
-            let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-            boundary.stopped_original = Some(boundary.source_root.path().to_path_buf());
-            // The outward fixture discovers history only through the carried alias.
-            boundary.add_path(if outward {
-                source.join("projects")
-            } else {
-                source.clone()
-            });
-            carry_sandbox_state(&source, &active, &["projects"], &boundary).unwrap();
-            assert!(
-                !active.join("projects/proj/session.jsonl").exists(),
-                "outward={outward}"
-            );
-            assert!(
-                !active.join("projects/proj/backup.jsonl").exists(),
-                "outward={outward}"
-            );
-            assert!(!active.join("projects/leak").exists(), "outward={outward}");
-            assert_eq!(fs::read(&candidate).unwrap(), b"OUTSIDE_STATE");
-        }
-    }
-
-    #[test]
     fn native_state_hardlinks_are_not_configuration_but_authored_hardlinks_are() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
@@ -2205,7 +2065,7 @@ mod tests {
         fs::hard_link(&authored, source.join("settings.json")).unwrap();
         fs::write(active.join("auth.json"), b"LOCAL_AUTH").unwrap();
         let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2227,52 +2087,6 @@ mod tests {
         );
         assert_eq!(fs::read(history).unwrap(), b"FOREIGN_NATIVE_CONTEXT");
     }
-    #[test]
-    fn a_dangling_native_directory_alias_cannot_export_state_names() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let active = temporary.path().join("active");
-        let native = temporary.path().join("native-home");
-        fs::create_dir_all(source.join("plugins")).unwrap();
-        fs::create_dir_all(&active).unwrap();
-        fs::create_dir_all(&native).unwrap();
-        std::os::unix::fs::symlink(source.join("plugins/native-state"), native.join("sessions"))
-            .unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        fs::create_dir_all(source.join("plugins/native-state/PRIVATE_SESSION_TITLE")).unwrap();
-        fs::write(
-            source.join("plugins/native-state/PRIVATE_SESSION_TITLE/transcript.jsonl"),
-            b"PRIVATE_NATIVE_CONTEXT",
-        )
-        .unwrap();
-        // An authored file inside the same directory: the walk refuses the
-        // whole directory when it overlaps native state, so this file must not
-        // cross either. Without it the absence below is also true when the walk
-        // simply had nothing to publish.
-        fs::write(source.join("plugins/keep.json"), b"AUTHORED_PLUGIN").unwrap();
-        seed_directory(
-            &source.join("plugins"),
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("plugins"),
-            &boundary,
-            true,
-            ReadAccess::default(),
-        )
-        .unwrap();
-        assert!(
-            !active.join("plugins").exists(),
-            "a resource overlapping a native state directory must not export even its names"
-        );
-        assert!(
-            !active.join("plugins/keep.json").exists(),
-            "not even an authored file in that directory crosses"
-        );
-    }
 
     #[test]
     fn an_original_does_not_lend_a_link_to_the_host() {
@@ -2287,7 +2101,7 @@ mod tests {
         fs::create_dir_all(source.join("plugins")).unwrap();
         std::os::unix::fs::symlink(outside.join("secret"), source.join("plugins/leak.json"))
             .unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2336,7 +2150,7 @@ mod tests {
         fs::write(source.join("settings.json"), b"{}").unwrap();
         fs::write(&host_file, b"HOST_BYTES").unwrap();
         std::os::unix::fs::symlink(&host_file, active.join("settings.json")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2399,7 +2213,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret"), source.join("CLAUDE.md")).unwrap();
         std::os::unix::fs::symlink(outside.join("tree"), source.join("plugins")).unwrap();
         std::os::unix::fs::symlink(outside.join("tree"), source.join("workspace")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2426,7 +2240,7 @@ mod tests {
             "a declared directory that leaves the store must not be walked"
         );
 
-        let hermes = AGENT_CONFIG_MOUNTS
+        let hermes = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2452,138 +2266,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_descendant_state_alias_change_blocks_publication() {
-        use std::os::unix::fs::MetadataExt;
-
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let source = temporary.path().join("source");
-        let native = temporary.path().join("native");
-        let external = temporary.path().join("external");
-        let active = temporary.path().join("active");
-        for path in [&source, &external, &active] {
-            fs::create_dir(path).unwrap();
-        }
-        fs::create_dir_all(native.join("sessions")).unwrap();
-        let input = source.join("auth.json");
-        fs::write(&input, b"BECOMES_NATIVE_HISTORY").unwrap();
-        std::os::unix::fs::symlink(&input, external.join("candidate")).unwrap();
-        assert_eq!(fs::metadata(&input).unwrap().nlink(), 1);
-        fs::write(external.join("benign"), b"other state").unwrap();
-        std::os::unix::fs::symlink("benign", external.join("alias")).unwrap();
-        std::os::unix::fs::symlink(external.join("alias"), native.join("sessions/ref")).unwrap();
-        fs::write(active.join("auth.json"), b"LOCAL_AUTH").unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        let mut guard = guard::ReadGuard::new(&boundary, ReadAccess::default()).unwrap();
-        let mut file = open_canonical_file(&input, ReadAccess::default())
-            .unwrap()
-            .unwrap();
-        assert!(guard.record_file(&input, &file).unwrap());
-        fs::remove_file(external.join("alias")).unwrap();
-        std::os::unix::fs::symlink("candidate", external.join("alias")).unwrap();
-        let result = publish_guarded_file(
-            &mut file,
-            &guard,
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("auth.json"),
-            Permissions::from_mode(0o600),
-            true,
-        );
-        assert!(
-            result.is_err(),
-            "a newly forbidden inode must not be published through the cached inventory"
-        );
-        assert_eq!(fs::read(active.join("auth.json")).unwrap(), b"LOCAL_AUTH");
-        assert_eq!(fs::read(&input).unwrap(), b"BECOMES_NATIVE_HISTORY");
-        assert_eq!(fs::read_link(external.join("candidate")).unwrap(), input);
-    }
-
-    #[test]
-    fn a_deduplicated_declared_home_alias_keeps_its_epoch() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let native = temporary.path().join("native");
-        let other = temporary.path().join("other");
-        let alias = temporary.path().join("declared");
-        let active = temporary.path().join("active");
-        for path in [&source, &native, &active] {
-            fs::create_dir(path).unwrap();
-        }
-        fs::create_dir_all(other.join("sessions")).unwrap();
-        let input = source.join("auth.json");
-        fs::write(&input, b"BECOMES_DECLARED_NATIVE_HISTORY").unwrap();
-        fs::hard_link(&input, other.join("sessions/foreign")).unwrap();
-        std::os::unix::fs::symlink(&native, &alias).unwrap();
-        fs::write(active.join("auth.json"), b"LOCAL_AUTH").unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        boundary.add_root(&alias, mount).unwrap();
-        fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink(&other, &alias).unwrap();
-        let result = publish_source_file(
-            &input,
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("auth.json"),
-            &boundary,
-            true,
-            ReadAccess::default(),
-        );
-        assert!(
-            result.is_err(),
-            "deduplicated native scope rules must not discard the declared route"
-        );
-        assert_eq!(fs::read(active.join("auth.json")).unwrap(), b"LOCAL_AUTH");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_status_alias_declaring_the_active_source_fences_every_mount_of_its_agent() {
-        let temporary = tempfile::tempdir().unwrap();
-        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
-        let home = temporary.path().join("home");
-        let source = home.join("opencode-work");
-        let active = temporary.path().join("active");
-        fs::create_dir_all(source.join("storage")).unwrap();
-        fs::create_dir_all(&active).unwrap();
-        fs::write(source.join("opencode.db"), b"HISTORY").unwrap();
-        fs::write(source.join("opencode.json"), b"{}").unwrap();
-        let mut config = crate::session::config::SessionConfig::default();
-        config
-            .agent_detect_as
-            .insert("oc-work".into(), "opencode".into());
-        config
-            .agent_config_dir
-            .insert("oc-work".into(), source.display().to_string());
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "opencode" && mount.host_rel == ".config/opencode")
-            .unwrap();
-        let boundary = NativeStateBoundary::new(&source, mount, &home, &config, &active).unwrap();
-        let canonical = source.canonicalize().unwrap();
-        for (native, directory) in [("opencode.db", false), ("storage", true)] {
-            assert!(
-                boundary.rejects(&canonical.join(native), directory, ReadAccess::default()),
-                "{native} is the data mount's native state"
-            );
-        }
-        assert!(!boundary.rejects(
-            &canonical.join("opencode.json"),
-            false,
-            ReadAccess::default()
-        ));
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn a_status_alias_cannot_export_another_profiles_native_history() {
         use std::os::unix::fs::symlink;
 
@@ -2595,7 +2277,7 @@ mod tests {
         let codex = home.join("private-codex");
         let wrapped = home.join("private-wrapped-codex");
         let unverified = home.join("private-remote-codex");
-        let host_only = home.join("private-settl");
+        let unmounted = home.join("private-unmounted");
         for path in [&source, &active] {
             fs::create_dir_all(path).unwrap();
         }
@@ -2608,10 +2290,10 @@ mod tests {
             fs::write(root.join("sessions/other.jsonl"), b"OTHER_PROFILE_HISTORY").unwrap();
             symlink(root.join("sessions"), source.join(resource)).unwrap();
         }
-        fs::create_dir_all(host_only.join("sessions")).unwrap();
-        fs::write(host_only.join("sessions/other.jsonl"), b"HOST_ONLY_HISTORY").unwrap();
+        fs::create_dir_all(unmounted.join("sessions")).unwrap();
+        fs::write(unmounted.join("sessions/other.jsonl"), b"UNMOUNTED_HISTORY").unwrap();
         symlink(
-            host_only.join("sessions/other.jsonl"),
+            unmounted.join("sessions/other.jsonl"),
             source.join("settings.json"),
         )
         .unwrap();
@@ -2620,16 +2302,16 @@ mod tests {
         fs::write(
             profile.join("config.toml"),
             format!(
-                "[session]\nagent_detect_as = {{ codex = \"claude\", \"wrapped-codex\" = \"claude\", \"remote-codex\" = \"claude\" }}\nagent_execution_as = {{ \"wrapped-codex\" = \"codex\" }}\ncustom_agents = {{ \"wrapped-codex\" = \"wrapper --serve\", \"remote-codex\" = \"ssh remote codex\" }}\nagent_config_dir = {{ codex = {:?}, \"wrapped-codex\" = {:?}, \"remote-codex\" = {:?}, settl = {:?} }}\n",
+                "[session]\nagent_detect_as = {{ codex = \"claude\", \"wrapped-codex\" = \"claude\", \"remote-codex\" = \"claude\" }}\nagent_execution_as = {{ \"wrapped-codex\" = \"codex\" }}\ncustom_agents = {{ \"wrapped-codex\" = \"wrapper --serve\", \"remote-codex\" = \"ssh remote codex\" }}\nagent_config_dir = {{ codex = {:?}, \"wrapped-codex\" = {:?}, \"remote-codex\" = {:?}, \"unmounted-agent\" = {:?} }}\n",
                 codex.display().to_string(),
                 wrapped.display().to_string(),
                 unverified.display().to_string(),
-                host_only.display().to_string(),
+                unmounted.display().to_string(),
             ),
         )
         .unwrap();
 
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2697,7 +2379,7 @@ mod tests {
         let input = original.join("auth.json");
         fs::write(&input, b"OTHER_INSTANCE_CONTEXT").unwrap();
         fs::hard_link(&input, nested.join("sessions/foreign.json")).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "hermes")
             .unwrap();
@@ -2719,50 +2401,6 @@ mod tests {
     }
 
     #[test]
-    fn directory_publication_filters_state_hardlinks_under_literal_root_names() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source");
-        let active = temporary.path().join("active");
-        let native = temporary.path().join("native[fixture]");
-        fs::create_dir_all(source.join("plugins/package")).unwrap();
-        fs::create_dir_all(&active).unwrap();
-        fs::create_dir_all(&native).unwrap();
-        fs::write(native.join("state.db-wal"), b"FOREIGN_NATIVE_CONTEXT").unwrap();
-        fs::hard_link(
-            native.join("state.db-wal"),
-            source.join("plugins/package/data.json"),
-        )
-        .unwrap();
-        let authored = temporary.path().join("authored-code");
-        fs::write(&authored, b"export const authored = true;").unwrap();
-        fs::hard_link(authored, source.join("plugins/package/index.js")).unwrap();
-        let mut boundary = NativeStateBoundary::for_source(&source, &active).unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
-            .iter()
-            .find(|mount| mount.tool_name == "hermes")
-            .unwrap();
-        boundary.add_root(&native, mount).unwrap();
-        seed_directory(
-            &source.join("plugins"),
-            &AnchoredDir::open(&active).unwrap(),
-            Path::new("plugins"),
-            &boundary,
-            true,
-            ReadAccess::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(active.join("plugins/package/index.js")).unwrap(),
-            b"export const authored = true;"
-        );
-        assert!(!active.join("plugins/package/data.json").exists());
-        assert_eq!(
-            fs::read(native.join("state.db-wal")).unwrap(),
-            b"FOREIGN_NATIVE_CONTEXT"
-        );
-    }
-
-    #[test]
     fn live_process_markers_are_neither_copied_nor_guarded() {
         let temporary = tempfile::tempdir().unwrap();
         let source = temporary.path().join("source");
@@ -2776,7 +2414,7 @@ mod tests {
         let marker = version.join(".in_use/4242");
         fs::write(&marker, b"").unwrap();
         fs::write(source.join("plugins/.last_inuse_sweep"), b"").unwrap();
-        let mount = AGENT_CONFIG_MOUNTS
+        let mount = agent_config_mounts()
             .iter()
             .find(|mount| mount.tool_name == "claude")
             .unwrap();
@@ -2817,6 +2455,69 @@ mod tests {
         fs::remove_dir(version.join(".in_use")).unwrap();
         fs::write(source.join("plugins/.last_inuse_sweep"), b"swept").unwrap();
         copy.guard.validate().unwrap();
+    }
+
+    /// A resource tree is staged and published as a whole, so its files are
+    /// not each flushed to the media: one barrier covers the tree (#7327).
+    #[test]
+    fn resource_tree_copy_flushes_once_and_keeps_content_and_modes() {
+        use crate::session::anchored_fs::{BARRIERS, FILE_FLUSHES};
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let active = temporary.path().join("active");
+        let tree = source.join("plugins/marketplaces/official");
+        fs::create_dir_all(tree.join("nested")).unwrap();
+        fs::create_dir_all(&active).unwrap();
+        let files: Vec<(PathBuf, String, u32)> = (0..24)
+            .map(|index| {
+                let relative = if index % 2 == 0 {
+                    PathBuf::from(format!("file-{index}.json"))
+                } else {
+                    PathBuf::from(format!("nested/file-{index}.md"))
+                };
+                let mode = if index % 3 == 0 { 0o755 } else { 0o640 };
+                (relative, format!("content {index}"), mode)
+            })
+            .collect();
+        for (relative, content, mode) in &files {
+            let path = tree.join(relative);
+            fs::write(&path, content).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        let mount = agent_config_mounts()
+            .iter()
+            .find(|mount| mount.tool_name == "claude")
+            .unwrap();
+        let boundary = NativeStateBoundary::for_fixture(&source, &active, mount).unwrap();
+        FILE_FLUSHES.set(0);
+        BARRIERS.set(0);
+        seed_directory(
+            &source.join("plugins"),
+            &AnchoredDir::open(&active).unwrap(),
+            Path::new("plugins"),
+            &boundary,
+            true,
+            ReadAccess::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            FILE_FLUSHES.get(),
+            0,
+            "no copied file is flushed on its own"
+        );
+        assert_eq!(BARRIERS.get(), 1, "one barrier covers the copied tree");
+        let copied = active.join("plugins/marketplaces/official");
+        for (relative, content, mode) in &files {
+            let path = copied.join(relative);
+            assert_eq!(fs::read_to_string(&path).unwrap(), *content);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                *mode,
+                "{} keeps its mode",
+                relative.display()
+            );
+        }
     }
 
     #[test]

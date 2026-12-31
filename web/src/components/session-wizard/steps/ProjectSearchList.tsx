@@ -52,7 +52,7 @@ export function ProjectSearchList({
       />
 
       {filteredSaved.length === 0 && filteredRecent.length === 0 && (
-        <p className="text-[15px] md:text-sm text-text-dim">{emptyMessage}</p>
+        <p className="text-[15px] md:text-sm text-text-secondary">{emptyMessage}</p>
       )}
 
       {filteredSaved.length > 0 && (
@@ -69,10 +69,10 @@ export function ProjectSearchList({
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-[15px] md:text-sm font-medium text-text-primary truncate">{s.name}</span>
-                  <span className="text-[10px] font-mono text-text-dim shrink-0">{s.scope}</span>
+                  <span className="text-[10px] md:text-meta font-mono text-text-secondary shrink-0">{s.scope}</span>
                 </div>
                 <div className="flex items-center gap-2 mt-0.5">
-                  <span className="font-mono text-[11px] text-text-dim truncate">{s.path}</span>
+                  <span className="font-mono text-[11px] md:text-meta text-text-secondary truncate">{s.path}</span>
                 </div>
               </div>
             </button>
@@ -94,15 +94,15 @@ export function ProjectSearchList({
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="text-[15px] md:text-sm font-medium text-text-primary truncate">{r.displayName}</span>
-                  <span className="text-[10px] font-mono text-text-dim shrink-0">{r.tool}</span>
+                  <span className="text-[10px] md:text-meta font-mono text-text-secondary shrink-0">{r.tool}</span>
                 </div>
                 <div className="flex items-center gap-2 mt-0.5">
-                  <span className="font-mono text-[11px] text-text-dim truncate">{r.path}</span>
+                  <span className="font-mono text-[11px] md:text-meta text-text-secondary truncate">{r.path}</span>
                 </div>
               </div>
               <div className="flex flex-col items-end shrink-0 gap-0.5">
-                <span className="text-[10px] text-text-dim">{timeAgo(r.lastAccessedAt)}</span>
-                <span className="text-[10px] text-text-dim">
+                <span className="text-[10px] md:text-meta text-text-dim">{timeAgo(r.lastAccessedAt)}</span>
+                <span className="text-[10px] md:text-meta text-text-dim">
                   {r.sessionCount} session{r.sessionCount !== 1 ? "s" : ""}
                 </span>
               </div>

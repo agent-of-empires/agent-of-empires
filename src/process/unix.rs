@@ -44,6 +44,46 @@ pub(super) fn inherit_file_at_fd(
     }
 }
 
+pub(super) fn close_descriptors_on_exec(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    /// A new descriptor takes the lowest free number, so this covers those opened before the fork.
+    const MARGIN: i32 = 1024;
+    let highest = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .max()
+        .unwrap_or(libc::STDERR_FILENO);
+    let end = highest.saturating_add(MARGIN);
+    // SAFETY: the closure only calls `fcntl`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || mark_close_on_exec(end));
+    }
+}
+
+/// Marks the descriptors from 3 to below `end`, between fork and exec. It closes none, because std
+/// reports a failed exec through one of them.
+pub(super) fn mark_close_on_exec(end: i32) -> std::io::Result<()> {
+    for fd in libc::STDERR_FILENO + 1..end {
+        // SAFETY: fcntl accepts arbitrary descriptor numbers and is async-signal-safe.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(error);
+        }
+        if flags & libc::FD_CLOEXEC == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn exec_command(command: &mut Command) -> std::io::Error {
     use std::os::unix::process::CommandExt;
     command.exec()
@@ -75,12 +115,15 @@ pub(super) fn kill_process_group(child: &Child) {
 
 pub(super) fn try_wait_status_hook(
     child: &mut Child,
+    kill_group: impl FnOnce() -> bool,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     if !child_exited_unreaped(child.id())? {
         return Ok(None);
     }
     // Keep the original process group reserved until the cleanup signal.
-    kill_process_group(child);
+    if kill_group() {
+        kill_process_group(child);
+    }
     child.wait().map(Some)
 }
 
@@ -127,4 +170,44 @@ pub(crate) fn detach_daemon_stdin() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub(super) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
+    let mut event = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        // An interrupted poll waits only for what is left, never the full timeout again.
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let millis = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: one valid pollfd for the duration of the call.
+        match unsafe { libc::poll(&mut event, 1, millis) } {
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            -1 => return Err(std::io::Error::last_os_error()),
+            ready => return Ok(ready > 0),
+        }
+    }
+}
+
+/// One `read` from stdin, bypassing std's buffer: empty at end of input. After
+/// `stdin_readable_within` reports input it returns without waiting for a full line.
+pub(super) fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
+    let mut buf = [0u8; 256];
+    loop {
+        // SAFETY: `buf` is valid for `buf.len()` bytes for the duration of the call.
+        match unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) } {
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            -1 => return Err(std::io::Error::last_os_error()),
+            read => return Ok(buf[..read as usize].to_vec()),
+        }
+    }
+}
+
+pub(super) fn stdin_terminal_is_foreground() -> bool {
+    // SAFETY: tcgetpgrp only reads the terminal's process group; -1 on error never matches.
+    let foreground = unsafe { libc::tcgetpgrp(0) };
+    foreground == nix::unistd::getpgrp().as_raw()
 }

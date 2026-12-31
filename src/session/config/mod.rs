@@ -1,12 +1,13 @@
 //! User configuration management: the app `Config` plus the profile, repo,
 //! container, and settings-schema layers that derive from it.
 
-pub(crate) mod container_config;
+pub mod container_config;
 #[cfg(test)]
 pub(crate) mod persisted_sample;
 pub mod profile_config;
 pub mod repo_config;
 pub mod settings_schema;
+pub(crate) mod stamp;
 
 use self::repo_config::{HooksConfig, HostHooksConfig};
 use super::get_app_dir;
@@ -17,6 +18,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -33,7 +39,10 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub skills: SkillsConfig,
-
+    #[serde(default)]
+    pub speech: SpeechConfig,
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
@@ -139,7 +148,7 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRuntimeConfig {
     /// Per-agent hook event to AoE status mapping. Overrides built-in hook
-    /// defaults by event name when status hooks are installed.
+    /// defaults by event name when agent hooks are installed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub status_map: BTreeMap<String, crate::agents::HookStatus>,
 
@@ -211,7 +220,7 @@ pub struct PluginConfig {
     pub dismissed_update: Option<String>,
 
     /// Installed with `--dev` from a local directory: may claim a reserved
-    /// namespace, is never featured, and is refused under remote exposure.
+    /// namespace, is never featured, and stays inactive under remote exposure.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev: bool,
 }
@@ -224,6 +233,19 @@ pub struct CapabilityGrant {
     /// The capabilities the user approved.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_policy: Option<String>,
+    /// Digests of the plugin's files the manifest tells the host to run, by path.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub run_files: std::collections::BTreeMap<String, String>,
+    /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_policy: Option<String>,
+    /// Digest of each declared ACP adapter's `package.json` and lockfile, by ACP agent id.
+    /// Missing entries mean the grant predates the adapter and needs one re-approval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_digests: BTreeMap<String, String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }
@@ -286,9 +308,9 @@ pub struct LoggingConfig {
     #[setting(
         label = "How much to log",
         widget = "select",
-        options = "trace:trace,debug:debug,info:info,warn:warn,error:error",
+        options = "trace:Trace,debug:Debug,info:Info,warn:Warnings,error:Errors only",
         global_only,
-        summary = "Debug and Trace increase file size quickly. AOE_LOG_LEVEL overrides this when it's set at startup."
+        summary = "Debug and Trace make the file grow quickly."
     )]
     pub default_level: String,
 
@@ -303,17 +325,17 @@ pub struct LoggingConfig {
     )]
     pub targets: std::collections::BTreeMap<String, String>,
 
-    /// Where tracing lands: file (default) or stdout. TUI / daemon child /
-    /// runner coerce to file regardless.
+    /// Where tracing lands: Log file (default) or Console. TUI / daemon child /
+    /// runner coerce to Log file regardless.
     #[serde(default)]
     #[setting(
         label = "Write to",
         widget = "select",
         restart,
-        options = "file:file,stdout:stdout",
+        options = "file:Log file,stdout:Console",
         global_only,
         advanced,
-        summary = "The console only works when you run aoe serve in a terminal. The terminal app and the background Daemon always use the file."
+        summary = "Console works only while AoE runs in the foreground or under a service manager. The terminal app and the background Daemon always use the log file."
     )]
     pub output: SinkKind,
 
@@ -337,17 +359,19 @@ pub struct LoggingConfig {
         label = "Rotation",
         widget = "select",
         restart,
-        options = "size:size,never:never",
+        options = "size:By size,never:Never",
         global_only,
-        advanced
+        advanced,
+        summary = "Start a new file when this one reaches the size below."
     )]
     pub rotation: RotationKind,
 
     /// Rotation threshold in MiB. Ignored when rotation = never.
     #[serde(default = "default_max_size_mib")]
     #[setting(
-        label = "Max size MiB",
+        label = "Start a new file at",
         widget = "number",
+        unit = "mib",
         restart,
         min = 0,
         global_only,
@@ -360,6 +384,7 @@ pub struct LoggingConfig {
     #[setting(
         label = "Keep",
         widget = "number",
+        unit = "files",
         restart,
         min = 0,
         global_only,
@@ -475,8 +500,8 @@ pub struct AcpConfig {
     pub structured_view_agents: Vec<String>,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
     /// codex). Absent means the built-in default, and a value here is a choice
-    /// the setup quickstart keeps. Must name an agent that can start: `aoe-agent`
-    /// is not packaged yet (#3553).
+    /// the setup quickstart keeps. Must name an agent that can start; `pi`
+    /// needs the `pi` CLI and the companion plugin installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(
         label = "Default Agent in Structured view",
@@ -533,7 +558,15 @@ pub struct AcpConfig {
     /// Per-session retention cap on acp events. 0 = unlimited (default);
     /// set a non-zero value to bound disk usage on long-running sessions.
     #[serde(default = "default_replay_events")]
-    #[setting(label = "Keep the last", widget = "number", min = 0)]
+    #[setting(
+        label = "Keep the last",
+        widget = "number",
+        unit = "events",
+        zero = "unlimited",
+        on_default = 10000,
+        min = 0,
+        summary = "How many past events a Structured view Session keeps for replay."
+    )]
     pub replay_events: u32,
     /// Override Node.js binary location. Empty resolves via
     /// AOE_ACP_NODE then PATH then the bundled fallback.
@@ -566,6 +599,16 @@ pub struct AcpConfig {
         summary = "Start long lines wrapped. Each block still has its own switch."
     )]
     pub wrap_tool_output: bool,
+    /// Show a timestamp above each prompt and agent turn: the local time, with
+    /// the date when it isn't today. The dashboard shows the full date and time
+    /// on hover. Imported history shows none, since only its load time is known.
+    #[serde(default)]
+    #[setting(
+        label = "Show message times",
+        widget = "toggle",
+        summary = "Timestamps on each message. Hover one in the dashboard for the full date and time."
+    )]
+    pub show_message_times: bool,
     /// Show a dismissable reminder in the structured view once the agent's
     /// context window passes `compaction_reminder_percent`, suggesting
     /// `/compact`. Off by default: the composer's usage chip already
@@ -586,6 +629,7 @@ pub struct AcpConfig {
     #[setting(
         label = "Remind at",
         widget = "number",
+        unit = "percent",
         min = 1,
         max = 99,
         validate = "range:1:99",
@@ -612,57 +656,45 @@ pub struct AcpConfig {
     #[setting(
         label = "Hide banners after",
         widget = "number",
+        unit = "seconds",
         min = 1,
         max = 2147483,
-        validate = "range:1:2147483"
+        validate = "range:1:2147483",
+        summary = "How long an info or warning banner stays before it goes away on its own."
     )]
     pub notice_timeout_secs: u32,
-    /// Silent-orphan watchdog: vendor-agnostic correctness grace. When
-    /// a prompt is in flight, `tool_calls_in_flight` is empty, at least
-    /// one progress notification has arrived, and no further progress
-    /// arrives for this many seconds, the daemon sends best-effort
-    /// `session/cancel` and arms the existing cancel-escalation grace.
-    /// Closes the gap where claude-agent-acp finishes streaming but
-    /// never sends `PromptResponse` (upstream
-    /// agentclientprotocol/claude-agent-acp#688). Upstream
-    /// agentclientprotocol/claude-agent-acp#706 (shipped in 0.37.0)
-    /// recovers the prompt stream after a failed turn for some cases,
-    /// reducing the false-positive rate, but cannot rescue every wedge
-    /// (transport-level stalls, child process hangs, lost terminal
-    /// frames), so the watchdog stays as the vendor-agnostic floor.
-    /// Default 120s; raised
-    /// from 60s in #1360 so async-agent flows (Claude SDK `Agent` tool
-    /// with `isAsync: true`) get a longer wait window before the
-    /// watchdog cancels them. `0` disables the watchdog. Long-running
-    /// tools are not affected; the watchdog only fires when no
-    /// in-flight tool call is open. The async-agent extension lifts the
-    /// effective grace to at least 30 minutes when the daemon observes
-    /// an async-agent launch in the current prompt. Nonzero values
-    /// below 120 clamp up at runtime so a typo cannot disable the
-    /// watchdog accidentally. See #1240, #1360.
+    /// Silent-orphan watchdog: once a turn has shown progress, how long it may
+    /// go without more, with no tool call open, before the daemon cancels it.
+    /// It covers an adapter that finishes streaming but never sends
+    /// `PromptResponse` (agentclientprotocol/claude-agent-acp#688). Default
+    /// 120s; `0` disables it, and other values clamp up to 120 so a typo
+    /// cannot. Claude gets at least 480s, Codex and omp 300s, since they can work
+    /// for minutes without reporting anything. A turn that launched an async
+    /// agent gets at least 30 minutes. So does a running omp background job,
+    /// until it ends or has not reported for 30 minutes. See #1240, #1360,
+    /// #7378, #8459.
     #[serde(default = "default_silent_orphan_grace_secs")]
     #[setting(
         label = "Cancel a stuck reply after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
         min = 0,
         advanced,
-        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
+        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds, Codex and omp 300."
     )]
     pub silent_orphan_grace_secs: u32,
-    /// Auto-stop idle acp workers: seconds of inactivity (no acp
-    /// events and no in-flight turn) after which the daemon shuts a
-    /// worker down and marks its session dormant so the reconciler does
-    /// not respawn it. The next user prompt wakes the session and the
-    /// reconciler spawns a fresh worker. Default 3600 (1 hour); `0`
-    /// disables the feature entirely, so no worker is ever stopped for
-    /// inactivity.
+    /// Seconds before automatically stopping an idle ACP worker with a verified saved conversation.
+    /// The next prompt loads the same conversation. Default 3600 (1 hour); `0` disables it.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
         min = 0,
-        advanced,
-        summary = "Stops the Agent to free memory. It starts again when you send a message."
+        web_tab = "idle-and-sleep",
+        summary = "Stops an idle Agent only when AoE can verify its saved conversation. The next message wakes it."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
@@ -710,6 +742,19 @@ pub struct AcpConfig {
         web = "local_only:names accounts whose config directories hold credentials"
     )]
     pub rate_limit_failover_accounts: Vec<String>,
+    /// With failover on, treat `rate_limit_failover_accounts` as a preference order: a session
+    /// on one of them is created, started, restarted and woken by a prompt on the first account
+    /// that is not limited, unless the user pinned it by naming one account. Choosing the plain
+    /// agent frees it again. Order the pool from the smallest plan to the largest so the largest
+    /// stays the fallback.
+    #[serde(default)]
+    #[setting(
+        label = "Prefer the first free failover account",
+        widget = "toggle",
+        summary = "Start, restart and wake Sessions on the first failover account that is not limited, unless you named one account for them.",
+        web = "local_only:moves sessions between configured accounts"
+    )]
+    pub rate_limit_prefer_first_account: bool,
     /// Allow the web dashboard's "Update & restart" control to run the
     /// agent's `npm install -g <pkg>` on the host and respawn the worker.
     /// Off by default: the daemon executing a global package install is a
@@ -728,6 +773,20 @@ pub struct AcpConfig {
         summary = "Install or update an Agent with npm on this computer, as the Daemon's user."
     )]
     pub allow_agent_install: bool,
+
+    /// Install or refresh aoe's pinned copy of an ACP adapter (with Node, when
+    /// none fits) the first time a Session needs it. Off for an offline or
+    /// air-gapped host, where `aoe acp doctor --fix` installs it instead.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Install Agent adapters automatically",
+        widget = "toggle",
+        web = "local_only:downloads and runs npm on the host as the daemon user",
+        global_only,
+        advanced,
+        summary = "Set up the adapter an Agent needs the first time a Session starts it."
+    )]
+    pub auto_install_adapters: bool,
 
     /// Per-agent structured-view startup defaults, keyed by agent name
     /// (`{"<agent>": {"model": "...", "effort": "...", "mode": "...",
@@ -783,6 +842,7 @@ impl Default for AcpConfig {
             node_path: String::new(),
             show_tool_durations: true,
             wrap_tool_output: false,
+            show_message_times: false,
             compaction_reminder: false,
             compaction_reminder_percent: default_compaction_reminder_percent(),
             notice_display: NoticeDisplay::default(),
@@ -792,7 +852,9 @@ impl Default for AcpConfig {
             rate_limit_auto_resume: false,
             rate_limit_failover: false,
             rate_limit_failover_accounts: Vec::new(),
+            rate_limit_prefer_first_account: false,
             allow_agent_install: false,
+            auto_install_adapters: true,
             acp_defaults: HashMap::new(),
         }
     }
@@ -813,7 +875,7 @@ fn default_replay_events() -> u32 {
     0
 }
 
-pub use aoe_daemon_client::{ClientKind, GroupByMode, SidebarView, SortOrder};
+pub use aoe_daemon_client::{ClientKind, GroupByMode, McpAccess, SidebarView, SortOrder};
 
 /// Decodes an optional value, reading one this build cannot decode (such as a removed enum
 /// variant) as `None`.
@@ -841,14 +903,6 @@ impl AppStateConfig {
 pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_welcome: bool,
-
-    /// Whether the user has completed or skipped the web dashboard's
-    /// first-run interactive tour. Stored server-side (rather than in
-    /// per-browser localStorage) so a new browser or device does not
-    /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI intro.
-    #[serde(default)]
-    pub has_seen_web_tour: bool,
 
     #[serde(default)]
     pub last_seen_version: Option<String>,
@@ -895,10 +949,8 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_split_terminal: Option<bool>,
 
-    /// True once the user has answered the telemetry opt-in prompt (in any
-    /// surface, either by enabling or declining). Gates the one-time
-    /// standalone consent popup shown to users who completed the walkthrough
-    /// before telemetry existed, so it appears once and never again.
+    /// True once the user has answered the telemetry opt-in on any surface, either
+    /// way. Gates the usage-counts line on Home.
     #[serde(default)]
     pub has_responded_to_telemetry: bool,
 
@@ -950,6 +1002,23 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_browse_dir: Option<PathBuf>,
 
+    /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_more_options: Option<bool>,
+
+    /// Whether the TUI Projects add form opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_more_options: Option<bool>,
+
+    /// The agent last launched from the TUI New Session dialog, which it preselects next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_tool: Option<String>,
+
+    /// The project path last launched from the TUI New Session dialog, which it opens on
+    /// next time unless the working directory is in a git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_path: Option<PathBuf>,
+
     /// Collapsed state for the synthetic "Archived" sidebar section.
     /// Defaults to collapsed when absent. Archived sessions are pulled out
     /// of the natural sort and grouped under this section at the bottom
@@ -958,6 +1027,10 @@ pub struct AppStateConfig {
     /// shelved session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_section_collapsed: Option<bool>,
+
+    /// Collapsed state for the TUI's Hidden section. Defaults to collapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_section_collapsed: Option<bool>,
 
     /// Paths of project-mode sidebar folders the user has collapsed. Stored as
     /// the set of collapsed paths (absent/expanded folders are not listed), so
@@ -1005,21 +1078,16 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub used_system_health: bool,
 
-    /// Web setup wizard steps the user chose to skip. See `GET /api/setup`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_skipped_steps: Vec<String>,
-    /// Optional web setup steps whose defaults the user kept.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_confirmed_steps: Vec<String>,
-    /// The user finished the web setup wizard.
+    /// First run is over: the dashboard opened its New Session form, or the TUI welcome
+    /// started a session. See `GET /api/setup`.
     #[serde(default)]
     pub setup_finished: bool,
-    /// The user left the wizard for the dashboard, so `/` stops redirecting.
+    /// First run was skipped from the TUI welcome.
     #[serde(default)]
     pub setup_deferred: bool,
-    /// The user closed the dashboard's "Finish setting up" banner.
-    #[serde(default)]
-    pub setup_banner_dismissed: bool,
+    /// Where the first session starts, from either first-run surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_project_path: Option<String>,
 
     /// Server-side mirror of the web dashboard's syncable UI state, keyed by
     /// the frontend's localStorage key (the value is the opaque string the
@@ -1031,6 +1099,22 @@ pub struct AppStateConfig {
     /// shape. See `GET`/`PATCH /api/app-state/web-ui-state`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub web_ui_state: std::collections::BTreeMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_notices: Vec<SettingNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingNotice {
+    pub key: String,
+    pub from: String,
+    pub to: String,
+    pub version: String,
+}
+
+impl SettingNotice {
+    /// The one notice about how a Session opens. The setting it is named after is gone.
+    pub const SESSION_OPENING: &str = "session.default_attach_mode";
 }
 
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global
@@ -1069,8 +1153,9 @@ impl ScratchSmartRenameMode {
 // someone marks it `repo = "allow"` (#3154).
 #[setting_section(name = "session", category = "Session", repo_default = "deny")]
 pub struct SessionConfig {
-    /// Default coding tool for new sessions. If not set or the tool is
-    /// unavailable, falls back to the first available tool. Repo-denied: the
+    /// Default coding tool for new sessions. If not set, the first available
+    /// tool is used; a name that is unknown or whose plugin is missing is
+    /// refused by name. Repo-denied: the
     /// launch path exact-matches the user's `custom_agents` before built-ins,
     /// so a repo could name a user-defined host command, and validating
     /// against built-in names would not help because custom agents may
@@ -1118,6 +1203,7 @@ pub struct SessionConfig {
         widget = "toggle",
         category = "Agents",
         web = "elevation:lets a repo's own hooks run unprompted on the host",
+        web_tab = "worktrees",
         summary = "Pre-trusts each host Session's folder when it starts, worktree or not. This also turns on the repository's own Agent settings file."
     )]
     pub pre_trust_agent_folders: bool,
@@ -1147,6 +1233,18 @@ pub struct SessionConfig {
         summary = "CPU, memory and running Agents at the bottom of the sidebar."
     )]
     pub show_diagnostics_pane: bool,
+
+    /// List the home terminal, a shell on this computer that belongs to no
+    /// session, as the last row of the TUI session list. The command palette
+    /// opens it either way.
+    #[serde(default)]
+    #[setting(
+        label = "Terminal row",
+        widget = "toggle",
+        tui_only,
+        summary = "A shell on this computer, at the bottom of the sidebar. The command palette opens it either way."
+    )]
+    pub show_terminal_row: bool,
 
     /// Side of the TUI session list. Narrow terminals keep the list above the preview.
     #[serde(default)]
@@ -1178,8 +1276,8 @@ pub struct SessionConfig {
 
     /// Width in columns below which the TUI switches to `narrow_layout`: the
     /// list above the preview instead of beside it. The preview also compares
-    /// its own pane width against this value to pick its compact title over its
-    /// info header, so a narrow preview can be compact while the layout is still
+    /// its own pane width against this value to drop its info header, so a
+    /// narrow preview can be compact while the layout is still
     /// side by side. Narrower than this is also where a collapsed sidebar stops
     /// being available to `one_pane`. Values below 50
     /// are raised to 50, the narrowest side-by-side split that keeps the
@@ -1192,12 +1290,13 @@ pub struct SessionConfig {
     #[setting(
         label = "Narrow layout below this width",
         widget = "number",
+        unit = "columns",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window width in columns. Narrower terminal app windows stack the list over the preview. Values under 50 are raised to 50."
+        summary = "Narrower terminal app windows stack the list over the preview. Values under 50 are raised to 50."
     )]
     pub narrow_breakpoint: u16,
 
@@ -1206,6 +1305,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Paired terminal share of the split (%)",
         widget = "number",
+        unit = "percent",
         min = 1,
         max = 99,
         validate = "range:1:99",
@@ -1220,12 +1320,14 @@ pub struct SessionConfig {
     #[setting(
         label = "Split only when at least this wide",
         widget = "number",
+        unit = "columns",
+        zero = "off",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window width in columns. A narrower terminal app window shows the preview without the paired terminal. 0 never hides it for width."
+        summary = "A narrower terminal app window shows the preview without the paired terminal."
     )]
     pub split_terminal_min_width: u16,
 
@@ -1234,12 +1336,14 @@ pub struct SessionConfig {
     #[setting(
         label = "Split only when at least this tall",
         widget = "number",
+        unit = "rows",
+        zero = "off",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
         tui_only,
         global_only,
-        summary = "Window height in rows. A shorter terminal app window shows the preview without the paired terminal. 0 never hides it for height."
+        summary = "A shorter terminal app window shows the preview without the paired terminal."
     )]
     pub split_terminal_min_height: u16,
 
@@ -1281,21 +1385,21 @@ pub struct SessionConfig {
     )]
     pub agent_command_override: HashMap<String, String>,
 
-    /// Install status-detection hooks into the agent's config file (e.g.
-    /// ~/.claude/settings.json). When disabled, AoE will not modify the
-    /// agent's settings file; status detection falls back to tmux pane
-    /// content parsing, which is less reliable.
+    /// Install agent hooks that report status into the agent's config file
+    /// (e.g. ~/.claude/settings.json). When disabled, status detection falls
+    /// back to tmux pane content parsing, which is less reliable; identity
+    /// hooks that native resume needs stay installed.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Status hooks",
+        label = "Agent hooks",
         widget = "toggle",
         category = "Agents",
-        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal."
+        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal; identity hooks for native resume stay installed."
     )]
-    pub agent_status_hooks: bool,
+    pub agent_hooks: bool,
 
     /// For agents whose hooks are scoped to a user-selected named agent (e.g.
-    /// Kiro's `--agent NAME`), install AoE's status hooks into that agent's own
+    /// Kiro's `--agent NAME`), install AoE's agent hooks into that agent's own
     /// config file so status detection keeps working, on both host and sandbox
     /// sessions. Such CLIs have no global hooks, so without this AoE's standalone
     /// hooks agent is never loaded for a user-selected agent and status goes
@@ -1303,10 +1407,10 @@ pub struct SessionConfig {
     /// leaves the user's agent file untouched.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Status hooks for --agent NAME",
+        label = "Agent hooks for named agents",
         widget = "toggle",
         category = "Agents",
-        summary = "For Agents like Kiro started with a named agent (--agent NAME), add AoE's status hooks to its file so status keeps working."
+        summary = "For Agents like Kiro started with a named agent, add AoE's Agent hooks to its file so status keeps working."
     )]
     pub merge_hooks_into_selected_agent: bool,
 
@@ -1348,7 +1452,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Smart rename for Scratch Sessions",
         widget = "select",
-        options = "inherit:Use Smart Session Rename,on:On,off:Off",
+        options = "inherit:Same as Smart rename,on:On,off:Off",
         category = "Agents",
         summary = "Matches Smart rename unless you change it here."
     )]
@@ -1582,6 +1686,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Snooze for",
         widget = "number",
+        unit = "minutes",
         min = 1,
         max = 43200,
         validate = "range:1:43200",
@@ -1599,6 +1704,9 @@ pub struct SessionConfig {
     #[setting(
         label = "Conversation lookup threads",
         widget = "number",
+        unit = "sessions",
+        zero = "default",
+        on_default = 50,
         restart,
         min = 0,
         global_only,
@@ -1650,6 +1758,8 @@ pub struct SessionConfig {
     #[setting(
         label = "Purge after",
         widget = "number",
+        unit = "minutes",
+        zero = "forever",
         min = 0,
         max = 5256000,
         validate = "range:0:5256000",
@@ -1671,12 +1781,32 @@ pub struct SessionConfig {
     #[setting(
         label = "Stop Idle Terminal view Sessions after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
+        on_default = 3600,
         min = 0,
         category = "Interaction",
-        advanced,
-        summary = "Ends a Session that has been Idle this long. A Session with a terminal attached is never stopped. Needs the Daemon running."
+        web_tab = "idle-and-sleep",
+        summary = "A Session with a terminal attached is never stopped. Needs the Daemon running."
     )]
     pub auto_stop_idle_secs: u32,
+
+    /// What happens to a session nobody uses. After 3 unused days, `mark` (default) says so on its
+    /// row and offers to archive all of them at once; `mark_and_archive` also archives each one
+    /// after 7; `off` does neither. Pinned, hidden and unread sessions are left alone, and so are
+    /// those open somewhere, still working or waiting on you. Archiving deletes nothing. The same
+    /// for every profile, because one list shows them all.
+    #[serde(default)]
+    #[setting(
+        label = "Unused Sessions",
+        widget = "select",
+        options = "mark:Mark:After 3 unused days the list says so and can archive them all,mark_and_archive:Mark and archive:Also archives each one after 7 unused days,off:Off:Neither marked nor archived",
+        category = "Interaction",
+        global_only,
+        web_tab = "idle-and-sleep",
+        summary = "Leaves alone what is pinned, hidden, unread, open, working or waiting on you. Unarchive brings a Session back. Needs the Daemon running."
+    )]
+    pub unused_sessions: UnusedSessions,
 
     /// Hold an OS assertion preventing user-idle system sleep while any
     /// session is active. Released once every session has been idle past
@@ -1692,7 +1822,9 @@ pub struct SessionConfig {
         label = "Keep the computer awake",
         widget = "toggle",
         global_only,
-        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running; macOS and Linux only."
+        web_tab = "idle-and-sleep",
+        platforms = "macos,linux",
+        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running."
     )]
     pub prevent_sleep_when_active: bool,
 
@@ -1703,11 +1835,14 @@ pub struct SessionConfig {
     #[setting(
         label = "Let the computer sleep after",
         widget = "number",
+        unit = "minutes",
         min = 0,
         max = 240,
         validate = "range:0:240",
         global_only,
         advanced,
+        web_tab = "idle-and-sleep",
+        platforms = "macos,linux",
         summary = "How long after the last Session goes Idle."
     )]
     pub prevent_sleep_idle_grace_minutes: u32,
@@ -1717,7 +1852,7 @@ pub struct SessionConfig {
     /// (sb on sandboxed rows).
     #[serde(default)]
     #[setting(
-        label = "Label after the title",
+        label = "Label next to the title",
         widget = "select",
         options = "none:None,auto:Auto,profile:Profile,sandbox:Sandbox,branch:Branch",
         summary = "A short tag next to each Session title in the sidebar. Branch shows the worktree's branch; Profile and Sandbox show a short code."
@@ -1794,61 +1929,6 @@ pub struct SessionConfig {
         summary = "Prefix for live-send commands. Press it twice to send it to the Agent."
     )]
     pub live_send_leader: String,
-
-    /// How the TUI activates an existing terminal-mode session when you press
-    /// Enter or double-click its row. `Tmux` (default) opens the tmux attach
-    /// view. `LiveSend` enters live-send mode, so the home list stays visible
-    /// and keystrokes go to the agent. Terminal/Tool views and acp sessions
-    /// ignore this setting.
-    #[serde(default)]
-    #[setting(
-        label = "Open a Session with",
-        widget = "select",
-        options = "tmux:Tmux,live_send:Live mode",
-        category = "Interaction",
-        tui_only,
-        summary = "What Enter or a double-click does on a Terminal view Session."
-    )]
-    pub default_attach_mode: AttachMode,
-
-    /// How the TUI opens a terminal-mode session after it is created.
-    #[serde(default)]
-    #[setting(
-        label = "Open a new Session with",
-        widget = "select",
-        options = "match_default:Match default attach,tmux:Tmux,live_send:Live mode",
-        category = "Interaction",
-        tui_only
-    )]
-    pub new_session_mode: NewSessionMode,
-
-    /// Automatically start live-send when switching into Terminal or Tool
-    /// view, instead of requiring a separate Enter/Tab/click.
-    #[serde(default)]
-    #[setting(
-        label = "Live-send when switching view",
-        widget = "toggle",
-        category = "Interaction",
-        tui_only,
-        summary = "Start live-send as soon as you switch to Terminal view."
-    )]
-    pub live_send_on_view_switch: bool,
-
-    /// What a single mouse click on a session row does in the Agent view. Live
-    /// mode (default) enters live-send for the clicked row, the historical
-    /// behavior. Select only just moves the cursor so you can read the preview
-    /// without entering live-send. Double-click still activates via Default
-    /// Attach Mode regardless of this setting.
-    #[serde(default)]
-    #[setting(
-        label = "Clicking a row",
-        widget = "select",
-        options = "live_send:Live mode,select_only:Select only",
-        category = "Interaction",
-        tui_only,
-        summary = "Live mode types into the Session. Select opens the preview without typing into it."
-    )]
-    pub click_action: ClickAction,
 
     /// Warn before quitting aoe when you press `q` on the home screen (the
     /// dialog can also turn this off). Ctrl+C quits without asking, except
@@ -1942,6 +2022,7 @@ pub struct SessionConfig {
         label = "Name the worktree folder after the Session title",
         widget = "toggle",
         category = "Worktree",
+        web_tab = "worktrees",
         summary = "Renaming a Session renames its worktree folder too. Stop the Session first."
     )]
     pub tie_workdir_to_name: bool,
@@ -2125,34 +2206,6 @@ pub fn resolve_spawn_model_effort(
     (model, effort)
 }
 
-/// What a single mouse click on a session row does in the Agent view.
-/// See `SessionConfig::click_action`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClickAction {
-    /// Single-click enters live-send mode for the clicked session
-    /// (the historical behavior on `main` before this setting landed).
-    #[default]
-    LiveSend,
-    /// Single-click only moves the cursor to the clicked row, so the
-    /// user can browse session previews without entering live-send.
-    /// Double-click still activates the session via the configured
-    /// `default_attach_mode`.
-    SelectOnly,
-}
-
-/// How the TUI opens a terminal-mode session after creation. `MatchDefault`
-/// preserves the historical behavior by using
-/// `SessionConfig::default_attach_mode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NewSessionMode {
-    #[default]
-    MatchDefault,
-    Tmux,
-    LiveSend,
-}
-
 /// See `AcpConfig::structured_view`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2215,22 +2268,6 @@ impl NoticePolicy {
     }
 }
 
-/// How the TUI activates an existing terminal-mode session. See
-/// `SessionConfig::default_attach_mode`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttachMode {
-    /// Attach to the session's tmux pane (the historical behavior; the
-    /// user lands inside tmux with the agent running).
-    #[default]
-    Tmux,
-    /// Enter live-send mode against the session's pane: the agent runs
-    /// in the background, the TUI stays on the home view, and
-    /// keystrokes pipe straight to the agent. Users who never want to
-    /// see a raw tmux session pick this.
-    LiveSend,
-}
-
 /// Side of the session list in the TUI's horizontal layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2260,23 +2297,34 @@ pub enum NarrowLayout {
 /// What to render in the per-row tag slot next to the session title.
 ///
 /// Defaults to `Branch` to preserve worktree branch visibility. Users can pick
-/// `None` to hide the suffix, `Auto` for profile tags in all-profiles view,
+/// `None` to hide the tag, `Auto` for profile tags in all-profiles view,
 /// `Profile`, or `Sandbox`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowTagMode {
-    /// Never render suffix metadata next to the session title.
+    /// Never render a tag next to the session title.
     None,
-    /// Show the profile short code in all-profiles view, nothing in
+    /// Show the profile tag in all-profiles view, nothing in
     /// filtered views.
     Auto,
-    /// Always render the profile short code (`fb` for `forit-backup`).
+    /// Always render the profile tag: one letter when every profile starts with a
+    /// different one, otherwise a short code (`fb` for `forit-backup`).
     Profile,
     /// Render `sb` on sandboxed sessions, nothing on host sessions.
     Sandbox,
     /// Render the worktree or workspace branch name, compacted into the row tag.
     #[default]
     Branch,
+}
+
+/// What the Daemon does with a session nobody uses (`session::unused`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnusedSessions {
+    #[default]
+    Mark,
+    MarkAndArchive,
+    Off,
 }
 
 impl Default for SessionConfig {
@@ -2288,6 +2336,7 @@ impl Default for SessionConfig {
             pre_trust_agent_folders: false,
             plugin_staging_sandbox: false,
             show_diagnostics_pane: false,
+            show_terminal_row: false,
             sidebar_position: SidebarPosition::default(),
             narrow_layout: NarrowLayout::default(),
             narrow_breakpoint: default_narrow_breakpoint(),
@@ -2297,7 +2346,7 @@ impl Default for SessionConfig {
             inherit_host_environment: false,
             agent_extra_args: HashMap::new(),
             agent_command_override: HashMap::new(),
-            agent_status_hooks: true,
+            agent_hooks: true,
             merge_hooks_into_selected_agent: true,
             conversation_summary: false,
             smart_rename: true,
@@ -2322,6 +2371,7 @@ impl Default for SessionConfig {
             confirm_delete: true,
             trash_retention_minutes: default_trash_retention_minutes(),
             auto_stop_idle_secs: default_auto_stop_idle_secs(),
+            unused_sessions: UnusedSessions::default(),
             prevent_sleep_when_active: false,
             prevent_sleep_idle_grace_minutes: default_prevent_sleep_idle_grace_minutes(),
             row_tag: RowTagMode::default(),
@@ -2330,10 +2380,6 @@ impl Default for SessionConfig {
             hide_snoozed_with_stopped: false,
             live_send_exit_chord: default_live_send_exit_chord(),
             live_send_leader: default_live_send_leader(),
-            default_attach_mode: AttachMode::default(),
-            new_session_mode: NewSessionMode::default(),
-            live_send_on_view_switch: false,
-            click_action: ClickAction::default(),
             confirm_before_quit: true,
             unread_indicator: true,
             show_tips: true,
@@ -2345,7 +2391,7 @@ impl Default for SessionConfig {
 }
 
 fn default_narrow_breakpoint() -> u16 {
-    crate::tui::responsive::STACKED_BREAKPOINT
+    80
 }
 
 fn default_split_terminal_height_percent() -> u16 {
@@ -2482,12 +2528,19 @@ impl SessionConfig {
         &self,
         agent: &str,
     ) -> Option<&'static crate::acp::agent_profiles::AgentProfile> {
-        if crate::acp::agent_profiles::is_builtin(agent) {
+        if !self.runs_own_acp_cmd(agent) {
             return None;
         }
-        let cmd = self.agent_acp_cmd.get(agent)?;
-        crate::acp::AgentSpec::from_acp_cmd(agent, cmd).ok()?;
         crate::acp::agent_profiles::alias_profile(self.agent_clear_alias.get(agent)?)
+    }
+
+    /// `agent` is a custom agent launched through its own valid `agent_acp_cmd`.
+    pub fn runs_own_acp_cmd(&self, agent: &str) -> bool {
+        !crate::acp::agent_profiles::is_builtin(agent)
+            && self
+                .agent_acp_cmd
+                .get(agent)
+                .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(agent, cmd).is_ok())
     }
 
     /// Log warnings for misconfigured custom agent entries.
@@ -2615,6 +2668,7 @@ pub struct DiffConfig {
     #[setting(
         label = "Lines around each change",
         widget = "number",
+        unit = "lines",
         min = 0,
         summary = "The Web dashboard always shows 3."
     )]
@@ -2659,7 +2713,7 @@ pub struct WebConfig {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Off stops notifications in every browser and hides the Turn on button. Applies to every Profile."
+        summary = "Off stops notifications in every browser and hides the Turn on button."
     )]
     pub notifications_enabled: bool,
 
@@ -2711,6 +2765,57 @@ pub struct WebConfig {
     )]
     pub notify_on_wake_fire: bool,
 
+    /// How long an approval or question waits for an answer in AoE before a push is
+    /// sent. 0 notifies immediately.
+    #[serde(default = "default_attention_wait_secs")]
+    #[setting(
+        label = "Wait before notifying",
+        widget = "number",
+        unit = "seconds",
+        min = 0,
+        max = 600,
+        validate = "range:0:600",
+        restart,
+        global_only,
+        summary = "Give yourself this many seconds to answer an approval or question before a notification is sent. 0 notifies at once."
+    )]
+    pub notify_wait_for_response_secs: u64,
+
+    /// Show the command or path being approved, and the question and answer text, with an
+    /// approval or question notification.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show request details in notifications",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show the command or path and the question text on the lock screen. Off uses generic text such as 'Wants to run a command'."
+    )]
+    pub notify_show_request_details: bool,
+
+    /// Offer Allow once, Deny and answer buttons on approval and question notifications.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Answer from the notification",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show Allow once, Deny and answer buttons on the notification. Off means tapping it opens the session."
+    )]
+    pub notify_inline_actions: bool,
+
+    /// Ids of plugins that may not send push notifications to the user's devices. Their messages
+    /// in AoE itself still show.
+    #[serde(default)]
+    #[setting(
+        label = "Notifications from plugins",
+        widget = "custom:plugin-notifications",
+        validate = "string_set",
+        global_only,
+        summary = "Turn a plugin off to silence it on your devices. Its messages in the dashboard still show."
+    )]
+    pub notify_muted_plugins: Vec<String>,
+
     /// Show the diff pane when a Session opens whose pane layout the user has
     /// not changed in this browser.
     #[serde(default)]
@@ -2749,6 +2854,19 @@ pub struct WebConfig {
     )]
     pub auto_open_plugin_panes: bool,
 
+    /// Show how many Sessions need attention on the dashboard's sidebar button
+    /// and on the sidebar's headers.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show counts in the sidebar",
+        widget = "toggle",
+        web_only,
+        web_tab = "layout",
+        global_only,
+        summary = "How many Sessions need you, on the sidebar button and headers. The Needs you chip and a folded Group's count stay."
+    )]
+    pub show_sidebar_counts: bool,
+
     /// When the phone key row shows in the live terminal: always, or only
     /// while the soft keyboard is open.
     #[serde(default)]
@@ -2762,6 +2880,35 @@ pub struct WebConfig {
         summary = "Only with keyboard hides the phone key row while the keyboard is closed; the typing bar stays."
     )]
     pub mobile_key_bar: MobileKeyBar,
+
+    /// What the dashboard's server switcher calls this Daemon, at every address it is opened at.
+    /// Empty shows the host name.
+    #[serde(default)]
+    #[setting(
+        label = "This server's name",
+        widget = "text",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:names this server in the dashboard's server switcher",
+        summary = "Shown in the switcher at the bottom of the session list. Empty shows the host name."
+    )]
+    pub server_name: String,
+
+    /// Other Daemons, as `Name=https://host`. The dashboard's server switcher opens each one's own
+    /// dashboard. An address holds no token, and nothing is sent there.
+    #[serde(default)]
+    #[setting(
+        label = "Other servers",
+        widget = "custom:servers",
+        validate = "server_list",
+        web_only,
+        web_tab = "security",
+        global_only,
+        web = "elevation:chooses where the dashboard's server switcher sends you to sign in",
+        summary = "Listed in the switcher at the bottom of the session list. Each one opens its own dashboard, with its own sign-in."
+    )]
+    pub servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2780,10 +2927,17 @@ impl Default for WebConfig {
             notify_on_idle: false,
             notify_on_error: true,
             notify_on_wake_fire: true,
+            notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_show_request_details: true,
+            notify_inline_actions: true,
+            notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,
             auto_open_plugin_panes: false,
+            show_sidebar_counts: true,
             mobile_key_bar: MobileKeyBar::default(),
+            server_name: String::new(),
+            servers: Vec::new(),
         }
     }
 }
@@ -2803,9 +2957,28 @@ pub struct McpConfig {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
+        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, reaching as far as its access level allows (its own tree by default)."
     )]
     pub enabled: bool,
+
+    /// How far the `aoe` tools of a Session AoE launches reach. `tree` is the Session,
+    /// the Sessions it started and, to send, read and wait, its siblings; `profile` is
+    /// every live Session in its profile; `full` has no limit and also skips the
+    /// passphrase login. A project and a Session can override it, `inherit` defers to the
+    /// next layer up, and a sandboxed Session never exceeds `tree`.
+    #[serde(default)]
+    #[setting(
+        label = "How far a Session's aoe tools reach",
+        widget = "select",
+        options = "inherit:Inherit (own tree if nothing above sets it),tree:Own tree,profile:Whole profile,full:Everything",
+        repo = "deny",
+        web = "elevation:widens what a Session's credential can do to other Sessions",
+        summary = "Own tree is the Session, the Sessions it started and its siblings. Whole profile reaches every live Session in its profile. Everything has no limit."
+    )]
+    pub access: McpAccess,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[setting(skip)]
+    pub toggles: crate::session::mcp::mcp_toggle::McpToggles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
@@ -2836,15 +3009,36 @@ impl Default for AuthConfig {
 
 /// Debug builds use 8081 so a `cargo run` daemon does not collide with an
 /// installed release `aoe` on 8080.
-pub(crate) const DEFAULT_SERVE_PORT: u16 = if cfg!(debug_assertions) { 8081 } else { 8080 };
+pub const DEFAULT_SERVE_PORT: u16 = if cfg!(debug_assertions) { 8081 } else { 8080 };
 
 const fn default_serve_port() -> u16 {
     DEFAULT_SERVE_PORT
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "serve", category = "Web")]
 pub struct ServeConfig {
+    /// Start the Web dashboard when a CLI or TUI client autostarts the Daemon.
+    #[serde(default)]
+    #[setting(
+        label = "Web dashboard on autostart",
+        widget = "toggle",
+        global_only,
+        web = "elevation:changes the Daemon's network exposure",
+        summary = "Start the dashboard with the saved Web settings on the next automatic start."
+    )]
+    pub enabled: bool,
+
+    /// The last exposure policy committed by the Daemon's managed settings update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[setting(skip)]
+    pub bootstrap: Option<ServeBootstrap>,
+
+    /// Replay the saved Tunnel even when MCP has not opted into TCP autostart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[setting(skip)]
+    pub tunnel_opt_in: bool,
+
     /// TCP port for a newly started `aoe serve` daemon. `--port` and the
     /// `AOE_SERVE_PORT` environment variable take precedence. A running daemon
     /// keeps its recorded port across `--restart`.
@@ -2869,7 +3063,7 @@ pub struct ServeConfig {
         widget = "select",
         options = "443:443,8443:8443,10000:10000",
         global_only,
-        summary = "Public port for a Tailscale Funnel, so two Daemons on one machine can each have one. In config.toml write it quoted, as funnel_port = \"8443\"."
+        summary = "Public port for a Tailscale Funnel, so two Daemons on one machine can each have one."
     )]
     pub funnel_port: FunnelPort,
 
@@ -2881,7 +3075,7 @@ pub struct ServeConfig {
         widget = "toggle",
         global_only,
         web = "elevation:exposes the Daemon to the public internet",
-        summary = "Open a public tunnel the next time AoE autostarts the Daemon. Needs AOE_SERVE_PASSPHRASE. `aoe serve --restart` keeps the running exposure."
+        summary = "Open a public tunnel on autostart. Without MCP, a manually configured tunnel must first be enabled from the command line. Requires a Daemon passphrase."
     )]
     pub remote: bool,
 
@@ -2924,6 +3118,9 @@ pub struct ServeConfig {
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
+            bootstrap: None,
+            tunnel_opt_in: false,
             port: DEFAULT_SERVE_PORT,
             funnel_port: FunnelPort::default(),
             remote: false,
@@ -2932,6 +3129,20 @@ impl Default for ServeConfig {
             no_tailscale: false,
         }
     }
+}
+
+/// Companion policy needed to autostart the last configured Web exposure safely.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServeBootstrap {
+    pub host: String,
+    pub auth: crate::daemon::serve_launch::AuthMode,
+    pub require_passphrase: bool,
+    pub behind_proxy: bool,
+    pub tailnet: bool,
+    pub read_only: bool,
+    pub cityhall: bool,
+    pub allowed_host: Vec<String>,
+    pub allowed_origin: Vec<String>,
 }
 
 /// The ports Tailscale Funnel can listen on.
@@ -2992,12 +3203,12 @@ impl FunnelPort {
 
 impl ServeConfig {
     /// Read only `[serve]`, so an error in another section cannot block `aoe serve`.
-    pub(crate) fn load() -> Result<Self> {
+    pub fn load() -> Result<Self> {
         Self::from_table(&Self::load_table())
     }
 
     /// Loads the configured port or calls the fallback when the key is absent.
-    pub(crate) fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
+    pub fn load_port(fallback: impl FnOnce() -> u16) -> Result<u16> {
         let table = Self::load_table();
         let config = Self::from_table(&table)?;
         let configured = table
@@ -3009,7 +3220,7 @@ impl ServeConfig {
 
     /// Like [`ServeConfig::load`], but propagates read and parse errors, for callers that act on
     /// the result destructively. An absent config.toml still yields the defaults.
-    pub(crate) fn load_strict() -> Result<Self> {
+    pub fn load_strict() -> Result<Self> {
         Self::from_table(&Config::load_raw_table()?)
     }
 
@@ -3060,39 +3271,54 @@ pub enum ColorMode {
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "theme", category = "Theme")]
 pub struct ThemeConfig {
-    /// Color theme for the TUI. A global preference: one theme paints every
-    /// surface regardless of the active session profile, so it is not
-    /// profile-overridable.
+    /// Color theme for the TUI, and for the dashboard unless it has its own.
+    /// A global preference: it ignores the active session profile, so it is
+    /// not profile-overridable.
     #[serde(default)]
     #[setting(
         label = "Theme",
         widget = "custom:theme-name",
         global_only,
-        summary = "Used by the Web dashboard and the terminal app. Applies to every Profile."
+        summary = "Used by the terminal app, and by the Web dashboard unless it has its own."
     )]
     pub name: String,
+    /// The dashboard's own theme. Empty follows Theme.
+    #[serde(default)]
+    #[setting(
+        label = "Use a different theme on the web",
+        widget = "custom:web-theme",
+        web_only,
+        global_only,
+        summary = "The Web dashboard gets its own theme, in every browser. The terminal app keeps the one above."
+    )]
+    pub web_name: String,
     /// Truecolor (24-bit RGB) or palette (xterm-256). Use palette if your
     /// terminal mangles RGB escapes. Global, like the theme itself.
     #[serde(default)]
     #[setting(
         label = "Terminal colors",
         widget = "select",
-        options = "truecolor:truecolor,palette:palette",
+        options = "truecolor:Full color,palette:256 colors",
+        tui_only,
         global_only,
         summary = "Full color works in most terminals. Use 256 colors if yours can't show full color, which can happen in older terminals or over some remote connections."
     )]
     pub color_mode: ColorMode,
     /// Off by default (0). Set a positive value to opt in: a freshly-stopped
     /// Idle session keeps a fresh-idle tint and an animated breathe icon for
-    /// this many minutes before snapping back to the static look, and is
-    /// treated as actionable by the `w` keybind. The time-since-stop column
-    /// is the separate "Show Session age" setting.
+    /// this many minutes before snapping back to the static look. The
+    /// time-since-stop column is the separate "Show Session age" setting.
     #[serde(default = "default_idle_decay_minutes")]
     #[setting(
         label = "Highlight Sessions that just finished",
         widget = "number",
+        unit = "minutes",
+        zero = "off",
+        on_default = 5,
         min = 0,
-        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time, and w jumps to them."
+        tui_only,
+        web_tab = "layout",
+        summary = "In the terminal app, newly Idle Sessions keep a soft highlight and a breathing icon for the set time."
     )]
     pub idle_decay_minutes: u64,
 }
@@ -3101,6 +3327,7 @@ impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
+            web_name: String::new(),
             color_mode: ColorMode::default(),
             idle_decay_minutes: default_idle_decay_minutes(),
         }
@@ -3154,13 +3381,13 @@ impl UpdateCheckMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "updates", category = "Updates")]
 pub struct UpdatesConfig {
-    /// auto = install in background on detection (picked up next launch).
-    /// notify = show banner / CLI notice (default). off = skip every check.
+    /// Install in the background: install on detection (picked up next launch).
+    /// Tell me: show a banner / CLI notice (default). Don't check: skip every check.
     #[serde(default)]
     #[setting(
         label = "When a new version is out",
         widget = "select",
-        options = "auto:auto,notify:notify,off:off",
+        options = "auto:Install in the background,notify:Tell me,off:Don't check",
         summary = "Tell me shows a banner in the Web dashboard and the terminal app. Install in the background works only in the terminal app, for a binary from the install script. Don't check turns checks off."
     )]
     pub update_check_mode: UpdateCheckMode,
@@ -3177,13 +3404,17 @@ pub struct UpdatesConfig {
         label = "Update plugins automatically",
         widget = "toggle",
         global_only,
-        summary = "When the Daemon starts. Installs plugin updates that don't ask for anything new. Updates that need new permissions still wait for you. Applies to every Profile."
+        summary = "When the Daemon starts. Installs plugin updates that don't ask for anything new. Updates that need new permissions still wait for you."
     )]
     pub auto_update_plugins: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_attention_wait_secs() -> u64 {
+    10
 }
 
 /// Cross-agent sharing of AoE-managed skills. Off by default, and deliberately
@@ -3207,9 +3438,48 @@ pub struct SkillsConfig {
         widget = "toggle",
         web = "elevation:writes into the agent config directories in your home dir",
         global_only,
-        summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone. Applies to every Profile."
+        summary = "Copies AoE's skills into each Agent's skills folder (like ~/.claude/skills) when a Session starts. Copies you've edited are left alone."
     )]
     pub auto_propagate: bool,
+}
+
+/// Speech input. The connection to the Speech server holds its sign-in, so it is in `speech.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "speech", category = "Speech")]
+pub struct SpeechConfig {
+    /// Suggest a word the user fixed in two dictated messages for My words. Only with the user's own Speech server.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Suggest words I fix twice",
+        widget = "toggle",
+        web_only,
+        global_only,
+        summary = "Fix the same dictated word in two messages, and it waits under Suggested in My words."
+    )]
+    pub suggest_words: bool,
+}
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        Self {
+            suggest_words: true,
+        }
+    }
+}
+
+/// Realtime duplex voice sessions: the feature switch (off by default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "voice", category = "Voice")]
+pub struct VoiceConfig {
+    /// Enable the realtime voice sessions feature (calls are not available yet).
+    #[serde(default)]
+    #[setting(
+        label = "Enable voice sessions",
+        widget = "toggle",
+        global_only,
+        summary = "Realtime voice sessions. Calls are not available yet. Off by default."
+    )]
+    pub enabled: bool,
 }
 
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy
@@ -3283,7 +3553,7 @@ pub struct WorktreeConfig {
         label = "Remove the worktree with the Session",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
-        summary = "Removes the worktree AoE made when Trash purges a Session, and pre-checks it when you delete one. aoe rm needs --delete-worktree."
+        summary = "Removes the worktree AoE made when Trash purges a Session, and pre-checks it when you delete one."
     )]
     pub auto_cleanup: bool,
 
@@ -3316,10 +3586,12 @@ pub struct WorktreeConfig {
     /// session.
     #[serde(default)]
     #[setting(
-        label = "Workspace by Default",
+        label = "Always use a workspace folder",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
-        repo = "deny"
+        advanced,
+        repo = "deny",
+        summary = "New worktree Sessions get a workspace folder even with one repository, so you can add projects later without moving the Session."
     )]
     pub workspace_by_default: bool,
 
@@ -3405,6 +3677,31 @@ pub struct SandboxConfig {
     )]
     pub enabled_by_default: bool,
 
+    /// Refuse to create or start a session outside a sandbox. Read from the global config only
+    /// (see [`enforce_sandbox`]), so no profile, project or repository can turn it off.
+    #[serde(default)]
+    #[setting(
+        label = "Require a sandbox",
+        widget = "toggle",
+        web = "local_only:turning it off lets agents run on the host",
+        repo = "deny",
+        global_only,
+        summary = "Sessions only start in a sandbox. Without a Container runtime they don't start at all. Turning this on ends nothing by itself, but a Session running on the host may end the next time it stops, for example when it's idle or restarts, and can't start again."
+    )]
+    pub required: bool,
+
+    /// Container runtime for sandboxing.
+    #[serde(default)]
+    #[setting(
+        label = "Container runtime",
+        widget = "select",
+        options = "docker:Docker,podman:Podman,apple_container:Apple Container",
+        web = "elevation:sandbox config affects host isolation",
+        global_only,
+        summary = "The program that runs the containers."
+    )]
+    pub container_runtime: ContainerRuntimeName,
+
     /// Container image to use for sandboxes. Unset uses the aoe-sandbox image
     /// tagged with this AoE version.
     // Unset is never written back, so a save cannot pin today's tag.
@@ -3412,6 +3709,7 @@ pub struct SandboxConfig {
     #[setting(
         label = "Image",
         widget = "optional_text",
+        mono,
         web = "elevation:sandbox config affects host isolation",
         repo = "deny",
         summary = "The container image Sessions start from."
@@ -3462,16 +3760,17 @@ pub struct SandboxConfig {
     )]
     pub auto_cleanup: bool,
 
-    /// Let the web dashboard pull a newer sandbox image. Off, it shows the Container runtime's
-    /// pull command to run instead. Read globally by the Daemon, so it can't be set per profile.
+    /// Let the web dashboard and the TUI pull a newer sandbox image through the Daemon. Off, they
+    /// show the Container runtime's pull command to run instead. Read globally by the Daemon, so
+    /// it can't be set per profile.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Allow image pull from the Web dashboard",
+        label = "Allow image pull from the dashboard and TUI",
         widget = "toggle",
         web = "local_only:pulls images on the host as the daemon user",
         global_only,
         advanced,
-        summary = "Lets the Web dashboard download a newer image. Applies to every Profile. Off shows the command to run instead."
+        summary = "Lets the Web dashboard and the TUI download a newer image through the Daemon. Off shows the command to run instead."
     )]
     pub allow_image_pull: bool,
 
@@ -3531,12 +3830,23 @@ pub struct SandboxConfig {
     )]
     pub network: Option<String>,
 
+    /// Mount ~/.ssh into sandbox containers (for git SSH access).
+    #[serde(default)]
+    #[setting(
+        label = "Share your SSH keys",
+        widget = "toggle",
+        web = "elevation:sandbox config affects host isolation",
+        repo = "deny",
+        summary = "Shares your ~/.ssh folder read-only with the container, so the Agent can push and pull over SSH with those key files."
+    )]
+    pub mount_ssh: bool,
+
     /// Default terminal for sandboxed sessions (toggle with 'c' key).
     #[serde(default)]
     #[setting(
         label = "Terminal opens in",
         widget = "select",
-        options = "host:Host,container:Container",
+        options = "host:Your computer,container:Container",
         web = "elevation:sandbox config affects host isolation",
         summary = "Where the paired terminal starts: Your computer or Container."
     )]
@@ -3554,30 +3864,19 @@ pub struct SandboxConfig {
     )]
     pub volume_ignores: Vec<String>,
 
-    /// anonymous: default, works on Linux. named: use deterministic
+    /// Standard: default, works on Linux. Named volumes: use deterministic
     /// Docker/Podman named volumes, required on macOS/VirtioFS to reliably
     /// shadow bind-mount subdirectories.
     #[serde(default)]
     #[setting(
         label = "How to leave them out",
         widget = "select",
-        options = "anonymous:anonymous,named:named",
+        options = "anonymous:Standard,named:Named volumes",
         web = "elevation:sandbox config affects host isolation",
         advanced,
         summary = "Standard works on Linux. On a Mac, if left-out folders still show up in the container, switch to Named volumes."
     )]
     pub volume_ignores_strategy: VolumeIgnoresStrategy,
-
-    /// Mount ~/.ssh into sandbox containers (for git SSH access).
-    #[serde(default)]
-    #[setting(
-        label = "Share your SSH keys",
-        widget = "toggle",
-        web = "elevation:sandbox config affects host isolation",
-        repo = "deny",
-        summary = "Shares your ~/.ssh folder read-only with the container, so the Agent can push and pull over SSH with those key files."
-    )]
-    pub mount_ssh: bool,
 
     /// Append the :z SELinux relabel flag to sandbox bind mounts (needed on
     /// Fedora/RHEL; relabels host paths). Off by default; only emitted for
@@ -3708,21 +4007,11 @@ pub struct SandboxConfig {
         options = "host_seed:Seed from host login,separate_login:Separate sandbox login",
         web = "elevation:sandbox credential handling affects host login isolation",
         repo = "deny",
-        global_only
+        global_only,
+        advanced,
+        summary = "How a sandboxed Agent signs in: with a copy of your login, or with its own."
     )]
     pub shared_credential: SharedCredentialMode,
-
-    /// Container runtime for sandboxing.
-    #[serde(default)]
-    #[setting(
-        label = "Container runtime",
-        widget = "select",
-        options = "docker:Docker,podman:Podman,apple_container:Apple Container",
-        web = "elevation:sandbox config affects host isolation",
-        global_only,
-        summary = "Docker, Podman or Apple Container. Applies to every Profile."
-    )]
-    pub container_runtime: ContainerRuntimeName,
 }
 
 /// Container runtime options for sandboxing
@@ -3763,6 +4052,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled_by_default: false,
+            required: false,
             default_image: None,
             extra_volumes: Vec::new(),
             environment: default_sandbox_environment(),
@@ -3789,7 +4079,32 @@ impl Default for SandboxConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("sandbox.required is on in the global config, so a session cannot run outside a sandbox")]
+pub struct SandboxRequired;
+
+/// Refuse a launch that `sandbox.required` prohibits. Only that key is read, so a mistake
+/// elsewhere in the global config does not refuse host launches; a `config.toml` that does not
+/// parse, or whose `required` is not a boolean, does, since it may hold the requirement.
+pub fn enforce_sandbox(sandboxed: bool) -> Result<()> {
+    anyhow::ensure!(
+        sandboxed || !Config::load_sandbox_required()?,
+        SandboxRequired
+    );
+    Ok(())
+}
+
+/// Whether `sandbox.required` is on. A config [`enforce_sandbox`] cannot read counts as on.
+pub fn sandbox_required() -> bool {
+    enforce_sandbox(false).is_err()
+}
+
 impl SandboxConfig {
+    /// Whether a new session that names no choice is sandboxed.
+    pub fn on_by_default(&self) -> bool {
+        self.required || self.enabled_by_default
+    }
+
     /// The image new sandboxes use when nothing more specific is requested.
     pub fn effective_image(&self) -> String {
         self.resolve_image(None)
@@ -3861,8 +4176,8 @@ pub struct TmuxConfig {
     #[setting(
         label = "AoE's status bar",
         widget = "select",
-        options = "auto:Auto,enabled:Enabled,disabled:Disabled",
-        summary = "The themed bar at the bottom of each Session. Auto shows AoE's bar unless you have your own tmux config."
+        options = "auto:Auto:On unless you have a tmux config,enabled:On:Always on,disabled:Off:Always off",
+        summary = "The themed bar at the bottom of each Session. Auto shows AoE's bar unless you have a tmux config of your own."
     )]
     pub status_bar: TmuxSettingMode,
 
@@ -3872,22 +4187,27 @@ pub struct TmuxConfig {
     #[setting(
         label = "Mouse",
         widget = "select",
-        options = "auto:Auto,enabled:Enabled,disabled:Disabled",
+        options = "auto:Auto:On unless your tmux config sets it,enabled:On:Always on,disabled:Off:Always off",
         summary = "Scroll and select with the mouse inside a Session. Auto turns it on unless your tmux config sets the mouse."
     )]
     pub mouse: TmuxSettingMode,
 
     /// Forward OSC 52 clipboard from agents to your terminal. Controls
     /// `set-clipboard on` and `allow-passthrough on` so OSC 52 from the wrapped
-    /// agent reaches the terminal, and (unless Disabled) live-send's own copy
+    /// agent reaches the terminal, and (unless Off) live-send's own copy
     /// forwarding to the host clipboard. Auto steps aside only when your own
-    /// tmux config sets one of those two options.
+    /// tmux config sets one of those two options. The Web dashboard's browser
+    /// clipboard forwarding does not check your tmux config: it forwards in
+    /// every mode but Off, and reads the mode once when the browser connects,
+    /// so Off reaches an open Web terminal after the browser reconnects.
+    /// It reads the global config, not a Profile's: a Profile can save this
+    /// setting, but its Off does not stop Web terminal forwarding.
     #[serde(default)]
     #[setting(
         label = "Let Agents copy to your clipboard",
         widget = "select",
-        options = "auto:Auto,enabled:Enabled,disabled:Disabled",
-        summary = "What an Agent copies reaches your clipboard, even over SSH. Auto turns it on unless your tmux config handles copying. Off also stops copying from the Web dashboard's terminal."
+        options = "auto:Auto:On unless your tmux config handles copying,enabled:On:Always on,disabled:Off:Stop AoE from copying",
+        summary = "What an Agent copies reaches your clipboard, even over SSH. Auto turns it on unless your tmux config handles copying. The Web dashboard's terminal ignores your tmux setup here and copies to the browser unless this is Off. Off takes effect there after the browser reconnects. It follows the global setting, not a Profile's."
     )]
     pub clipboard: TmuxSettingMode,
 
@@ -3907,19 +4227,14 @@ pub struct TmuxConfig {
     pub socket_name: Option<String>,
 
     /// Render agent previews and the web dashboard's agent terminal from a
-    /// persistent VT channel (`tmux pipe-pane` into an in-process terminal
-    /// grid) instead of polling `capture-pane`. On tmux 3.8 or newer
-    /// keystrokes ride the same socket; older tmux keeps the `send-keys` fork
-    /// per keystroke. The paired host and container shells and every fallback
-    /// keep tmux's rendered capture, with OSC 52 forwarding through a raw
-    /// observer; a split window is composited from captured panes.
+    /// persistent VT channel instead of polling `capture-pane`.
     #[serde(default = "default_true")]
     #[setting(
         label = "Live terminal stream",
         widget = "toggle",
         advanced,
         global_only,
-        summary = "Faster terminal updates, and faster typing on tmux 3.8+. Turn off if a terminal glitches; applies to the next one you open."
+        summary = "Streams terminal output instead of polling. Turn off to troubleshoot display glitches."
     )]
     pub vt_live: bool,
 }
@@ -3940,9 +4255,20 @@ pub struct SystemdSettings {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Does nothing if systemd isn't available."
+        summary = "Each Session gets its own systemd scope, which the options below apply to. Does nothing if systemd isn't available."
     )]
     pub enabled: bool,
+
+    /// Keep sessions running when the aoe daemon service stops.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Keep Sessions running when the Daemon restarts",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "When off, a Daemon running as a systemd service stops its Sessions' scopes with it. Needs systemd scopes."
+    )]
+    pub survive_daemon_restart: bool,
 
     /// Slice for the session scopes; must end in `.slice`. `{profile}` and `{session}` expand to the escaped profile name and session id.
     #[serde(default = "default_systemd_slice")]
@@ -3952,19 +4278,10 @@ pub struct SystemdSettings {
         restart,
         validate = "systemd_slice",
         global_only,
+        advanced,
         summary = "Must end in .slice. {profile} becomes the Profile name and {session} the Session's id."
     )]
     pub slice: String,
-
-    /// Keep sessions running when the aoe daemon service stops.
-    #[serde(default = "default_true")]
-    #[setting(
-        label = "Keep Sessions running when the Daemon restarts",
-        widget = "toggle",
-        restart,
-        global_only
-    )]
-    pub survive_daemon_restart: bool,
 
     /// Per-session memory cap (e.g. `4G`, `512M`). Empty means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3979,11 +4296,15 @@ pub struct SystemdSettings {
     )]
     pub memory_max: Option<String>,
 
-    /// Per-session task cap. 0 means unlimited.
+    /// Per-session task cap. 0 sets none, so systemd's default `TasksMax` applies.
     #[serde(default)]
     #[setting(
         label = "Limit processes per Session",
+        summary = "Each process and each of its threads counts as a task. With no limit set, systemd's default applies; turning the limit on fills in 4096.",
         widget = "number",
+        unit = "tasks",
+        zero = "default",
+        on_default = 4096,
         restart,
         min = 0,
         max = 4194304,
@@ -4410,7 +4731,12 @@ fn user_tmux_config_sets_any(options: &[&str]) -> bool {
     })
 }
 
-pub(crate) fn config_path() -> Result<PathBuf> {
+/// Whether the user's tmux config colors its windows, which aoe then leaves alone.
+pub(crate) fn user_sets_window_style() -> bool {
+    user_tmux_config_sets_any(&["window-style", "window-active-style"])
+}
+
+pub fn config_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("config.toml"))
 }
 
@@ -4434,17 +4760,17 @@ fn config_save_lock() -> &'static Mutex<()> {
 
 /// One read of a config file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileRead {
+pub struct FileRead {
     /// The file's canonical directory, so a retargeted directory link reads as a change.
     pub(crate) dir: Option<PathBuf>,
     /// On error, whether the path itself exists: a dangling link is not an absent file.
-    pub(crate) content: std::result::Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, bool)>,
+    pub content: std::result::Result<std::sync::Arc<[u8]>, (std::io::ErrorKind, bool)>,
 }
 
 /// How config resolution reads its files, so a caller can resolve from bytes it already holds.
 pub(crate) type ReadFile<'a> = &'a dyn Fn(&Path) -> FileRead;
 
-pub(crate) fn read_file(path: &Path) -> FileRead {
+pub fn read_file(path: &Path) -> FileRead {
     FileRead {
         dir: path.parent().and_then(|dir| fs::canonicalize(dir).ok()),
         ..read_file_bytes(path)
@@ -4453,7 +4779,7 @@ pub(crate) fn read_file(path: &Path) -> FileRead {
 
 /// [`read_file`] without the directory identity, for a file whose location is compared
 /// only through its bytes.
-pub(crate) fn read_file_bytes(path: &Path) -> FileRead {
+pub fn read_file_bytes(path: &Path) -> FileRead {
     FileRead {
         dir: None,
         content: fs::read(path)
@@ -4492,10 +4818,57 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        Self::load_via(&read_file)
+        static MEMO: stamp::StampMemo<PathBuf, Config, 2> = stamp::StampMemo::new();
+        let path = config_path()?;
+        let state = state_path()?;
+        let config =
+            MEMO.get_or_load(path.clone(), [&path, &state], || Self::load_via(&read_file))?;
+        Ok(Config::clone(&config))
+    }
+
+    fn load_sandbox_required() -> Result<bool> {
+        let table = Self::load_raw_table()?;
+        let Some(sandbox) = table.get("sandbox") else {
+            return Ok(false);
+        };
+        let Some(sandbox) = sandbox.as_table() else {
+            anyhow::bail!("[sandbox] in config.toml is not a table");
+        };
+        match sandbox.get("required") {
+            None => Ok(false),
+            Some(required) => required.as_bool().ok_or_else(|| {
+                anyhow::anyhow!("[sandbox] required in config.toml is not true or false")
+            }),
+        }
+    }
+
+    /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
+    pub fn load_mcp_toggles() -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+        let table = Self::load_raw_table()?;
+        let Some(mcp) = table.get("mcp") else {
+            return Ok(Default::default());
+        };
+        let Some(mcp) = mcp.as_table() else {
+            anyhow::bail!("[mcp] in config.toml is not a table");
+        };
+        match mcp.get("toggles") {
+            None => Ok(Default::default()),
+            Some(toggles) => toggles
+                .clone()
+                .try_into()
+                .map_err(|error: toml::de::Error| {
+                    let error = anyhow::Error::new(error);
+                    match config_path() {
+                        Ok(path) => error.context(crate::session::LoadSource(path)),
+                        Err(_) => error,
+                    }
+                }),
+        }
     }
 
     pub(crate) fn load_via(read: ReadFile) -> Result<Self> {
+        #[cfg(test)]
+        LOAD_PARSES.with(|n| n.set(n.get() + 1));
         let table = Self::load_raw_table_via(read)?;
         let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
             let error = anyhow::Error::new(error);
@@ -4553,6 +4926,15 @@ impl Config {
         }
     }
 
+    /// The theme the dashboard paints: its own, else the TUI's.
+    pub fn effective_web_theme_name(&self) -> String {
+        if self.theme.web_name.is_empty() {
+            self.effective_theme_name()
+        } else {
+            self.theme.web_name.clone()
+        }
+    }
+
     /// Whether the theme requests xterm-256 palette downsampling.
     pub fn theme_palette_mode(&self) -> bool {
         matches!(self.theme.color_mode, ColorMode::Palette)
@@ -4586,7 +4968,7 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let app_dir = get_app_dir()?;
     let _flock = super::storage::acquire_storage_flock(&app_dir, CONFIG_LOCK_FILENAME)?;
 
-    let mut config = Config::load()?;
+    let mut config = Config::load_via(&read_file)?;
     let web_was_disabled = config
         .plugins
         .get("aoe.web")
@@ -4612,8 +4994,124 @@ pub fn update_config<R>(f: impl FnOnce(&mut Config) -> R) -> Result<R> {
     Ok(result)
 }
 
-pub(crate) fn state_path() -> Result<PathBuf> {
+pub fn state_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("state.toml"))
+}
+
+/// File-state stamp of one configuration file, so a cached snapshot can be
+/// rejected when the file is created, removed or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ConfigStamp {
+    /// No directory entry, which a reader resolves as no file at all.
+    Absent,
+    /// An entry whose target cannot be read: a dangling symlink or an
+    /// unreadable path. The reader attempts it and fails, so it must not share
+    /// `Absent`'s key with a deleted file.
+    Unreadable,
+    /// Target metadata of the file the reader opens.
+    Readable {
+        dev: u64,
+        ino: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+        mode: u32,
+    },
+}
+
+pub(crate) fn config_stamp(path: &Path) -> ConfigStamp {
+    use std::os::unix::fs::MetadataExt;
+    // Entry presence is stamped separately from target metadata: `chmod 000`
+    // makes a fresh read fail while mtime can stay untouched, so mode and ctime
+    // are part of it, and a dangling symlink has no target metadata to stamp.
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ConfigStamp::Absent;
+        }
+        // A denied directory hides whether the reader's file exists at all, so
+        // it must not share `Absent`'s key with a deleted file.
+        Err(_) => return ConfigStamp::Unreadable,
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => ConfigStamp::Readable {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mode: meta.mode(),
+        },
+        Err(_) => ConfigStamp::Unreadable,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RevisionStamp {
+    File(ConfigStamp),
+    StateLoadable(bool),
+}
+
+static CONFIG_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONFIG_REVISION_STAMPS: Mutex<Option<Vec<(PathBuf, RevisionStamp)>>> = Mutex::new(None);
+static STATE_LOAD_STAMP: Mutex<Option<(ConfigStamp, bool)>> = Mutex::new(None);
+
+/// Changes whenever the effective configuration changes: the global config or any profile's
+/// override. Clients re-read values derived from the effective configuration, such as pane
+/// transcript ownership, when this moves. `state.toml` moves it only when the file becomes
+/// loadable or unloadable, since a malformed state file fails the whole config load.
+pub fn config_revision() -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut seen = CONFIG_REVISION_STAMPS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(stamps) = config_revision_stamps() else {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    };
+    if seen.as_ref() == Some(&stamps) {
+        return CONFIG_REVISION.load(Ordering::SeqCst);
+    }
+    *seen = Some(stamps);
+    CONFIG_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn config_revision_stamps() -> Option<Vec<(PathBuf, RevisionStamp)>> {
+    let app_dir = super::get_app_dir_path().ok()?;
+    let profiles = app_dir.join("profiles");
+    let mut paths = vec![app_dir.join("config.toml")];
+    if let Ok(names) = super::list_profile_names_in(&profiles) {
+        paths.extend(
+            names
+                .into_iter()
+                .map(|name| profiles.join(name).join("config.toml")),
+        );
+    }
+    let mut stamps: Vec<(PathBuf, RevisionStamp)> = paths
+        .into_iter()
+        .map(|path| {
+            let stamp = config_stamp(&path);
+            (path, RevisionStamp::File(stamp))
+        })
+        .collect();
+    let state = state_path().ok()?;
+    let state_stamp = config_stamp(&state);
+    let loadable = {
+        let mut cached = STATE_LOAD_STAMP
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match *cached {
+            Some((cached_stamp, loadable)) if cached_stamp == state_stamp => loadable,
+            _ => {
+                let loadable = AppStateConfig::load().is_ok();
+                *cached = Some((state_stamp, loadable));
+                loadable
+            }
+        }
+    };
+    stamps.push((state, RevisionStamp::StateLoadable(loadable)));
+    Some(stamps)
 }
 
 impl AppStateConfig {
@@ -5389,36 +5887,6 @@ mod tests {
     }
 
     #[test]
-    fn test_new_session_mode_in_settings_schema() {
-        // The single-source schema must expose the select so the TUI and
-        // web settings both render it (docs/development/adding-settings.md).
-        // The option values are hand-written in the `#[setting(...)]`
-        // attribute, so each one is round-tripped through `NewSessionMode`:
-        // a typo would offer a choice that the config layer rejects on save.
-        let schema = crate::session::config::settings_schema::schema();
-        let field = schema
-            .iter()
-            .find(|f| f.section == "session" && f.field == "new_session_mode")
-            .expect("new_session_mode field in session schema section");
-        let settings_schema::WidgetKind::Select { options } = &field.widget else {
-            panic!("new_session_mode must render as a select");
-        };
-        let values: Vec<&str> = options.iter().map(|o| o.value.as_str()).collect();
-        assert_eq!(values, ["match_default", "tmux", "live_send"]);
-        for value in values {
-            let parsed: NewSessionMode = serde_json::from_str(&format!("\"{value}\""))
-                .unwrap_or_else(|e| {
-                    panic!("select option {value:?} must deserialize into NewSessionMode: {e}")
-                });
-            assert_eq!(
-                serde_json::to_string(&parsed).unwrap(),
-                format!("\"{value}\""),
-                "select option {value:?} must round-trip"
-            );
-        }
-    }
-
-    #[test]
     fn shared_credential_is_an_elevated_repo_denied_select() {
         let field = settings_schema::descriptor("sandbox", "shared_credential")
             .expect("sandbox.shared_credential descriptor");
@@ -5750,6 +6218,13 @@ mod tests {
         assert!(session.host_tab_title, "host_tab_title (#3444)");
     }
 
+    #[test]
+    fn narrow_breakpoint_defaults_to_80_when_omitted() {
+        let session: SessionConfig = toml::from_str("").unwrap();
+        assert_eq!(session.narrow_breakpoint, 80);
+        assert_eq!(SessionConfig::default().narrow_breakpoint, 80);
+    }
+
     /// A non-empty `agent_command_override` wins, an empty one falls through to
     /// `custom_agents`, and a tool neither names resolves to nothing.
     #[test]
@@ -5884,14 +6359,60 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn config_load_memoizes_each_file_and_never_caches_errors() {
+        use crate::session::test_support::{isolate_app_dir, write_aged};
+        type Read = fn(&Config) -> String;
+        let files: [(fn() -> Result<PathBuf>, &str, Read); 2] = [
+            (config_path, "default_profile", |c| {
+                c.default_profile.clone()
+            }),
+            (state_path, "last_seen_version", |c| {
+                c.app_state.last_seen_version.clone().unwrap_or_default()
+            }),
+        ];
+        let parses = || LOAD_PARSES.with(|n| n.get());
+        for (path, key, read) in files {
+            let _home = isolate_app_dir();
+            write_aged(&config_path().unwrap(), "default_profile = \"base\"\n", 60);
+            write_aged(&state_path().unwrap(), "last_seen_version = \"base\"\n", 60);
+            let target = path().unwrap();
+            let value = |value: &str| format!("{key} = \"{value}\"\n");
+            let loaded = || read(&Config::load().unwrap());
+
+            write_aged(&target, &value("one"), 61);
+            let before = parses();
+            assert_eq!([loaded(), loaded()], ["one", "one"], "{key}");
+            assert_eq!(parses() - before, 1, "{key}: unchanged files parse once");
+
+            std::fs::write(&target, value("two")).unwrap();
+            assert_eq!(loaded(), "two", "{key}: in-place edit right after a read");
+
+            write_aged(&target, &format!("{key} = [broken\n"), 62);
+            assert!(Config::load().is_err() && Config::load().is_err(), "{key}");
+            write_aged(&target, &value("one"), 63);
+            assert_eq!(loaded(), "one", "{key}: fix seen");
+
+            write_aged(&target, &value("two"), -60);
+            let before = parses();
+            assert_eq!([loaded(), loaded()], ["two", "two"], "{key}");
+            assert_eq!(
+                parses() - before,
+                2,
+                "{key}: an unsettled file parses every call"
+            );
+        }
+    }
+
     /// Missing Web entries mean enabled. Refuse effective state changes atomically,
     /// without blocking unrelated writes or writes that preserve that state.
-    #[cfg(feature = "web")]
     #[test]
     #[serial_test::serial]
     fn web_plugin_changes_do_not_cross_lifecycle_transactions() {
         let _home = crate::session::test_support::isolate_app_dir();
         let _registry = crate::plugin::ReloadRegistryOnDrop;
+        let _web = crate::plugin::registry::WebRegistered::register();
         crate::plugin::reload_registry();
         for initial in [None, Some(false)] {
             update_config(|config| match initial {
@@ -6002,7 +6523,6 @@ mod tests {
             ("oldest", "manual"),
             ("oldest", "org"),
             ("attention", "status"),
-            ("last_activity", "manual"),
             ("a_z", "org"),
             ("z_a", "status"),
         ] {
@@ -6023,6 +6543,8 @@ mod tests {
         assert_eq!(state.group_by, Some(GroupByMode::Group));
         let state: AppStateConfig = toml::from_str("sort_order = \"newest\"\n").unwrap();
         assert_eq!(state.sort_order, Some(SortOrder::Newest));
+        let state: AppStateConfig = toml::from_str("sort_order = \"last_activity\"\n").unwrap();
+        assert_eq!(state.sort_order, Some(SortOrder::LastActivity));
     }
 
     /// A blank or absent `default_image` is the automatic image; a request
@@ -6141,6 +6663,74 @@ mod tests {
         assert_eq!(saved_image().as_deref(), Some("my/img:1"));
         update_config(|config| config.sandbox.default_image = None).unwrap();
         assert_eq!(saved_image(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn enforce_sandbox_reads_only_sandbox_required() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        fs::write(state_path().unwrap(), "not toml").unwrap();
+        let broken_port = "[serve]\nport = \"x\"\n";
+        for (config, expected) in [
+            (broken_port.to_string(), Ok(())),
+            (
+                format!("{broken_port}[sandbox]\nrequired = true\n"),
+                Err(true),
+            ),
+            ("[sandbox]\nrequired = \"yes\"\n".to_string(), Err(false)),
+            ("not toml".to_string(), Err(false)),
+        ] {
+            fs::write(config_path().unwrap(), &config).unwrap();
+            let refused = enforce_sandbox(false).map_err(|e| e.is::<SandboxRequired>());
+            assert_eq!(refused, expected, "{config}");
+            assert!(enforce_sandbox(true).is_ok(), "{config}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mcp_toggles_survive_load_and_save() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        fs::write(
+            config_path().unwrap(),
+            "[mcp.toggles]\ndocs = false\n\"plugin:acme.tools/docs\" = false\n",
+        )
+        .unwrap();
+        let expected: crate::session::mcp::mcp_toggle::McpToggles = [
+            ("docs".to_string(), false),
+            ("plugin:acme.tools/docs".to_string(), false),
+        ]
+        .into();
+
+        update_config(|config| config.default_profile = "x".to_string()).unwrap();
+        assert_eq!(Config::load().unwrap().mcp.toggles, expected);
+
+        update_config(|config| config.mcp.toggles.clear()).unwrap();
+        let raw: toml::Table = fs::read_to_string(config_path().unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!raw["mcp"].as_table().unwrap().contains_key("toggles"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn config_revision_moves_when_state_loadability_changes() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let path = state_path().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        super::super::atomic_write(&path, b"last_seen_version = \"1\"\n").unwrap();
+        let start = config_revision();
+        super::super::atomic_write(&path, b"[broken\n").unwrap();
+        assert!(config_revision() > start);
+        let corrupt = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"2\"\n").unwrap();
+        assert!(config_revision() > corrupt);
+        let repaired = config_revision();
+        super::super::atomic_write(&path, b"last_seen_version = \"3\"\n").unwrap();
+        assert_eq!(config_revision(), repaired);
     }
 
     #[test]

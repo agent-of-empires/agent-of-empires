@@ -18,7 +18,8 @@ export default defineConfig({
     trace: process.env.AOE_DEBUG_RERUN ? "on" : "on-first-retry",
   },
   webServer: {
-    command: `npx vite preview --port ${previewPort}`,
+    // The release check serves the page with the packaged binary instead.
+    command: process.env.PLAYWRIGHT_SERVER ?? `npx vite preview --port ${previewPort}`,
     port: previewPort,
     reuseExistingServer: !process.env.CI,
   },
@@ -30,5 +31,17 @@ export default defineConfig({
       name: "chromium",
       use: { browserName: "chromium" },
     },
+    // Opening a tab from a sandboxed frame, a microphone's sound, and what becomes of a tap are up to the engine. Elsewhere, set
+    // PLAYWRIGHT_ALL_ENGINES=1.
+    ...(process.env.CI || process.env.PLAYWRIGHT_ALL_ENGINES
+      ? (["firefox", "webkit"] as const).map((browserName) => ({
+          name: browserName,
+          use: { browserName },
+          testMatch: [
+            "**/plugin-page-links.spec.ts",
+            ...(browserName === "webkit" ? ["**/dictation-opening.spec.ts", "**/plugin-page-tap.spec.ts"] : []),
+          ],
+        }))
+      : []),
   ],
 });

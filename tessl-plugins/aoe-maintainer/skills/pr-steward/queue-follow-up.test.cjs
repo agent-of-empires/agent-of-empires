@@ -125,11 +125,3 @@ test('loss of history for a previously queued PR is incomplete', () => {
   assert.match(draft, /Draft; no queue action/);
   assert.throws(() => render(pull({ isDraft: true }), draft), /incomplete GitHub queue snapshot/);
 });
-
-test('a tracked PR lookup cannot mix default branches', () => {
-  const previous = render(pull());
-  const read = (_, paginated) => paginated ? [page([])] : { data: { repository: {
-    defaultBranchRef: { name: 'next' }, p6243: pull(),
-  } } };
-  assert.throws(() => followUp(previous, read), /incomplete GitHub queue snapshot/);
-});

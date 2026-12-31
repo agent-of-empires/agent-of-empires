@@ -1,8 +1,8 @@
-// Branch coverage for the pure queue-recall navigation (#2147).
+// Queue-recall navigation (#2147).
 
 import { describe, expect, it } from "vitest";
 
-import { nextRecallTarget, recallBannerInfo, type RecallCursor } from "./recallNav";
+import { nextRecallTarget, type RecallCursor } from "./recallNav";
 import type { QueuedPrompt } from "../../lib/acpTypes";
 
 const q = (...ids: string[]): QueuedPrompt[] =>
@@ -40,12 +40,5 @@ describe("recallNav", () => {
       ],
     ];
     for (const [label, args, expected] of cases) expect(nextRecallTarget(...args), label).toEqual(expected);
-  });
-
-  it("recallBannerInfo counts from the newest and is null without a live cursor", () => {
-    expect(recallBannerInfo(q("a", "b"), null)).toBeNull();
-    expect(recallBannerInfo(q("a", "b", "c"), cursor("c"))).toEqual({ pos: 1, total: 3 });
-    expect(recallBannerInfo(q("a", "b", "c"), cursor("a"))).toEqual({ pos: 3, total: 3 });
-    expect(recallBannerInfo(q("a", "b"), cursor("gone"))).toBeNull();
   });
 });

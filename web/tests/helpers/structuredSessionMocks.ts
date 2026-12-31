@@ -4,6 +4,7 @@
 import { expect, type Page } from "@playwright/test";
 import { clickSidebarSession, openMobileSidebar } from "./sidebar";
 import { sessionResponse } from "./sessions";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 import { emptyAcpState } from "../../src/lib/acpTypes";
 import { currentControlSnapshot } from "./acpControlSnapshot";
 
@@ -41,7 +42,8 @@ export async function mockStructuredSessionApis(page: Page, opts: { id: string; 
             status: "Running",
             view: "structured",
             acp_worker_state: "running",
-            claude_fullscreen: false,
+            // With an Agent session, so the running Worker reads as ready rather than starting.
+            acp_session_id: "acp-mock",
           }),
         ],
         workspace_ordering: [],
@@ -52,6 +54,7 @@ export async function mockStructuredSessionApis(page: Page, opts: { id: string; 
   await page.route("**/api/sessions/*/acp/**", (r) => r.fulfill({ json: {} }));
   await page.routeWebSocket(/\/sessions\/[^/]+\/ws(\?|$)/, () => {});
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
     route.send(JSON.stringify(currentControlSnapshot(emptyAcpState(), { ready: true })));
   });
 }

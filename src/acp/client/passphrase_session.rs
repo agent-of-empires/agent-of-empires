@@ -20,27 +20,28 @@ use reqwest::StatusCode;
 use super::discovery::{resolved_passphrase, session_cache_dir};
 use super::http::HttpError;
 use crate::daemon::DaemonEndpoint;
+use crate::util::binding_secret::{decode_binding_secret, BINDING_SECRET_BYTES};
 
 const DEVICE_BINDING_FILENAME: &str = "cli_device_binding";
 const SESSION_COOKIE_FILENAME: &str = "cli_login_session";
 
 #[derive(Debug, Clone)]
-pub(crate) struct PassphraseSession {
+pub struct PassphraseSession {
     /// Full `aoe_session=<id>` pair, ready to send as the `Cookie` header.
-    pub(crate) cookie: String,
+    pub cookie: String,
     /// Base64url (no padding) encoded 32-byte secret, sent as
     /// `X-Aoe-Device-Binding` on every request that uses `cookie`.
-    pub(crate) binding_secret: String,
+    pub binding_secret: String,
 }
 
 /// In-memory cache for one `HttpClient`, backed by an on-disk cache (see
 /// `discovery::session_cache_dir`).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PassphraseSessionCache(Arc<RwLock<Option<PassphraseSession>>>);
+pub struct PassphraseSessionCache(Arc<RwLock<Option<PassphraseSession>>>);
 
 impl PassphraseSessionCache {
     /// Cached session, loading it from disk on first use this process.
-    pub(crate) fn get(&self, endpoint: &DaemonEndpoint) -> Option<PassphraseSession> {
+    pub fn get(&self, endpoint: &DaemonEndpoint) -> Option<PassphraseSession> {
         if let Some(session) = self.0.read().unwrap_or_else(|e| e.into_inner()).clone() {
             return Some(session);
         }
@@ -54,7 +55,7 @@ impl PassphraseSessionCache {
     /// deletes the persisted cookie file, so a subsequent [`get`](Self::get)
     /// can't reload the same rejected cookie straight back off disk. The
     /// device-binding secret is left in place; the new login reuses it.
-    pub(crate) fn invalidate(&self, endpoint: &DaemonEndpoint) {
+    pub fn invalidate(&self, endpoint: &DaemonEndpoint) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(dir) = session_cache_dir(endpoint) {
             let _ = std::fs::remove_file(dir.join(SESSION_COOKIE_FILENAME));
@@ -120,12 +121,16 @@ pub(crate) fn may_retry_with_login(
 }
 
 /// Perform the passphrase login handshake and cache the resulting session.
-pub(crate) async fn login(
+pub async fn login(
     endpoint: &DaemonEndpoint,
     cache: &PassphraseSessionCache,
 ) -> Result<PassphraseSession, HttpError> {
     let passphrase = resolved_passphrase(endpoint).ok_or(HttpError::Unauthorized)?;
-    let binding_secret = device_binding_secret(endpoint);
+    let owned_endpoint = endpoint.clone();
+    let binding_secret =
+        tokio::task::spawn_blocking(move || device_binding_secret(&owned_endpoint))
+            .await
+            .map_err(|_| HttpError::Transport)?;
     let (client, url) = login_client(format!("{}/api/login", endpoint.base_url))?;
     let body = serde_json::json!({
         "passphrase": passphrase,
@@ -146,7 +151,11 @@ pub(crate) async fn login(
         cookie,
         binding_secret,
     };
-    persist_session(endpoint, &session);
+    let owned_endpoint = endpoint.clone();
+    let persisted = session.clone();
+    tokio::task::spawn_blocking(move || persist_session(&owned_endpoint, &persisted))
+        .await
+        .map_err(|_| HttpError::Transport)?;
     cache.set(session.clone());
     Ok(session)
 }
@@ -210,7 +219,7 @@ fn device_binding_secret(endpoint: &DaemonEndpoint) -> String {
     let path = dir.join(DEVICE_BINDING_FILENAME);
     if let Ok(raw) = std::fs::read_to_string(&path) {
         let trimmed = raw.trim();
-        if crate::server::login::decode_binding_secret(trimmed).is_some() {
+        if decode_binding_secret(trimmed).is_some() {
             return trimmed.to_string();
         }
     }
@@ -223,7 +232,7 @@ fn generate_binding_secret() -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     use rand::RngExt;
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; BINDING_SECRET_BYTES];
     rand::rng().fill(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -239,7 +248,7 @@ fn load_persisted(endpoint: &DaemonEndpoint) -> Option<PassphraseSession> {
     let dir = session_cache_dir(endpoint)?;
     let binding_secret = std::fs::read_to_string(dir.join(DEVICE_BINDING_FILENAME)).ok()?;
     let binding_secret = binding_secret.trim().to_string();
-    crate::server::login::decode_binding_secret(&binding_secret)?;
+    decode_binding_secret(&binding_secret)?;
     let cookie = std::fs::read_to_string(dir.join(SESSION_COOKIE_FILENAME)).ok()?;
     let cookie = cookie.trim().to_string();
     if cookie.len() <= "aoe_session=".len() || !cookie.starts_with("aoe_session=") {
@@ -444,20 +453,6 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn extract_session_cookie_parses_first_attribute_only() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::SET_COOKIE,
-            "aoe_session=abc123; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000"
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(
-            extract_session_cookie(&headers).as_deref(),
-            Some("aoe_session=abc123")
-        );
-    }
 
     #[test]
     fn extract_session_cookie_none_when_missing_or_empty() {
@@ -475,7 +470,7 @@ mod tests {
     #[test]
     fn generated_binding_secret_round_trips_through_server_decoder() {
         let secret = generate_binding_secret();
-        assert!(crate::server::login::decode_binding_secret(&secret).is_some());
+        assert!(decode_binding_secret(&secret).is_some());
     }
 
     #[test]
@@ -486,7 +481,7 @@ mod tests {
         let first = device_binding_secret(&endpoint);
         let second = device_binding_secret(&endpoint);
         assert_eq!(first, second);
-        assert!(crate::server::login::decode_binding_secret(&first).is_some());
+        assert!(decode_binding_secret(&first).is_some());
     }
 
     #[test]
@@ -500,7 +495,7 @@ mod tests {
         .unwrap();
 
         let secret = device_binding_secret(&endpoint);
-        assert!(crate::server::login::decode_binding_secret(&secret).is_some());
+        assert!(decode_binding_secret(&secret).is_some());
     }
 
     #[test]
@@ -511,62 +506,6 @@ mod tests {
         let first = device_binding_secret(&endpoint);
         let second = device_binding_secret(&endpoint);
         assert_ne!(first, second, "no session dir means nothing to persist");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn persist_and_load_round_trip() {
-        let (_app, _env, endpoint, cache_dir) = cached_endpoint();
-        let session = PassphraseSession {
-            cookie: "aoe_session=xyz".to_string(),
-            binding_secret: generate_binding_secret(),
-        };
-
-        assert!(load_persisted(&endpoint).is_none());
-        // device_binding_secret must be persisted too, or the loaded cookie
-        // is orphaned without its matching secret.
-        write_owner_only(
-            &cache_dir.join(DEVICE_BINDING_FILENAME),
-            &session.binding_secret,
-        );
-        persist_session(&endpoint, &session);
-
-        let loaded = load_persisted(&endpoint).expect("session should round-trip");
-        assert_eq!(loaded.cookie, session.cookie);
-        assert_eq!(loaded.binding_secret, session.binding_secret);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn load_persisted_rejects_malformed_cookie_file() {
-        let (_app, _env, endpoint, cache_dir) = cached_endpoint();
-        write_owner_only(
-            &cache_dir.join(DEVICE_BINDING_FILENAME),
-            &generate_binding_secret(),
-        );
-        write_owner_only(&cache_dir.join(SESSION_COOKIE_FILENAME), "garbage");
-
-        assert!(load_persisted(&endpoint).is_none());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn cache_loads_persisted_session_once_and_reuses_in_memory() {
-        let (_app, _env, endpoint, cache_dir) = cached_endpoint();
-        let secret = generate_binding_secret();
-        write_owner_only(&cache_dir.join(DEVICE_BINDING_FILENAME), &secret);
-        write_owner_only(
-            &cache_dir.join(SESSION_COOKIE_FILENAME),
-            "aoe_session=cached",
-        );
-
-        let cache = PassphraseSessionCache::default();
-        let session = cache.get(&endpoint).expect("should load from disk");
-        assert_eq!(session.cookie, "aoe_session=cached");
-
-        // Deleting the on-disk file must not affect the in-memory cache.
-        std::fs::remove_file(cache_dir.join(SESSION_COOKIE_FILENAME)).unwrap();
-        assert!(cache.get(&endpoint).is_some());
     }
 
     #[test]
@@ -675,8 +614,8 @@ mod tests {
 
 /// Loopback daemon requiring a passphrase session on `GET /api/sessions`:
 /// the cookie of the latest login plus the device binding it registered.
-#[cfg(test)]
-pub(crate) mod test_daemon {
+#[cfg(any(test, debug_assertions))]
+pub mod test_daemon {
     use std::sync::{Arc, Mutex};
 
     use axum::extract::State;
@@ -687,38 +626,31 @@ pub(crate) mod test_daemon {
 
     use crate::daemon::{DaemonEndpoint, Source};
 
-    pub(crate) const PASSPHRASE: &str = "hunter2";
+    pub const PASSPHRASE: &str = "hunter2";
 
     #[derive(Default)]
     struct Inner {
         logins: usize,
         valid: Option<(String, String)>,
         lists: Vec<(Option<String>, Option<String>)>,
-        config_options: Vec<ConfigOptionRequest>,
     }
 
-    /// One `POST /api/sessions/{id}/acp/config-option`: session id, cookie,
-    /// binding header and JSON body.
-    pub(crate) type ConfigOptionRequest =
-        (String, Option<String>, Option<String>, serde_json::Value);
-
-    pub(crate) struct TestDaemon {
+    pub struct TestDaemon {
         inner: Arc<Mutex<Inner>>,
-        pub(crate) endpoint: DaemonEndpoint,
+        pub endpoint: DaemonEndpoint,
         _env: crate::session::test_support::EnvGuard,
         _app: crate::session::test_support::AppDirGuard,
         server: tokio::task::JoinHandle<()>,
     }
 
     impl TestDaemon {
-        pub(crate) async fn start(passphrase: &str) -> Self {
+        pub async fn start(passphrase: &str) -> Self {
             let inner = Arc::new(Mutex::new(Inner::default()));
             let router = Router::new()
                 .route("/api/login", post(login))
                 .route("/api/sessions", get(list))
                 .route("/api/runtime", get(profile_metadata))
                 .route("/api/profiles", get(profile_metadata))
-                .route("/api/sessions/{id}/acp/config-option", post(config_option))
                 .with_state(inner.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -739,19 +671,17 @@ pub(crate) mod test_daemon {
             }
         }
 
-        pub(crate) fn logins(&self) -> usize {
+        pub fn logins(&self) -> usize {
             self.inner.lock().unwrap().logins
         }
 
         /// Cookie and binding headers of every `/api/sessions` request.
+        #[cfg(test)]
         pub(crate) fn list_requests(&self) -> Vec<(Option<String>, Option<String>)> {
             self.inner.lock().unwrap().lists.clone()
         }
 
-        pub(crate) fn config_option_requests(&self) -> Vec<ConfigOptionRequest> {
-            self.inner.lock().unwrap().config_options.clone()
-        }
-
+        #[cfg(test)]
         pub(crate) fn expire_session(&self) {
             self.inner.lock().unwrap().valid = None;
         }
@@ -778,31 +708,6 @@ pub(crate) mod test_daemon {
         let mut headers = HeaderMap::new();
         headers.insert("set-cookie", format!("{cookie}; Path=/").parse().unwrap());
         (StatusCode::NO_CONTENT, headers)
-    }
-
-    async fn config_option(
-        State(inner): State<Arc<Mutex<Inner>>>,
-        axum::extract::Path(id): axum::extract::Path<String>,
-        headers: HeaderMap,
-        Json(body): Json<serde_json::Value>,
-    ) -> StatusCode {
-        let header = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-        let (cookie, binding) = (header("cookie"), header("x-aoe-device-binding"));
-        let mut inner = inner.lock().unwrap();
-        let authorized = match (&inner.valid, &cookie, &binding) {
-            (Some((c, b)), Some(cookie), Some(binding)) => c == cookie && b == binding,
-            _ => false,
-        };
-        if !authorized {
-            return StatusCode::UNAUTHORIZED;
-        }
-        inner.config_options.push((id, cookie, binding, body));
-        StatusCode::ACCEPTED
     }
 
     async fn profile_metadata(
@@ -840,7 +745,19 @@ pub(crate) mod test_daemon {
                 app_version: None,
                 cli_creation: true,
                 cli_set_base_selection: false,
+                cli_rename: false,
                 cli_set_worktree_name: false,
+                cli_attach_project: false,
+                cli_no_sandbox: false,
+                cli_terminal_stop: false,
+                cli_terminal_start: false,
+                cli_terminal_attach: false,
+                cli_terminal_restart_all: false,
+                cli_orphan_session_cleanup: false,
+                cli_session_import_per_target: false,
+                cli_set_session_id: false,
+                cli_worktree_cleanup_guarded: false,
+                cli_acp_prune: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

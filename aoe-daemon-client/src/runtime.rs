@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 5;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 11;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -31,9 +31,10 @@ pub enum SessionMutation {
     AbandonPurge(super::AbandonPurgeBody),
     Archive(super::UpdateArchiveBody),
     Access,
-    InputRecency(super::InputRecencyBody),
     Pin(super::UpdatePinBody),
+    Hidden(super::UpdateHiddenBody),
     Group(super::UpdateGroupBody),
+    McpAccess(super::UpdateMcpAccessBody),
     Notifications(super::UpdateNotificationsBody),
     Snooze(super::UpdateSnoozeBody),
     Unread(super::UpdateUnreadBody),
@@ -41,8 +42,7 @@ pub enum SessionMutation {
 }
 
 impl SessionMutation {
-    /// Path suffix for this session mutation.
-    pub fn route(&self) -> &'static str {
+    pub(crate) fn route(&self) -> &'static str {
         match self {
             Self::Start(_) => "start",
             Self::Restart(_) => "restart",
@@ -51,9 +51,10 @@ impl SessionMutation {
             Self::AbandonPurge(_) => "purge/abandon",
             Self::Archive(_) => "archive",
             Self::Access => "access",
-            Self::InputRecency(_) => "input-recency",
             Self::Pin(_) => "pin",
+            Self::Hidden(_) => "hidden",
             Self::Group(_) => "group",
+            Self::McpAccess(_) => "mcp-access",
             Self::Notifications(_) => "notifications",
             Self::Snooze(_) => "snooze",
             Self::Unread(_) => "unread",
@@ -144,9 +145,40 @@ pub struct RuntimeInfo {
     /// Supports strict, epoch-fenced CLI diff-base writes with selector revalidation.
     #[serde(default)]
     pub cli_set_base_selection: bool,
+    /// Supports profile-fenced CLI renames, including an exact branch name.
+    #[serde(default)]
+    pub cli_rename: bool,
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Supports CLI project attachment with a selected-profile fence.
+    #[serde(default)]
+    pub cli_attach_project: bool,
+    /// Honours `cli.no_sandbox`.
+    #[serde(default)]
+    pub cli_no_sandbox: bool,
+    /// Supports the epoch- and profile-fenced Terminal stop route.
+    #[serde(default)]
+    pub cli_terminal_stop: bool,
+    /// Supports Terminal start with selection fencing and physical pane admission.
+    #[serde(default)]
+    pub cli_terminal_start: bool,
+    /// Supports local-only, running-only Terminal attach.
+    #[serde(default)]
+    pub cli_terminal_attach: bool,
+    /// Supports the Daemon-owned Terminal restart batch.
+    #[serde(default)]
+    pub cli_terminal_restart_all: bool,
+    #[serde(default)]
+    pub cli_orphan_session_cleanup: bool,
+    #[serde(default)]
+    pub cli_session_import_per_target: bool,
+    #[serde(default)]
+    pub cli_set_session_id: bool,
+    #[serde(default)]
+    pub cli_worktree_cleanup_guarded: bool,
+    #[serde(default)]
+    pub cli_acp_prune: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

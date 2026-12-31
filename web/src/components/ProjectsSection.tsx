@@ -36,36 +36,38 @@ export function ProjectsSection({
   onEditProject,
   onRemoveProject,
 }: ProjectsSectionProps) {
-  const [expanded, toggle] = usePersistedFlag("aoe-projects-section-expanded", true);
+  const [expanded, toggle] = usePersistedFlag("aoe-projects-section-expanded", false);
   const compact = useSidebarCompact();
 
   const visible = query
     ? projects.filter((p) => p.displayName.toLowerCase().includes(query) || p.repoPath.toLowerCase().includes(query))
     : projects;
 
-  // With CRUD available the header stays so Add is reachable with zero projects.
+  // A header over no rows reads as broken, so the section shows only while it lists a Project.
+  if (visible.length === 0) return null;
+  // A filter opens the section, as it opens Hidden, so its matches show.
+  const open = expanded || !!query;
   const canAdd = !readOnly && !offline;
-  if (visible.length === 0 && !canAdd) return null;
   const label = drawsRepoHeaders ? "Projects, no sessions" : "Projects";
 
   return (
     <div data-testid="sidebar-projects-section">
-      <div className="w-full flex items-center gap-2 border-t border-surface-800/60 max-md:mt-4 max-md:border-t-0">
+      <div className="w-full flex items-center gap-2 max-md:mt-4">
         <button
-          onClick={toggle}
+          onClick={() => !query && toggle()}
           data-testid="sidebar-projects-toggle"
-          aria-expanded={expanded}
-          className={`flex-1 min-w-0 flex items-center gap-2 py-1.5 rounded-md text-[12px] font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
-            compact ? "px-2" : "px-3 md:tracking-wider"
+          aria-expanded={open}
+          className={`flex-1 min-w-0 flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
+            compact ? "px-2" : "px-3"
           }`}
         >
-          <FoldChevron className={`shrink-0 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
-          {/* A clipped count is exactly what looks broken, so the label truncates and the count never
-              does; the rail has room for neither (#2288). */}
+          <FoldChevron className={`shrink-0 transition-transform duration-75 ${open ? "" : "-rotate-90"}`} />
+          {/* Only a folded section counts. A clipped count looks broken, so the label truncates and the count
+              never does; the rail has room for neither (#2288). */}
           <span className="truncate" title={label}>
             {compact ? "Projects" : label}
           </span>
-          {!compact && <span className="shrink-0">({visible.length})</span>}
+          {!compact && !open && <span className="shrink-0">({visible.length})</span>}
         </button>
         {canAdd && !compact && (
           <button
@@ -79,7 +81,7 @@ export function ProjectsSection({
           </button>
         )}
       </div>
-      {expanded &&
+      {open &&
         visible.map((project) => (
           <ProjectRow
             key={project.repoPath}
@@ -91,12 +93,6 @@ export function ProjectsSection({
             onRemoveProject={onRemoveProject}
           />
         ))}
-      {expanded && visible.length === 0 && !compact && (
-        // A phone keeps the list to sessions; the add button says the rest.
-        <p className="px-3 py-2 text-[12px] text-text-dim max-md:hidden">
-          No registered Projects. Add one to keep a repo handy without a session.
-        </p>
-      )}
     </div>
   );
 }
@@ -117,6 +113,7 @@ const ProjectRow = memo(function ProjectRow({
   onRemoveProject: (group: RepoGroup) => void;
 }) {
   const openedAtRef = useRef(0);
+  const rowRef = useRef<HTMLDivElement>(null);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   const baseBranch = project.registeredProjects[0]?.default_base_branch;
   const pinned = project.registeredProjects.some((p) => p.pinned);
@@ -129,10 +126,11 @@ const ProjectRow = memo(function ProjectRow({
   return (
     <>
       <div
+        ref={rowRef}
         data-testid="sidebar-project-row"
         data-repo-path={project.repoPath}
         tabIndex={canModify ? 0 : undefined}
-        aria-haspopup={canModify ? "menu" : undefined}
+        aria-keyshortcuts={canModify ? "Shift+F10" : undefined}
         aria-label={canModify ? `Project actions for ${project.displayName}` : undefined}
         onContextMenu={
           canModify
@@ -159,7 +157,7 @@ const ProjectRow = memo(function ProjectRow({
       >
         {/* Listed here when the grouping draws no pinned header (#5065), so the row carries the pin itself. */}
         <Tooltip text={meaningText(pinned ? MARK_MEANING.pinnedProject : MARK_MEANING.project)}>
-          <span className="shrink-0 text-[10px] leading-none text-text-dim" aria-hidden>
+          <span className="shrink-0 text-[10px] md:text-meta leading-none text-text-dim" aria-hidden>
             {pinned ? "◆" : "◇"}
           </span>
         </Tooltip>
@@ -169,10 +167,10 @@ const ProjectRow = memo(function ProjectRow({
           title={`New session in ${project.displayName}`}
           className="min-w-0 flex-1 text-left cursor-pointer disabled:cursor-not-allowed"
         >
-          <span className="block truncate text-[13px] md:text-[14px] font-mono text-text-primary">
+          <span className="block truncate text-[13px] md:text-body font-mono text-text-primary">
             {project.displayName}
           </span>
-          <span className="block truncate text-[11px] text-text-dim" title={project.repoPath}>
+          <span className="block truncate text-meta text-text-secondary" title={project.repoPath}>
             {project.repoPath}
             {baseBranch ? ` · ${baseBranch}` : ""}
           </span>
@@ -190,7 +188,13 @@ const ProjectRow = memo(function ProjectRow({
       </div>
 
       {canModify && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-project-context-menu">
+        <ContextMenu
+          menu={menu}
+          menuRef={menuRef}
+          testId="sidebar-project-context-menu"
+          onClose={closeMenu}
+          returnFocusTo={rowRef}
+        >
           {project.registeredProjects.map((reg) => (
             <MenuItem
               key={`${reg.scope}:${reg.path}`}

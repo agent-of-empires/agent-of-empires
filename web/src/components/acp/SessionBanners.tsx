@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { useRespawnSession } from "../../hooks/useRespawnSession";
-import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
+import { CancelButton, ConfirmButton, Dialog, Spinner } from "../Dialog";
 import { useBusyAction, useConfirmKeys, useDialogFocus } from "../dialogHooks";
 import {
   nativeInputAvailable,
@@ -13,11 +13,8 @@ import type { RecoveryActions, RuntimeEvidence, SessionRecovery } from "../../li
 import { recoverSession, stopSession } from "../../lib/api";
 import { RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
 import { RATTLES } from "../../lib/rattles";
-import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
-import { ContainerGoneBanner, type NewSessionLike } from "./ContainerGoneBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
-import { Spinner } from "../Dialog";
 import { WarningStrip } from "../panelParts";
 import { StartupErrorBanner } from "./StartupErrorBanner";
 import { pickWorkerStoppedVariant, showWorkerStoppingBanner } from "./workerStoppedBanner";
@@ -28,6 +25,7 @@ export function SessionBanners({
   tool,
   state,
   acpWorkerState,
+  sessionStopped = false,
   trashedAt,
   archivedAt,
   snoozedUntil,
@@ -36,15 +34,13 @@ export function SessionBanners({
   dismissError,
   startingAgent,
   canRestart = false,
-  onStartupRestarted,
+  onRestarted,
   onRestartFailed,
   recoveryCurrent = false,
   readOnly = false,
   onAttach,
   onRetryOperation,
-  onRestarted,
-  recreateContainer,
-  newSession,
+  onRecoveryRestarted,
 }: {
   sessionId: string;
   /** The session's `tool`, for the sandbox login a startup error offers. */
@@ -54,12 +50,11 @@ export function SessionBanners({
   startingAgent: string | null;
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart?: boolean;
-  onStartupRestarted?: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
-  onRestartFailed?: (epoch: number, message: string, stoppedSent: boolean) => void;
-  recreateContainer: RecreateContainer;
-  /** Opens the wizard for a Session like this one; omitted on a read-only server. */
-  newSession?: NewSessionLike;
+  onRestarted?: (epoch: number, retriedError?: string) => void;
+  onRestartFailed?: (epoch: number, message: string, code?: string) => void;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
+  /** The row's durable Stop, rather than an old Worker's restart stop event. */
+  sessionStopped?: boolean;
   trashedAt: string | null;
   archivedAt: string | null;
   snoozedUntil: string | null;
@@ -70,11 +65,10 @@ export function SessionBanners({
   readOnly?: boolean;
   onAttach?: () => void;
   onRetryOperation?: () => void;
-  onRestarted?: () => void;
+  onRecoveryRestarted?: () => void;
 }) {
   const nativeReady = nativeInputAvailable(state);
-  // A prior current input receipt changes the diagnostic, never today's control authority.
-  const startupDiagnosticOnly = nativeReady || state.sessionAssigned;
+  const startupDiagnosticOnly = nativeReady && state.startupCause?.kind !== "auth_required";
   const reason = state.integrationLost;
   const startupError = state.startupError;
   const variant = reason
@@ -96,94 +90,160 @@ export function SessionBanners({
   const idle = healthy && !state.turnActive;
   const recovery = state.recovery ?? state.recoveryNotice;
   const errorMessage = state.interactionError?.message ?? (recovery ? null : state.lastError);
+  const currentSession = useRef(sessionId);
+  useLayoutEffect(() => {
+    currentSession.current = sessionId;
+  }, [sessionId]);
+  const reportRestart = (epoch: number, retriedError?: string) => {
+    if (currentSession.current === sessionId) onRestarted?.(epoch, retriedError);
+  };
+  const reportRestartFailure = (epoch: number, message: string, code?: string) => {
+    if (currentSession.current === sessionId) onRestartFailed?.(epoch, message, code);
+  };
+  // A list poll can temporarily hide the startup line without ending the start. Keep its
+  // clock until an authoritative lifecycle event, but do not claim an absent Worker is starting.
+  const [episode, setEpisode] = useState<{
+    sessionId: string;
+    epoch: number;
+    agent: string | null;
+    nonStoppedSeen: boolean;
+  } | null>(null);
+  const previous = episode?.sessionId === sessionId && episode.epoch === state.restartEpoch ? episode : null;
+  // A stale Stopped row from before a launch is not a new Stop. Once the list
+  // has shown a non-stopped row, a durable Stop ends this episode.
+  const nonStoppedSeen = !!previous?.nonStoppedSeen || !sessionStopped;
+  const durableStopped = sessionStopped && !!previous?.nonStoppedSeen;
+  const ended =
+    nativeReady ||
+    startupError !== null ||
+    reason !== null ||
+    state.connectionUnavailable !== null ||
+    state.workerStopped ||
+    state.workerRestarting ||
+    durableStopped;
+  // Retain the retired episode's non-stopped observation until the row starts again
+  // or the lifecycle epoch changes. Retry and wake data can outlive a real Stop.
+  const clockAgent = ended ? null : (startingAgent ?? previous?.agent ?? null);
+  const visibleStart = clockAgent !== null && startingAgent !== null;
+  const hiddenByPoll =
+    clockAgent !== null &&
+    !visibleStart &&
+    state.promptWakeEligible &&
+    (acpWorkerState === "absent" || acpWorkerState === "stopping");
+  const needsRecovery =
+    !recovery &&
+    !nativeReady &&
+    state.establishmentRevision !== null &&
+    (startupError !== null ||
+      state.connectionUnavailable !== null ||
+      state.retrySame ||
+      (!visibleStart && !hiddenByPoll && !(durableStopped && state.promptWakeEligible)));
+  const keepEpisode = clockAgent !== null || durableStopped;
+  if (
+    (episode && !previous) ||
+    keepEpisode !== !!previous ||
+    (keepEpisode && (clockAgent !== previous?.agent || nonStoppedSeen !== previous?.nonStoppedSeen))
+  ) {
+    setEpisode(keepEpisode ? { sessionId, epoch: state.restartEpoch, agent: clockAgent, nonStoppedSeen } : null);
+  }
   return (
     <>
-      {reason && <IntegrationLostBanner reason={reason} />}
-      {state.startupError && !startupDiagnosticOnly && state.startupCause?.kind === "container_missing" && (
-        <ContainerGoneBanner
-          sessionId={sessionId}
-          message={state.startupError}
-          canRestart={canRestart}
-          recreateContainer={recreateContainer}
-          newSession={newSession}
-          onRestore={onRestore}
-          // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
-          onRecreated={() => onStartupRestarted?.(state.restartEpoch, false, state.startupError ?? "")}
-        />
-      )}
-      {startupError && !startupDiagnosticOnly && !recovery && state.startupCause?.kind !== "container_missing" && (
-        <StartupErrorBanner
-          sessionId={sessionId}
-          tool={tool}
-          message={startupError}
-          acpWorkerState={acpWorkerState}
-          canRecover={canRestart && state.connectionUnavailable === null}
-          sentStopped={state.restartStoppedSent}
-          retriedError={state.retriedError}
-          restartEpoch={state.restartEpoch}
-          onRetryStarted={(epoch, message) => onStartupRestarted?.(epoch, false, message)}
-          onRetryFailed={(epoch, message) => onRestartFailed?.(epoch, message, false)}
-          cause={state.startupCause}
-          onSwitchToTerminal={onSwitchToTerminal}
-        />
-      )}
-      {startupError && startupDiagnosticOnly && (
-        <InteractionErrorBanner message={startupError} onDismiss={dismissError} />
-      )}
-      {state.connectionUnavailable ? (
-        <NativeChannelNotice observation={state.connectionUnavailable} current />
-      ) : state.connectionUnavailableNotice ? (
+      {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
+      {startupError &&
+        !startupDiagnosticOnly &&
+        !recovery &&
+        state.startupCause?.kind !== "container_missing" &&
+        !state.incompatibleAgent && (
+          <StartupErrorBanner
+            sessionId={sessionId}
+            tool={tool}
+            message={startupError}
+            acpWorkerState={acpWorkerState}
+            canRecover={canRestart && !needsRecovery && state.connectionUnavailable === null}
+            recoveryLineOwnsRetry={needsRecovery}
+            retriedError={state.retriedError}
+            restartFailed={state.restartFailedStart}
+            restartEpoch={state.restartEpoch}
+            onRetryStarted={reportRestart}
+            onRetryFailed={reportRestartFailure}
+            cause={state.startupCause}
+            refusalCode={state.startupRefusalCode}
+            onSwitchToTerminal={onSwitchToTerminal}
+          />
+        )}
+      {startupError && startupDiagnosticOnly && !needsRecovery && <InteractionErrorBanner message={startupError} />}
+      {!recovery && state.connectionUnavailable ? (
+        <NativeChannelNotice observation={state.connectionUnavailable} current>
+          {state.connectionUnavailable.source === "runner_record" &&
+            !needsRecovery &&
+            canRestart &&
+            !trashedAt &&
+            !archivedAt &&
+            !snoozedUntil &&
+            acpWorkerState === "absent" && (
+              <RestartDisconnectedAgent
+                key={sessionId}
+                sessionId={sessionId}
+                onRestarted={() => reportRestart(state.restartEpoch)}
+              />
+            )}
+        </NativeChannelNotice>
+      ) : !recovery && state.connectionUnavailableNotice ? (
         <NativeChannelNotice observation={state.connectionUnavailableNotice} current={false} />
       ) : null}
       {state.nativeSnapshotSeq !== null &&
         !nativeReady &&
         !state.connectionUnavailable &&
+        !needsRecovery &&
         !startingAgent &&
         acpWorkerState === "running" && (
           <div
             className="border-b border-surface-700 px-4 py-2 text-xs text-text-muted"
             data-testid="native-channel-unknown"
           >
-            Native input readiness is unconfirmed. The transcript remains available.
+            The agent is not ready to receive messages. You can still read your saved messages.
           </div>
         )}
+      {reason && <IntegrationLostBanner reason={reason} />}
       {variant === "trashed" && <TrashedWorkerStoppedBanner sessionId={sessionId} onRestore={onRestore} />}
       {variant === "archived" && <ArchivedWorkerStoppedBanner sessionId={sessionId} />}
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
-      {variant === "generic" && !recovery && !state.lastError && (
-        <WorkerStoppedBanner
-          sessionId={sessionId}
-          restartFailure={state.restartFailure}
-          sentStopped={state.restartStoppedSent}
-        />
-      )}
       {state.workerRestarting && !startupError && !reason && !state.workerStopped && !recovery && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
-      {!reason && startingAgent ? (
+      {(needsRecovery || clockAgent !== null) && (
         <StartupWaitLine
+          key={`${sessionId}:${state.restartEpoch}`}
           sessionId={sessionId}
-          agent={startingAgent}
+          agent={clockAgent ?? state.agent ?? tool ?? "agent"}
+          visible={needsRecovery || visibleStart}
+          unresolved={needsRecovery}
+          canType={state.establishmentRevision === null || state.promptWakeEligible}
+          preparedRetry={state.preparedRetry}
+          retrySame={state.retrySame}
           sentPending={state.turnActive || state.hostPromptIntent != null}
           queuedPending={state.queuedPrompts.length > 0}
-          canRestart={canRestart && !recovery}
+          canRestart={
+            canRestart &&
+            !recovery &&
+            !trashedAt &&
+            !archivedAt &&
+            !snoozedUntil &&
+            (needsRecovery || state.connectionUnavailable === null)
+          }
           restartEpoch={state.restartEpoch}
-          sentStopped={state.restartStoppedSent}
           establishmentRevision={state.establishmentRevision}
-          onRestarted={onStartupRestarted}
-          onRestartFailed={onRestartFailed}
+          onRestarted={reportRestart}
+          onRestartFailed={reportRestartFailure}
         />
-      ) : (
-        acpWorkerState === "resuming" &&
-        healthy &&
-        state.lastSeq > 0 && (
-          <PulseBanner>
-            Resuming structured view worker… cached transcript still available. Queued prompts will send once the agent
-            is back online.
-          </PulseBanner>
-        )
+      )}
+      {!visibleStart && !needsRecovery && acpWorkerState === "resuming" && healthy && state.lastSeq > 0 && (
+        <PulseBanner>
+          Resuming structured view worker… cached transcript still available. Queued prompts will send once the agent is
+          back online.
+        </PulseBanner>
       )}
       {!reason &&
         showWorkerStoppingBanner({
@@ -209,7 +269,7 @@ export function SessionBanners({
           requestBusy={state.inflightPromptIds.length > 0}
           onAttach={onAttach}
           onRetryOperation={onRetryOperation}
-          onRestarted={onRestarted}
+          onRestarted={onRecoveryRestarted}
         />
       )}
       {errorMessage && <InteractionErrorBanner message={errorMessage} onDismiss={dismissError} />}
@@ -217,18 +277,57 @@ export function SessionBanners({
   );
 }
 
-function NativeChannelNotice({ observation, current }: { observation: AcpConnectionUnavailability; current: boolean }) {
+function NativeChannelNotice({
+  observation,
+  current,
+  children,
+}: {
+  observation: AcpConnectionUnavailability;
+  current: boolean;
+  children?: ReactNode;
+}) {
   return (
     <div
-      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs text-status-warning"
+      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs text-status-warning-text"
       data-testid={current ? "native-channel-unavailable" : "native-channel-diagnostic"}
     >
-      <div className="font-medium">{current ? "Native input unavailable" : "Previous native-channel diagnostic"}</div>
+      <div className="font-medium">{current ? "Cannot send messages to the agent" : "Earlier connection problem"}</div>
       <div className="mt-0.5">
-        {observation.cause.replaceAll("_", " ")} ({observation.source}; {observation.phase}).
-        {current &&
-          " The retained conversation has not been replaced. Channel loss alone does not prove the process exited."}
+        {observation.source === "native" || observation.source === "control"
+          ? "The connection to the agent was lost."
+          : "We could not confirm the connection to the agent."}{" "}
+        Your saved messages are still available.
       </div>
+      {children}
+    </div>
+  );
+}
+
+function RestartDisconnectedAgent({ sessionId, onRestarted }: { sessionId: string; onRestarted: () => void }) {
+  const { state, error, respawn } = useRespawnSession(sessionId, sessionId, { restart: "recovery" });
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return (
+    <div className="mt-2">
+      <p>
+        Restart keeps your saved conversation but may interrupt work still running. It will not resend earlier messages.
+      </p>
+      <button
+        type="button"
+        className={`${BUTTON_SECONDARY_SM} mt-2`}
+        disabled={state === "retrying" || state === "ok"}
+        onClick={async () => {
+          if ((await respawn()) && mounted.current) onRestarted();
+        }}
+      >
+        {state === "retrying" ? "Restarting…" : "Restart session"}
+      </button>
+      {error && <p role="alert">{error}</p>}
     </div>
   );
 }
@@ -242,52 +341,59 @@ const RESTART_OFFERED_AFTER_S = 30;
 const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
 /** The one line shown while a new Session starts: the Agent, an elapsed count and
- *  Starting's breathe glyph. Mounting or a restart starts the count; unmounting resets it. */
+ *  Starting's breathe glyph. An episode's mount or accepted restart starts the count. */
 export function StartupWaitLine({
   sessionId,
   agent,
-  sentPending,
+  visible = true,
+  unresolved = false,
+  canType = true,
+  preparedRetry = false,
+  retrySame = false,
+  sentPending = false,
   queuedPending,
   canRestart,
   restartEpoch,
-  sentStopped,
   establishmentRevision = null,
   onRestarted,
   onRestartFailed,
 }: {
   sessionId: string;
   agent: string;
-  /** A sent prompt waits on this start; a restart stops it. */
-  sentPending: boolean;
+  /** False through a transient poll that hides the line without ending the startup episode. */
+  visible?: boolean;
+  unresolved?: boolean;
+  canType?: boolean;
+  preparedRetry?: boolean;
+  retrySame?: boolean;
   /** Queued prompts wait on this start; the Daemon sends them to the replacement. */
   queuedPending: boolean;
   canRestart: boolean;
   restartEpoch: number;
-  /** A restart stopped the sent message and it hasn't been sent again. */
-  sentStopped: boolean;
+  sentPending?: boolean;
+  onRestarted?: (epoch: number) => void;
+  onRestartFailed?: (epoch: number, message: string, code?: string) => void;
   establishmentRevision?: EstablishmentRevision | null;
-  onRestarted?: (epoch: number, stoppedSent: boolean) => void;
-  onRestartFailed?: (epoch: number, message: string, stoppedSent: boolean) => void;
 }) {
   const [startedAt, setStartedAt] = useState(() => Date.now());
-  const [seconds, setSeconds] = useState(0);
-  const [frame, setFrame] = useState(0);
-  const [still] = useState(reducedMotion);
   const mounted = useRef(true);
   const [confirmation, setConfirmation] = useState<{ sessionId: string; revision: EstablishmentRevision } | null>(null);
   const [freshError, setFreshError] = useState<string | null>(null);
+  const [retryingSelection, setRetryingSelection] = useState(false);
   const currentSession = useRef(sessionId);
   const currentRevision = useRef(establishmentRevision);
+  const visibleRef = useRef(visible);
   useLayoutEffect(() => {
     if (currentSession.current !== sessionId) {
       setConfirmation(null);
       setFreshError(null);
       setStartedAt(Date.now());
-      setSeconds(0);
     }
     currentSession.current = sessionId;
     currentRevision.current = establishmentRevision;
-  }, [sessionId, establishmentRevision]);
+    visibleRef.current = visible;
+  }, [sessionId, establishmentRevision, visible]);
+  if (!visible && confirmation) setConfirmation(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -299,28 +405,20 @@ export function StartupWaitLine({
     error: restartError,
     respawn,
   } = useRespawnSession(sessionId, sessionId, {
-    restart: true,
-    // A mounted line shows the failure itself; once the restart's stop has unmounted it, or for a server
-    // error, which only follows the stop, the stopped banner names it.
-    onFailed: (status, error) => {
+    restart: "recovery",
+    // The line may unmount while the request runs. Keep the failure for the stopped banner
+    // when the line is gone or a server error may have arrived after stopping the worker.
+    onFailed: (status, error, _detail, code) => {
       if (currentSession.current !== sessionId) return;
-      if ((status !== null && status >= 500) || !mounted.current) onRestartFailed?.(restartEpoch, error, sentPending);
+      if ((status !== null && status >= 500) || !mounted.current || !visibleRef.current) {
+        onRestartFailed?.(restartEpoch, error, code);
+      }
     },
   });
-  useEffect(() => {
-    const tick = setInterval(() => setSeconds(Math.floor((Date.now() - startedAt) / 1000)), 1000);
-    return () => clearInterval(tick);
-  }, [startedAt]);
-  useEffect(() => {
-    if (still) return;
-    const spin = setInterval(() => setFrame((f) => (f + 1) % RATTLES.breathe.frames.length), RATTLES.breathe.interval);
-    return () => clearInterval(spin);
-  }, [still]);
-  const glyph = still ? "⣿" : RATTLES.breathe.frames[frame];
-  const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const restart = async () => {
     const frozen = confirmation;
     if (
+      !canRestart ||
       !frozen ||
       !mounted.current ||
       frozen.sessionId !== currentSession.current ||
@@ -331,89 +429,159 @@ export function StartupWaitLine({
       setFreshError("The conversation changed. Review Start fresh again.");
       return;
     }
-    const epoch = restartEpoch;
-    const stopsSent = sentPending;
+    setRetryingSelection(false);
     const restarted = await respawn({ revision: frozen.revision, action: "fresh" });
     if (currentSession.current !== frozen.sessionId) return;
     if (mounted.current) setConfirmation(null);
-    if (!restarted) return;
-    onRestarted?.(epoch, stopsSent);
-    if (mounted.current) {
-      setStartedAt(Date.now());
-      setSeconds(0);
-    }
+    if (restarted) reportRestart();
+  };
+  const retrySelection = async () => {
+    const revision = establishmentRevision;
+    if (!canRestart || (!preparedRetry && !retrySame) || revision === null) return;
+    setRetryingSelection(true);
+    setFreshError(null);
+    const restarted = await respawn(retrySame ? { revision, action: "same" } : undefined);
+    if (restarted && currentSession.current === sessionId) reportRestart();
+  };
+  const reportRestart = () => {
+    onRestarted?.(restartEpoch);
+    if (mounted.current) setStartedAt(Date.now());
   };
   const costId = useId();
-  const cost = [
-    sentPending && `Restarting stops the message you sent. Send it again once ${agent} is ready.`,
-    !sentPending && sentStopped && `The message you sent was stopped. Send it again once ${agent} is ready.`,
-    queuedPending && `Queued messages are sent once ${agent} is ready.`,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  const offerRestart =
-    canRestart && (seconds >= RESTART_OFFERED_AFTER_S || restartState === "retrying" || restartState === "failed");
-  return (
-    <div
-      data-testid="startup-wait-line"
-      // Right padding below md clears the header collapse toggle that overhangs this edge.
-      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-surface-700/60 bg-surface-850 py-2 pl-4 pr-12 text-xs text-text-muted md:pr-4"
-    >
-      <span aria-hidden className="w-3 shrink-0 font-mono text-text-secondary">
-        {glyph}
-      </span>
-      <span className="min-w-0 flex-1 wrap-anywhere">
-        {seconds < STILL_STARTING_AFTER_S ? `Starting ${agent}… You can type now.` : `Still starting ${agent}…`}
-      </span>
-      <span data-testid="startup-wait-elapsed" className="ml-auto shrink-0 font-mono tabular-nums">
-        {elapsed}
-      </span>
-      {offerRestart && (
-        <div className="shrink-0">
+  if (!visible) return null;
+  const cost = sentPending
+    ? "Unsent messages stay queued. Messages already delivered are not sent again."
+    : queuedPending
+      ? "Unsent messages stay queued."
+      : "";
+  const renderLine = (seconds: number, glyph: string) => {
+    const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    const offerRestart =
+      canRestart &&
+      (unresolved || seconds >= RESTART_OFFERED_AFTER_S || restartState === "retrying" || restartState === "failed");
+    return (
+      <div
+        data-testid={unresolved ? "conversation-recovery-line" : "startup-wait-line"}
+        // Right padding below md clears the header collapse toggle that overhangs this edge.
+        className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-surface-700/60 bg-surface-850 py-2 pl-4 pr-12 text-xs md:text-meta text-text-muted md:pr-4"
+      >
+        {unresolved ? (
+          <span className="min-w-0 flex-1 wrap-anywhere">
+            {retrySame
+              ? "The agent could not open this conversation. Your messages are saved."
+              : "We could not confirm which conversation can receive messages. Your saved messages are still available."}
+            {retrySame && offerRestart && " Retry, or start fresh without the earlier context."}
+          </span>
+        ) : (
+          <>
+            <span aria-hidden className="w-3 shrink-0 font-mono text-text-secondary">
+              {glyph}
+            </span>
+            <span className="min-w-0 flex-1 wrap-anywhere">
+              {seconds < STILL_STARTING_AFTER_S
+                ? `Starting ${agent}…${canType ? " You can type now." : ""}`
+                : `Still starting ${agent}…`}
+            </span>
+            <span data-testid="startup-wait-elapsed" className="ml-auto shrink-0 font-mono tabular-nums">
+              {elapsed}
+            </span>
+          </>
+        )}
+        {offerRestart && (preparedRetry || retrySame) && establishmentRevision !== null && (
           <button
             type="button"
-            className={BUTTON_SECONDARY_SM}
+            className={`${BUTTON_SECONDARY_SM} shrink-0`}
+            disabled={restartState === "retrying" || confirmation !== null}
+            aria-busy={restartState === "retrying" && retryingSelection}
+            onClick={retrySelection}
+          >
+            {restartState === "retrying" && retryingSelection ? "Retrying…" : "Retry"}
+          </button>
+        )}
+        {offerRestart && (
+          <button
+            type="button"
+            className={`${BUTTON_SECONDARY_SM} shrink-0`}
             data-testid="startup-wait-restart"
-            aria-label={`Start fresh ${agent}`}
+            aria-label={unresolved ? "Start fresh" : `Start fresh ${agent}`}
             disabled={restartState === "retrying" || establishmentRevision === null}
-            aria-busy={restartState === "retrying"}
             title={establishmentRevision === null ? "Waiting for current conversation state." : undefined}
             aria-describedby={cost ? costId : undefined}
+            aria-busy={restartState === "retrying" && !retryingSelection}
             onClick={() => {
-              const revision = currentRevision.current;
-              if (revision === null) return;
+              if (establishmentRevision === null) return;
               setFreshError(null);
-              setConfirmation({ sessionId: currentSession.current, revision });
+              setConfirmation({ sessionId, revision: establishmentRevision });
             }}
           >
-            {restartState === "retrying" && <Spinner />}
-            {restartState === "retrying" ? "Starting fresh…" : "Start fresh"}
+            {restartState === "retrying" && !retryingSelection && <Spinner />}
+            {restartState === "retrying" && !retryingSelection ? "Starting fresh…" : "Start fresh"}
           </button>
-        </div>
-      )}
-      {offerRestart && cost && (
-        <span id={costId} data-testid="startup-wait-restart-cost" className="basis-full">
-          {cost}
-        </span>
-      )}
-      {(freshError || (restartState === "failed" && restartError)) && (
-        <span data-testid="startup-wait-restart-error" className="basis-full text-status-error-text">
-          {freshError ?? `Restart failed: ${restartError}`}
-        </span>
-      )}
-      {confirmation?.sessionId === sessionId && (
-        <StartupFreshDialog agent={agent} onConfirm={restart} onCancel={() => setConfirmation(null)} />
-      )}
-    </div>
+        )}
+        {offerRestart && cost && (
+          <span id={costId} data-testid="startup-wait-restart-cost" className="basis-full">
+            {cost}
+          </span>
+        )}
+        {(freshError || (restartState === "failed" && restartError)) && (
+          <span data-testid="startup-wait-restart-error" className="basis-full text-status-error-text">
+            {freshError ?? restartError}
+          </span>
+        )}
+        {canRestart && confirmation?.sessionId === sessionId && (
+          <StartupFreshDialog
+            agent={agent}
+            unresolved={unresolved}
+            cost={cost}
+            onConfirm={restart}
+            onCancel={() => setConfirmation(null)}
+          />
+        )}
+      </div>
+    );
+  };
+  return unresolved ? (
+    renderLine(0, "")
+  ) : (
+    <StartupClock key={startedAt} startedAt={startedAt}>
+      {renderLine}
+    </StartupClock>
   );
+}
+
+/** Only a visible clock ticks; a reappearing line counts from its original time. */
+function StartupClock({
+  startedAt,
+  children,
+}: {
+  startedAt: number;
+  children: (seconds: number, glyph: string) => ReactNode;
+}) {
+  const [seconds, setSeconds] = useState(() => Math.floor((Date.now() - startedAt) / 1000));
+  const [frame, setFrame] = useState(0);
+  const [still] = useState(reducedMotion);
+  useEffect(() => {
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - startedAt) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+  useEffect(() => {
+    if (still) return;
+    const spin = setInterval(() => setFrame((f) => (f + 1) % RATTLES.breathe.frames.length), RATTLES.breathe.interval);
+    return () => clearInterval(spin);
+  }, [still]);
+  return children(seconds, still ? "⣿" : (RATTLES.breathe.frames[frame] ?? "⣿"));
 }
 
 function StartupFreshDialog({
   agent,
+  unresolved,
+  cost,
   onConfirm,
   onCancel,
 }: {
   agent: string;
+  unresolved: boolean;
+  cost: string;
   onConfirm: () => Promise<void>;
   onCancel: () => void;
 }) {
@@ -435,23 +603,25 @@ function StartupFreshDialog({
         </>
       }
     >
-      <p className="text-[13px] text-text-secondary">
-        Start a fresh {agent} conversation? This stops the current start. Your message will not be resent; send it once
-        the agent is ready.
+      <p className="text-meta text-text-secondary">
+        {unresolved
+          ? "Start a new conversation? Your saved messages stay visible, but the new conversation starts without the old context."
+          : `Start a fresh ${agent} conversation? This stops the current start. Any saved messages stay visible, but the new conversation starts without the old context.`}
+        {cost && ` ${cost}`}
       </p>
     </Dialog>
   );
 }
 
 const PULSE_TONES = {
-  warning: ["border-status-warning/30 bg-status-warning/10 text-status-warning", "bg-status-warning"],
+  warning: ["border-status-warning/30 bg-status-warning/10 text-status-warning-text", "bg-status-warning"],
   sky: ["border-sky-900/60 bg-sky-950/40 text-sky-200", "bg-sky-400"],
 } as const;
 
 function PulseBanner({ tone = "warning", children }: { tone?: keyof typeof PULSE_TONES; children: React.ReactNode }) {
   const [box, dot] = PULSE_TONES[tone];
   return (
-    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs`}>
+    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs md:text-meta`}>
       <span className={`inline-block h-2 w-2 animate-pulse rounded-full ${dot}`} aria-hidden />
       <span>{children}</span>
     </div>
@@ -476,7 +646,7 @@ function ChipBanner({
 }) {
   const [box, dim] = CHIP_TONES[tone];
   return (
-    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs`}>
+    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs md:text-meta`}>
       <span aria-hidden className="text-base leading-none">
         {icon}
       </span>
@@ -499,30 +669,13 @@ function InteractionErrorBanner({
   children?: React.ReactNode;
   title?: string;
 }) {
-  if (onDismiss && !children) {
-    return (
-      <WarningStrip title={title} onDismiss={onDismiss}>
-        <span className="block">{message}</span>
-      </WarningStrip>
-    );
-  }
   return (
-    <div className="flex items-start justify-between gap-3 border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-status-warning">
-      <div className="flex-1 min-w-0">
-        <div className="text-xs font-medium">{title}</div>
-        <div className="mt-0.5 text-xs text-status-warning/90 break-words">{message}</div>
-        {children}
-      </div>
-      {onDismiss && (
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="shrink-0 rounded-md border border-status-warning/40 bg-status-warning/20 px-2 py-1 text-[10px] font-mono uppercase tracking-wide text-status-warning hover:bg-status-warning/30"
-        >
-          Dismiss
-        </button>
-      )}
-    </div>
+    <WarningStrip title={title} onDismiss={onDismiss}>
+      <span className="block" data-testid="interaction-error">
+        {message}
+      </span>
+      {children}
+    </WarningStrip>
   );
 }
 
@@ -820,66 +973,18 @@ function StoppedPanel({
 }) {
   return (
     <div
-      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-3 text-status-warning"
+      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-3 text-status-warning-text"
       data-testid={testId}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <div className="text-sm font-medium">{title}</div>
-          <div className="mt-1 text-xs text-status-warning/90">{children}</div>
+          <div className="mt-1 text-xs md:text-meta">{children}</div>
         </div>
         {action}
       </div>
       {footer}
     </div>
-  );
-}
-
-function WorkerStoppedBanner({
-  sessionId,
-  restartFailure,
-  sentStopped,
-}: {
-  sessionId: string;
-  restartFailure: string | null;
-  sentStopped: boolean;
-}) {
-  const { state: retryState, error: retryError, respawn: handleReconnect } = useRespawnSession(sessionId);
-  return (
-    <StoppedPanel
-      title="Structured view worker stopped"
-      action={
-        <button
-          type="button"
-          onClick={() => void handleReconnect()}
-          disabled={retryState === "retrying"}
-          className={WARNING_BUTTON}
-        >
-          {retryState === "retrying" ? "Reconnecting…" : "Reconnect"}
-        </button>
-      }
-      footer={
-        <>
-          {restartFailure && (
-            <div data-testid="worker-stopped-restart-failure" className="mt-2 text-xs text-status-warning/90">
-              Restart failed: {restartFailure}
-              {sentStopped && " The message you sent was stopped. Send it again once you reconnect."}
-            </div>
-          )}
-          {retryState === "ok" && (
-            <div className="mt-2 text-xs text-status-running">
-              Spawn requested. The composer will re-enable when the agent is back online.
-            </div>
-          )}
-          {retryState === "failed" && retryError && (
-            <div className="mt-2 text-xs text-status-warning/90">Reconnect failed: {retryError}</div>
-          )}
-        </>
-      }
-    >
-      The agent was terminated via <code className="rounded bg-status-warning/30 px-1">aoe acp stop</code> or an
-      equivalent external teardown. New prompts are disabled until you reconnect.
-    </StoppedPanel>
   );
 }
 

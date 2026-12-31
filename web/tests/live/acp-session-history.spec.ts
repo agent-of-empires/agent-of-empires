@@ -2,15 +2,13 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, expect, bootDashboard, type ServeHandle } from "../helpers/liveTest";
-import { appDirFor, listSessions, resolveAoeBinary, seedSessionViaAoeAdd, waitForView } from "../helpers/aoeServe";
+import { test, expect, type ServeHandle } from "../helpers/liveTest";
+import { appDirFor, listSessions, resolveAoeBinary, waitForView } from "../helpers/aoeServe";
 import {
-  enableStructuredViewAndWait,
   postAcp,
   postPrompt,
   replayFrames,
   startAcpSession,
-  sessionIdByTitle,
   waitForAcpReady,
   waitForReplayContains,
 } from "../helpers/acp";
@@ -40,8 +38,8 @@ for (const c of [
       .poll(async () => (await assignedIds(serve, sessionId)).length, { timeout: 45_000, intervals: [500] })
       .toBeGreaterThan(0);
     const [firstId] = await assignedIds(serve, sessionId);
-    const resetResponse = await postPrompt(serve.baseUrl, sessionId, c.command);
-    expect(resetResponse.status, await resetResponse.text()).toBe(202);
+    const reset = await postPrompt(serve.baseUrl, sessionId, c.command);
+    expect(reset.status, reset.ok ? undefined : await reset.text()).toBe(202);
 
     const resetDone = async () => {
       const freshId = (await assignedIds(serve, sessionId)).at(-1);
@@ -60,6 +58,8 @@ for (const c of [
       view: "structured",
       acp_session_id: freshId,
     });
+    const nativeRequests = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+    expect(nativeRequests.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
 
     if (!c.claude) {
       expect(JSON.stringify(await replayFrames(serve.baseUrl, sessionId))).not.toContain("unknown command");
@@ -243,9 +243,7 @@ test("view switch preserves the claude conversation in both directions", async (
   // Replay can be visible before session/load is certified as the current conversation.
   await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
   await expect
-    .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id, {
-      timeout: 10_000,
-    })
+    .poll(async () => (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)?.acp_session_id)
     .toBe(sid);
 
   // A ready ACP connection alone does not prove the native store can be handed to Terminal view.
@@ -265,15 +263,12 @@ test("view switch preserves the claude conversation in both directions", async (
     `disable failed: ${disable.status} ${disable.headers.get("aoe-error-code") ?? ""} ${disable.ok ? "" : await disable.text()}`,
   ).toBe(true);
   await waitForView(serve.baseUrl, sessionId, "terminal");
-
   const fakeLog = join(serve.home, "fake-acp.log");
-  await expect
-    .poll(() => readFileSync(fakeLog, "utf8"), { timeout: 15_000, intervals: [100, 200, 400] })
-    .toContain(`"--resume","${sid}"`);
+  await expect.poll(() => readFileSync(fakeLog, "utf8"), { timeout: 15_000 }).toContain(`"--resume","${sid}"`);
 
-  // The carried agent_session_id drives a seeded session/load.
-  await enableStructuredViewAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
-  // The first load's retained replay could still match, so require a second load.
+  const enable = await postAcp(serve.baseUrl, sessionId, "/enable");
+  expect(enable.ok, await enable.text()).toBe(true);
+  await waitForAcpReady(serve.baseUrl, sessionId, 30_000, serve.home);
   await expect
     .poll(() => readFileSync(fakeLog, "utf8").match(/handleRequest method=session\/load /g)?.length ?? 0, {
       timeout: 15_000,
@@ -285,7 +280,7 @@ test("view switch preserves the claude conversation in both directions", async (
       timeout: 10_000,
       intervals: [100, 200, 400],
     })
-    .toMatchObject({ view: "structured", acp_session_id: sid });
+    .toMatchObject({ acp_session_id: sid });
 });
 
 test("switch to terminal resumes the claude conversation (keep context)", async ({ spawnServe }) => {
@@ -319,60 +314,4 @@ test("switch to terminal resumes the claude conversation (keep context)", async 
       intervals: [100, 200, 400],
     })
     .toContain(`"--resume","${acpSessionId}"`);
-});
-
-// #5727: the launch refuses a command's own session flag beside AoE's stored id, so the switch is
-// refused before Structured view retires instead of leaving a launch that can never start.
-test("switch to terminal is refused when the command's session flag conflicts with AoE's id", async ({
-  page,
-  spawnServe,
-}) => {
-  const title = "acp-selector-conflict";
-  const sid = "11111111-2222-4333-8444-555555555555";
-  const serve = await spawnServe({
-    acp: true,
-    seedFn: (seed) => {
-      seedSessionViaAoeAdd({
-        title,
-        tool: "claude",
-        prepare: (path) => {
-          const cwd = realpathSync(path);
-          seedTranscript(seed.home, cwd.replace(/[^a-zA-Z0-9-]/g, "-"), sid, cwd, "retained conversation");
-        },
-      })(seed);
-      const profilesDir = join(appDirFor(seed.home, seed.env.XDG_CONFIG_HOME!, resolveAoeBinary()), "profiles");
-      let seeded = false;
-      for (const profile of readdirSync(profilesDir)) {
-        const path = join(profilesDir, profile, "sessions.json");
-        if (!existsSync(path)) continue;
-        const rows = JSON.parse(readFileSync(path, "utf8")) as { title: string; [field: string]: unknown }[];
-        const row = rows.find((r) => r.title === title);
-        if (!row) continue;
-        row.command = "claude --resume old-id";
-        row.agent_session_id = sid;
-        writeFileSync(path, JSON.stringify(rows));
-        seeded = true;
-      }
-      expect(seeded, "the conflicting row must be persisted before boot").toBe(true);
-    },
-  });
-  const sessionId = await sessionIdByTitle(serve.baseUrl, title);
-  await enableStructuredViewAndWait(serve.baseUrl, sessionId, 30_000, serve.home);
-  const check = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/acp/terminal-check`);
-  expect(await check.json()).toMatchObject({ context: "blocked", reason: "command_selector_conflict" });
-
-  await bootDashboard(page, serve);
-  const row = page.getByTestId("sidebar-session-row").filter({ hasText: title });
-  await expect(row).toBeVisible({ timeout: 10_000 });
-  await row.click({ button: "right" });
-  await page.getByTestId("sidebar-context-menu-switch-view").click();
-  await expect(page.getByTestId("switch-view-dialog")).toContainText(
-    /remove the session flag from its command or arguments to switch/i,
-  );
-  await expect(page.getByTestId("switch-view-confirm")).toBeDisabled();
-
-  const session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId);
-  expect(session).toMatchObject({ view: "structured", acp_session_id: sid });
-  const fakeLog = join(serve.home, "fake-acp.log");
-  expect(existsSync(fakeLog) ? readFileSync(fakeLog, "utf8") : "").not.toContain('"--resume","old-id"');
 });

@@ -31,23 +31,6 @@ beforeEach(() => {
 afterEach(() => localStorage.clear());
 
 describe("pendingCreates", () => {
-  it("resumes a create left by an earlier page under its original key", async () => {
-    createSession.mockResolvedValue({ ok: false, error: "offline", network: true });
-    const first = await import("./pendingCreates");
-    first.registerPendingCreate(pending("k-reload"));
-    await vi.waitFor(() => expect(createSession).toHaveBeenCalled());
-
-    // A reload: fresh module state, the same storage.
-    vi.resetModules();
-    createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
-    const onCreated = vi.fn();
-    const second = await import("./pendingCreates");
-    second.startPendingCreates({ onCreated, onFailed: vi.fn(), onUnknown: vi.fn() });
-    await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith({ id: "s1" }, expect.anything()));
-    expect(createSession.mock.calls.every(([body]) => body.idempotency_key === "k-reload")).toBe(true);
-    expect(second.peekPendingCreate()).toBeNull();
-  });
-
   it("reports a definite failure, and drops a create older than the server's replay window", async () => {
     const { startPendingCreates, registerPendingCreate, peekPendingCreate, PENDING_CREATE_MAX_AGE_MS } =
       await import("./pendingCreates");

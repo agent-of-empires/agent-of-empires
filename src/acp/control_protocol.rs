@@ -24,16 +24,16 @@ pub const MAX_CONTROL_QUEUE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Actual cached handshake replies and replay fences may borrow these slots.
 /// Further management waits for real writes; the byte bound is unchanged.
-pub(crate) const CONTROL_BOOTSTRAP_RESERVED_FRAMES: usize = 2;
+pub const CONTROL_BOOTSTRAP_RESERVED_FRAMES: usize = 2;
 
 /// An ordered adapter shed marker, retained completion and sticky loss can
 /// each add one item beyond the ordinary queue. Completion bytes use the actual
 /// cached wire length; the shed and loss markers have fixed byte reservations.
-pub(crate) const CONTROL_REPLAY_RESERVED_FRAMES: usize = 3;
+pub const CONTROL_REPLAY_RESERVED_FRAMES: usize = 3;
 pub(super) const MAX_COMPLETION_MARKER_BYTES: usize = 16 * 1024;
-pub(crate) const MAX_NATIVE_LOSS_FRAME_BYTES: usize = 256;
+pub const MAX_NATIVE_LOSS_FRAME_BYTES: usize = 256;
 
-pub(crate) fn session_scoped_callback(method: &str, params: &serde_json::Value) -> bool {
+pub fn session_scoped_callback(method: &str, params: &serde_json::Value) -> bool {
     params.get("sessionId").is_some()
         || (params.get(0).is_some()
             && matches!(
@@ -47,6 +47,13 @@ pub(crate) fn session_scoped_callback(method: &str, params: &serde_json::Value) 
                     | "terminal/wait_for_exit"
                     | "terminal/kill"
             ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentErrorOrigin {
+    Adapter,
+    Runner,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,11 +73,11 @@ pub struct HandshakeFailure {
 }
 
 impl HandshakeFailure {
-    pub(crate) fn new(origin: HandshakeFailureOrigin, error: serde_json::Value) -> Self {
+    pub fn new(origin: HandshakeFailureOrigin, error: serde_json::Value) -> Self {
         Self { origin, error }
     }
 
-    pub(crate) fn into_frame(self, method: &str) -> ControlBody {
+    pub fn into_frame(self, method: &str) -> ControlBody {
         ControlBody::HandshakeFailed {
             method: method.to_owned(),
             origin: self.origin,
@@ -103,7 +110,7 @@ pub enum NativeChannelAvailability {
     Debug, Clone, Default, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification,
 )]
 #[notification(method = "_aoe/native_channel_lost")]
-pub(crate) struct NativeChannelLostMarker {}
+pub struct NativeChannelLostMarker {}
 
 /// Runner-minted [`ControlBody::Notify`] queued right after an established
 /// session's [`ControlBody::SessionReady`]. Frames go out handshake first, so
@@ -128,7 +135,7 @@ pub struct NativeReplayDelivery {
 }
 
 impl NativeReplayDelivery {
-    pub(crate) fn original(closure: NativeReplayClosure) -> Self {
+    pub fn original(closure: NativeReplayClosure) -> Self {
         Self {
             after: 0,
             through: closure.notifications,
@@ -136,7 +143,7 @@ impl NativeReplayDelivery {
         }
     }
 
-    pub(crate) fn matches(self, closure: NativeReplayClosure) -> bool {
+    pub fn matches(self, closure: NativeReplayClosure) -> bool {
         self.after <= self.through
             && self.through == closure.notifications
             && !self.lost
@@ -157,7 +164,7 @@ pub struct NativeReplayFrame {
 /// Opt-in Native root lifecycle, independent from a host request or Written window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum NativeAutonomousSource {
+pub enum NativeAutonomousSource {
     Irc,
     BackgroundDelivery,
     CustomMessage,
@@ -167,20 +174,20 @@ pub(crate) enum NativeAutonomousSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum NativeAutonomousPhase {
+pub enum NativeAutonomousPhase {
     Started,
     Ended,
 }
 
 impl NativeAutonomousPhase {
-    pub(crate) fn method(self) -> &'static str {
+    pub fn method(self) -> &'static str {
         match self {
             Self::Started => "_omp/autonomous_turn/start",
             Self::Ended => "_omp/autonomous_turn/end",
         }
     }
 
-    pub(crate) fn from_method(method: &str) -> Option<Self> {
+    pub fn from_method(method: &str) -> Option<Self> {
         match method {
             "_omp/autonomous_turn/start" => Some(Self::Started),
             "_omp/autonomous_turn/end" => Some(Self::Ended),
@@ -191,17 +198,17 @@ impl NativeAutonomousPhase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct NativeAutonomousNotification {
-    pub(crate) version: u8,
-    pub(crate) session_id: String,
-    pub(crate) run_id: uuid::Uuid,
-    pub(crate) source: NativeAutonomousSource,
+pub struct NativeAutonomousNotification {
+    pub version: u8,
+    pub session_id: String,
+    pub run_id: uuid::Uuid,
+    pub source: NativeAutonomousSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) stop_reason: Option<String>,
+    pub stop_reason: Option<String>,
 }
 
 impl NativeAutonomousNotification {
-    pub(crate) fn validate(&self, phase: NativeAutonomousPhase) -> Result<()> {
+    pub fn validate(&self, phase: NativeAutonomousPhase) -> Result<()> {
         anyhow::ensure!(
             self.version == 1
                 && !self.session_id.is_empty()
@@ -216,51 +223,58 @@ impl NativeAutonomousNotification {
 /// Allocated by the original physical actor, never by an attachment or SDK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeAutonomousStamp {
-    pub(crate) run_id: uuid::Uuid,
-    pub(crate) ordinal: u64,
-    pub(crate) source: NativeAutonomousSource,
-    pub(crate) phase: NativeAutonomousPhase,
+pub struct NativeAutonomousStamp {
+    pub run_id: uuid::Uuid,
+    pub ordinal: u64,
+    pub source: NativeAutonomousSource,
+    pub phase: NativeAutonomousPhase,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeNotifyEvidence {
     /// Physical transport/row provenance, never content authorship or an ACK.
-    pub(crate) physical_source: Option<crate::acp::state::NativePhysicalSource>,
-    pub(crate) session_stamp: Option<crate::acp::establishment::NativeSessionStamp>,
+    pub physical_source: Option<crate::acp::state::NativePhysicalSource>,
+    pub session_stamp: Option<crate::acp::establishment::NativeSessionStamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) original_request_stamp: Option<crate::acp::establishment::OriginalRequestStamp>,
+    pub original_request_stamp: Option<crate::acp::establishment::OriginalRequestStamp>,
     /// Sparse resource START authority only; never public Session scope or RPC correlation.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) resource_start_stamp: Option<crate::acp::establishment::NativeSessionStamp>,
-    pub(crate) prompt_observation: Option<crate::acp::protocol::AcpPromptObservation>,
+    pub resource_start_stamp: Option<crate::acp::establishment::NativeSessionStamp>,
+    pub prompt_observation: Option<crate::acp::protocol::AcpPromptObservation>,
+    /// The unique written root prompt for traffic addressed elsewhere. Only a
+    /// source-qualified child route may use it, and only as a heartbeat.
+    /// Older runners omit it: absence never qualifies a child-addressed
+    /// frame as prompt activity. This is backward-readable by the daemon;
+    /// older daemons with strict evidence decoding cannot read the new field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) autonomous: Option<NativeAutonomousStamp>,
+    pub child_prompt_window_id: Option<crate::acp::protocol::AcpPromptWindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous: Option<NativeAutonomousStamp>,
 }
 
 /// Private daemon-to-SDK relay marker; never accepted from the Native peer.
-pub(crate) const NATIVE_AUTONOMOUS_SNAPSHOT_METHOD: &str = "_aoe/native_autonomous_snapshot";
+pub const NATIVE_AUTONOMOUS_SNAPSHOT_METHOD: &str = "_aoe/native_autonomous_snapshot";
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeAutonomousSnapshotEnvelope {
-    pub(crate) snapshot: std::sync::Arc<NativeAutonomousSnapshot>,
-    pub(crate) wire_bytes: usize,
+pub struct NativeAutonomousSnapshotEnvelope {
+    pub snapshot: std::sync::Arc<NativeAutonomousSnapshot>,
+    pub wire_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeAutonomousFrame {
-    pub(crate) notification: NativeAutonomousNotification,
-    pub(crate) evidence: NativeNotifyEvidence,
+    pub notification: NativeAutonomousNotification,
+    pub evidence: NativeNotifyEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeAutonomousSnapshot {
-    pub(crate) started: std::sync::Arc<NativeAutonomousFrame>,
-    pub(crate) ended: Option<std::sync::Arc<NativeAutonomousFrame>>,
+    pub started: std::sync::Arc<NativeAutonomousFrame>,
+    pub ended: Option<std::sync::Arc<NativeAutonomousFrame>>,
 }
 
 impl NativeAutonomousFrame {
@@ -303,7 +317,7 @@ impl NativeAutonomousFrame {
 }
 
 impl NativeAutonomousSnapshot {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         self.started.validate(NativeAutonomousPhase::Started)?;
         if let Some(ended) = &self.ended {
             ended.validate(NativeAutonomousPhase::Ended)?;
@@ -315,7 +329,7 @@ impl NativeAutonomousSnapshot {
         Ok(())
     }
 
-    pub(crate) fn next(
+    pub fn next(
         previous: Option<&Self>,
         frame: std::sync::Arc<NativeAutonomousFrame>,
     ) -> Result<Self> {
@@ -364,7 +378,7 @@ impl NativeAutonomousSnapshot {
         Ok(next)
     }
 
-    pub(crate) fn encoded_bytes(&self) -> Result<usize> {
+    pub fn encoded_bytes(&self) -> Result<usize> {
         struct Count(usize);
         impl std::io::Write for Count {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -390,21 +404,21 @@ impl NativeAutonomousSnapshot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativePromptHead {
-    pub(crate) prompt_req_id: i64,
-    pub(crate) scope: crate::acp::establishment::NativeRequestScope,
-    pub(crate) window_id: crate::acp::protocol::AcpPromptWindowId,
+    pub prompt_req_id: i64,
+    pub scope: crate::acp::establishment::NativeRequestScope,
+    pub window_id: crate::acp::protocol::AcpPromptWindowId,
 }
 
 /// Exact original RPC evidence, not permission for another business request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativePromptCompletionEvidence {
-    pub(crate) origin: crate::acp::state::NativeEventOrigin,
-    pub(crate) prompt_req_id: i64,
-    pub(crate) scope: crate::acp::establishment::NativeRequestScope,
-    pub(crate) receipt: std::sync::Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
-    pub(crate) window_id: crate::acp::protocol::AcpPromptWindowId,
-    pub(crate) uncertain_output: bool,
+    pub origin: crate::acp::state::NativeEventOrigin,
+    pub prompt_req_id: i64,
+    pub scope: crate::acp::establishment::NativeRequestScope,
+    pub receipt: std::sync::Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+    pub window_id: crate::acp::protocol::AcpPromptWindowId,
+    pub uncertain_output: bool,
 }
 
 /// Daemon-minted completion barrier, ordered behind preceding SDK notifications.
@@ -412,7 +426,7 @@ pub struct NativePromptCompletionEvidence {
     Debug, Clone, Default, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification,
 )]
 #[notification(method = "_aoe/prompt_completed")]
-pub(crate) struct PromptCompletedMarker {
+pub struct PromptCompletedMarker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted: Option<Box<AdoptedPromptCompletion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,7 +436,7 @@ pub(crate) struct PromptCompletedMarker {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct AdoptedPromptCompletion {
+pub struct AdoptedPromptCompletion {
     pub turn: Option<u64>,
     pub prompt_req_id: i64,
     pub outcome_kind: AdoptedPromptOutcomeKind,
@@ -433,7 +447,7 @@ pub(crate) struct AdoptedPromptCompletion {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum AdoptedPromptOutcomeKind {
+pub enum AdoptedPromptOutcomeKind {
     Completed,
     Error,
     Aborted,
@@ -443,19 +457,20 @@ pub(crate) enum AdoptedPromptOutcomeKind {
 /// events with private native-subject qualifications.
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
-pub(crate) struct AdoptedPromptDiagnostic(crate::acp::state::Event);
+pub struct AdoptedPromptDiagnostic(crate::acp::state::Event);
 
 impl AdoptedPromptDiagnostic {
-    pub(crate) fn new(event: crate::acp::state::Event) -> Option<Self> {
+    pub fn new(event: crate::acp::state::Event) -> Option<Self> {
         matches!(
             event,
             crate::acp::state::Event::PromptRuntimeError { .. }
+                | crate::acp::state::Event::AgentStartupError { .. }
                 | crate::acp::state::Event::RateLimit { .. }
         )
         .then_some(Self(event))
     }
 
-    pub(crate) fn inherit_rate_limit_hint(
+    pub fn inherit_rate_limit_hint(
         &mut self,
         hint: impl FnOnce() -> Option<(String, crate::time::Timestamp)>,
     ) {
@@ -475,7 +490,7 @@ impl AdoptedPromptDiagnostic {
         }
     }
 
-    pub(crate) fn into_event(self) -> crate::acp::state::Event {
+    pub fn into_event(self) -> crate::acp::state::Event {
         self.0
     }
 }
@@ -520,6 +535,10 @@ pub enum ControlBody {
         /// attachment will not replay. Excludes queued updates and shed
         /// markers that follow this reply. Independent of Native replay ordinals.
         adapter_frames: u64,
+        /// The runner replays the open turn's `turn_error` and `rate_limit`
+        /// frames to a daemon that adopts it. Absent from an older runner.
+        #[serde(default)]
+        turn_signals_kept: bool,
     },
     /// Adapter frames the runner shed from a full queue. They stay numbered by
     /// the proxy, so the daemon counts them in the position they held.
@@ -588,7 +607,11 @@ pub enum ControlBody {
     /// The agent answered a [`ControlBody::AgentCall`] with an error
     /// envelope, or the runner could not complete it (agent gone, deadline
     /// expired).
-    AgentError { call_id: u64, error: JsonRpcError },
+    AgentError {
+        call_id: u64,
+        error: JsonRpcError,
+        origin: AgentErrorOrigin,
+    },
 
     // ---- daemon -> runner ----
     /// First frame the daemon sends after [`ControlBody::Hello`],
@@ -721,7 +744,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Contro
 }
 
 /// Read a frame with its original wire cost, including the length prefix.
-pub(crate) async fn read_frame_with_size<R: AsyncRead + Unpin>(
+pub async fn read_frame_with_size<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> Result<Option<(ControlBody, usize)>> {
     let mut len_buf = [0u8; 4];

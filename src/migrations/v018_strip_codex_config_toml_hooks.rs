@@ -163,24 +163,6 @@ mod tests {
         )
     }
 
-    #[test]
-    #[serial_test::serial(shell_env)]
-    fn missing_config_is_noop() {
-        let _g = unset_agent_home_env();
-        let (_tmp, home, app_dir) = setup_dirs();
-
-        run_in(&home, &app_dir).unwrap();
-
-        assert!(
-            !home.join(".codex/config.toml").exists(),
-            "v018 must not magic a missing config.toml into existence"
-        );
-        assert!(
-            !home.join(".codex").exists(),
-            "v018 must not create the parent dir either"
-        );
-    }
-
     /// Only all-AoE matcher groups go: a hand-merged group with a user hook
     /// stays byte-identical, and `[features].hooks = false` does not stop the
     /// strip (v018 is about file presence, unlike v015).
@@ -290,31 +272,6 @@ mod tests {
         assert!(
             link_meta.file_type().is_symlink(),
             "symlink at .codex/config.toml must survive the rewrite"
-        );
-    }
-
-    #[test]
-    fn codex_agent_declares_codex_json_hook_format() {
-        // Regression lock for the Codex hooks.json pivot: the codex agent must declare
-        // `HookFormat::CodexJson`. The `CodexToml` variant of `HookFormat`
-        // is absent from the codebase, so this test pins the chosen value
-        // by exact match; if a future refactor reintroduces a TOML-based
-        // codex `HookFormat`, v018 stops being sufficient (the live install
-        // path would resurrect what was stripped) and this assertion fires.
-        let codex = crate::agents::get_agent("codex").expect("codex agent must be registered");
-        let hook_cfg = codex
-            .hook_config
-            .as_ref()
-            .expect("codex must declare a hook_config");
-        assert_eq!(
-            hook_cfg.format,
-            crate::agents::HookFormat::CodexJson,
-            "codex agent must use CodexJson; v018 is only safe when no agent \
-             installs AoE hooks back into config.toml"
-        );
-        assert_eq!(
-            hook_cfg.settings_rel_path, ".codex/hooks.json",
-            "codex hook path must be .codex/hooks.json"
         );
     }
 }

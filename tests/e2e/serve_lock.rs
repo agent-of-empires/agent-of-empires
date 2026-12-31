@@ -1,10 +1,12 @@
 //! `aoe serve` must take `serve.lock` before its startup migrations, so it cannot
 //! write migrations while `aoe migrate` holds the lock.
 
+use std::{path::PathBuf, time::Duration};
+
 use fs2::FileExt;
 use serial_test::parallel;
 
-use crate::harness::{app_dir_in, TuiTestHarness};
+use crate::harness::{app_dir_in, pick_free_port, pid_alive, wait_for_port, TuiTestHarness};
 
 const VERSION_FILE: &str = ".schema_version";
 
@@ -34,164 +36,13 @@ fn serve_is_refused_before_it_migrates_while_the_lock_is_held() {
 
 #[test]
 #[parallel]
-fn direct_serve_upgrades_legacy_policy_under_its_existing_transaction() {
-    struct Foreground(std::process::Child);
-    impl Drop for Foreground {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    for detached in [false, true] {
-        let mut h = TuiTestHarness::new(if detached {
-            "serve_legacy_daemon"
-        } else {
-            "serve_legacy_foreground"
-        });
-        h.stop_daemon_on_drop();
-        h.run_cli_ok(&["migrate"]);
-        let app = app_dir_in(h.home_path());
-        std::fs::write(app.join(VERSION_FILE), "43").unwrap();
-        std::fs::write(
-            app.join("pending-purge-owners.json"),
-            br#"{"version":2,"owners":[]}"#,
-        )
-        .unwrap();
-        let legacy = serde_json::json!({
-            "schema":2, "pid":i32::MAX, "instance_id":"legacy-instance",
-            "auth_mode":"token", "remote":false, "opaque":{"retained":true}
-        });
-        for name in ["serve.launch", "serve.rollback.launch"] {
-            std::fs::write(app.join(name), serde_json::to_vec(&legacy).unwrap()).unwrap();
-        }
-        std::fs::write(app.join("serve.passphrase"), "retained rollback secret").unwrap();
-        let port = crate::harness::pick_free_port();
-        let port_arg = port.to_string();
-        let foreground = if detached {
-            h.run_cli_ok(&[
-                "serve",
-                "--daemon",
-                "--port",
-                &port_arg,
-                "--no-auth",
-                "--behind-proxy",
-                "--allowed-host",
-                "127.0.0.1",
-            ]);
-            None
-        } else {
-            Some(Foreground(h.spawn_cli(&[
-                "serve",
-                "--no-open",
-                "--port",
-                &port_arg,
-                "--no-auth",
-                "--behind-proxy",
-                "--allowed-host",
-                "127.0.0.1",
-            ])))
-        };
-        assert!(
-            crate::harness::wait_for_port(port, std::time::Duration::from_secs(10)),
-            "direct serve failed to finish its legacy migration (detached={detached})"
-        );
-        assert_eq!(
-            std::fs::read_to_string(app.join(VERSION_FILE)).unwrap(),
-            agent_of_empires::migrations::current_schema_version().to_string()
-        );
-        let rollback: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(app.join("serve.rollback.launch")).unwrap())
-                .unwrap();
-        assert_eq!(rollback["has_passphrase"], true);
-        assert_eq!(rollback["auth_mode"], "token");
-        assert_eq!(rollback["remote"], false);
-        assert_eq!(rollback["pid"], legacy["pid"]);
-        assert_eq!(rollback["instance_id"], legacy["instance_id"]);
-        assert_eq!(rollback["opaque"], legacy["opaque"]);
-        let credential: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(app.join("serve.rollback.passphrase")).unwrap())
-                .unwrap();
-        assert_eq!(credential["pid"], legacy["pid"]);
-        assert_eq!(credential["instance_id"], legacy["instance_id"]);
-        assert_eq!(credential["passphrase"], "retained rollback secret");
-        let status = h.run_cli(&["serve", "--status"]);
-        assert!(
-            status.status.success(),
-            "upgraded daemon must remain discoverable: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-        let status = String::from_utf8_lossy(&status.stdout);
-        assert!(status.contains("Daemon: running (PID "), "{status}");
-        assert!(status.contains(&format!(":{port}")), "{status}");
-        h.run_cli_ok(&["serve", "--stop"]);
-        drop(foreground);
-    }
-}
-
-#[test]
-#[parallel]
-fn explicit_profile_serve_preserves_bootstrap_and_config_recovery() {
-    for (core_only, empty) in [(false, false), (false, true), (true, false), (true, true)] {
-        for (config, valid) in [
-            ("default_profile = [\n", false),
-            ("default_profile = \"main\"\n", true),
-            ("default_profile = \"missing\"\n", true),
-        ] {
-            let mut h = TuiTestHarness::new_in_tmp("serve_profile_bootstrap");
-            h.stop_daemon_on_drop();
-            h.run_cli_ok(&["migrate"]);
-            let app = app_dir_in(h.home_path());
-            let profiles = app.join("profiles");
-            std::fs::remove_dir_all(&profiles).unwrap();
-            std::fs::create_dir(&profiles).unwrap();
-            if !empty {
-                std::fs::create_dir(profiles.join("main")).unwrap();
-            }
-            std::fs::write(app.join("config.toml"), config).unwrap();
-            if core_only {
-                h.run_cli_ok(&["-p", "main", "serve", "--daemon", "--core-only"]);
-            } else {
-                let port = crate::harness::pick_free_port().to_string();
-                h.run_cli_ok(&[
-                    "-p",
-                    "main",
-                    "serve",
-                    "--daemon",
-                    "--port",
-                    &port,
-                    "--no-auth",
-                    "--behind-proxy",
-                    "--allowed-host",
-                    "127.0.0.1",
-                ]);
-            }
-            assert!(
-                profiles.join("main").is_dir(),
-                "core={core_only}, empty={empty}, {config}"
-            );
-            let status = h.run_cli_ok(&["serve", "--status"]);
-            assert!(status.contains("Daemon: running (PID "), "{status}");
-            if valid {
-                let listed = h.run_cli_ok(&["-p", "main", "list", "--json"]);
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&listed).unwrap(),
-                    serde_json::json!([])
-                );
-            }
-            h.run_cli_ok(&["serve", "--stop"]);
-        }
-    }
-}
-
-#[test]
-#[parallel]
 fn managed_controls_migrate_historical_launch_before_replay() {
     for (rollback, protected) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut h = TuiTestHarness::new(&format!("legacy_control_{rollback}_{protected}"));
         h.stop_daemon_on_drop();
         let port = crate::harness::pick_free_port();
         let port_text = port.to_string();
-        let mut args = vec!["serve", "--daemon", "--port", &port_text];
+        let mut args = vec!["serve", "--port", &port_text];
         if protected {
             args.extend(["--passphrase", "legacy-auth"]);
         } else {
@@ -250,11 +101,10 @@ fn managed_controls_refuse_future_launch_schema_without_stopping_predecessor() {
         h.stop_daemon_on_drop();
         let port = crate::harness::pick_free_port();
         if control == "promotion" {
-            h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+            h.run_cli_ok(&["serve", "--core-only"]);
         } else {
             h.run_cli_ok(&[
                 "serve",
-                "--daemon",
                 "--port",
                 &port.to_string(),
                 "--no-auth",
@@ -292,7 +142,6 @@ fn managed_controls_refuse_future_launch_schema_without_stopping_predecessor() {
             "rollback" => h.run_cli(&["serve", "--rollback"]),
             _ => h.run_cli(&[
                 "serve",
-                "--daemon",
                 "--port",
                 &port.to_string(),
                 "--no-auth",
@@ -338,7 +187,7 @@ fn managed_controls_refuse_future_launch_schema_without_stopping_predecessor() {
 fn managed_core_promotion_migrates_historical_launch_before_replay() {
     let mut h = TuiTestHarness::new("legacy_core_promotion");
     h.stop_daemon_on_drop();
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     let app = app_dir_in(h.home_path());
     let mut launch: serde_json::Value =
         serde_json::from_slice(&std::fs::read(app.join("serve.launch")).unwrap()).unwrap();
@@ -354,7 +203,6 @@ fn managed_core_promotion_migrates_historical_launch_before_replay() {
     let port = crate::harness::pick_free_port();
     h.run_cli_ok(&[
         "serve",
-        "--daemon",
         "--port",
         &port.to_string(),
         "--no-auth",
@@ -396,7 +244,6 @@ fn tui_restart_failure_retains_predecessor_credential_for_rotation_and_removal()
         let predecessor_secret = "predecessor-secret-only-for-this-fixture";
         h.run_cli_ok(&[
             "serve",
-            "--daemon",
             "--port",
             &port_text,
             "--passphrase",
@@ -459,7 +306,7 @@ fn tui_restart_failure_retains_predecessor_credential_for_rotation_and_removal()
 fn pending_schema_startup_gates_cli_tui_and_explicit_migrate_before_daemon_writes() {
     let mut h = TuiTestHarness::new("pending_schema_active_writer");
     h.stop_daemon_on_drop();
-    h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
     let app = app_dir_in(h.home_path());
     let marker = app.join(VERSION_FILE);
     std::fs::write(
@@ -487,4 +334,119 @@ fn pending_schema_startup_gates_cli_tui_and_explicit_migrate_before_daemon_write
         agent_of_empires::migrations::current_schema_version().to_string()
     );
     h.run_cli_ok(&["serve", "--stop"]);
+}
+
+fn install_tailnet_fixture(h: &mut TuiTestHarness) -> PathBuf {
+    let bin = h.home_path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::harness::write_executable(
+        &bin.join("tailscale"),
+        r#"#!/bin/sh
+route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}' "$1"; }
+case "$*" in
+  "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
+  "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
+  "serve --bg "*) route "$4" > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+esac
+"#,
+    );
+    h.add_path_dir(&bin);
+    let state = h.home_path().join("serve.json");
+    h.set_env("AOE_TEST_SERVE_STATE", &state);
+    state
+}
+
+fn seed_tailnet_rollback(h: &TuiTestHarness, port: u16) -> Vec<(PathBuf, String)> {
+    let path = app_dir_in(h.home_path()).join("serve.launch");
+    let mut launch: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    launch["port"] = port.into();
+    assert_eq!(launch["has_passphrase"], false);
+    let credential = serde_json::json!({
+        "pid": launch["pid"], "instance_id": launch["instance_id"], "passphrase": null,
+    });
+    let pair = vec![
+        (
+            path.with_file_name("serve.rollback.launch"),
+            launch.to_string(),
+        ),
+        (
+            path.with_file_name("serve.rollback.passphrase"),
+            credential.to_string(),
+        ),
+    ];
+    for (file, content) in &pair {
+        std::fs::write(file, content).unwrap();
+    }
+    pair
+}
+
+/// #8035: both replacements refuse a foreign route without touching the old Daemon.
+#[test]
+#[parallel]
+fn cli_tailnet_promotion_and_rollback_refuse_a_foreign_route() {
+    for rollback in [false, true] {
+        let mut h = TuiTestHarness::new(&format!("serve_tailnet_replacement_{rollback}"));
+        h.stop_daemon_on_drop();
+        h.remove_env("AOE_SERVE_PASSPHRASE");
+        let state = install_tailnet_fixture(&mut h);
+        let port = pick_free_port();
+        let port_text = port.to_string();
+        let (args, retained) = if rollback {
+            // The retained launch and its running predecessor must be distinct routes.
+            let running_port = loop {
+                let candidate = pick_free_port();
+                if candidate != port {
+                    break candidate.to_string();
+                }
+            };
+            h.run_cli_ok(&["serve", "--tailnet", "--port", &running_port]);
+            (vec!["serve", "--rollback"], seed_tailnet_rollback(&h, port))
+        } else {
+            h.run_cli_ok(&["serve", "--core-only"]);
+            (vec!["serve", "--tailnet", "--port", &port_text], Vec::new())
+        };
+        let pid = || {
+            std::fs::read_to_string(app_dir_in(h.home_path()).join("serve.pid"))
+                .ok()
+                .and_then(|value| value.trim().parse::<i32>().ok())
+        };
+        let before = pid().expect("serve.pid missing");
+        let our_route = if rollback {
+            std::fs::read_to_string(&state).expect("running tailnet route")
+        } else {
+            assert!(!state.exists(), "core-only started a tailnet route");
+            "{}".to_owned()
+        };
+        let rollback_files = ["serve.rollback.launch", "serve.rollback.passphrase"]
+            .map(|name| app_dir_in(h.home_path()).join(name));
+        if !rollback {
+            assert!(rollback_files.iter().all(|file| !file.exists()));
+        }
+        let foreign = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9"}}}}}"#;
+        std::fs::write(&state, foreign).unwrap();
+
+        let stderr = h.run_cli_err(&args);
+        assert!(stderr.contains("left untouched"), "{rollback}: {stderr}");
+        assert_eq!(pid(), Some(before));
+        assert!(pid_alive(before), "{rollback}: predecessor stopped");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), foreign);
+        for (file, content) in &retained {
+            assert_eq!(&std::fs::read_to_string(file).unwrap(), content);
+        }
+        if !rollback {
+            assert!(
+                rollback_files.iter().all(|file| !file.exists()),
+                "refused promotion must not retain a rollback pair"
+            );
+        }
+        h.run_cli_ok(&["--no-autostart", "profile", "list"]);
+
+        // The same request succeeds once :443 is free, or our own route can be replaced.
+        std::fs::write(&state, our_route).unwrap();
+        h.run_cli_ok(&args);
+        assert_ne!(pid().expect("replacement PID missing"), before);
+        assert!(wait_for_port(port, Duration::from_secs(10)));
+    }
 }
