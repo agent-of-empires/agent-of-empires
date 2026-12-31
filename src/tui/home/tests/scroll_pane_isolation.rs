@@ -457,3 +457,29 @@ fn palette_command_while_live_exits_live() {
         "sidebar was never collapsed, so it stays expanded"
     );
 }
+
+#[test]
+#[serial]
+fn handle_scroll_n_batches_step_and_ignores_zero() {
+    let mut env = create_test_env_with_sessions(3);
+    setup_panes(&mut env);
+    env.view.cursor = 1;
+    env.view.update_selected();
+    env.view.preview_cache.session_id = env.view.selected_session.clone();
+    env.view.preview_cache.dimensions = (80, 24);
+    env.view.preview_cache.captured_lines = 200;
+    env.view.preview_scroll_offset = 0;
+    assert!(!env.view.handle_scroll_up_n(50, 10, 0));
+    assert_eq!(env.view.preview_scroll_offset, 0);
+    assert!(env.view.handle_scroll_up_n(50, 10, 4));
+    assert_eq!(env.view.preview_scroll_offset, 12);
+    assert!(!env.view.handle_scroll_down_n(50, 10, 0));
+    assert_eq!(env.view.preview_scroll_offset, 12);
+    assert!(env.view.handle_scroll_down_n(50, 10, 2));
+    assert_eq!(env.view.preview_scroll_offset, 6);
+    assert!(env.view.can_coalesce_preview_wheel(50, 10));
+    env.view.suggestions_focused = true;
+    let feed = &env.view.suggestions_feed;
+    env.view.suggestions_view = Some(crate::tui::suggestions::SuggestionsView::new(feed));
+    assert!(!env.view.can_coalesce_preview_wheel(50, 10));
+}
