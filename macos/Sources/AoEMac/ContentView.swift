@@ -181,6 +181,13 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            case .deciding(let code):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Allowing \(code.code)...")
+                        .foregroundStyle(.secondary)
+                }
             case .allowed:
                 Text("Allowed. Waiting for the iPhone to finish signing in...")
                     .font(.callout)
@@ -188,13 +195,20 @@ struct ContentView: View {
                 Text("The iPhone is signed in.")
                     .foregroundStyle(.green)
                 Button("Show a new code") { model.startPairing() }
+            case .closing(_, let message):
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(message)
+                        .foregroundStyle(.secondary)
+                }
             case .ended(let message), .failed(let message):
                 Text(message)
                     .foregroundStyle(.secondary)
                 HStack {
                     Button("New code") { model.startPairing() }
                         .disabled(model.binaryMissing)
-                    Button("Close") { model.clearPairing() }
+                    Button("Close") { model.dismissPairing() }
                 }
             }
         }
