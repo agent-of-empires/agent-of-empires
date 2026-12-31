@@ -705,6 +705,7 @@ pub struct SizeRotatingWriter {
     policy: RotationPolicy,
     fd_inode: u64,
     line_buf: Vec<u8>,
+    unsynced_archive: Option<std::fs::File>,
 }
 
 const MAX_BUFFERED_LINE: usize = 8 * 1024;
@@ -721,6 +722,7 @@ impl SizeRotatingWriter {
             policy,
             fd_inode,
             line_buf: Vec::with_capacity(1024),
+            unsynced_archive: None,
         };
         let _ = writer.check_rotation();
         Ok(writer)
@@ -745,7 +747,12 @@ impl SizeRotatingWriter {
             return Ok(());
         }
         let _ = self.check_rotation();
-        self.file.write_all(line)
+        let written = self.file.write_all(line);
+        // Sync last: during a slow sync another process can rotate the file just opened.
+        if let Some(archive) = self.unsynced_archive.take() {
+            let _ = archive.sync_all();
+        }
+        written
     }
 
     fn check_rotation(&mut self) -> std::io::Result<()> {
@@ -815,11 +822,10 @@ impl SizeRotatingWriter {
         let (file, ino) = Self::open_and_stat(&self.path)?;
         let previous = std::mem::replace(&mut self.file, file);
         self.fd_inode = ino;
-        // Removing the lockfile would race another process about to lock it.
-        drop(lock_file);
         if still_full {
-            let _ = previous.sync_all();
+            self.unsynced_archive = Some(previous);
         }
+        // Removing the lockfile would race another process about to lock it.
         Ok(())
     }
 }
@@ -1218,7 +1224,7 @@ mod tests {
         assert!(!path_with_suffix(&path, ".2").exists(), "rotated twice");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn rotation_writer_adds_nothing_to_a_full_file_while_another_writer_rotates_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1233,20 +1239,29 @@ mod tests {
         let lock = std::fs::File::create(path_with_suffix(&path, ".lock")).unwrap();
         lock.lock_exclusive().unwrap();
 
-        let (events, seen) = std::sync::mpsc::channel();
-        let writing = std::thread::spawn(move || {
-            events.send("started").unwrap();
-            writer.write_all(b"one\ntwo\n").unwrap();
-            events.send("written").unwrap();
-        });
-        assert_eq!(seen.recv().unwrap(), "started");
-        let during = seen.recv_timeout(std::time::Duration::from_millis(200));
+        let waiter = {
+            use std::os::unix::fs::MetadataExt;
+            format!(":{} ", lock.metadata().unwrap().ino())
+        };
+
+        let writing = std::thread::spawn(move || writer.write_all(b"one\ntwo\n").unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .any(|entry| entry.contains("->") && entry.contains(&waiter))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the writer never waited for the lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let archive = path_with_suffix(&path, ".1");
         std::fs::rename(&path, &archive).unwrap();
         drop(lock);
         writing.join().unwrap();
 
-        assert!(during.is_err(), "wrote while the file was being rotated");
         assert_eq!(std::fs::metadata(archive).unwrap().len(), 64);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
     }
