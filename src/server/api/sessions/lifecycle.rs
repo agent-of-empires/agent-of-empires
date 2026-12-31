@@ -5856,16 +5856,7 @@ fn managed_resume_refusal(cause: crate::session::ManagedResumeCause) -> axum::re
         crate::daemon::ApiErrorCode::ManagedResumeRefused(cause),
         cause.message(),
     );
-    response.headers_mut().insert(
-        crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
-        axum::http::HeaderValue::from_static(cause.as_str()),
-    );
-    if let crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some(selector)) = cause {
-        response.headers_mut().insert(
-            crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
-            axum::http::HeaderValue::from_static(selector),
-        );
-    }
+    crate::server::api::set_managed_resume_cause(&mut response, cause);
     response
 }
 

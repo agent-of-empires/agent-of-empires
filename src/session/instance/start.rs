@@ -145,7 +145,7 @@ impl Instance {
         skip_on_launch: bool,
         storage: &dyn crate::session::SessionStore,
         require_tracked_row: bool,
-        mut handoff: Option<(TerminalHandoffKey, bool)>,
+        mut handoff: Option<(TerminalHandoffKey, bool, ResumeAttemptPolicy)>,
     ) -> Result<LaunchSidOutcome> {
         storage.check_available()?;
 
@@ -161,7 +161,7 @@ impl Instance {
         if handoff.is_none() && self.terminal_handoff.is_some() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Launch).into());
         }
-        if let Some((key, _)) = handoff {
+        if let Some((key, _, _)) = handoff {
             self.validate_terminal_handoff(storage, key)?;
         }
         if self.is_structured() {
@@ -185,13 +185,13 @@ impl Instance {
                     })
                 };
                 anyhow::ensure!(!unproven_birth, LaunchIndeterminateCause::OwnershipUnproven);
-                if let Some((key, _)) = handoff {
+                if let Some((key, _, _)) = handoff {
                     self.complete_terminal_handoff_live_in(storage, key)?;
                 }
                 return Ok(LaunchSidOutcome::Skipped);
             }
             Some(crate::tmux::utils::PaneProbe::Dead) => {
-                if let Some((key, _)) = handoff {
+                if let Some((key, _, _)) = handoff {
                     if let Some(launch) = self
                         .validate_terminal_handoff(storage, key)?
                         .launch
@@ -215,19 +215,18 @@ impl Instance {
             self.ensure_startable()?;
         }
         crate::session::config::enforce_sandbox(self.is_sandboxed())?;
-        let policy = if handoff.is_some_and(|(_, allow_retry)| !allow_retry) {
-            ResumeAttemptPolicy::Automatic
-        } else {
-            ResumeAttemptPolicy::ExplicitTerminalStart
-        };
+        let policy = handoff.map_or(
+            ResumeAttemptPolicy::ExplicitTerminalStart,
+            |(_, _, policy)| policy,
+        );
         self.check_resume_attempt(policy)?;
-        if let Some((key, allow_retry)) = handoff {
+        if let Some((key, allow_retry, _)) = handoff {
             anyhow::ensure!(allow_retry || !self.validate_terminal_handoff(storage, key)?.launch_started,
                 "previous terminal launch did not remain live; retry disable explicitly after correcting its error");
             self.prepare_terminal_handoff_retry_in(storage, key)?;
             self.validate_terminal_handoff_target(storage, key)?;
         }
-        let generation = if let Some((key, allow_retry)) = handoff {
+        let generation = if let Some((key, allow_retry, policy)) = handoff {
             let generation = self.acquire_terminal_handoff_launch_reservation(storage, key)?;
             handoff = Some((
                 TerminalHandoffKey {
@@ -235,6 +234,7 @@ impl Instance {
                     generation,
                 },
                 allow_retry,
+                policy,
             ));
             generation
         } else {
@@ -263,7 +263,7 @@ impl Instance {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
-        if let Some((key, _)) = handoff {
+        if let Some((key, _, _)) = handoff {
             self.validate_terminal_handoff_target(storage, key)?;
         }
         self.reconcile_sidecar_into_disk_in(storage)?;
@@ -361,13 +361,14 @@ impl Instance {
         key: TerminalHandoffKey,
         driver: &crate::session::TerminalHandoffDriver,
         allow_retry: bool,
+        policy: ResumeAttemptPolicy,
     ) -> Result<()> {
         crate::session::validate_instance_id(&self.id)?;
         anyhow::ensure!(
             driver.session_id() == self.id.as_str(),
             LifecycleReservationError::Superseded
         );
-        self.start_with_size_opts_in(None, false, storage, true, Some((key, allow_retry)))
+        self.start_with_size_opts_in(None, false, storage, true, Some((key, allow_retry, policy)))
             .map(|_| ())
     }
 

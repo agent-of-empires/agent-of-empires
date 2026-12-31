@@ -1096,19 +1096,14 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub prior_tool_session_ids: HashMap<String, PriorToolSession>,
 
-    /// Durable loop-breaker for ambiguous resume-probe failures. When this
-    /// equals `agent_session_id`, the next default resume cascade starts fresh
-    /// instead of repeating the failed probe. Explicit pins and direct starts
-    /// may retry after shared native-context validation.
+    /// Durable loop-breaker for the target of an ambiguous resume probe.
+    /// Only a manual retry of a qualified, asserted persistent pin may
+    /// retry that target without a new assertion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_probe_failed_sid: Option<String>,
 
-    /// User intent gating `acquire_session_id`. See `ResumeIntent` for
-    /// semantics. Non-`Default` values (`Use`, `Cleared`) are written only
-    /// by user-initiated CLI commands; daemon-internal paths demote to
-    /// `Default` only (one-shot `Cleared` auto-promote, cascade Tier-1
-    /// `Use(stale_sid)` downgrade), both CAS-guarded, so a daemon restart
-    /// cannot silently undo a user-set pin.
+    /// User intent gating `acquire_session_id`. The daemon consumes one-shot
+    /// intent under CAS without dropping a persistent pin.
     #[serde(default, skip_serializing_if = "ResumeIntent::is_default")]
     pub resume_intent: ResumeIntent,
 

@@ -811,6 +811,9 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             b"codex_conversation_unverified" => ManagedResumeCause::CodexConversationUnverified,
             b"fork_parent_missing" => ManagedResumeCause::ForkParentMissing,
             b"previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            b"previous_probe_failed_in_sandbox_transcript" => {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            }
             b"automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
@@ -940,6 +943,8 @@ pub enum ManagedResumeCause {
     ForkParentMissing,
     #[error("the previous resume probe failed")]
     PreviousProbeFailed,
+    #[error("the previous resume probe failed and the sandbox transcript cannot be rebound")]
+    PreviousProbeFailedInSandboxTranscript,
     #[error("automatic resume is disabled")]
     AutomaticResumeDisabled,
     #[error("native execution context cannot be attested")]
@@ -958,6 +963,9 @@ impl ManagedResumeCause {
             Self::CodexConversationUnverified => "codex_conversation_unverified",
             Self::ForkParentMissing => "fork_parent_missing",
             Self::PreviousProbeFailed => "previous_probe_failed",
+            Self::PreviousProbeFailedInSandboxTranscript => {
+                "previous_probe_failed_in_sandbox_transcript"
+            }
             Self::AutomaticResumeDisabled => "automatic_resume_disabled",
             Self::ExecutionContextUnattested => "execution_context_unattested",
         }
@@ -1002,6 +1010,11 @@ impl ManagedResumeCause {
             Self::PreviousProbeFailed => recovery_message!(
                 "Managed resume refused: the previous resume probe failed.\n\
                  A qualified persistent pin can be retried manually."
+            ),
+            Self::PreviousProbeFailedInSandboxTranscript => concat!(
+                "Managed resume refused: the previous resume probe failed.\n",
+                "AoE cannot rebind this sandbox transcript. The conversation was preserved.\n",
+                fresh_recovery_footer!()
             ),
             Self::AutomaticResumeDisabled => concat!(
                 "Managed resume refused: automatic resume is disabled by\n",
@@ -1117,6 +1130,10 @@ mod tests {
             ("codex_conversation_unverified", CodexConversationUnverified),
             ("fork_parent_missing", ForkParentMissing),
             (PreviousProbeFailed.as_str(), PreviousProbeFailed),
+            (
+                PreviousProbeFailedInSandboxTranscript.as_str(),
+                PreviousProbeFailedInSandboxTranscript,
+            ),
             (AutomaticResumeDisabled.as_str(), AutomaticResumeDisabled),
             ("execution_context_unattested", ExecutionContextUnattested),
             ("secret-token", ExecutionContextUnattested),

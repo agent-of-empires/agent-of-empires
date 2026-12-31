@@ -1601,7 +1601,7 @@ seconds, and returns a receipt with one outcome per selected target. A hook
 timeout fails that target without starting a replacement pane.
 Disconnecting does not cancel the accepted lot. A confirmed restart refers
 to the published launch generation and a live pane. A failed target can report
-the recovery code `previous_probe_failed` or `automatic_resume_disabled`.
+a [managed-resume cause](#native-mutation-completion) as its code.
 A session changed before admission is skipped.
 A target refused because its lifecycle is busy has a definite failure, not
 an unconfirmed result. A lost receipt is not evidence that no sessions
@@ -1646,7 +1646,8 @@ The outgoing worker must exit before its replacement is admitted.
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
 source profile. It does not move the session. A previous resume failure can
 refuse restart with `409 managed_resume_refused` and cause
-`previous_probe_failed`; see [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation).
+`previous_probe_failed` or `previous_probe_failed_in_sandbox_transcript`; see
+[session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation).
 
 ```json
 { "command_override": "my-agent", "extra_args": "--verbose", "unsnooze": true }
@@ -1986,6 +1987,8 @@ explicit user submission. Readiness itself remains unconfirmed.
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
 `previous_probe_failed` identifies a retained failed target that was not retried.
+`previous_probe_failed_in_sandbox_transcript` identifies the same refusal for a
+sandboxed Pi or OMP transcript that cannot be rebound through AoE.
 `automatic_resume_disabled` identifies automatic recovery refused because
 `session.auto_resume_on_restart` is off.
 When `unsupported_managed_arguments` comes from a native session selector, the

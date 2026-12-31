@@ -48,6 +48,8 @@ pub enum ResumeAttemptPolicy {
     HonorAutoResumeSetting,
     /// Manual terminal Start, after the caller has checked for an attachable pane.
     ExplicitTerminalStart,
+    /// Explicit view switch: a kept target never becomes configured Fresh.
+    ExplicitTerminalHandoff,
     /// Resume for input delivery regardless of the restart setting, without retrying a failed ID.
     Allow,
 }
@@ -1467,22 +1469,54 @@ impl Instance {
 
     /// Refuse a new launch before reserving it or altering the outgoing runtime.
     pub fn check_resume_attempt(&self, policy: ResumeAttemptPolicy) -> Result<()> {
-        self.resume_policy_selects_fresh(policy).map(|_| ())
+        self.current_target_selects_fresh(policy).map(|_| ())
+    }
+
+    pub(crate) fn check_kept_terminal_resume(
+        &self,
+        native_store: &ExecutionBinding,
+        policy: ResumeAttemptPolicy,
+    ) -> Result<()> {
+        let Some(sid) = self
+            .acp_session_id
+            .as_deref()
+            .filter(|sid| self.resume_probe_failed_sid.as_deref() == Some(*sid))
+        else {
+            return Ok(());
+        };
+        let target = self.terminal_keep_context_state(Some(native_store))?;
+        self.resume_policy_selects_fresh(
+            sid,
+            target.resume_binding.as_ref(),
+            &target.intent,
+            policy,
+        )
+        .map(|_| ())
     }
 
     pub(super) fn apply_resume_policy(&mut self, policy: ResumeAttemptPolicy) -> Result<()> {
-        if self.resume_policy_selects_fresh(policy)? {
+        if self.current_target_selects_fresh(policy)? {
             self.force_fresh_next_launch = true;
         }
         Ok(())
     }
 
-    fn resume_policy_selects_fresh(&self, policy: ResumeAttemptPolicy) -> Result<bool> {
+    fn current_target_selects_fresh(&self, policy: ResumeAttemptPolicy) -> Result<bool> {
         let Some((sid, binding, _)) = self.conversation_target() else {
             return Ok(false);
         };
-        let default = self.resume_intent.is_default();
-        let manual = matches!(
+        self.resume_policy_selects_fresh(sid, binding, &self.resume_intent, policy)
+    }
+
+    fn resume_policy_selects_fresh(
+        &self,
+        sid: &str,
+        binding: Option<&ConversationBinding>,
+        intent: &ResumeIntent,
+        policy: ResumeAttemptPolicy,
+    ) -> Result<bool> {
+        let default = intent.is_default();
+        let manual_terminal_start = matches!(
             policy,
             ResumeAttemptPolicy::HonorAutoResumeSetting
                 | ResumeAttemptPolicy::ExplicitTerminalStart
@@ -1495,7 +1529,7 @@ impl Instance {
             .auto_resume_on_restart
         };
         if default
-            && manual
+            && manual_terminal_start
             && (self.status_agent().is_some() || self.default_selector_agent().is_some())
             && auto_resume_disabled()
         {
@@ -1505,15 +1539,24 @@ impl Instance {
         // A pin reconstructed from capture is not a new assertion. The normal
         // launch preflight still has to attest any exact target that we admit.
         if self.resume_probe_failed_sid.as_deref() == Some(sid)
-            && !(manual
-                && matches!(self.resume_intent, ResumeIntent::Use(_))
+            && !((manual_terminal_start || policy == ResumeAttemptPolicy::ExplicitTerminalHandoff)
+                && matches!(intent, ResumeIntent::Use(_))
                 && binding.is_some_and(|binding| {
                     binding.session_id == sid
                         && binding.provenance == ConversationProvenance::Asserted
                         && binding.is_known()
                 }))
         {
-            return Err(ManagedResumeRefused(ManagedResumeCause::PreviousProbeFailed).into());
+            let agent = binding
+                .and_then(|binding| binding.execution.as_ref())
+                .map(|execution| execution.agent.as_str())
+                .or_else(|| self.status_agent().map(|agent| agent.name));
+            let cause = if self.is_sandboxed() && matches!(agent, Some("pi" | "omp")) {
+                ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
+            } else {
+                ManagedResumeCause::PreviousProbeFailed
+            };
+            return Err(ManagedResumeRefused(cause).into());
         }
         if default && policy == ResumeAttemptPolicy::Automatic && auto_resume_disabled() {
             return Err(ManagedResumeRefused(ManagedResumeCause::AutomaticResumeDisabled).into());
@@ -2809,6 +2852,36 @@ command = "prime-agent"
             assert_eq!(std::fs::read(&transcript).unwrap(), history);
             assert_eq!(std::fs::read(&loaded).unwrap(), history);
             assert!(!inst.tmux_session().unwrap().exists_live());
+        }
+    }
+
+    #[test]
+    fn failed_probe_guidance_does_not_offer_rebinding_a_sandbox_transcript() {
+        let sid = "44444444-4444-4444-8444-444444444444";
+        for tool in ["pi", "omp"] {
+            let mut row = Instance::new("failed-probe-guidance", "/tmp");
+            row.tool = tool.into();
+            row.command = tool.into();
+            row.agent_session_id = Some(sid.into());
+            row.resume_probe_failed_sid = Some(sid.into());
+            for sandboxed in [false, true] {
+                row.sandbox_info = sandboxed.then(|| {
+                    super::super::test_helpers::test_sandbox("failed-probe-guidance", None)
+                });
+                let refusal = row
+                    .check_resume_attempt(ResumeAttemptPolicy::Allow)
+                    .unwrap_err();
+                let cause = refusal.downcast_ref::<ManagedResumeRefused>().unwrap().0;
+                let guidance = cause.message();
+                assert!(
+                    guidance.contains("set-session-id <session> \"\""),
+                    "{guidance}"
+                );
+                assert_eq!(
+                    guidance.contains("set-session-id <session> <native-id>"),
+                    !sandboxed
+                );
+            }
         }
     }
 

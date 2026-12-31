@@ -1389,6 +1389,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                     println!("✗ {title}: session lifecycle is busy; nothing was restarted");
                 } else if let Some(cause) = [
                     ManagedResumeCause::PreviousProbeFailed,
+                    ManagedResumeCause::PreviousProbeFailedInSandboxTranscript,
                     ManagedResumeCause::AutomaticResumeDisabled,
                 ]
                 .into_iter()

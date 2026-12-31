@@ -223,6 +223,7 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
             code: match code {
                 ApiErrorCode::ManagedResumeRefused(
                     cause @ (crate::daemon::ManagedResumeCause::PreviousProbeFailed
+                    | crate::daemon::ManagedResumeCause::PreviousProbeFailedInSandboxTranscript
                     | crate::daemon::ManagedResumeCause::AutomaticResumeDisabled),
                 ) => cause.as_str(),
                 _ => code.as_str(),

@@ -147,7 +147,10 @@ If ownership remains unproven, verify the original execution independently befor
 
 A sandboxed resume that still has no idle-screen evidence at its deadline remains indeterminate even if the pane is alive. If the agent window is split or linked to another session, revival cannot safely replace it. Use Stop, then Start if you intend to stop the session and its panes.
 
-Same-ID observations, including binding qualification and OMP launch confirmation, preserve the durable failure marker. Capturing a different ID clears it; an explicit `set-session-id` assertion or a successful launch can also clear it.
+Same-ID observations, including a Terminal handoff launch receipt and pane adoption,
+do not clear the durable failure marker. AoE clears it after the resume probe confirms
+the exact owned launch, after a qualified `set-session-id` assertion, or when it
+captures a different ID.
 
 With a retained failure marker, `Default` start or restart, automatic recovery, and send-driven revival refuse with `managed_resume_refused` and cause `previous_probe_failed`. AoE does not invoke the native agent again, choose fresh, or send the blocked input elsewhere. Attach only observes or attaches to an existing runtime; it does not replace it.
 
