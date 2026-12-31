@@ -244,6 +244,17 @@ pub fn daemon_status() -> DaemonStatus {
     )
 }
 
+/// Whether the recorded incarnation is certainly gone. An unreadable birth proves nothing: macOS
+/// hides another user's, and the probe and inspection still tell that process apart.
+fn recorded_process_gone(
+    recorded: &crate::process::ProcessBirthIdentity,
+    boot_id: Option<&str>,
+    live: anyhow::Result<Option<crate::process::ProcessBirthIdentity>>,
+) -> bool {
+    boot_id.is_some_and(|boot_id| boot_id != recorded.boot_id)
+        || live.is_ok_and(|live| live.as_ref() != Some(recorded))
+}
+
 pub fn daemon_status_with(
     probe: impl FnOnce(i32) -> DaemonProbeDisposition,
     inspect: impl FnOnce(i32) -> DaemonProcessIdentity,
@@ -262,10 +273,12 @@ pub fn daemon_status_with(
             Err(_) => return DaemonStatus::Unverified,
             Ok(true) => {}
         }
-        match crate::process::process_birth_identity(record.pid) {
-            Ok(Some(birth)) if birth == record.birth => {}
-            Ok(_) => return DaemonStatus::Absent,
-            Err(_) => return DaemonStatus::Unverified,
+        if recorded_process_gone(
+            &record.birth,
+            crate::process::boot_id().as_deref(),
+            crate::process::process_birth_identity(record.pid),
+        ) {
+            return DaemonStatus::Absent;
         }
     }
 
@@ -292,5 +305,32 @@ pub fn daemon_pid() -> Option<u32> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => Some(pid),
         DaemonStatus::Absent | DaemonStatus::Unverified => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::ProcessBirthIdentity;
+
+    /// macOS refuses the birth of another user's process, which can hold a stale recorded PID.
+    #[test]
+    fn an_unreadable_birth_is_left_to_the_probe_unless_the_machine_restarted() {
+        let birth = |start: &str| ProcessBirthIdentity {
+            boot_id: "boot".into(),
+            start_id: start.into(),
+        };
+        let recorded = birth("1");
+        let unreadable = || Err(anyhow::anyhow!("no audit token"));
+        for (boot, live, gone) in [
+            (Some("boot"), unreadable(), false),
+            (None, unreadable(), false),
+            (Some("later boot"), unreadable(), true),
+            (Some("boot"), Ok(None), true),
+            (Some("boot"), Ok(Some(birth("2"))), true),
+            (Some("boot"), Ok(Some(birth("1"))), false),
+        ] {
+            assert_eq!(recorded_process_gone(&recorded, boot, live), gone);
+        }
     }
 }

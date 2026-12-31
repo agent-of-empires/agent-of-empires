@@ -3967,7 +3967,7 @@ async fn capture_stop_target(
             let socket = crate::daemon::host_transport::local_socket_path()?;
             let client = crate::daemon::local_unix_client(socket)?;
             anyhow::ensure!(
-                crate::daemon::local_daemon_ready(&client, pid).await?,
+                crate::daemon::local_daemon_identity(&client, pid).await?,
                 "The local daemon handshake did not verify this app directory"
             );
         }

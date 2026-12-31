@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_tmux,
-    wait_for_port, wait_until, TuiTestHarness,
+    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_python3,
+    require_tmux, wait_for_port, wait_until, TuiTestHarness,
 };
 
 #[cfg(unix)]
@@ -4627,6 +4627,65 @@ fn a_numeric_predecessor_requires_a_native_peer_before_retaining_rollback() {
     h.run_cli_ok(&["serve", "--restart"]);
     assert_ne!(daemon_pid(&h), Some(predecessor));
     h.run_cli_ok(&["--no-autostart", "list", "--json"]);
+}
+
+/// A Daemon from before the upgrade speaks an older runtime protocol and recorded a bare PID.
+#[cfg(target_os = "linux")]
+#[test]
+#[parallel]
+fn a_daemon_with_an_older_runtime_protocol_can_be_stopped() {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::os::unix::process::CommandExt as _;
+    require_python3!();
+
+    let h = TuiTestHarness::new_in_tmp("older_protocol_stop");
+    let app = app_dir_in(h.home_path()).canonicalize().unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(app.join("daemon"))
+        .unwrap();
+    // Run as `aoe serve`: the interpreter reads the file `serve`. The reply has the fields of
+    // v1.30.0, which spoke protocol 7.
+    let script = r#"
+import json, socket, sys
+app = sys.argv[1]
+body = json.dumps(dict(protocol_version=7, epoch="old", namespace=app, tmux_socket=None,
+    local_owner=True, profiles=[], read_only=False, cityhall_mode=False,
+    health=dict(state="healthy"),
+    interaction_capabilities=dict(mutations=True, native_interaction=True))).encode()
+server = socket.socket(socket.AF_UNIX)
+server.bind(app + "/daemon/api.sock")
+server.listen()
+print("ready", flush=True)
+while True:
+    peer, _ = server.accept()
+    peer.recv(65536)
+    peer.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+"#;
+    std::fs::write(h.home_path().join("serve"), script).unwrap();
+    let mut daemon = std::process::Command::new("python3")
+        .arg0("aoe")
+        .arg("serve")
+        .arg(&app)
+        .current_dir(h.home_path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(daemon.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    std::fs::write(daemon_pid_path(&h), daemon.id().to_string()).unwrap();
+
+    let stopped = h.run_cli(&["serve", "--stop"]);
+    let exited = daemon.try_wait().unwrap();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(ready, "ready\n");
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(exited.is_some(), "the old Daemon is still running");
+    assert!(!daemon_pid_path(&h).exists());
 }
 
 /// Nothing may be signalled for a stop or restart that could not finish afterwards, and the
