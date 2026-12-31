@@ -232,9 +232,14 @@ pub async fn run(args: UninstallArgs) -> Result<()> {
                             continue;
                         }
                         Ok(status) => format!("sudo rm exited with {status}"),
-                        Err(error) => error.to_string(),
+                        Err(error) => format!("Could not run sudo: {error}"),
                     };
-                    failures.push(format!("Could not remove {}: {error}", item.path.display()));
+                    failures.push(format!(
+                        "The executable at `{}` could not be removed. Remove it manually \
+                         from that location using an administrator account.\n\
+                         Removal details: {error}",
+                        item.path.display()
+                    ));
                 }
             }
             "data" if !args.keep_data => {

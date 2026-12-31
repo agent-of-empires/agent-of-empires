@@ -1263,7 +1263,12 @@ const SERVE_STATE_FILES: [&str; 5] = [
 /// Client would otherwise read as this Daemon's until it publishes its own.
 fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
     let _lock = lock_serve_state()?;
-    remove_serve_file(&path.with_file_name("serve.url"))?;
+    remove_serve_file(&path.with_file_name("serve.url")).map_err(|error| {
+        anyhow::anyhow!(
+            "The daemon did not start. Move the old daemon address aside, then run `aoe serve` again.\n\
+             Startup details: {error:#}"
+        )
+    })?;
     std::fs::write(path, std::process::id().to_string())
         .with_context(|| format!("Could not publish daemon PID at {}", path.display()))?;
     Ok(())
