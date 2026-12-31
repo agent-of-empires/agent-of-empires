@@ -281,16 +281,8 @@ impl HomeView {
         if !self.deferred_refusal_dialog.is_empty() {
             return;
         }
-        if self.refused_send.is_some() && self.send_message_dialog.is_none() {
-            // A confirmation waiting behind this refusal must be visible before the
-            // send reopens; otherwise Enter could unlock the row through the send.
-            self.promote_runtime_command_dialogs();
-            if !self.runtime_command_prompts.is_empty()
-                || self.pending_indeterminate_resolution.is_some()
-            {
-                return;
-            }
-        }
+        // Do not promote unseen runtime confirmations while dispatching a key:
+        // another key in the same paste-aware burst can arrive before drawing.
         self.reopen_refused_send();
     }
 
@@ -350,6 +342,10 @@ impl HomeView {
             || self.session_feed.namespace_blocked()
             || self.namespace_dialog_pending
             || self.retained_reveal_dialog_pending
+            || !self.runtime_command_prompts.is_empty()
+            || !self.runtime_command_diagnostics.is_empty()
+            || !self.runtime_outcome_messages.is_empty()
+            || !self.prompt_failure_queue.is_empty()
         {
             return;
         }
@@ -390,6 +386,17 @@ impl HomeView {
                 if !for_it {
                     self.flash_status(format!("Kept your message as a draft for {title}."));
                 }
+                return;
+            }
+            // A direct dismissal or Unlock can run after navigation, just as
+            // the draw path can. Don't open another row's composer when its
+            // exact text is already safe. A vanished row may have no draft.
+            if self.selected_session.as_deref() != Some(session_id.as_str())
+                && self.send_drafts.get(&(session_id.clone(), target.clone())) == Some(&message)
+            {
+                self.flash_status(format!(
+                    "Your message to {title} wasn't sent; it's kept as a draft."
+                ));
                 return;
             }
             let label = live_send::format_target_label(&title, &target);

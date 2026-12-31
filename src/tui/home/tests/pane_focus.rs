@@ -300,6 +300,82 @@ fn a_click_and_an_opening_of_the_same_pane_ask_one_after_the_other() {
 
 #[test]
 #[serial]
+fn runtime_confirmation_waits_for_clicked_and_opened_native_panes() {
+    use crate::daemon::SessionMutation;
+    for click in [true, false] {
+        let (mut env, _cache) = running_split(ViewMode::Terminal);
+        let view = &mut env.view;
+        let mut sent = view.session_feed.capture_request_driver_for_test();
+        let id = view.selected_session.clone().unwrap();
+        let other = "unrelated-session";
+        if click {
+            let cell = cell_in(view, true);
+            assert!(press(view, KeyModifiers::NONE, cell));
+            assert!(view.focus_pressed_pane(cell.0, cell.1));
+            assert!(view.hold_key(key(KeyCode::Char('q'))));
+            assert!(view.hold_paste("paste"));
+        } else {
+            view.prepare_live_send_target(&id, LiveSendTarget::Terminal, None)
+                .unwrap();
+        }
+        let preparation = sent().unwrap();
+        assert_eq!(preparation.id, id);
+        assert!(
+            matches!(&preparation.request, SessionRequest::EnsureAuxiliary { only_if_running, .. } if *only_if_running == click)
+        );
+        view.session_feed
+            .submit(other.into(), SessionMutation::Stop)
+            .unwrap();
+        let lost = sent().unwrap();
+        assert_eq!(lost.id, other);
+        drop(lost);
+        // Same order as App: feed, then native continuation, then held input.
+        view.apply_session_feed();
+        assert!(view.confirm_dialog.is_none());
+        assert!(view.take_native_attachment().is_none());
+        assert!(view.pending_native_attachment.is_some());
+        let revision = view.session_feed.next_revision_for_test();
+        let snapshot = daemon_snapshot(view, &id, "Idle");
+        preparation.prepared(
+            crate::daemon::RuntimeCursor {
+                epoch: "test".into(),
+                revision,
+            },
+            terminal_receipt(view, &id, 7),
+        );
+        view.session_feed.publish_for_test(snapshot);
+        view.apply_session_feed();
+        assert!(view.confirm_dialog.is_none());
+        let ready = view
+            .take_native_attachment()
+            .expect("native continuation survives");
+        assert_eq!(ready.id, id);
+        assert!(ready.lease.is_valid());
+        if click {
+            assert!(matches!(
+                ready.intent,
+                PaneIntent::Focus(LiveSendTarget::Terminal)
+            ));
+        } else {
+            assert!(matches!(
+                ready.intent,
+                PaneIntent::LiveSend(LiveSendTarget::Terminal)
+            ));
+        }
+        // Stand in only for App's live worker after the genuine ready receipt.
+        view.live_send = Some(live_send_state(&id, "splitter", "aoe_test_focus"));
+        assert_eq!(held_text(view), if click { "qpaste" } else { "" });
+        view.apply_session_feed();
+        assert_eq!(
+            view.pending_indeterminate_resolution.as_deref(),
+            Some(other)
+        );
+        assert!(!view.session_feed.can_submit(other));
+    }
+}
+
+#[test]
+#[serial]
 fn a_click_does_not_drop_a_message_waiting_for_its_pane() {
     let (mut env, _cache) = running_split(ViewMode::Structured);
     let view = &mut env.view;

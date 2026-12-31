@@ -509,7 +509,14 @@ impl HomeView {
     pub(super) fn runtime_dialog_input_blocked(&self) -> bool {
         self.pending_native_attachment
             .as_ref()
-            .is_some_and(|pending| matches!(&pending.intent, panes::PaneIntent::Send { .. }))
+            .is_some_and(|pending| {
+                matches!(
+                    &pending.intent,
+                    panes::PaneIntent::Send { .. }
+                        | panes::PaneIntent::LiveSend(_)
+                        | panes::PaneIntent::Focus(_)
+                )
+            })
             || (self.view_mode == ViewMode::Structured && self.structured_preview_pending)
             || self
                 .structured_preview
@@ -535,7 +542,7 @@ impl HomeView {
         {
             return false;
         }
-        let Some((id, target, _, message, _)) = self.refused_send.as_ref() else {
+        let Some((id, ..)) = self.refused_send.as_ref() else {
             return false;
         };
         if self
@@ -545,16 +552,7 @@ impl HomeView {
         {
             return false;
         }
-        // The user can navigate while a plain namespace change is in flight.
-        // Never open the old row's composer over a new selection. If the row
-        // vanished, the refusal itself can still hold the only copy of the text.
-        if self.selected_session.as_deref() != Some(id.as_str())
-            && self.send_drafts.get(&(id.clone(), target.clone())) == Some(message)
-        {
-            self.keep_refused_send_as_draft();
-        } else {
-            self.reopen_refused_send();
-        }
+        self.reopen_refused_send();
         self.refused_send.is_none()
     }
 
