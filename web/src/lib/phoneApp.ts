@@ -24,6 +24,10 @@ interface PhoneApp {
   openServers: () => void;
   /** Until a page says that it has a button for the list, the app shows one above it. */
   hasSwitcher: () => void;
+  /** Missing in older apps, whose settings open only from their list. */
+  openSettings?: () => void;
+  /** Until a page says that its Settings lead to the app's, the app keeps a row for them in its list. */
+  hasSettings?: (has: boolean) => void;
   /** Missing in the first apps, which guess it from this page's requests. */
   pageIs?: (state: PageState) => void;
   /** Only where a page gets no microphone from its web view, as on a Mac. Rejects with a sentence for the user. */
@@ -41,6 +45,14 @@ export const phoneApp = () => (isNativeApp() ? window.aoeApp : undefined);
 function onRename(listener: () => void) {
   window.addEventListener("aoe-app-renamed", listener);
   return () => window.removeEventListener("aoe-app-renamed", listener);
+}
+
+let settingsFailed = false;
+
+/** Tells the app whether this page's Settings lead to its own. Once their view failed to load, only a reload helps. */
+export function tellAppOfSettings({ failed = false } = {}): void {
+  settingsFailed ||= failed;
+  phoneApp()?.hasSettings?.(!settingsFailed);
 }
 
 /** Tells the app what this page shows, once it does. */
