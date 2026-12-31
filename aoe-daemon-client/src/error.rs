@@ -205,6 +205,8 @@ pub enum ApiErrorCode {
     WorktreeRestoreFailed,
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
+    /// A warning acknowledgement names zero or an occurrence the Session has not reached.
+    InvalidLeftContainerCount,
     SessionNotFound,
     AmbiguousSession,
     /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
@@ -389,6 +391,7 @@ impl ApiErrorCode {
             Self::ProviderSwitchOutcomeNotFound => "provider_switch_outcome_not_found",
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
+            Self::InvalidLeftContainerCount => "invalid_left_container_count",
             Self::SessionNotFound => "session_not_found",
             Self::AmbiguousSession => "ambiguous_session",
             Self::SurfaceUnavailable => "surface_unavailable",
@@ -544,6 +547,7 @@ impl ApiErrorCode {
             | Self::AgentUnavailable
             | Self::DefaultAgentUnresolved
             | Self::InvalidSnoozeDuration
+            | Self::InvalidLeftContainerCount
             | Self::InvalidMcpToggleKey
             | Self::McpServerUnsupported
             | Self::McpServerNotOwned
@@ -769,6 +773,7 @@ impl ApiErrorCode {
             b"provider_switch_outcome_not_found" => Self::ProviderSwitchOutcomeNotFound,
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
+            b"invalid_left_container_count" => Self::InvalidLeftContainerCount,
             b"session_not_found" => Self::SessionNotFound,
             b"ambiguous_session" => Self::AmbiguousSession,
             b"surface_unavailable" => Self::SurfaceUnavailable,
@@ -1346,6 +1351,7 @@ mod tests {
             PullReplaced,
             PullDisabled,
             InvalidSnoozeDuration,
+            InvalidLeftContainerCount,
             SessionNotFound,
             AmbiguousSession,
             SurfaceUnavailable,

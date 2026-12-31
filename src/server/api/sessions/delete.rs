@@ -948,7 +948,23 @@ pub async fn delete_session(
             return crate::server::api::session_not_found();
         };
         let lock = state.instance_lock(&id).await;
+        #[cfg(not(test))]
         let guard = lock.lock().await;
+        #[cfg(test)]
+        let guard = {
+            let acquire = lock.lock();
+            tokio::pin!(acquire);
+            match futures_util::poll!(&mut acquire) {
+                std::task::Poll::Ready(guard) => guard,
+                std::task::Poll::Pending => {
+                    crate::server::acp_events::retry_test_gate::RevertGate::wait(&format!(
+                        "{id}#purge-instance-contended"
+                    ))
+                    .await;
+                    acquire.await
+                }
+            }
+        };
         let profile = state
             .instances
             .read()

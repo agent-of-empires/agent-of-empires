@@ -238,7 +238,7 @@ mod sidebar_position;
 mod split_terminal;
 mod stacked_divider_drag;
 mod status_rows_menu;
-mod suggested_group;
+pub(in crate::tui) mod suggested_group;
 mod welcome_result;
 
 fn setup_test_home(temp: &TempDir) -> AppDirGuard {

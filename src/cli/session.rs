@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde::Serialize;
+use std::future::Future;
 
 use crate::daemon::{
     ApiErrorCode, DaemonClient, DaemonClientError, RestartSessionBody, RestoreOutcome,
@@ -1331,40 +1332,10 @@ async fn left_containers(
 pub(super) async fn with_left_container_warning<T>(
     profile: Option<&str>,
     identifier: Option<&str>,
-    start: impl std::future::Future<Output = T>,
-) -> T {
-    warn_of_left_container_if(profile, identifier, start, |_| true).await
-}
-
-/// [`with_left_container_warning`] for a prompt. A queued one starts nothing before its answer,
-/// so it returns at once.
-pub(super) async fn with_left_container_warning_unless_queued<E>(
-    identifier: &str,
-    prompt: impl std::future::Future<
-        Output = std::result::Result<crate::acp::client::http::PromptDispatchWire, E>,
-    >,
-) -> std::result::Result<crate::acp::client::http::PromptDispatchWire, E> {
-    use crate::acp::client::http::PromptDispositionWire::Queued;
-    warn_of_left_container_if(
-        None,
-        Some(identifier),
-        prompt,
-        |outcome| !matches!(outcome, Ok(answer) if answer.disposition == Queued),
-    )
-    .await
-}
-
-async fn warn_of_left_container_if<T>(
-    profile: Option<&str>,
-    identifier: Option<&str>,
-    start: impl std::future::Future<Output = T>,
-    started: impl FnOnce(&T) -> bool,
+    start: impl Future<Output = T>,
 ) -> T {
     let before = left_containers(profile, identifier).await;
     let outcome = start.await;
-    if !started(&outcome) {
-        return outcome;
-    }
     for (id, (count, title, warning)) in left_containers(profile, identifier).await {
         if before.get(&id).is_none_or(|(known, ..)| *known != count) {
             eprintln!(
@@ -1375,6 +1346,29 @@ async fn warn_of_left_container_if<T>(
         }
     }
     outcome
+}
+
+/// Print only the occurrence carried by this prompt, on either success or failure.
+pub(super) fn prompt_outcome(
+    response: crate::acp::client::http::PromptResponse,
+) -> std::result::Result<crate::acp::client::http::PromptDispatchWire, crate::acp::client::HttpError>
+{
+    use super::mcp::printable;
+
+    if let (Err(error), Some(message)) = (&response.outcome, &response.error_message) {
+        let same_code = matches!(error, crate::acp::client::HttpError::Server { body, .. } if body == message.trim());
+        if !same_code && message.trim() != error.to_string() {
+            eprintln!("Daemon: {}", printable(message));
+        }
+    }
+    if let Some(notice) = response.left_container_notice {
+        eprintln!(
+            "Warning: {}: {}",
+            printable(&notice.title),
+            printable(&notice.text)
+        );
+    }
+    response.outcome
 }
 
 /// Restart through the Daemon's epoch-checked route, the only path that can swap the tool.

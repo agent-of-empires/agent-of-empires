@@ -16,6 +16,8 @@ mod last_prompt;
 mod layout;
 mod lifecycle;
 mod live_send;
+#[cfg(test)]
+pub(in crate::tui) use live_send::LiveSendTarget;
 mod live_send_prep;
 mod operations;
 mod overlays;
@@ -766,10 +768,20 @@ pub struct HomeView {
     pub(super) prompt_failures_seeded: bool,
     /// Announced failures waiting for the tick path: session id and message.
     pub(super) prompt_failure_queue: Vec<(String, String)>,
-    /// Each session's last seen `left_container_count`, with those an earlier TUI showed.
+    /// Counts confirmed by the selected Daemon, independent of browser acknowledgements.
     pub(super) left_containers: HashMap<String, u64>,
-    /// Warnings not shown yet, waiting for the tick path: session id and message.
-    pub(super) left_container_queue: Vec<(String, String)>,
+    /// Notices shown in this process, including those whose persistence failed.
+    pub(super) left_containers_presented: HashMap<String, u64>,
+    pub(super) left_containers_seeded: bool,
+    pub(super) left_container_client: Option<crate::daemon::DaemonClient>,
+    pub(super) pending_left_container_seed:
+        Option<std::sync::mpsc::Receiver<LeftContainerSeedResult>>,
+    pub(super) pending_left_container_ack: Option<PendingLeftContainerAck>,
+    pub(super) left_container_seed_retry_at: Option<std::time::Instant>,
+    /// Completed writes still owed a presentation, including hidden profiles and reconnects.
+    pub(super) left_container_ready: Vec<(String, u64, String)>,
+    /// Warnings waiting for the tick path: session id, occurrence and message.
+    pub(super) left_container_queue: Vec<(String, u64, String)>,
     /// Changes the Daemon refused until the user agrees to remove the session's container.
     pub(super) container_removal_queue: Vec<ContainerRemoval>,
     /// The one the open dialog asks about.
@@ -803,6 +815,19 @@ pub struct HomeView {
     pub(super) watcher_config_refresh_count: std::sync::atomic::AtomicU64,
     pub(super) reload_failure_state: ReloadFailureState,
     pub(super) pending_watcher_theme: Option<String>,
+}
+
+pub(super) type LeftContainerSeedResult =
+    Result<(crate::daemon::DaemonClient, HashMap<String, u64>), String>;
+
+pub(super) struct PendingLeftContainerAck {
+    pub(super) id: String,
+    pub(super) count: u64,
+    pub(super) warning: String,
+    /// `None` means the Session disappeared before the Daemon admitted the write.
+    pub(super) result: std::sync::mpsc::Receiver<
+        Result<Option<crate::daemon::LeftContainerAcknowledgement>, String>,
+    >,
 }
 
 /// The offer request for a creation waiting on the Daemon's answer.

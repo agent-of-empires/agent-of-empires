@@ -4593,10 +4593,14 @@
     },
     {
       "id": "sandbox.left-container-banner",
-      "kind": "vitest",
+      "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["src/components/__tests__/LeftContainerBanner.test.tsx"],
-      "components": ["web/src/components/LeftContainerBanner.tsx"]
+      "specs": [
+        "src/components/__tests__/LeftContainerBanner.test.tsx",
+        "tests/live/left-container-acknowledgements.spec.ts"
+      ],
+      "components": ["web/src/components/LeftContainerBanner.tsx"],
+      "notes": "Deferred component reads/writes stay monotonic and Session-scoped, and failed saves require an explicit retry. Two browser contexts reorder real acknowledgement requests across an isolated Daemon restart that advances a seeded occurrence; another restart proves the maximum persisted. Guest lifecycle fixtures cover actual departure creation."
     },
     {
       "id": "connectivity.disconnect-banner",

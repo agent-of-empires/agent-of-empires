@@ -1486,7 +1486,7 @@ impl App {
                 needs_full_refresh = true;
             }
 
-            needs_full_refresh |= self.home.apply_session_feed();
+            needs_full_refresh |= self.apply_home_session_feed();
             needs_full_refresh |= self.home.poll_diff_scan();
             needs_full_refresh |= self.poll_dashboard_launch();
             needs_full_refresh |= self.poll_dashboard_stop();
@@ -2803,6 +2803,11 @@ impl App {
             self.release_structured_input();
         }
         focused
+    }
+
+    fn apply_home_session_feed(&mut self) -> bool {
+        self.home
+            .apply_session_feed_with_activation(self.structured_mount_activate.is_some())
     }
 
     /// A terminal pane takes the input from the row's structured view, active or still
@@ -4181,6 +4186,245 @@ mod tests {
             "fixture must select a previewable structured row"
         );
         (app, guard, ids)
+    }
+
+    /// A warning's asynchronous write can finish after Enter has already handed input to an
+    /// embedded composer, or to a mount that will activate later. Neither may get a modal
+    /// behind its input owner, and deferral must preserve the draft and eventual notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn left_container_notice_defers_for_active_and_requested_structured_input() {
+        use crate::tui::home::tests::suggested_group::LeftContainerDaemon;
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        for mounting in [false, true] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            let (_, mut terminal) = key_app();
+            let mut daemon = LeftContainerDaemon::start().await;
+            daemon.connect(&mut app.home);
+            LeftContainerDaemon::announce(&mut app.home, &id, 1, "recover files at A");
+            app.apply_home_session_feed();
+            let held = daemon.next_ack().await;
+            assert_eq!((&held.id, held.count), (&id, 1));
+            let mount = if mounting {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                app.structured_mount = Some((id.clone(), rx));
+                Some(tx)
+            } else {
+                let mut view = EmbeddedView::for_test(&id);
+                view.paste_text_with_file_load("keep this draft").await;
+                app.home.structured_preview = Some(view);
+                None
+            };
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            held.saved(1);
+            LeftContainerDaemon::wait_ack(&mut app.home);
+            app.apply_home_session_feed();
+            assert!(app.home.info_dialog.is_none(), "mounting={mounting}");
+            if let Some(tx) = mount {
+                let mut view = EmbeddedView::for_test(&id);
+                view.paste_text_with_file_load("keep this draft").await;
+                assert!(tx.send(Ok(view)).is_ok());
+                assert!(app.poll_structured_mount());
+                app.apply_home_session_feed();
+                assert!(
+                    app.home.info_dialog.is_none(),
+                    "activation after write also owns input"
+                );
+            }
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            let view = app.home.structured_preview.as_ref().unwrap();
+            assert!(view.is_active());
+            assert!(view.composer_text().contains("keep this draft"));
+            assert!(view.composer_text().contains('x'));
+            assert!(
+                view.submitted_prompts().is_empty(),
+                "the notice path must not submit a draft"
+            );
+            let mut frame = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            frame
+                .draw(|f| app.home.render(f, f.area(), &Theme::default(), None))
+                .unwrap();
+            let text: String = frame
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(!text.contains("Sandbox Container Left Behind"), "{text}");
+            app.release_structured_input();
+            app.apply_home_session_feed();
+            frame
+                .draw(|f| app.home.render(f, f.area(), &Theme::default(), None))
+                .unwrap();
+            let text: String = frame
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("Sandbox Container Left Behind"), "{text}");
+            assert!(text.contains("recover files at A"), "{text}");
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            assert!(app.home.info_dialog.is_none());
+            assert!(app
+                .home
+                .structured_preview
+                .as_ref()
+                .unwrap()
+                .submitted_prompts()
+                .is_empty());
+            daemon.no_more_writes(&app.home);
+        }
+    }
+
+    /// Both an unanswered pane preparation and a receipt already ready for consumption own
+    /// the send continuation. A warning must wait rather than turning Enter into an unsent
+    /// draft; the actual text still reaches the isolated terminal when its receipt settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn left_container_notice_does_not_interrupt_ready_or_pending_native_send() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, wait_for_pane_command, wait_for_pane_text, TmuxTestSession,
+        };
+        use crate::tui::home::panes::PaneIntent;
+        use crate::tui::home::tests::{fixture_snapshot, suggested_group::LeftContainerDaemon};
+        use crate::tui::home::LiveSendTarget;
+        use crate::tui::session_feed::SessionFeedResult;
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        for receipt_ready in [false, true] {
+            let (mut app, _guard, id) = app_on_a_structured_row();
+            let (_, mut terminal) = key_app();
+            let pane = TmuxTestSession::new("aoe_test_notice_send");
+            assert!(crate::tmux::tmux_command()
+                .args(["new-session", "-d", "-s", pane.name(), "exec cat"])
+                .status()
+                .unwrap()
+                .success());
+            let pane_id = only_pane_id(pane.name());
+            wait_for_pane_command(&pane_id, "cat");
+            app.home.mutate_instance(&id, |row| {
+                row.status = crate::session::Status::Idle;
+                row.auxiliary = vec![crate::session::AuxiliaryObservation {
+                    target: crate::session::AuxiliaryTarget::Host { index: 0 },
+                    pane: crate::session::PaneObservation {
+                        state: crate::session::PanePresence::Alive,
+                        tmux_session: Some(pane.name().into()),
+                        legacy_tool: None,
+                    },
+                }];
+            });
+            let row = crate::server::api::sessions::session_response_from_instance(
+                app.home.get_instance(&id).unwrap(),
+            );
+            let snapshot = std::sync::Arc::new(fixture_snapshot(vec![row], "test", "test", 10));
+            app.home
+                .session_feed
+                .publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+            app.apply_home_session_feed();
+            app.home.selected_session = Some(id.clone());
+            app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+            let mut native = app.home.session_feed.capture_request_driver_for_test();
+            let mut daemon = LeftContainerDaemon::start().await;
+            daemon.connect(&mut app.home);
+            LeftContainerDaemon::announce(&mut app.home, &id, 1, "recover files at A");
+            app.apply_home_session_feed();
+            let held = daemon.next_ack().await;
+            app.home.pending_send_session = Some(id.clone());
+            app.home.pending_send_target = LiveSendTarget::Terminal;
+            let mut dialog = crate::tui::dialogs::SendMessageDialog::new("terminal");
+            dialog.handle_paste("NOTICE_SEND_REACHED_PANE");
+            app.home.send_message_dialog = Some(dialog);
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await
+            .unwrap();
+            let request = native().expect("Enter admitted the terminal send");
+            assert_eq!(request.id, id);
+            let target = crate::daemon::TerminalTarget {
+                tmux_session: pane.name().into(),
+                status: crate::daemon::TerminalTargetStatus::Alive,
+                agent_process_confirmed: false,
+                agent_pane_id: None,
+                agent_pane_identity: None,
+                input_pane: None,
+                lifecycle_generation: 0,
+                profile: "test".into(),
+            };
+            let mut answer = Some((request, target));
+            if receipt_ready {
+                let (request, target) = answer.take().unwrap();
+                request.prepared(snapshot.cursor.clone(), target);
+            }
+            held.saved(1);
+            LeftContainerDaemon::wait_ack(&mut app.home);
+            app.apply_home_session_feed();
+            assert!(
+                app.home.info_dialog.is_none(),
+                "ready={receipt_ready}: admitted send owns continuation"
+            );
+            if !receipt_ready {
+                assert!(app.home.take_native_attachment().is_none());
+                assert!(app.home.send_drafts.is_empty());
+                let (request, target) = answer.take().unwrap();
+                request.prepared(snapshot.cursor.clone(), target);
+                app.apply_home_session_feed();
+                assert!(app.home.info_dialog.is_none());
+            }
+            let ready = app
+                .home
+                .take_native_attachment()
+                .expect("valid send still has its receipt");
+            let PaneIntent::Send { message, target } = ready.intent else {
+                panic!("send continuation was lost")
+            };
+            assert_eq!(message, "NOTICE_SEND_REACHED_PANE");
+            app.home.finish_send(
+                &ready.id,
+                &ready.tmux_name,
+                target,
+                &message,
+                &ready.lease,
+                ready.recovery.as_ref(),
+            );
+            wait_for_pane_text(&pane_id, "NOTICE_SEND_REACHED_PANE");
+            assert!(app.home.send_drafts.is_empty());
+            assert!(app.home.send_message_dialog.is_none());
+            assert!(
+                app.home.info_dialog.is_none(),
+                "no SEND_INTERRUPTED refusal"
+            );
+            app.apply_home_session_feed();
+            assert!(app
+                .home
+                .info_dialog
+                .as_ref()
+                .unwrap()
+                .message()
+                .contains("recover files at A"));
+            daemon.no_more_writes(&app.home);
+        }
     }
 
     /// Seeking through the list must not wait on the preview: the connect runs

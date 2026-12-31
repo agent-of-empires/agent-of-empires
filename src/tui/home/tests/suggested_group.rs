@@ -735,38 +735,401 @@ fn the_row_shows_without_any_session() {
     assert!(!text.contains("No sessions yet"));
 }
 
-#[test]
+/// A selected endpoint with causally held HTTP replies. Home dispatches its real worker and
+/// shared DaemonClient; tests never manufacture a pending operation or remove its queue.
+pub(in crate::tui) struct LeftContainerDaemon {
+    pub(in crate::tui) client: crate::daemon::DaemonClient,
+    requests: tokio::sync::mpsc::UnboundedReceiver<HeldLeftContainerAck>,
+    pub(in crate::tui) counts: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    pub(in crate::tui) fail_reads: Arc<std::sync::atomic::AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug)]
+pub(in crate::tui) struct HeldLeftContainerAck {
+    pub(in crate::tui) id: String,
+    pub(in crate::tui) count: u64,
+    reply: tokio::sync::oneshot::Sender<(StatusCode, serde_json::Value)>,
+}
+
+impl HeldLeftContainerAck {
+    pub(in crate::tui) fn saved(self, count: u64) {
+        self.reply
+            .send((StatusCode::OK, serde_json::json!({"count": count})))
+            .unwrap();
+    }
+
+    fn refused(self, status: StatusCode) {
+        self.reply
+            .send((status, serde_json::json!({"error": "refused"})))
+            .unwrap();
+    }
+}
+
+impl Drop for LeftContainerDaemon {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl LeftContainerDaemon {
+    pub(in crate::tui) async fn start() -> Self {
+        use axum::{
+            extract::{Path, Query},
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        let counts = Arc::new(std::sync::Mutex::new(HashMap::<String, u64>::new()));
+        let fail_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
+        let read_counts = counts.clone();
+        let write_counts = counts.clone();
+        let failures = fail_reads.clone();
+        let app = Router::new()
+            .route(
+                "/api/app-state/left-container-acknowledgements",
+                get(move |Query(query): Query<HashMap<String, String>>| {
+                    let counts = read_counts.clone();
+                    let failures = failures.clone();
+                    async move {
+                        assert_eq!(query.get("surface").map(String::as_str), Some("tui"));
+                        if failures.swap(0, std::sync::atomic::Ordering::SeqCst) > 0 {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"error": "read failed"})),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::to_value(&*counts.lock().unwrap()).unwrap()),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/{id}/left-container-acknowledgement",
+                post(
+                    move |Path(id): Path<String>, Json(body): Json<serde_json::Value>| {
+                        let tx = tx.clone();
+                        let counts = write_counts.clone();
+                        async move {
+                            assert_eq!(body["surface"], "tui");
+                            let count = body["count"].as_u64().unwrap();
+                            let (reply, result) = tokio::sync::oneshot::channel();
+                            tx.send(HeldLeftContainerAck {
+                                id: id.clone(),
+                                count,
+                                reply,
+                            })
+                            .unwrap();
+                            let response = result.await.unwrap();
+                            if response.0 == StatusCode::OK {
+                                counts
+                                    .lock()
+                                    .unwrap()
+                                    .insert(id, response.1["count"].as_u64().unwrap());
+                            }
+                            (response.0, Json(response.1))
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = crate::daemon::DaemonClient::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            client,
+            requests,
+            counts,
+            fail_reads,
+            server,
+        }
+    }
+
+    pub(in crate::tui) fn announce(view: &mut HomeView, id: &str, count: u64, warning: &str) {
+        let mut row = crate::server::api::sessions::session_response_from_instance(
+            view.get_instance(id).unwrap(),
+        );
+        row.left_container_count = count;
+        row.left_container = Some(warning.into());
+        view.announce_left_container(&row);
+    }
+
+    pub(in crate::tui) fn connect(&self, view: &mut HomeView) {
+        view.session_feed.connect_for_test(self.client.clone());
+        view.apply_session_feed_before_input();
+        Self::wait_seed(view);
+        view.apply_session_feed_before_input();
+        assert!(view.left_containers_seeded);
+    }
+
+    pub(in crate::tui) async fn next_ack(&mut self) -> HeldLeftContainerAck {
+        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    pub(in crate::tui) fn no_more_writes(&mut self, view: &HomeView) {
+        assert!(view.pending_left_container_ack.is_none());
+        assert!(self.requests.try_recv().is_err());
+    }
+
+    /// Await the actual worker response, then put that exact response back for the production
+    /// nonblocking drain. This is a completion barrier, not a fabricated success or queue edit.
+    pub(in crate::tui) fn wait_seed(view: &mut HomeView) {
+        ready_receiver(
+            view.pending_left_container_seed
+                .as_mut()
+                .expect("seed was dispatched"),
+        );
+    }
+
+    pub(in crate::tui) fn wait_ack(view: &mut HomeView) {
+        ready_receiver(
+            &mut view
+                .pending_left_container_ack
+                .as_mut()
+                .expect("ack was dispatched")
+                .result,
+        );
+    }
+}
+
+fn ready_receiver<T: Send>(receiver: &mut mpsc::Receiver<T>) {
+    let actual = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actual worker completion");
+    let (tx, rx) = mpsc::channel();
+    tx.send(actual).ok().unwrap();
+    *receiver = rx;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-fn a_left_container_is_announced_once_also_by_a_later_tui() {
+async fn left_container_daemon_seed_and_held_responses_preserve_occurrences_and_corrected_text() {
     let mut env = create_test_env_with_sessions(1);
     let instance = env.view.instances().next().unwrap().clone();
     let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
     row.left_container = Some("left at A".into());
     row.left_container_count = 1;
-    // As on launch: the start ran while no TUI was open.
-    env.view.prompt_failures_seeded = false;
+    crate::session::config::update_app_state(|state| {
+        state.left_containers_shown.insert(row.id.clone(), 99);
+    })
+    .unwrap();
+    let mut daemon = LeftContainerDaemon::start().await;
+    daemon.counts.lock().unwrap().insert(row.id.clone(), 1);
     env.view.announce_left_container(&row);
-    assert!(env.view.promote_left_container());
+    env.view.apply_session_feed();
+    assert!(
+        env.view.pending_left_container_seed.is_none(),
+        "no discovery before a successful feed connection"
+    );
+    daemon.no_more_writes(&env.view);
+    daemon.connect(&mut env.view);
+    env.view.apply_session_feed();
+    daemon.no_more_writes(&env.view);
+    assert!(env.view.info_dialog.is_none());
 
-    let cases = [
-        (Some("left at A"), 1, false),
-        (Some("left at A and B"), 2, true),
-        // Back, then away again, while no TUI was open.
-        (Some("left at A and B"), 4, true),
-        (None, 4, false),
-    ];
-    for (warning, count, announced) in cases {
-        env.view.info_dialog = None;
-        // What a later TUI starts with.
-        let saved = crate::session::config::load_config().unwrap().unwrap();
-        let shown = saved.app_state.left_containers_shown;
-        env.view.left_containers = shown.into_iter().collect();
-        row.left_container = warning.map(str::to_owned);
-        row.left_container_count = count;
-        env.view.announce_left_container(&row);
-        let shows = env.view.promote_left_container();
-        assert_eq!(shows, announced, "{warning:?}");
-    }
+    row.left_container_count = 2;
+    env.view.announce_left_container(&row);
+    env.view.apply_session_feed();
+    let held = daemon.next_ack().await;
+    assert_eq!((&held.id, held.count), (&row.id, 2));
+    row.left_container = Some("verified parked name A".into());
+    env.view.announce_left_container(&row);
+    row.left_container_count = 3;
+    row.left_container = Some("a different occurrence at B".into());
+    env.view.announce_left_container(&row);
+    held.saved(2);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    env.view.apply_session_feed();
+    assert_eq!(env.view.left_containers_presented[&row.id], 2);
+    let text = env.view.info_dialog.as_ref().unwrap().message();
+    assert!(text.contains("verified parked name A"), "{text}");
+    assert!(
+        !text.contains("at B"),
+        "N+1 text cannot be paired with N's ack"
+    );
+    env.view.info_dialog = None;
+    env.view.apply_session_feed();
+    let held = daemon.next_ack().await;
+    assert_eq!(held.count, 3);
+    // Another TUI already acknowledged N+1: an effective higher count skips stale N.
+    held.saved(4);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    env.view.apply_session_feed();
+    assert!(env.view.info_dialog.is_none());
+    assert_eq!(env.view.left_containers[&row.id], 4);
+    daemon.no_more_writes(&env.view);
+    assert_eq!(
+        crate::session::config::load_config()
+            .unwrap()
+            .unwrap()
+            .app_state
+            .left_containers_shown[&row.id],
+        99
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn left_container_failed_seed_retries_only_read_and_failed_write_is_process_local() {
+    let mut env = create_test_env_with_sessions(1);
+    let instance = env.view.instances().next().unwrap().clone();
+    let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
+    row.left_container = Some("recover files at A".into());
+    row.left_container_count = 2;
+    let mut daemon = LeftContainerDaemon::start().await;
+    daemon
+        .fail_reads
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    env.view
+        .session_feed
+        .connect_for_test(daemon.client.clone());
+    env.view.announce_left_container(&row);
+    env.view.apply_session_feed();
+    LeftContainerDaemon::wait_seed(&mut env.view);
+    env.view.apply_session_feed();
+    assert!(!env.view.left_containers_seeded);
+    assert!(
+        env.view.pending_left_container_seed.is_none(),
+        "read backoff is bounded, not a busy loop"
+    );
+    daemon.no_more_writes(&env.view);
+    env.view.left_container_seed_retry_at = Some(Instant::now());
+    env.view.apply_session_feed_before_input();
+    LeftContainerDaemon::wait_seed(&mut env.view);
+    env.view.apply_session_feed();
+    let held = daemon.next_ack().await;
+    assert_eq!(held.count, 2);
+    held.refused(StatusCode::INTERNAL_SERVER_ERROR);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    env.view.apply_session_feed();
+    assert!(env
+        .view
+        .info_dialog
+        .as_ref()
+        .unwrap()
+        .message()
+        .contains("recover files at A"));
+    assert!(!env.view.left_containers.contains_key(&row.id));
+    assert_eq!(env.view.left_containers_presented[&row.id], 2);
+    env.view.info_dialog = None;
+    env.view.announce_left_container(&row);
+    env.view.apply_session_feed();
+    daemon.no_more_writes(&env.view);
+    row.left_container_count = 3;
+    env.view.announce_left_container(&row);
+    env.view.apply_session_feed();
+    daemon.next_ack().await.refused(StatusCode::NOT_FOUND);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    env.view.apply_session_feed();
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.left_container_ready.is_empty());
+    assert!(env.view.left_container_queue.is_empty());
+    daemon.no_more_writes(&env.view);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn left_container_hidden_ack_drains_and_same_daemon_reseed_preserves_unseen_presentation() {
+    let mut env = create_test_env_with_sessions(2);
+    let instances: Vec<_> = env.view.instances().cloned().collect();
+    let mut hidden = crate::server::api::sessions::session_response_from_instance(&instances[0]);
+    hidden.left_container = Some("hidden profile guest".into());
+    hidden.left_container_count = 1;
+    let mut visible = crate::server::api::sessions::session_response_from_instance(&instances[1]);
+    visible.left_container = Some("visible profile guest".into());
+    visible.left_container_count = 1;
+    let mut daemon = LeftContainerDaemon::start().await;
+    daemon.connect(&mut env.view);
+    env.view.announce_left_container(&hidden);
+    env.view.apply_session_feed();
+    let held = daemon.next_ack().await;
+    env.view.instances.retain(|id, _| id != &hidden.id);
+    env.view.announce_left_container(&visible);
+    held.saved(1);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    // Reconnect resets only the read, not the unread write or its presentation obligation.
+    env.view.reconnect_left_container_acknowledgements();
+    env.view.apply_session_feed_before_input();
+    LeftContainerDaemon::wait_seed(&mut env.view);
+    env.view.apply_session_feed();
+    let held = daemon.next_ack().await;
+    assert_eq!(
+        held.id, visible.id,
+        "a completed hidden ack cannot block a visible warning"
+    );
+    assert_eq!(env.view.left_container_ready.len(), 1);
+    held.saved(1);
+    LeftContainerDaemon::wait_ack(&mut env.view);
+    env.view.apply_session_feed();
+    assert!(env
+        .view
+        .info_dialog
+        .as_ref()
+        .unwrap()
+        .message()
+        .contains("visible profile guest"));
+    // The completed, still-hidden presentation also survives another reconnect and equal seed.
+    env.view.reconnect_left_container_acknowledgements();
+    env.view.apply_session_feed_before_input();
+    LeftContainerDaemon::wait_seed(&mut env.view);
+    env.view.apply_session_feed_before_input();
+    env.view.info_dialog = None;
+    env.view
+        .instances
+        .insert(hidden.id.clone(), instances[0].clone());
+    env.view.apply_session_feed();
+    assert!(env
+        .view
+        .info_dialog
+        .as_ref()
+        .unwrap()
+        .message()
+        .contains("hidden profile guest"));
+    daemon.no_more_writes(&env.view);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn left_container_snapshot_discards_purged_queued_and_pending_notices() {
+    let mut env = create_test_env_with_sessions(1);
+    let instance = env.view.instances().next().unwrap().clone();
+    let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
+    row.left_container = Some("recover files at A".into());
+    row.left_container_count = 1;
+    let mut daemon = LeftContainerDaemon::start().await;
+    daemon.connect(&mut env.view);
+    env.view.announce_left_container(&row);
+    env.view.apply_session_feed();
+    let held = daemon.next_ack().await;
+    row.left_container_count = 2;
+    env.view.announce_left_container(&row);
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|rows, groups| {
+            rows.clear();
+            groups.clear();
+            Ok(())
+        })
+        .unwrap();
+    let state = native_state(&["test"]).await;
+    apply_published(&mut env.view, &state).await;
+    held.refused(StatusCode::NOT_FOUND);
+    assert!(env.view.pending_left_container_ack.is_none());
+    assert!(env.view.left_container_queue.is_empty());
+    assert!(env.view.left_container_ready.is_empty());
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.left_containers.is_empty());
+    daemon.no_more_writes(&env.view);
 }
 
 #[test]

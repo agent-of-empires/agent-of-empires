@@ -1,17 +1,19 @@
 //! Remote home screen for cross-machine structured-session attach.
 mod render;
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Stdout;
 
 use crate::acp::client::HttpClient;
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::SessionResponse;
+use crate::daemon::{DaemonClientError, LeftContainerSurface, SessionResponse};
 use crate::plugin::ui_state::UiSnapshot;
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
+use crate::tui::dialogs::{DialogResult, InfoDialog};
 use crate::tui::plugin_ui::{self, SortSpec};
 use crate::tui::styles::Theme;
 use anyhow::Result;
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyCode, KeyEventKind};
+use crossterm::event::{Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -22,6 +24,8 @@ pub struct RemoteSession {
     pub title: String,
     pub project_path: String,
     pub status: String,
+    pub left_container: Option<String>,
+    pub left_container_count: u64,
 }
 
 pub struct RemoteHomeState {
@@ -36,6 +40,19 @@ pub struct RemoteHomeState {
     /// `(plugin_id, entry_id)` of the chosen `sort-key`; `None` sorts by title.
     /// Ephemeral, like the web sidebar's.
     active_sort: Option<(String, String)>,
+    left_containers: HashMap<String, u64>,
+    left_containers_presented: HashMap<String, u64>,
+    left_containers_seeded: bool,
+    left_container_queue: VecDeque<(String, u64, String)>,
+    info_dialog: Option<(String, Box<InfoDialog>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    None,
+    Quit,
+    Refresh,
+    Open(String),
 }
 
 impl RemoteHomeState {
@@ -51,6 +68,11 @@ impl RemoteHomeState {
             loading: true,
             plugin_ui: UiSnapshot::default(),
             active_sort: None,
+            left_containers: HashMap::new(),
+            left_containers_presented: HashMap::new(),
+            left_containers_seeded: false,
+            left_container_queue: VecDeque::new(),
+            info_dialog: None,
         })
     }
 
@@ -92,6 +114,164 @@ impl RemoteHomeState {
         }
         if let Some(i) = selected.and_then(|id| self.sessions.iter().position(|s| s.id == id)) {
             self.cursor = i;
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> KeyAction {
+        if let Some((_, dialog)) = self.info_dialog.as_mut() {
+            if !matches!(dialog.handle_key(key), DialogResult::Continue) {
+                self.info_dialog = None;
+            }
+            // Even q, navigation and Enter belong to the visible modal, not the list.
+            return KeyAction::None;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => KeyAction::Quit,
+            KeyCode::Char('r') => KeyAction::Refresh,
+            KeyCode::Char('s') => {
+                self.cycle_sort();
+                KeyAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.move_cursor(1);
+                KeyAction::None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.move_cursor(-1);
+                KeyAction::None
+            }
+            KeyCode::Enter => self
+                .sessions
+                .get(self.cursor)
+                .map_or(KeyAction::None, |session| {
+                    KeyAction::Open(session.id.clone())
+                }),
+            _ => KeyAction::None,
+        }
+    }
+
+    fn apply_acknowledgements(&mut self, counts: HashMap<String, u64>) {
+        for (id, count) in counts {
+            let saved = self.left_containers.entry(id).or_default();
+            *saved = (*saved).max(count);
+        }
+        self.left_containers_seeded = true;
+    }
+
+    fn queue_left_containers(&mut self) {
+        self.left_container_queue.retain(|(id, _, _)| {
+            self.sessions
+                .iter()
+                .any(|session| session.id == *id && session.left_container.is_some())
+        });
+        if self.info_dialog.as_ref().is_some_and(|(id, _)| {
+            !self
+                .sessions
+                .iter()
+                .any(|session| session.id == *id && session.left_container.is_some())
+        }) {
+            self.info_dialog = None;
+        }
+        for session in &self.sessions {
+            let Some(warning) = &session.left_container else {
+                continue;
+            };
+            let seen = self
+                .left_containers
+                .get(&session.id)
+                .copied()
+                .unwrap_or_default()
+                .max(
+                    self.left_containers_presented
+                        .get(&session.id)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            let count = session.left_container_count;
+            if count <= seen {
+                self.left_container_queue
+                    .retain(|(id, _, _)| *id != session.id);
+            } else if let Some((_, queued_count, message)) = self
+                .left_container_queue
+                .iter_mut()
+                .find(|(id, _, _)| *id == session.id)
+            {
+                if count >= *queued_count {
+                    *queued_count = count;
+                    message.clone_from(warning);
+                }
+            } else {
+                self.left_container_queue
+                    .push_back((session.id.clone(), count, warning.clone()));
+            }
+        }
+    }
+
+    async fn promote_left_container(&mut self) {
+        if self.info_dialog.is_some() || !self.left_containers_seeded {
+            return;
+        }
+        while let Some((id, count, warning)) = self.left_container_queue.pop_front() {
+            let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
+                continue;
+            };
+            let title = session.title.clone();
+            let seen = self
+                .left_containers
+                .get(&id)
+                .copied()
+                .unwrap_or_default()
+                .max(
+                    self.left_containers_presented
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            if count <= seen {
+                continue;
+            }
+            // Admission precedes display: a stale picker cannot resurrect a purged Session's
+            // acknowledgement, or display its queued notice after a 404.
+            let result = async {
+                let client = self.client.daemon_client().await?;
+                client
+                    .acknowledge_left_container(&id, LeftContainerSurface::Tui, count)
+                    .await
+                    .map_err(crate::acp::client::HttpError::Daemon)
+            }
+            .await;
+            match result {
+                Ok(saved) => {
+                    let acknowledged = self.left_containers.entry(id.clone()).or_default();
+                    *acknowledged = (*acknowledged).max(saved.count);
+                    if saved.count > count {
+                        continue;
+                    }
+                }
+                Err(crate::acp::client::HttpError::Daemon(DaemonClientError::Status {
+                    status,
+                    ..
+                })) if status == reqwest::StatusCode::NOT_FOUND => continue,
+                Err(error) => {
+                    self.status_text = Some(format!(
+                        "{} session(s) · Sandbox notice acknowledgement was not saved: {error}",
+                        self.sessions.len()
+                    ));
+                }
+            }
+            // Failed persistence suppresses repeats only in this process, never after restart.
+            self.left_containers_presented
+                .entry(id.clone())
+                .and_modify(|shown| *shown = (*shown).max(count))
+                .or_insert(count);
+            self.info_dialog = Some((
+                id,
+                Box::new(InfoDialog::sized_to_fit(
+                    "Sandbox Container Left Behind",
+                    &format!("{title}: {warning}"),
+                )),
+            ));
+            break;
         }
     }
 
@@ -172,7 +352,7 @@ async fn run(
 ) -> Result<()> {
     let mut state = RemoteHomeState::new(endpoint)?;
     refresh(&mut state).await;
-    terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+    terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
     #[cfg(debug_assertions)]
     crate::tui::app::e2e_render_ack(true)?;
 
@@ -183,42 +363,39 @@ async fn run(
         };
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
-            terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+            terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
             crate::tui::app::e2e_render_ack(false)?;
             continue;
         }
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             continue;
         }
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-            KeyCode::Char('r') => {
+        match state.handle_key(key) {
+            KeyAction::Quit => return Ok(()),
+            KeyAction::Refresh => {
                 state.loading = true;
                 state.status_text = Some("refreshing…".to_string());
-                terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+                terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
                 refresh(&mut state).await;
             }
-            KeyCode::Char('s') => state.cycle_sort(),
-            KeyCode::Down | KeyCode::Char('j') => state.move_cursor(1),
-            KeyCode::Up | KeyCode::Char('k') => state.move_cursor(-1),
-            KeyCode::Enter => {
-                if let Some(session) = state.sessions.get(state.cursor).cloned() {
-                    let endpoint = state.endpoint.clone();
-                    super::structured_view::run_for_endpoint(
-                        terminal,
-                        event_stream,
-                        theme,
-                        endpoint,
-                        &session.id,
-                    )
-                    .await?;
-                    // Avoid a cursor query that races the live event stream.
-                    crate::tui::clear_terminal(terminal)?;
-                }
+            KeyAction::Open(id) => {
+                let endpoint = state.endpoint.clone();
+                super::structured_view::run_for_endpoint(
+                    terminal,
+                    event_stream,
+                    theme,
+                    endpoint,
+                    &id,
+                )
+                .await?;
+                // Avoid a cursor query that races the live event stream.
+                crate::tui::clear_terminal(terminal)?;
+                refresh(&mut state).await;
             }
-            _ => {}
+            KeyAction::None => {}
         }
-        terminal.draw(|f| render::render(f, f.area(), theme, &state))?;
+        state.promote_left_container().await;
+        terminal.draw(|f| render::render(f, f.area(), theme, &mut state))?;
     }
     Ok(())
 }
@@ -232,6 +409,8 @@ fn sessions_from_snapshot(wire_sessions: Vec<SessionResponse>) -> Vec<RemoteSess
             title: session.title,
             project_path: session.project_path,
             status: session.status,
+            left_container: session.left_container,
+            left_container_count: session.left_container_count,
         })
         .collect();
     sessions.sort_by(|a, b| a.title.cmp(&b.title));
@@ -245,10 +424,13 @@ fn apply_session_result(state: &mut RemoteHomeState, result: Result<Vec<RemoteSe
                 state.cursor = sessions.len().saturating_sub(1);
             }
             state.sessions = sessions;
+            state.queue_left_containers();
             state.status_text = Some(format!("{} session(s)", state.sessions.len()));
         }
         Err(error) => {
             state.sessions.clear();
+            state.left_container_queue.clear();
+            state.info_dialog = None;
             state.cursor = 0;
             state.last_error = Some(error);
             state.status_text = None;
@@ -274,8 +456,29 @@ async fn refresh(state: &mut RemoteHomeState) {
             UiSnapshot::default()
         }
     };
+    let acknowledgements = async {
+        let client = state.client.daemon_client().await?;
+        client
+            .left_container_acknowledgements(LeftContainerSurface::Tui)
+            .await
+            .map_err(crate::acp::client::HttpError::Daemon)
+    }
+    .await;
+    match acknowledgements {
+        Ok(counts) => state.apply_acknowledgements(counts),
+        Err(error) => {
+            state.left_containers_seeded = false;
+            if state.last_error.is_none() {
+                state.status_text = Some(format!(
+                    "{} session(s) · Could not read sandbox notice acknowledgements: {error}",
+                    state.sessions.len()
+                ));
+            }
+        }
+    }
     state.resort(selected);
     state.loading = false;
+    state.promote_left_container().await;
 }
 #[cfg(test)]
 mod tests {
@@ -288,6 +491,8 @@ mod tests {
             title: id.to_string(),
             project_path: format!("/tmp/{id}"),
             status: "Stopped".to_string(),
+            left_container: None,
+            left_container_count: 0,
         }
     }
 
@@ -313,6 +518,151 @@ mod tests {
         assert_eq!(state.cursor, 0);
         assert_eq!(state.last_error.as_deref(), Some("daemon unavailable"));
         assert!(state.status_text.is_none());
+    }
+
+    #[tokio::test]
+    async fn left_container_projection_renders_modal_and_owns_list_keys() {
+        use axum::{routing::post, Json, Router};
+        use crossterm::event::KeyModifiers;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let app = Router::new().route(
+            "/api/sessions/{id}/left-container-acknowledgement",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["surface"], "tui");
+                Json(serde_json::json!({"count": body["count"]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut state = RemoteHomeState::new(endpoint).unwrap();
+        let row: SessionResponse = serde_json::from_value(serde_json::json!({
+            "id": "alpha", "title": "Alpha", "view": "structured",
+            "left_container": "Recover files at endpoint A", "left_container_count": 1,
+        }))
+        .unwrap();
+        let mut rows = sessions_from_snapshot(vec![row.clone()]);
+        assert_eq!(
+            rows[0].left_container.as_deref(),
+            Some("Recover files at endpoint A")
+        );
+        assert_eq!(rows[0].left_container_count, 1);
+        rows.push(session("beta"));
+        apply_session_result(&mut state, Ok(rows));
+        state.apply_acknowledgements(HashMap::new());
+        state.promote_left_container().await;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+        terminal
+            .draw(|frame| render::render(frame, frame.area(), &Theme::default(), &mut state))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("Sandbox Container Left Behind"), "{text}");
+        assert!(
+            text.contains("Alpha: Recover files at endpoint A"),
+            "{text}"
+        );
+        for code in [KeyCode::Char('q'), KeyCode::Down, KeyCode::Char('s')] {
+            assert_eq!(
+                state.handle_key(KeyEvent::new(code, KeyModifiers::NONE)),
+                KeyAction::None
+            );
+            assert!(state.info_dialog.is_some());
+            assert_eq!(state.cursor, 0);
+        }
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(
+            state.info_dialog.is_none(),
+            "Enter only dismisses, never attaches unseen"
+        );
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::Open("alpha".into())
+        );
+
+        let mut next = row;
+        next.left_container_count = 2;
+        let mut rows = sessions_from_snapshot(vec![next]);
+        rows.push(session("beta"));
+        apply_session_result(&mut state, Ok(rows));
+        state.promote_left_container().await;
+        assert!(
+            state.info_dialog.is_some(),
+            "identical text at a new count must reappear"
+        );
+        assert_eq!(state.left_containers["alpha"], 2);
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            KeyAction::Quit
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn left_container_missing_session_drops_notice_but_failed_write_is_not_durable() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::OK,
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = DaemonEndpoint::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                Source::Env,
+            );
+            let app = Router::new().route(
+                "/api/sessions/{id}/left-container-acknowledgement",
+                post(move || async move {
+                    (
+                        status,
+                        Json(if status == StatusCode::OK {
+                            serde_json::json!({"count": 3})
+                        } else {
+                            serde_json::json!({"error": "refused"})
+                        }),
+                    )
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut state = RemoteHomeState::new(endpoint).unwrap();
+            let mut warning = session("stale");
+            warning.left_container = Some("Recover files".into());
+            warning.left_container_count = 2;
+            apply_session_result(&mut state, Ok(vec![warning]));
+            state.apply_acknowledgements([("stale".into(), 1)].into());
+            state.promote_left_container().await;
+            assert!(state.left_container_queue.is_empty());
+            assert_eq!(
+                state.left_containers["stale"],
+                if status == StatusCode::OK { 3 } else { 1 }
+            );
+            if status == StatusCode::NOT_FOUND || status == StatusCode::OK {
+                assert!(state.info_dialog.is_none());
+                assert!(!state.left_containers_presented.contains_key("stale"));
+            } else {
+                assert!(state.info_dialog.is_some());
+                assert_eq!(state.left_containers_presented["stale"], 2);
+                assert!(state.status_text.as_deref().unwrap().contains("not saved"));
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

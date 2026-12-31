@@ -48,6 +48,146 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
     }))
 }
 
+/// A new occurrence matters even when its warning text did not change. The publish
+/// gate makes the count advance inside this attempt, not before its baseline.
+#[tokio::test]
+async fn prompt_notices_follow_new_direct_occurrences_but_not_replays() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir().unwrap();
+    let (left, runtime_calls) =
+        crate::session::test_support::fake_sandbox_pin(root.path(), "left-id", 1, "must not run");
+    let mut previous_warning = None;
+    for (before, advance, removed_worker) in [
+        (7, true, false),
+        (8, true, false),
+        (9, false, false),
+        (7, true, true),
+    ] {
+        let id = format!("prompt-notice-{before}-{advance}-{removed_worker}");
+        let state = structured_state(&id, true).await;
+        let warning = {
+            let mut rows = state.instances.write().await;
+            rows[0].title = "Returned guest".into();
+            rows[0].left_container_count = before;
+            rows[0].left_sandbox_pins = vec![left.clone()];
+            rows[0].left_container_warning().unwrap()
+        };
+        if let Some(previous) = &previous_warning {
+            assert_eq!(
+                previous, &warning,
+                "this must exercise unchanged warning text"
+            );
+        }
+        previous_warning = Some(warning.clone());
+        seed_native_row(&state).await;
+        let prompts = state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(&id)
+            .await;
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+        let submit = |state: Arc<AppState>, id: String| async move {
+            let Ok(Json(mut req)) = prompt_req("send once") else {
+                unreachable!()
+            };
+            req.prompt_id = Some("stable-notice-id".into());
+            acp_prompt(State(state), Path(id), dashboard_headers(), Ok(Json(req)))
+                .await
+                .into_response()
+        };
+        let pending = tokio::spawn(submit(state.clone(), id.clone()));
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        if advance {
+            state.instances.write().await[0].left_container_count += 1;
+        }
+        if removed_worker {
+            state.acp_supervisor.test_remove_worker(&id).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        if removed_worker {
+            // No resume was needed: a worker removed after publication is UnknownSession,
+            // not the WorkerLostAfterPublish refusal reserved for a resumed worker.
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                crate::daemon::ApiErrorCode::from_headers(
+                    response.status(),
+                    response.headers(),
+                    false
+                ),
+                None
+            );
+            assert!(prompts.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            state.acp_supervisor.test_flush_worker_commands(&id).await;
+            assert_eq!(*prompts.lock().unwrap(), ["send once"]);
+        }
+        let body = json_body(response).await;
+        if removed_worker {
+            assert_eq!(body["message"], "session has no running structured view");
+        } else {
+            assert_eq!(body["disposition"], "sent");
+        }
+        if advance {
+            assert_eq!(
+                body["left_container_notice"],
+                serde_json::json!({
+                    "session_id": id, "title": "Returned guest", "count": before + 1, "text": warning,
+                })
+            );
+        } else {
+            assert!(body.get("left_container_notice").is_none());
+        }
+        if removed_worker {
+            // A refused handoff is not an accepted prompt to replay.
+            assert!(state
+                .session_service
+                .prompt_admission(&id, "stable-notice-id")
+                .await
+                .is_none());
+        } else {
+            let replay = submit(state.clone(), id.clone()).await;
+            assert_eq!(replay.status(), StatusCode::ACCEPTED);
+            let replay = json_body(replay).await;
+            assert_eq!(replay["disposition"], "replayed");
+            assert!(replay.get("left_container_notice").is_none());
+        }
+        assert!(
+            !runtime_calls.exists(),
+            "a prompt notice must never probe the runtime"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_error_notice_keeps_json_refusal_fields() {
+    let response = before_start_hook_failed_queued("hook refused", "held-row");
+    let response = with_prompt_notice(
+        response,
+        Some(LeftContainerNotice {
+            session_id: "selected".into(),
+            title: "Return".into(),
+            count: 4,
+            text: "old guest".into(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "before_start_hook_failed");
+    assert_eq!(body["message"], "hook refused");
+    assert_eq!(body["queued_id"], "held-row");
+    assert_eq!(body["left_container_notice"]["count"], 4);
+}
+
 #[tokio::test]
 async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
     use tower::ServiceExt;

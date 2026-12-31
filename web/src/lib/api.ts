@@ -1818,6 +1818,41 @@ export async function setShowTips(enabled: boolean): Promise<boolean> {
   }
 }
 
+export type LeftContainerSurface = "tui" | "web";
+
+export interface LeftContainerAcknowledgementRequest {
+  surface: LeftContainerSurface;
+  count: number;
+}
+
+export interface LeftContainerAcknowledgement {
+  count: number;
+}
+
+export type LeftContainerAcknowledgementResult = ({ kind: "ok" } & LeftContainerAcknowledgement) | Failure;
+
+/** The Daemon owns independent, monotonic acknowledgements for each surface. Null when the read failed. */
+export function getLeftContainerAcknowledgements(
+  surface: LeftContainerSurface,
+): Promise<Record<string, number> | null> {
+  return fetchJson<Record<string, number>>(
+    `/api/app-state/left-container-acknowledgements?${new URLSearchParams({ surface })}`,
+  );
+}
+
+/** Acknowledge only this Session's observed occurrence; stale writes return the Daemon's higher count. */
+export function acknowledgeLeftContainer(
+  id: string,
+  request: LeftContainerAcknowledgementRequest,
+): Promise<LeftContainerAcknowledgementResult> {
+  return kindRequest<{ kind: "ok" } & LeftContainerAcknowledgement>(
+    `/api/sessions/${encodeURIComponent(id)}/left-container-acknowledgement`,
+    jsonInit("POST", request),
+    (payload) => (typeof payload.count === "number" ? { kind: "ok", count: payload.count } : null),
+    "Couldn't save this dismissal",
+  );
+}
+
 // --- Web UI state sync (server-side mirror of synced localStorage keys) ---
 
 /** Fetch the server-side UI-state blob: a flat map of localStorage key ->

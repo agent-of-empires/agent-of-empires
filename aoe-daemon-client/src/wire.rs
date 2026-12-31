@@ -8,6 +8,26 @@ use crate::{SessionScope, View};
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
 pub const WIRE_VERSION: u32 = 3;
 
+/// Warning acknowledgements remain independent between the terminal and browser UIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftContainerSurface {
+    Tui,
+    Web,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeftContainerAcknowledgementRequest {
+    pub surface: LeftContainerSurface,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftContainerAcknowledgement {
+    pub count: u64,
+}
+
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpecialTitlesWire {

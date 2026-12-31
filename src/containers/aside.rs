@@ -182,12 +182,27 @@ impl DockerContainer {
             }
             return Err(two_containers(&self.name, &asides));
         }
+        if !self.keep.is_empty() && self.keep.contains(&self.id()?) {
+            return Err(self.returned_container_recovery());
+        }
         Err(DockerError::CannotReplace(format!(
             "This session needs a new sandbox container. {} cannot keep the old one until the \
              new one works, so AoE kept the old one and did not start the session. To go on, \
              {RECREATE}. That deletes the files the session wrote outside its mounts",
             self.runtime.base.name
         )))
+    }
+
+    /// Apple Container cannot park a returned guest next to its replacement. Repeated starts
+    /// must not turn preservation into destructive consent.
+    fn returned_container_recovery(&self) -> DockerError {
+        DockerError::CannotReplace(format!(
+            "AoE kept the returned sandbox container named {} and its files. {} cannot set it \
+             aside for a replacement. Back up any files saved outside its mounted folders, \
+             then explicitly stop and remove that exact container (`container stop {}` then \
+             `container delete {}`), and retry the session. Removing it deletes those files",
+            self.name, self.runtime.base.name, self.name, self.name
+        ))
     }
 
     /// Whether a switch to the agent that `identity` names has to set the container aside: not
@@ -207,6 +222,9 @@ impl DockerContainer {
     pub fn ensure_switch_can_replace(&self, what: &str) -> Result<()> {
         if self.runtime.supports_rename() {
             return Ok(());
+        }
+        if !self.keep.is_empty() && self.keep.contains(&self.id()?) {
+            return Err(self.returned_container_recovery());
         }
         Err(DockerError::CannotReplace(format!(
             "The session stays on its current {what}. The switch needs a new sandbox \
@@ -360,6 +378,20 @@ impl DockerContainer {
         self.restore_aside()
     }
 
+    /// Rolls back this launch's new guest only while it still owns the usual name. An agent
+    /// label is not sufficient: the returned guest may use the very same agent.
+    pub(crate) fn undo_created_over_aside(&self, id: &str) -> Result<()> {
+        if self.exists()? {
+            if self.id()? != id {
+                return Err(DockerError::ContainerKept(
+                    "The sandbox container changed meanwhile, so AoE kept both containers".into(),
+                ));
+            }
+            self.remove_created(id).map_err(plainly(NOT_NAMED_BACK))?;
+        }
+        self.restore_aside()
+    }
+
     /// Undoes a structured switch that was cut off before it was saved: removes the container
     /// it created, which ran only its agent, and takes the replaced one back. The session's row
     /// still names the replaced one (`recorded`), or the switch (`switch`). The caller knows
@@ -467,6 +499,9 @@ impl DockerContainer {
     pub(crate) fn retire(&mut self) -> Result<()> {
         if self.exists()? {
             if !self.runtime.supports_rename() {
+                if self.keep.contains(&self.id()?) {
+                    return Err(self.returned_container_recovery());
+                }
                 return Err(DockerError::CannotReplace(format!(
                     "The session needs a new sandbox container. {} cannot keep the old one until \
                      the new one works, so AoE left the old one in place. To go on, {RECREATE}. \

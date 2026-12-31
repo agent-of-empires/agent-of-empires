@@ -1483,12 +1483,8 @@ async fn prompt(session: &str, text: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     let origin = crate::daemon::PromptOrigin::Cli;
-    super::session::with_left_container_warning_unless_queued(
-        session,
-        client.prompt(session, &body, None, false, origin),
-    )
-    .await
-    .map_err(map_http)?;
+    super::session::prompt_outcome(client.prompt(session, &body, None, false, origin).await)
+        .map_err(map_http)?;
     println!("prompt accepted ({} bytes)", body.len());
     Ok(())
 }

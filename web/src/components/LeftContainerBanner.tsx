@@ -1,47 +1,71 @@
 import { useEffect, useState } from "react";
-import { getWebUiState, patchWebUiState } from "../lib/api";
+import { acknowledgeLeftContainer, getLeftContainerAcknowledgements } from "../lib/api";
+import { BUTTON_GHOST_SM, BUTTON_INLINE } from "../lib/surfaces";
 import type { SessionResponse } from "../lib/types";
 
-// Kept by the Daemon, which also drops it with the Session (`forget_left_containers`).
-const dismissalKey = (sessionId: string) => `left-container:${sessionId}`;
-
-/** Warns that a start left the open Session's old sandbox container behind, until dismissed in any browser. */
+/** Warns until this occurrence is acknowledged for the web surface on the Daemon. */
 export function LeftContainerBanner({
   session,
 }: {
   session: Pick<SessionResponse, "id" | "left_container" | "left_container_count"> | undefined;
 }) {
-  // The `left_container_count` dismissed last, once the Daemon said it for this Session.
-  const [dismissed, setDismissed] = useState<{ id: string; count?: string } | null>(null);
-  const warning = session?.left_container;
-  const id = warning ? session.id : undefined;
+  if (!session?.left_container) return null;
+  // Key state by Session so late responses cannot reach another Session.
+  return (
+    <SessionLeftContainerBanner
+      key={session.id}
+      id={session.id}
+      count={session.left_container_count ?? 0}
+      warning={session.left_container}
+    />
+  );
+}
+
+function SessionLeftContainerBanner({ id, count, warning }: { id: string; count: number; warning: string }) {
+  const [acknowledged, setAcknowledged] = useState<number | null>(null);
+  const [saving, setSaving] = useState<number | null>(null);
+  const [failed, setFailed] = useState<number | null>(null);
   useEffect(() => {
-    if (!id) return;
     let active = true;
-    void getWebUiState().then((state) => {
-      if (active) setDismissed({ id, count: state?.[dismissalKey(id)] });
+    void getLeftContainerAcknowledgements("web").then((state) => {
+      if (active) setAcknowledged((known) => Math.max(known ?? 0, state?.[id] ?? 0));
     });
     return () => {
       active = false;
     };
   }, [id]);
-  const count = String(session?.left_container_count);
-  if (!id || dismissed?.id !== id || dismissed.count === count) return null;
+
+  const dismiss = async () => {
+    setSaving(count);
+    setFailed(null);
+    const result = await acknowledgeLeftContainer(id, { surface: "web", count });
+    if (result.kind === "ok") setAcknowledged((known) => Math.max(known ?? 0, result.count));
+    else setFailed((known) => Math.max(known ?? 0, count));
+    setSaving((pending) => (pending === count ? null : pending));
+  };
+
+  if (acknowledged === null || acknowledged >= count) return null;
+  const failure = failed === count;
+  const pending = saving === count;
   return (
     <div className="flex items-start justify-center gap-3 border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs md:text-meta text-text-primary animate-fade-in">
-      <span role="status" className="min-w-0 max-w-4xl break-words">
-        {warning}
-      </span>
+      <div className="min-w-0 max-w-4xl break-words">
+        <span role="status">{warning}</span>
+        {failure && (
+          <p role="alert" className="text-status-error-text">
+            Couldn't save this dismissal. Retry to dismiss the notice.
+          </p>
+        )}
+      </div>
       <button
         type="button"
-        onClick={() => {
-          setDismissed({ id, count });
-          void patchWebUiState({ [dismissalKey(id)]: count });
-        }}
-        aria-label="Dismiss new sandbox container notice"
-        className="min-h-8 shrink-0 cursor-pointer px-1 text-base leading-none text-text-subtle hover:text-text-primary"
+        onClick={() => void dismiss()}
+        disabled={pending}
+        aria-busy={pending}
+        aria-label={failure ? "Retry dismissing new sandbox container notice" : "Dismiss new sandbox container notice"}
+        className={failure ? BUTTON_INLINE : `${BUTTON_GHOST_SM} min-h-8 shrink-0`}
       >
-        &times;
+        {failure ? "Retry" : "\u00d7"}
       </button>
     </div>
   );

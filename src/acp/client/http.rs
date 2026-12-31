@@ -84,6 +84,24 @@ pub struct PromptDispatchWire {
     pub outcome: Option<PromptReplayOutcome>,
 }
 
+/// Transient warning for a container left by this particular prompt attempt.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LeftContainerNotice {
+    pub session_id: String,
+    pub title: String,
+    pub count: u64,
+    pub text: String,
+}
+
+/// A prompt keeps its typed outcome even when its start also left a container.
+#[derive(Debug)]
+pub struct PromptResponse {
+    pub outcome: Result<PromptDispatchWire, HttpError>,
+    /// User-facing refusal wording, separate from the validated typed error code.
+    pub error_message: Option<String>,
+    pub left_container_notice: Option<LeftContainerNotice>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptDispositionWire {
@@ -579,26 +597,33 @@ impl HttpClient {
         prompt_id: Option<&str>,
         no_revive: bool,
         origin: crate::daemon::PromptOrigin,
-    ) -> Result<PromptDispatchWire, HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/acp/prompt",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
-        let body = PromptRequest {
-            text: text.to_string(),
-            attachments: Vec::new(),
-            prompt_id: prompt_id.map(str::to_owned),
-            no_revive,
-            queued_prompt_id: None,
-        };
-        let mut request = self.http.post(&url).json(&body);
-        if let Some(origin) = origin.as_header_value() {
-            request = request.header(crate::daemon::PromptOrigin::HEADER, origin);
+    ) -> PromptResponse {
+        let response = async {
+            let url = format!(
+                "{}/api/sessions/{}/acp/prompt",
+                self.endpoint.base_url,
+                path_segment(session_id)?
+            );
+            let body = PromptRequest {
+                text: text.to_string(),
+                attachments: Vec::new(),
+                prompt_id: prompt_id.map(str::to_owned),
+                no_revive,
+                queued_prompt_id: None,
+            };
+            let mut request = self.http.post(&url).json(&body);
+            if let Some(origin) = origin.as_header_value() {
+                request = request.header(crate::daemon::PromptOrigin::HEADER, origin);
+            }
+            let res = self.execute(request).await?;
+            decode_prompt_response(res, session_id).await
         }
-        let res = self.execute(request).await?;
-        let res = check_status(res, session_id)?;
-        Ok(crate::daemon::decode_json::<PromptDispatchWire>(res).await?)
+        .await;
+        response.unwrap_or_else(|error| PromptResponse {
+            outcome: Err(error),
+            error_message: None,
+            left_container_notice: None,
+        })
     }
 
     /// Types `message` into a terminal session's pane. `no_revive` fails loud on a dead pane.
@@ -1854,6 +1879,57 @@ async fn decode_replay_until(
     .map_err(|_| HttpError::Transport)?
 }
 
+// Match the shared Daemon client's error-body budget, not its larger success-body budget.
+const PROMPT_ERROR_BODY_LIMIT: usize = 8 * 1024;
+
+/// Prompt-only decoding: no printing, retries or changes to unrelated HTTP errors.
+async fn decode_prompt_response(
+    res: reqwest::Response,
+    session_id: &str,
+) -> Result<PromptResponse, HttpError> {
+    let success = res.status().is_success();
+    let error = (!success).then(|| status_error(&res, Some(session_id), false));
+    if success {
+        #[derive(serde::Deserialize)]
+        struct Accepted {
+            #[serde(flatten)]
+            dispatch: PromptDispatchWire,
+            left_container_notice: Option<LeftContainerNotice>,
+        }
+        let body: Accepted = crate::daemon::decode_json(res).await?;
+        return Ok(PromptResponse {
+            outcome: Ok(body.dispatch),
+            error_message: None,
+            left_container_notice: body.left_container_notice,
+        });
+    }
+    // Even an unreadable error body must preserve the original typed refusal.
+    let json_body = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    let text = bounded_text(res, PROMPT_ERROR_BODY_LIMIT).await;
+    let body = serde_json::from_str::<serde_json::Value>(&text).ok();
+    let notice = body
+        .as_ref()
+        .and_then(|body| serde_json::from_value(body.get("left_container_notice")?.clone()).ok());
+    let message = match body {
+        Some(serde_json::Value::Object(fields)) => fields
+            .get("message")
+            .and_then(|message| message.as_str())
+            .map(str::to_owned),
+        Some(_) => None,
+        None if !json_body && !text.trim().is_empty() => Some(text),
+        None => None,
+    };
+    Ok(PromptResponse {
+        outcome: Err(error.expect("non-success response has an error")),
+        error_message: message,
+        left_container_notice: notice,
+    })
+}
+
 fn check_status(res: reqwest::Response, session_id: &str) -> Result<reqwest::Response, HttpError> {
     if res.status().is_success() {
         Ok(res)
@@ -1921,7 +1997,7 @@ async fn check_preview_status(res: reqwest::Response) -> Result<reqwest::Respons
     let status = res.status();
     match error {
         HttpError::PluginPreviewFailed(_) | HttpError::PluginVersionUnpinned(_) => {
-            let text = bounded_text(res).await;
+            let text = bounded_text(res, CAUSE_LIMIT).await;
             let cause = sanitize_cause(&brief_body(status, String::new(), &text));
             Err(match error {
                 HttpError::PluginPreviewFailed(_) => HttpError::PluginPreviewFailed(cause),
@@ -1934,15 +2010,15 @@ async fn check_preview_status(res: reqwest::Response) -> Result<reqwest::Respons
 
 const CAUSE_LIMIT: usize = 1024;
 
-/// At most `CAUSE_LIMIT` bytes of the body, within one second: a stalled or
+/// At most `limit` bytes of the body, within one second: a stalled or
 /// oversized body must not hold up the error.
-async fn bounded_text(mut res: reqwest::Response) -> String {
+async fn bounded_text(mut res: reqwest::Response, limit: usize) -> String {
     let mut body = Vec::new();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while body.len() < CAUSE_LIMIT {
+        while body.len() < limit {
             match res.chunk().await {
                 Ok(Some(chunk)) => {
-                    let room = CAUSE_LIMIT - body.len();
+                    let room = limit - body.len();
                     body.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 }
                 _ => break,
@@ -2542,6 +2618,109 @@ mod tests {
             request.headers().get("X-Aoe-Device-Binding").unwrap(),
             "the-binding-secret"
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_error_notice_preserves_status_code_and_semantic_message() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route("/api/sessions/selected/acp/prompt", post(|| async {
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                crate::daemon::ApiErrorCode::WorkerNotReady.header(),
+                Json(serde_json::json!({
+                    "message": "worker_not_ready: start failed after leaving the old guest",
+                    "left_container_notice": {
+                        "session_id": "selected", "title": "Return", "count": 8, "text": "old guest",
+                    },
+                })),
+            )
+        })).route("/api/sessions/typed/acp/prompt", post(|| async {
+            (
+                axum::http::StatusCode::CONFLICT,
+                crate::daemon::ApiErrorCode::NoRevive.header(),
+                Json(serde_json::json!({
+                    "message": "no_revive: revival was refused",
+                    "left_container_notice": {
+                        "session_id": "typed", "title": "Return", "count": 9, "text": "old guest",
+                    },
+                })),
+            )
+        })).route("/api/sessions/oversized/acp/prompt", post(|| async {
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                crate::daemon::ApiErrorCode::WorkerNotReady.header(),
+                Json(serde_json::json!({"message": "x".repeat(PROMPT_ERROR_BODY_LIMIT * 2)})),
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&format!("http://{address}"), None)).unwrap();
+        let response = client
+            .prompt(
+                "selected",
+                "hello",
+                None,
+                false,
+                crate::daemon::PromptOrigin::Cli,
+            )
+            .await;
+        assert!(
+            matches!(response.outcome, Err(HttpError::Server { status: StatusCode::SERVICE_UNAVAILABLE, ref body }) if body == "worker_not_ready")
+        );
+        assert_eq!(
+            response.error_message.as_deref(),
+            Some("worker_not_ready: start failed after leaving the old guest")
+        );
+        assert_eq!(
+            response.left_container_notice,
+            Some(LeftContainerNotice {
+                session_id: "selected".into(),
+                title: "Return".into(),
+                count: 8,
+                text: "old guest".into(),
+            })
+        );
+        let response = client
+            .prompt(
+                "typed",
+                "hello",
+                None,
+                false,
+                crate::daemon::PromptOrigin::Cli,
+            )
+            .await;
+        assert!(matches!(response.outcome, Err(HttpError::RevivalRequired)));
+        assert_eq!(
+            response.error_message.as_deref(),
+            Some("no_revive: revival was refused")
+        );
+        assert_eq!(
+            response
+                .left_container_notice
+                .as_ref()
+                .map(|notice| notice.count),
+            Some(9)
+        );
+        let response = client
+            .prompt(
+                "oversized",
+                "hello",
+                None,
+                false,
+                crate::daemon::PromptOrigin::Cli,
+            )
+            .await;
+        assert!(
+            matches!(response.outcome, Err(HttpError::Server { status: StatusCode::SERVICE_UNAVAILABLE, ref body }) if body == "worker_not_ready")
+        );
+        assert!(
+            response.error_message.is_none(),
+            "truncated JSON is not a user-facing message"
+        );
+        assert!(response.left_container_notice.is_none());
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

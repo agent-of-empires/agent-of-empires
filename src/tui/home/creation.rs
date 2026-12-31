@@ -506,53 +506,295 @@ impl HomeView {
         self.prompt_failure_queue.push((row.id.clone(), message));
     }
 
-    /// Queues the warning of a start that left the old sandbox container behind, once per such
-    /// start, also when it ran while no TUI was open. The tick path opens it.
-    pub(super) fn announce_left_container(&mut self, row: &crate::daemon::SessionResponse) {
-        let queued = (self.left_container_queue.iter()).position(|(id, _)| *id == row.id);
-        let queued = queued.map(|at| self.left_container_queue.remove(at));
-        let Some(warning) = &row.left_container else {
+    pub(super) fn reconnect_left_container_acknowledgements(&mut self) {
+        // A dropped READ is harmless; a dropped WRITE receiver would erase an unseen
+        // presentation after its worker commits. Keep pending and completed write obligations.
+        self.left_containers_seeded = false;
+        self.left_container_client = None;
+        self.pending_left_container_seed = None;
+        self.left_container_seed_retry_at = None;
+    }
+
+    /// Seed only from the feed's established client. Retry failed reads from the existing
+    /// feed/tick path, never discovery or a second steady-state poller.
+    pub(super) fn ensure_left_container_seed(&mut self) {
+        if self.left_containers_seeded
+            || self.pending_left_container_seed.is_some()
+            || self.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon
+            || self
+                .left_container_seed_retry_at
+                .is_some_and(|at| std::time::Instant::now() < at)
+        {
             return;
-        };
-        let count = row.left_container_count;
-        let seen = self.left_containers.insert(row.id.clone(), count);
-        if queued.is_some() || seen != Some(count) {
-            self.left_container_queue
-                .push((row.id.clone(), warning.clone()));
+        }
+        if let Some(client) = self.session_feed.connected_client() {
+            self.request_left_container_seed(client);
         }
     }
 
-    /// Opens the oldest queued container warning when no other dialog is open. True when one
-    /// opened.
+    pub(super) fn request_left_container_seed(&mut self, client: crate::daemon::DaemonClient) {
+        self.pending_left_container_seed = Some(crate::tui::worker::spawn_once(
+            "aoe-left-container-seed",
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                runtime.block_on(async move {
+                    let counts = client
+                        .left_container_acknowledgements(crate::daemon::LeftContainerSurface::Tui)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok((client, counts))
+                })
+            },
+        ));
+    }
+
+    pub(super) fn apply_left_container_seed(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(pending) = &self.pending_left_container_seed else {
+            return false;
+        };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("Acknowledgement worker stopped".into()),
+        };
+        self.pending_left_container_seed = None;
+        match result {
+            Ok((client, counts)) => {
+                self.left_container_client = Some(client);
+                for (id, count) in counts {
+                    let saved = self.left_containers.entry(id).or_default();
+                    *saved = (*saved).max(count);
+                }
+                self.left_containers_seeded = true;
+                self.left_container_seed_retry_at = None;
+            }
+            Err(error) => {
+                self.left_container_seed_retry_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                self.flash_status(format!(
+                    "Could not read sandbox notice acknowledgements: {error}"
+                ));
+            }
+        }
+        true
+    }
+
+    /// Drain independently of input ownership or profile visibility. A successful write is
+    /// not a displayed notice: the presentation obligation survives overlays and reconnects.
+    pub(super) fn apply_left_container_ack(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(pending) = &self.pending_left_container_ack else {
+            return false;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("Acknowledgement worker stopped".into()),
+        };
+        let pending = self.pending_left_container_ack.take().unwrap();
+        match result {
+            Ok(None) => {
+                self.left_container_queue
+                    .retain(|(id, _, _)| *id != pending.id);
+                self.left_container_ready
+                    .retain(|(id, _, _)| *id != pending.id);
+                return true;
+            }
+            Ok(Some(saved)) => {
+                let count = self.left_containers.entry(pending.id.clone()).or_default();
+                *count = (*count).max(saved.count);
+                if saved.count > pending.count {
+                    return true;
+                }
+            }
+            Err(error) => {
+                self.flash_status(format!(
+                    "Sandbox notice acknowledgement was not saved: {error}"
+                ));
+            }
+        }
+        self.left_container_ready
+            .push((pending.id, pending.count, pending.warning));
+        true
+    }
+
+    /// Coalesce by occurrence, not text. Same-count canonical corrections update recovery
+    /// instructions even while their write or presentation waits; N+1 remains independent.
+    pub(super) fn announce_left_container(&mut self, row: &crate::daemon::SessionResponse) {
+        let Some(warning) = &row.left_container else {
+            self.left_container_queue.retain(|(id, _, _)| *id != row.id);
+            self.left_container_ready.retain(|(id, _, _)| *id != row.id);
+            if self
+                .pending_left_container_ack
+                .as_ref()
+                .is_some_and(|pending| pending.id == row.id)
+            {
+                self.pending_left_container_ack = None;
+            }
+            return;
+        };
+        let count = row.left_container_count;
+        if let Some(pending) = self
+            .pending_left_container_ack
+            .as_mut()
+            .filter(|pending| pending.id == row.id && pending.count == count)
+        {
+            pending.warning.clone_from(warning);
+            return;
+        }
+        if let Some((_, _, message)) = self
+            .left_container_ready
+            .iter_mut()
+            .find(|(id, ready_count, _)| *id == row.id && *ready_count == count)
+        {
+            message.clone_from(warning);
+            return;
+        }
+        let seen = self
+            .left_containers
+            .get(&row.id)
+            .copied()
+            .unwrap_or_default()
+            .max(
+                self.left_containers_presented
+                    .get(&row.id)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+        if count <= seen {
+            self.left_container_queue.retain(|(id, _, _)| *id != row.id);
+            return;
+        }
+        if self
+            .pending_left_container_ack
+            .as_ref()
+            .is_some_and(|pending| pending.id == row.id && pending.count > count)
+        {
+            return;
+        }
+        if let Some((_, queued_count, message)) = self
+            .left_container_queue
+            .iter_mut()
+            .find(|(id, _, _)| *id == row.id)
+        {
+            if count >= *queued_count {
+                *queued_count = count;
+                message.clone_from(warning);
+            }
+        } else {
+            self.left_container_queue
+                .push((row.id.clone(), count, warning.clone()));
+        }
+    }
+
+    /// Only the tick path may promote: a key waking the pre-input pass has not seen the modal.
     pub(super) fn promote_left_container(&mut self) -> bool {
-        if self.left_container_queue.is_empty()
+        if !self.left_containers_seeded
             || self.live_send.is_some()
             || self.info_dialog.is_some()
             || self.confirm_dialog.is_some()
             || self.has_non_live_send_overlay()
+            || self
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.is_active())
+            || self.structured_preview_pending
+            || self.pending_native_attachment.is_some()
+            || self.pending_legacy_tool_preparation.is_some()
+            || self.pending_plugin_page.is_some()
         {
             return false;
         }
-        // One of a profile this TUI does not list waits until it does.
-        let mut queued = self.left_container_queue.iter().enumerate();
-        let Some((at, title)) =
-            queued.find_map(|(at, (id, _))| Some((at, self.get_instance(id)?.title.clone())))
+        self.left_container_ready.retain(|(id, count, _)| {
+            *count >= self.left_containers.get(id).copied().unwrap_or_default()
+                && *count
+                    > self
+                        .left_containers_presented
+                        .get(id)
+                        .copied()
+                        .unwrap_or_default()
+        });
+        if let Some(at) = self
+            .left_container_ready
+            .iter()
+            .position(|(id, _, _)| self.get_instance(id).is_some())
+        {
+            let (id, count, warning) = self.left_container_ready.remove(at);
+            let title = self.get_instance(&id).unwrap().title.clone();
+            self.left_containers_presented
+                .entry(id)
+                .and_modify(|shown| *shown = (*shown).max(count))
+                .or_insert(count);
+            self.info_dialog = Some(InfoDialog::sized_to_fit(
+                "Sandbox Container Left Behind",
+                &format!("{title}: {warning}"),
+            ));
+            return true;
+        }
+        self.left_container_queue.retain(|(id, count, _)| {
+            *count
+                > self
+                    .left_containers
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default()
+                    .max(
+                        self.left_containers_presented
+                            .get(id)
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+        });
+        if self.pending_left_container_ack.is_some() {
+            return false;
+        }
+        let Some(at) = self
+            .left_container_queue
+            .iter()
+            .position(|(id, _, _)| self.get_instance(id).is_some())
         else {
             return false;
         };
-        let (id, warning) = self.left_container_queue.remove(at);
-        let count = self.left_containers.get(&id).copied().unwrap_or_default();
-        let saved = crate::session::config::update_app_state(|state| {
-            state.left_containers_shown.insert(id, count);
+        let Some(client) = self.left_container_client.clone() else {
+            return false;
+        };
+        let (id, count, warning) = self.left_container_queue.remove(at);
+        let session_id = id.clone();
+        let result = crate::tui::worker::spawn_once("aoe-left-container-ack", move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            runtime.block_on(async move {
+                match client
+                    .acknowledge_left_container(
+                        &session_id,
+                        crate::daemon::LeftContainerSurface::Tui,
+                        count,
+                    )
+                    .await
+                {
+                    Ok(saved) => Ok(Some(saved)),
+                    Err(crate::daemon::DaemonClientError::Status { status, .. })
+                        if status == reqwest::StatusCode::NOT_FOUND =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            })
         });
-        if let Err(error) = saved {
-            tracing::warn!(target: "tui.home", %error, "could not save which container warning was shown");
-        }
-        self.info_dialog = Some(InfoDialog::sized_to_fit(
-            "Sandbox Container Left Behind",
-            &format!("{title}: {warning}"),
-        ));
-        true
+        self.pending_left_container_ack = Some(PendingLeftContainerAck {
+            id,
+            count,
+            warning,
+            result,
+        });
+        false
     }
 
     /// Opens the oldest queued prompt failure when no other dialog is open,

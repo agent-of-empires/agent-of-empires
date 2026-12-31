@@ -38,11 +38,11 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
 
     let result = if session.view == View::Structured {
         let origin = crate::daemon::PromptOrigin::Cli;
-        super::session::with_left_container_warning_unless_queued(
-            &session.id,
-            client.prompt(&session.id, &args.message, None, args.no_revive, origin),
+        super::session::prompt_outcome(
+            client
+                .prompt(&session.id, &args.message, None, args.no_revive, origin)
+                .await,
         )
-        .await
         .map(|dispatch| match dispatch.disposition {
             PromptDispositionWire::Sent => "Sent",
             PromptDispositionWire::Steered => "Steered into",

@@ -149,9 +149,10 @@ pub use speech::{
 };
 pub(crate) use system::update_serve_settings;
 pub use system::{
-    apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
-    dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
-    get_cityhall_bundle, get_current_theme, get_profile_settings, get_resolved_theme,
+    acknowledge_left_container, apply_cityhall_bundle, browse_filesystem, create_profile,
+    default_profile, delete_profile, dismiss_update, docker_status, filesystem_home, get_about,
+    get_agent_default_model, get_cityhall_bundle, get_current_theme,
+    get_left_container_acknowledgements, get_profile_settings, get_resolved_theme,
     get_session_agent_default_model, get_settings, get_settings_resolved, get_settings_schema,
     get_tips, get_update_status, get_web_ui_state, list_agents, list_groups, list_profiles,
     list_themes, mark_tip_seen, mark_volume_ignores_globs_acknowledged, patch_web_ui_state,
@@ -832,6 +833,7 @@ mod tests {
             "system.rs",
             include_str!("system.rs"),
             &[
+                "acknowledge_left_container",
                 "apply_cityhall_bundle",
                 "create_profile",
                 "default_profile",
@@ -2107,6 +2109,10 @@ mod tests {
             ("PATCH", "/api/setup"),
             ("POST", "/api/app-state/dismiss-update"),
             ("PATCH", "/api/app-state/web-ui-state"),
+            (
+                "POST",
+                "/api/sessions/missing/left-container-acknowledgement",
+            ),
             ("PATCH", "/api/theme"),
             ("POST", "/api/push/subscribe"),
             ("POST", "/api/push/test"),
@@ -2149,6 +2155,7 @@ mod tests {
             "/api/suggestions/mappings",
             "/api/setup",
             "/api/app-state/web-ui-state",
+            "/api/app-state/left-container-acknowledgements?surface=tui",
             "/api/log-level",
             "/api/sessions/missing/queue",
         ];

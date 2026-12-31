@@ -75,7 +75,6 @@ case "$1" in
             if [ -e "$candidate" ]; then cat "$candidate"; echo; fi
         done ;;
     exec)
-        [ -x "$root/provider-adapter" ] || exit 1
         shift
         while [ "$#" -gt 0 ]; do
             case "$1" in
@@ -87,18 +86,23 @@ case "$1" in
         find_resource "$1" || exit 1
         shift
         case "$1" in
-            claude-agent-acp|*/claude-agent-acp) shift; exec "$root/provider-adapter" "$resource" "$@" ;;
+            claude-agent-acp|*/claude-agent-acp)
+                [ -x "$root/provider-adapter" ] || exit 1
+                shift; exec "$root/provider-adapter" "$resource" "$@" ;;
             sh|bash|/bin/sh|/bin/bash)
                 case "$*" in
                     *version*|*"command -v"*) printf '%s\n' '99.0.0'; exit 0 ;;
                 esac ;;
         esac
+        if [ -x "$root/terminal-adapter" ]; then
+            exec "$root/terminal-adapter" "$resource" "$@"
+        fi
         exit 1 ;;
     --version) echo 'Docker version 29.0.0' ;;
     info|version) exit 0 ;;
     run)
         shift
-        name= workdir= generation= agent= fingerprint= providers= switch=
+        name= workdir= generation= agent= fingerprint= providers= shared= switch=
         : > "$root/run-env"
         : > "$root/run-args"
         # What `containers.conf` adds, which no argument asks for.
@@ -118,6 +122,7 @@ case "$1" in
                         com.agent-of-empires.sandbox-store-generation=*) generation=${2#*=} ;;
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
+                        com.agent-of-empires.shared-credential-mounts=*) shared=${2#*=} ;;
                         com.agent-of-empires.provider-inputs=*) providers=${2#*=} ;;
                         com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
                         com.agent-of-empires.switch=*) switch=${2#*=} ;;
@@ -135,7 +140,10 @@ case "$1" in
         fi
         fails=$(cat "$root/run-fails" 2>/dev/null || true)
         if [ "$fails" = create ]; then echo 'invalid argument' >&2; exit 125; fi
-        id=$(cat "$root/next-id")
+        case "$0" in
+            */container) id=$name ;;
+            *) id=$(cat "$root/next-id") ;;
+        esac
         resource="$root/resources/$id"
         mkdir "$resource"
         printf '%s' "$name" > "$resource/name"
@@ -144,6 +152,7 @@ case "$1" in
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
         printf '%s' "$providers" > "$resource/providers"
+        if [ -n "$shared" ]; then printf '%s' "$shared" > "$resource/shared"; fi
         if [ -n "$switch" ]; then printf '%s' "$switch" > "$resource/switch"; fi
         mv "$root/run-env" "$resource/env"
         if [ -e "$root/unseen-mounts" ]; then cp "$root/unseen-mounts" "$resource/mounts"; fi
@@ -169,7 +178,15 @@ case "$1" in
         else
             case "$4" in
                 '{{.Id}}') printf '%s\n' "$id" ;;
-                '{{.State.Running}}') cat "$resource/running" ;;
+                '{{.State.Running}}')
+                    if [ -e "$resource/first-running-result" ]; then
+                        first=$(cat "$resource/first-running-result")
+                        rm "$resource/first-running-result"
+                        if [ "$first" = error ]; then echo 'fixture inspect unavailable' >&2; exit 1; fi
+                        printf '%s' "$first"
+                    else
+                        cat "$resource/running"
+                    fi ;;
                 '{{.State.StartedAt}}')
                     if [ -e "$resource/never-started" ]; then
                         echo 0001-01-01T00:00:00Z

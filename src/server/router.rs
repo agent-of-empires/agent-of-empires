@@ -640,6 +640,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::dismiss_update).layer(read_only.clone()),
         )
         .route(
+            "/api/app-state/left-container-acknowledgements",
+            get(api::get_left_container_acknowledgements),
+        )
+        .route(
+            "/api/sessions/{id}/left-container-acknowledgement",
+            post(api::acknowledge_left_container).layer(read_only.clone()),
+        )
+        .route(
             "/api/app-state/web-ui-state",
             get(api::get_web_ui_state)
                 .patch(api::patch_web_ui_state)

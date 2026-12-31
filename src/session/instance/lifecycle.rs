@@ -519,7 +519,21 @@ impl Instance {
             stored.status = status;
             stored.set_idle_entry(self.idle_entered_at.filter(|_| idle));
             stored.last_accessed_at = self.last_accessed_at;
-            stored.sandbox_info = self.sandbox_info.clone();
+            if let Some(staged) = self.unsettled_container.as_ref() {
+                // A failed handshake must not publish the guest that never became ready or
+                // retire the returned guest's protection. Success publishes the staged pair
+                // atomically with readiness, including ordinary Structured creation.
+                if idle {
+                    anyhow::ensure!(
+                        staged.generation == generation,
+                        LifecycleReservationError::Superseded
+                    );
+                    stored.sandbox_info.clone_from(&staged.sandbox);
+                    stored.record_sandbox_pin(staged.pin.clone());
+                }
+            } else {
+                stored.sandbox_info.clone_from(&self.sandbox_info);
+            }
             stored.capture_started_at = self.capture_started_at;
             stored.active_execution = self.active_execution.clone();
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
@@ -532,6 +546,14 @@ impl Instance {
             storage.commit(&mut mutation)?;
         }
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
+        if idle {
+            if let Some(staged) = self.unsettled_container.as_ref() {
+                let sandbox = staged.sandbox.clone();
+                let pin = staged.pin.clone();
+                self.sandbox_info = sandbox;
+                self.record_sandbox_pin(pin);
+            }
+        }
         self.lifecycle_reservation = None;
         self.status = status;
         self.set_idle_entry(self.idle_entered_at.filter(|_| idle));
@@ -756,6 +778,7 @@ impl Instance {
             return Err(error);
         }
         self.ensure_reservation_current_or_fail(storage, generation)?;
+        self.restore_staged_sandbox(generation)?;
         // Without an owner the reservation only expires, so this never fails a launch.
         if let Err(error) = crate::process::reservation_owner(std::process::id())
             .and_then(|owner| self.set_launch_owner(storage, generation, Some(owner)))

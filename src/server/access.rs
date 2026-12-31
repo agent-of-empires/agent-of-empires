@@ -449,6 +449,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/presence"),
     // Per-device UI preferences / client log.
     ("PATCH", "/api/app-state/web-ui-state"),
+    ("POST", "/api/sessions/{id}/left-container-acknowledgement"),
     ("POST", "/api/app-state/dismiss-update"),
     ("POST", "/api/app-state/tip-seen"),
     ("POST", "/api/app-state/volume-ignores-globs-acknowledged"),
@@ -1939,6 +1940,7 @@ mod tests {
         ("POST", "/api/app-state/tip-seen", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/volume-ignores-globs-acknowledged", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/left-container-acknowledgement", Elevation::NotElevated, r#"{"surface":"web","count":1}"#),
         ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
         ("POST", "/api/daemon/replaced-binary", Elevation::NotElevated, "{}"),

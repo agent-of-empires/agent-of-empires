@@ -1218,18 +1218,29 @@ impl Instance {
             pin,
         } = *unsettled;
         let Some(error) = error.filter(|_| !self.launch_created_pane) else {
-            container.settle_aside();
-            if matches!(container.is_running(), Ok(true)) {
+            let settled = (|| -> Result<()> {
+                let _lifecycle = storage
+                    .storage()
+                    .acquire_instance_lifecycle_lock(&self.id)?;
+                if !matches!(container.is_running(), Ok(true)) {
+                    return Ok(());
+                }
                 self.sandbox_info = sandbox;
                 self.record_sandbox_pin(pin);
-                if let Err(error) = self.save_built_container(storage, None) {
-                    tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
-                        "could not record the replacement container");
-                }
+                self.save_built_container(storage, None)?;
+                // Publication must succeed before the old container can be removed, under
+                // the same exclusion that fences a newer launch or purge.
+                container.settle_aside();
+                Ok(())
+            })();
+            if let Err(error) = settled {
+                tracing::warn!(target: "containers.runtime", session = %self.id, error = %format_args!("{error:#}"),
+                    "could not record the replacement container");
             }
             return;
         };
-        if switched || !created || error.is::<LaunchIndeterminateCause>() {
+        if switched || !created || !container.has_aside() || error.is::<LaunchIndeterminateCause>()
+        {
             return;
         }
         let taken_back = (|| {
@@ -1242,7 +1253,11 @@ impl Instance {
                     && row.lifecycle_reservation.is_none()
             });
             anyhow::ensure!(owned, LifecycleReservationError::Superseded);
-            Ok(container.undo_switch(&self.container_agent_identity()?)?)
+            let id = sandbox
+                .as_ref()
+                .and_then(|sandbox| sandbox.container_id.as_deref())
+                .context("the launch did not record its created container ID")?;
+            Ok(container.undo_created_over_aside(id)?)
         })();
         // A paired terminal may have recorded the one it removed.
         if let Some(id) = sandbox.and_then(|sandbox| sandbox.container_id) {
@@ -1587,10 +1602,9 @@ impl Instance {
             return Ok(false);
         }
         let mut container = DockerContainer::from_session_id(&self.id);
-        container.keep = self.left_container_ids();
-        // A left one is not the one the session ran in, so Recreate keeps it. Forgotten, so that
-        // the next restart clears it, also when no start can use it. A switch replaces it, as
-        // any other.
+        container.keep = self.left_container_ids()?;
+        // Recreate is not consent to remove a returned guest. Keep its exact ID across failed
+        // attempts and reloads; only successful reuse or proved absence retires that protection.
         let recreate = old_container == OldContainer::Discard;
         let check = if recreate {
             LeftContainerCheck::Recreate
