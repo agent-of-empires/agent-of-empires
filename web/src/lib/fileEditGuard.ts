@@ -34,6 +34,9 @@ export function setFileDraft(key: string, draft: FileDraft | null): void {
   else drafts.delete(key);
 }
 
+// Saves pressed per draft: one pressed after agreeing to discard is a change of mind, also once refused.
+const saveAttempts = new Map<string, number>();
+
 /** The request settles independently of whichever layout currently owns the editor. */
 export function startFileSave(
   key: string,
@@ -41,6 +44,7 @@ export function startFileSave(
   promise: ReturnType<typeof saveSessionFile>,
 ): FileSave {
   const save: FileSave = { promise };
+  saveAttempts.set(key, (saveAttempts.get(key) ?? 0) + 1);
   setFileDraft(key, { ...draft, pendingSave: save });
   void promise.then((result) => {
     save.result = result;
@@ -121,15 +125,21 @@ function draftsWithin(sessionId: string, entry: string): [string, FileDraft][] {
 }
 
 /** The draft texts at or below an entry that the user agreed to discard. */
-export type FileEditsConsent = ReadonlyMap<string, string>;
+/** Per draft, the text agreed to be discarded and how many saves had been pressed by then. */
+export type FileEditsConsent = ReadonlyMap<string, { text: string; saves: number }>;
 
 export function fileEditsConsent(sessionId: string, entry: string): FileEditsConsent {
-  return new Map(draftsWithin(sessionId, entry).map(([key, draft]) => [key, draft.text]));
+  return new Map(
+    draftsWithin(sessionId, entry).map(([key, draft]) => [
+      key,
+      { text: draft.text, saves: saveAttempts.get(key) ?? 0 },
+    ]),
+  );
 }
 
 /**
  * What moving or deleting `entry` would lose beyond `consent`: "saving" while a save there is in flight,
- * true for a draft typed or changed since.
+ * true for a draft typed, changed or saved since.
  */
 export function fileEditsWithin(
   sessionId: string,
@@ -138,7 +148,10 @@ export function fileEditsWithin(
 ): "saving" | boolean {
   const affected = draftsWithin(sessionId, entry);
   if (affected.some(([key]) => isFileSaving(key))) return "saving";
-  return affected.some(([key, draft]) => consent.get(key) !== draft.text);
+  return affected.some(([key, draft]) => {
+    const agreed = consent.get(key);
+    return agreed?.text !== draft.text || agreed.saves !== (saveAttempts.get(key) ?? 0);
+  });
 }
 
 /** The saves still running at or below `entry`. */

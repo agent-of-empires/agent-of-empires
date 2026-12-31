@@ -212,10 +212,12 @@ describe("FilesPane", () => {
     expect(onOpenFile).toHaveBeenCalledTimes(toast ? 0 : 1);
   });
 
+  const refused = { ok: false, status: 409, error: "gone" };
   it.each([
-    ["saved, the open file follows unasked", { ok: true, status: 204, error: undefined }],
-    ["refused, it is asked about and declining keeps it", { ok: false, status: 409, error: "gone" }],
-  ])("lets a save sent while a move is in flight settle first: %s", async (_, result) => {
+    ["saved, the open file follows unasked", { ok: true, status: 204, error: undefined }, false, null],
+    ["refused while it runs, it is asked about", refused, false, "did not go through"],
+    ["refused before the move lands, it is asked about", refused, true, "meanwhile"],
+  ])("lets a save sent while a move is in flight settle first: %s", async (_, result, refusedFirst, question) => {
     editingOn();
     const moved = Promise.withResolvers<{ ok: boolean }>();
     const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(moved.promise);
@@ -230,16 +232,19 @@ describe("FilesPane", () => {
     // Pressed on the very text agreed to be discarded.
     const saved = Promise.withResolvers<typeof result>();
     startFileSave(key, getFileDraft(key)!, saved.promise);
+    if (refusedFirst) {
+      saved.resolve(result);
+      await saved.promise;
+      // As the editor does with a refusal: the draft stays, with no save attached.
+      setFileDraft(key, { ...getFileDraft(key)!, pendingSave: null });
+    }
     moved.resolve({ ok: true });
     saved.resolve(result);
-    if (result.ok) await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", "moved"));
-    else
-      await waitFor(() =>
-        expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining("did not go through")),
-      );
-    expect(window.confirm).toHaveBeenCalledTimes(result.ok ? 1 : 2);
-    expect(onEntryMoved).toHaveBeenCalledTimes(result.ok ? 1 : 0);
-    if (!result.ok) expect(getFileDraft(key)?.text).toBe("unsaved");
+    if (!question) await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", "moved"));
+    else await waitFor(() => expect(window.confirm).toHaveBeenLastCalledWith(expect.stringContaining(question)));
+    expect(window.confirm).toHaveBeenCalledTimes(question ? 2 : 1);
+    expect(onEntryMoved).toHaveBeenCalledTimes(question ? 0 : 1);
+    if (question) expect(getFileDraft(key)?.text).toBe("unsaved");
     setFileDraft(key, null);
   });
 
