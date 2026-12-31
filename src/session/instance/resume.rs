@@ -2894,6 +2894,12 @@ command = "prime-agent"
         let temp = tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = isolate_resume_environment(temp.path());
+        let _agent = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "aliasless-agent",
+            "#!/bin/sh\nexit 0\n",
+        );
         crate::session::update_config(|config| {
             config.session.auto_resume_on_restart = false;
         })
@@ -2912,7 +2918,7 @@ command = "aliasless-agent"
 kind = "flag"
 flag = "--resume"
 [agent_integrations.launch.capture]
-backend = "extension_sidecar"
+ backend = "omp"
 host = "pane_scoped"
 sandbox = "pane_scoped"
 "#,
@@ -2928,6 +2934,10 @@ sandbox = "pane_scoped"
             launch.apply_resume_policy(policy).unwrap();
             assert!(launch.apply_fresh_launch_intent(), "{policy:?}");
             assert!(launch.conversation_target().is_none(), "{policy:?}");
+            launch.resume_probe_failed_sid = Some(sid.into());
+            launch.resume_intent = ResumeIntent::Default;
+            launch.apply_resume_policy(policy).unwrap();
+            assert!(launch.apply_fresh_launch_intent(), "{policy:?} with marker");
         }
 
         let error = inst.apply_resume_policy(Automatic).unwrap_err();
@@ -2938,6 +2948,14 @@ sandbox = "pane_scoped"
         inst.apply_resume_policy(Allow).unwrap();
         inst.apply_fresh_launch_intent();
         assert_eq!(inst.conversation_target().unwrap().0, sid);
+        inst.resume_probe_failed_sid = Some(sid.into());
+        for policy in [Automatic, Allow] {
+            let error = inst.apply_resume_policy(policy).unwrap_err();
+            assert_eq!(
+                managed_resume_cause(&error),
+                ManagedResumeCause::PreviousProbeFailed
+            );
+        }
     }
 
     #[test]
