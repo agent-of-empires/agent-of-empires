@@ -497,7 +497,9 @@ export function AcpRuntime({
         reportError(
           "Could not reload this prompt's attachments, so it was not resent. Copy its text to send it without them.",
         );
-      const place = reserveSendPlace(sessionId, id, WRITE_RECEIPT_DEADLINE_MS, notResent);
+      // Base64 grows each 3 bytes to 4 characters.
+      const uploadChars = stored.reduce((sum, a) => sum + Math.ceil(a.size / 3) * 4, 0);
+      const place = reserveSendPlace(sessionId, id, WRITE_RECEIPT_DEADLINE_MS, notResent, uploadChars);
       void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
         // Out of time: the deadline said so already.
         if (!place.claim()) return;

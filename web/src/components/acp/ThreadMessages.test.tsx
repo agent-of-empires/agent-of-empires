@@ -799,9 +799,19 @@ describe("AssistantMessage copy buttons", () => {
   it.each<[string, () => HTMLElement]>([
     ["a tool card", () => screen.getAllByText(/a\.rs/)[0]!],
     ["a Thinking block", () => screen.getByText("Weighing PINEAPPLE-7")],
+    ["a subagent's section", () => screen.getByTestId("subagent-detail")],
   ])("leaves a right-click or long press on %s to the browser", async (_n, target) => {
     const thought: ActivityRow = { id: "th1", kind: "thinking", text: "Weighing PINEAPPLE-7", at };
-    render(<Harness messages={thread([thought, reply("m1", "before"), ...read, reply("m2", "after")])} />);
+    const tool = (id: string, name: string, extra: Partial<ToolCall> = {}): ActivityRow => ({
+      id: `start-${id}`,
+      kind: "tool_start",
+      text: name,
+      at,
+      toolCallId: id,
+      tool: { id, name, kind: "think", args_preview: '{"description":"go"}', started_at: at, ...extra },
+    });
+    const task = [tool("task-1", "Task"), tool("c1", "Read", { parent_tool_call_id: "task-1" })];
+    render(<Harness messages={thread([thought, reply("m1", "before"), ...read, ...task, reply("m2", "after")])} />);
     // Not prevented, and no press held: the browser's own menu and selection stay.
     expect(fireEvent.contextMenu(target())).toBe(true);
     fireEvent.touchStart(target(), { touches: [{ clientX: 1, clientY: 1 }] });

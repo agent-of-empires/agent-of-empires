@@ -714,7 +714,7 @@ function notifyStateListeners(sessionId: string): void {
   for (const cb of stateListeners.get(sessionId) ?? []) cb();
 }
 
-function subscribeAcpState(sessionId: string, cb: () => void): () => void {
+export function subscribeAcpState(sessionId: string, cb: () => void): () => void {
   let set = stateListeners.get(sessionId);
   if (!set) {
     set = new Set();

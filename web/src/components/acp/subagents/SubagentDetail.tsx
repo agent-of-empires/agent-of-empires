@@ -88,6 +88,7 @@ export function SubagentDetail({ record, alwaysOpen = false, actions, stopChildI
   return (
     <section
       data-tool-id={record.id}
+      data-browser-menu
       data-testid="subagent-detail"
       className="@container isolate my-1 rounded-md border border-surface-700 bg-surface-800/50 text-sm"
     >

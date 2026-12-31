@@ -839,8 +839,8 @@ describe("AcpRuntime", () => {
       const view = mount(id);
       await restored();
       await click(view, "resend");
-      // The place is taken before its file is read.
-      expect(places.reserve).toHaveBeenCalledWith(id, "row-1", WRITE_RECEIPT_DEADLINE_MS, expect.any(Function));
+      // The place is taken before its file is read, with the upload of two 3-byte files as base64.
+      expect(places.reserve).toHaveBeenCalledWith(id, "row-1", WRITE_RECEIPT_DEADLINE_MS, expect.any(Function), 8);
       expect(reads).toHaveLength(1);
       const [place] = places.made;
       if (expires) act(() => place!.expire());

@@ -54,6 +54,7 @@ import {
   isQueuedReplayBlocked,
   onQueueClearRelease,
   persistQueueClearPause,
+  subscribeAcpState,
   sweepExpiredStorage,
   withQueueClearPauses,
   registerLiveAcpActions,
@@ -316,6 +317,8 @@ function orderQueueAdmission(sessionId: string, task: (promptId: string) => Prom
 
 // A replay timeout aborts the upload. The shorter composer deadline only releases the next send.
 const UPLOAD_BYTES_PER_MS = 250;
+/** The time a send gets past the write deadline to upload `chars` of base64. */
+const uploadAllowanceMs = (chars: number) => Math.ceil(chars / UPLOAD_BYTES_PER_MS);
 const REPLAY_BYTES_PER_MS = 125;
 
 // Ids of the rows this page held back and sends itself. A view can still show one as pending after it was sent.
@@ -359,14 +362,16 @@ export function reserveSendPlace(
   forId: string,
   deadlineMs: number,
   onExpire?: () => void,
+  uploadChars = 0,
 ): SendPlace {
   const order = admissionOrder(sessionId);
   const ahead = order.lastSend;
   let finish!: () => void;
   const mine = new Promise<void>((resolve) => (finish = resolve));
   order.lastSend = mine;
-  // Claimed by its deadline, the place's send waits for the one ahead, then has the write deadline.
-  sendUntil.set(mine, Math.max(Date.now() + deadlineMs, runsOut(ahead)) + WRITE_RECEIPT_DEADLINE_MS);
+  // Claimed by its deadline, the place's send waits for the one ahead, then has the write deadline and its upload.
+  const limitMs = WRITE_RECEIPT_DEADLINE_MS + uploadAllowanceMs(uploadChars);
+  sendUntil.set(mine, Math.max(Date.now() + deadlineMs, runsOut(ahead)) + limitMs);
   // Keeps the order, and its last send, from being forgotten while the place is held.
   const key = newRandomId();
   order.pending.add(key);
@@ -431,7 +436,7 @@ function orderPromptSend(
 ): Promise<boolean> {
   const order = admissionOrder(sessionId);
   const uploadBytes = (attachments ?? []).reduce((sum, a) => sum + a.dataB64.length, 0);
-  const limitMs = WRITE_RECEIPT_DEADLINE_MS + Math.ceil(uploadBytes / UPLOAD_BYTES_PER_MS);
+  const limitMs = WRITE_RECEIPT_DEADLINE_MS + uploadAllowanceMs(uploadBytes);
   let earlier: Promise<void> | undefined;
   let done: () => void;
   if (place) {
@@ -517,16 +522,23 @@ function resumeDeferredPosts(
   return resumed;
 }
 
+/** Resolves once row `id` is no longer pending: sent, from here or another page, or removed. */
+function leavesQueue(sessionId: string, id: string): Promise<void> {
+  const pending = () => !!cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === id && q.pending);
+  if (!pending()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const stop = subscribeAcpState(sessionId, () => {
+      if (pending()) return;
+      stop();
+      resolve();
+    });
+  });
+}
+
 /** Posts rows another page holds behind its own send, in their stored order, each once the one before it has gone and
  *  its hold has run out; if that page sends one first, the Daemon replays its id. Until then they hold this Session's
  *  next place, so a send from this page waits behind them. */
-function postHeldInOrder(
-  sessionId: string,
-  rows: QueuedPrompt[],
-  skipped: Set<string>,
-  refresh: () => void,
-  live: () => boolean,
-): void {
+function postHeldInOrder(sessionId: string, rows: QueuedPrompt[], skipped: Set<string>, refresh: () => void): void {
   const order = admissionOrder(sessionId);
   const ahead = order.lastSend;
   let finish!: () => void;
@@ -540,8 +552,9 @@ function postHeldInOrder(
     for (const q of rows) {
       const wait = (q.holdUntil ?? 0) - Date.now();
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-      if (!live()) return;
       await resumeDeferredPosts(sessionId, new Set([q.id]), refresh, skipped).catch(() => undefined);
+      // Only an open view replays the queue, so a row left for one keeps its place until it has gone.
+      if (skipped.has(q.id)) await leavesQueue(sessionId, q.id);
     }
   })().finally(() => {
     finish();
@@ -838,7 +851,6 @@ function migrateQueue(
   pending: QueuedPrompt[],
   skipped: Set<string>,
   refresh: () => void,
-  live: () => boolean,
 ): Promise<void> {
   const waiting = queueAdmissionOrder.get(sessionId)?.waiting;
   for (const { id } of pending) {
@@ -848,7 +860,7 @@ function migrateQueue(
   const restored = pending.filter((q) => !heldBackIds.has(q.id));
   // From the first row another page still holds behind its own send, every row waits its turn.
   const first = restored.findIndex((q) => (q.holdUntil ?? 0) > now);
-  if (first >= 0) postHeldInOrder(sessionId, restored.slice(first), skipped, refresh, live);
+  if (first >= 0) postHeldInOrder(sessionId, restored.slice(first), skipped, refresh);
   const rows = first >= 0 ? restored.slice(0, first) : restored;
   if (rows.length === 0) return Promise.resolve();
   return postQueuedInOrder(sessionId, async (entry) => {
@@ -1557,12 +1569,6 @@ export function useAcpSession(
 
   // Start replays once per Session. Polls share the same deadline while the replays continue in order.
   const queueMigrationRef = useRef(new Map<string, { ready: Promise<void>; skipped: Set<string> }>());
-  // A held row's later post belongs to this page only while it is open.
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => void (mountedRef.current = false);
-  }, []);
   useEffect(() => {
     if (!sessionId) return;
     const targets = queueAckTargets.get(sessionId) ?? new Map<Dispatch<Action>, () => boolean>();
@@ -1607,8 +1613,7 @@ export function useAcpSession(
     if (!migration && queueMigrationEligible) {
       const pending = queuedPromptsRef.current.filter((q) => q.pending);
       const skipped = new Set<string>();
-      const live = () => mountedRef.current;
-      const ready = waitForReplays(migrateQueue(sessionId, pending, skipped, refreshQueue, live), refreshQueue);
+      const ready = waitForReplays(migrateQueue(sessionId, pending, skipped, refreshQueue), refreshQueue);
       migration = { ready, skipped };
       queueMigrationRef.current.set(sessionId, migration);
     }
