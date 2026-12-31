@@ -22,11 +22,11 @@ pub fn run() -> Result<()> {
     match migrate_journal(&root)? {
         JournalOutcome::Unchanged => {}
         JournalOutcome::Rewritten => {
-            tracing::info!(target: "migrations.v093", path = %path.display(), "Removed saved OMP capture state from pending purges");
+            tracing::info!(target: "migrations.v094", path = %path.display(), "Removed saved OMP capture state from pending purges");
         }
         // It fences deletes until repaired, which is no reason to keep AoE from starting.
         JournalOutcome::Undecodable(error) => {
-            tracing::warn!(target: "migrations.v093", path = %path.display(), error = %format!("{error:#}"), "Preserved an unreadable pending purge journal; deletes stay refused until it is repaired and aoe migrate has run");
+            tracing::warn!(target: "migrations.v094", path = %path.display(), error = %format!("{error:#}"), "Preserved an unreadable pending purge journal; deletes stay refused until it is repaired and aoe migrate has run");
         }
     }
     sessions.verify_current()
@@ -69,11 +69,11 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     let mut rows = match parse_rows(&bytes) {
         Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(target: "migrations.v093", path = %path.display(), %error, "Preserved an invalid session list; repair it and run aoe migrate");
+            tracing::warn!(target: "migrations.v094", path = %path.display(), %error, "Preserved an invalid session list; repair it and run aoe migrate");
             return Ok(());
         }
     };
-    let ambiguous = warn_ambiguous(path, "v093", &rows);
+    let ambiguous = warn_ambiguous(path, "v094", &rows);
     let mut stripped = 0;
     for row in rows
         .iter_mut()
@@ -88,7 +88,7 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     }
     if stripped > 0 {
         file.replace_preserving_permissions(&serde_json::to_vec_pretty(&rows)?)?;
-        tracing::info!(target: "migrations.v093", path = %path.display(), stripped, "Removed saved OMP capture state");
+        tracing::info!(target: "migrations.v094", path = %path.display(), stripped, "Removed saved OMP capture state");
     }
     // Also on a rerun: an earlier attempt may have rewritten the file and failed to sync it.
     file.sync_parent()
@@ -244,6 +244,13 @@ mod tests {
             for input in [JournalInput::Migration, JournalInput::CompleteBackup] {
                 assert_eq!(upcast_journal(&old, input)?.as_ref(), clean.as_bytes());
             }
+            let legacy = old.replacen(r#""instance":{"#, r#""instance":{"view":"structured","#, 1);
+            let restored = upcast_journal(&legacy, JournalInput::CompleteBackup)?;
+            let journal: Value = serde_json::from_slice(&restored)?;
+            let instance = &journal["owners"][0]["request"]["instance"];
+            assert_eq!(instance["runtime"], "structured");
+            assert!(instance.get("view").is_none());
+            assert!(instance["active_execution"]["capture"].is_null());
         }
         Ok(())
     }
@@ -262,7 +269,7 @@ mod tests {
             let app = crate::session::get_app_dir()?;
             let journal = app.join(crate::session::purge_owners::FILE_NAME);
             std::fs::write(&journal, &before)?;
-            std::fs::write(app.join(".schema_version"), "92")?;
+            std::fs::write(app.join(".schema_version"), "93")?;
             crate::migrations::run_migrations()?;
             assert!(!crate::migrations::has_pending_migrations());
             assert_eq!(std::fs::read(&journal)?, after);
@@ -320,7 +327,7 @@ mod tests {
         let profiles = app.join("profiles");
         std::fs::create_dir_all(&profiles)?;
         std::os::unix::fs::symlink("loop", profiles.join("loop"))?;
-        std::fs::write(app.join(".schema_version"), "92")?;
+        std::fs::write(app.join(".schema_version"), "93")?;
         assert!(crate::migrations::run_migrations().is_err());
         assert!(crate::migrations::has_pending_migrations());
         Ok(())
@@ -386,7 +393,7 @@ mod tests {
         std::fs::create_dir_all(app.join("profiles"))?;
         let alias = app.join("profiles/alias");
         std::os::unix::fs::symlink(&first, &alias)?;
-        std::fs::write(app.join(".schema_version"), "92")?;
+        std::fs::write(app.join(".schema_version"), "93")?;
 
         let journal = crate::session::purge_owners::FILE_NAME;
         let (lock, lock_path) = AnchoredDir::open(&app)?
@@ -405,7 +412,7 @@ mod tests {
         drop(held);
 
         assert!(migration.join().unwrap().is_err());
-        assert_eq!(std::fs::read(app.join(".schema_version"))?, b"92");
+        assert_eq!(std::fs::read(app.join(".schema_version"))?, b"93");
         let read = |profile: &Path| std::fs::read_to_string(profile.join("sessions.json"));
         assert_eq!(read(&second)?, old);
         crate::migrations::run_migrations()?;
@@ -429,7 +436,7 @@ mod tests {
         let repeated = old("repeated").replacen('{', r#"{"id":"other","#, 1);
         let original = format!("[{repeated},{}]", old("neighbor"));
         std::fs::write(store.sessions_path(), &original)?;
-        std::fs::write(app.join(".schema_version"), "92")?;
+        std::fs::write(app.join(".schema_version"), "93")?;
         crate::migrations::run_migrations()?;
 
         let migrated = std::fs::read(store.sessions_path())?;
@@ -466,13 +473,15 @@ mod tests {
         let backup = home.path().join("backup.json");
         let row = Instance::new("omp", "/tmp/repo");
         for version in [2, 3] {
-            let repeated = purge_journal(&row, version, json!({"Omp": metadata()})).replacen(
-                r#""delete_worktree":false"#,
-                r#""delete_worktree":true,"delete_worktree":false"#,
-                1,
-            );
+            let repeated = purge_journal(&row, version, json!({"Omp": metadata()}))
+                .replacen(r#""instance":{"#, r#""instance":{"view":"terminal","#, 1)
+                .replacen(
+                    r#""delete_worktree":false"#,
+                    r#""delete_worktree":true,"delete_worktree":false"#,
+                    1,
+                );
             std::fs::write(&journal, &repeated)?;
-            for (schema, starts) in [("92", true), ("44", false)] {
+            for (schema, starts) in [("92", true), ("93", true), ("44", false)] {
                 std::fs::write(app.join(".schema_version"), schema)?;
                 assert_eq!(crate::migrations::run_migrations().is_ok(), starts);
                 assert_eq!(std::fs::read_to_string(&journal)?, repeated);
@@ -520,7 +529,7 @@ mod tests {
         );
         let path = app.join(purge_owners::FILE_NAME);
         std::fs::write(&path, &duplicate)?;
-        std::fs::write(app.join(".schema_version"), "92")?;
+        std::fs::write(app.join(".schema_version"), "93")?;
         crate::migrations::run_migrations()?;
         assert!(purge_owners::protection(&store, None).is_err());
         assert_eq!(std::fs::read_to_string(path)?, duplicate);
@@ -558,6 +567,7 @@ mod tests {
             let saved = execution(json!({"Omp": metadata()}));
             let mut row = serde_json::to_value(&instance)?;
             row["active_execution"] = saved.clone();
+            row["view"] = json!("terminal");
             row.as_object_mut().unwrap().remove("terminal_scopes");
             if with_handoff {
                 let mut intent = crate::session::test_support::launch_owed_handoff(&instance);
@@ -573,6 +583,8 @@ mod tests {
             crate::migrations::run_migrations()?;
 
             let raw: Value = serde_json::from_slice(&std::fs::read(storage.sessions_path())?)?;
+            assert_eq!(raw[0]["runtime"], "terminal", "v093");
+            assert!(raw[0].get("view").is_none());
             if with_handoff {
                 assert_eq!(raw[0]["terminal_handoff"]["outcome"], "continue", "v060");
             } else {

@@ -5562,7 +5562,7 @@ pub(super) mod tests {
         let mut row =
             crate::session::Instance::new("stalled-handshake", project.path().to_str().unwrap());
         row.id = "stalled-handshake".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.resume_intent = crate::session::ResumeIntent::Use(uuid::Uuid::new_v4().to_string());
         let storage = crate::session::Storage::new_unwatched(&row.source_profile)?;
         storage.update(|rows, _| {
@@ -5904,7 +5904,7 @@ time.sleep(60)
         let mut row = crate::session::Instance::new(id, "/tmp");
         row.id = id.into();
         row.tool = tool.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.sandbox_info = Some(sandbox_info());
         row.sandbox_store_generation =
             crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
@@ -6504,7 +6504,7 @@ time.sleep(60)
         );
         let mut inst = crate::session::Instance::new("s-archived", "/tmp");
         inst.id = "s-archived".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = Some("native-archived-handshake".into());
         inst.resume_intent = crate::session::ResumeIntent::Use("native-archived-handshake".into());
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
@@ -9265,7 +9265,7 @@ time.sleep(60)
             crate::session::Instance::new("setup-retry", project.path().to_str().unwrap());
         row.id = "setup-retry".into();
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.tool = "zeta".into();
         row.agent_name = Some("zeta".into());
         row.acp_session_id = Some("retained-after-install".into());

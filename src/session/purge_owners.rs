@@ -726,8 +726,10 @@ pub(crate) fn upcast_journal(
     // Before the cleanup, which would otherwise hide a repeated field from `decode`.
     let mut value = super::serde_helpers::parse_unique(content.as_bytes())
         .context("Reading pending purge ownership backup")?;
+    // Restore can bypass the numbered migrations.
+    let renamed = crate::migrations::v093_instance_runtime::rename_journal_owner_views(&mut value);
     let stripped =
-        crate::migrations::v093_retire_omp_capture_state::strip_purge_journal(&mut value);
+        crate::migrations::v094_retire_omp_capture_state::strip_purge_journal(&mut value);
     match value.get("version").and_then(serde_json::Value::as_u64) {
         Some(3) => {
             if matches!(input, JournalInput::CompleteBackup) {
@@ -741,7 +743,7 @@ pub(crate) fn upcast_journal(
                     "Incomplete purge backup omits frozen cleanup request or protection"
                 );
             }
-            if stripped {
+            if stripped || renamed > 0 {
                 let cleaned = serde_json::to_string(&value)?;
                 decode(Some(&cleaned))?;
                 return Ok(std::borrow::Cow::Owned(cleaned.into_bytes()));
@@ -1681,7 +1683,7 @@ mod tests {
         std::fs::write(checkout.join("sentinel"), b"retained")?;
         let mut row = Instance::new("original", checkout.to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         store.update(|rows, _| {
             rows.push(row.clone());
@@ -1791,7 +1793,7 @@ mod tests {
         let store = Storage::new_unwatched("default")?;
         let mut row = Instance::new("legacy", home.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         let owner = PurgeOwner::record(&store, &row, PurgeCapture::new(&row)?)?;
         let token = owner.token().to_owned();

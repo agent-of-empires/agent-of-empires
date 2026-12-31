@@ -1,5 +1,5 @@
 {
-  "current_version": 93,
+  "current_version": 94,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -1038,6 +1038,7 @@
           "transcript_path": "string"
         }
       ],
+      "runtime": "string",
       "sandbox_content_policy": "number",
       "sandbox_content_resets": [
         {
@@ -1793,7 +1794,6 @@
         "launch_id": "string",
         "session_id": "string"
       },
-      "view": "string",
       "workspace_info": {
         "branch": "string",
         "cleanup_on_delete": "boolean",

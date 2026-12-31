@@ -1208,7 +1208,7 @@ pub struct Instance {
     /// subprocess and renders structured events natively; tmux integration is
     /// bypassed for this session.
     #[serde(default, skip_serializing_if = "View::is_terminal")]
-    pub view: View,
+    pub runtime: View,
     /// Optional structured view agent name (e.g., "claude-code", "pi",
     /// "gemini"). When None, the structured view picks the default for the
     /// session's tool.

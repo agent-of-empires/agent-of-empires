@@ -6022,7 +6022,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default")?;
         let mut row = Instance::new("blocked", "/tmp/original");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.acp_session_id = Some("retained".into());
         let attempt = row.arm_acp_establishment(&storage, None)?;
         row.block_acp_establishment(&storage, &attempt, EstablishmentBlockReason::Rejected)?;
@@ -6086,7 +6086,7 @@ mod tests {
         let original = bound(original.path())?;
         let healthy = Instance::new("healthy", "/tmp/healthy");
         let mut pending = Instance::new("pending", "/tmp/pending");
-        pending.view = crate::session::View::Structured;
+        pending.runtime = crate::session::View::Structured;
         pending.acp_session_id = Some("saved".into());
         let attempt = pending.arm_acp_establishment(&original, None)?;
         let producer = uuid::Uuid::new_v4();
@@ -6094,7 +6094,7 @@ mod tests {
         assert!(attempt.matches_pending(&pending, &original)?);
 
         let mut blocked = Instance::new("blocked", "/tmp/blocked");
-        blocked.view = crate::session::View::Structured;
+        blocked.runtime = crate::session::View::Structured;
         blocked.acp_session_id = Some("another-saved".into());
         let blocked_attempt = blocked.arm_acp_establishment(&original, None)?;
         blocked.block_acp_establishment(
