@@ -230,7 +230,7 @@ fn worker_footer_tool_view_keeps_paste_informational() {
     let mut env = create_test_env_with_sessions(1);
     let id = env.view.selected_session.clone().unwrap();
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.tool = "claude".into();
     });
     env.view.view_mode = ViewMode::Tool("tool".into());

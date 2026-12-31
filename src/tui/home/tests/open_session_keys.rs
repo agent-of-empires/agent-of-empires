@@ -185,7 +185,7 @@ fn switch_view_confirmation_is_rejected_after_the_view_changes() {
     let (mut env, id) = structured_session_env();
     env.view.prompt_switch_view_for_selected();
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
     });
     let action = env.view.dispatch_confirm_submit("switch_view");
     assert!(
