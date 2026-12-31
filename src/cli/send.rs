@@ -7,7 +7,7 @@ use crate::acp::client::http::PromptDispositionWire;
 use crate::acp::client::{HttpClient, HttpError};
 use crate::cli::daemon_start::require_daemon;
 use crate::server::session_service::TerminalPromptBlocker;
-use crate::session::{StartBlocked, View};
+use crate::session::StartBlocked;
 
 #[derive(Args)]
 pub struct SendArgs {
@@ -36,7 +36,14 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
     sessions.retain(|s| s.profile == profile);
     let session = super::resolve_session(&args.identifier, &sessions)?;
 
-    let result = if session.view == View::Structured {
+    // A prompt reaches the structured surface only where the Daemon carries one; every other
+    // Session takes its message as terminal input.
+    let surfaces = client
+        .daemon_client()
+        .await?
+        .session_surfaces(&session.id)
+        .await?;
+    let result = if surfaces.structured.prompt != "none" {
         client
             .prompt(
                 &session.id,

@@ -697,6 +697,13 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
             ..
         } => anyhow::anyhow!(crate::session::StartBlocked::Trashed),
         DaemonClientError::Status {
+            code: Some(ApiErrorCode::SurfaceUnavailable),
+            ..
+        } => anyhow::anyhow!(
+            "This Session runs in Structured view only and has no terminal. Open it in the Web \
+             dashboard, or run `aoe acp attach -- <id>`. Nothing changed."
+        ),
+        DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionArchived),
             ..
         } => anyhow::anyhow!(crate::session::StartBlocked::Archived),
@@ -755,7 +762,6 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         row_from_snapshot(daemon, Some(profile), pick_by_identifier(&args.identifier))
             .await
             .map_err(sanitize_start_error)?;
-    bail_if_structured(row.view == crate::daemon::View::Structured, "start")?;
     anyhow::ensure!(
         info.cli_terminal_start,
         "Daemon does not support CLI Terminal start; upgrade it if needed, then run `aoe serve --restart` on the Daemon host, or restart its foreground process or service"
@@ -848,11 +854,7 @@ fn unknown_start_outcome(error: DaemonClientError, id: &str) -> anyhow::Error {
 }
 
 fn bail_if_acp(inst: &crate::session::Instance, verb: &str) -> Result<()> {
-    bail_if_structured(inst.is_structured(), verb)
-}
-
-fn bail_if_structured(structured: bool, verb: &str) -> Result<()> {
-    if structured {
+    if inst.is_structured() {
         bail!(
             "structured view sessions are managed by `aoe serve`; \
              cannot `aoe session {verb}` from the CLI.\n\
@@ -1451,7 +1453,6 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
     )
     .await
     .map_err(sanitize_start_error)?;
-    bail_if_structured(row.view == crate::daemon::View::Structured, "restart")?;
     let size = crate::terminal::get_size().and_then(|(cols, rows)| {
         Some(crate::daemon::TerminalSize {
             cols: std::num::NonZeroU16::new(cols)?,

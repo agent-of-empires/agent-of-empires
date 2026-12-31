@@ -1628,7 +1628,9 @@ The outgoing worker must exit before its replacement is admitted.
 
 `expected_terminal_profile` guards a plain restart: the request must carry
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
-source profile. It does not move the session. A guarded
+source profile. A worker Session has no terminal surface, so a guarded restart
+refuses it with `400` and `aoe-error-code: surface_unavailable` without changing
+the session. It does not move the session. A guarded
 restart that starts fresh after a previous resume failed includes
 `outcome.prior_session_id`. When the agent declares a resume command, the outcome
 also carries `resume_command`, the command that reopens the prior conversation;
