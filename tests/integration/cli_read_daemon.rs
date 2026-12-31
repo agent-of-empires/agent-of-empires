@@ -275,7 +275,7 @@ fn uninstall_decline_eof_and_dry_run_preserve_installation() {
 #[cfg(unix)]
 async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sessions() {
     if !Command::new("tmux")
-        .arg("-V")
+        .args(["-L", "aoe-version-probe", "-V"])
         .output()
         .is_ok_and(|output| output.status.success())
     {
