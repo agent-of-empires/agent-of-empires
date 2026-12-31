@@ -345,6 +345,14 @@ session without one builds it on that connect, unless the daemon's boot
 warm-up, which builds missing rungs and control checkpoints one long session
 at a time, got there first.
 
+`aoe acp prune` deletes old events only on request, then shrinks the file. Each
+session keeps its last 1,000 events, its last two turns, which the control fold
+needs, and the pinned rows, except those of finished approvals, questions and
+background work and all but the newest `TurnStarted`. A session AoE never ran a
+turn in keeps everything. A
+session that loses events also loses its rungs and grouping state, so neither
+summarises deleted rows.
+
 A `since` of 0, or one more than 2,000 events behind, starts at the newest rung
 instead: `transcript_snapshot.base_seq` is the rung, `has_more_history` is
 true, and older rows come from the replay endpoint with
