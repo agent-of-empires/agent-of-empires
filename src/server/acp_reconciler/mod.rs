@@ -3684,6 +3684,13 @@ mod tests {
                 crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
                     .await;
             test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
+            assert_eq!(
+                state
+                    .session_service
+                    .try_waits_on_missing_container(id)
+                    .await,
+                Some(true)
+            );
             let before = startup_errors(&state, id);
             state.acp_supervisor.request_respawn(id);
             let mut tick = Tick::default();
@@ -3716,16 +3723,21 @@ mod tests {
             finished.expect("a contended resume probe must not pin the tick");
             assert_eq!(startup_errors(&state, id), before);
             assert!(!tick.respawn_history.contains_key(id));
-            tick.run_with_rate_limit_pass_due(&state).await;
-            let unknown = crate::acp::supervisor::SupervisorError::UnknownAgent(
-                "aoe-no-such-agent-1027".into(),
-            )
-            .to_string();
-            assert_eq!(
-                test_fixtures::startup_errors_matching(&state, id, &unknown),
-                1,
-                "{probe}"
+            let (entered, arrived) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            *RESUME_DISPATCH_GATE.lock().unwrap() = Some((entered, released));
+            let mut retry = Box::pin(tick.run_with_rate_limit_pass_due(&state));
+            let dispatched = tokio::select! {
+                result = tokio::time::timeout(timeout, arrived) => matches!(result, Ok(Ok(()))),
+                () = &mut retry => false,
+            };
+            RESUME_DISPATCH_GATE.lock().unwrap().take();
+            assert!(
+                dispatched,
+                "the explicit restart must dispatch after {probe} settles"
             );
+            release.send(()).unwrap();
+            tokio::time::timeout(timeout, retry).await.unwrap();
         }
     }
 

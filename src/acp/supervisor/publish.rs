@@ -1317,7 +1317,20 @@ mod tests {
 
     #[tokio::test]
     async fn workerless_quota_repair_leaves_the_turn_untouched_without_an_ordered_writer() {
-        let sink = VecSink::new();
+        #[derive(Default)]
+        struct InlineSink(std::sync::Mutex<Vec<Event>>);
+        impl BroadcastSink for InlineSink {
+            fn publish(&self, _: &str, _: u64, data: &AcpEventData) {
+                self.0.lock().unwrap().push(data.event.as_ref().clone());
+            }
+
+            fn publish_persisted(&self, id: &str, seq: u64, data: &AcpEventData) -> bool {
+                self.publish(id, seq, data);
+                true
+            }
+        }
+
+        let sink = Arc::new(InlineSink::default());
         let supervisor = Supervisor::new(sink.clone());
         assert!(
             !supervisor
@@ -1330,7 +1343,7 @@ mod tests {
                 )
                 .await
         );
-        assert!(sink.frames.lock().unwrap().is_empty());
+        assert!(sink.0.lock().unwrap().is_empty());
     }
 
     #[test]

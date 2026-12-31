@@ -704,6 +704,11 @@ mod tests {
                     })
                     .await
                     .expect("announced child activity reaches the durable view");
+                    live.state
+                        .acp_supervisor
+                        .flush_session_events(&id)
+                        .await
+                        .unwrap();
                     live.make_quota_due();
                     assert_eq!(
                         live.state.acp_event_store.holds_live_work(&id).unwrap(),
