@@ -43,7 +43,7 @@ export function toneText(tone: PluginUiTone | undefined): string | undefined {
     case "info":
       return "text-status-unread-text";
     case "success":
-      return "text-status-running";
+      return "text-status-running-text";
     case "warn":
       return "text-status-waiting-text";
     case "danger":
@@ -65,6 +65,23 @@ export function toneClasses(tone: PluginUiTone | undefined): string {
     default:
       // Text takes the secondary role: the raw idle hue is not contrast-lifted.
       return "bg-status-idle/15 text-text-secondary";
+  }
+}
+
+/** A chip's tone: its tint over an opaque page base, so its text reads as on the page whatever the chip sits on. */
+export function chipToneClasses(tone: PluginUiTone | undefined): string {
+  const base = "bg-surface-900 bg-linear-to-r";
+  switch (tone) {
+    case "info":
+      return `${base} from-status-unread/15 to-status-unread/15 ${toneText(tone)}`;
+    case "success":
+      return `${base} from-status-running/15 to-status-running/15 ${toneText(tone)}`;
+    case "warn":
+      return `${base} from-status-waiting/15 to-status-waiting/15 ${toneText(tone)}`;
+    case "danger":
+      return `${base} from-status-error/15 to-status-error/15 ${toneText(tone)}`;
+    default:
+      return `${base} from-status-idle/15 to-status-idle/15 text-text-secondary`;
   }
 }
 

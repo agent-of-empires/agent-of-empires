@@ -1,6 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 
-import { lucideIcon, toneClasses, validTone } from "../../lib/pluginUi";
+import { chipToneClasses, lucideIcon, validTone } from "../../lib/pluginUi";
 import { pluginLinkProps, renderIcon, safeHref, str, type Obj } from "./slotPayload";
 
 export function Spinner({ className }: { className: string }) {
@@ -46,7 +46,7 @@ function chipParts(item: Obj, slot: string, pluginId: string) {
   const fit = text ? "max-w-48 min-w-0 truncate" : "shrink-0";
   return {
     common: {
-      className: `inline-flex items-center gap-1 font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full ${fit} ${toneClasses(validTone(item.tone))}`,
+      className: `inline-flex items-center gap-1 font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full ${fit} ${chipToneClasses(validTone(item.tone))}`,
       title: tooltip || text || undefined,
       "aria-label": text ? undefined : tooltip || undefined,
       "data-plugin-slot": slot,

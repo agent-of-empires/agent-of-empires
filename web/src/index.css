@@ -178,6 +178,7 @@
   --color-status-warning-text: var(--color-status-warning);
   --color-status-unread-text: var(--color-status-unread);
   --color-status-waiting-text: var(--color-status-waiting);
+  --color-status-running-text: var(--color-status-running);
   /* A group header's counts: a tint and text that reads on it, or the hue opaque where none does (resolved.rs). */
   --color-status-error-count: color-mix(in oklab, var(--color-status-error) 10%, transparent);
   --color-status-error-count-text: var(--color-status-error-text);

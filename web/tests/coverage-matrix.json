@@ -3823,13 +3823,17 @@
       "id": "sidebar.plugin-row-slots",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/plugin-row-slots-mobile.spec.ts", "src/components/plugin/__tests__/PluginSlots.test.tsx"],
+      "specs": [
+        "tests/plugin-row-slots-mobile.spec.ts",
+        "tests/needs-you-colours.spec.ts",
+        "src/components/plugin/__tests__/PluginSlots.test.tsx"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/components/plugin/SlotChrome.tsx"
       ],
-      "notes": "Grouped badge items collapse into one chip that cycles on click. Group, wrap-around and clamping logic is in PluginSlots.test.tsx, which also verifies that changing the addressed session resets a detail badge cycle. A Home pane's linked title wraps at 390px instead of being cut off."
+      "notes": "Grouped badge items collapse into one chip that cycles on click. Group, wrap-around and clamping logic is in PluginSlots.test.tsx, which also verifies that changing the addressed session resets a detail badge cycle. A Home pane's linked title wraps at 390px instead of being cut off. A chip lays its tone's tint over an opaque page base, so its text reads at 4.5:1 on the open Session's row too (Latte, needs-you-colours.spec.ts)."
     },
     {
       "id": "composer.plugin-status-slot",

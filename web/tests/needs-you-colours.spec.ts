@@ -58,6 +58,8 @@ const THEMES = {
       "--color-status-error-text": "#ac0c2f",
       "--color-status-error-count": "#d20f391a",
       "--color-status-error-count-text": "#ac0c2f",
+      "--color-status-running": "#40a02b",
+      "--color-status-running-text": "#2a6a1c",
       "--color-status-unread-count": "#7287fd1a",
       "--color-status-unread-count-text": "#445198",
       "--color-status-waiting-count": "#da560926",
@@ -249,6 +251,21 @@ const WARNINGS: Record<string, (page: Page) => Promise<Locator[]>> = {
 
 // Texts whose fixed colour only reads in dark themes, so a light one needs its own.
 const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
+  "a plugin's chips on the open Session's row": async (page) => {
+    const session = await mockAcpSession(page, {});
+    const chips = { info: "PR #42 open", warn: "CI pending", danger: "CI failed", success: "Merged" };
+    const entries = Object.entries(chips).map(([tone, text]) => ({
+      plugin_id: "acme.dev",
+      slot: "row-badge",
+      id: tone,
+      session_id: session.sessionId,
+      payload: { text, tone },
+    }));
+    await page.route("**/api/plugins/ui-state", (route) => route.fulfill({ json: { entries, notifications: [] } }));
+    await openStructuredSession(page, session);
+    const row = page.locator("[data-active-session-row]");
+    return Object.values(chips).map((text) => row.locator('[data-plugin-slot="row-badge"]', { hasText: text }));
+  },
   "the notices above the message box and the context use": async (page) => {
     const session = await mockAcpSession(page, {
       initialEvents: [
