@@ -195,11 +195,21 @@ describe("SettingsView schema load", () => {
     expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(false);
   });
 
-  it("keeps the Skills switch and manager read-only together", async () => {
-    vi.mocked(api.getSettingsSchema).mockResolvedValue(SKILLS_SCHEMA as never);
+  it("retries a failed Skills schema in read-only mode without enabling writes", async () => {
+    vi.mocked(api.getSettingsSchema)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(SKILLS_SCHEMA as never);
     renderView("skills", undefined, true);
+    await screen.findByText("Failed to load settings schema.");
+    const retry = screen.getByRole("button", { name: "Retry" });
+    expect(retry.matches(":disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: "+ New skill" }).matches(":disabled")).toBe(true);
+
+    fireEvent.click(retry);
     const control = await screen.findByRole("switch", { name: "Give skills to each Agent" });
-    expect(control.closest("fieldset")?.disabled).toBe(true);
-    expect(screen.getByRole("button", { name: "+ New skill" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.queryByText("Failed to load settings schema.")).toBeNull();
+    expect(vi.mocked(api.getSettingsSchema)).toHaveBeenCalledTimes(2);
+    expect(control.matches(":disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "+ New skill" }).matches(":disabled")).toBe(true);
   });
 });

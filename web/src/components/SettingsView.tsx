@@ -1083,23 +1083,23 @@ export function SettingsView({
       case "skills":
         return (
           <div className="space-y-6">
-            {!cityhall && (
-              <fieldset
-                key={focusRequest?.nonce ?? 0}
-                disabled={readOnly}
-                className="m-0 min-w-0 max-w-[760px] border-0 p-0"
-              >
-                <SchemaSection
-                  {...common}
-                  title="Sharing"
-                  description="Make AoE's skills available when an Agent starts."
-                  section="skills"
-                  values={sectionValues("skills")}
-                  loaded={!!settings}
-                  guard={schemaGuard()}
-                />
-              </fieldset>
-            )}
+            {!cityhall &&
+              (schemaGuard() ?? (
+                <fieldset
+                  key={focusRequest?.nonce ?? 0}
+                  disabled={readOnly}
+                  className="m-0 min-w-0 max-w-[760px] border-0 p-0"
+                >
+                  <SchemaSection
+                    {...common}
+                    title="Sharing"
+                    description="Make AoE's skills available when an Agent starts."
+                    section="skills"
+                    values={sectionValues("skills")}
+                    loaded={!!settings}
+                  />
+                </fieldset>
+              ))}
             <SkillsManager readOnly={readOnly || cityhall} />
           </div>
         );

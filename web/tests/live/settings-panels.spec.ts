@@ -194,6 +194,40 @@ test("Skills sharing requires elevation and persists globally across reloads and
   expect(await sharing("work")).toBe(!before);
 });
 
+test("read-only Skills retries a failed schema without enabling writes", async ({ serveReadOnly, page }, testInfo) => {
+  testInfo.annotations.push({
+    type: "fault injection",
+    description:
+      "Only the first GET /api/settings/schema returns an injected 503; all other requests use the real read-only daemon.",
+  });
+  await page.route("**/api/settings/schema", (route) => route.fulfill({ status: 503, body: "Schema unavailable" }), {
+    times: 1,
+  });
+  await bootDashboard(page, serveReadOnly, "/settings/skills");
+  await expect(page.getByText("Failed to load settings schema.")).toBeVisible();
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeEnabled();
+  await expect(page.getByRole("button", { name: "+ New skill" })).toBeDisabled();
+  await testInfo.attach("read-only-skills-retry-enabled", {
+    body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+    contentType: "image/png",
+  });
+
+  const recovered = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/settings/schema") && response.request().method() === "GET" && response.ok(),
+  );
+  await retry.click();
+  await recovered;
+  await expect(page.getByText("Failed to load settings schema.")).toBeHidden();
+  await expect(page.getByRole("switch", { name: "Give skills to each Agent" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "+ New skill" })).toBeDisabled();
+  await testInfo.attach("read-only-skills-schema-recovered-writes-disabled", {
+    body: await page.screenshot({ fullPage: true, animations: "disabled" }),
+    contentType: "image/png",
+  });
+});
+
 // The builtin aoe.web needs no install; disabling it at runtime does not stop the running server.
 test.describe("plugins", () => {
   async function webEnabled(handle: ServeHandle): Promise<boolean> {
