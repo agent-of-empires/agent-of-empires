@@ -565,17 +565,18 @@ mod tests {
             inst.id = format!("orphan{tool}{:012}", std::process::id());
             inst.tool = tool.to_string();
             inst.agent_session_id = Some(sid.clone());
+            // sh waits in its own `read`, so killing it leaves no child.
             let mut command = std::process::Command::new("/bin/sh");
             if by_sid {
-                command.arg("-c").arg("sleep 30; true").arg(&sid);
+                command.arg("-c").arg("read line").arg(&sid);
             } else {
-                std::fs::write(&agent, "#!/bin/sh\nsleep 10\n").unwrap();
+                std::fs::write(&agent, "#!/bin/sh\nread line\n").unwrap();
                 command
                     .arg(&agent)
                     .env(crate::tmux::env::AOE_INSTANCE_ID_KEY, &inst.id);
             }
             let mut child = command
-                .stdin(std::process::Stdio::null())
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()

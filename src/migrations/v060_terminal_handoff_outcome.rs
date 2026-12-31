@@ -64,7 +64,7 @@ fn migrate_pinned(path: &Path, pinned: &PinnedSessions) -> Result<()> {
             // Validate a copy of every handoff, as v048 does, so a malformed one is refused before
             // any other row is rewritten.
             let mut copy = fields.clone();
-            super::v092_retire_omp_capture_state::strip_handoff(&mut copy);
+            super::v093_retire_omp_capture_state::strip_handoff(&mut copy);
             let outcome = match recorded_already.clone() {
                 Some(outcome) => outcome,
                 None => serde_json::to_value(outcome_of(&copy)?)?,

@@ -146,6 +146,7 @@ pub(crate) fn instance() -> Value {
     });
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
+        "created_from": "dashboard",
         "unused_reset_at": when,
         "account_pinned": true,
         "pending_initial_turn": {
@@ -268,6 +269,8 @@ pub(crate) fn instance() -> Value {
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+    });
+    let rest3 = json!({
         "mcp_links": ["peer"],
         "notify_on_waiting": true,
         "notify_on_idle": true,
@@ -282,6 +285,7 @@ pub(crate) fn instance() -> Value {
         "agent_provider": "anthropic",
         "acp_effort": "high",
         "acp_model_config": {"k": "v"},
+        "acp_establishment": {"state": "applied", "attempt_id": "00000000-0000-4000-8000-000000000001"},
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
@@ -291,7 +295,7 @@ pub(crate) fn instance() -> Value {
         "pi_session_path": "/pi",
         "retroactive_capture_excludes": [conversation],
     });
-    for part in [rest, rest2] {
+    for part in [rest, rest2, rest3] {
         row.as_object_mut()
             .unwrap()
             .extend(part.as_object().unwrap().clone());

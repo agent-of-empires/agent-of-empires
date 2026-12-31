@@ -309,6 +309,7 @@ impl PairedTerminal {
         );
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, default_shell.as_deref());
+        super::theme_background::append_launch_args(&mut args, &target);
         crate::tmux::append_session_kind_args(&mut args, &self.name, self.kind.session_kind());
 
         let output = crate::tmux::run_new_session(crate::tmux::tmux_command().args(&args))?;

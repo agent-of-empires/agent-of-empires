@@ -8,7 +8,9 @@ Pod::Spec.new do |s|
   s.source = { :git => 'https://github.com/agent-of-empires/agent-of-empires.git' }
   s.platforms = { :ios => '16.4' }
   s.static_framework = true
+  s.frameworks = 'AVFoundation'
   s.dependency 'React-Core'
   s.dependency 'react-native-webview'
-  s.source_files = '*.m'
+  s.source_files = '*.{h,m}'
+  s.private_header_files = '*.h'
 end

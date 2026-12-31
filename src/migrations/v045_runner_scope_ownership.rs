@@ -125,7 +125,7 @@ fn migrate_sessions(path: &Path, pinned: &PinnedSessions) -> Result<()> {
     if rows
         .iter()
         .filter_map(Row::value)
-        .any(|row| super::v092_retire_omp_capture_state::decode_row(row).is_err())
+        .any(|row| super::v093_retire_omp_capture_state::decode_row(row).is_err())
     {
         tracing::warn!(target: "migrations.v045", path = %path.display(), "Quarantined invalid session rows; repair them and run aoe migrate");
         return Ok(());

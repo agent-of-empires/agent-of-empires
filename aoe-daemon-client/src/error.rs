@@ -32,6 +32,8 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// The page takes no links, or not this one.
+    PluginLinkInvalid,
     /// No running worker for a plugin command's plugin.
     NoWorker,
     /// No active plugin command matches the requested id.
@@ -83,6 +85,10 @@ pub enum ApiErrorCode {
     ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
+    /// The agent connection could not accept an ACP request.
+    AcpConnectionUnavailable,
+    /// The Daemon could not read the current control state safely.
+    AcpControlStateUnavailable,
     LaunchIndeterminate,
     RestoredShellCollision,
     ManagedResumeRefused(ManagedResumeCause),
@@ -252,6 +258,7 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::PluginLinkInvalid => "invalid_link",
             Self::NoWorker => "no_worker",
             Self::UnknownCommand => "unknown_command",
             Self::PluginCliUnsupported => "plugin_cli_unsupported",
@@ -289,6 +296,8 @@ impl ApiErrorCode {
             Self::ResumeTargetRefused => "resume_target_refused",
             Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
+            Self::AcpConnectionUnavailable => "acp_connection_unavailable",
+            Self::AcpControlStateUnavailable => "control_state_unavailable",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
@@ -426,6 +435,7 @@ impl ApiErrorCode {
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
+            | Self::AcpConnectionUnavailable
             | Self::LaunchIndeterminate
             | Self::RestoredShellCollision
             | Self::ManagedResumeRefused(_)
@@ -526,6 +536,7 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
+            | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
@@ -570,7 +581,8 @@ impl ApiErrorCode {
             | Self::CleanupInventoryUnavailable
             | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
-            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::WorkerNotReady
+            | Self::AcpControlStateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -621,6 +633,7 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"invalid_link" => Self::PluginLinkInvalid,
             b"no_worker" => Self::NoWorker,
             b"unknown_command" => Self::UnknownCommand,
             b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
@@ -665,6 +678,8 @@ impl ApiErrorCode {
             b"resume_target_refused" => Self::ResumeTargetRefused,
             b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
+            b"acp_connection_unavailable" => Self::AcpConnectionUnavailable,
+            b"control_state_unavailable" => Self::AcpControlStateUnavailable,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
@@ -1192,6 +1207,7 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            PluginLinkInvalid,
             NoWorker,
             UnknownCommand,
             PluginCliUnsupported,
@@ -1231,6 +1247,8 @@ mod tests {
             ResumeTargetRefused,
             ImportRefused,
             WorkerNotReady,
+            AcpConnectionUnavailable,
+            AcpControlStateUnavailable,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
             RestoredShellCollision,

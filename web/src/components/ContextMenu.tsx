@@ -12,7 +12,7 @@ import {
 } from "react";
 import { Check } from "lucide-react";
 import { CloseButton } from "./Dialog";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import {
@@ -26,10 +26,28 @@ import {
   SHEET,
   SHEET_HANDLE,
 } from "../lib/surfaces";
+import { isDragActive } from "../lib/menuBus";
 import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
+
+/** The Escape that closed a menu stays that menu's until its keyup: its repeats reach nothing underneath. */
+function keepHeldEscape() {
+  const swallow = (e: globalThis.KeyboardEvent) => {
+    if (e.key !== "Escape" || !e.repeat) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  };
+  const release = (e: globalThis.KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    window.removeEventListener("keydown", swallow, true);
+    window.removeEventListener("keyup", release, true);
+  };
+  window.addEventListener("keydown", swallow, true);
+  window.addEventListener("keyup", release, true);
+}
+
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
 
 export function ContextMenu({
@@ -75,6 +93,53 @@ export function ContextMenu({
     query?.addEventListener?.("change", onClose);
     return () => query?.removeEventListener?.("change", onClose);
   }, [sheetOnMobile, onClose]);
+  // The dialogs already open when the menu opened. Any other one is in front of it.
+  const [dialogsBehind] = useState(() => new Set(document.querySelectorAll('[aria-modal="true"]')));
+  // A desktop menu leaves focus where it was, so its own onKeyDown never sees Escape. Listen in
+  // the capture phase, so the key closes the menu and reaches nothing behind it.
+  // The openers have no Escape handler of their own: whoever is in front is decided here only.
+  useEffect(() => {
+    if (modal || !onClose) return;
+    const closeOnEscape = (e: globalThis.KeyboardEvent) => {
+      // A drag cancels first, also one a menu was opened over (Shift+F10).
+      if (e.key !== "Escape" || isDragActive()) return;
+      // A held key closes one surface only: each needs its own press. Stopped before the yields below,
+      // or the handler of a focused row would close this menu on the repeat.
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      // A surface in front of the menu takes Escape first: a dialog, even one that left focus behind (Help),
+      // an open dropdown, even after focus tabbed out of it (the terminal switcher), or the popover holding
+      // focus. A text field behind the menu, such as the sidebar filter, waits its turn.
+      const popover = e.target instanceof Element ? e.target.closest('[data-owns-escape="open"]') : null;
+      if (popover && popover !== menuRef.current && !popover.matches("input")) return;
+      const dropdowns = [...document.querySelectorAll('[role="menu"][data-owns-escape="open"]')];
+      if (dropdowns.some((d) => d !== menuRef.current)) return;
+      if ([...document.querySelectorAll('[aria-modal="true"]')].some((d) => !dialogsBehind.has(d))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // Some callers focus their opener on close; focus already outside the menu stays put.
+      const active = document.activeElement;
+      const inside = menuRef.current?.contains(active) ?? false;
+      const outside = active instanceof HTMLElement && active !== document.body && !inside;
+      keepHeldEscape();
+      if (!inside) {
+        onClose();
+        if (outside) active.focus({ preventScroll: true });
+        return;
+      }
+      // The focused item goes with the menu. Close it now, so a caller that knows its opener (the ⋯ of a
+      // session row) has focused it before the fallback.
+      flushSync(onClose);
+      const next = document.activeElement;
+      if (!next || next === document.body) returnFocusTo?.current?.focus({ preventScroll: true });
+    };
+    // On window, so it runs before the app shortcuts, which capture on document.
+    window.addEventListener("keydown", closeOnEscape, true);
+    return () => window.removeEventListener("keydown", closeOnEscape, true);
+  }, [modal, menuRef, onClose, returnFocusTo, dialogsBehind]);
   // Focus enters on open and goes back to the trigger on close, unless the closing click
   // already focused something else.
   useLayoutEffect(() => {
@@ -114,8 +179,11 @@ export function ContextMenu({
         // The browser's own menu never opens over this one.
         onContextMenu={(e) => e.preventDefault()}
         onKeyDown={(e) => {
-          if (e.key === "Escape" && onClose) {
+          // Only the sheet: the window listener above decides for a desktop menu, also when it leaves the key
+          // to a surface in front.
+          if (modal && e.key === "Escape" && onClose && !isDragActive()) {
             e.preventDefault();
+            keepHeldEscape();
             onClose();
           }
         }}
@@ -147,6 +215,7 @@ export function ContextMenu({
 export function MenuItem({
   onClick,
   href,
+  target,
   testId,
   ariaLabel,
   icon,
@@ -168,6 +237,8 @@ export function MenuItem({
   /** Makes the item a real link, which Back returns from and the browser can open in a new tab. Not while it is
    *  unavailable. */
   href?: string;
+  /** Where that link opens, for one that leaves the dashboard. */
+  target?: string;
   testId?: string;
   /** Where the visible text leaves out what an icon shows. */
   ariaLabel?: string;
@@ -241,6 +312,8 @@ export function MenuItem({
     // The browser's own link menu, with "open in new tab", stays available inside a sheet.
     <a
       href={href}
+      target={target}
+      rel={target && "noopener noreferrer"}
       onContextMenu={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         // A menu item answers Space too, which a link does not.

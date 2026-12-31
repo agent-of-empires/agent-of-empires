@@ -5,7 +5,7 @@ import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AtSign, AudioLines, Paperclip, Pencil, Plus, Slash } from "lucide-react";
+import { AtSign, Paperclip, Pencil, Plus, Slash } from "lucide-react";
 
 import { useDictation } from "../../hooks/useDictation";
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
@@ -29,7 +29,6 @@ import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
 import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
-import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
   consumePendingSwitchAgent,
   getPendingSwitchAgent,
@@ -111,8 +110,14 @@ interface Props {
   /** Feeds the Not logged in label's sign-in steps and actions. */
   signIn?: SignInContext;
   availableCommands: AcpState["availableCommands"];
-  /** WS open and worker healthy. Sends still work when false; they queue until resume. */
+  /** Current live daemon snapshot permits native input; a socket alone is insufficient. */
   connected: boolean;
+  /** Exact current host intent may be stopped without granting any Native action. */
+  canCancelHostIntent: boolean;
+  canForceEndTurn: boolean;
+  stopTurn: () => void;
+  /** Explicit managed wake/queue intent; the daemon still rechecks admission. */
+  canSubmit: boolean;
   /** For a Session that has never started: the Agent it waits for. */
   waitingFor?: string | null;
   /** Why nothing may be sent; shown as the placeholder while typing and sending are off. */
@@ -143,9 +148,7 @@ interface Props {
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
-  /** Opens the hands-free voice loop over this session. */
-  onOpenVoice?: () => void;
-  /** Voice mode has the microphone, or the composer is folded away. */
+  /** The composer is folded away. */
   dictationOff?: boolean;
   scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
@@ -154,7 +157,7 @@ const STOP_AND_SAVE = "Stop and save";
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
-  const { sessionId, turnActive, connected, promptCapabilities, queuedPrompts } = props;
+  const { sessionId, turnActive, connected, canSubmit, promptCapabilities, queuedPrompts } = props;
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { client, composerText, draftTextRef } = useComposerClient();
@@ -206,7 +209,12 @@ export function Composer(props: Props) {
     // A recalled queued message is another text than the draft, so recalling or leaving it drops a recording.
     { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating, scope: recall.recallId },
   );
-  const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[]; dictated: object | null } | null>(null);
+  const pendingSend = useRef<{
+    sessionId: string;
+    text: string;
+    files: PromptAttachmentInput[];
+    dictated: object | null;
+  } | null>(null);
   const cancelPendingSend = useCallback(() => {
     pendingSend.current = null;
   }, []);
@@ -221,19 +229,15 @@ export function Composer(props: Props) {
   const awaitingSave = scheduleAttempt?.text.trim() === composerText.trim();
   const scheduleSendBlocked = !!scheduled?.pending || awaitingSave;
   const canSubmitDraft =
+    canSubmit &&
     !props.blockedReason &&
     !dictation.busy &&
     !offForClear &&
     (composerText.trim().length > 0 || attachments.supported.length > 0);
-  const canSend = canSubmitDraft && !scheduleSendBlocked;
-  // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
-  // message needs no line: the strip above the field says Enter saves.
-  // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
-  const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
-  // A recalled message whose delivery went unconfirmed meanwhile is held and can't be saved: submitting leaves editing
-  // and keeps the text as a draft.
+  const saves = canSubmit && !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
   const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
   const recalledQueued = queuedPrompts.some((p) => p.id === recall.recallId && !p.held);
+  const canSend = !dictation.busy && !scheduleSendBlocked && (canSubmitDraft || (recalledHeld && !props.blockedReason));
   // A touch keyboard's Enter adds a line, so there Send is what submits.
   const submitKey = isMobile ? "Send" : "Enter";
   const sendReason = offForClear
@@ -322,7 +326,6 @@ export function Composer(props: Props) {
     if (!dictation.busy) settleSaved();
   }, [dictation.busy]);
   const [addSheetOpen, setAddSheetOpen] = useState(false);
-  const openVoice = speechRecognitionSupported() ? props.onOpenVoice : undefined;
   const phoneOptionsSheet =
     phoneLayout &&
     buildMobileOptionRows({
@@ -353,6 +356,11 @@ export function Composer(props: Props) {
     if (cur) {
       if (clearing) return;
       const prompt = queuedPrompts.find((p) => p.id === cur.id);
+      if (prompt?.held) {
+        recall.applyRecall(null);
+        return keepRecalled();
+      }
+      if (!canSubmit) return;
       const draft = client.getState().text;
       if (savesRecalled(queuedPrompts, cur.id, draft)) {
         const spoken = dictation.latest();
@@ -367,12 +375,12 @@ export function Composer(props: Props) {
         return;
       }
       recall.applyRecall(null);
-      if (prompt?.held) return keepRecalled();
     }
+    if (!canSubmit) return;
     if (clearing) {
       const text = client.getState().text;
       const files = attachments.supported;
-      if (text.trim() || files.length) pendingSend.current = { text, files, dictated: dictation.latest() };
+      if (text.trim() || files.length) pendingSend.current = { sessionId, text, files, dictated: dictation.latest() };
       return;
     }
     pendingSend.current = null;
@@ -381,6 +389,7 @@ export function Composer(props: Props) {
       props.clearSentAttachments(),
     );
   }, [
+    canSubmit,
     client,
     props,
     sessionId,
@@ -401,28 +410,44 @@ export function Composer(props: Props) {
   };
 
   const completePendingSend = useEffectEvent(() => {
-    if (props.active === false || clearUnconfirmed || props.blockedReason) {
+    const pending = pendingSend.current;
+    if (!pending) return;
+    if (
+      pending.sessionId !== sessionId ||
+      props.active === false ||
+      clearUnconfirmed ||
+      pending.text !== client.getState().text ||
+      pending.files.length !== attachments.supported.length ||
+      !pending.files.every((file, index) => file === attachments.supported[index])
+    ) {
       pendingSend.current = null;
+      return;
+    }
+    // The Daemon sends only settled readiness. A revocation can mean a new
+    // conversation, so keep the draft but require a new Send.
+    if (!canSubmit || props.blockedReason) {
+      pendingSend.current = null;
+      if (!props.blockedReason) reportError("Your message was not sent. Your draft is kept. Send it again when ready.");
       return;
     }
     // A dictation keeps a waiting Send until it ends: unchanged text then still goes.
     if (clearing || dictation.busy) return;
-    const pending = pendingSend.current;
     pendingSend.current = null;
-    if (
-      pending &&
-      // A recording made since then can still be tried again: the text is not complete.
-      !dictation.unfinished(pending.dictated) &&
-      pending.text === client.getState().text &&
-      pending.files.length === attachments.supported.length &&
-      pending.files.every((file, index) => file === attachments.supported[index])
-    ) {
-      submitComposer();
-    }
+    // A recording made since then can still be tried again: the text is not complete.
+    if (!dictation.unfinished(pending.dictated)) submitComposer();
   });
   useEffect(() => {
     completePendingSend();
-  }, [props.active, props.blockedReason, props.queueClearState, dictation.busy]);
+  }, [
+    sessionId,
+    canSubmit,
+    props.active,
+    props.blockedReason,
+    props.queueClearState,
+    composerText,
+    attachments.supported,
+    dictation.busy,
+  ]);
 
   usePluginDraftOperations(sessionId, client, taRef, markEdited);
   const { composerFieldRef } = props;
@@ -513,6 +538,18 @@ export function Composer(props: Props) {
       recall.recall(recallAction);
       return;
     }
+    if (
+      !canSubmit &&
+      !recalledHeld &&
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !keys.isComposing &&
+      (!isMobile || e.ctrlKey || e.metaKey)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
     if (
       decideEnterAction(keys, {
@@ -547,7 +584,7 @@ export function Composer(props: Props) {
             onSubmit={(e) => {
               // A form in a portal, such as the Speech server's setup, bubbles its submit here too.
               if (e.target !== e.currentTarget) return;
-              if (!clearing && !dictation.busy && !recall.recallRef.current) return retireDictation();
+              if (canSubmit && !clearing && !dictation.busy && !recall.recallRef.current) return retireDictation();
               e.preventDefault();
               submitComposer();
             }}
@@ -565,7 +602,9 @@ export function Composer(props: Props) {
                     ? "Waiting for Clear…\u00a0· Esc restores draft"
                     : recalledHeld
                       ? `Delivery unconfirmed\u00a0· ${submitKey} keeps it as a draft\u00a0· Esc restores draft`
-                      : `${submitKey} saves\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse`}
+                      : !canSubmit
+                        ? "Saving unavailable\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse"
+                        : `${submitKey} saves\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse`}
                 </span>
               </div>
             )}
@@ -745,13 +784,12 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
-                {!phoneLayout && openVoice && (
-                  <ToolbarButton icon={<AudioLines className="h-3.5 w-3.5" />} label="Voice mode" onClick={openVoice} />
-                )}
                 {!phoneLayout && <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />}
                 {phoneLayout ? (
                   <>
                     <MobileComposerControls
+                      nativeAvailable={connected}
+                      focusAfterModeWithdrawal={() => taRef.current?.focus({ preventScroll: true })}
                       sessionId={sessionId}
                       availableModes={props.availableModes}
                       currentModeId={props.currentModeId}
@@ -775,16 +813,19 @@ export function Composer(props: Props) {
                   </>
                 ) : (
                   <>
-                    <ModePicker
-                      sessionId={sessionId}
-                      availableModes={props.availableModes}
-                      currentModeId={props.currentModeId}
-                      legacyMode={props.legacyMode}
-                      configOptions={props.configOptions}
-                      pendingConfigOption={props.pendingConfigOption}
-                      setConfigOption={props.setConfigOption}
-                    />
+                    <fieldset disabled={!connected} className="contents">
+                      <ModePicker
+                        sessionId={sessionId}
+                        availableModes={props.availableModes}
+                        currentModeId={props.currentModeId}
+                        legacyMode={props.legacyMode}
+                        configOptions={props.configOptions}
+                        pendingConfigOption={props.pendingConfigOption}
+                        setConfigOption={props.setConfigOption}
+                      />
+                    </fieldset>
                     <SessionConfigControls
+                      nativeAvailable={connected}
                       configOptions={props.configOptions}
                       pendingConfigOption={props.pendingConfigOption}
                       onSetConfigOption={props.setConfigOption}
@@ -814,8 +855,13 @@ export function Composer(props: Props) {
                 {!dictation.busy && !phoneLayout && (
                   <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
                 )}
-                {/* The agent can still be stopped while dictating. */}
-                {turnActive && <StopButton />}
+                {(turnActive || props.canCancelHostIntent) && (
+                  <StopButton
+                    disabled={!connected && !props.canForceEndTurn && !props.canCancelHostIntent}
+                    onCancel={props.stopTurn}
+                    title={props.canCancelHostIntent && !turnActive ? "Stop the pending message" : undefined}
+                  />
+                )}
                 {dictating && (
                   <DictationControls
                     dictation={dictation}
@@ -836,7 +882,7 @@ export function Composer(props: Props) {
                   />
                 ) : (
                   <SendButton
-                    connected={connected}
+                    connected={connected || canSubmit}
                     waitingFor={props.waitingFor}
                     connecting={props.connecting}
                     disabled={!canSend}
@@ -903,13 +949,6 @@ export function Composer(props: Props) {
             setAddSheetOpen(false);
             insertAtCaret(taRef, "/");
           }}
-          onVoice={
-            openVoice &&
-            (() => {
-              setAddSheetOpen(false);
-              openVoice();
-            })
-          }
           sessionId={sessionId}
           getSnapshot={() => pluginSnapshot(client, taRef)}
           onClose={() => setAddSheetOpen(false)}
@@ -935,7 +974,6 @@ function AddToMessageSheet({
   onAttach,
   onMention,
   onCommand,
-  onVoice,
   sessionId,
   getSnapshot,
   onClose,
@@ -945,7 +983,6 @@ function AddToMessageSheet({
   onAttach: () => void;
   onMention: () => void;
   onCommand: () => void;
-  onVoice?: () => void;
   sessionId: string;
   getSnapshot: () => { text: string; selectionStart: number; selectionEnd: number };
   onClose: () => void;
@@ -975,18 +1012,6 @@ function AddToMessageSheet({
       disabled: false,
       onClick: onCommand,
     },
-    ...(onVoice
-      ? [
-          {
-            id: "voice",
-            icon: <AudioLines className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
-            label: "Voice mode",
-            detail: "Talk with the agent, hands-free",
-            disabled: false,
-            onClick: onVoice,
-          },
-        ]
-      : []),
   ];
   return (
     <ComposerSheet title="Add to your message" label="Add to your message" testId="add-sheet" onClose={onClose}>

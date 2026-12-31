@@ -32,8 +32,19 @@ diagnostics omit login and elevation response bodies, which can reflect secrets.
 Native HTTP operation deadlines cover connection, headers, and the complete body
 stream with one absolute budget, including explicit longer operation timeouts.
 
-Read-only mode (`aoe serve --read-only`) blocks every write endpoint
-with `403 read_only`. Read endpoints work normally.
+Read-only mode (`aoe serve --read-only`) blocks write endpoints
+with `403 read_only`. Read endpoints work normally. `POST /api/push/unsubscribe` also stays
+allowed, so that a device can end its own notifications.
+
+## Push subscriptions
+
+`POST /api/push/subscribe` answers `410 Gone` for an address that its push service no longer takes, as
+long as the keys are the same. Sending the saved body again does not help: drop the subscription on the device,
+make a new one with fresh keys and send that. `GET /api/push/status` takes the address to ask about in
+the `X-Aoe-Push-Endpoint` header. For the owner, `subscription.p256dh` is the public key that aoe
+encrypts with; otherwise it is `null`. If it is not the device's own key, send the subscription
+again. `POST /api/push/unsubscribe` takes `endpoint` and optionally the subscription's `keys`. With them a
+device can end its notifications also after its login or access token changed.
 
 ## Device sign-in
 
@@ -268,7 +279,7 @@ carries a token, an authorization code, a PKCE verifier or a client secret.
 | `GET /api/mcp/auth/callback?code=&state=` | The browser's landing page in `daemon` mode. Needs no Daemon credentials in any auth mode: the authorization server's redirect carries none, and the single-use `state` of a pending `daemon`-mode attempt is the credential. Completes the login whose `state` matches, then answers `200` with a fixed HTML page that repeats nothing from the request. After a stored login the page is a zero-delay `<meta http-equiv="refresh">` to the dashboard's relative `/settings/mcp` (a page navigation, not an HTTP redirect; the dashboard's `SameSite=Strict` cookies may still be withheld on that hop, so the dashboard signs the tab in itself, and under `--auth=passphrase` the daemon sends such a hard page load through `/login`) plus a link; a failure answers a short plain page with the matching status. All carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that allows no scripts or framing. A request that lacks `state` or `code`, or whose `state` belongs to no attempt of the last 10 minutes, counts as a failed authentication for the client's address and leads to the usual lockout. A valid `state` with `error=` and no `code` (the user refused) ends the attempt and is not counted; a reload after the attempt finished shows its outcome again and is not counted either, and a reload while the code exchange still runs answers `202` with a page that reloads itself every 2 seconds. |
 | `GET /api/mcp/auth/attempts/{attempt_id}` | The state of a login attempt this Client started: `{"status": "pending" \| "logged_in" \| "failed" \| "expired" \| "cancelled", "verified"?, "error"?}`. `verified` comes with `logged_in`; `error` is the `AoE-Error-Code` of a failed or expired attempt. A Client in `daemon` mode polls this until the browser has come back. Unknown or long-finished attempts are `404` `mcp_login_not_found`. |
 | `DELETE /api/mcp/auth/attempts/{attempt_id}` | Withdraws a pending attempt (`204`): a browser that comes back for it later stores nothing. A Client calls it when the user cancels. Unknown or finished attempts are `404` `mcp_login_not_found`. Needs a read-write Daemon and, like start, an elevated session when login is enabled; the dashboard ignores a refusal, so an attempt it could not withdraw expires after 10 minutes. |
-| `GET /api/mcp/auth?project=&profile=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at"}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
+| `GET /api/mcp/auth?project=&profile=&check_usage=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at", "unused_reason"?}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. `unused_reason` is present only when `check_usage=true` (default `false`) and the login's own source definition no longer uses OAuth (`"authorization_header"`, `"unsupported_transport"`, `"invalid_url"`, `"url_changed"`, `"server_removed"` or `"project_config_untrusted"`), and is omitted when `check_usage` is omitted or `false`, when it still matches, when checking usage times out, when the config cannot be read, or when a project-local root is not registered. It reflects current config eligibility rather than whether an already-running session still uses the login, and global or profile logins are checked against their own file without contextual shadowing from other layers. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
 | `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. When removing it fails, the call fails and the login stays, marked `needs_login` (in memory if that cannot be stored either), so the proxy no longer uses its tokens. |
 
 Each row of `GET /api/mcp/servers` whose server can log in carries `loginId`: the
@@ -333,7 +344,7 @@ read-write Daemon and nothing else. Every route is refused in CityHall mode. Err
 
 | Status | Code | When |
 | --- | --- | --- |
-| `400` | `mcp_server_unsupported` | The server is a stdio server, or its URL is not http or https |
+| `400` | `mcp_server_unsupported` | The resolved server cannot use OAuth login (non-http transport, static `Authorization` header, or invalid/unsupported URL). The body includes `provenance` (`"global"`, `"profile:<name>"` or `"project-local"`), `reason` (`"authorization_header"`, `"unsupported_transport"`, `"unsupported_url_scheme"`, `"url_has_credentials"` or `"invalid_url"`), `headers` when `reason` is `"authorization_header"` (the sorted list of all matching case-insensitive header key names, never their values), and `transport` (`"stdio"` or `"sse"`) when `reason` is `"unsupported_transport"` |
 | `400` | `mcp_server_not_owned` | The effective definition comes from an agent's own config; the body's `agent` names the agent |
 | `400` | `mcp_project_required` | The request names the `project-local` provenance without a `project` |
 | `400` | `mcp_login_invalid` | The redirect URL is not the login's redirect address or its `state` does not match, or the login id is not 64 lowercase hex characters |
@@ -549,17 +560,28 @@ manifest. A completed command returns `200 OK` with `stdout`, `stderr` and
 for limits and context. Read-only allows discovery but not invocation.
 CityHall mode refuses both. No elevation is required.
 
-## Plugin terminal views
+## Plugin pages
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"` when it still runs. With
 `"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
-ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
-field. Errors, as
-`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same field.
+`"link"` is what the page should show; its plugin gets it once the view is open. The answer has
+`"link_refused": true` when the plugin didn't take it within 2 seconds; the view is open then too. Without
+`input_pane` the program isn't running, and the plugin did not get the link. Errors, as `AoE-Error-Code`
+too: 400 `invalid_link`, 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
 plugin is off or not approved, and 500 `terminal_failed`.
+
+`GET /api/plugins/{id}/pages/{page_id}/search?q=` asks the page's plugin what it finds for `q`,
+and answers `{ total, results }` as in
+[Search in the command palette](plugin-api.md#search-in-the-command-palette). A `q` of
+fewer than two characters finds nothing, and so does a page that its setting hides, or whose setting can't
+be read. Other failures have the statuses and codes of a [provider call](plugin-api.md#provider-calls-api_version--30),
+such as 404 `provider_call_undeclared` for a page without `search`, 502 `provider_rejected` for an answer
+without a `results` list, and 504 `provider_timeout` after 2 seconds or the call's shorter `timeout_ms`. With `--read-only`, where no plugin runs,
+every search answers 503 `no_host`, and in CityHall mode 403.
 
 ## Plugin lifecycle
 
@@ -946,7 +968,7 @@ A daemon older than this field omits it entirely. Treat an absent
 
 Each row carries `agent_profile`, the server-side profile of the agent that
 classifies the session's prompts and tool calls (reset and compact aliases,
-capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
+capability gates, card aliases).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
@@ -1266,6 +1288,17 @@ conversation, and otherwise it is the recording session with the lowest ID whose
 store is ready. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
+
+A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
+sandboxed, with the source's image, extra env and hook env. Leave
+`sandbox_image`, `extra_env` and `hook_env` out: any of them returns `400
+fork_unsupported`. So do a `tool` other than the source's, a `path` other than
+the source's folder, `worktree_enabled`, `worktree_branch`, `scratch`, and a
+source whose sandbox store hasn't moved to its own folder yet, whose
+conversation is waiting to be reset or isn't stored on this machine. So does
+`"sandbox": true` on a fork of a host Claude session. The conversation is copied
+during the create, which returns `400 fork_unsupported` and creates no session
+if the copy fails. Without `"sandbox": true` the fork runs on the host.
 
 The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
 session's ACP adapter forks, independently of terminal
@@ -2207,7 +2240,10 @@ returns an epoch-bound target for an existing, running Terminal pane. It
 does not start a Session, run launch hooks or attach a tmux client.
 `409 attach_selection_busy` means no Session has been selected yet. The
 CLI briefly retries only that refusal, on the same Daemon and epoch.
-It does not retry `409 lifecycle_locked`, which can follow selection.
+Once a Session is selected, the Daemon tries again for up to one second
+while a lock it needs is taken, and checks the Session anew each time. If
+the lock stays taken, it answers `409 lifecycle_locked`. The CLI does not
+retry that.
 
 The Daemon checks the profile and runtime epoch at admission. The CLI asks
 tmux to check the server PID and the session and pane IDs on the admitted

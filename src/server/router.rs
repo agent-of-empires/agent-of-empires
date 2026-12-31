@@ -484,6 +484,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::mint_plugin_page_ticket),
         )
         .route(
+            "/api/plugins/{id}/pages/{page_id}/search",
+            get(api::search_plugin_page),
+        )
+        .route(
             "/api/plugins/{id}/pages/{page_id}/terminal",
             post(api::open_plugin_page_terminal).layer(read_only.clone()),
         )
@@ -692,10 +696,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/push/subscribe",
             post(push::subscribe).layer(read_only.clone()),
         )
-        .route(
-            "/api/push/unsubscribe",
-            post(push::unsubscribe).layer(read_only.clone()),
-        )
+        .route("/api/push/unsubscribe", post(push::unsubscribe))
         .route("/api/push/test", post(push::test).layer(read_only.clone()))
         .route(
             "/api/push/action",
@@ -966,6 +967,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::resolve_elicitation).layer(read_only.clone()),
         )
         .route("/api/acp/agents", get(api::list_acp_agents))
+        .route("/api/acp/launches", get(api::list_acp_launches))
         .route("/api/acp/option-catalog", get(api::get_option_catalog))
         .route(
             "/api/acp/quickstart",
