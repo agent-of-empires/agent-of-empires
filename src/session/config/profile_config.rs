@@ -267,7 +267,7 @@ fn count_call() {
             .is_ok()
     {
         tracing::debug!(
-            target: "session.config",
+            target: "session.config.resolves",
             calls,
             parses = PARSES.load(Ordering::Relaxed),
             "config resolves"

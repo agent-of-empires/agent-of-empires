@@ -78,7 +78,7 @@ pub struct AgentInfo {
     pub host_only: bool,
     /// The agent always runs in Yolo mode in a terminal session, so the wizard locks the switch on.
     pub always_yolo: bool,
-    /// The same for a structured session, which can run a custom agent's own adapter instead.
+    /// The same for a structured session, judged by the adapter it launches.
     pub acp_always_yolo: bool,
     pub installed: bool,
     pub install_hint: String,
@@ -428,7 +428,12 @@ pub async fn list_agents(
                     binary: a.binary.to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
-                    acp_always_yolo: crate::agents::is_always_yolo(a.name),
+                    acp_always_yolo: crate::acp::runs_always_yolo(
+                        a.name,
+                        crate::session::View::Structured,
+                        agent_acp_cmd,
+                        agent_detect_as,
+                    ),
                     installed: available.iter().any(|s| s == a.name),
                     install_hint: a.install_hint.to_string(),
                     oneshot_capable: a.oneshot_flag.is_some(),
@@ -567,6 +572,14 @@ pub async fn list_agents(
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
+            if let Some(repo) = create_config.as_ref() {
+                agent.acp_always_yolo = crate::acp::runs_always_yolo(
+                    &agent.name,
+                    crate::session::View::Structured,
+                    &repo.session.agent_acp_cmd,
+                    &repo.session.agent_detect_as,
+                );
+            }
         }
         // After the adapter checks, so a held agent stays unready for a structured create too.
         let held =
@@ -3903,7 +3916,7 @@ mod tests {
         let dir = home.path().to_str().unwrap();
         let mut a = Instance::new("worker", dir);
         a.source_profile = "source".into();
-        a.view = View::Structured;
+        a.runtime = View::Structured;
         a.status = Status::Running;
         let mut b = Instance::new("receiver", dir);
         b.source_profile = "default".into();
@@ -4258,7 +4271,7 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("source")?;
         let mut row = crate::session::Instance::new("rename producer", "/tmp");
         row.source_profile = "source".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         storage.update(|rows, _| {
             rows.push(row.clone());
@@ -4938,6 +4951,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn builtin_agent_reports_acp_always_yolo_from_effective_adapter() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("copilot".into(), "pi".into());
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".into(), "pi".into());
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) = list_agents(State(state.clone()), Default::default()).await else {
+            panic!("list_agents failed");
+        };
+        let copilot = agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot.always_yolo, copilot.acp_always_yolo),
+            (false, true)
+        );
+        let claude = agents.iter().find(|a| a.name == "claude").unwrap();
+        assert_eq!((claude.always_yolo, claude.acp_always_yolo), (false, false));
+
+        // A repository config alias overrides the profile for that project's structured create.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            "[session.agent_detect_as]\ncopilot = \"claude\"\n",
+        )
+        .unwrap();
+        let query = AgentsQuery {
+            path: Some(repo.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let Ok(Json(repo_agents)) = list_agents(State(state), axum::extract::Query(query)).await
+        else {
+            panic!("list_agents with repo failed");
+        };
+        let copilot_in_repo = repo_agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot_in_repo.always_yolo, copilot_in_repo.acp_always_yolo),
+            (false, false)
+        );
     }
 
     #[tokio::test]

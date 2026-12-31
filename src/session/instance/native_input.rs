@@ -453,7 +453,7 @@ mod tests {
     fn native_input_same_generation_rename_and_peer_write_allow_raw_inactive_agent() -> Result<()> {
         let _app = crate::session::test_support::isolate_app_dir();
         let (storage, mut row) = input_fixture("input-display-refresh")?;
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Stopped;
         row.archived_at = Some(crate::time::Timestamp::now());
         row.terminal_info = Some(TerminalInfo { created: true });
