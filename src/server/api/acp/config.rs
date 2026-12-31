@@ -792,7 +792,8 @@ mod tests {
             let row = support::load_instances_from_disk_for_test("default").remove(0);
             assert_eq!(row.acp_effort.as_deref(), kept, "{agent} {value}");
             if shows {
-                let fold = state.session_service.fold_control_state(&row.id).await.unwrap();
+                let fold = state.session_service.fold_control_state(&row.id).await;
+                let fold = fold.unwrap();
                 let shown = &fold.config_options[0].current_value;
                 assert_eq!(shown, kept.unwrap_or_default());
             }
@@ -873,7 +874,8 @@ mod tests {
         assert!(text.starts_with("Your choice is saved"), "{text}");
         while let Ok(frame) = frames.try_recv() {
             let event = frame.event.as_ref();
-            assert!(!matches!(event, Event::AgentStartupError { .. }), "{event:?}");
+            let blamed = matches!(event, Event::AgentStartupError { .. });
+            assert!(!blamed, "{event:?}");
         }
         let row = &state.instances.read().await[0];
         assert_eq!(row.acp_effort.as_deref(), Some("high"));
