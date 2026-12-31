@@ -6,7 +6,7 @@
 import type { ThreadMessageLike } from "@assistant-ui/react";
 
 import { hasTodoArrayArgsText, leadingQuestion, parseJsonObject } from "../../lib/acpArgs";
-import { lastClearIndex } from "../../lib/acpHistoryWindow";
+import { clearHistoryProjection, lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
 import { classifyMcp } from "../../lib/mcpClassify";
 import { pickToolPresentation } from "../../lib/toolPresentation";
@@ -30,8 +30,9 @@ const TOOL_GROUP_MIN_RUN = 3;
 /** React key for the fold point: the last `/clear` id, "none" before one, "all" when unfolded. */
 export function clearFoldGeneration(rows: readonly ActivityRow[], showClearedTurns: boolean): string {
   if (showClearedTurns) return "all";
-  const i = lastClearIndex(rows);
-  return i < 0 ? "none" : rows[i]!.id;
+  const projected = clearHistoryProjection(rows);
+  const i = lastClearIndex(projected);
+  return i < 0 ? "none" : projected[i]!.id;
 }
 
 function parseDate(iso: string): Date | undefined {
@@ -48,7 +49,7 @@ function sentAt(row: ActivityRow): Date | undefined {
 /** Rows rendered as an assistant blockquote callout, by kind. */
 const CALLOUTS: Partial<Record<ActivityRow["kind"], (text: string) => string>> = {
   session_cleared: (text) => `> ⚠️ **Conversation cleared**; ${text.replace(/^Conversation cleared,?\s*/, "")}`,
-  // `session/load` fallback after a restart: the model's window is empty.
+  // Earlier versions recorded resets when a provider rejected a saved session.
   context_reset: (text) => `> ⚠️ **Conversation context reset**; ${text}`,
   compacted: (text) => `> ⚠️ **Conversation compacted**; ${text.replace(/^Conversation compacted[;,]?\s*/, "")}`,
   // The banner is capped and retired by the next prompt, so history lives here.
@@ -96,7 +97,8 @@ export function createActivityMessageConverter(): ActivityMessageConverter {
   ): ThreadMessageLike[] {
     const next: AssistantMessageCache = new Map();
     // Turns before the last /clear are forgotten by the model, so they fold by default.
-    const start = showClearedTurns ? -1 : lastClearIndex(rows);
+    const projected = clearHistoryProjection(rows);
+    const start = showClearedTurns ? -1 : lastClearIndex(projected);
     // Keep routing open for background children whose parent is in an earlier message.
     const messages: (ThreadMessageLike | AssistantRows)[] = [];
     let currentAssistant: AssistantRows | null = null;
@@ -123,8 +125,8 @@ export function createActivityMessageConverter(): ActivityMessageConverter {
       metadata: value ? { custom: { [key]: value } } : undefined,
     });
 
-    for (let i = Math.max(0, start); i < rows.length; i++) {
-      const row = rows[i]!;
+    for (let i = Math.max(0, start); i < projected.length; i++) {
+      const row = projected[i]!;
       const cached = rowMessages.get(row);
       if (cached) {
         flushAssistant();
@@ -283,7 +285,7 @@ class AssistantRows {
     const builder = new AssistantBuilder(first);
     for (const row of this.rows) {
       if (row.kind === "tool_start" && row.tool) {
-        builder.appendToolCall(row.tool, !!row.tool.parent_tool_call_id);
+        builder.appendToolCall(row, row.tool);
       } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
         builder.completeToolCall(
           row.toolCallId ?? row.id.replace(/^(done|stopped)-/, ""),
@@ -295,8 +297,6 @@ class AssistantRows {
           row.output,
           row.outputRedacted,
         );
-      } else if (row.kind === "empty_output") {
-        builder.appendText(`_${row.text}_`);
       } else if (row.kind === "thinking") {
         builder.appendReasoning(row.text, row.messageStart);
       } else {
@@ -333,7 +333,7 @@ type DraftPart =
     };
 type ToolPart = Extract<DraftPart, { type: "tool-call" }>;
 
-const initialToolParts = new WeakMap<ToolCall, ToolPart>();
+const initialToolParts = new WeakMap<ToolCall | ActivityRow, ToolPart>();
 
 class AssistantBuilder {
   private id: string;
@@ -367,16 +367,18 @@ class AssistantBuilder {
   }
 
   /** assistant-ui parts carry no timestamps or titles, so they travel as namespaced args. */
-  appendToolCall(tool: ToolCall, isChild = false) {
-    let part = initialToolParts.get(tool);
+  appendToolCall(row: ActivityRow, tool: ToolCall) {
+    // Partial output belongs to the row, not the tool metadata shared across patches.
+    const key = row.output?.length ? row : tool;
+    let part = initialToolParts.get(key);
     if (!part) {
-      part = this.toolPart(tool);
-      initialToolParts.set(tool, part);
+      part = this.toolPart(tool, row.output);
+      initialToolParts.set(key, part);
     }
-    (isChild ? this.children : this.parts).push(part);
+    (tool.parent_tool_call_id ? this.children : this.parts).push(part);
   }
 
-  private toolPart(tool: ToolCall): ToolPart {
+  private toolPart(tool: ToolCall, output?: ToolOutputBlock[]): ToolPart {
     const parsed = parseJsonObject(tool.args_preview, true);
     const argsObj = parsed ?? {};
     // Model-supplied `_aoe_*` keys must not pass as server bookkeeping.
@@ -394,6 +396,8 @@ class AssistantBuilder {
     // `args_preview` is cut at ingest, so an oversized Task prompt only survives here.
     if (tool.prompt) argsObj._aoe_prompt = tool.prompt;
     if (tool.diffs?.length) argsObj._aoe_diffs = tool.diffs;
+    // Streamed output is not a tool result; keep the part open until a real terminal arrives.
+    if (output?.length) argsObj._aoe_partial_output = output;
     return {
       type: "tool-call",
       toolCallId: tool.id,
