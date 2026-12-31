@@ -1,0 +1,225 @@
+//! `aoe pair` command implementation: one-time codes that add a device.
+
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Subcommand};
+use reqwest::Method;
+
+use crate::acp::client::http::CodedError;
+use crate::acp::client::HttpClient;
+use crate::daemon::transport::path_segment;
+use crate::daemon::{DeviceCodeStatus, NewDeviceCode};
+
+const CODES: &str = "/api/login/device-codes";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Args)]
+pub struct PairArgs {
+    #[command(subcommand)]
+    pub command: PairCommand,
+}
+
+#[derive(Subcommand)]
+pub enum PairCommand {
+    /// Make a one-time code that adds a device
+    Create(CreateArgs),
+    /// Show whether a device claimed the code and whether it signed in
+    Status(StatusArgs),
+    /// Allow the device that claimed the code
+    Allow(IdArgs),
+    /// End the code and refuse the device that claimed it
+    Close(IdArgs),
+}
+
+#[derive(Args)]
+pub struct CreateArgs {
+    /// Print the code as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct StatusArgs {
+    /// The code id that `aoe pair create` printed
+    pub id: String,
+    /// Print the status as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct IdArgs {
+    /// The code id that `aoe pair create` printed
+    pub id: String,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[tracing::instrument(target = "cli.pair", skip_all)]
+pub async fn run(command: PairCommand) -> Result<()> {
+    let client = local_client()?;
+    match command {
+        PairCommand::Create(args) => create(&client, args).await,
+        PairCommand::Status(args) => status(&client, args).await,
+        PairCommand::Allow(args) => allow(&client, args).await,
+        PairCommand::Close(args) => close(&client, args).await,
+    }
+}
+
+fn local_client() -> Result<HttpClient> {
+    let socket = crate::daemon::host_transport::local_socket_path()?;
+    if !socket.exists() {
+        bail!("The local Daemon is not running. Start it with `aoe serve` first.");
+    }
+    HttpClient::new(crate::daemon::local_unix_endpoint(socket, None))
+        .context("Could not reach the local Daemon")
+}
+
+async fn call(client: &HttpClient, method: Method, path: &str) -> Result<serde_json::Value> {
+    match client
+        .mutate_coded_within(method, path, None, REQUEST_TIMEOUT)
+        .await
+    {
+        Ok(value) => Ok(value),
+        Err(CodedError::Api { status, text, .. }) => {
+            let message = server_message(&text)
+                .unwrap_or_else(|| format!("The Daemon refused the request (HTTP {status})."));
+            bail!("{message}")
+        }
+        Err(CodedError::Http(_)) => {
+            bail!("Could not reach the local Daemon. Start it with `aoe serve` and try again.")
+        }
+    }
+}
+
+async fn create(client: &HttpClient, args: CreateArgs) -> Result<()> {
+    let value = call(client, Method::POST, CODES).await?;
+    let made: NewDeviceCode =
+        serde_json::from_value(value).context("The Daemon answered with an unexpected code")?;
+    if args.json {
+        println!("{}", serde_json::to_string(&made)?);
+    } else {
+        print_create(&made);
+    }
+    Ok(())
+}
+
+fn print_create(made: &NewDeviceCode) {
+    println!("Add a device");
+    println!("Address: {}", made.address);
+    println!(
+        "Code:    {} (expires in {}s)",
+        made.code, made.expires_in_secs
+    );
+    println!("Link:    {}", made.link);
+    println!("Scan the QR code or open the link on the new device.");
+}
+
+async fn status(client: &HttpClient, args: StatusArgs) -> Result<()> {
+    let id = path_segment(&args.id)?;
+    let value = call(client, Method::GET, &format!("{CODES}/{id}")).await?;
+    let status: DeviceCodeStatus =
+        serde_json::from_value(value).context("The Daemon answered with an unexpected status")?;
+    if args.json {
+        println!("{}", serde_json::to_string(&status)?);
+    } else {
+        println!("{}", status_text(&args.id, &status));
+    }
+    Ok(())
+}
+
+fn status_text(id: &str, status: &DeviceCodeStatus) -> String {
+    match status {
+        DeviceCodeStatus::Open { expires_in_secs } => {
+            format!("Waiting for a device to scan the code ({expires_in_secs}s left).")
+        }
+        DeviceCodeStatus::Claimed {
+            number,
+            user_agent,
+            ip,
+            expires_in_secs,
+        } => format!(
+            "Device claimed the code: {user_agent} ({ip}), {expires_in_secs}s left. \
+             Confirm the number {number} on both devices, then run `aoe pair allow {id}`."
+        ),
+        DeviceCodeStatus::Allowed => "Allowed. The device is signing in.".to_string(),
+        DeviceCodeStatus::SignedIn => "The new device signed in.".to_string(),
+        DeviceCodeStatus::TooManyGuesses => {
+            "Too many wrong codes ended it. Create a new code.".to_string()
+        }
+    }
+}
+
+async fn allow(client: &HttpClient, args: IdArgs) -> Result<()> {
+    let id = path_segment(&args.id)?;
+    let value = call(client, Method::POST, &format!("{CODES}/{id}/allow")).await?;
+    if args.json {
+        println!("{}", serde_json::to_string(&value)?);
+    } else {
+        println!("Allowed the new device.");
+    }
+    Ok(())
+}
+
+async fn close(client: &HttpClient, args: IdArgs) -> Result<()> {
+    let id = path_segment(&args.id)?;
+    let value = call(client, Method::DELETE, &format!("{CODES}/{id}")).await?;
+    if args.json {
+        println!("{}", serde_json::to_string(&value)?);
+    } else {
+        println!("Closed the code.");
+    }
+    Ok(())
+}
+
+/// The `message` field of a Daemon API error body.
+fn server_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = value.get("message")?.as_str()?.trim();
+    (!message.is_empty()).then(|| message.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_error_message_is_shown_without_the_json_envelope() {
+        let body = r#"{"error":"device_code_unreachable","message":"This dashboard's address only works on this computer."}"#;
+        assert_eq!(
+            server_message(body).as_deref(),
+            Some("This dashboard's address only works on this computer.")
+        );
+        assert_eq!(server_message("plain"), None);
+        assert_eq!(server_message(r#"{"message":"  "}"#), None);
+    }
+
+    #[test]
+    fn status_text_names_the_number_and_allow_command() {
+        let claimed = DeviceCodeStatus::Claimed {
+            number: 42,
+            user_agent: "aoe · iOS".to_string(),
+            ip: "100.64.0.2".to_string(),
+            expires_in_secs: 90,
+        };
+        let text = status_text("abc", &claimed);
+        assert!(text.contains("aoe · iOS (100.64.0.2)"));
+        assert!(text.contains("number 42"));
+        assert!(text.contains("aoe pair allow abc"));
+        assert_eq!(
+            status_text(
+                "abc",
+                &DeviceCodeStatus::Open {
+                    expires_in_secs: 120
+                }
+            ),
+            "Waiting for a device to scan the code (120s left)."
+        );
+        assert_eq!(
+            status_text("abc", &DeviceCodeStatus::SignedIn),
+            "The new device signed in."
+        );
+    }
+}

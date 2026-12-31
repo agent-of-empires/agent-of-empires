@@ -395,6 +395,7 @@ async fn run(
                 cli::service::run(cli.profile.as_deref().unwrap_or_default(), args.command).await,
             )
         }
+        Some(Commands::Pair(args)) => return exit_zero(cli::pair::run(args.command).await),
         Some(Commands::Uninstall(args)) => return exit_zero(cli::uninstall::run(args).await),
         Some(Commands::Update(args)) => return exit_zero(cli::update::run(args).await),
         Some(Commands::Migrate(args)) => return exit_zero(cli::migrate::run(&args).await),

@@ -15,6 +15,7 @@ use super::list::ListArgs;
 use super::log_level::LogLevelArgs;
 use super::logs::LogsArgs;
 use super::mcp::McpCommands;
+use super::pair::PairArgs;
 use super::plugin::PluginCommands;
 use super::profile::ProfileCommands;
 use super::project::ProjectCommands;
@@ -297,6 +298,9 @@ pub enum Commands {
     /// Install the Daemon as a login service (launchd or systemd)
     Service(ServiceArgs),
 
+    /// Make or answer a one-time code that adds a device
+    Pair(PairArgs),
+
     /// Uninstall Agent of Empires
     Uninstall(UninstallArgs),
 
@@ -389,6 +393,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         Commands::Hooks { .. } => "hooks",
         Commands::Serve(_) => "serve",
         Commands::Service(_) => "service",
+        Commands::Pair(_) => "pair",
         Commands::Url(_) => "url",
         Commands::Acp { .. } => "acp",
         Commands::AcpRunner(_) | Commands::PrimeRunner(_) => return None,

@@ -1,0 +1,96 @@
+import XCTest
+@testable import AoEMacCore
+
+final class PairingTests: XCTestCase {
+    private let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
+
+    func testPairCodeDecodesTheDaemonAnswer() throws {
+        let json = """
+        {"id":"abc","code":"BCDF-GHJK","address":"https://mac.example.ts.net",\
+        "link":"https://mac.example.ts.net/login#code=BCDF-GHJK","qr_svg":null,"expires_in_secs":120}
+        """
+        let code = try JSONDecoder().decode(PairCode.self, from: Data(json.utf8))
+        XCTAssertEqual(code.id, "abc")
+        XCTAssertEqual(code.code, "BCDF-GHJK")
+        XCTAssertEqual(code.address, "https://mac.example.ts.net")
+        XCTAssertEqual(code.link, "https://mac.example.ts.net/login#code=BCDF-GHJK")
+        XCTAssertNil(code.qrSvg)
+        XCTAssertEqual(code.expiresInSecs, 120)
+    }
+
+    func testDeviceCodeStateParsesEveryState() {
+        XCTAssertEqual(
+            DeviceCodeState(json: #"{"state":"open","expires_in_secs":90}"#),
+            .open(expiresInSecs: 90)
+        )
+        XCTAssertEqual(
+            DeviceCodeState(
+                json: #"{"state":"claimed","number":42,"user_agent":"aoe · iOS","ip":"100.64.0.2","expires_in_secs":60}"#
+            ),
+            .claimed(number: 42, device: "aoe · iOS", ip: "100.64.0.2", expiresInSecs: 60)
+        )
+        XCTAssertEqual(DeviceCodeState(json: #"{"state":"allowed"}"#), .allowed)
+        XCTAssertEqual(DeviceCodeState(json: #"{"state":"signed_in"}"#), .signedIn)
+        XCTAssertEqual(DeviceCodeState(json: #"{"state":"too_many_guesses"}"#), .tooManyGuesses)
+        XCTAssertEqual(DeviceCodeState(json: "not json"), .ended)
+    }
+
+    func testPairingClientDrivesPairCommands() throws {
+        let runner = FakeRunner()
+        var calls: [String] = []
+        runner.handler = { invocation in
+            calls.append(invocation.arguments.joined(separator: " "))
+            switch invocation.arguments.dropFirst().first {
+            case "create":
+                return CommandResult(
+                    stdout: #"{"id":"abc","code":"BCDF-GHJK","address":"https://mac.example.ts.net","link":"https://mac.example.ts.net/login#code=BCDF-GHJK","qr_svg":null,"expires_in_secs":120}"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            case "status":
+                return CommandResult(stdout: #"{"state":"open","expires_in_secs":80}"#, stderr: "", exitCode: 0)
+            default:
+                return CommandResult(stdout: #"{"ok":true}"#, stderr: "", exitCode: 0)
+            }
+        }
+        let client = PairingClient(binary: binary, runner: runner)
+        let code = try client.create()
+        XCTAssertEqual(code.id, "abc")
+        XCTAssertEqual(try client.status(id: "abc"), .open(expiresInSecs: 80))
+        try client.allow(id: "abc")
+        try client.close(id: "abc")
+        XCTAssertEqual(calls, [
+            "pair create --json",
+            "pair status abc --json",
+            "pair allow abc --json",
+            "pair close abc --json",
+        ])
+        XCTAssertEqual(runner.invocations.first?.executable, binary)
+    }
+
+    func testPairingClientReportsDaemonRefusalAndEndedCode() {
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            if invocation.arguments.contains("status") {
+                return CommandResult(
+                    stdout: "",
+                    stderr: "Error: This code is wrong, was already used, or has ended. Get a new one.\n",
+                    exitCode: 1
+                )
+            }
+            return CommandResult(
+                stdout: "",
+                stderr: "Error: This dashboard's address only works on this computer.\n",
+                exitCode: 1
+            )
+        }
+        let client = PairingClient(binary: binary, runner: runner)
+        XCTAssertEqual(try client.status(id: "abc"), .ended)
+        XCTAssertThrowsError(try client.create()) { error in
+            XCTAssertEqual(
+                error.localizedDescription,
+                "This dashboard's address only works on this computer."
+            )
+        }
+    }
+}

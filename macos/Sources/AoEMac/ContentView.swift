@@ -12,6 +12,8 @@ struct ContentView: View {
                 Divider()
                 daemonSection
                 Divider()
+                pairingSection
+                Divider()
                 loginSection
             }
             .padding(24)
@@ -121,6 +123,90 @@ struct ContentView: View {
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
+        }
+    }
+
+    private var pairingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add an iPhone")
+                .font(.title3.bold())
+            switch model.pairing {
+            case .idle:
+                Text("Show a one-time code and scan it with the iPhone app. No passphrase is typed on the phone.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Show pairing code") { model.startPairing() }
+                    .disabled(model.binaryMissing)
+            case .loading:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Making a code...")
+                        .foregroundStyle(.secondary)
+                }
+            case .showing(let code):
+                HStack(alignment: .top, spacing: 20) {
+                    qrImage(code.link)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(code.code)
+                            .font(.system(size: 28, weight: .bold, design: .monospaced))
+                            .textSelection(.enabled)
+                        Text("Scan this with the iPhone app. The code expires in \(code.expiresInSecs) seconds.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Text(code.link)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                            .foregroundStyle(.secondary)
+                        HStack {
+                            Button("New code") { model.startPairing() }
+                            Button("Cancel") { model.closePairing() }
+                        }
+                    }
+                }
+            case .claimed(let code, let number, let device, let ip):
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Allow this device?")
+                        .font(.headline)
+                    Text(String(number))
+                        .font(.system(size: 40, weight: .bold, design: .monospaced))
+                    Text("Check that the iPhone shows \(number). \(device) (\(ip))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Allow") { model.allowPairing() }
+                        Button("Deny") { model.denyPairing() }
+                    }
+                    Text("Code: \(code.code)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            case .allowed:
+                Text("Allowed. Waiting for the iPhone to finish signing in...")
+                    .font(.callout)
+            case .signedIn:
+                Text("The iPhone is signed in.")
+                    .foregroundStyle(.green)
+                Button("Show a new code") { model.startPairing() }
+            case .ended(let message), .failed(let message):
+                Text(message)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("New code") { model.startPairing() }
+                        .disabled(model.binaryMissing)
+                    Button("Close") { model.clearPairing() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func qrImage(_ link: String) -> some View {
+        if let image = QRCode.image(from: link) {
+            Image(nsImage: image)
+                .interpolation(.none)
+                .resizable()
+                .frame(width: 190, height: 190)
         }
     }
 

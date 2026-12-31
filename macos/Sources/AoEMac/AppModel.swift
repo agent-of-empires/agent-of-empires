@@ -13,6 +13,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var binaryPath: String?
     @Published private(set) var onboarding: OnboardingState?
     @Published private(set) var onboardingBusy = false
+    @Published private(set) var pairing: PairingPhase = .idle
 
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
@@ -21,6 +22,7 @@ final class AppModel: ObservableObject {
     private var didAutoStart = false
     private var refreshing = false
     private var onboardingRefreshing = false
+    private var pairingTask: Task<Void, Never>?
 
     init(
         controller: DaemonController? = nil,
@@ -230,6 +232,119 @@ final class AppModel: ObservableObject {
             self.onboardingBusy = false
             if let errorText { self.message = errorText }
             self.refreshOnboarding()
+        }
+    }
+
+    func startPairing() {
+        guard let controller else {
+            pairing = .failed("Could not find the aoe program. Reinstall Agent of Empires.")
+            return
+        }
+        closeActivePairCode()
+        pairingTask?.cancel()
+        pairing = .loading
+        let client = PairingClient(binary: controller.binary)
+        pairingTask = Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<PairCode, Error> in
+                do {
+                    return .success(try client.create())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            switch result {
+            case .failure(let error):
+                self.pairing = .failed(error.localizedDescription)
+            case .success(let code):
+                self.pairing = .showing(code)
+                await self.pollPairing(client: client, code: code)
+            }
+        }
+    }
+
+    private func pollPairing(client: PairingClient, code: PairCode) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if Task.isCancelled { return }
+            let result = await Task.detached(priority: .utility) { () -> Result<DeviceCodeState, Error> in
+                do {
+                    return .success(try client.status(id: code.id))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            if Task.isCancelled { return }
+            switch result {
+            case .failure(let error):
+                pairing = .failed(error.localizedDescription)
+                return
+            case .success(let state):
+                switch state {
+                case .open:
+                    break
+                case .claimed(let number, let device, let ip, _):
+                    pairing = .claimed(code, number: number, device: device, ip: ip)
+                case .allowed:
+                    pairing = .allowed(code)
+                case .signedIn:
+                    pairing = .signedIn
+                    return
+                case .tooManyGuesses:
+                    pairing = .ended("Too many wrong codes ended that code.")
+                    return
+                case .ended:
+                    pairing = .ended("That code ended. Get a new code.")
+                    return
+                }
+            }
+        }
+    }
+
+    func allowPairing() {
+        guard let controller, case .claimed(let code, _, _, _) = pairing else { return }
+        let client = PairingClient(binary: controller.binary)
+        Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Error? in
+                do {
+                    try client.allow(id: code.id)
+                    return nil
+                } catch {
+                    return error
+                }
+            }.value
+            guard let self else { return }
+            if let result {
+                self.pairing = .failed(result.localizedDescription)
+            } else if case .claimed = self.pairing {
+                self.pairing = .allowed(code)
+            }
+        }
+    }
+
+    func closePairing() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        closeActivePairCode()
+        pairing = .ended("That code was closed. Get a new code.")
+    }
+
+    func denyPairing() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        closeActivePairCode()
+        pairing = .ended("That device was refused. Get a new code.")
+    }
+
+    func clearPairing() {
+        pairing = .idle
+    }
+
+    private func closeActivePairCode() {
+        guard let controller, let id = pairing.codeID else { return }
+        let client = PairingClient(binary: controller.binary)
+        Task.detached(priority: .utility) {
+            try? client.close(id: id)
         }
     }
 }

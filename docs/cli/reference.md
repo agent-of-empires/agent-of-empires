@@ -159,6 +159,11 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe service install`↴](#aoe-service-install)
 * [`aoe service uninstall`↴](#aoe-service-uninstall)
 * [`aoe service status`↴](#aoe-service-status)
+* [`aoe pair`↴](#aoe-pair)
+* [`aoe pair create`↴](#aoe-pair-create)
+* [`aoe pair status`↴](#aoe-pair-status)
+* [`aoe pair allow`↴](#aoe-pair-allow)
+* [`aoe pair close`↴](#aoe-pair-close)
 * [`aoe uninstall`↴](#aoe-uninstall)
 * [`aoe update`↴](#aoe-update)
 * [`aoe migrate`↴](#aoe-migrate)
@@ -210,6 +215,7 @@ Use `aoe plugin commands` to list CLI commands from the selected Daemon.
 * `url` — Print the URL of a running `aoe serve` daemon
 * `acp` — Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `service` — Install the Daemon as a login service (launchd or systemd)
+* `pair` — Make or answer a one-time code that adds a device
 * `uninstall` — Uninstall Agent of Empires
 * `update` — Update aoe to the latest release
 * `migrate` — Run pending migrations or restore complete original lifecycle authority. Stop the daemon with `aoe serve --stop` first. By default, also move eligible sandbox stores and retry deferred ownership recovery
@@ -2577,6 +2583,81 @@ Show whether the Daemon login service is installed and running
 ###### **Options:**
 
 * `--json` — Print the status as JSON
+
+
+
+## `aoe pair`
+
+Make or answer a one-time code that adds a device
+
+**Usage:** `aoe pair <COMMAND>`
+
+###### **Subcommands:**
+
+* `create` — Make a one-time code that adds a device
+* `status` — Show whether a device claimed the code and whether it signed in
+* `allow` — Allow the device that claimed the code
+* `close` — End the code and refuse the device that claimed it
+
+
+
+## `aoe pair create`
+
+Make a one-time code that adds a device
+
+**Usage:** `aoe pair create [OPTIONS]`
+
+###### **Options:**
+
+* `--json` — Print the code as JSON
+
+
+
+## `aoe pair status`
+
+Show whether a device claimed the code and whether it signed in
+
+**Usage:** `aoe pair status [OPTIONS] <ID>`
+
+###### **Arguments:**
+
+* `<ID>` — The code id that `aoe pair create` printed
+
+###### **Options:**
+
+* `--json` — Print the status as JSON
+
+
+
+## `aoe pair allow`
+
+Allow the device that claimed the code
+
+**Usage:** `aoe pair allow [OPTIONS] <ID>`
+
+###### **Arguments:**
+
+* `<ID>` — The code id that `aoe pair create` printed
+
+###### **Options:**
+
+* `--json` — Print the result as JSON
+
+
+
+## `aoe pair close`
+
+End the code and refuse the device that claimed it
+
+**Usage:** `aoe pair close [OPTIONS] <ID>`
+
+###### **Arguments:**
+
+* `<ID>` — The code id that `aoe pair create` printed
+
+###### **Options:**
+
+* `--json` — Print the result as JSON
 
 
 

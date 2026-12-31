@@ -1,0 +1,174 @@
+import Foundation
+
+/// A one-time code the Daemon made to add a device.
+public struct PairCode: Equatable, Sendable, Decodable {
+    public let id: String
+    public let code: String
+    public let address: String
+    public let link: String
+    public let qrSvg: String?
+    public let expiresInSecs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, code, address, link
+        case qrSvg = "qr_svg"
+        case expiresInSecs = "expires_in_secs"
+    }
+
+    public init(
+        id: String,
+        code: String,
+        address: String,
+        link: String,
+        qrSvg: String? = nil,
+        expiresInSecs: Int
+    ) {
+        self.id = id
+        self.code = code
+        self.address = address
+        self.link = link
+        self.qrSvg = qrSvg
+        self.expiresInSecs = expiresInSecs
+    }
+}
+
+/// What the device that made a code sees of it.
+public enum DeviceCodeState: Equatable, Sendable {
+    case open(expiresInSecs: Int)
+    case claimed(number: Int, device: String, ip: String, expiresInSecs: Int)
+    case allowed
+    case signedIn
+    case tooManyGuesses
+    case ended
+
+    public init(json: String) {
+        guard
+            let data = json.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let state = object["state"] as? String
+        else {
+            self = .ended
+            return
+        }
+        switch state {
+        case "open":
+            self = .open(expiresInSecs: object["expires_in_secs"] as? Int ?? 0)
+        case "claimed":
+            self = .claimed(
+                number: object["number"] as? Int ?? 0,
+                device: object["user_agent"] as? String ?? "",
+                ip: object["ip"] as? String ?? "",
+                expiresInSecs: object["expires_in_secs"] as? Int ?? 0
+            )
+        case "allowed":
+            self = .allowed
+        case "signed_in":
+            self = .signedIn
+        case "too_many_guesses":
+            self = .tooManyGuesses
+        default:
+            self = .ended
+        }
+    }
+}
+
+public enum PairingError: Error, LocalizedError {
+    case commandFailed(detail: String)
+    case unexpectedAnswer
+
+    public var errorDescription: String? {
+        switch self {
+        case .commandFailed(let detail):
+            return detail.isEmpty ? "Could not make a pairing code." : detail
+        case .unexpectedAnswer:
+            return "The Daemon answered with something this app did not understand."
+        }
+    }
+}
+
+/// Talks to the Daemon's one-time code endpoints through `aoe pair`.
+public struct PairingClient: Sendable {
+    private let binary: URL
+    private let runner: CommandRunning
+    private let environment: [String: String]
+
+    public init(
+        binary: URL,
+        runner: CommandRunning = SystemCommandRunner(),
+        environment: [String: String] = ChildEnvironment.value(
+            current: ProcessInfo.processInfo.environment
+        )
+    ) {
+        self.binary = binary
+        self.runner = runner
+        self.environment = environment
+    }
+
+    public func create() throws -> PairCode {
+        let result = try call(["pair", "create", "--json"])
+        guard result.exitCode == 0 else {
+            throw PairingError.commandFailed(detail: Self.detail(result))
+        }
+        guard
+            let data = result.stdout.data(using: .utf8),
+            let code = try? JSONDecoder().decode(PairCode.self, from: data)
+        else {
+            throw PairingError.unexpectedAnswer
+        }
+        return code
+    }
+
+    public func status(id: String) throws -> DeviceCodeState {
+        let result = try call(["pair", "status", id, "--json"])
+        if result.exitCode != 0 {
+            let detail = Self.detail(result)
+            let lowered = detail.lowercased()
+            if lowered.contains("ended") || lowered.contains("wrong") || lowered.contains("already used") {
+                return .ended
+            }
+            throw PairingError.commandFailed(detail: detail)
+        }
+        return DeviceCodeState(json: result.stdout)
+    }
+
+    public func allow(id: String) throws {
+        let result = try call(["pair", "allow", id, "--json"])
+        guard result.exitCode == 0 else {
+            throw PairingError.commandFailed(detail: Self.detail(result))
+        }
+    }
+
+    public func close(id: String) throws {
+        let result = try call(["pair", "close", id, "--json"])
+        guard result.exitCode == 0 else {
+            throw PairingError.commandFailed(detail: Self.detail(result))
+        }
+    }
+
+    private func call(_ arguments: [String]) throws -> CommandResult {
+        do {
+            return try runner.run(
+                executable: binary,
+                arguments: arguments,
+                stdin: nil,
+                environment: environment
+            )
+        } catch {
+            throw PairingError.commandFailed(detail: error.localizedDescription)
+        }
+    }
+
+    private static func detail(_ result: CommandResult) -> String {
+        let text = [result.stderr, result.stdout]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        guard let line = text.split(separator: "\n").last.map(String.init) else {
+            return ""
+        }
+        let cleaned = line.trimmingCharacters(in: .whitespaces)
+        if cleaned.hasPrefix("Error: ") {
+            return String(cleaned.dropFirst("Error: ".count))
+        }
+        return cleaned
+    }
+}
