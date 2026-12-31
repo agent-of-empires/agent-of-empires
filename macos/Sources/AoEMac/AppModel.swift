@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import AoEMacCore
@@ -10,12 +11,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var loginItemState: LoginItemState = .notRegistered
     @Published private(set) var binaryPath: String?
+    @Published private(set) var onboarding: OnboardingState?
+    @Published private(set) var onboardingBusy = false
 
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
+    private let probe = OnboardingProbe()
     private var timer: Timer?
     private var didAutoStart = false
     private var refreshing = false
+    private var onboardingRefreshing = false
 
     init(
         controller: DaemonController? = nil,
@@ -56,6 +61,7 @@ final class AppModel: ObservableObject {
     func startMonitoring() {
         guard timer == nil else { return }
         refresh()
+        refreshOnboarding()
         // Start or attach once on launch. Later timer ticks only read status,
         // so an explicit Stop stays stopped.
         if !didAutoStart {
@@ -77,24 +83,23 @@ final class AppModel: ObservableObject {
     func refresh() {
         guard let controller, !busy, !refreshing else { return }
         refreshing = true
-        Task.detached(priority: .utility) { [weak self] in
-            let result: Result<(DaemonStatus, String?), Error>
-            do {
-                result = .success((try controller.status(), try? controller.version()))
-            } catch {
-                result = .failure(error)
-            }
-            await MainActor.run {
-                guard let self else { return }
-                self.refreshing = false
-                switch result {
-                case .success(let (status, version)):
-                    self.status = status
-                    self.version = version
-                case .failure(let error):
-                    self.status = .stopped
-                    self.message = error.localizedDescription
+        Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .utility) { () -> Result<(DaemonStatus, String?), Error> in
+                do {
+                    return .success((try controller.status(), try? controller.version()))
+                } catch {
+                    return .failure(error)
                 }
+            }.value
+            guard let self else { return }
+            self.refreshing = false
+            switch result {
+            case .success(let (status, version)):
+                self.status = status
+                self.version = version
+            case .failure(let error):
+                self.status = .stopped
+                self.message = error.localizedDescription
             }
         }
     }
@@ -140,24 +145,91 @@ final class AppModel: ObservableObject {
         guard let controller, !busy else { return }
         busy = true
         message = nil
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let result: Result<(DaemonStatus, String?), Error>
-            do {
-                result = .success(try action(controller))
-            } catch {
-                result = .failure(error)
-            }
-            await MainActor.run {
-                guard let self else { return }
-                self.busy = false
-                switch result {
-                case .success(let (status, version)):
-                    self.status = status
-                    if let version { self.version = version }
-                case .failure(let error):
-                    self.message = error.localizedDescription
+        Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<(DaemonStatus, String?), Error> in
+                do {
+                    return .success(try action(controller))
+                } catch {
+                    return .failure(error)
                 }
+            }.value
+            guard let self else { return }
+            self.busy = false
+            switch result {
+            case .success(let (status, version)):
+                self.status = status
+                if let version { self.version = version }
+                self.refreshOnboarding()
+            case .failure(let error):
+                self.message = error.localizedDescription
             }
+        }
+    }
+
+    func refreshOnboarding() {
+        guard !onboardingRefreshing else { return }
+        onboardingRefreshing = true
+        let probe = self.probe
+        Task { @MainActor [weak self] in
+            let state = await Task.detached(priority: .utility) {
+                probe.inspect()
+            }.value
+            guard let self else { return }
+            self.onboarding = state
+            self.onboardingRefreshing = false
+        }
+    }
+
+    func performOnboardingAction(_ action: OnboardingAction) {
+        switch action {
+        case .installTmuxWithHomebrew:
+            installTmux()
+        case .openURL(let string):
+            if let url = URL(string: string) {
+                NSWorkspace.shared.open(url)
+            }
+        case .openApplication(let name):
+            let url = URL(fileURLWithPath: "/Applications/\(name).app")
+            if FileManager.default.fileExists(atPath: url.path) {
+                NSWorkspace.shared.open(url)
+            } else {
+                message = "Could not find \(name) in Applications."
+            }
+        case .openAgentSignIn(_, let command):
+            TerminalLauncher.run(command: command)
+        }
+    }
+
+    private func installTmux() {
+        guard let brew = probe.brewPath() else {
+            message = "Homebrew was not found. Install tmux yourself, then refresh."
+            return
+        }
+        onboardingBusy = true
+        message = nil
+        let environment = ChildEnvironment.value(current: ProcessInfo.processInfo.environment)
+        Task { @MainActor [weak self] in
+            let errorText = await Task.detached(priority: .userInitiated) { () -> String? in
+                do {
+                    let result = try SystemCommandRunner().run(
+                        executable: brew,
+                        arguments: ["install", "tmux"],
+                        stdin: nil,
+                        environment: environment
+                    )
+                    if result.exitCode == 0 { return nil }
+                    let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return detail.isEmpty
+                        ? "Homebrew could not install tmux."
+                        : "Homebrew could not install tmux. \(detail)"
+                } catch {
+                    return "Homebrew could not install tmux. \(error.localizedDescription)"
+                }
+            }.value
+            guard let self else { return }
+            self.onboardingBusy = false
+            if let errorText { self.message = errorText }
+            self.refreshOnboarding()
         }
     }
 }

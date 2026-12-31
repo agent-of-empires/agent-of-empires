@@ -8,6 +8,8 @@ struct ContentView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
+                onboardingSection
+                Divider()
                 daemonSection
                 Divider()
                 loginSection
@@ -27,6 +29,50 @@ struct ContentView: View {
             Text("Your local Daemon runs the sessions your phone and browser reach.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private var onboardingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Before you pair a phone")
+                    .font(.title3.bold())
+                Spacer()
+                Button("Check again") { model.refreshOnboarding() }
+                    .disabled(model.onboardingBusy)
+                if model.onboardingBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            if let state = model.onboarding {
+                ForEach(state.items, id: \.id) { item in
+                    onboardingRow(item)
+                }
+            } else {
+                Text("Checking tmux, an agent CLI and Tailscale...")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func onboardingRow(_ item: OnboardingItem) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: item.status == .ready ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(item.status == .ready ? Color.green : Color.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.headline)
+                Text(item.detail)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let actionTitle = item.actionTitle, let action = item.action {
+                Button(actionTitle) { model.performOnboardingAction(action) }
+                    .disabled(model.onboardingBusy)
+            }
         }
     }
 

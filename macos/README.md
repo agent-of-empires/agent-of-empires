@@ -42,5 +42,10 @@ macos/scripts/package.sh
   `aoe serve --stop`, and restarts it. It attaches to a Daemon that the CLI or
   TUI already started instead of starting a second one.
 - Registers the app itself as a login item with `SMAppService.mainApp`.
+- Shows an onboarding checklist for tmux (detect, or install with Homebrew when
+  available), a signed-in agent CLI (Claude Code, Codex, OpenCode, OMP, Pi,
+  Gemini) and Tailscale (detect, check `tailscale status --json`, open the app
+  or download page). Sign-in steps open a Terminal window with the agent's
+  sign-in command.
 - Gives child processes a `PATH` that includes `/opt/homebrew/bin` and
   `/usr/local/bin`, because Finder-launched apps get a minimal `PATH`.
