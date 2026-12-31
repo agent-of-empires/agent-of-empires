@@ -2541,13 +2541,15 @@ mod tests {
         let _env = crate::session::test_support::EnvGuard::read_lock();
         let docker_available = real_docker_available();
         for base in [&DOCKER, &PODMAN] {
-            if base.binary == "docker" && !docker_available {
-                continue;
-            }
             let Some((query, _)) = base.cgroup_probe else {
                 continue;
             };
-            if !base.is_available() || !base.is_daemon_running() {
+            // Docker is probed once, so it cannot drop out after the required check.
+            let available = match base.binary {
+                "docker" => docker_available,
+                _ => base.is_available() && base.is_daemon_running(),
+            };
+            if !available {
                 continue;
             }
             let mut cmd = base.command();

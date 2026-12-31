@@ -7,9 +7,14 @@ use serial_test::parallel;
 use crate::harness::{agent_session_id_of, require_tmux, wait_until, TuiTestHarness};
 
 fn docker_test_image() -> Option<String> {
+    cached_test_image(Command::new("docker"))
+}
+
+/// `docker` must reach the same endpoint as the test that uses the image.
+fn cached_test_image(mut docker: Command) -> Option<String> {
     let image = std::env::var("AOE_SANDBOX_TEST_IMAGE")
         .unwrap_or_else(|_| "ghcr.io/agent-of-empires/aoe-sandbox:latest".into());
-    let available = Command::new("docker")
+    let available = docker
         .args(["image", "inspect", &image])
         .output()
         .is_ok_and(|output| output.status.success());
@@ -417,29 +422,26 @@ async fn native_purge_never_starts_the_managed_container() {
     use agent_of_empires::session::Instance;
     use std::{fs, path::PathBuf, process::Command, time::Duration};
     crate::harness::require_tmux!();
-    let Some(image) = docker_test_image() else {
-        return;
-    };
     const HOST: &str = "unix:///var/run/docker.sock";
-    fn docker(args: &[&str]) -> std::io::Result<Option<std::process::Output>> {
+    fn local_docker() -> Command {
         let mut command = Command::new("docker");
         command
-            .args(args)
             .env("DOCKER_HOST", HOST)
             .env_remove("DOCKER_CONTEXT")
             .env_remove("DOCKER_TLS")
             .env_remove("DOCKER_TLS_VERIFY");
-        // Sibling tests build images on the same daemon, which slows `create`.
-        agent_of_empires::process::run_with_timeout(&mut command, Duration::from_secs(120))
+        command
     }
-    assert!(
-        docker(&["image", "inspect", &image])
-            .unwrap()
-            .unwrap()
-            .status
-            .success(),
-        "the selected Docker endpoint cannot inspect the sandbox image"
-    );
+    fn docker(args: &[&str]) -> std::io::Result<Option<std::process::Output>> {
+        // Sibling tests build images on the same daemon, which slows `create`.
+        agent_of_empires::process::run_with_timeout(
+            local_docker().args(args),
+            Duration::from_secs(120),
+        )
+    }
+    let Some(image) = cached_test_image(local_docker()) else {
+        return;
+    };
     let mut h = TuiTestHarness::new_in_tmp("native_purge_entrypoint");
     h.install_path_command("codex");
     for (key, value) in [

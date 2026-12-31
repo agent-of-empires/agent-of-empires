@@ -75,6 +75,7 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
       latest: ${{ steps.floating.outputs.latest }}
       minor: ${{ steps.floating.outputs.minor }}
+      raw: ${{ steps.floating.outputs.raw }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -96,7 +97,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Rebuilding an older release, or a prerelease, must not move a tag users follow.
+      # Rebuilding an older version, or a prerelease, must not move a tag users follow.
       - name: Choose the floating tags
         id: floating
         env:
@@ -104,16 +105,19 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          latest=false minor=false
+          latest=false minor=false raw=true
+          # The semver rules publish a v-prefixed version without the v.
+          [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || raw=false
           if [[ "$TAG" =~ ^v?([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
             series="^${BASH_REMATCH[1]}\.${BASH_REMATCH[2]}\."
-            published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
-            versions="$(printf '%s\n' "$published" "$TAG" | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"
+            # Git tags, unlike releases, stay visible while a newer release is a draft.
+            tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" \
+              --jq '.[].ref | ltrimstr("refs/tags/")')"
+            versions="$(printf '%s\n' "$tags" "$TAG" | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"
             [ "$(tail -1 <<< "$versions")" != "${TAG#v}" ] || latest=true
             [ "$(grep "$series" <<< "$versions" | tail -1)" != "${TAG#v}" ] || minor=true
           fi
-          printf 'latest=%s\nminor=%s\n' "$latest" "$minor" >> "$GITHUB_OUTPUT"
+          printf 'latest=%s\nminor=%s\nraw=%s\n' "$latest" "$minor" "$raw" >> "$GITHUB_OUTPUT"
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6.2.0
@@ -124,7 +128,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ steps.floating.outputs.minor == 'true' }}
             type=raw,value=latest,enable=${{ steps.floating.outputs.latest == 'true' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ !startsWith(inputs.tag, 'v') }}
+            type=raw,value=${{ inputs.tag }},enable=${{ steps.floating.outputs.raw == 'true' }}
       - name: Build and load amd64 before publication
         uses: docker/build-push-action@v7.4.0
         with:
@@ -194,7 +198,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ needs.build-base.outputs.minor == 'true' }}
             type=raw,value=latest,enable=${{ needs.build-base.outputs.latest == 'true' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ !startsWith(inputs.tag, 'v') }}
+            type=raw,value=${{ inputs.tag }},enable=${{ needs.build-base.outputs.raw == 'true' }}
       - name: Build and load amd64 before publication
         uses: docker/build-push-action@v7.4.0
         with:

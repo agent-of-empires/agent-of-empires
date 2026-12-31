@@ -24,6 +24,7 @@ def request(method, params):
             return reply["result"]
 
 
+CONVERSATION = "sandbox-probe-conversation"
 cwd = None
 loaded = False
 for line in sys.stdin:
@@ -42,7 +43,10 @@ for line in sys.stdin:
     elif method in ("session/new", "session/load"):
         cwd = pathlib.Path(params["cwd"])
         loaded = method == "session/load"
-        result = {"sessionId": "sandbox-probe-conversation"} if not loaded else {}
+        if loaded and params["sessionId"] != CONVERSATION:
+            send({"id": message["id"], "error": {"code": -32602, "message": "unknown session"}})
+            continue
+        result = {} if loaded else {"sessionId": CONVERSATION}
     elif method == "session/prompt":
         session = {"sessionId": params["sessionId"]}
         content = params["prompt"][0]["text"]
