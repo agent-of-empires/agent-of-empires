@@ -281,7 +281,7 @@ pub async fn acp_prompt(
             | SendTurnError::UnavailableAfterPublish(unavailability) => {
                 prompt_connection_unavailable(unavailability, from_queue)
             }
-            // Unreachable for a User caller.
+            // A promoted row can still carry its original plugin authority.
             SendTurnError::NotOwner => {
                 (StatusCode::FORBIDDEN, "session not owned by caller").into_response()
             }
@@ -407,7 +407,7 @@ async fn submit_prompt_locked(
     }
     let queued_row = match &req.queued_prompt_id {
         Some(queued_id) => match state.session_service.prompt_admission(id, queued_id).await {
-            Some(PromptAdmission::Queued(row)) => Some(row),
+            Some(PromptAdmission::Queued(row)) => Some(*row),
             Some(recorded) if req.prompt_id.is_some() => {
                 return Ok(PromptSubmitted::Replayed(recorded));
             }
@@ -438,12 +438,12 @@ async fn submit_prompt_locked(
             return Err(PromptSubmitError::QueuedPromptChanged);
         }
     }
-    let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
-    let origin_session = match &queued_row {
-        Some(row) => row.origin_session.clone(),
-        None => caller.origin_session().map(str::to_string),
-    };
-    let origin = queued_row.as_ref().map_or(req.origin, |r| r.origin);
+    let queued_owner = queued_row
+        .as_ref()
+        .map(|row| (row.owner.clone(), row.origin));
+    let (caller, origin) = queued_owner
+        .as_ref()
+        .map_or((caller, req.origin), |(owner, origin)| (owner, *origin));
     let allow_explicit_stop = matches!(caller, SessionCaller::User)
         && queued_row.is_none()
         && matches!(
@@ -575,9 +575,7 @@ async fn submit_prompt_locked(
                     text: req.text.to_string(),
                     blobs: &attachments,
                     origin_device: None,
-                    origin_plugin: origin_plugin.clone(),
-                    origin_session: origin_session.clone(),
-                    origin,
+                    sender: QueueSender::for_caller(caller, origin),
                     admission: QueueAdmission::Dispatch,
                 },
             )
@@ -646,16 +644,6 @@ async fn submit_prompt_locked(
         }
         None => attachments,
     };
-    let row_caller;
-    let caller = match &origin_plugin {
-        Some(plugin_id) => {
-            row_caller = SessionCaller::PluginMessage {
-                plugin_id: plugin_id.clone(),
-            };
-            &row_caller
-        }
-        None => caller,
-    };
     // A foreground start also treats a stop landing after admission as newer than the
     // stop it saw, even when none was in force at the send.
     let stop_baseline = if foreground_start {
@@ -691,7 +679,6 @@ async fn submit_prompt_locked(
                 synthesized: false,
                 origin,
                 no_revive: req.no_revive,
-                origin_session: origin_session.clone(),
             },
             observed_stop.clone(),
             Some(Arc::clone(&submission)),
@@ -715,11 +702,7 @@ async fn submit_prompt_locked(
                 &req,
                 queued_row,
                 &attachments,
-                QueueSender {
-                    plugin: origin_plugin,
-                    session: origin_session,
-                    origin,
-                },
+                QueueSender::for_caller(caller, origin),
                 false,
             )
             .await?;
@@ -736,11 +719,7 @@ async fn submit_prompt_locked(
                 &req,
                 queued_row,
                 &attachments,
-                QueueSender {
-                    plugin: origin_plugin,
-                    session: origin_session,
-                    origin,
-                },
+                QueueSender::for_caller(caller, origin),
                 false,
             )
             .await?;
@@ -754,11 +733,7 @@ async fn submit_prompt_locked(
                 &req,
                 queued_row,
                 &attachments,
-                QueueSender {
-                    plugin: origin_plugin,
-                    session: origin_session,
-                    origin,
-                },
+                QueueSender::for_caller(caller, origin),
                 true,
             )
             .await?;
@@ -794,8 +769,7 @@ async fn submit_prompt_locked(
         text_len = req.text.len(),
         attachments = attachments.len(),
         send_now = queued_row.is_some(),
-        ?origin_plugin,
-        ?origin_session,
+        owner = ?caller,
         ?origin,
         "prompt sent"
     );
@@ -853,9 +827,7 @@ async fn keep_held_prompt(
             text: req.text.to_string(),
             blobs: attachments,
             origin_device: None,
-            origin_plugin: sender.plugin,
-            origin_session: sender.session,
-            origin: sender.origin,
+            sender,
             admission: if supersede_pending_turn {
                 QueueAdmission::Dispatch
             } else {

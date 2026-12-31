@@ -2329,6 +2329,41 @@ impl PromptOrigin {
     }
 }
 
+/// Who a turn belongs to, which decides the checks it is delivered under. The daemon records
+/// it where the turn enters and stores it with the turn; it is never read from a request (#2897).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionCaller {
+    /// A human-facing surface (HTTP dashboard, TUI).
+    #[default]
+    User,
+    /// The plugin that created the session, on a turn it wrote.
+    Plugin { plugin_id: String },
+    /// A plugin delivering through `sessions.message.send`: any session, but the turn is
+    /// marked as plugin-originated instead of passing for the user's.
+    PluginMessage { plugin_id: String },
+    /// Another session sending over MCP: any session, with the sender recorded on the turn.
+    Session { session_id: String },
+}
+
+impl SessionCaller {
+    /// The plugin that sent this as a message.
+    pub fn message_origin(&self) -> Option<&str> {
+        match self {
+            Self::PluginMessage { plugin_id } => Some(plugin_id),
+            Self::User | Self::Plugin { .. } | Self::Session { .. } => None,
+        }
+    }
+
+    /// The session that sent this.
+    pub fn origin_session(&self) -> Option<&str> {
+        match self {
+            Self::Session { session_id } => Some(session_id),
+            Self::User | Self::Plugin { .. } | Self::PluginMessage { .. } => None,
+        }
+    }
+}
+
 /// Metadata only: the blob is fetched lazily from `GET /acp/attachments/{id}` so the event
 /// log stays small.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2362,12 +2397,8 @@ pub struct QueuedPromptEntry {
     /// rows migrated from a pre-server-queue client localStorage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_device: Option<String>,
-    /// Plugin that queued this through `sessions.message.send`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_plugin: Option<String>,
-    /// Session that queued this over MCP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_session: Option<String>,
+    #[serde(default)]
+    pub owner: SessionCaller,
     /// Where it was queued from, assigned by the daemon.
     #[serde(default, skip_serializing_if = "PromptOrigin::is_unknown")]
     pub origin: PromptOrigin,

@@ -1201,6 +1201,8 @@ mod tests {
             let turn = PendingInitialTurn::acp_restart_continuation(
                 "interrupted".to_owned(),
                 Vec::new(),
+                crate::daemon::PromptOrigin::Aoe,
+                Default::default(),
                 None,
             );
             let key = turn.id.clone();

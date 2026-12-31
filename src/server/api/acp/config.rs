@@ -90,7 +90,11 @@ impl PersistedSelector {
     fn apply(self, inst: &mut crate::session::Instance, value: String) {
         match self {
             Self::Model => inst.agent_model = Some(value),
-            Self::Mode => inst.acp_mode_id = Some(value),
+            Self::Mode => {
+                inst.acp_mode_id = Some(value);
+                // The user's pick now, even of the same mode.
+                inst.plugin_admitted_mode = None;
+            }
             Self::ThoughtLevel => inst.acp_effort = Some(value),
         }
     }
@@ -635,13 +639,19 @@ mod tests {
                 {"id":"fast","name":"Fast","category":"model_config","type":"select",
                     "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]},
                 {"id":"other","name":"Other","category":"misc","type":"select",
-                    "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]}
+                    "currentValue":"off","options":[{"value":"off","name":"Off"},{"value":"on","name":"On"}]},
+                {"id":"mode","name":"Mode","category":"mode","type":"select",
+                    "currentValue":"plan","options":[{"value":"plan","name":"Plan"}]}
             ]);
             let session = crate::server::test_support::managed_control_session(
                 scope, "sticky-model-config", "claude", Some(options),
             ).await;
             let id = session.id().to_owned();
             let state = session.state.clone();
+            persist_with(&state, &id, |row| {
+                row.acp_mode_id = Some("plan".into());
+                row.plugin_admitted_mode = Some("plan".into());
+            }).await.unwrap();
             for config_id in ["other", "fast"] {
                 let resp = acp_set_config_option(
                     State(state.clone()),
@@ -653,6 +663,25 @@ mod tests {
                     })),
                 ).await.into_response();
                 assert_eq!(resp.status(), StatusCode::ACCEPTED, "{config_id}");
+            }
+            assert_eq!(find_instance(&state, &id).await.unwrap().plugin_admitted_mode.as_deref(), Some("plan"));
+            let response = acp_set_config_option(
+                State(state.clone()),
+                Path(id.clone()),
+                Ok(Json(SetConfigOptionRequest {
+                    config_id: "mode".into(),
+                    value: "plan".into(),
+                    request_nonce: None,
+                })),
+            ).await.into_response();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            for row in [
+                find_instance(&state, &id).await.unwrap(),
+                crate::server::test_support::load_instances_from_disk_for_test("test")
+                    .into_iter().find(|row| row.id == id).unwrap(),
+            ] {
+                assert_eq!(row.acp_mode_id.as_deref(), Some("plan"));
+                assert_eq!(row.plugin_admitted_mode, None);
             }
             let stored = state.instances.read().await.iter()
                 .find(|row| row.id == id).unwrap().acp_model_config.clone();

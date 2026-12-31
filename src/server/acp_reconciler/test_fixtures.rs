@@ -49,8 +49,7 @@ pub(super) fn queued_prompt() -> crate::daemon::QueuedPromptEntry {
         attachments: Vec::new(),
         created_at: crate::time::Timestamp::now().to_rfc3339(),
         origin_device: None,
-        origin_plugin: None,
-        origin_session: None,
+        owner: Default::default(),
         origin: crate::daemon::PromptOrigin::Unknown,
     }
 }

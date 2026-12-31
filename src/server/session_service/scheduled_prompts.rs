@@ -310,7 +310,6 @@ impl SessionService {
                     prompt_ids: Vec::new(),
                     synthesized: false,
                     origin: crate::daemon::PromptOrigin::Dashboard,
-                    origin_session: None,
                     no_revive: true,
                 },
                 SendTurnContext {

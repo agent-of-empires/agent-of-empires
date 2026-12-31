@@ -205,7 +205,7 @@ pub(crate) enum ContinuationOutcome {
 pub(crate) struct PreparedContinuation {
     session_id: String,
     created_at: crate::time::Timestamp,
-    pub(crate) prompt: Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>,
+    pub(crate) prompt: Option<crate::acp::event_store::InterruptedPrompt>,
     limit_at_ms: Option<i64>,
 }
 
@@ -264,7 +264,7 @@ pub(crate) async fn resolve_continuation(
         )
         .await?
         {
-            Known(true) => Some((AGENT_TURN_CONTINUATION.to_owned(), Vec::new())),
+            Known(true) => Some(agent_turn_continuation(state, id).await?),
             Known(false) => None,
             Indeterminate => return Err(SupervisorError::ControlStateUnavailable),
         },
@@ -303,6 +303,25 @@ pub(crate) async fn resolve_continuation(
     })
 }
 
+async fn agent_turn_continuation(
+    state: &AppState,
+    id: &str,
+) -> Result<crate::acp::event_store::InterruptedPrompt, SupervisorError> {
+    let owner = query_control(
+        &state.acp_event_store,
+        id,
+        "interrupted turn owner",
+        |store, id| store.latest_turn_owner(id),
+    )
+    .await?;
+    Ok(crate::acp::event_store::InterruptedPrompt {
+        text: AGENT_TURN_CONTINUATION.to_owned(),
+        attachments: Vec::new(),
+        origin: crate::daemon::PromptOrigin::Aoe,
+        owner,
+    })
+}
+
 /// The caller holds launch and submission exclusion until replacement.
 pub(crate) async fn prepare_restart_continuation(
     state: &AppState,
@@ -329,10 +348,10 @@ pub(crate) async fn prepare_restart_continuation(
     let Known((prompt, agent_turn)) = interruption else {
         return Err(SupervisorError::ControlStateUnavailable.into());
     };
-    let Some((mut text, mut attachments)) =
-        prompt.or_else(|| agent_turn.then(|| (AGENT_TURN_CONTINUATION.to_owned(), Vec::new())))
-    else {
-        return Ok(());
+    let mut prompt = match prompt {
+        Some(prompt) => prompt,
+        None if agent_turn => agent_turn_continuation(state, id).await?,
+        None => return Ok(()),
     };
 
     let id = id.to_owned();
@@ -354,8 +373,8 @@ pub(crate) async fn prepare_restart_continuation(
             if queue_supersedes(newest_queued_at_ms(&row.queued_prompts), limit_at_ms) {
                 if row.pending_initial_turn.as_ref().is_some_and(|pending| {
                     pending.synthesized
-                        && pending.text == text
-                        && pending.attachments == attachments
+                        && pending.text == prompt.text
+                        && pending.attachments == prompt.attachments
                 }) {
                     row.pending_initial_turn = None;
                 }
@@ -365,8 +384,13 @@ pub(crate) async fn prepare_restart_continuation(
                 .is_none_or(|pending| pending.synthesized && pending.error.is_some())
             {
                 let turn = PendingInitialTurn::acp_restart_continuation(
-                    std::mem::take(&mut text),
-                    std::mem::take(&mut attachments),
+                    std::mem::take(&mut prompt.text),
+                    std::mem::take(&mut prompt.attachments),
+                    prompt.origin,
+                    prompt
+                        .owner
+                        .take()
+                        .unwrap_or_else(|| row.default_turn_owner()),
                     limit_at_ms,
                 );
                 turn_key = Some(turn.id.clone());
@@ -434,12 +458,18 @@ pub(crate) async fn install_prepared_continuation(
             state.session_service.clear_pending_initial_turn(id).await;
         }
         ContinuationOutcome::Installed => {
-            let (text, attachments) = prepared
+            let prompt = prepared
                 .prompt
                 .ok_or(SupervisorError::ControlStateUnavailable)?;
             state
                 .session_service
-                .set_pending_initial_turn(id, text, attachments, crate::daemon::PromptOrigin::Aoe)
+                .set_pending_initial_turn(
+                    id,
+                    prompt.text,
+                    prompt.attachments,
+                    prompt.origin,
+                    prompt.owner,
+                )
                 .await;
         }
         ContinuationOutcome::Stands => {}
@@ -1469,6 +1499,7 @@ mod tests {
                                 "unattested synthesized retry".into(),
                                 Vec::new(),
                                 crate::daemon::PromptOrigin::Aoe,
+                                None,
                             )
                             .await;
                     }
@@ -1805,6 +1836,7 @@ mod tests {
                                 "run the nightly task".into(),
                                 Vec::new(),
                                 crate::daemon::PromptOrigin::Unknown,
+                                None,
                             )
                             .await;
                     }
@@ -1865,7 +1897,7 @@ mod tests {
                 enable_auto_resume(true);
                 live.park("original interrupted work").await;
                 live.make_quota_due();
-                live.state.session_service.set_pending_initial_turn(&id, "original interrupted work".into(), Vec::new(), crate::daemon::PromptOrigin::Unknown).await;
+                live.state.session_service.set_pending_initial_turn(&id, "original interrupted work".into(), Vec::new(), crate::daemon::PromptOrigin::Unknown, None).await;
                 let park = known_park(&live.state, &id);
                 let before = live.state.instances.read().await.iter().find(|row| row.id == id).unwrap().clone();
                 let requests = live.native.requests();
@@ -1949,6 +1981,7 @@ mod tests {
                                 "existing pending work".into(),
                                 Vec::new(),
                                 crate::daemon::PromptOrigin::Unknown,
+                                None,
                             )
                             .await;
                     }
@@ -2352,6 +2385,7 @@ mod tests {
                         "original work".into(),
                         Vec::new(),
                         crate::daemon::PromptOrigin::Unknown,
+                        None,
                     )
                     .await;
                 let before = live.state.acp_event_store.highest_seq(&id).unwrap();
@@ -2413,6 +2447,7 @@ mod tests {
                             "existing pending work".into(),
                             Vec::new(),
                             crate::daemon::PromptOrigin::Unknown,
+                            None,
                         )
                         .await;
                     if !automatic {
@@ -2618,13 +2653,13 @@ mod tests {
                 .unwrap(),
             Known(true)
         );
-        let (text, attachments) = resolve_continuation(&state, id)
+        let prompt = resolve_continuation(&state, id)
             .await
             .unwrap()
             .prompt
             .expect("known agent continuation");
-        assert_eq!(text, AGENT_TURN_CONTINUATION);
-        assert!(attachments.is_empty());
+        assert_eq!(prompt.text, AGENT_TURN_CONTINUATION);
+        assert!(prompt.attachments.is_empty());
         state
             .acp_event_store
             .test_conn()
@@ -3308,6 +3343,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             }];
             if model {
@@ -3456,10 +3492,12 @@ mod tests {
                     Err(SupervisorError::ControlStateUnavailable)
                 ));
             } else {
-                assert_eq!(
-                    prepared.unwrap().prompt,
-                    Some(("run the nightly task".into(), Vec::new()))
-                );
+                let prompt = prepared
+                    .unwrap()
+                    .prompt
+                    .expect("interrupted prompt retained");
+                assert_eq!(prompt.text, "run the nightly task");
+                assert!(prompt.attachments.is_empty());
             }
             assert_eq!(auto_resumed_breadcrumbs(&state, id), 0);
             assert_eq!(pending_turn(&state, id).await, None);

@@ -2391,6 +2391,7 @@ mod tests {
                     prompt_id: None,
                     origin_plugin: None,
                     origin_session: None,
+                    owner: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                     attachments: Vec::new(),
                     synthesized: false,
@@ -3688,6 +3689,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         );

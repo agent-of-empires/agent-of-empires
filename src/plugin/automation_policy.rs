@@ -8,6 +8,7 @@ use rusqlite::Connection;
 
 use aoe_plugin_api::acp::ApprovalClass;
 
+use crate::acp::agent_profiles::LaunchApproval;
 use crate::acp::option_catalog::AgentOptionEntry;
 use crate::acp::state::ConfigOptionCategory;
 use crate::events;
@@ -96,6 +97,96 @@ pub fn plugin_turn_mode(
     ))
 }
 
+/// The approval classes of the declaration a launch of `agent` for `tool` runs, which its
+/// worker keeps for life: a later plugin update changes neither the adapter nor this.
+pub fn launch_approval(
+    agent: &str,
+    tool: &str,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    default_agent: &str,
+) -> LaunchApproval {
+    // Classified as admission picked for `tool`; an agent switch picks `agent` by its own name.
+    let (own, picked) = picked_agent(registry, session, tool, default_agent);
+    let (key, own) = if picked == agent {
+        (tool, own)
+    } else {
+        (agent, Some(agent.to_string()))
+    };
+    let row = registry.launched_row(agent, session);
+    approval_with(
+        picked_by_name(key, own.as_deref(), registry, session),
+        row.map_or(&[][..], |row| row.modes.as_slice()),
+        row.and_then(|row| row.initial_mode.clone()),
+        |mode| classify_picked(key, own.clone(), agent, mode, None, registry, session),
+    )
+}
+
+/// Whether `agent_key` picked `own` by its own name: neither the default agent nor one it
+/// inherits through `agent_detect_as`.
+fn picked_by_name(
+    agent_key: &str,
+    own: Option<&str>,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+) -> bool {
+    own.is_some()
+        && !registry
+            .inherited_base(agent_key, &session.agent_detect_as)
+            .is_some_and(|base| base != agent_key && own == Some(base.as_str()))
+}
+
+/// The classes of a bundled fallback, without the takeover plugin's mode declarations.
+/// An operator's command has no reviewed taxonomy even when it replaces a bundled agent,
+/// nor does a tool that did not pick the agent by name.
+pub(crate) fn bundled_launch_approval(
+    profile: &'static crate::acp::agent_profiles::AgentProfile,
+    own_command: bool,
+    picked_by_name: bool,
+) -> LaunchApproval {
+    let resolved = crate::acp::agent_profiles::SessionProfile {
+        profile,
+        execution: profile.execution.clone(),
+        provenance: crate::acp::resolved_agent::Provenance::Builtin,
+    };
+    approval_with(picked_by_name, &[], None, |mode| {
+        classify_mode_with(
+            &[],
+            None,
+            &resolved,
+            picked_by_name && !own_command && resolved.reviewed(),
+            mode,
+            None,
+        )
+    })
+}
+
+fn approval_with(
+    picked_by_name: bool,
+    declared: &[aoe_plugin_api::agent_integration::AcpMode],
+    initial_mode: Option<String>,
+    classify: impl Fn(Option<&str>) -> ModeDecision,
+) -> LaunchApproval {
+    let prompts = |mode| {
+        matches!(
+            classify(mode),
+            ModeDecision::Class(ApprovalClass::Interactive | ApprovalClass::Guarded)
+        )
+    };
+    LaunchApproval {
+        initial_mode,
+        initial_prompts: prompts(None),
+        prompting_modes: declared
+            .iter()
+            .map(|mode| mode.id.as_str())
+            .chain(TRUSTED_MODE_TABLE.iter().map(|(id, _)| *id))
+            .filter(|id| prompts(Some(id)))
+            .map(str::to_owned)
+            .collect(),
+        picked_by_name,
+    }
+}
+
 /// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
 /// that adapter is a plugin's; a built-in or the user's own command declares none. The static
@@ -109,17 +200,28 @@ pub fn classify_mode(
     default_agent: &str,
 ) -> ModeDecision {
     let (own, picked) = picked_agent(registry, session, agent_key, default_agent);
-    let picked = picked.as_str();
+    classify_picked(agent_key, own, &picked, mode_id, catalog, registry, session)
+}
+
+/// [`classify_mode`] given the adapter `picked` for `agent_key`; `own` is `None` when nothing
+/// serves the key and `picked` is the default.
+fn classify_picked(
+    agent_key: &str,
+    own: Option<String>,
+    picked: &str,
+    mode_id: Option<&str>,
+    catalog: Option<&AgentOptionEntry>,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+) -> ModeDecision {
     let row = registry.launched_row(picked, session);
     let declared = row.map_or(&[][..], |agent| agent.modes.as_slice());
     let initial_mode = row.and_then(|agent| agent.initial_mode.as_deref());
     let resolved = crate::acp::agent_profiles::resolve_session(registry, session, picked);
     // A request key that nothing serves, or that inherits another agent through
     // `agent_detect_as`, stays unreviewed even when the agent it runs is reviewed.
-    let inherited = registry
-        .inherited_base(agent_key, &session.agent_detect_as)
-        .is_some_and(|base| base != agent_key && own.as_deref() == Some(base.as_str()));
-    let reviewed = own.is_some() && !inherited && resolved.reviewed();
+    let reviewed =
+        picked_by_name(agent_key, own.as_deref(), registry, session) && resolved.reviewed();
     classify_mode_with(
         declared,
         initial_mode,
@@ -703,6 +805,32 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{logs}");
         for expected in ["aoe.overlap", "agent=claude", "execution settings"] {
             assert!(warnings[0].contains(expected), "{expected}: {logs}");
+        }
+    }
+
+    #[test]
+    fn a_launch_keeps_the_modes_that_ask_for_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let acp = registry_of(vec![acp_plugin(
+            "acme.zeta",
+            "zeta",
+            "zeta-acp",
+            "[agent_integrations.acp.profile]\ninitial_mode = \"auto\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"review\"\napproval_class = \"guarded\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"auto\"\napproval_class = \"unattended\"\n",
+            dir.path(),
+        )]);
+        let approval = launch_approval("zeta", "zeta", &acp, &Default::default(), "claude");
+        for (stored, admitted) in [
+            (Some("review"), Some(Some("review"))),
+            (Some("auto"), None),
+            (Some("yolo"), None),
+            (Some("never-declared"), None),
+            (None, None),
+        ] {
+            let got = approval.admit(stored);
+            let got = got.as_ref().map(|mode| mode.as_deref());
+            assert_eq!(got, admitted, "{stored:?}");
         }
     }
 

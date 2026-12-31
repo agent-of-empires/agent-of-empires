@@ -256,6 +256,22 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Replace a fixture's client under a fresh respawn epoch, as a respawn does.
     pub async fn test_respawn_worker(&self, session_id: &str) -> u64 {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
+        self.test_respawn_with_client(session_id, client).await
+    }
+
+    pub async fn test_respawn_worker_cmd_recording(
+        &self,
+        row: &crate::session::Instance,
+    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+        let (client, _tx, cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{}", row.id)));
+        client.test_observe_native_ready();
+        // begin_respawn retains the original Native admission and gives it a fresh lease.
+        self.test_respawn_with_client(&row.id, client).await;
+        cmds
+    }
+
+    async fn test_respawn_with_client(&self, session_id: &str, client: AcpClient) -> u64 {
         let mut workers = self.workers.lock().await;
         let handle = workers.get_mut(session_id).expect("test worker");
         let (respawn, _) = lock_recover(&self.lifecycle)
@@ -411,6 +427,17 @@ impl<S: BroadcastSink> Supervisor<S> {
             None,
         )
         .await;
+    }
+
+    pub async fn test_insert_unassigned_worker_cmd_recording(
+        &self,
+        row: &crate::session::Instance,
+    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+        let (client, _tx, cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{}", row.id)));
+        self.test_install_native_fixture(row, client.unassigned_for_test())
+            .await;
+        cmds
     }
 
     /// Owes `session_id` a `Stopped` with `reason`, as a failed teardown write leaves it.

@@ -737,6 +737,7 @@ fn user_prompt(text: &str) -> crate::acp::Event {
         synthesized: false,
         origin_plugin: None,
         origin_session: None,
+        owner: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     }
 }
@@ -1057,7 +1058,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     let turn = row.pending_initial_turn.unwrap();
     assert_eq!(turn.text, "review the diff");
     assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp);
-    assert_eq!(turn.origin_session, None);
+    assert_eq!(turn.owner, crate::daemon::SessionCaller::User);
 
     // A caller that names no parent becomes it where the new session is in its profile; a group only places it.
     // (caller, extra arguments, parent, group)
@@ -1093,7 +1094,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         assert_eq!(row.group_path, group, "{caller} {extra}");
         let turn = row.pending_initial_turn.as_ref().unwrap();
         assert_eq!(
-            turn.origin_session.as_deref(),
+            turn.owner.origin_session(),
             Some(caller),
             "{caller} {extra}"
         );

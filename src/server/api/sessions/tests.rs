@@ -2714,8 +2714,7 @@ mod restored_shell_recovery {
             attachments: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
             origin_device: None,
-            origin_plugin: None,
-            origin_session: None,
+            owner: Default::default(),
             origin: crate::daemon::PromptOrigin::Unknown,
         });
         row
@@ -15587,7 +15586,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
                 if case == "pending-only" {
                     state
                         .session_service
-                        .set_pending_initial_turn(&id, "earlier continuation".into(), Vec::new(), crate::daemon::PromptOrigin::Unknown)
+                        .set_pending_initial_turn(&id, "earlier continuation".into(), Vec::new(), crate::daemon::PromptOrigin::Unknown, None)
                         .await;
                 }
                 let row = state
@@ -17186,6 +17185,7 @@ async fn check_failover_over_a_leftover_runner_continues_the_interrupted_prompt(
                     synthesized: false,
                     origin_plugin: None,
                     origin_session: None,
+                    owner: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
                 Event::ThinkingStarted,

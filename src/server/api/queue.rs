@@ -20,7 +20,7 @@ use super::acp::validate_attachments;
 use super::read_only_block;
 use crate::acp::dispatch::PromptReceipt;
 use crate::acp::protocol::PromptAttachmentUpload;
-use crate::daemon::ApiErrorCode;
+use crate::daemon::{ApiErrorCode, SessionCaller};
 use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::session_service::{
     EditQueuedOutcome, PromptAdmission, QueueAdmission, QueuePersistFailed, QueueRoom, QueueSender,
@@ -151,9 +151,10 @@ pub async fn queue_enqueue(
                 text: req.text,
                 blobs: &blobs,
                 origin_device: req.origin_device,
-                origin_plugin: None,
-                origin_session: None,
-                origin: super::prompt_origin(&headers),
+                sender: QueueSender {
+                    owner: SessionCaller::User,
+                    origin: super::prompt_origin(&headers),
+                },
                 admission: QueueAdmission::Explicit,
             },
         )
@@ -192,9 +193,7 @@ pub(super) struct QueuedPrompt<'a> {
     pub text: String,
     pub blobs: &'a [crate::acp::event_store::AttachmentBlob],
     pub origin_device: Option<String>,
-    pub origin_plugin: Option<String>,
-    pub origin_session: Option<String>,
-    pub origin: crate::daemon::PromptOrigin,
+    pub sender: QueueSender,
     pub admission: QueueAdmission,
 }
 
@@ -214,9 +213,7 @@ pub(super) async fn buffer_and_enqueue(
         text,
         blobs,
         origin_device,
-        origin_plugin,
-        origin_session,
-        origin,
+        sender,
         admission,
     } = prompt;
     // Before any blob is buffered. The caller holds the session's prompt-submission guard, so
@@ -278,11 +275,7 @@ pub(super) async fn buffer_and_enqueue(
             text,
             blobs.iter().map(|blob| blob.to_ref()).collect(),
             origin_device,
-            QueueSender {
-                plugin: origin_plugin,
-                session: origin_session,
-                origin,
-            },
+            sender,
             admission,
         )
         .await;

@@ -17,6 +17,7 @@ pub(super) struct PreAssignment {
     /// Tokens a force stop dropped; this client's loop skips them.
     discarded: Mutex<Vec<u64>>,
     next_token: AtomicU64,
+    changed: tokio::sync::Notify,
 }
 
 impl PreAssignment {
@@ -30,6 +31,28 @@ impl PreAssignment {
             }),
             discarded: Mutex::new(Vec::new()),
             next_token: AtomicU64::new(1),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(super) fn is_assigned(&self) -> bool {
+        matches!(
+            *self.state.lock().expect("pre-assignment mutex"),
+            State::Assigned
+        )
+    }
+
+    pub(super) async fn wait_until_assigned(&self) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match &*self.state.lock().expect("pre-assignment mutex") {
+                State::Assigned => return true,
+                State::HandedOff(_) => return false,
+                State::Unassigned(_) => {}
+            }
+            changed.await;
         }
     }
 
@@ -55,6 +78,7 @@ impl PreAssignment {
         let mut state = self.state.lock().expect("pre-assignment mutex");
         if matches!(&*state, State::Unassigned(_)) {
             *state = State::Assigned;
+            self.changed.notify_waiters();
         }
     }
 
@@ -69,6 +93,7 @@ impl PreAssignment {
         };
         let mut prompts = std::mem::take(prompts);
         *state = State::HandedOff(prompts.iter().map(|prompt| prompt.token).collect());
+        self.changed.notify_waiters();
         // Tokens are per client; the replacement must not match one of its own.
         for prompt in &mut prompts {
             prompt.token = 0;

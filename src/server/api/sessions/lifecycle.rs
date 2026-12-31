@@ -8750,6 +8750,8 @@ mod durable_stop_tests {
                 name: None,
                 size: 12,
             }],
+            crate::daemon::PromptOrigin::Aoe,
+            Default::default(),
             Some(123),
         );
         for (request, retained) in [
@@ -9713,6 +9715,7 @@ mod restart_quota_tests {
                         "existing pending work".into(),
                         Vec::new(),
                         crate::daemon::PromptOrigin::Unknown,
+                        None,
                     )
                     .await;
                 let (park_seq, resets_at) =

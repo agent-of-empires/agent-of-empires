@@ -1459,6 +1459,7 @@ mod tests {
             plugin_create_idempotency: None,
             pending_initial_turn: None,
             acp_mode_id: Some("plan".into()),
+            plugin_admitted_mode: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude-code".into()),
             agent_model: None,
@@ -2396,6 +2397,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::ThinkingStarted,
@@ -4435,6 +4437,7 @@ mod tests {
                 "go".into(),
                 Vec::new(),
                 crate::daemon::PromptOrigin::Unknown,
+                None,
             )
             .await;
         let outcome = state
@@ -4726,7 +4729,6 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
-                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -4760,8 +4762,9 @@ mod tests {
                 Vec::new(),
                 None,
                 crate::server::session_service::QueueSender {
-                    plugin: Some("cron".into()),
-                    session: None,
+                    owner: crate::daemon::SessionCaller::PluginMessage {
+                        plugin_id: "cron".into(),
+                    },
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )

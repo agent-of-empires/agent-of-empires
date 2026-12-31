@@ -58,6 +58,17 @@ pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[S
 }
 
 impl Instance {
+    /// Whose turn the daemon writes for this session when nothing else names an owner:
+    /// the creating plugin's, else the user's.
+    pub fn default_turn_owner(&self) -> crate::daemon::SessionCaller {
+        match &self.created_by_plugin {
+            Some(plugin_id) => crate::daemon::SessionCaller::Plugin {
+                plugin_id: plugin_id.clone(),
+            },
+            None => crate::daemon::SessionCaller::User,
+        }
+    }
+
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
             id: generate_id(),
@@ -113,6 +124,7 @@ impl Instance {
             queued_prompt_next_seq: 0,
             prompt_receipts: None,
             acp_mode_id: None,
+            plugin_admitted_mode: None,
             prior_tool_session_ids: HashMap::new(),
             scratch: false,
             created_without_setup: false,

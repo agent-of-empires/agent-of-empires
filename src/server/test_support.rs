@@ -921,7 +921,6 @@ impl ManagedControlSession {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
-                    origin_session: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                     no_revive: false,
                 },

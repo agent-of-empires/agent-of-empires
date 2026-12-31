@@ -8,7 +8,58 @@ use crate::acp::event_sender::{EventMetadata, EventScope};
 use crate::acp::state::{Event, NativeEventContext, RateLimitInfo, StartupCause};
 use crate::events;
 
-pub(crate) type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
+/// The interrupted content and authority its continuation must retain.
+#[derive(Debug, PartialEq)]
+pub struct InterruptedPrompt {
+    pub text: String,
+    pub attachments: Vec<crate::daemon::PromptAttachmentRef>,
+    pub origin: crate::daemon::PromptOrigin,
+    /// `None` for a daemon-written continuation of a turn that recorded none.
+    pub owner: Option<crate::daemon::SessionCaller>,
+}
+
+/// Old message provenance identifies a sender, never plugin-authored authority.
+fn recorded_owner(
+    owner: Option<crate::daemon::SessionCaller>,
+    origin_plugin: Option<String>,
+) -> Option<crate::daemon::SessionCaller> {
+    owner.or_else(|| {
+        origin_plugin.map(|plugin_id| crate::daemon::SessionCaller::PluginMessage { plugin_id })
+    })
+}
+
+fn interrupted_prompt(event: Event) -> Result<InterruptedPrompt> {
+    match event {
+        Event::UserPromptSent {
+            text,
+            attachments,
+            origin,
+            origin_plugin,
+            owner,
+            ..
+        } => {
+            let origin = match (origin, &origin_plugin) {
+                (crate::daemon::PromptOrigin::Plugin, None) => crate::daemon::PromptOrigin::Plugin,
+                _ => crate::daemon::PromptOrigin::Aoe,
+            };
+            Ok(InterruptedPrompt {
+                text,
+                attachments,
+                origin,
+                owner: Some(recorded_owner(owner, origin_plugin).unwrap_or_default()),
+            })
+        }
+        Event::UserDiffCommentsPrompt {
+            assembled_markdown, ..
+        } => Ok(InterruptedPrompt {
+            text: assembled_markdown,
+            attachments: Vec::new(),
+            origin: crate::daemon::PromptOrigin::Aoe,
+            owner: Some(crate::daemon::SessionCaller::User),
+        }),
+        _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
+    }
+}
 
 pub const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
 pub(crate) const LEGACY_QUOTA_RESTART_STOP: &str = "restart_legacy_quota";
@@ -203,21 +254,46 @@ impl EventStore {
         })
     }
 
+    /// Who the latest submitted prompt was delivered as.
+    pub fn latest_turn_owner(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::daemon::SessionCaller>> {
+        let json: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT event_json FROM acp_events
+                 WHERE session_id = ?1
+                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else {
+            return Ok(None);
+        };
+        Ok(match serde_json::from_str(&json)? {
+            Event::UserPromptSent {
+                owner,
+                origin_plugin,
+                ..
+            } => recorded_owner(owner, origin_plugin),
+            Event::UserDiffCommentsPrompt { .. } => Some(crate::daemon::SessionCaller::User),
+            _ => anyhow::bail!("unexpected event in latest prompt"),
+        })
+    }
+
     pub fn rate_limited_turn_prompt(
         &self,
         session_id: &str,
-    ) -> Result<ControlKnowledge<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>>> {
+    ) -> Result<ControlKnowledge<Option<InterruptedPrompt>>> {
         self.with_control_snapshot(session_id, |conn, cursor| {
             Ok(match cursor.projection.interrupted_prompt {
                 ControlKnowledge::Known(Some(seq)) => match control_event(conn, session_id, seq)? {
-                    Some(Event::UserPromptSent {
-                        text, attachments, ..
-                    }) => ControlKnowledge::Known(Some((text, attachments))),
-                    Some(Event::UserDiffCommentsPrompt {
-                        assembled_markdown, ..
-                    }) => ControlKnowledge::Known(Some((assembled_markdown, Vec::new()))),
+                    Some(event) => ControlKnowledge::Known(Some(interrupted_prompt(event)?)),
                     None => ControlKnowledge::Indeterminate,
-                    _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
                 },
                 ControlKnowledge::Known(None) => ControlKnowledge::Known(None),
                 ControlKnowledge::Indeterminate => ControlKnowledge::Indeterminate,
@@ -311,14 +387,8 @@ impl EventStore {
             }
             let prompt = match prompt_seq {
                 Some(seq) => match control_event(conn, session_id, seq)? {
-                    Some(Event::UserPromptSent {
-                        text, attachments, ..
-                    }) => Some((text, attachments)),
-                    Some(Event::UserDiffCommentsPrompt {
-                        assembled_markdown, ..
-                    }) => Some((assembled_markdown, Vec::new())),
+                    Some(event) => Some(interrupted_prompt(event)?),
                     None => return Ok(Indeterminate),
-                    _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
                 },
                 None => None,
             };
@@ -571,7 +641,15 @@ mod tests {
         };
         assert_eq!(
             read(3, origin.generation),
-            Known((Some(("old".into(), vec![])), false))
+            Known((
+                Some(InterruptedPrompt {
+                    text: "old".into(),
+                    attachments: vec![],
+                    origin: crate::daemon::PromptOrigin::Aoe,
+                    owner: Some(crate::daemon::SessionCaller::User),
+                }),
+                false
+            ))
         );
         assert_eq!(read(4, origin.generation), Indeterminate);
         assert_eq!(read(3, origin.generation + 1), Indeterminate);
@@ -755,6 +833,7 @@ mod tests {
                     synthesized: false,
                     origin_plugin: None,
                     origin_session: None,
+                    owner: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
                 "image",
@@ -786,13 +865,41 @@ mod tests {
             );
             assert_eq!(
                 store.rate_limited_turn_prompt("s").unwrap(),
-                Known(Some((text.to_owned(), attachments)))
+                Known(Some(InterruptedPrompt {
+                    text: text.to_owned(),
+                    attachments,
+                    origin: crate::daemon::PromptOrigin::Aoe,
+                    owner: Some(crate::daemon::SessionCaller::User),
+                }))
             );
             assert_eq!(
                 store.rate_limit_interrupted_agent_turn("s").unwrap(),
                 Known(false)
             );
         }
+
+        let (_tmp, store) = open_store(0);
+        let mut own = user_prompt("nightly");
+        if let Event::UserPromptSent { origin, .. } = &mut own {
+            *origin = crate::daemon::PromptOrigin::Plugin;
+        }
+        record_projection(
+            &store,
+            "s-plugin",
+            1,
+            [
+                own,
+                Event::ThinkingStarted,
+                rate_limit_event(0),
+                stopped("rate_limited"),
+            ],
+        );
+        let Known(Some(prompt)) = store.rate_limited_turn_prompt("s-plugin").unwrap() else {
+            panic!("qualified interrupted prompt");
+        };
+        assert_eq!(prompt.origin, crate::daemon::PromptOrigin::Plugin);
+        // Origin alone never makes old text plugin-authored.
+        assert_eq!(prompt.owner, Some(crate::daemon::SessionCaller::User));
     }
 
     #[test]

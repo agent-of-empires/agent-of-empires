@@ -168,6 +168,37 @@ pub struct Execution {
     /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
     /// clients; it decides whether `live_execution` reads the configured reset alias.
     pub own_command: bool,
+    /// Set by the launch. Unset for a runner an older build launched. Not sent to clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Arc<LaunchApproval>>,
+}
+
+/// Which modes of a launched adapter a plugin may run without `session.unattended`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchApproval {
+    /// The mode a turn without a stored one runs under.
+    pub initial_mode: Option<String>,
+    /// Whether that turn asks for approval or is read-only.
+    pub initial_prompts: bool,
+    /// The mode ids that ask for approval or are read-only.
+    pub prompting_modes: Vec<String>,
+    /// Whether the tool named this agent itself. A neutral boot reviews the bundled
+    /// adapter only then.
+    pub picked_by_name: bool,
+}
+
+impl LaunchApproval {
+    /// The mode a turn on `stored` runs under, `None` when it needs `session.unattended`.
+    pub fn admit(&self, stored: Option<&str>) -> Option<Option<String>> {
+        match stored {
+            Some(mode) => self
+                .prompting_modes
+                .iter()
+                .any(|id| id == mode)
+                .then(|| Some(mode.to_owned())),
+            None => self.initial_prompts.then(|| self.initial_mode.clone()),
+        }
+    }
 }
 
 impl Execution {

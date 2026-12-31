@@ -1,5 +1,5 @@
 {
-  "current_version": 93,
+  "current_version": 94,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -962,12 +962,16 @@
         "error_code": "string",
         "id": "string",
         "origin": "string",
-        "origin_session": "string",
+        "owner": {
+          "kind": "string",
+          "plugin_id": "string"
+        },
         "synthesized": "boolean",
         "text": "string"
       },
       "pi_session_path": "string",
       "pinned_at": "string",
+      "plugin_admitted_mode": "string",
       "plugin_create_idempotency": {
         "key": "string",
         "payload_hash": "string"
@@ -1025,8 +1029,10 @@
           "id": "string",
           "origin": "string",
           "origin_device": "string",
-          "origin_plugin": "string",
-          "origin_session": "string",
+          "owner": {
+            "kind": "string",
+            "session_id": "string"
+          },
           "seq": "number",
           "text": "string"
         }
@@ -1932,6 +1938,14 @@
       "degraded": "string",
       "detached_at": "number",
       "execution": {
+        "approval": {
+          "initial_mode": "string",
+          "initial_prompts": "boolean",
+          "picked_by_name": "boolean",
+          "prompting_modes": [
+            "string"
+          ]
+        },
         "clear_aliases": [
           "string"
         ],

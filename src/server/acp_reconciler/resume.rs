@@ -213,6 +213,13 @@ pub(super) async fn requeue_interrupted_monitor(state: &AppState, session_id: &s
     {
         return;
     }
+    let owner = match state.acp_event_store.latest_turn_owner(session_id) {
+        Ok(owner) => owner,
+        Err(error) => {
+            tracing::warn!(target: "acp.supervisor", session = %session_id, %error, "monitor re-arm reminder not queued: cannot read whose turn armed it");
+            return;
+        }
+    };
     state
         .session_service
         .set_pending_initial_turn(
@@ -220,6 +227,7 @@ pub(super) async fn requeue_interrupted_monitor(state: &AppState, session_id: &s
             MONITOR_RESTART_REMINDER.to_string(),
             vec![],
             crate::daemon::PromptOrigin::Aoe,
+            owner,
         )
         .await;
     tracing::debug!(target: "acp.supervisor", session = %session_id, "queued monitor re-arm reminder");
@@ -2073,19 +2081,36 @@ while True:
     #[tokio::test]
     #[serial_test::serial]
     async fn requeue_interrupted_monitor_queues_only_over_an_armed_monitor() {
-        // (armed, description): `None` is how a background command arms.
-        for (armed, description) in [
-            (true, Some("watch for X".to_string())),
-            (true, None),
-            (false, None),
+        use crate::daemon::SessionCaller;
+        let creator = SessionCaller::Plugin {
+            plugin_id: "cron".into(),
+        };
+        let sender = SessionCaller::PluginMessage {
+            plugin_id: "bot".into(),
+        };
+        // (armed, description, the turn that armed it, expected owner). `None` is how a
+        // background command arms. The reminder is never the user's in a plugin session
+        // unless the user's turn armed it.
+        for (armed, description, turn, owner) in [
+            (true, Some("watch for X".to_string()), None, creator.clone()),
+            (true, None, Some(SessionCaller::User), SessionCaller::User),
+            (true, None, Some(sender.clone()), sender.clone()),
+            (false, None, None, creator.clone()),
         ] {
             let id = "sess-monitor";
             let (_home, state, _project) = test_state(id);
-            if armed {
-                let event = crate::acp::state::Event::MonitorArmed {
-                    description,
-                    timeout_ms: None,
-                    tool_call_id: None,
+            state.instances.write().await[0].created_by_plugin = Some("cron".into());
+            if let Some(turn) = turn {
+                let event = crate::acp::state::Event::UserPromptSent {
+                    text: "go".into(),
+                    attachments: Vec::new(),
+                    prompt_id: None,
+                    merged_prompt_ids: Vec::new(),
+                    synthesized: false,
+                    origin_plugin: turn.message_origin().map(str::to_string),
+                    origin_session: None,
+                    owner: Some(turn),
+                    origin: crate::daemon::PromptOrigin::Unknown,
                 };
                 state
                     .acp_event_store
@@ -2097,14 +2122,30 @@ while True:
                     )
                     .unwrap();
             }
+            if armed {
+                let event = crate::acp::state::Event::MonitorArmed {
+                    description,
+                    timeout_ms: None,
+                    tool_call_id: None,
+                };
+                state
+                    .acp_event_store
+                    .record(
+                        id,
+                        2,
+                        &event,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
+                    .unwrap();
+            }
 
             requeue_interrupted_monitor(&state, id).await;
 
-            let synthesized = state.instances.read().await[0]
+            let queued = state.instances.read().await[0]
                 .pending_initial_turn
                 .as_ref()
-                .map(|t| t.synthesized);
-            assert_eq!(synthesized, armed.then_some(true), "armed={armed}");
+                .map(|t| (t.synthesized, t.owner.clone()));
+            assert_eq!(queued, armed.then_some((true, owner)), "armed={armed}");
         }
     }
 

@@ -2889,6 +2889,7 @@ native_subject:None,
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -2914,6 +2915,7 @@ native_subject:None,
                     synthesized: false,
                     origin_plugin: None,
                     origin_session: None,
+                    owner: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             );
@@ -2931,6 +2933,7 @@ native_subject:None,
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         );
@@ -2946,6 +2949,7 @@ native_subject:None,
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let deltas = m.apply_event(9, &retry);
@@ -3047,6 +3051,7 @@ native_subject:None,
             synthesized: true,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -3065,6 +3070,7 @@ native_subject:None,
             synthesized: false,
             origin_plugin: Some("cron".into()),
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -3080,6 +3086,7 @@ native_subject:None,
             synthesized: false,
             origin_plugin: None,
             origin_session: Some("peer-1".into()),
+            owner: None,
             origin: crate::daemon::PromptOrigin::Mcp,
         };
         let mut m = TranscriptModel::new();

@@ -333,9 +333,10 @@ pub struct PendingInitialTurn {
         skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
     )]
     pub origin: crate::daemon::PromptOrigin,
-    /// The session that created this one over MCP, recorded as the turn's sender.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_session: Option<String>,
+    /// Who the turn is delivered as. Always written: v094 reads a missing one as an
+    /// older build's row.
+    #[serde(default)]
+    pub owner: crate::daemon::SessionCaller,
 }
 
 impl PendingInitialTurn {
@@ -347,13 +348,16 @@ impl PendingInitialTurn {
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin: crate::daemon::PromptOrigin,
+        owner: crate::daemon::SessionCaller,
     ) -> Self {
-        Self::continuation_with_id(text, attachments, origin, Self::fresh_id())
+        Self::continuation_with_id(text, attachments, origin, owner, Self::fresh_id())
     }
 
     pub fn acp_restart_continuation(
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        origin: crate::daemon::PromptOrigin,
+        owner: crate::daemon::SessionCaller,
         limit_at_ms: Option<i64>,
     ) -> Self {
         let nonce = uuid::Uuid::new_v4();
@@ -361,7 +365,7 @@ impl PendingInitialTurn {
             Some(at) => format!("{}{at}:{nonce}", Self::ACP_RESTART_PREFIX),
             None => format!("{}{nonce}", Self::ACP_RESTART_PREFIX),
         };
-        Self::continuation_with_id(text, attachments, crate::daemon::PromptOrigin::Aoe, id)
+        Self::continuation_with_id(text, attachments, origin, owner, id)
     }
 
     /// A newer queue entry supersedes the restart's replay only for a dated limit.
@@ -379,6 +383,7 @@ impl PendingInitialTurn {
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin: crate::daemon::PromptOrigin,
+        owner: crate::daemon::SessionCaller,
         id: String,
     ) -> Self {
         Self {
@@ -389,7 +394,7 @@ impl PendingInitialTurn {
             error_code: None,
             id,
             origin,
-            origin_session: None,
+            owner,
         }
     }
 
@@ -409,7 +414,7 @@ impl PendingInitialTurn {
             error_code: None,
             id: Self::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         }
     }
 
@@ -1009,6 +1014,12 @@ pub struct Instance {
     /// absent in older rows, no migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_mode_id: Option<String>,
+
+    /// Mode the creating plugin was admitted on without `session.unattended`. Its turns on
+    /// that stored mode are held to the worker's launch classes; a persisted user mode pick
+    /// clears it. Account changes retain it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_admitted_mode: Option<String>,
 
     /// Scratch-session marker. When true, `project_path` points at an
     /// auto-provisioned directory under `<app_dir>/scratch/<id>/` that the

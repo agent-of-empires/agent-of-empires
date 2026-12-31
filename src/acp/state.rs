@@ -2361,6 +2361,10 @@ pub enum Event {
         /// Id of the session that sent this over MCP.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_session: Option<String>,
+        /// Who the turn was delivered as, which a continuation of it keeps. `None` on
+        /// events recorded before it existed and on imported history.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<crate::daemon::SessionCaller>,
         /// Where the prompt entered AoE. `Unknown` on events recorded before it existed.
         #[serde(
             default,
@@ -3830,6 +3834,7 @@ pub mod test_support {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         }
     }

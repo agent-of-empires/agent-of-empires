@@ -377,6 +377,12 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "clear_requires_driven_reset": true,
             "yolo_mode_id": "bypass",
             "legacy_mode_fallback": false,
+            "approval": {
+                "initial_mode": "plan",
+                "initial_prompts": true,
+                "prompting_modes": ["plan"],
+                "picked_by_name": true,
+            },
         },
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},

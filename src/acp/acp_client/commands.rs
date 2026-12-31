@@ -61,6 +61,11 @@ pub struct PreparedInitialPrompt {
 }
 
 impl PreparedInitialPrompt {
+    /// Whether this intent belongs to the client whose mode the caller confirmed.
+    pub fn is_for_client(&self, client: &std::sync::Arc<super::AcpClient>) -> bool {
+        std::sync::Arc::ptr_eq(&self.client, client)
+    }
+
     pub fn commit(
         mut self,
         seq: u64,

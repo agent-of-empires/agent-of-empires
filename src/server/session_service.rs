@@ -136,12 +136,91 @@ struct MirroredFields {
     last_accessed_at: Option<crate::time::Timestamp>,
 }
 
-/// The plugin, session and surface a queued prompt came from.
+/// A plugin's turn to admit against what its worker launched with.
+struct PluginTurn {
+    plugin_id: String,
+    /// Unset for a runner an older build launched.
+    approval: Option<Arc<crate::acp::agent_profiles::LaunchApproval>>,
+    stored: Option<String>,
+    agent_key: String,
+    profile: String,
+    project_path: String,
+}
+
+/// The mode `turn` runs under, or the refusal when it needs `session.unattended`.
+async fn admit_plugin_turn(turn: PluginTurn) -> Result<Option<String>, SendTurnError> {
+    let admitted = tokio::task::spawn_blocking(move || {
+        let PluginTurn {
+            plugin_id,
+            approval,
+            stored,
+            agent_key,
+            profile,
+            project_path,
+        } = turn;
+        let plugins = crate::plugin::registry();
+        let unattended = plugins.get(&plugin_id).is_some_and(|p| {
+            p.active()
+                && p.manifest.capabilities.iter().any(|c| {
+                    c.as_str() == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
+                })
+        });
+        let refused = || {
+            "The agent would run the plugin's turn without asking for approval, and the \
+             plugin lacks the session.unattended grant. The turn was not sent."
+                .to_string()
+        };
+        if let Some(approval) = approval {
+            return match approval.admit(stored.as_deref()) {
+                Some(mode) => Ok(mode),
+                None if unattended => Ok(stored.or_else(|| approval.initial_mode.clone())),
+                None => Err(refused()),
+            };
+        }
+        // No launch classes: a stored mode needs the grant, and a turn without one is
+        // admitted on the current declaration.
+        if stored.is_some() {
+            return if unattended {
+                Ok(stored)
+            } else {
+                Err(refused())
+            };
+        }
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &profile,
+            std::path::Path::new(&project_path),
+        );
+        crate::plugin::automation_policy::plugin_turn_mode(
+            &agent_key,
+            unattended,
+            &crate::acp::AgentRegistry::with_snapshot(&plugins),
+            &config.session,
+            config.acp.resolved_default_agent(),
+        )
+    })
+    .await
+    .map_err(|_| SendTurnError::WorkerNotReady)?;
+    admitted.map_err(|reason| {
+        SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+            crate::acp::acp_client::AcpError::ModeNotApplied(reason),
+        ))
+    })
+}
+
+/// The owner and surface of a queued prompt.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct QueueSender {
-    pub plugin: Option<String>,
-    pub session: Option<String>,
+    pub owner: SessionCaller,
     pub origin: crate::daemon::PromptOrigin,
+}
+
+impl QueueSender {
+    pub(crate) fn for_caller(caller: &SessionCaller, origin: crate::daemon::PromptOrigin) -> Self {
+        Self {
+            owner: caller.clone(),
+            origin,
+        }
+    }
 }
 
 /// Append `text` to the instance's queue, or update the row already holding `prompt_id`.
@@ -153,11 +232,7 @@ fn enqueue_row(
     origin_device: Option<String>,
     sender: QueueSender,
 ) -> crate::daemon::QueuedPromptEntry {
-    let QueueSender {
-        plugin: origin_plugin,
-        session: origin_session,
-        origin,
-    } = sender;
+    let QueueSender { owner, origin } = sender;
     inst.last_accessed_at = inst
         .last_accessed_at
         .max(Some(crate::time::Timestamp::now()));
@@ -165,8 +240,7 @@ fn enqueue_row(
         // A repost of unchanged content (a client restoring its cache) keeps the
         // sender; other content is the poster's.
         if existing.text != text || existing.attachments != attachments {
-            existing.origin_plugin = origin_plugin.clone();
-            existing.origin_session = origin_session.clone();
+            existing.owner = owner;
             existing.origin = origin;
         }
         existing.text = text.clone();
@@ -176,8 +250,7 @@ fn enqueue_row(
             session = %inst.id,
             prompt_id = %existing.id,
             seq = existing.seq,
-            origin_plugin = ?existing.origin_plugin,
-            origin_session = ?existing.origin_session,
+            owner = ?existing.owner,
             origin = ?existing.origin,
             repost = true,
             "prompt enqueued"
@@ -196,8 +269,7 @@ fn enqueue_row(
         // resume admission can order rows against the park (#4092).
         created_at: crate::time::Timestamp::now().to_rfc3339(),
         origin_device: origin_device.clone(),
-        origin_plugin: origin_plugin.clone(),
-        origin_session: origin_session.clone(),
+        owner,
         origin,
     };
     tracing::info!(
@@ -205,8 +277,7 @@ fn enqueue_row(
         session = %inst.id,
         prompt_id = %entry.id,
         seq,
-        origin_plugin = ?entry.origin_plugin,
-        origin_session = ?entry.origin_session,
+        owner = ?entry.owner,
         origin = ?entry.origin,
         repost = false,
         "prompt enqueued"
@@ -262,7 +333,7 @@ pub(crate) enum QueuePersistFailed {
 pub(crate) const MAX_QUEUED_PROMPTS_PER_SESSION: usize = 100;
 
 pub(crate) enum PromptAdmission {
-    Queued(QueuedPromptEntry),
+    Queued(Box<QueuedPromptEntry>),
     Recorded(PromptReceipt),
 }
 
@@ -543,17 +614,10 @@ fn queue_drain_batch<'a>(
             .position(|e| execution.is_solo_command(&e.text))
             .unwrap_or(queue.len())
     };
-    // One turn has one origin, so a message never merges into another sender's.
+    // One turn has one owner and origin, so a message never merges into another sender's.
     let batch_end = queue[..batch_end]
         .iter()
-        .position(|e| {
-            (e.origin, &e.origin_plugin, &e.origin_session)
-                != (
-                    queue[0].origin,
-                    &queue[0].origin_plugin,
-                    &queue[0].origin_session,
-                )
-        })
+        .position(|e| (e.origin, &e.owner) != (queue[0].origin, &queue[0].owner))
         .unwrap_or(batch_end);
     // A refused turn is retried as one prompt, which may carry no more files than one row.
     let (mut files, mut bytes) = (0usize, 0u64);
@@ -683,39 +747,9 @@ pub struct SessionService {
     >,
 }
 
-/// Who is asking the session service to act. Constructed only by the
-/// transport layer (HTTP handler, plugin RPC connection context, MCP
-/// transport, or the drain reconstructing a queued sender or the creator),
-/// never decoded from a request payload,
-/// so a caller cannot forge an identity (#2897).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SessionCaller {
-    /// A human-facing surface (HTTP dashboard, TUI).
-    User,
-    /// A plugin worker, identified by its connection's plugin id.
-    Plugin { plugin_id: String },
-    /// A plugin delivering through `sessions.message.send`: any session, but the turn is
-    /// marked as plugin-originated instead of passing for the user's.
-    PluginMessage { plugin_id: String },
-    /// Another session sending over MCP: any session, with the sender recorded on the turn.
-    Session { session_id: String },
-}
-
-impl SessionCaller {
-    fn message_origin(&self) -> Option<&str> {
-        match self {
-            Self::PluginMessage { plugin_id } => Some(plugin_id),
-            Self::User | Self::Plugin { .. } | Self::Session { .. } => None,
-        }
-    }
-
-    pub(crate) fn origin_session(&self) -> Option<&str> {
-        match self {
-            Self::Session { session_id } => Some(session_id),
-            Self::User | Self::Plugin { .. } | Self::PluginMessage { .. } => None,
-        }
-    }
-}
+/// Who is asking the session service to act: set by the transport that received the turn,
+/// or read back from a stored turn.
+pub(crate) use crate::daemon::SessionCaller;
 
 /// Why a caller may not open a turn on a session. Settled before any live
 /// state is read, so an unauthorized caller learns nothing about what the
@@ -918,9 +952,6 @@ pub(crate) struct SendTurnRequest<'a> {
     /// whether to resume, rather than by a separate liveness probe that
     /// would race it.
     pub no_revive: bool,
-    /// Sender recorded on the turn, for a stored queue row's session. Overrides the
-    /// caller's own, which keeps deciding admission and launch origin.
-    pub origin_session: Option<String>,
 }
 
 impl std::fmt::Display for SendTurnError {
@@ -970,7 +1001,6 @@ struct SendTurnContext<'a> {
     submission: Option<SubmissionHold>,
     scheduled_prompt_id: Option<&'a str>,
     pending_initial_key: Option<&'a str>,
-    reclassify_plugin_turn: bool,
 }
 
 impl SessionService {
@@ -1963,16 +1993,8 @@ impl SessionService {
         id: &str,
         turn: SendTurnRequest<'_>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(
-            caller,
-            id,
-            turn,
-            SendTurnContext {
-                reclassify_plugin_turn: true,
-                ..Default::default()
-            },
-        )
-        .await
+        self.send_turn_inner(caller, id, turn, SendTurnContext::default())
+            .await
     }
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
@@ -1987,7 +2009,8 @@ impl SessionService {
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(
+        // Boxed: inline, the whole send path overflows a 2 MiB thread under `acp_prompt`.
+        Box::pin(self.send_turn_inner(
             caller,
             id,
             turn,
@@ -1996,7 +2019,7 @@ impl SessionService {
                 submission,
                 ..Default::default()
             },
-        )
+        ))
         .await
     }
 
@@ -2214,7 +2237,6 @@ impl SessionService {
             submission,
             scheduled_prompt_id,
             pending_initial_key,
-            reclassify_plugin_turn,
         } = context;
         let SendTurnRequest {
             resume_authority,
@@ -2226,13 +2248,14 @@ impl SessionService {
             synthesized,
             origin,
             no_revive,
-            origin_session,
         } = turn;
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish, or forward for
         // a denied caller).
         let (
             acp_mode_id,
+            plugin_turn,
+            plugin_mode,
             yolo_mode,
             agent_key,
             profile,
@@ -2281,6 +2304,12 @@ impl SessionService {
             }
             (
                 inst.acp_mode_id.clone(),
+                match caller {
+                    SessionCaller::Plugin { plugin_id } => Some(plugin_id.clone()),
+                    _ => None,
+                },
+                // Whether the stored mode is still the one the plugin was admitted on.
+                inst.acp_mode_id.is_some() && inst.acp_mode_id == inst.plugin_admitted_mode,
                 inst.yolo_mode,
                 inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone()),
                 inst.source_profile.clone(),
@@ -2530,61 +2559,82 @@ impl SessionService {
                 };
             }
         }
-        // Classified last, so every other refusal keeps its precedence. Only a turn the plugin
-        // sent (the initial turn, `sessions.turn.send`) without a stored mode, as after an agent
-        // switch, is admitted on the current agent's initial mode as `sessions.create` admits an
-        // omitted mode. A queued row is delivered as a direct prompt is, and a message's admission
-        // is the `session.message` grant, not a mode.
-        let acp_mode_id = match (caller, acp_mode_id) {
-            (SessionCaller::Plugin { plugin_id }, None) if reclassify_plugin_turn => {
-                let plugin_id = plugin_id.clone();
-                let admitted = tokio::task::spawn_blocking(move || {
-                    let config =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            &profile,
-                            std::path::Path::new(&project_path),
-                        );
-                    let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
-                        p.active()
-                            && p.manifest.capabilities.iter().any(|c| {
-                                c.as_str()
-                                    == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
-                            })
-                    });
-                    crate::plugin::automation_policy::plugin_turn_mode(
-                        &agent_key,
-                        unattended,
-                        &crate::acp::AgentRegistry::with_defaults(),
-                        &config.session,
-                        config.acp.resolved_default_agent(),
-                    )
-                })
-                .await
-                .map_err(|_| SendTurnError::WorkerNotReady)?;
-                admitted.map_err(|reason| {
-                    SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::ModeNotApplied(reason),
-                    ))
-                })?
-            }
-            (_, mode) => mode,
+        // Classified last, so every other refusal keeps its precedence. A plugin turn is held
+        // to what its worker launched with: without a stored mode (as after an agent switch),
+        // and on the admitted mode of a turn the plugin wrote.
+        let to_classify = plugin_turn
+            .as_ref()
+            .filter(|_| acp_mode_id.is_none() || plugin_mode);
+        // Read once, so a turn goes to the worker it was checked against.
+        let confirms_mode = acp_mode_id.is_some()
+            && (matches!(caller, SessionCaller::PluginMessage { .. }) || plugin_turn.is_some());
+        let pinned_turn = to_classify.is_some() || confirms_mode;
+        let worker = if pinned_turn || classified_as.is_some() {
+            Some(
+                self.acp_supervisor
+                    .classified_receiver(id)
+                    .await
+                    .ok_or(SendTurnError::WorkerNotReady)?,
+            )
+        } else {
+            None
         };
-        // A plugin-delivered turn must run under the session's persisted explicit mode. A queued
-        // row the plugin did not send (`Plugin` without `reclassify_plugin_turn`) is the user's.
-        if initial.is_none()
-            && (matches!(caller, SessionCaller::PluginMessage { .. })
-                || (matches!(caller, SessionCaller::Plugin { .. }) && reclassify_plugin_turn))
-        {
-            if let Some(mode_id) = &acp_mode_id {
-                if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
-                    return Err(match e {
-                        crate::acp::supervisor::SupervisorError::Acp(
-                            crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable),
-                        ) => SendTurnError::Unavailable(unavailable),
-                        other => SendTurnError::ModeApplication(other),
-                    });
-                }
+        if let (Some(initial), Some((client, _, _, _))) = (&initial, &worker) {
+            if !initial.is_for_client(client) {
+                return Err(SendTurnError::WorkerNotReady);
             }
+        }
+        if pinned_turn {
+            let (client, _, _, _) = worker.as_ref().ok_or(SendTurnError::WorkerNotReady)?;
+            // Explicit sends can arrive during a cold handshake. Automatic retries leave
+            // their held row in place instead of waiting inside the reconciliation pass.
+            if resume_authority == crate::process::worker_registry::ResumeAuthority::Explicit {
+                client
+                    .wait_for_assignment(crate::acp::supervisor::WORKER_READY_TIMEOUT)
+                    .await
+                    .map_err(|_| SendTurnError::WorkerNotReady)?;
+            } else if !client.can_accept_pinned_prompt() {
+                return Err(SendTurnError::WorkerNotReady);
+            }
+        }
+        let acp_mode_id = match to_classify {
+            Some(plugin_id) => {
+                let approval = worker
+                    .as_ref()
+                    .and_then(|(_, _, _, pinned)| pinned.as_ref()?.approval.clone());
+                admit_plugin_turn(PluginTurn {
+                    plugin_id: plugin_id.clone(),
+                    approval,
+                    stored: acp_mode_id,
+                    agent_key,
+                    profile,
+                    project_path,
+                })
+                .await?
+            }
+            None => acp_mode_id,
+        };
+        if let Some((client, _, epoch, _)) = &worker {
+            if !self
+                .acp_supervisor
+                .classified_client_is_ready(id, client, *epoch)
+                .await
+            {
+                return Err(SendTurnError::WorkerNotReady);
+            }
+        }
+        // Confirm and deliver on the same client. Do not resolve the session ID again.
+        if let (true, Some(mode_id)) = (pinned_turn, &acp_mode_id) {
+            let (client, _, _, _) = worker.as_ref().ok_or(SendTurnError::WorkerNotReady)?;
+            client
+                .set_mode_confirmed(mode_id)
+                .await
+                .map_err(|e| match e {
+                    crate::acp::acp_client::AcpError::ConnectionUnavailable(unavailable) => {
+                        SendTurnError::Unavailable(unavailable)
+                    }
+                    other => SendTurnError::ModeApplication(other.into()),
+                })?;
         }
         if resume_authority == crate::process::worker_registry::ResumeAuthority::Automatic
             && crate::process::worker_registry::stop_requested(id)
@@ -2598,15 +2648,12 @@ impl SessionService {
         {
             return Err(SendTurnError::Unavailable(unavailable));
         }
-        let mut receiver = None;
+        let receiver;
         let classified = match classified_as {
             // A turn cut for one agent must not reach a worker a resume started as another.
             Some(cut) => {
-                let (client, receiving, epoch, pinned) = self
-                    .acp_supervisor
-                    .classified_receiver(id)
-                    .await
-                    .ok_or(SendTurnError::WorkerNotReady)?;
+                let (client, receiving, epoch, pinned) =
+                    worker.ok_or(SendTurnError::WorkerNotReady)?;
                 if receiving != cut.agent {
                     tracing::info!(
                         target: "acp.queue",
@@ -2632,7 +2679,13 @@ impl SessionService {
                     ),
                     None => None,
                 };
-                if pinned.is_some_and(|pinned| pinned != cut.execution) {
+                // Launch classes change no prompt handling, and a cut made before the worker
+                // was up has none.
+                let approval = &cut.execution.approval;
+                if pinned.is_some_and(|mut pinned| {
+                    pinned.approval.clone_from(approval);
+                    pinned != cut.execution
+                }) {
                     tracing::info!(
                         target: "acp.queue",
                         session = %id,
@@ -2650,7 +2703,10 @@ impl SessionService {
                 receiver = Some((client, receiving, epoch));
                 Some(cut)
             }
-            None => self.agent_profile(id, Some(text)).await,
+            None => {
+                receiver = worker.map(|(client, agent, epoch, _)| (client, agent, epoch));
+                self.agent_profile(id, Some(text)).await
+            }
         };
         let execution = match (classified, caller.message_origin()) {
             (Some(classified), Some(_)) => self.plugin_message_execution(id, classified).await,
@@ -2665,6 +2721,16 @@ impl SessionService {
             self.flush_prompt_outcome(id)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
+        if pinned_turn {
+            let (client, _, epoch) = receiver.as_ref().ok_or(SendTurnError::WorkerNotReady)?;
+            if !self
+                .acp_supervisor
+                .classified_client_is_ready(id, client, *epoch)
+                .await
+            {
+                return Err(SendTurnError::WorkerNotReady);
+            }
         }
         let mut handoff = None;
         if !prompt_ids.is_empty() {
@@ -2712,9 +2778,7 @@ impl SessionService {
                     prompt_ids,
                     synthesized,
                     origin,
-                    origin_plugin: caller.message_origin().map(str::to_string),
-                    origin_session: origin_session
-                        .or_else(|| caller.origin_session().map(str::to_string)),
+                    owner: caller.clone(),
                     classified_as: Some(execution),
                 },
             )
@@ -2777,7 +2841,9 @@ impl SessionService {
         let claim = tokio::spawn({
             let service = Arc::clone(self);
             let (id, text) = (id.to_string(), text.to_string());
-            let epoch = receiver.as_ref().map(|(_, _, epoch)| *epoch);
+            let expected = receiver
+                .as_ref()
+                .map(|(client, _, epoch)| (Arc::clone(client), *epoch));
             let forward = matches!(
                 published.disposition,
                 crate::acp::supervisor::PromptDisposition::Forward
@@ -2797,11 +2863,11 @@ impl SessionService {
                         let _ = released.await;
                     }
                 }
-                let receiver_ready = match epoch {
-                    Some(epoch) => {
+                let receiver_ready = match expected {
+                    Some((client, epoch)) => {
                         service
                             .acp_supervisor
-                            .classified_receiver_is_ready(&id, epoch)
+                            .classified_client_is_ready(&id, &client, epoch)
                             .await
                     }
                     None => true,
@@ -2821,17 +2887,32 @@ impl SessionService {
             }
         });
         // Only a panic in the claim task fails the join; deliver nothing.
-        let (receiver_ready, forwarded) = claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        let (mut receiver_ready, forwarded) =
+            claim.await.unwrap_or_else(|_| (false, text.to_string()));
+        if pinned_turn && receiver_ready {
+            if let Some((client, _, epoch)) = &receiver {
+                receiver_ready = self
+                    .acp_supervisor
+                    .classified_client_is_ready(id, client, *epoch)
+                    .await;
+            }
+        }
         let forwarded = forwarded.as_str();
         let outcome = if !receiver_ready {
             Err(crate::acp::supervisor::SupervisorError::spawn_cancelled(id))
         } else {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
-                    Some((client, _, _)) => client
-                        .send_prompt_as(forwarded, text, attachments)
-                        .await
-                        .map_err(Into::into),
+                    Some((client, _, _)) => {
+                        let sent = if pinned_turn {
+                            client
+                                .send_prompt_as_pinned(forwarded, text, attachments)
+                                .await
+                        } else {
+                            client.send_prompt_as(forwarded, text, attachments).await
+                        };
+                        sent.map_err(Into::into)
+                    }
                     None => {
                         self.acp_supervisor
                             .send_prompt(id, forwarded, text, attachments)
@@ -3390,7 +3471,7 @@ impl SessionService {
         let Some(_claim) = self.claim_pending_drain(id) else {
             return false;
         };
-        let (turn, turn_key, profile, caller) = {
+        let (turn, turn_key, profile) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances
                 .iter()
@@ -3408,20 +3489,14 @@ impl SessionService {
             if !self.turn_is_deliverable(id, turn) {
                 return true;
             }
-            let caller = match &inst.created_by_plugin {
-                Some(plugin_id) => SessionCaller::Plugin {
-                    plugin_id: plugin_id.clone(),
-                },
-                None => SessionCaller::User,
-            };
-            (turn.clone(), turn_key, inst.source_profile.clone(), caller)
+            (turn.clone(), turn_key, inst.source_profile.clone())
         };
         let crate::session::PendingInitialTurn {
             text,
             attachments: attachment_refs,
             synthesized,
             origin,
-            origin_session,
+            owner,
             ..
         } = turn;
         // Reload the attachment blobs so a rate-limit resume continuation replays the
@@ -3463,9 +3538,9 @@ impl SessionService {
                 inst.arm_first_turn_handoff(&turn_key);
             }
         }
-        if let Err(e) = self
+        let result = self
             .send_turn_inner(
-                &caller,
+                &owner,
                 id,
                 SendTurnRequest {
                     resume_reservation: None,
@@ -3476,17 +3551,15 @@ impl SessionService {
                     prompt_ids: Vec::new(),
                     synthesized,
                     origin,
-                    origin_session,
                     no_revive: false,
                 },
                 SendTurnContext {
                     pending_initial_key: Some(&turn_key),
-                    reclassify_plugin_turn: true,
                     ..Default::default()
                 },
             )
-            .await
-        {
+            .await;
+        if let Err(e) = result {
             {
                 let mut instances = self.instances.write().await;
                 if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
@@ -3575,9 +3648,10 @@ impl SessionService {
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin: crate::daemon::PromptOrigin,
+        // Whose work this continues; `None` when nothing recorded it.
+        owner: Option<SessionCaller>,
     ) {
-        let turn = crate::session::PendingInitialTurn::continuation(text, attachments, origin);
-        let profile = {
+        let (turn, profile) = {
             let mut instances = self.instances.write().await;
             match instances.iter_mut().find(|i| i.id == id) {
                 Some(inst)
@@ -3585,9 +3659,16 @@ impl SessionService {
                         turn.error_code.as_deref() == Some(DEFERRED_RATE_LIMIT_REPLAY)
                     }) =>
                 {
+                    let owner = owner.unwrap_or_else(|| inst.default_turn_owner());
+                    let turn = crate::session::PendingInitialTurn::continuation(
+                        text,
+                        attachments,
+                        origin,
+                        owner,
+                    );
                     inst.pending_initial_turn = Some(turn.clone());
                     self.invalidate_disk_snapshots();
-                    inst.source_profile.clone()
+                    (turn, inst.source_profile.clone())
                 }
                 _ => return,
             }
@@ -4140,9 +4221,8 @@ impl SessionService {
 
     /// Replace a queued prompt's text in place.
     ///
-    /// The row keeps its `origin` (provenance) but loses `origin_plugin` and
-    /// `origin_session`: once a human rewrites the text, the sender no longer
-    /// authored the message, so it delivers as a plain user turn.
+    /// The row becomes the user's: once a human rewrites the text, the sender no
+    /// longer authored the message.
     ///
     /// Enforces the same non-empty invariant `queue_enqueue` does, because the
     /// drain relies on it: a row whose text is blank and which carries no
@@ -4179,11 +4259,11 @@ impl SessionService {
                     Some(q) if text.trim().is_empty() && q.attachments.is_empty() => {
                         (EditQueuedOutcome::WouldEmpty, None)
                     }
+                    Some(q) if q.text == text => (EditQueuedOutcome::Updated, None),
                     Some(q) => {
                         let previous = q.clone();
                         q.text = text;
-                        q.origin_plugin = None;
-                        q.origin_session = None;
+                        q.owner = SessionCaller::User;
                         tracing::debug!(
                             target: "acp.queue",
                             session = %inst.id,
@@ -4368,7 +4448,7 @@ impl SessionService {
             .iter()
             .find(|q| q.id == prompt_id)
             .cloned()
-            .map(PromptAdmission::Queued)
+            .map(|row| PromptAdmission::Queued(Box::new(row)))
     }
 
     pub(crate) async fn queue_has_unconfirmed_prompt(&self, id: &str) -> bool {
@@ -5130,7 +5210,7 @@ impl SessionService {
             return false;
         }
 
-        let (caller, mut queue) = {
+        let mut queue = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return false;
@@ -5162,13 +5242,7 @@ impl SessionService {
             if queue.is_empty() {
                 return false;
             }
-            let caller = match &inst.created_by_plugin {
-                Some(plugin_id) => SessionCaller::Plugin {
-                    plugin_id: plugin_id.clone(),
-                },
-                None => SessionCaller::User,
-            };
-            (caller, queue)
+            queue
         };
 
         let Ok(control) = self.fold_control_state(id).await else {
@@ -5252,14 +5326,7 @@ impl SessionService {
         {
             return false;
         }
-        let caller = match &sub[0].origin_plugin {
-            Some(plugin_id) => SessionCaller::PluginMessage {
-                plugin_id: plugin_id.clone(),
-            },
-            None => caller,
-        };
-        let origin_session = sub[0].origin_session.clone();
-        let origin = sub[0].origin;
+        let (caller, origin) = (sub[0].owner.clone(), sub[0].origin);
         let sent_ids: Vec<String> = sub.iter().map(|e| e.id.clone()).collect();
         // An attachment-only batch has empty combined text but real blobs.
         if combined.trim().is_empty() && attachments.is_empty() {
@@ -5288,7 +5355,6 @@ impl SessionService {
                     prompt_ids: sent_ids.clone(),
                     synthesized: false,
                     origin,
-                    origin_session,
                     no_revive: false,
                 },
                 Some(classified),
@@ -6981,6 +7047,8 @@ fn prepend_instructions(instructions: Option<&str>, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aoe_core::session::SessionStore;
+
     fn save_agent_record(
         id: &str,
         agent: &str,
@@ -7087,7 +7155,6 @@ mod tests {
                             prompt_ids: Vec::new(),
                             synthesized: false,
                             origin: crate::daemon::PromptOrigin::Dashboard,
-                            origin_session: None,
                             no_revive: false,
                         },
                     )
@@ -7187,7 +7254,6 @@ mod tests {
                     synthesized: false,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
-                    origin_session: None,
                     resume_reservation: None,
                 },
                 None,
@@ -7370,6 +7436,7 @@ mod tests {
             parent_session_id: None,
             mcp_access: None,
             acp_mode_id: None,
+            plugin_admitted_mode: None,
             requested_mode_id: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude".to_string()),
@@ -7768,7 +7835,6 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
-                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -7790,7 +7856,6 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
-                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -7812,7 +7877,6 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
-                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -7838,7 +7902,6 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
-                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -7860,7 +7923,6 @@ mod tests {
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
-                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -8134,7 +8196,7 @@ mod tests {
                         error_code: None,
                         id: crate::session::PendingInitialTurn::fresh_id(),
                         origin: crate::daemon::PromptOrigin::Dashboard,
-                        origin_session: None,
+                        owner: SessionCaller::User,
                     };
                     storage.update(|rows, _| {
                         rows.iter_mut().find(|row| row.id == id).unwrap().pending_initial_turn =
@@ -8371,6 +8433,7 @@ mod tests {
                                 "/clear".to_owned(),
                                 vec![],
                                 crate::daemon::PromptOrigin::Dashboard,
+                                Some(SessionCaller::User),
                             )
                             .await;
                     }
@@ -8792,7 +8855,11 @@ mod tests {
                         Vec::new(),
                         None,
                         QueueSender {
-                            plugin: plugin.map(str::to_string),
+                            owner: plugin.map_or_else(Default::default, |id| {
+                                SessionCaller::PluginMessage {
+                                    plugin_id: id.into(),
+                                }
+                            }),
                             ..QueueSender::default()
                         },
                     )
@@ -8995,7 +9062,6 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                                     woke_idle_dormant: false,
                                     prompt_ids: Vec::new(),
                                     synthesized: false,
-                                    origin_session: None,
                                     no_revive: false,
                                     origin: crate::daemon::PromptOrigin::Unknown,
                                 },
@@ -9120,7 +9186,6 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             woke_idle_dormant: false,
             prompt_ids: Vec::new(),
             synthesized: false,
-            origin_session: None,
             no_revive: false,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
@@ -9207,8 +9272,11 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
                 vec![],
                 None,
                 QueueSender {
-                    plugin: origin.map(str::to_string),
-                    session: None,
+                    owner: origin.map_or_else(Default::default, |id| {
+                        SessionCaller::PluginMessage {
+                            plugin_id: id.into(),
+                        }
+                    }),
                     origin: surface,
                 },
             )
@@ -9228,11 +9296,11 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         .await
         .unwrap();
         assert_eq!(replaced.text, "typed in the dashboard");
-        assert_eq!(replaced.origin_plugin, None);
+        assert_eq!(replaced.owner, SessionCaller::User);
         assert_eq!(replaced.origin, crate::daemon::PromptOrigin::Dashboard);
         let queue = service.queued_prompts_snapshot("sess-requeue").await;
         assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].origin_plugin, None);
+        assert_eq!(queue[0].owner, SessionCaller::User);
         assert_eq!(queue[0].origin, crate::daemon::PromptOrigin::Dashboard);
     }
 
@@ -9339,7 +9407,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         });
         inst
     }
@@ -11441,7 +11509,7 @@ ready_markers = ["ask anything"]
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         };
         type Mutate = fn(Arc<SessionService>) -> futures_util::future::BoxFuture<'static, ()>;
         type Check = fn(&Instance) -> bool;
@@ -11476,6 +11544,7 @@ ready_markers = ["ask anything"]
                             "r".into(),
                             vec![],
                             crate::daemon::PromptOrigin::Unknown,
+                            None,
                         )
                         .await
                     })
@@ -11800,7 +11869,6 @@ ready_markers = ["ask anything"]
                     prompt_ids: Vec::new(),
                     synthesized: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
-                    origin_session: None,
                     no_revive: false,
                 },
             ),
@@ -11902,7 +11970,7 @@ ready_markers = ["ask anything"]
             synthesized: true,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         });
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let service = state.session_service.clone();
@@ -11971,7 +12039,7 @@ ready_markers = ["ask anything"]
             synthesized: true,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         };
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-undo".to_string();
@@ -12038,8 +12106,7 @@ ready_markers = ["ask anything"]
                     attachments: Vec::new(),
                     created_at: String::new(),
                     origin_device: None,
-                    origin_plugin: None,
-                    origin_session: None,
+                    owner: Default::default(),
                     origin: crate::daemon::PromptOrigin::Unknown,
                 })
                 .collect();
@@ -12367,9 +12434,698 @@ ready_markers = ["ask anything"]
         );
     }
 
-    /// On a plugin-created session, only a row a plugin queued is held to the stored mode; a
-    /// row without `origin_plugin` (the user's, or a session's) is delivered as an ordinary
-    /// prompt. The sender is recorded either way.
+    /// A plugin's turn on its admitted mode follows the classes the worker launched with, on
+    /// every route that delivers it. A row the user edited, and a continuation of the user's
+    /// prompt, are not the plugin's turn.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plugin_turn_is_held_to_the_classes_its_worker_launched_with() {
+        use crate::daemon::PromptOrigin;
+        let _home = crate::session::test_support::isolate_app_dir();
+        #[derive(Debug, Clone, Copy)]
+        enum Route {
+            Direct,
+            Held,
+            Edited,
+            UnchangedEdit,
+            LegacyUnchangedEdit,
+            UnrecordedContinuation,
+            UserContinuation,
+            UserContinuationNoMode,
+            PluginContinuation,
+        }
+        use Route::*;
+        let id = "plugin-launch-class";
+        // route, launched mode asks for approval, unattended grant, delivered
+        for (route, prompting, grant, delivered) in [
+            (Direct, true, false, true),
+            (Direct, false, false, false),
+            (Direct, false, true, true),
+            (Held, true, false, true),
+            (Held, false, false, false),
+            (Held, false, true, true),
+            (Edited, false, false, true),
+            (UnchangedEdit, false, false, false),
+            (LegacyUnchangedEdit, false, false, true),
+            (UserContinuation, false, false, true),
+            (UserContinuationNoMode, false, false, true),
+            (PluginContinuation, true, false, true),
+            (PluginContinuation, false, false, false),
+            (PluginContinuation, false, true, true),
+            // A daemon-written turn that recorded no owner is the creating plugin's.
+            (UnrecordedContinuation, true, false, true),
+            (UnrecordedContinuation, false, false, false),
+        ] {
+            let mut plugin = crate::plugin::LoadedPlugin {
+                manifest: toml::from_str(
+                    "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 9\n\
+                     capabilities = [\"session.unattended\"]\n",
+                )
+                .unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            };
+            if !grant {
+                plugin.manifest.capabilities.clear();
+            }
+            let _registry = crate::plugin::install_test_registry(vec![plugin]);
+            let mut row = structured_idle_row(id, "claude");
+            row.created_by_plugin = Some("cron".into());
+            if !matches!(route, UserContinuationNoMode) {
+                row.acp_mode_id = Some("review".into());
+                row.plugin_admitted_mode = Some("review".into());
+            }
+            let service = persisted_queue_service(row.clone());
+            let commands = service
+                .acp_supervisor
+                .test_insert_native_worker_cmd_recording(&row)
+                .await;
+            let _live = save_agent_record(id, "claude", true);
+            let mut execution = crate::acp::agent_profiles::resolve("claude")
+                .execution
+                .clone();
+            let approval = crate::acp::agent_profiles::LaunchApproval {
+                prompting_modes: prompting.then(|| "review".into()).into_iter().collect(),
+                ..Default::default()
+            };
+            execution.approval = Some(Arc::new(approval));
+            service
+                .acp_supervisor
+                .test_pin(id, "claude", execution)
+                .await;
+            let plugin = SessionCaller::Plugin {
+                plugin_id: "cron".into(),
+            };
+            let turn = |origin| SendTurnRequest {
+                resume_reservation: None,
+                resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                text: "run",
+                attachments: &[],
+                woke_idle_dormant: false,
+                prompt_ids: vec![],
+                synthesized: false,
+                origin,
+                no_revive: false,
+            };
+            match route {
+                Direct => {
+                    let _ = service
+                        .send_turn(&plugin, id, turn(PromptOrigin::Plugin))
+                        .await;
+                }
+                UserContinuation
+                | UserContinuationNoMode
+                | PluginContinuation
+                | UnrecordedContinuation => {
+                    let origin = if matches!(route, PluginContinuation) {
+                        PromptOrigin::Plugin
+                    } else {
+                        PromptOrigin::Aoe
+                    };
+                    let owner = match route {
+                        PluginContinuation => Some(plugin.clone()),
+                        UnrecordedContinuation => None,
+                        _ => Some(SessionCaller::User),
+                    };
+                    service
+                        .set_pending_initial_turn(id, "run".into(), vec![], origin, owner)
+                        .await;
+                    service.drain_pending_initial_turn(id).await;
+                }
+                Held | Edited | UnchangedEdit | LegacyUnchangedEdit => {
+                    let sender = QueueSender::for_caller(
+                        if matches!(route, LegacyUnchangedEdit) {
+                            &SessionCaller::User
+                        } else {
+                            &plugin
+                        },
+                        PromptOrigin::Plugin,
+                    );
+                    service
+                        .enqueue_prompt(id, "held".into(), "run".into(), vec![], None, sender)
+                        .await
+                        .unwrap();
+                    if matches!(route, Edited | UnchangedEdit | LegacyUnchangedEdit) {
+                        let text = if matches!(route, Edited) {
+                            "mine"
+                        } else {
+                            "run"
+                        };
+                        service
+                            .edit_queued_prompt(id, "held".into(), text.into())
+                            .await;
+                    }
+                    service.drain_queued_prompts_once(id).await;
+                }
+            }
+            service.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(
+                commands.lock().unwrap().contains(&"prompt"),
+                delivered,
+                "{route:?} {prompting}"
+            );
+            if matches!(route, LegacyUnchangedEdit) {
+                // The recorder has no Native response stream. A host stop alone cannot
+                // establish that an original request was interrupted by a rate limit.
+                let mut operation = crate::server::test_support::sql_projection_metadata();
+                let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+                let native_origin = operation.native_origin.as_mut().unwrap();
+                native_origin.context =
+                    crate::acp::state::NativeEventContext::capture(&row, &storage).unwrap();
+                native_origin.generation = row.lifecycle_generation;
+                operation.prompt_observation =
+                    Some(crate::acp::protocol::AcpPromptObservation::Written {
+                        window_id: crate::acp::protocol::AcpPromptWindowId::new(),
+                    });
+                let frontier = service.acp_event_store.highest_seq(id).unwrap();
+                service
+                    .acp_event_store
+                    .record(
+                        id,
+                        frontier + 1,
+                        &crate::acp::Event::ThinkingStarted,
+                        &operation,
+                    )
+                    .unwrap();
+                operation.operation.as_mut().unwrap().outcome =
+                    Some(crate::acp::protocol::AcpOriginalRequestResult::Failed);
+                service
+                    .acp_event_store
+                    .record(
+                        id,
+                        frontier + 2,
+                        &crate::acp::Event::RateLimit {
+                            info: crate::acp::state::RateLimitInfo::undated(),
+                        },
+                        &operation,
+                    )
+                    .unwrap();
+                service
+                    .acp_supervisor
+                    .hydrate_seqs([(id.into(), frontier + 2)]);
+                assert!(service.acp_supervisor.publish_stopped_if_seq(
+                    id,
+                    "rate_limited",
+                    frontier + 2,
+                ));
+                let crate::acp::event_store::ControlKnowledge::Known(Some(interrupted)) = service
+                    .acp_event_store
+                    .rate_limited_turn_prompt(id)
+                    .unwrap()
+                else {
+                    panic!("the delivered user turn is the interrupted prompt");
+                };
+                assert_eq!(interrupted.owner, Some(SessionCaller::User));
+            }
+            crate::process::worker_registry::delete(id).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mode_confirmed_plugin_message_cannot_move_to_a_replacement_client() {
+        use crate::acp::Event;
+        use crate::daemon::PromptOrigin;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "plugin-message-replacement";
+        let mut row = structured_idle_row(id, "claude");
+        row.created_by_plugin = Some("other".into());
+        row.acp_mode_id = Some("review".into());
+        row.plugin_admitted_mode = row.acp_mode_id.clone();
+        let service = persisted_queue_service(row.clone());
+        let supervisor = &service.acp_supervisor;
+        let original_commands = supervisor
+            .test_insert_native_worker_cmd_recording(&row)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        let (_, _, original_epoch, _) = supervisor.classified_receiver(id).await.unwrap();
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        supervisor.test_gate_prompt_publish(Arc::clone(&gate));
+        let caller = SessionCaller::PluginMessage {
+            plugin_id: "sender".into(),
+        };
+        let send = Box::pin(service.send_turn(
+            &caller,
+            id,
+            SendTurnRequest {
+                resume_reservation: None,
+                resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                text: "message",
+                attachments: &[],
+                woke_idle_dormant: false,
+                prompt_ids: vec![],
+                synthesized: false,
+                origin: PromptOrigin::Plugin,
+                no_revive: false,
+            },
+        ));
+        let replace = async {
+            // Publication happens after confirmation and before delivery; replace only then.
+            gate.wait().await;
+            supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(&*original_commands.lock().unwrap(), &["set_mode"]);
+            let replacement = supervisor.test_respawn_worker_cmd_recording(&row).await;
+            let (_, _, epoch, _) = supervisor.classified_receiver(id).await.unwrap();
+            assert_eq!(epoch, original_epoch);
+            gate.wait().await;
+            replacement
+        };
+        let (outcome, replacement) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(send, replace)
+            })
+            .await
+            .expect("confirmation must reach the publication gate");
+        supervisor.test_flush_worker_commands(id).await;
+        assert!(replacement.lock().unwrap().is_empty());
+        assert!(outcome.is_err(), "the rotated receiver must be fenced");
+        assert!(service
+            .acp_event_store
+            .replay_from(id, 0)
+            .unwrap()
+            .into_iter()
+            .any(|stored| {
+                matches!(stored.event.as_ref(), Event::UserPromptSent { origin_plugin: Some(sender), .. } if sender == "sender")
+            }));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn direct_plugin_turn_waits_for_native_assignment_or_times_out() {
+        use crate::acp::supervisor::{test_support::AgentKeyGate, WORKER_READY_TIMEOUT};
+        use crate::daemon::PromptOrigin;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        for assigned in [true, false] {
+            let id = if assigned {
+                "cold-plugin-assigned"
+            } else {
+                "cold-plugin-timeout"
+            };
+            let mut row = structured_idle_row(id, "claude");
+            row.created_by_plugin = Some("cron".into());
+            row.acp_mode_id = Some("review".into());
+            row.plugin_admitted_mode = row.acp_mode_id.clone();
+            let service = persisted_queue_service(row.clone());
+            let supervisor = &service.acp_supervisor;
+            let commands = supervisor
+                .test_insert_unassigned_worker_cmd_recording(&row)
+                .await;
+            let _live = save_agent_record(id, "claude", true);
+            let mut execution = crate::acp::agent_profiles::resolve("claude")
+                .execution
+                .clone();
+            execution.approval = Some(Arc::new(crate::acp::agent_profiles::LaunchApproval {
+                prompting_modes: ["review".into()].into_iter().collect(),
+                ..Default::default()
+            }));
+            supervisor.test_pin(id, "claude", execution).await;
+            let before_read = Arc::new(tokio::sync::Barrier::new(2));
+            let after_read = Arc::new(tokio::sync::Barrier::new(2));
+            supervisor.test_gate_agent_key(AgentKeyGate {
+                before_read: Arc::clone(&before_read),
+                after_read: Arc::clone(&after_read),
+            });
+            let mut send = tokio::spawn({
+                let service = Arc::clone(&service);
+                async move {
+                    let caller = SessionCaller::Plugin {
+                        plugin_id: "cron".into(),
+                    };
+                    Box::pin(service.send_turn(
+                        &caller,
+                        id,
+                        SendTurnRequest {
+                            resume_reservation: None,
+                            resume_authority:
+                                crate::process::worker_registry::ResumeAuthority::Explicit,
+                            text: "run",
+                            attachments: &[],
+                            woke_idle_dormant: false,
+                            prompt_ids: vec![],
+                            synthesized: false,
+                            origin: PromptOrigin::Plugin,
+                            no_revive: false,
+                        },
+                    ))
+                    .await
+                }
+            });
+            // Reach the client snapshot and finish its registry lookup before pausing time.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                before_read.wait().await;
+                before_read.wait().await;
+                after_read.wait().await;
+            })
+            .await
+            .expect("direct send must capture the installed client");
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            after_read.wait().await;
+            assert!(tokio::time::timeout(Duration::from_secs(1), &mut send)
+                .await
+                .is_err());
+            assert!(commands.lock().unwrap().is_empty());
+            assert!(service
+                .acp_event_store
+                .replay_from(id, 0)
+                .unwrap()
+                .into_iter()
+                .all(|stored| {
+                    !matches!(
+                        stored.event.as_ref(),
+                        crate::acp::Event::UserPromptSent { .. }
+                    )
+                }));
+            if assigned {
+                supervisor.test_mark_worker_assigned(id).await;
+                tokio::time::resume();
+                let outcome = tokio::time::timeout(Duration::from_secs(5), send)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(outcome.is_ok());
+                supervisor.test_flush_worker_commands(id).await;
+                assert_eq!(&*commands.lock().unwrap(), &["set_mode", "prompt"]);
+            } else {
+                let outcome = tokio::time::timeout(WORKER_READY_TIMEOUT, send)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(outcome, Err(SendTurnError::WorkerNotReady)));
+                assert!(start.elapsed() >= WORKER_READY_TIMEOUT);
+                tokio::time::resume();
+                // A late assignment must not resurrect the timed-out prompt.
+                supervisor.test_mark_worker_assigned(id).await;
+                supervisor.test_flush_worker_commands(id).await;
+                assert!(commands.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    /// Rate-limit replay retains the message sender, including across persisted restart
+    /// handoff. A rejecting adapter must still withhold it, irrespective of who owns the
+    /// destination; genuine user continuations must not acquire plugin authority.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rate_limit_replay_preserves_message_authority_and_mode_refusal() {
+        use crate::acp::event_sender::EventMetadata;
+        use crate::acp::protocol::{
+            AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId,
+        };
+        use crate::acp::state::NativeEventContext;
+        use crate::acp::Event;
+        use crate::daemon::PromptOrigin;
+        use crate::server::acp_reconciler::{
+            install_rate_limit_continuation, prepare_restart_continuation, ContinuationOutcome,
+        };
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        // origin, message sender, recorded creator turn, creator, mode, confirmation, delivery
+        for restart in [false, true] {
+            for (origin, sender, authored, creator, mode, confirms, delivers) in [
+                (
+                    PromptOrigin::Plugin,
+                    Some("sender"),
+                    false,
+                    None,
+                    "plan",
+                    true,
+                    true,
+                ),
+                (
+                    PromptOrigin::Mcp,
+                    Some("sender"),
+                    false,
+                    None,
+                    "plan",
+                    true,
+                    true,
+                ),
+                (
+                    PromptOrigin::Plugin,
+                    Some("sender"),
+                    false,
+                    Some("other"),
+                    "plan",
+                    true,
+                    true,
+                ),
+                (
+                    PromptOrigin::Plugin,
+                    Some("sender"),
+                    false,
+                    None,
+                    "refused",
+                    true,
+                    false,
+                ),
+                (
+                    PromptOrigin::Plugin,
+                    Some("sender"),
+                    false,
+                    Some("other"),
+                    "refused",
+                    true,
+                    false,
+                ),
+                (
+                    PromptOrigin::Dashboard,
+                    None,
+                    false,
+                    Some("other"),
+                    "refused",
+                    false,
+                    true,
+                ),
+                (
+                    PromptOrigin::Unknown,
+                    None,
+                    false,
+                    Some("other"),
+                    "refused",
+                    false,
+                    true,
+                ),
+                (
+                    PromptOrigin::Plugin,
+                    None,
+                    true,
+                    Some("creator"),
+                    "plan",
+                    true,
+                    true,
+                ),
+                // An older event's plugin origin does not say who wrote its text.
+                (
+                    PromptOrigin::Plugin,
+                    None,
+                    false,
+                    Some("creator"),
+                    "refused",
+                    false,
+                    true,
+                ),
+            ] {
+                let id = "rate-limit-sender";
+                let mut row = structured_idle_row(id, "claude");
+                row.created_by_plugin = creator.map(str::to_string);
+                row.acp_mode_id = Some(mode.into());
+                row.plugin_admitted_mode = Some(mode.into());
+                let state =
+                    crate::server::test_support::build_native_test_app_state(vec![row]).await;
+                let service = &state.session_service;
+                let event_store = &state.acp_event_store;
+                let mut operation = crate::server::test_support::sql_projection_metadata();
+                let (context, generation) = {
+                    let rows = state.instances.read().await;
+                    let row = &rows[0];
+                    let storage =
+                        crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+                    let context = NativeEventContext::capture(row, &storage).unwrap();
+                    let origin = operation.native_origin.as_mut().unwrap();
+                    origin.context = context;
+                    origin.generation = row.lifecycle_generation;
+                    (context, row.lifecycle_generation)
+                };
+                operation.prompt_observation = Some(AcpPromptObservation::Written {
+                    window_id: AcpPromptWindowId::new(),
+                });
+                let prompt = Event::UserPromptSent {
+                    text: "interrupted".into(),
+                    attachments: vec![],
+                    merged_prompt_ids: vec![],
+                    prompt_id: None,
+                    synthesized: false,
+                    origin,
+                    origin_plugin: sender.map(str::to_string),
+                    origin_session: None,
+                    owner: sender
+                        .map(|plugin_id| SessionCaller::PluginMessage {
+                            plugin_id: plugin_id.into(),
+                        })
+                        .or_else(|| {
+                            authored.then(|| SessionCaller::Plugin {
+                                plugin_id: creator.unwrap().into(),
+                            })
+                        }),
+                };
+                event_store
+                    .record(id, 1, &prompt, &EventMetadata::host(&prompt))
+                    .unwrap();
+                event_store
+                    .record(id, 2, &Event::ThinkingStarted, &operation)
+                    .unwrap();
+                operation.operation.as_mut().unwrap().outcome =
+                    Some(AcpOriginalRequestResult::Failed);
+                event_store
+                    .record(
+                        id,
+                        3,
+                        &Event::RateLimit {
+                            info: crate::acp::state::RateLimitInfo::undated(),
+                        },
+                        &operation,
+                    )
+                    .unwrap();
+                let stopped = Event::Stopped {
+                    reason: "rate_limited".into(),
+                    initiator: None,
+                };
+                event_store
+                    .record(id, 4, &stopped, &EventMetadata::host(&stopped))
+                    .unwrap();
+                let crate::acp::event_store::ControlKnowledge::Known(Some(park)) =
+                    event_store.rate_limit_park(id).unwrap()
+                else {
+                    panic!("the original Native request must establish the rate-limit park");
+                };
+                state.acp_supervisor.hydrate_seqs([(id.into(), 4)]);
+                let _submission = service.prompt_submission_for_session(id).await.unwrap();
+                if restart {
+                    let native = {
+                        let state = state.clone();
+                        tokio::task::spawn_blocking(move || {
+                            Arc::new(
+                                crate::server::session_store::NativeSessionStore::open(
+                                    state, "default", None,
+                                )
+                                .unwrap(),
+                            )
+                        })
+                        .await
+                        .unwrap()
+                    };
+                    let mut installed = None;
+                    prepare_restart_continuation(
+                        &state,
+                        id,
+                        native.clone(),
+                        tokio_util::sync::CancellationToken::new(),
+                        &park,
+                        (context, generation),
+                        &mut installed,
+                    )
+                    .await
+                    .unwrap();
+                    // Reattach drains the record read from disk, not a reconstruction from
+                    // the session creator or the original event still in memory.
+                    let mut rows =
+                        tokio::task::spawn_blocking(move || native.storage().load().unwrap())
+                            .await
+                            .unwrap();
+                    let pending = rows[0].pending_initial_turn.take().unwrap();
+                    assert_eq!(Some(&pending.id), installed.as_ref());
+                    assert!(pending.is_acp_restart_continuation());
+                    assert_eq!(pending.owner.message_origin(), sender);
+                    state.instances.write().await[0].pending_initial_turn = Some(pending);
+                } else {
+                    assert!(matches!(
+                        install_rate_limit_continuation(&state, id, &_submission)
+                            .await
+                            .unwrap(),
+                        ContinuationOutcome::Installed
+                    ));
+                }
+                drop(_submission);
+                assert_eq!(
+                    state.instances.read().await[0]
+                        .pending_initial_turn
+                        .as_ref()
+                        .unwrap()
+                        .owner
+                        .message_origin(),
+                    sender
+                );
+                let commands = service
+                    .acp_supervisor
+                    .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
+                    .await;
+                let _live = save_agent_record(id, "claude", true);
+                let mut execution = crate::acp::agent_profiles::resolve("claude")
+                    .execution
+                    .clone();
+                execution.approval = Some(Arc::new(crate::acp::agent_profiles::LaunchApproval {
+                    prompting_modes: ["plan".into()].into(),
+                    ..Default::default()
+                }));
+                service
+                    .acp_supervisor
+                    .test_pin(id, "claude", execution)
+                    .await;
+                let submission = service.prompt_submission_for_session(id).await.unwrap();
+                let quota = crate::server::acp_reconciler::QuotaDelivery::new(park.seq);
+                let _ = service
+                    .drain_pending_initial_turn_with_submission(id, &submission, Some(&quota))
+                    .await;
+                drop(submission);
+                service.acp_supervisor.test_flush_worker_commands(id).await;
+                {
+                    let commands = commands.lock().unwrap();
+                    assert_eq!(
+                        commands.contains(&"set_mode"),
+                        confirms,
+                        "restart={restart} sender={sender:?} creator={creator:?} mode={mode}"
+                    );
+                    assert_eq!(
+                        commands.contains(&"prompt"),
+                        delivers,
+                        "restart={restart} sender={sender:?} creator={creator:?} mode={mode}"
+                    );
+                }
+                let replay = event_store.replay_from(id, 4).unwrap();
+                let published = replay
+                    .iter()
+                    .find_map(|stored| match stored.event.as_ref() {
+                        Event::UserPromptSent {
+                            origin_plugin,
+                            synthesized: true,
+                            ..
+                        } => Some(origin_plugin.as_deref()),
+                        _ => None,
+                    });
+                assert_eq!(published, delivers.then_some(sender));
+                let rows = state.instances.read().await;
+                if delivers {
+                    assert!(rows[0].pending_initial_turn.is_none());
+                } else {
+                    let pending = rows[0].pending_initial_turn.as_ref().unwrap();
+                    assert_eq!(pending.error_code.as_deref(), Some(MODE_NOT_APPLIED));
+                    assert_eq!(pending.owner.message_origin(), sender);
+                }
+                crate::process::worker_registry::delete(id).unwrap();
+            }
+        }
+    }
+
+    /// A message reasserts the stored mode. User and session queue rows remain ordinary
+    /// prompts even when the session has plugin admission provenance.
     #[tokio::test]
     #[serial_test::serial]
     async fn only_a_plugin_queued_row_reasserts_the_stored_mode() {
@@ -12382,15 +13138,23 @@ ready_markers = ["ask anything"]
             let mut row = structured_idle_row(id, "claude");
             row.created_by_plugin = Some("cron".into());
             row.acp_mode_id = Some("plan".into());
+            row.plugin_admitted_mode = Some("plan".into());
             let service = persisted_queue_service(row);
             let cmds = service
                 .acp_supervisor
                 .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
                 .await;
             let _live = save_agent_record(id, "claude", true);
+            let owner = match plugin {
+                Some(id) => SessionCaller::PluginMessage {
+                    plugin_id: id.into(),
+                },
+                None => SessionCaller::Session {
+                    session_id: "peer-1".into(),
+                },
+            };
             let sender = QueueSender {
-                plugin: plugin.map(str::to_string),
-                session: Some("peer-1".into()),
+                owner: owner.clone(),
                 origin: crate::daemon::PromptOrigin::Mcp,
             };
             let queued =
@@ -12402,9 +13166,14 @@ ready_markers = ["ask anything"]
                 reasserts,
                 "{plugin:?}"
             );
-            let delivered = service.acp_event_store.replay_from(id, 0).unwrap().into_iter().any(|stored| { let e = stored.event.as_ref();
-                matches!(e, crate::acp::Event::UserPromptSent { origin_session: Some(s), .. } if s == "peer-1")
-            });
+            let delivered = service
+                .acp_event_store
+                .replay_from(id, 0)
+                .unwrap()
+                .into_iter()
+                .any(|stored| {
+                    matches!(stored.event.as_ref(), crate::acp::Event::UserPromptSent { owner: Some(delivered), .. } if delivered == &owner)
+                });
             assert!(delivered, "{plugin:?}");
             crate::process::worker_registry::delete(id).ok();
         }
@@ -12496,7 +13265,9 @@ ready_markers = ["ask anything"]
             data: b"notes".to_vec(),
         };
         let sender = QueueSender {
-            plugin: Some("cron".into()),
+            owner: SessionCaller::PluginMessage {
+                plugin_id: "cron".into(),
+            },
             ..QueueSender::default()
         };
         let queued =
@@ -12605,8 +13376,7 @@ ready_markers = ["ask anything"]
             attachments: vec![],
             created_at: "t".into(),
             origin_device: None,
-            origin_plugin: None,
-            origin_session: None,
+            owner: Default::default(),
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // claude's profile clears with "/clear".
@@ -12687,8 +13457,7 @@ ready_markers = ["ask anything"]
                     ],
                     created_at: "t".into(),
                     origin_device: None,
-                    origin_plugin: None,
-                    origin_session: None,
+                    owner: Default::default(),
                     origin: crate::daemon::PromptOrigin::Unknown,
                 })
                 .collect();
@@ -12707,8 +13476,9 @@ ready_markers = ["ask anything"]
             attachments: vec![],
             created_at: "t".into(),
             origin_device: None,
-            origin_plugin: origin.map(str::to_string),
-            origin_session: None,
+            owner: origin.map_or_else(Default::default, |id| SessionCaller::PluginMessage {
+                plugin_id: id.into(),
+            }),
             origin: PromptOrigin::Unknown,
         };
         let surface = |mut e: QueuedPromptEntry, origin| {
@@ -12718,7 +13488,9 @@ ready_markers = ["ask anything"]
         let profile = &crate::acp::agent_profiles::resolve("claude").execution;
         let ids = |sub: &[QueuedPromptEntry]| sub.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let from = |mut e: QueuedPromptEntry, session: Option<&str>| {
-            e.origin_session = session.map(str::to_string);
+            e.owner = session.map_or_else(Default::default, |id| SessionCaller::Session {
+                session_id: id.into(),
+            });
             e
         };
         let q = vec![
@@ -12736,6 +13508,23 @@ ready_markers = ["ask anything"]
             entry("b", 1, Some("cron")),
             entry("c", 2, Some("cron")),
             entry("d", 3, Some("other")),
+        ];
+        assert_eq!(ids(queue_drain_batch(&q, profile).0), ["a"]);
+        assert_eq!(ids(queue_drain_batch(&q[1..], profile).0), ["b", "c"]);
+        assert_eq!(ids(queue_drain_batch(&q[3..], profile).0), ["d"]);
+
+        let authored = |id, seq, actor: Option<&str>| {
+            let mut row = surface(entry(id, seq, None), PromptOrigin::Plugin);
+            row.owner = actor.map_or_else(Default::default, |id| SessionCaller::Plugin {
+                plugin_id: id.into(),
+            });
+            row
+        };
+        let q = vec![
+            authored("a", 0, None),
+            authored("b", 1, Some("cron")),
+            authored("c", 2, Some("cron")),
+            authored("d", 3, Some("other")),
         ];
         assert_eq!(ids(queue_drain_batch(&q, profile).0), ["a"]);
         assert_eq!(ids(queue_drain_batch(&q[1..], profile).0), ["b", "c"]);
@@ -12822,7 +13611,6 @@ ready_markers = ["ask anything"]
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
-                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -12920,7 +13708,6 @@ ready_markers = ["ask anything"]
                     woke_idle_dormant: idle_dormant,
                     prompt_ids: Vec::new(),
                     synthesized: false,
-                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Dashboard,
                 },

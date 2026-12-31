@@ -2727,6 +2727,7 @@ pub(crate) async fn create_session_with(
         mcp_access: body.mcp_access,
         cli: body.cli,
         acp_mode_id: None,
+        plugin_admitted_mode: None,
         requested_mode_id: None,
         view: body.view.unwrap_or(crate::session::View::Terminal),
         agent_name: body.agent_name,
