@@ -51,6 +51,15 @@ describe("DirectoryBrowser", () => {
     expect(onSelect).toHaveBeenCalledWith("/home/user");
   });
 
+  it("allows a root fallback on initial load when Home cannot be found", async () => {
+    getHomePath.mockResolvedValue(null);
+    browseFilesystem.mockResolvedValue(response([dir("folder", "/folder")]));
+    render(<DirectoryBrowser onSelect={vi.fn()} />);
+
+    await screen.findByRole("option", { name: "folder" });
+    expect(browseFilesystem).toHaveBeenCalledExactlyOnceWith("/", 100, undefined, false);
+  });
+
   it("goes home even with a filter still waiting to be applied", async () => {
     vi.useFakeTimers();
     try {
@@ -66,6 +75,43 @@ describe("DirectoryBrowser", () => {
       await act(async () => home.resolve("/home/user"));
 
       expect(browseFilesystem.mock.calls.map(([path]) => path)).toEqual(["/home/user/a", "/home/user"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["filter", "hidden folders"])("keeps pending Home when %s changes", async (option) => {
+    vi.useFakeTimers();
+    try {
+      const home = Promise.withResolvers<string>();
+      getHomePath.mockReturnValue(home.promise);
+      browseFilesystem
+        .mockResolvedValueOnce(response([dir("old-child")]))
+        .mockResolvedValue(response([dir("new-child")]));
+      render(<DirectoryBrowser initialPath="/home/user/a" onSelect={vi.fn()} />);
+      await act(async () => {});
+      expect(screen.getByRole("option", { name: "old-child" })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "~" }));
+      expect(getHomePath).toHaveBeenCalledOnce();
+      if (option === "filter") {
+        fireEvent.change(screen.getByPlaceholderText("Type to filter..."), { target: { value: "new" } });
+        await act(() => vi.advanceTimersByTimeAsync(150));
+      } else {
+        fireEvent.click(screen.getByRole("checkbox", { name: "Show hidden folders" }));
+      }
+      // Neither option can browse the old folder while the Home lookup is still pending.
+      expect(browseFilesystem).toHaveBeenCalledTimes(1);
+      await act(async () => home.resolve("/home/user"));
+
+      expect(browseFilesystem).toHaveBeenLastCalledWith(
+        "/home/user",
+        100,
+        option === "filter" ? "new" : "",
+        option === "hidden folders",
+      );
+      expect(screen.getByRole("option", { name: "new-child" })).toBeTruthy();
+      expect(getHomePath).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();
     }
@@ -240,13 +286,12 @@ describe("DirectoryBrowser HTTP navigation", () => {
     expect(paths).toEqual(["/home/user/a", "/home"]);
   });
 
-  it("looks home up again on Retry after the lookup failed", async () => {
+  it("looks Home up again on Retry even when browsing root would succeed", async () => {
     const paths: string[] = [];
     server.use(
       http.get("*/api/filesystem/browse", ({ request }) => {
         const path = new URL(request.url).searchParams.get("path")!;
         paths.push(path);
-        if (path === "/") return HttpResponse.json({ error: "Path is outside the home directory" }, { status: 400 });
         return HttpResponse.json({ entries: [dir(`child-${paths.length}`)], has_more: false });
       }),
     );
@@ -257,8 +302,9 @@ describe("DirectoryBrowser HTTP navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "~" }));
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
 
-    await screen.findByRole("option", { name: "child-3" });
-    expect(paths).toEqual(["/home/user/a", "/", "/home/user"]);
+    await screen.findByRole("option", { name: "child-2" });
+    expect(paths).toEqual(["/home/user/a", "/home/user"]);
+    expect(getHomePath).toHaveBeenCalledTimes(2);
   });
 
   it("retries the folder that failed to open, not the one still shown", async () => {
