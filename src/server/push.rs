@@ -3671,7 +3671,7 @@ mod tests {
             post_action(state.clone(), &token).await,
             StatusCode::BAD_GATEWAY
         );
-        state.token_manager.rotate().await;
+        state.token_manager.rotate().await.unwrap();
         assert_eq!(
             post_action(state.clone(), &token).await,
             StatusCode::BAD_GATEWAY,

@@ -236,7 +236,7 @@ mod tests {
         native.status = Status::Waiting;
         let mut structured = crate::session::Instance::new("s", "/tmp/aoe-ws-s");
         structured.status = Status::Waiting;
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         let (native_id, structured_id) = (native.id.clone(), structured.id.clone());
         let due = vec![
             (native_id.clone(), NotificationEvent::Waiting),

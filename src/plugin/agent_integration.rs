@@ -627,6 +627,9 @@ impl DeclaredAgent {
             {
                 definition.fork_strategy = fallback.fork_strategy;
                 definition.fork_host_only = fallback.fork_host_only;
+                if definition.legacy_help_flag.is_none() {
+                    definition.legacy_help_flag = fallback.legacy_help_flag;
+                }
                 kept_fork_flags = fork_flags(fallback.fork_strategy);
             }
             definition.native_store = fallback.native_store;
@@ -634,6 +637,14 @@ impl DeclaredAgent {
         } else {
             definition.native_store = None;
         }
+        definition.spans_agent_generations = matches!(
+            definition.yolo,
+            Some(crate::agents::YoloMode::EitherGeneration { .. })
+        ) || matches!(
+            definition.fork_strategy,
+            crate::agents::ForkStrategy::EitherGeneration { .. }
+        ) || fallback
+            .is_some_and(|fallback| fallback.spans_agent_generations);
         // An undeclared table stays the bundled one, else the generic one. A declared table
         // replaces the switches, value options and refused subcommands; the bundled selector
         // and hook-disabling rules describe the binary, so declared ones only add to them.
@@ -751,10 +762,16 @@ fn selector_floor<'a>(agent: &crate::agents::AgentDef<'a>) -> Vec<&'a str> {
     floor
 }
 
-/// The options a fork template passes.
-fn fork_flags(strategy: crate::agents::ForkStrategy<'_>) -> Vec<&str> {
+/// The options a fork template or flag passes, across both generation arms.
+fn fork_flags<'a>(strategy: crate::agents::ForkStrategy<'a>) -> Vec<&'a str> {
     match strategy {
         crate::agents::ForkStrategy::Template(args) => template_options(args),
+        crate::agents::ForkStrategy::Flag(flag) => vec![flag],
+        crate::agents::ForkStrategy::EitherGeneration { legacy, current } => {
+            let mut flags = fork_flags(*legacy);
+            flags.extend(fork_flags(*current));
+            flags
+        }
         _ => Vec::new(),
     }
 }
@@ -1380,8 +1397,43 @@ pub fn runs_always_yolo(
     agent_detect_as: &std::collections::HashMap<String, String>,
 ) -> bool {
     match launch.filter(|_| view == crate::session::View::Terminal) {
-        Some(launch) => matches!(launch.yolo, Some(AgentYoloDeclaration::Always)),
+        Some(launch) => launch.yolo.as_ref().is_some_and(yolo_always_on),
         None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
+/// As [`runs_always_yolo`], but true when any generation arm is always-on.
+/// The automatic-start refusal uses this so an unresolved generation is not started.
+pub fn runs_always_yolo_in_any_generation(
+    launch: Option<&aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    tool: &str,
+    view: crate::session::View,
+    agent_acp_cmd: &std::collections::HashMap<String, String>,
+    agent_detect_as: &std::collections::HashMap<String, String>,
+) -> bool {
+    match launch.filter(|_| view == crate::session::View::Terminal) {
+        Some(launch) => launch.yolo.as_ref().is_some_and(yolo_always_on_any_arm),
+        None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
+pub(crate) fn yolo_always_on(yolo: &AgentYoloDeclaration) -> bool {
+    match yolo {
+        AgentYoloDeclaration::Always => true,
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => yolo_always_on(legacy) && yolo_always_on(current),
+        AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
+    }
+}
+
+fn yolo_always_on_any_arm(yolo: &AgentYoloDeclaration) -> bool {
+    match yolo {
+        AgentYoloDeclaration::Always => true,
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => yolo_always_on_any_arm(legacy) || yolo_always_on_any_arm(current),
+        AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
     }
 }
 
@@ -1460,6 +1512,25 @@ fn managed_argv_consent_lines(
     lines
 }
 
+fn yolo_description(yolo: &AgentYoloDeclaration) -> String {
+    match yolo {
+        AgentYoloDeclaration::Flag { flag } => display_command(flag),
+        AgentYoloDeclaration::Always => "always".to_string(),
+        AgentYoloDeclaration::Env { key, value } => {
+            format!("{}={}", display_command(key), display_command(value))
+        }
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => {
+            format!(
+                "{} (old) / {} (new)",
+                yolo_description(legacy),
+                yolo_description(current)
+            )
+        }
+    }
+}
+
 pub fn host_terminal_consent_line(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
@@ -1519,13 +1590,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             flags.push("oneshot flag takes the prompt".to_string());
         }
         if let Some(yolo) = &launch.yolo {
-            flags.push(match yolo {
-                AgentYoloDeclaration::Flag { flag } => format!("yolo {}", display_command(flag)),
-                AgentYoloDeclaration::Always => "yolo always".to_string(),
-                AgentYoloDeclaration::Env { key, value } => {
-                    format!("yolo {}={}", display_command(key), display_command(value))
-                }
-            });
+            flags.push(format!("yolo {}", yolo_description(yolo)));
         }
         if !flags.is_empty() {
             lines.push(format!("  launch flags: {}", flags.join("; ")));
@@ -4111,7 +4176,7 @@ provider_versions = ["^18"]
 
         // A worker records its own transcript, so no declaration advertises one for it.
         let mut worker = instance.clone();
-        worker.view = crate::session::View::Structured;
+        worker.runtime = crate::session::View::Structured;
         assert!(!transcript_provided(&worker));
     }
 
@@ -5263,7 +5328,7 @@ api_version = 36
             let mut inst = Instance::new("hooks-shown-status", "/tmp");
             inst.tool = tool.into();
             inst.command = tool.into();
-            inst.view = view;
+            inst.runtime = view;
             inst.status = status;
             inst.shown_status()
         };
@@ -6444,6 +6509,24 @@ sandbox = "unsupported"
         }
     }
 
+    #[test]
+    fn an_opencode_takeover_without_yolo_or_fork_keeps_generation_probing() {
+        use crate::agents::ForkStrategy;
+        let manifest = bundled_manifest("aoe.x", 75, "opencode", "launch command");
+        let registry = test_registry(&[(manifest, true)]);
+        declared_agent(registry, "opencode", std::iter::empty())
+            .unwrap()
+            .with_definition(|agent| {
+                assert!(agent.spans_agent_generations);
+                assert_eq!(agent.legacy_help_flag(), "--fork");
+                assert!(matches!(
+                    agent.fork_strategy,
+                    ForkStrategy::EitherGeneration { .. }
+                ));
+            })
+            .unwrap();
+    }
+
     /// A declared resume or fork flag stays a selector when the table is inherited or generic.
     #[test]
     fn declared_selectors_leave_an_inherited_argv_table() {
@@ -6480,6 +6563,7 @@ sandbox = "unsupported"
         for (tool, fork, flags, kept) in [
             ("claude", "", &claude[..], true),
             ("omp", "", &["--fork"][..], true),
+            ("opencode", "", &["--fork"][..], true),
             ("claude", own_fork, &["--session-id"][..], false),
         ] {
             let manifest = format!(
@@ -6589,7 +6673,7 @@ switches = ["--verbose", "--session"]
     /// declaration probe and the fallback listing, for both bundled tools.
     #[test]
     fn only_an_active_reserved_api21_launch_declaration_takes_over_a_fallback() {
-        for tool in ["claude", "omp", "antigravity"] {
+        for tool in ["claude", "omp", "opencode", "antigravity"] {
             let full = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             const AMBIGUOUS: usize = 7;
             // (plugins, taken over)
@@ -6630,9 +6714,13 @@ switches = ["--verbose", "--session"]
                     "{context}"
                 );
                 assert_eq!(
-                    catalog(&registry, std::iter::empty(), std::iter::empty())
-                        .iter()
-                        .any(|agent| agent.tool == tool),
+                    catalog(
+                        &registry,
+                        crate::agents::builtin_tool_names(),
+                        std::iter::empty()
+                    )
+                    .iter()
+                    .any(|agent| agent.tool == tool),
                     // The catalog lists each eligible declaration; ambiguity drops both.
                     *expected,
                     "{context}"
@@ -6751,7 +6839,7 @@ switches = ["--verbose", "--session"]
             let context = format!("case {index} {tool}");
             assert_eq!(resolved.source, source, "{context}");
             assert_eq!(resolved.profile.subagent_tool_names, names, "{context}");
-            let wire = to_wire(&resolved.profile, false);
+            let wire = to_wire(&resolved.profile);
             assert_eq!(wire.subagent_tool_names, names, "{context}");
         }
     }
@@ -6817,15 +6905,13 @@ switches = ["--verbose", "--session"]
             .is_empty());
 
         // The wire profile every endpoint serves goes through the same names.
-        let probes = crate::json_probe::Memo::default();
         let wire = |session: &crate::session::config::SessionConfig| {
-            crate::acp::agent_profiles::wire_for(
+            crate::acp::agent_profiles::to_wire(&client_profile(
                 registry.clone(),
                 &agents,
                 "fresh",
                 session,
-                &probes,
-            )
+            ))
         };
         assert!(wire(&session).subagent_tool_names.is_empty());
         assert!(wire(&session).free_text_options.is_none());
@@ -6888,7 +6974,7 @@ switches = ["--verbose", "--session"]
     #[serial_test::serial]
     fn a_reserved_takeover_hides_the_fallback_until_it_is_disabled_or_removed() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp", "antigravity"] {
+        for tool in ["claude", "omp", "opencode", "antigravity"] {
             let manifest = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             let listed = || crate::agents::listed_agents().any(|agent| agent.name == tool);
             let mut instance = Instance::new("takeover", isolated.home.path().to_str().unwrap());
