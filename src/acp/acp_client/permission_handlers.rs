@@ -165,7 +165,10 @@ async fn cancel_approval(
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Permission dispatch combines request and tool context with a caller-held admission guard"
+)]
 pub(super) async fn handle_permission_request(
     request: RequestPermissionRequest,
     event_tx: mpsc::Sender<Event>,

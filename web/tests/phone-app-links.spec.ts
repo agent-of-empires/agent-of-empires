@@ -97,3 +97,32 @@ test("a tapped notification opens its session in the same page, and an unsaved f
   await expect(editor).toHaveValue("still here");
   expect(questions).toBe(3);
 });
+
+test("a Settings view that fails to load leaves the app its own way to its settings", async ({ context, page }) => {
+  await mockTerminalApis(page);
+  // The service worker's requests are the context's, not the page's.
+  await context.route("**/assets/SettingsView-*.js", (route) => route.fulfill({ status: 404 }));
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { value: `${navigator.userAgent} AoEApp/1` });
+    const said: boolean[] = [];
+    const nothing = () => {};
+    const hasSettings = (has: boolean) => void said.push(has);
+    Object.assign(window, {
+      said,
+      aoeApp: { serverName: "Studio", openServers: nothing, hasSwitcher: nothing, openSettings: nothing, hasSettings },
+    });
+  });
+  const said = () => page.evaluate(() => (window as unknown as { said: boolean[] }).said);
+
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Studio, switch server" })).toBeVisible();
+  expect(new Set(await said())).toEqual(new Set([true]));
+  await page.evaluate(() => {
+    history.pushState(null, "", "/settings");
+    dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await expect(page.getByText("Couldn't load this view.")).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("button", { name: "Studio, switch server" })).toBeVisible();
+  expect((await said()).at(-1)).toBe(false);
+});

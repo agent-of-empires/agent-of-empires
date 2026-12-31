@@ -85,6 +85,7 @@ export interface PageTab {
   mark?: { icon: string; tone: "muted" | "warning" };
   label?: string;
   iconOnly?: boolean;
+  movable?: boolean;
 }
 
 export interface PageTabs {
@@ -161,7 +162,8 @@ const isTab = (v: unknown): v is PageTab =>
   optional(v.count, (n) => Number.isSafeInteger(n) && (n as number) >= 0) &&
   optional(v.mark, (m) => isRecord(m) && isText(m.icon) && (m.tone === "muted" || m.tone === "warning")) &&
   optional(v.label, (l) => isBounded(l, 0, 200)) &&
-  optional(v.iconOnly, isBool);
+  optional(v.iconOnly, isBool) &&
+  optional(v.movable, isBool);
 
 const parseHeaderTabs: Parse = ({ tabs, selected }) => {
   // Spread, as `every` skips the holes of a sparse array.
@@ -336,7 +338,7 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
 });
 
 export const bridgePush = (
-  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech",
+  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "tabMoved" | "speech",
   data: unknown,
 ) => ({
   aoeBridge: BRIDGE_VERSION,
