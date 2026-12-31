@@ -1138,7 +1138,23 @@ impl AcpClient {
         self.pre_assignment.is_assigned() && self.carried_prompts.is_empty()
     }
 
-    /// [`Self::send_prompt_as`] for a turn admitted against this client's launch classes.
+    /// Wait on this client's native assignment without admitting a restart-carried prompt.
+    pub async fn wait_for_assignment(&self, timeout: std::time::Duration) -> Result<(), AcpError> {
+        let sender = self.cmd_tx.as_ref().ok_or(AcpError::NotRunning)?;
+        let assigned = tokio::select! {
+            result = tokio::time::timeout(timeout, self.pre_assignment.wait_until_assigned()) => {
+                result.unwrap_or(false)
+            }
+            _ = sender.closed() => false,
+        };
+        if assigned && self.can_accept_pinned_prompt() {
+            Ok(())
+        } else {
+            Err(AcpError::NotRunning)
+        }
+    }
+
+    /// [`Self::send_prompt_as`] for a turn checked against this exact client.
     pub async fn send_prompt_as_pinned(
         &self,
         text: &str,

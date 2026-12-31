@@ -2489,8 +2489,7 @@ mod restored_shell_recovery {
             attachments: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
             origin_device: None,
-            origin_plugin: None,
-            origin_session: None,
+            owner: Default::default(),
             origin: crate::daemon::PromptOrigin::Unknown,
         });
         row
@@ -8940,7 +8939,6 @@ async fn rename_session_quiesces_structured_worker_only_on_profile_move() -> any
                         woke_idle_dormant: false,
                         prompt_ids: Vec::new(),
                         synthesized: false,
-                        origin_session: None,
                         no_revive: false,
                         origin: crate::daemon::PromptOrigin::Unknown,
                     },
@@ -15062,6 +15060,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
         synthesized: false,
         origin_plugin: None,
         origin_session: None,
+        owner: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     let limit = || Event::RateLimit {
@@ -15098,6 +15097,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
             "earlier continuation".into(),
             Vec::new(),
             crate::daemon::PromptOrigin::Unknown,
+            None,
         )
         .await;
     state.acp_supervisor.hydrate_seqs(
@@ -16193,6 +16193,7 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         },
         Event::RateLimit {
@@ -16274,8 +16275,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
         attachments: Vec::new(),
         created_at: "2026-01-01T00:00:00Z".into(),
         origin_device: None,
-        origin_plugin: None,
-        origin_session: None,
+        owner: Default::default(),
         origin: crate::daemon::PromptOrigin::Unknown,
     };
     // (id, queued texts, worker running, turn running, steerable, expected reason).
@@ -16359,6 +16359,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             };
             state.acp_event_store.record(id, 2, &prompt).unwrap();

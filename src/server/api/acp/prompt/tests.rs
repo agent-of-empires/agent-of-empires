@@ -301,7 +301,7 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
             error_code: None,
             id: "older".into(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         };
         state.instances.write().await[0].pending_initial_turn = Some(seeded);
         seed_native_row(&state).await;
@@ -673,7 +673,6 @@ async fn a_launch_refused_after_the_prompt_check_answers_sandbox_required() {
                     prompt_ids: Vec::new(),
                     synthesized: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
-                    origin_session: None,
                     no_revive: false,
                 },
             )
@@ -762,7 +761,7 @@ async fn wake_prompt_frees_instance_lock_and_publishes_nothing_without_a_worker(
         synthesized: true,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
-        origin_session: None,
+        owner: Default::default(),
     };
     state.instances.write().await[0].pending_initial_turn = Some(seeded.clone());
     seed_native_row(&state).await;
@@ -851,7 +850,7 @@ async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it
         synthesized: true,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
-        origin_session: None,
+        owner: Default::default(),
     };
     state.instances.write().await[0].pending_initial_turn = Some(seeded.clone());
     seed_native_row(&state).await;
@@ -981,6 +980,7 @@ async fn state_with_turn(id: &str, generation: u64, ordinal: u64) -> Arc<AppStat
                 origin_plugin: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
                 origin_session: None,
+                owner: None,
             },
         ),
         (
@@ -1347,7 +1347,6 @@ async fn stop_newer_than_the_observed_one_refuses_the_prompt_start() {
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Unknown,
-                origin_session: None,
                 no_revive: false,
             },
             Some(observed),
@@ -1593,7 +1592,7 @@ async fn no_revive_refuses_a_stopped_or_dormant_worker_without_side_effects() {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
-                origin_session: None,
+                owner: Default::default(),
             });
         }
         seed_native_row(&state).await;
@@ -1744,7 +1743,7 @@ async fn no_revive_refuses_a_prompt_on_a_rate_limit_park() {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
-                origin_session: None,
+                owner: Default::default(),
             });
         seed_native_row(&state).await;
 
@@ -1809,7 +1808,7 @@ async fn no_revive_refuses_a_workerless_rate_limit_park_with_a_stale_turn() {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         });
     seed_native_row(&state).await;
 
@@ -2373,6 +2372,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         },
         Event::RateLimit {
@@ -2458,6 +2458,7 @@ async fn a_manual_prompt_cannot_overtake_a_continuation_install() {
                 "probe".into(),
                 Vec::new(),
                 crate::daemon::PromptOrigin::Unknown,
+                None,
             )
             .await;
         assert_eq!(
@@ -2560,6 +2561,113 @@ async fn a_manual_prompt_cannot_overtake_a_continuation_install() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn send_now_uses_recorded_turn_authority_until_the_user_rewrites_the_row() {
+    use crate::acp::agent_profiles::LaunchApproval;
+    use crate::daemon::PromptOrigin;
+
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    // The pinned mode is unattended and neither fixture plugin has the grant.
+    for (n, (actor, text, expected)) in [
+        (
+            Some("send-now-creator"),
+            "original",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (Some("send-now-creator"), "rewritten", StatusCode::ACCEPTED),
+        (None, "original", StatusCode::ACCEPTED),
+        (Some("different-actor"), "original", StatusCode::FORBIDDEN),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("send-now-authority-{n}");
+        let mut row = structured_instance(&id, true);
+        row.tool = "claude".into();
+        row.created_by_plugin = Some("send-now-creator".into());
+        row.acp_mode_id = Some("review".into());
+        row.plugin_admitted_mode = row.acp_mode_id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        seed_native_row(&state).await;
+        let _live = crate::acp::supervisor::test_support::save_agent_record(&id, "claude", true);
+        let commands = state
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(&id)
+            .await;
+        let mut execution = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        execution.approval = Some(Arc::new(LaunchApproval::default()));
+        state
+            .acp_supervisor
+            .test_pin(&id, "claude", execution)
+            .await;
+        let service = &state.session_service;
+        service
+            .enqueue_prompt(
+                &id,
+                "q1".into(),
+                "original".into(),
+                vec![],
+                None,
+                QueueSender {
+                    owner: actor.map_or_else(Default::default, |id| {
+                        crate::daemon::SessionCaller::Plugin {
+                            plugin_id: id.into(),
+                        }
+                    }),
+                    origin: PromptOrigin::Plugin,
+                },
+            )
+            .await
+            .unwrap();
+        service
+            .edit_queued_prompt(&id, "q1".into(), text.into())
+            .await;
+        let response = Box::pin(acp_prompt(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            axum::http::HeaderMap::new(),
+            send_now_req(text, "q1"),
+        ))
+        .await
+        .into_response();
+        assert_eq!(response.status(), expected, "actor={actor:?}, text={text}");
+        if expected == StatusCode::INTERNAL_SERVER_ERROR {
+            assert!(body_text(response).await.contains("session.unattended"));
+        }
+        state.acp_supervisor.test_flush_worker_commands(&id).await;
+        let delivered = expected == StatusCode::ACCEPTED;
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            if delivered { &["prompt"][..] } else { &[] },
+        );
+        assert_eq!(
+            published(&state, &id, |e| matches!(
+                e,
+                Event::UserPromptSent {
+                    text: sent,
+                    origin_plugin: None,
+                    ..
+                } if sent == text
+            )),
+            delivered,
+        );
+        if !delivered {
+            assert_eq!(
+                service.queued_prompts_snapshot(&id).await[0].owner,
+                crate::daemon::SessionCaller::Plugin {
+                    plugin_id: actor.expect("only an authored row is held").into()
+                },
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), state.runtime.work.drain())
+            .await
+            .unwrap();
+    }
+}
+
 /// Send now on a queued plugin message keeps the sender the server stored, and the
 /// row is consumed exactly once.
 #[tokio::test]
@@ -2580,8 +2688,9 @@ async fn sending_a_queued_plugin_row_now_keeps_its_stored_sender() {
             vec![],
             None,
             crate::server::session_service::QueueSender {
-                plugin: Some("cron".into()),
-                session: None,
+                owner: crate::daemon::SessionCaller::PluginMessage {
+                    plugin_id: "cron".into(),
+                },
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -2691,8 +2800,7 @@ async fn the_recorded_origin_is_server_derived() {
             vec![],
             None,
             crate::server::session_service::QueueSender {
-                plugin: None,
-                session: None,
+                owner: Default::default(),
                 origin: PromptOrigin::Dashboard,
             },
         )
@@ -2723,8 +2831,9 @@ async fn state_with_queued_plugin_row(id: &str, idle: bool) -> Arc<AppState> {
             vec![],
             None,
             crate::server::session_service::QueueSender {
-                plugin: Some("cron".into()),
-                session: None,
+                owner: crate::daemon::SessionCaller::PluginMessage {
+                    plugin_id: "cron".into(),
+                },
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         )
@@ -2973,7 +3082,7 @@ async fn a_refused_send_now_keeps_the_queued_row() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let queue = state.session_service.queued_prompts_snapshot(id).await;
     assert_eq!(queue.len(), 1);
-    assert_eq!(queue[0].origin_plugin.as_deref(), Some("cron"));
+    assert_eq!(queue[0].owner.message_origin(), Some("cron"));
 }
 
 /// A busy agent parks the send again: the same row stays, with its sender, and no copy is made.
@@ -3009,7 +3118,7 @@ async fn send_now_behind_a_busy_agent_keeps_the_one_queued_row() {
     let queue = state.session_service.queued_prompts_snapshot(id).await;
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].id, "q1");
-    assert_eq!(queue[0].origin_plugin.as_deref(), Some("cron"));
+    assert_eq!(queue[0].owner.message_origin(), Some("cron"));
 }
 
 /// A diff-comments wake is the user's own launch: a login refusal holds the
@@ -3104,7 +3213,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
         error_code: None,
         id: String::new(),
         origin: crate::daemon::PromptOrigin::Unknown,
-        origin_session: None,
+        owner: Default::default(),
     });
     crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
     let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
@@ -3304,6 +3413,7 @@ async fn a_refused_enqueue_keeps_the_pending_initial_turn_and_a_queued_one_super
                 "continuation".into(),
                 Vec::new(),
                 crate::daemon::PromptOrigin::Unknown,
+                None,
             )
             .await;
         if fill {
@@ -3371,6 +3481,7 @@ async fn a_refused_enqueue_keeps_the_pending_initial_turn_and_a_queued_one_super
             "continuation".into(),
             Vec::new(),
             crate::daemon::PromptOrigin::Unknown,
+            None,
         )
         .await;
     assert_eq!(
@@ -3481,6 +3592,7 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
             "continuation".into(),
             Vec::new(),
             crate::daemon::PromptOrigin::Unknown,
+            None,
         )
         .await;
 
@@ -3564,7 +3676,7 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
-                origin_session: None,
+                owner: Default::default(),
             });
         seed_native_row(&state).await;
         if unreadable {
@@ -3651,7 +3763,7 @@ async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         };
         state.instances.write().await[0].pending_initial_turn = Some(continuation.clone());
         seed_native_row(&state).await;

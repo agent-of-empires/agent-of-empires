@@ -216,9 +216,23 @@ impl<S: BroadcastSink> Supervisor<S> {
         lease.epoch()
     }
 
-    /// Replace a fixture's client under a fresh respawn epoch, as a respawn does.
+    /// Replace a fixture's client in the same launch, as a respawn does.
     pub async fn test_respawn_worker(&self, session_id: &str) -> u64 {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(format!("acp-{session_id}")));
+        self.test_respawn_with_client(session_id, client).await
+    }
+
+    pub async fn test_respawn_worker_cmd_recording(
+        &self,
+        session_id: &str,
+    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+        let (client, _tx, cmds) =
+            AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{session_id}")));
+        self.test_respawn_with_client(session_id, client).await;
+        cmds
+    }
+
+    async fn test_respawn_with_client(&self, session_id: &str, client: AcpClient) -> u64 {
         let mut workers = self.workers.lock().await;
         let handle = workers.get_mut(session_id).expect("test worker");
         let (respawn, _) = lock_recover(&self.lifecycle)
@@ -327,7 +341,15 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// A fake worker whose session is not assigned yet, as in a fresh start.
     pub async fn test_insert_unassigned_worker(&self, session_id: &str) {
-        let (client, _tx, _cmds) =
+        self.test_insert_unassigned_worker_cmd_recording(session_id)
+            .await;
+    }
+
+    pub async fn test_insert_unassigned_worker_cmd_recording(
+        &self,
+        session_id: &str,
+    ) -> Arc<std::sync::Mutex<Vec<&'static str>>> {
+        let (client, _tx, cmds) =
             AcpClient::fake_for_test_cmd_recording(AcpSessionId(format!("acp-{session_id}")));
         self.test_install_handle(
             session_id,
@@ -336,6 +358,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             None,
         )
         .await;
+        cmds
     }
 
     /// Owes `session_id` a `Stopped` with `reason`, as a failed teardown write leaves it.

@@ -1145,6 +1145,7 @@ mod tests {
                 "interrupted".to_owned(),
                 Vec::new(),
                 crate::daemon::PromptOrigin::Aoe,
+                Default::default(),
                 None,
             );
             let key = turn.id.clone();
@@ -1283,6 +1284,7 @@ mod tests {
                     synthesized: false,
                     origin_plugin: None,
                     origin_session: None,
+                    owner: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 };
                 state.acp_event_store.record(&id, 1, &event).unwrap();

@@ -165,6 +165,7 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
                 "initial_mode": "plan",
                 "initial_prompts": true,
                 "prompting_modes": ["plan"],
+                "picked_by_name": true,
             },
         },
         "degraded": "Proxy",

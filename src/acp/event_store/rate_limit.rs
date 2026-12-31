@@ -7,13 +7,26 @@ use super::{decode_logged, logged, EventStore};
 use crate::acp::state::{Event, RateLimitInfo, StartupCause, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
 use crate::events;
 
-/// Text, attachments, and the origin its continuation carries: `Plugin` for a plugin's own
-/// turn, else `Aoe`.
-pub type InterruptedPrompt = (
-    String,
-    Vec<crate::daemon::PromptAttachmentRef>,
-    crate::daemon::PromptOrigin,
-);
+/// The interrupted content and authority its continuation must retain.
+#[derive(Debug, PartialEq)]
+pub struct InterruptedPrompt {
+    pub text: String,
+    pub attachments: Vec<crate::daemon::PromptAttachmentRef>,
+    pub origin: crate::daemon::PromptOrigin,
+    /// `None` for a daemon-written continuation of a turn that recorded none.
+    pub owner: Option<crate::daemon::SessionCaller>,
+}
+
+/// Who a journaled turn was delivered as, `None` when nothing recorded it. Events older
+/// than `owner` say only who sent a message.
+fn recorded_owner(
+    owner: Option<crate::daemon::SessionCaller>,
+    origin_plugin: Option<String>,
+) -> Option<crate::daemon::SessionCaller> {
+    owner.or_else(|| {
+        origin_plugin.map(|plugin_id| crate::daemon::SessionCaller::PluginMessage { plugin_id })
+    })
+}
 
 /// A session parked on a provider rate limit.
 #[derive(Debug, Clone)]
@@ -303,6 +316,37 @@ impl EventStore {
         self.read_rate_limited_turn_prompt(session_id, true)
     }
 
+    /// Who the latest submitted prompt was delivered as.
+    pub fn latest_turn_owner(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<crate::daemon::SessionCaller>> {
+        let json: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT event_json FROM acp_events
+                 WHERE session_id = ?1
+                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else {
+            return Ok(None);
+        };
+        Ok(match serde_json::from_str(&json)? {
+            Event::UserPromptSent {
+                owner,
+                origin_plugin,
+                ..
+            } => recorded_owner(owner, origin_plugin),
+            Event::UserDiffCommentsPrompt { .. } => Some(crate::daemon::SessionCaller::User),
+            _ => anyhow::bail!("unexpected event in latest prompt"),
+        })
+    }
+
     fn read_rate_limited_turn_prompt(
         &self,
         session_id: &str,
@@ -324,24 +368,38 @@ impl EventStore {
             return Ok(None);
         };
         use crate::daemon::PromptOrigin;
-        let (text, attachments, origin) = match serde_json::from_str(&prompt_json)? {
+        let prompt = match serde_json::from_str(&prompt_json)? {
             Event::UserPromptSent {
                 text,
                 attachments,
                 origin,
                 origin_plugin,
+                owner,
                 ..
             } => {
-                let origin = match (origin, origin_plugin) {
+                let origin = match (origin, &origin_plugin) {
                     (PromptOrigin::Plugin, None) => PromptOrigin::Plugin,
                     _ => PromptOrigin::Aoe,
                 };
-                (text, attachments, origin)
+                // Replayed text nothing recorded an owner for is the user's: plugin
+                // provenance also stays on text the user rewrote.
+                let owner = recorded_owner(owner, origin_plugin).unwrap_or_default();
+                InterruptedPrompt {
+                    text,
+                    attachments,
+                    origin,
+                    owner: Some(owner),
+                }
             }
             // The agent received only the assembled markdown.
             Event::UserDiffCommentsPrompt {
                 assembled_markdown, ..
-            } => (assembled_markdown, Vec::new(), PromptOrigin::Aoe),
+            } => InterruptedPrompt {
+                text: assembled_markdown,
+                attachments: Vec::new(),
+                origin: PromptOrigin::Aoe,
+                owner: Some(crate::daemon::SessionCaller::User),
+            },
             _ => anyhow::bail!("unexpected event in interrupted prompt"),
         };
         let terminator: Option<(String, bool)> = conn
@@ -365,7 +423,7 @@ impl EventStore {
         };
         match serde_json::from_str(&terminator)? {
             Event::Stopped { reason, .. } => {
-                Ok((!replaced && reason == "rate_limited").then_some((text, attachments, origin)))
+                Ok((!replaced && reason == "rate_limited").then_some(prompt))
             }
             Event::AgentStartupError { .. } => Ok(None),
             _ => anyhow::bail!("unexpected event in interrupted prompt terminator"),
@@ -703,8 +761,11 @@ mod tests {
         {
             store.record(id, index as u64 + 1, event).unwrap();
         }
-        let (prompt, _, _) = store.restart_rate_limited_turn_prompt(id).unwrap().unwrap();
-        assert_eq!(prompt, "old", "the prompt stopped on the assigned worker");
+        let prompt = store.restart_rate_limited_turn_prompt(id).unwrap().unwrap();
+        assert_eq!(
+            prompt.text, "old",
+            "the prompt stopped on the assigned worker"
+        );
 
         for (index, event) in [
             assignment(),
@@ -842,6 +903,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // (events, expected prompt)
@@ -882,9 +944,11 @@ mod tests {
         for (i, (events, want)) in cases.into_iter().enumerate() {
             let id = format!("s-{i}");
             record_from(&store, &id, 1, events);
-            let want = want.map(|(text, attachments)| {
-                let origin = crate::daemon::PromptOrigin::Aoe;
-                (text.to_string(), attachments, origin)
+            let want = want.map(|(text, attachments)| InterruptedPrompt {
+                text: text.to_string(),
+                attachments,
+                origin: crate::daemon::PromptOrigin::Aoe,
+                owner: Some(crate::daemon::SessionCaller::User),
             });
             assert_eq!(store.rate_limited_turn_prompt(&id), want, "case {i}");
         }
@@ -895,8 +959,10 @@ mod tests {
             *origin = crate::daemon::PromptOrigin::Plugin;
         }
         record_from(&store, "s-plugin", 1, vec![own, stopped("rate_limited")]);
-        let (_, _, origin) = store.rate_limited_turn_prompt("s-plugin").unwrap();
-        assert_eq!(origin, crate::daemon::PromptOrigin::Plugin);
+        let prompt = store.rate_limited_turn_prompt("s-plugin").unwrap();
+        assert_eq!(prompt.origin, crate::daemon::PromptOrigin::Plugin);
+        // Without a recorded owner the text is the user's, whatever its origin.
+        assert_eq!(prompt.owner, Some(crate::daemon::SessionCaller::User));
 
         let before = Timestamp::now().as_millis();
         store.record("latest", 1, &rate_limit_event(3600)).unwrap();

@@ -1,5 +1,5 @@
 {
-  "current_version": 91,
+  "current_version": 92,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -955,7 +955,10 @@
         "error_code": "string",
         "id": "string",
         "origin": "string",
-        "origin_session": "string",
+        "owner": {
+          "kind": "string",
+          "plugin_id": "string"
+        },
         "synthesized": "boolean",
         "text": "string"
       },
@@ -1019,8 +1022,10 @@
           "id": "string",
           "origin": "string",
           "origin_device": "string",
-          "origin_plugin": "string",
-          "origin_session": "string",
+          "owner": {
+            "kind": "string",
+            "session_id": "string"
+          },
           "seq": "number",
           "text": "string"
         }
@@ -1929,6 +1934,7 @@
         "approval": {
           "initial_mode": "string",
           "initial_prompts": "boolean",
+          "picked_by_name": "boolean",
           "prompting_modes": [
             "string"
           ]

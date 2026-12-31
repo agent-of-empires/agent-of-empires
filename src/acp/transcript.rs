@@ -2624,6 +2624,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -2649,6 +2650,7 @@ mod tests {
                     synthesized: false,
                     origin_plugin: None,
                     origin_session: None,
+                    owner: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             );
@@ -2666,6 +2668,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         );
@@ -2681,6 +2684,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let deltas = m.apply_event(9, &retry);
@@ -2778,6 +2782,7 @@ mod tests {
             synthesized: true,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -2796,6 +2801,7 @@ mod tests {
             synthesized: false,
             origin_plugin: Some("cron".into()),
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let mut m = TranscriptModel::new();
@@ -2811,6 +2817,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: Some("peer-1".into()),
+            owner: None,
             origin: crate::daemon::PromptOrigin::Mcp,
         };
         let mut m = TranscriptModel::new();

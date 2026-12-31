@@ -24,8 +24,7 @@ pub struct UserPrompt<'a> {
     /// which the transcript renders no row for (#4040).
     pub synthesized: bool,
     pub origin: crate::daemon::PromptOrigin,
-    pub origin_plugin: Option<String>,
-    pub origin_session: Option<String>,
+    pub owner: crate::daemon::SessionCaller,
     /// The execution a caller already cut the turn with; `None` looks it up.
     pub classified_as: Option<crate::acp::agent_profiles::Execution>,
 }
@@ -328,8 +327,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             prompt_ids,
             synthesized,
             origin,
-            origin_plugin,
-            origin_session,
+            owner,
             classified_as,
         } = prompt;
         // Before any await or store, so an idle stop cannot claim the worker in between.
@@ -357,8 +355,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             prompt_id: prompt_ids.next(),
             merged_prompt_ids: prompt_ids.collect(),
             synthesized,
-            origin_plugin,
-            origin_session,
+            origin_plugin: owner.message_origin().map(str::to_string),
+            origin_session: owner.origin_session().map(str::to_string),
+            owner: Some(owner),
             origin,
         };
         let (seq, persisted) = publish_with_next_seq(&self.next_seqs, session_id, |seq| {
@@ -566,7 +565,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
         };
         let agent = self.worker_agent_key(session_id).await?;
-        self.classified_receiver_is_ready(session_id, epoch)
+        self.classified_client_is_ready(session_id, &client, epoch)
             .await
             .then_some((client, agent, epoch, pinned))
     }

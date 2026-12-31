@@ -115,29 +115,46 @@ pub fn launch_approval(
     };
     let row = registry.launched_row(agent, session);
     approval_with(
+        picked_by_name(key, own.as_deref(), registry, session),
         row.map_or(&[][..], |row| row.modes.as_slice()),
         row.and_then(|row| row.initial_mode.clone()),
         |mode| classify_picked(key, own.clone(), agent, mode, None, registry, session),
     )
 }
 
+/// Whether `agent_key` picked `own` by its own name: neither the default agent nor one it
+/// inherits through `agent_detect_as`.
+fn picked_by_name(
+    agent_key: &str,
+    own: Option<&str>,
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+) -> bool {
+    own.is_some()
+        && !registry
+            .inherited_base(agent_key, &session.agent_detect_as)
+            .is_some_and(|base| base != agent_key && own == Some(base.as_str()))
+}
+
 /// The classes of a bundled fallback, without the takeover plugin's mode declarations.
-/// An operator's command has no reviewed taxonomy even when it replaces a bundled agent.
+/// An operator's command has no reviewed taxonomy even when it replaces a bundled agent,
+/// nor does a tool that did not pick the agent by name.
 pub(crate) fn bundled_launch_approval(
     profile: &'static crate::acp::agent_profiles::AgentProfile,
     own_command: bool,
+    picked_by_name: bool,
 ) -> LaunchApproval {
     let resolved = crate::acp::agent_profiles::SessionProfile {
         profile,
         execution: profile.execution.clone(),
         provenance: crate::acp::resolved_agent::Provenance::Builtin,
     };
-    approval_with(&[], None, |mode| {
+    approval_with(picked_by_name, &[], None, |mode| {
         classify_mode_with(
             &[],
             None,
             &resolved,
-            !own_command && resolved.reviewed(),
+            picked_by_name && !own_command && resolved.reviewed(),
             mode,
             None,
         )
@@ -145,6 +162,7 @@ pub(crate) fn bundled_launch_approval(
 }
 
 fn approval_with(
+    picked_by_name: bool,
     declared: &[aoe_plugin_api::agent_integration::AcpMode],
     initial_mode: Option<String>,
     classify: impl Fn(Option<&str>) -> ModeDecision,
@@ -165,6 +183,7 @@ fn approval_with(
             .filter(|id| prompts(Some(id)))
             .map(str::to_owned)
             .collect(),
+        picked_by_name,
     }
 }
 
@@ -201,10 +220,8 @@ fn classify_picked(
     let resolved = crate::acp::agent_profiles::resolve_session(registry, session, picked);
     // A request key that nothing serves, or that inherits another agent through
     // `agent_detect_as`, stays unreviewed even when the agent it runs is reviewed.
-    let inherited = registry
-        .inherited_base(agent_key, &session.agent_detect_as)
-        .is_some_and(|base| base != agent_key && own.as_deref() == Some(base.as_str()));
-    let reviewed = own.is_some() && !inherited && resolved.reviewed();
+    let reviewed =
+        picked_by_name(agent_key, own.as_deref(), registry, session) && resolved.reviewed();
     classify_mode_with(
         declared,
         initial_mode,

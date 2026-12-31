@@ -1841,10 +1841,15 @@ pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) -> Result<(), AcpError
         config.spec = spec;
         config.adapter_compat = None;
         if let Some(execution) = &mut config.execution {
+            let picked_by_name = execution
+                .approval
+                .as_ref()
+                .is_some_and(|approval| approval.picked_by_name);
             execution.approval = Some(Arc::new(
                 crate::plugin::automation_policy::bundled_launch_approval(
                     crate::acp::agent_profiles::resolve(&config.agent_key),
                     execution.own_command,
+                    picked_by_name,
                 ),
             ));
         }
@@ -3570,6 +3575,24 @@ time.sleep(60)
         let restored: crate::acp::agent_profiles::Execution =
             serde_json::from_value(serde_json::to_value(execution).unwrap()).unwrap();
         assert_eq!(restored.approval, execution.approval);
+
+        // A neutral boot reviews the bundled adapter only for a tool that named it.
+        let session = crate::session::config::SessionConfig {
+            agent_detect_as: [("mine".to_string(), "claude".to_string())].into(),
+            ..Default::default()
+        };
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        for (tool, prompts) in [("claude", true), ("mine", false)] {
+            let approval = crate::plugin::automation_policy::launch_approval(
+                "claude", tool, &registry, &session, "claude",
+            );
+            config.agent_key = "claude".into();
+            config.proxy = Some(proxy_spec(ProxyFailurePolicy::NeutralBoot));
+            config.execution.as_mut().unwrap().approval = Some(Arc::new(approval));
+            boot_neutral(&mut config, "Zeta").unwrap();
+            let approval = config.execution.as_ref().unwrap().approval.as_ref();
+            assert_eq!(approval.unwrap().admit(None).is_some(), prompts, "{tool}");
+        }
     }
 
     /// A supervisor built before a plugin changes still launches against the plugin as it is
@@ -6782,6 +6805,7 @@ time.sleep(60)
                     synthesized: false,
                     origin_plugin: None,
                     origin_session: None,
+                    owner: None,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             );

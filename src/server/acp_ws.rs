@@ -1876,6 +1876,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         );

@@ -173,7 +173,7 @@ pub(crate) fn instance() -> Value {
             "error_code": "c",
             "id": "turn",
             "origin": "tui",
-            "origin_session": "s",
+            "owner": {"kind": "plugin_message", "plugin_id": "p"},
         },
         "queued_prompts": [{
             "id": "q",
@@ -182,8 +182,7 @@ pub(crate) fn instance() -> Value {
             "attachments": [{"id": "a", "kind": "audio", "mime_type": "audio/wav", "size": 5_000_000_000_u64}],
             "created_at": when,
             "origin_device": "d",
-            "origin_plugin": "p",
-            "origin_session": "s",
+            "owner": {"kind": "session", "session_id": "s"},
             "origin": "cli",
         }],
         "queued_prompt_next_seq": 5_000_000_000_u64,

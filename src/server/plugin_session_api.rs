@@ -929,7 +929,6 @@ async fn sessions_turn_send(
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Plugin,
-                origin_session: None,
                 no_revive: false, },
             )
             .await;
@@ -938,7 +937,7 @@ async fn sessions_turn_send(
             // stays: the resume's first status report clears it (`apply_status_intent`), as
             // do a user stop and a daemon restart (the mark is not persisted).
             let kept =
-                keep_for_login(&deps.session_service, &req.session_id, &req.text, None).await;
+                keep_for_login(&deps.session_service, &req.session_id, &req.text, &caller).await;
             let queued_id = match kept {
                 Ok(queued_id) => queued_id,
                 // Nothing was kept, so there is no resume to hold the reservation for.
@@ -957,7 +956,7 @@ async fn sessions_turn_send(
             // itself), so nothing would clear the cap reservation the revival attempt made:
             // clear it here.
             let kept =
-                keep_for_login(&deps.session_service, &req.session_id, &req.text, None).await;
+                keep_for_login(&deps.session_service, &req.session_id, &req.text, &caller).await;
             if marked_pending {
                 clear_revival_pending(&deps.session_service, &req.session_id).await;
             }
@@ -1345,6 +1344,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Plugin,
             }),
             // One assistant message per entry, so a reader keeps the boundary the provider drew
@@ -1589,11 +1589,10 @@ async fn deliver_structured(
                     req.message.clone(),
                     Vec::new(),
                     None,
-                    crate::server::session_service::QueueSender {
-                        plugin: Some(plugin_id.to_string()),
-                        session: None,
-                        origin: crate::daemon::PromptOrigin::Plugin,
-                    },
+                    crate::server::session_service::QueueSender::for_caller(
+                        &caller,
+                        crate::daemon::PromptOrigin::Plugin,
+                    ),
                 )
                 .await
                 .map_err(|_| message_not_saved())?
@@ -1617,7 +1616,6 @@ async fn deliver_structured(
                 prompt_ids: Vec::new(),
                 synthesized: false,
                 origin: crate::daemon::PromptOrigin::Plugin,
-                origin_session: None,
                 no_revive: false,
             },
         )
@@ -1625,13 +1623,13 @@ async fn deliver_structured(
     if let Err(SendTurnError::LoginRequired(blocked)) = &sent {
         // A pending turn (a rate-limit continuation) stays as for a `no_revive` refusal:
         // after the login it and the kept message are both delivered.
-        let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        let queued_id = keep_for_login(service, id, &req.message, &caller).await?;
         *taken = true;
         return Err(login_required_queued(blocked, &queued_id));
     }
     if let Err(SendTurnError::HookFailed(message)) = &sent {
         // As for the login: the message is kept and the pending turn stays.
-        let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        let queued_id = keep_for_login(service, id, &req.message, &caller).await?;
         *taken = true;
         return Err(hook_failed_queued(message, &queued_id));
     }
@@ -1688,7 +1686,7 @@ async fn keep_for_login(
     service: &Arc<SessionService>,
     id: &str,
     text: &str,
-    origin_plugin: Option<&str>,
+    caller: &SessionCaller,
 ) -> Result<String, DispatchError> {
     let prompt_id = uuid::Uuid::new_v4().to_string();
     // Under the submission guard the caller holds, so the room found stays. A refusal is
@@ -1701,11 +1699,10 @@ async fn keep_for_login(
             text.to_string(),
             Vec::new(),
             None,
-            crate::server::session_service::QueueSender {
-                plugin: origin_plugin.map(str::to_string),
-                session: None,
-                origin: crate::daemon::PromptOrigin::Plugin,
-            },
+            crate::server::session_service::QueueSender::for_caller(
+                caller,
+                crate::daemon::PromptOrigin::Plugin,
+            ),
             false,
         )
         .await
@@ -2129,6 +2126,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         state.acp_event_store.record("own", 1, &prompt).unwrap();
@@ -2718,6 +2716,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         ));
@@ -2736,7 +2735,7 @@ mod tests {
             .await;
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].text, "PR #7 was merged");
-        assert_eq!(queue[0].origin_plugin.as_deref(), Some("cron"));
+        assert_eq!(queue[0].owner.message_origin(), Some("cron"));
     }
 
     #[tokio::test]
@@ -2780,7 +2779,7 @@ mod tests {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
+            owner: Default::default(),
         };
         parked.pending_initial_turn = Some(seeded.clone());
         let (deps, state, _dir) = test_deps(vec![parked]);
@@ -3099,6 +3098,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // Each state named by the disposition it would have leaked.
@@ -3483,7 +3483,7 @@ mod tests {
         assert_eq!(
             queue
                 .iter()
-                .map(|q| (q.text.as_str(), q.origin_plugin.as_deref()))
+                .map(|q| (q.text.as_str(), q.owner.message_origin()))
                 .collect::<Vec<_>>(),
             vec![("PR #7 was merged", Some("cron"))]
         );
@@ -3540,6 +3540,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn held_creating_plugin_turn_persists_its_actor_separately_from_message_sender() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "held-creating-plugin";
+        let mut row = Instance::new("login", "/tmp/aoe-login-plugin-turn");
+        row.id = id.into();
+        row.view = crate::session::View::Structured;
+        row.created_by_plugin = Some("cron".into());
+        let profile = row.source_profile.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+        let (deps, _state, _dir) = test_deps(vec![row]);
+        let caller = SessionCaller::Plugin {
+            plugin_id: "cron".into(),
+        };
+        let held = keep_for_login(&deps.session_service, id, "run", &caller)
+            .await
+            .unwrap();
+        let rows = crate::session::Storage::new_unwatched(&profile)
+            .unwrap()
+            .load()
+            .unwrap();
+        let saved = rows[0]
+            .queued_prompts
+            .iter()
+            .find(|row| row.id == held)
+            .unwrap();
+        assert_eq!(
+            saved.owner,
+            SessionCaller::Plugin {
+                plugin_id: "cron".into()
+            }
+        );
+    }
+
     /// A kept message whose queue write fails is not reported as queued: the row is removed
     /// again and the plugin is told to retry.
     #[tokio::test]
@@ -3560,7 +3594,9 @@ mod tests {
             &deps.session_service,
             "sess-unsaved",
             "PR #7 was merged",
-            Some("cron"),
+            &SessionCaller::PluginMessage {
+                plugin_id: "cron".into(),
+            },
         )
         .await;
 
@@ -3631,6 +3667,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
         ));
@@ -3682,7 +3719,7 @@ mod tests {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
-                origin_session: None,
+                owner: Default::default(),
             });
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
             let (deps, state, _dir) = test_deps_native(vec![row]).await;
@@ -3718,7 +3755,7 @@ mod tests {
             assert_eq!(
                 queue
                     .iter()
-                    .map(|q| (q.text.as_str(), q.origin_plugin.as_deref()))
+                    .map(|q| (q.text.as_str(), q.owner.message_origin()))
                     .collect::<Vec<_>>(),
                 vec![("and then", origin_plugin)],
                 "{method}"
@@ -3835,6 +3872,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let chunk = |text: &str| Event::AgentMessageChunk {

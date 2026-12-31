@@ -183,6 +183,9 @@ pub struct LaunchApproval {
     pub initial_prompts: bool,
     /// The mode ids that ask for approval or are read-only.
     pub prompting_modes: Vec<String>,
+    /// Whether the tool named this agent itself. A neutral boot reviews the bundled
+    /// adapter only then.
+    pub picked_by_name: bool,
 }
 
 impl LaunchApproval {

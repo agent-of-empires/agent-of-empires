@@ -150,7 +150,7 @@ pub(crate) async fn install_rate_limit_continuation(
     {
         return ContinuationOutcome::Stands;
     }
-    let (text, attachments, origin) = match interrupted_turn(state, id, false).await {
+    let prompt = match interrupted_turn(state, id, false).await {
         Ok(Some(prompt)) => prompt,
         Ok(None) => return ContinuationOutcome::Stands,
         Err(error) => {
@@ -197,7 +197,13 @@ pub(crate) async fn install_rate_limit_continuation(
     }
     state
         .session_service
-        .set_pending_initial_turn(id, text, attachments, origin)
+        .set_pending_initial_turn(
+            id,
+            prompt.text,
+            prompt.attachments,
+            prompt.origin,
+            prompt.owner,
+        )
         .await;
     ContinuationOutcome::Installed
 }
@@ -225,9 +231,19 @@ async fn interrupted_turn(
     })
     .await
     .context("could not read the interrupted agent turn")??;
-    Ok(agent_turn.then(|| {
-        let origin = crate::daemon::PromptOrigin::Aoe;
-        (AGENT_TURN_CONTINUATION.to_owned(), Vec::new(), origin)
+    if !agent_turn {
+        return Ok(None);
+    }
+    let owner = query_store(store, id, "interrupted turn owner", |s, id| {
+        s.latest_turn_owner(id)
+    })
+    .await
+    .context("could not read who the interrupted agent turn belongs to")??;
+    Ok(Some(crate::acp::event_store::InterruptedPrompt {
+        text: AGENT_TURN_CONTINUATION.to_owned(),
+        attachments: Vec::new(),
+        origin: crate::daemon::PromptOrigin::Aoe,
+        owner,
     }))
 }
 
@@ -243,7 +259,7 @@ pub(crate) async fn prepare_restart_continuation(
 ) -> anyhow::Result<()> {
     use crate::session::{LifecycleReservationError, PendingInitialTurn, SessionStore};
 
-    let Some((mut text, mut attachments, origin)) = interrupted_turn(state, id, true).await? else {
+    let Some(mut prompt) = interrupted_turn(state, id, true).await? else {
         return Ok(());
     };
     #[cfg(test)]
@@ -264,8 +280,8 @@ pub(crate) async fn prepare_restart_continuation(
             if queue_supersedes(newest_queued_at_ms(&row.queued_prompts), limit_at_ms) {
                 if row.pending_initial_turn.as_ref().is_some_and(|pending| {
                     pending.synthesized
-                        && pending.text == text
-                        && pending.attachments == attachments
+                        && pending.text == prompt.text
+                        && pending.attachments == prompt.attachments
                 }) {
                     row.pending_initial_turn = None;
                 }
@@ -275,9 +291,13 @@ pub(crate) async fn prepare_restart_continuation(
                 .is_none_or(|pending| pending.synthesized && pending.error.is_some())
             {
                 let turn = PendingInitialTurn::acp_restart_continuation(
-                    std::mem::take(&mut text),
-                    std::mem::take(&mut attachments),
-                    origin,
+                    std::mem::take(&mut prompt.text),
+                    std::mem::take(&mut prompt.attachments),
+                    prompt.origin,
+                    prompt
+                        .owner
+                        .take()
+                        .unwrap_or_else(|| row.default_turn_owner()),
                     limit_at_ms,
                 );
                 turn_key = Some(turn.id.clone());
@@ -725,6 +745,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         let stopped = || Event::Stopped {
@@ -768,6 +789,7 @@ mod tests {
                 "run the nightly task".into(),
                 Vec::new(),
                 crate::daemon::PromptOrigin::Unknown,
+                None,
             )
             .await;
         (home, state, project)
@@ -1214,6 +1236,7 @@ mod tests {
     async fn agent_initiated_park_installs_a_continue_prompt() {
         let id = "sess-4373-continue";
         let (_home, state, _project) = test_state(id);
+        state.instances.write().await[0].created_by_plugin = Some("cron".into());
         enable_auto_resume(true);
         let long_ago = Timestamp::now() - crate::time::Duration::hours(1);
         let events = [
@@ -1260,6 +1283,16 @@ mod tests {
             .as_ref()
             .map(|t| (t.text.clone(), t.synthesized));
         assert_eq!(queued, Some((AGENT_TURN_CONTINUATION.to_string(), true)));
+        assert_eq!(
+            state.instances.read().await[0]
+                .pending_initial_turn
+                .as_ref()
+                .map(|turn| turn.owner.clone()),
+            Some(crate::daemon::SessionCaller::Plugin {
+                plugin_id: "cron".into()
+            }),
+            "with no recorded prompt, the continuation is the creating plugin's"
+        );
         assert_eq!(auto_resumed_breadcrumbs(&state, id), 1);
     }
 
@@ -1283,6 +1316,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::RateLimit {
@@ -1381,6 +1415,7 @@ mod tests {
                         "run the nightly task".into(),
                         Vec::new(),
                         crate::daemon::PromptOrigin::Unknown,
+                        None,
                     )
                     .await;
             }
@@ -1392,8 +1427,7 @@ mod tests {
                     attachments: Vec::new(),
                     created_at: queued_at,
                     origin_device: None,
-                    origin_plugin: None,
-                    origin_session: None,
+                    owner: Default::default(),
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             );
@@ -1657,6 +1691,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             }];
             if model {
@@ -1966,6 +2001,7 @@ mod tests {
             synthesized: false,
             origin_plugin: None,
             origin_session: None,
+            owner: None,
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         store.record_at(id, next + 1, &prompt, at_ms).unwrap();

@@ -1017,6 +1017,7 @@ mod tests {
                 "go".into(),
                 Vec::new(),
                 crate::daemon::PromptOrigin::Unknown,
+                None,
             )
             .await;
         let outcome = state
@@ -1217,6 +1218,7 @@ mod tests {
                 synthesized: false,
                 origin_plugin: None,
                 origin_session: None,
+                owner: None,
                 origin: crate::daemon::PromptOrigin::Unknown,
             },
             Event::RateLimit {
@@ -2247,7 +2249,6 @@ mod tests {
                     woke_idle_dormant: false,
                     prompt_ids: Vec::new(),
                     synthesized: false,
-                    origin_session: None,
                     no_revive: false,
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
@@ -2273,8 +2274,9 @@ mod tests {
                 Vec::new(),
                 None,
                 crate::server::session_service::QueueSender {
-                    plugin: Some("cron".into()),
-                    session: None,
+                    owner: crate::daemon::SessionCaller::PluginMessage {
+                        plugin_id: "cron".into(),
+                    },
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )

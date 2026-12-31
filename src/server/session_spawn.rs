@@ -474,7 +474,10 @@ pub(crate) async fn spawn_structured_session(
                 error_code: None,
                 id: crate::session::PendingInitialTurn::fresh_id(),
                 origin: turn.origin,
-                origin_session: turn.origin_session,
+                owner: turn.origin_session.map_or_else(
+                    || instance.default_turn_owner(),
+                    |session_id| crate::daemon::SessionCaller::Session { session_id },
+                ),
             });
         instance.acp_mode_id = acp_mode_id;
         instance.plugin_admitted_mode = plugin_admitted_mode;
