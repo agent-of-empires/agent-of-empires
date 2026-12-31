@@ -521,11 +521,27 @@ mod managed_switch {
             eprintln!("skipping: {reason}");
             return;
         }
-        for (fail, cutoff) in [(false, false), (true, false), (false, true)] {
+        for (fail, cutoff, disconnect) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let mut fixture = Fixture::start(true, fail).await;
             let id = uuid::Uuid::new_v4().to_string();
             let mut switch = fixture.switch(&id);
             fixture.load_waiting(&mut switch).await;
+            // A shell must not enter the container that a failed switch would remove.
+            let shell = fixture
+                .http
+                .post(format!(
+                    "{}/api/sessions/{}/container-terminal",
+                    fixture.base, fixture.session
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(shell.status(), StatusCode::CONFLICT);
             assert!(
                 fixture.container_exists("built-original")
                     && fixture.container_exists("built-target")
@@ -571,6 +587,23 @@ mod managed_switch {
                     !fixture.container_exists("built-original")
                         && !fixture.container_exists("built-target")
                 );
+            } else if disconnect {
+                // The switch outlives its request.
+                switch.abort();
+                assert!(switch.await.unwrap_err().is_cancelled());
+                fixture.release();
+                let saved = async {
+                    while fixture.outcome(&id).await.state != Pending
+                        || fixture.container_exists("built-original")
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(20), saved)
+                    .await
+                    .expect("the switch was not saved after its client left");
+                assert!(fixture.container_exists("built-target"));
+                assert_eq!(fixture.stored().agent_provider.as_deref(), Some("api"));
             } else {
                 fixture.release();
                 let response = switch.await.unwrap().unwrap();

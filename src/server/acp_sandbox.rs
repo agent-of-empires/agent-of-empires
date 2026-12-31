@@ -1987,6 +1987,7 @@ mod tests {
     async fn a_structured_switch_keeps_the_old_container_until_it_is_saved() {
         use crate::server::test_support as support;
         use axum::{extract::Path, extract::State, response::IntoResponse, Json};
+        use std::sync::atomic::Ordering;
         let _env = crate::session::test_support::unset_claude_auth_routes();
         let ends = [
             "saved",
@@ -2002,12 +2003,26 @@ mod tests {
             "cut off, started",
             "cut off, terminal",
             "cut off, container stopped, terminal",
+            "cut off, switch",
             "cut off, restart",
             "cut off, stop",
         ];
-        let what = "agent";
-        for end in ends {
-            if end.ends_with("terminal") && !crate::tmux::is_tmux_available() {
+        // A provider switch binds its outcome to a managed runner, which this launcher has not.
+        // Its cases that start an agent are in `tests/integration/acp_provider_respawn.rs`.
+        let needs_runner = [
+            "saved",
+            "saved, terminal",
+            "signed out",
+            "signed out, stopped",
+            "limited",
+            "disconnected",
+            "cut off, started",
+        ];
+        let runs = ["agent", "provider"].map(|what| ends.map(|end| (what, end)));
+        for (what, end) in runs.into_iter().flatten() {
+            if (end.ends_with("terminal") && !crate::tmux::is_tmux_available())
+                || (what == "provider" && needs_runner.contains(&end))
+            {
                 continue;
             }
             let _app = crate::session::test_support::isolate_app_dir();
@@ -2055,11 +2070,15 @@ mod tests {
             let go_on = opened.clone();
             let start = support::assigning_launcher();
             let old = resource("built-original");
+            let launches = std::sync::atomic::AtomicUsize::new(0);
             let seat = Arc::new(std::sync::OnceLock::<std::sync::Weak<_>>::new());
             let at = seat.clone();
             let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, session| {
                 assert!(old.exists(), "{what}, {end}: kept while the target starts");
                 match end {
+                    "cut off, switch" if launches.fetch_add(1, Ordering::SeqCst) == 1 => {
+                        start(config, session)
+                    }
                     "saved" => start(config, session),
                     "disconnected" | "saved, terminal" => {
                         let go_on = go_on.clone();
@@ -2147,16 +2166,23 @@ mod tests {
             }
 
             seat.set(Arc::downgrade(&state)).unwrap();
-            let request = || {
+            let request = |what: &'static str| {
                 let (state, id) = (state.clone(), id.clone());
                 async move {
                     // The endpoint outlives its request. Only the end of the Daemon cuts it off.
                     let answer = if end.starts_with("cut off") {
-                        crate::server::api::switch_for_test(state, id, "agent", "codex").await
-                    } else {
+                        let pick = if what == "agent" { "codex" } else { "api" };
+                        crate::server::api::switch_for_test(state, id, what, pick).await
+                    } else if what == "agent" {
                         let body = serde_json::from_value(serde_json::json!({"target": "codex"}));
                         let body = Ok(Json(body.unwrap()));
                         crate::server::api::switch_acp_agent(State(state), Path(id), body)
+                            .await
+                            .into_response()
+                    } else {
+                        let body = serde_json::from_value(serde_json::json!({"provider": "api"}));
+                        let body = Ok(Json(body.unwrap()));
+                        crate::server::api::switch_acp_provider(State(state), Path(id), body)
                             .await
                             .into_response()
                     };
@@ -2182,7 +2208,7 @@ mod tests {
                     "{what}, {end}: terminal"
                 );
             };
-            let mut switch = Box::pin(request());
+            let mut switch = Box::pin(request(what));
             let mut answer = tokio::select! {
                 answer = &mut switch => answer,
                 () = launching.notified() => String::new(),
@@ -2244,15 +2270,16 @@ mod tests {
                 tokio::time::timeout(limit, done).await.expect(what);
             }
             drop(failure.lock().unwrap().take());
-            let succeeded = answer.contains("switch_seq");
+            let succeeded = answer.contains("switch_seq") || answer.contains("model_cleared");
             assert_eq!(
                 succeeded,
                 end.starts_with("saved"),
                 "{what}, {end}: {answer}"
             );
-            let cause = match end {
-                "limited" => "usage limit",
-                end if end.starts_with("signed out") => "is not signed in",
+            let cause = match (end, what) {
+                ("limited", _) => "usage limit",
+                (end, "agent") if end.starts_with("signed out") => "is not signed in",
+                (end, _) if end.starts_with("signed out") => "has no login",
                 _ => "",
             };
             assert!(answer.contains(cause), "{what}, {end}: {answer}");
@@ -2285,6 +2312,17 @@ mod tests {
                         let running = std::fs::read_to_string(resource(of).join("running"));
                         assert_eq!(running.unwrap(), "false", "{what}, {of}");
                     }
+                }
+                if end.ends_with("switch") {
+                    std::fs::write(runtime.path().join("next-id"), "built-next").unwrap();
+                    let answer = request("agent").await;
+                    assert!(answer.contains("switch_seq"), "{what}, {end}: {answer}");
+                    let row = support::load_instances_from_disk_for_test("default").remove(0);
+                    assert_eq!(row.agent_name.as_deref(), Some("codex"), "{what}, {end}");
+                    assert_eq!(recorded(), "built-next", "{what}, {end}");
+                    assert!(!resource("built-original").exists(), "{what}, {end}");
+                    assert!(!resource("built-target").exists(), "{what}, {end}");
+                    continue;
                 }
                 let mut row = support::load_instances_from_disk_for_test("default").remove(0);
                 let exclusion = LaunchExclusion::acquire(state.clone(), &id, true).await;
@@ -2322,7 +2360,10 @@ mod tests {
             assert_eq!(recorded(), kept, "{what}, {end}");
             let row = support::load_instances_from_disk_for_test("default").remove(0);
             let moved = |to, from| if saved { to } else { from };
-            let (agent, provider) = (moved("codex", "claude"), "vertex");
+            let (agent, provider) = match what {
+                "agent" => (moved("codex", "claude"), "vertex"),
+                _ => ("claude", moved("api", "vertex")),
+            };
             assert_eq!(row.agent_name.as_deref(), Some(agent), "{what}, {end}");
             let conversation = moved("acp-new", "acp-old");
             assert_eq!(
