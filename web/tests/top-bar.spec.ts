@@ -15,6 +15,7 @@ test.describe("Top bar", () => {
     // Escape closes it; reopened, the header X closes it too.
     await page.keyboard.press("Escape");
     await expect(page.getByRole("heading", { name: "Agent of Empires" })).not.toBeVisible();
+    await expect(page.getByRole("button", { name: "More options" })).toBeFocused();
     await page.getByRole("button", { name: "More options" }).click();
     await page.getByRole("menuitem", { name: "About" }).click();
     const dialog = page.getByRole("dialog");

@@ -204,17 +204,34 @@ fn claim_context_reset(
     ))
 }
 
+/// Whether a Structured launch of `agent` would still reset `instance`'s conversation.
+pub(crate) fn structured_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance.sandbox_content_resets.iter().any(|reset| {
+        reset.tool == instance.tool && reset.agent == agent && reset.structured.pending
+    })
+}
+
+pub(crate) fn terminal_reset_pending(instance: &crate::session::Instance, agent: &str) -> bool {
+    instance
+        .sandbox_content_resets
+        .iter()
+        .any(|reset| reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending)
+}
+
 pub(crate) struct AcpLaunchContext {
     pub(crate) profile: String,
     pub(crate) stored_session_id: Option<String>,
     pub(crate) fork_from: Option<String>,
     pub(crate) seed_history_replay: bool,
     pub(crate) notice: Option<(String, Vec<String>)>,
+    /// The store a pending sandboxed fork copies from, and the fork.
+    pub(crate) fork_copy: Option<(PathBuf, Box<crate::session::Instance>)>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum AcpContextUse {
+pub(crate) enum AcpContextUse<'a> {
     Launch,
+    NativeLaunch(&'a crate::acp::establishment::EstablishmentTarget),
     Attach,
 }
 
@@ -225,7 +242,7 @@ pub(crate) fn prepare_acp_context(
     id: &str,
     agent: Option<&str>,
     generation: u64,
-    usage: AcpContextUse,
+    usage: AcpContextUse<'_>,
     continuation: crate::acp::supervisor::SandboxContinuation,
 ) -> Result<AcpLaunchContext> {
     let storage = crate::session::Storage::new_unwatched(profile)?;
@@ -267,6 +284,31 @@ pub(crate) fn prepare_acp_context(
         if matches!(usage, AcpContextUse::Attach) && (pending || unproven_old_id) {
             bail!("runner predates its sandbox content reset; a fresh launch is required");
         }
+        use crate::acp::establishment::EstablishmentTarget;
+        if let AcpContextUse::NativeLaunch(
+            EstablishmentTarget::Load { session_id, .. } | EstablishmentTarget::Fork { session_id },
+        ) = usage
+        {
+            let terminal_import = matches!(
+                continuation,
+                crate::acp::supervisor::SandboxContinuation::ImportTerminal
+            );
+            let denied = instance.sandbox_content_resets.iter().any(|reset| {
+                if reset.tool != instance.tool {
+                    return false;
+                }
+                let retired = reset.retired_structured.contains(session_id);
+                if reset.structured.pending {
+                    agent.is_none_or(|agent| reset.agent == agent)
+                        && (terminal_import || (retired && reset.structured.generation.is_none()))
+                } else {
+                    foreign_adapter && retired
+                }
+            });
+            if denied {
+                bail!("the saved conversation cannot be used after the sandbox history reset");
+            }
+        }
         let notice =
             claim_context_reset(instance, agent, NativeContextView::Structured, generation);
         let (stored_session_id, fork_from, seed_history_replay) = match continuation {
@@ -296,6 +338,10 @@ pub(crate) fn prepare_acp_context(
             fork_from,
             seed_history_replay,
             notice,
+            fork_copy: instance
+                .fork_source_store
+                .clone()
+                .map(|store| (store, Box::new(instance.clone()))),
         })
     })
 }
@@ -304,11 +350,7 @@ pub(crate) fn prepare_terminal_launch_context(
     instance: &mut crate::session::Instance,
     agent: &str,
 ) -> Result<Option<(String, Vec<String>)>> {
-    if !instance.is_sandboxed()
-        || !instance.sandbox_content_resets.iter().any(|reset| {
-            reset.tool == instance.tool && reset.agent == agent && reset.terminal.pending
-        })
-    {
+    if !instance.is_sandboxed() || !terminal_reset_pending(instance, agent) {
         return Ok(None);
     }
     let generation = instance.lifecycle_generation;
@@ -350,7 +392,7 @@ pub(crate) fn prepare_terminal_launch_context(
 }
 
 pub(crate) fn acknowledge_context_reset(
-    profile: &str,
+    storage: &crate::session::Storage,
     id: &str,
     view: NativeContextView,
     generation: u64,
@@ -360,7 +402,7 @@ pub(crate) fn acknowledge_context_reset(
     if slots.is_empty() {
         return Ok(());
     }
-    crate::session::Storage::new_unwatched(profile)?.update(|instances, _| {
+    storage.update(|instances, _| {
         let instance = instances
             .iter_mut()
             .find(|instance| instance.id == id)
@@ -736,7 +778,7 @@ pub(crate) fn revoke_content_root(app: &Path, instance: &str, root: &AnchoredDir
 pub(crate) fn certify_owned_test_root(app: &Path, instance: &str, path: &Path) -> Result<()> {
     certify_test_content(app, instance, path, &[])
 }
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn certify_test_content(
     app: &Path,
     instance: &str,
@@ -4772,6 +4814,18 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(prepare_acp_context(
+            "default",
+            &instance.id,
+            Some("claude"),
+            9,
+            AcpContextUse::NativeLaunch(&crate::acp::establishment::EstablishmentTarget::Load {
+                session_id: "terminal-context".into(),
+                import: true,
+            }),
+            SandboxContinuation::ImportTerminal,
+        )
+        .is_err());
         let reset_import = prepare_acp_context(
             "default",
             &instance.id,
@@ -4867,6 +4921,38 @@ mod tests {
             context.stored_session_id.is_none(),
             "the retired adapter context is not resumed"
         );
+        use crate::acp::establishment::EstablishmentTarget;
+        for target in [
+            EstablishmentTarget::Load {
+                session_id: "retired-adapter-context".into(),
+                import: false,
+            },
+            EstablishmentTarget::Fork {
+                session_id: "retired-adapter-context".into(),
+            },
+        ] {
+            assert!(
+                prepare_acp_context(
+                    "default",
+                    &instance.id,
+                    None,
+                    2,
+                    AcpContextUse::NativeLaunch(&target),
+                    crate::acp::supervisor::SandboxContinuation::Persisted,
+                )
+                .is_err(),
+                "Native launch must not send a retired id to the unproven adapter"
+            );
+        }
+        prepare_acp_context(
+            "default",
+            &instance.id,
+            None,
+            3,
+            AcpContextUse::NativeLaunch(&EstablishmentTarget::New),
+            crate::acp::supervisor::SandboxContinuation::Fresh,
+        )
+        .expect("an explicit fresh launch does not use a retired id");
     }
 
     /// A stage built while a container could still have been writing is not

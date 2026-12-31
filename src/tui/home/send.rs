@@ -25,6 +25,8 @@ pub(super) enum Dropped {
     Refused(&'static str),
 }
 
+pub(super) const UNREADABLE_REPLY_CONFIG: &str = "AoE could not read its configuration, so it does not know which keys to send. Nothing was sent. Fix the config file, then try again.";
+
 /// Map a decision to its agent-defined keystroke sequence. Pure and
 /// tmux-free so the choice-to-field mapping is unit-testable without a
 /// real pane; `execute_permission_response` is the only caller.
@@ -154,6 +156,7 @@ impl HomeView {
         };
         let refusal = refusal.as_str();
         if self.defer_runtime_dialogs
+            || self.runtime_dialog_input_blocked()
             || !self.deferred_refusal_dialog.is_empty()
             || self.confirm_dialog.is_some()
         {
@@ -293,7 +296,7 @@ impl HomeView {
 
     pub(super) fn promote_deferred_refusal(&mut self) -> bool {
         // Do not cover another visible modal: its mouse or keyboard handler may own input.
-        if self.has_non_live_send_overlay() {
+        if self.runtime_dialog_input_blocked() || self.has_non_live_send_overlay() {
             return false;
         }
         if !self.deferred_refusal_dialog.is_empty() {
@@ -329,9 +332,8 @@ impl HomeView {
     }
 
     pub(super) fn keep_refused_send_as_draft(&mut self) {
-        if !self.deferred_refusal_dialog.is_empty() {
-            return;
-        }
+        // Explicit Keep Blocked discards only this reopening record, not its
+        // retained draft or any independently queued refusal diagnostic.
         if let Some((session_id, target, title, _, _)) = self.refused_send.take() {
             if self.send_drafts.contains_key(&(session_id, target)) {
                 self.flash_status(format!(
@@ -342,7 +344,10 @@ impl HomeView {
     }
 
     pub(super) fn reopen_refused_send(&mut self) {
-        if !self.deferred_refusal_dialog.is_empty() || self.info_dialog.is_some() {
+        if self.runtime_dialog_input_blocked()
+            || !self.deferred_refusal_dialog.is_empty()
+            || self.info_dialog.is_some()
+        {
             return;
         }
         if self.confirm_dialog.is_some() {
@@ -356,7 +361,8 @@ impl HomeView {
                 .iter()
                 .any(|(queued, _)| queued == id)
         }) {
-            self.keep_refused_send_as_draft();
+            // A failed Unlock still leaves this row quarantined. Preserve the
+            // reopening record until its own successful Unlock or explicit Keep.
             return;
         }
         if let Some((session_id, target, title, message, _)) = self.refused_send.take() {
@@ -494,12 +500,14 @@ impl HomeView {
         if inst.is_structured() {
             return;
         }
-        let definition = if inst.declared_agent().is_some() {
-            crate::agents::get_agent(&inst.tool)
-        } else {
-            crate::agents::execution_definition(&inst.tool, &inst.command)
-        };
-        let Some(response) = definition.and_then(|a| a.permission_response) else {
+        if inst.reply_config_unreadable() {
+            self.info_dialog = Some(InfoDialog::new("Respond Failed", UNREADABLE_REPLY_CONFIG));
+            return;
+        }
+        let Some(response) = inst
+            .quick_response_agent()
+            .and_then(|a| a.permission_response)
+        else {
             return;
         };
         let Some(tokens) = permission_response_tokens(&response, choice) else {
@@ -557,7 +565,7 @@ impl HomeView {
         if inst.is_structured()
             || crate::plugin::agent_integration::replies_configured(inst)
             || !inst
-                .declared_agent()
+                .reply_declaration()
                 .is_some_and(|current| current.same_identity(agent))
         {
             self.info_dialog = Some(InfoDialog::new(

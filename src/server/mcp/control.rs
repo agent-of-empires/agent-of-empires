@@ -549,12 +549,13 @@ impl McpServer {
             let page = self
                 .state
                 .acp_event_store
-                .replay_page(&id, since, Some(READ_PAGE));
+                .replay_page(&id, since, Some(READ_PAGE))
+                .map_err(|_| tool_error("internal", "Could not read stored output"))?;
             if params.raw {
                 let events = page
                     .events
                     .iter()
-                    .map(|(seq, event)| json!({"seq": seq, "event": event}))
+                    .map(|stored| json!({"seq": stored.seq, "event": stored.event.as_ref()}))
                     .collect();
                 return Ok(Json(Output {
                     view: View::Structured,
@@ -703,10 +704,12 @@ impl McpServer {
                 refuse_if_ignored: true,
                 origin: crate::daemon::PromptOrigin::Mcp,
             };
-            let submitted = submit_prompt(&self.state, caller, &id, submission)
-                .await
-                .map_err(|e| Box::new(prompt_refusal(&id, e)))?;
-            return Ok(send_outcome(submitted));
+            let submitted = match submit_prompt(&self.state, caller, &id, submission).await {
+                Ok(submitted) => submitted,
+                Err(error) => return Err(Box::new(prompt_refusal(&id, error).await)),
+            };
+            return send_outcome(submitted)
+                .map_err(|unavailability| Box::new(native_unavailable(unavailability)));
         }
         let Some(message) = terminal_text(message) else {
             return Err(Box::new(tool_error(
@@ -807,7 +810,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| i.view)
+            .map(|i| i.runtime)
     }
 
     /// A create's prompt for the Structured session an omitted view opened: submitted now that
@@ -835,11 +838,17 @@ impl McpServer {
                 PromptDispatch::Sent | PromptDispatch::Steered => {
                     (true, PromptDelivery::Sent, None, None)
                 }
+                PromptDispatch::Unavailable { .. } => (
+                    false,
+                    PromptDelivery::Failed,
+                    Some(NATIVE_UNAVAILABLE_MESSAGE.to_owned()),
+                    Some("native_unavailable"),
+                ),
             },
             Ok(PromptSubmitted::Replayed(_)) => unreachable!("MCP sends have no submission id"),
             // The create stands; the caller can `send` the prompt to the session it made.
             Err(error) => {
-                let refused = prompt_refusal(id, error);
+                let refused = prompt_refusal(id, error).await;
                 let message = refused
                     .structured_content
                     .as_ref()
@@ -869,6 +878,15 @@ impl McpServer {
                     "The agent is waiting on a dialog in its terminal, such as a folder-trust \
                      question. Nothing was typed: a person answers it there, then send the \
                      prompt."
+                        .to_string(),
+                ),
+                None,
+            ),
+            PaneReadiness::OmpUnreadable => (
+                false,
+                PromptDelivery::BlockedWaiting,
+                Some(
+                    "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal."
                         .to_string(),
                 ),
                 None,
@@ -990,6 +1008,10 @@ impl McpServer {
                 AGENT_BLOCKED,
                 TerminalPromptBlocker::DeclaredBlock.to_string(),
             ))),
+            PaneReadiness::OmpUnreadable => Err(Box::new(tool_error(
+                "waiting",
+                "AoE could not read Oh My Pi's screen, so the prompt was not typed. Install the Oh My Pi plugin with `aoe plugin install gh:agent-of-empires/plugin-omp`, or update it to 0.9.1 or later. You can also type the prompt in the session's terminal.",
+            ))),
             readiness if refuses_send(readiness) => Err(Box::new(tool_error(
                 "waiting",
                 "The agent is waiting on a dialog or question in its terminal, or its pane could \
@@ -1078,6 +1100,9 @@ enum PaneReadiness {
     AtPrompt,
     /// A rule matched a dialog or question waiting for a person.
     Waiting,
+    /// A bundled fallback without a pane detector could not read its screen, so AoE
+    /// could not rule out a dialog.
+    OmpUnreadable,
     /// The screen matched a blocked marker the agent's plugin integration declares, so the
     /// input box is not what takes input, whatever its status rules say.
     DeclaredBlock,
@@ -1184,17 +1209,28 @@ fn readiness_without_detector(
     if declared_block {
         return PaneReadiness::DeclaredBlock;
     }
+    let matched_waiting_rule = screen.and_then(|screen| {
+        let rules_tool = crate::tmux::status_rules::detection_tool(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+        );
+        crate::tmux::status_rules::matched_rule(&instance.source_profile, &rules_tool, screen)
+    }) == Some(crate::session::Status::Waiting);
     match crate::tmux::no_detector_verdict(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,
         screen,
     ) {
-        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::Waiting,
+        crate::tmux::NoDetectorVerdict::Waiting if matched_waiting_rule => PaneReadiness::Waiting,
+        crate::tmux::NoDetectorVerdict::Waiting => PaneReadiness::OmpUnreadable,
         crate::tmux::NoDetectorVerdict::Allowed if input_line == crate::tmux::InputLine::Draft => {
             PaneReadiness::Drafted
         }
-        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::AtPrompt,
+        // A configured Idle match is not proof of the composer. Nothing here has a
+        // prompt-box rule, so answer at once instead of waiting for a timeout.
+        crate::tmux::NoDetectorVerdict::Allowed => PaneReadiness::NoPromptRule,
         crate::tmux::NoDetectorVerdict::NotYet => PaneReadiness::NotYet,
         crate::tmux::NoDetectorVerdict::NoRule => PaneReadiness::NoPromptRule,
     }
@@ -1207,6 +1243,7 @@ fn refuses_send(readiness: PaneReadiness) -> bool {
     matches!(
         readiness,
         PaneReadiness::Waiting
+            | PaneReadiness::OmpUnreadable
             | PaneReadiness::DeclaredBlock
             | PaneReadiness::Drafted
             | PaneReadiness::Unreadable
@@ -1246,13 +1283,11 @@ pub(super) fn transcript_page(
     state: &crate::server::AppState,
     id: &str,
     since: u64,
-) -> (String, u64, bool) {
-    rendered_page(
-        state
-            .acp_event_store
-            .replay_page(id, since, Some(READ_PAGE)),
-        since,
-    )
+) -> anyhow::Result<(String, u64, bool)> {
+    let page = state
+        .acp_event_store
+        .replay_page(id, since, Some(READ_PAGE))?;
+    Ok(rendered_page(page, since))
 }
 
 fn rendered_page(page: crate::acp::event_store::ReplayPage, since: u64) -> (String, u64, bool) {
@@ -1275,9 +1310,17 @@ struct TextPage {
     cut: bool,
 }
 
-fn text_page(events: &[(u64, crate::acp::state::Event)], since: u64) -> TextPage {
+fn text_page(events: &[crate::acp::event_store::StoredEvent], since: u64) -> TextPage {
     use crate::session::conversation_summary::render_transcript_delta;
-    let render = |n: usize| render_transcript_delta(&events[..n], since).0;
+    let render = |n: usize| {
+        render_transcript_delta(
+            events[..n]
+                .iter()
+                .map(|stored| (stored.seq, stored.event.as_ref())),
+            since,
+        )
+        .0
+    };
     let whole = render(events.len());
     if whole.len() <= TEXT_PAGE_BYTES {
         return TextPage {
@@ -1300,7 +1343,7 @@ fn text_page(events: &[(u64, crate::acp::state::Event)], since: u64) -> TextPage
     let n = fits.max(1);
     TextPage {
         text: render(n),
-        last_seq: Some(events[n - 1].0),
+        last_seq: Some(events[n - 1].seq),
         cut: n < events.len(),
     }
 }
@@ -1356,7 +1399,9 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
     }
 }
 
-fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
+fn send_outcome(
+    submitted: PromptSubmitted,
+) -> Result<SendOutcome, crate::acp::state::AcpConnectionUnavailability> {
     let PromptSubmitted::Accepted {
         dispatch,
         queued_id,
@@ -1368,6 +1413,9 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
     let (disposition, reason) = match dispatch {
         PromptDispatch::Sent => (Disposition::Sent, None),
         PromptDispatch::Steered => (Disposition::Steered, None),
+        PromptDispatch::Unavailable { unavailability } => {
+            return Err(unavailability);
+        }
         PromptDispatch::Queued { reason } => (
             Disposition::Queued,
             serde_json::to_value(reason)
@@ -1375,17 +1423,37 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
                 .and_then(|v| v.as_str().map(str::to_string)),
         ),
     };
-    SendOutcome {
+    Ok(SendOutcome {
         disposition,
         reason,
         queued_id,
         seq,
         parent_session_id: None,
-    }
+    })
 }
 
-fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
+const NATIVE_UNAVAILABLE_MESSAGE: &str =
+    "Native input is unavailable; read_output before resending";
+
+fn native_unavailable(
+    unavailability: crate::acp::state::AcpConnectionUnavailability,
+) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": "native_unavailable",
+        "message": NATIVE_UNAVAILABLE_MESSAGE,
+        "unavailability": unavailability,
+    }))
+}
+
+async fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
     match error {
+        PromptSubmitError::AdmissionRefused(response) => {
+            let status = response.status();
+            match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+                Ok(bytes) => refusal(status, &bytes),
+                Err(error) => tool_error("internal", error.to_string()),
+            }
+        }
         PromptSubmitError::SessionNotFound
         | PromptSubmitError::Turn(SendTurnError::SessionNotFound) => not_found(id),
         PromptSubmitError::WorkerNotReady
@@ -1398,6 +1466,14 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             "send_failed",
             "The agent stopped after the prompt was recorded; read_output before resending it",
         ),
+        PromptSubmitError::Turn(SendTurnError::ControlStateUnavailable) => tool_error(
+            "control_state_unavailable",
+            "Session control state could not be read",
+        ),
+        PromptSubmitError::Turn(SendTurnError::Unavailable(unavailability))
+        | PromptSubmitError::Turn(SendTurnError::UnavailableAfterPublish(unavailability)) => {
+            native_unavailable(unavailability)
+        }
         PromptSubmitError::Turn(SendTurnError::ResumeFailed(e)) => tool_error(
             "busy",
             format!("The session's agent could not be resumed: {e}"),
@@ -1541,7 +1617,7 @@ mod tests {
         ] {
             let mut instance = Instance::new(case, "/tmp/aoe-mcp-draft-code");
             instance.source_profile = "default".into();
-            instance.view = View::Terminal;
+            instance.runtime = View::Terminal;
             instance.status = Status::Idle;
             crate::server::test_support::seed_instances_on_disk_for_test(
                 &instance.source_profile,
@@ -1646,7 +1722,7 @@ blocked_markers = ["reached the concurrent session limit"]
             }]);
         let mut instance = Instance::new("mcp-blocked", "/tmp/aoe-mcp-blocked");
         instance.source_profile = "default".into();
-        instance.view = View::Terminal;
+        instance.runtime = View::Terminal;
         instance.status = Status::Idle;
         instance.tool = "blocked-helper".into();
         instance.command = "blocked-helper".into();
@@ -1812,7 +1888,13 @@ blocked_markers = ["reached the concurrent session limit"]
                 false,
                 PaneReadiness::NoPromptRule,
             ),
-            ("omp-no-detector", "omp", 0, false, PaneReadiness::Waiting),
+            (
+                "omp-no-detector",
+                "omp",
+                0,
+                false,
+                PaneReadiness::OmpUnreadable,
+            ),
         ] {
             let mut instance = Instance::new(
                 &format!("mcp-one-capture-{case}"),
@@ -1977,6 +2059,48 @@ blocked_markers = ["reached the concurrent session limit"]
         }
     }
 
+    #[test]
+    fn readiness_without_detector_maps_configured_rules_to_their_own_readiness() {
+        use crate::tmux::InputLine::Empty;
+        const PROFILE: &str = "mcp-no-detector-readiness-test";
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(PROFILE);
+        let rule =
+            |status: crate::agents::HookStatus, text: &str| crate::session::config::StatusRule {
+                status,
+                contains: Some(text.to_string()),
+                regex: None,
+            };
+        let mut config = crate::session::Config::default();
+        config
+            .agents
+            .entry("custom-agent".to_string())
+            .or_default()
+            .status_rules = vec![
+            rule(crate::agents::HookStatus::Idle, "composer ready"),
+            rule(crate::agents::HookStatus::Waiting, "confirm?"),
+            rule(crate::agents::HookStatus::Running, "working"),
+        ];
+        crate::tmux::status_rules::install_from_config(PROFILE, &config);
+        let mut instance = Instance::new("mcp-ready-map", "/tmp/aoe-mcp-ready-map");
+        instance.source_profile = PROFILE.into();
+        instance.tool = "custom-agent".into();
+        // (screen, readiness)
+        let cases = [
+            ("composer ready", PaneReadiness::NoPromptRule),
+            ("confirm?", PaneReadiness::Waiting),
+            ("working", PaneReadiness::NotYet),
+            ("plain output", PaneReadiness::NoPromptRule),
+        ];
+        for (screen, want) in cases {
+            assert_eq!(
+                readiness_without_detector(&instance, Some(screen), Empty, false),
+                want,
+                "{screen}"
+            );
+        }
+    }
+
     /// The codes a caller acts on pass through, the rest are named by status, and a
     /// plain-text body becomes the message.
     #[test]
@@ -2126,21 +2250,65 @@ blocked_markers = ["reached the concurrent session limit"]
             let result = terminal_refusal("s", error).await;
             assert_eq!(result.structured_content.unwrap()["code"], code);
         }
+        let unavailable = crate::acp::state::AcpConnectionUnavailability {
+            source: crate::acp::state::AcpConnectionSource::Sdk,
+            cause: crate::acp::state::AcpConnectionCause::IncomingEnded,
+            phase: crate::acp::state::AcpConnectionPhase::Established,
+        };
         let prompt_cases = [
             (
                 PromptSubmitError::Enqueue(StatusCode::TOO_MANY_REQUESTS, "queue is full".into()),
                 "busy",
             ),
             (PromptSubmitError::WorkerNotReady, "busy"),
+            (
+                PromptSubmitError::Turn(SendTurnError::ControlStateUnavailable),
+                "control_state_unavailable",
+            ),
             // Already in the transcript, so a retry would record it twice.
             (
                 PromptSubmitError::Turn(SendTurnError::WorkerLostAfterPublish),
                 "send_failed",
             ),
+            (
+                PromptSubmitError::Turn(SendTurnError::Unavailable(unavailable)),
+                "native_unavailable",
+            ),
+            (
+                PromptSubmitError::Turn(SendTurnError::UnavailableAfterPublish(unavailable)),
+                "native_unavailable",
+            ),
         ];
         for (error, code) in prompt_cases {
-            let result = prompt_refusal("s", error);
-            assert_eq!(result.structured_content.unwrap()["code"], code);
+            let result = prompt_refusal("s", error).await;
+            let content = result.structured_content.unwrap();
+            assert_eq!(content["code"], code);
+            if code == "native_unavailable" {
+                assert_eq!(content["unavailability"], json!(unavailable));
+                assert!(content["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read_output before resending"));
+            }
         }
+        let result = prompt_refusal(
+            "s",
+            PromptSubmitError::AdmissionRefused(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({
+                        "error": "worker_capacity",
+                        "message": "No worker capacity",
+                    })),
+                )
+                    .into_response(),
+            ),
+        )
+        .await;
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["code"], "busy");
+        assert_eq!(content["http_error"], "worker_capacity");
+        assert_eq!(content["http_status"], 503);
+        assert_eq!(content["message"], "No worker capacity");
     }
 }

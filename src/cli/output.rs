@@ -5,6 +5,10 @@ use std::io::Write;
 use anyhow::Result;
 use serde::Serialize;
 
+pub(super) fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

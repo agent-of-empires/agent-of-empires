@@ -1465,11 +1465,20 @@ fn another_quarantine_cannot_consume_the_refused_send() {
         env.view.apply_session_feed_before_input();
         drop(send);
         env.view.apply_session_feed_before_input();
+        assert!(env.view.info_dialog.is_none());
+        // App applies the feed before taking the native preparation. On a
+        // healthy connection the lost receipt must be taken as a refusal,
+        // not superseded by the other row's not-yet-drawn confirmation.
         env.view.apply_session_feed();
-        assert_eq!(
-            env.view.info_dialog.as_ref().unwrap().title(),
-            "Send Failed"
-        );
+        assert!(env.view.confirm_dialog.is_none());
+        assert!(env.view.pending_native_attachment.is_some());
+        assert!(env.view.take_native_attachment().is_none());
+        assert!(env.view.pending_native_attachment.is_none());
+        let refusal = env.view.info_dialog.as_ref().unwrap();
+        assert_eq!(refusal.title(), "Send Failed");
+        assert!(refusal
+            .message()
+            .contains("was not sent: aoe cannot type into the agent right now."));
         env.view.handle_key(key(KeyCode::Enter), None);
         env.view.apply_session_feed();
         assert_eq!(
@@ -1542,6 +1551,448 @@ fn another_quarantine_cannot_consume_the_refused_send() {
             matches!(env.view.handle_key(key(KeyCode::Enter), None), Some(Action::SendMessage(id, text)) if id == owner && text == "hello"),
             "{action}"
         );
+    }
+}
+
+#[test]
+#[serial]
+fn a_known_refusal_resumes_after_an_unrelated_quarantine() {
+    use crate::daemon::SessionMutation;
+    use crate::tui::home::live_send::LiveSendTarget;
+    for (action, prompt_failure, resend_before_draw) in [
+        ("unlock", false, false),
+        ("keyboard-keep", false, false),
+        ("mouse-keep", false, false),
+        ("unlock", true, false),
+        ("unlock", false, true),
+    ] {
+        let mut env = create_test_env_with_sessions(2);
+        let owner = env.view.instance_at(0).id.clone();
+        let other = env.view.instance_at(1).id.clone();
+        let mut driver = env.view.session_feed.capture_request_driver_for_test();
+        let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+        env.view.session_feed.publish_for_test(snapshot);
+        env.view.apply_session_feed();
+        env.view.select_session_by_id(&owner);
+
+        // The at-delivery refusal is known, rather than a lost command reply.
+        env.view.refuse_send(
+            &owner,
+            LiveSendTarget::Agent,
+            "first",
+            "hello",
+            "The agent has a dialog open.",
+        );
+        env.view
+            .session_feed
+            .submit(other.clone(), SessionMutation::Stop)
+            .unwrap();
+        let stop = driver().unwrap();
+        assert_eq!(stop.id, other);
+        drop(stop); // A real unanswered row command quarantines only the other row.
+        env.view.apply_session_feed_before_input();
+        assert_eq!(
+            env.view.info_dialog.as_ref().unwrap().title(),
+            "Send Failed"
+        );
+        assert!(env.view.confirm_dialog.is_none());
+        assert!(env.view.session_feed.can_submit(&owner));
+        assert!(!env.view.session_feed.can_submit(&other));
+        env.view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(
+            env.view.pending_indeterminate_resolution.as_deref(),
+            Some(other.as_str())
+        );
+        assert!(env.view.refused_send_belongs_to(&owner));
+        assert!(env.view.send_message_dialog.is_none());
+        let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+        env.view.session_feed.publish_for_test(snapshot);
+        env.view.apply_session_feed();
+        assert!(env.view.session_feed.current_snapshot_applied());
+
+        match action {
+            "unlock" => {
+                env.view.handle_key(key(KeyCode::Left), None);
+                env.view.handle_key(key(KeyCode::Enter), None);
+            }
+            "keyboard-keep" => {
+                env.view.handle_key(key(KeyCode::Enter), None);
+            }
+            "mouse-keep" => {
+                let theme = crate::tui::styles::load_theme("empire");
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        env.view.render(frame, area, &theme, None);
+                    })
+                    .unwrap();
+                let no = env
+                    .view
+                    .confirm_dialog
+                    .as_ref()
+                    .unwrap()
+                    .no_button_area_for_test();
+                assert!(no.width > 0);
+                assert!(env
+                    .view
+                    .handle_dialog_click(no.x + no.width / 2, no.y + no.height / 2));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(env.view.session_feed.can_submit(&other), action == "unlock");
+        assert!(env.view.session_feed.can_submit(&owner));
+        assert!(env.view.refused_send_belongs_to(&owner));
+        assert!(env.view.confirm_dialog.is_none());
+        assert!(env.view.send_message_dialog.is_none());
+        env.view.apply_session_feed_before_input();
+        assert!(env.view.send_message_dialog.is_none(), "no unseen composer");
+
+        if resend_before_draw {
+            // The person can explicitly reopen the still-retained draft before
+            // draw. A successful admission must clear even the already-shown
+            // refusal's reopening record, not only an undrawn diagnostic.
+            let title = env.view.instance_at(0).title.clone();
+            env.view
+                .open_send_dialog_for(owner.clone(), &title, LiveSendTarget::Agent, None);
+            let Some(Action::SendMessage(id, text)) =
+                env.view.handle_key(key(KeyCode::Enter), None)
+            else {
+                panic!("resubmit the draft");
+            };
+            assert_eq!(id, owner);
+            assert_eq!(text, "hello");
+            env.view
+                .prepare_send_target(&owner, LiveSendTarget::Agent, text, None)
+                .unwrap();
+            let admitted = driver().unwrap();
+            assert_eq!(admitted.id, owner);
+            assert!(!env.view.refused_send_belongs_to(&owner));
+            env.view.apply_session_feed();
+            assert!(env.view.send_message_dialog.is_none());
+            assert!(env.view.info_dialog.is_none());
+            assert!(env.view.pending_native_attachment.is_some());
+            // The actual admission is the boundary under test, not tmux delivery.
+            drop(admitted);
+            continue;
+        }
+
+        if prompt_failure {
+            // A genuine prompt-failure announcement wins the next draw over the composer.
+            let instance = env.view.get_instance(&other).unwrap().clone();
+            let mut row = crate::server::api::sessions::session_response_from_instance(&instance);
+            row.initial_prompt_error = Some("the agent was not ready".into());
+            env.view.announce_prompt_failure(&row);
+            env.view.apply_session_feed();
+            assert_eq!(
+                env.view.info_dialog.as_ref().unwrap().title(),
+                "Prompt not delivered"
+            );
+            assert!(env.view.send_message_dialog.is_none());
+            assert!(env.view.refused_send_belongs_to(&owner));
+            env.view.handle_key(key(KeyCode::Enter), None);
+        }
+        env.view.apply_session_feed();
+        assert!(env.view.info_dialog.is_none());
+        assert!(env.view.confirm_dialog.is_none());
+        assert!(
+            env.view.send_message_dialog.is_some(),
+            "{action}: resume A at draw"
+        );
+        assert!(!env.view.refused_send_belongs_to(&owner));
+        assert_eq!(
+            env.view
+                .send_drafts
+                .get(&(owner.clone(), LiveSendTarget::Agent))
+                .map(String::as_str),
+            Some("hello"),
+        );
+        assert!(
+            matches!(env.view.handle_key(key(KeyCode::Enter), None), Some(Action::SendMessage(id, text)) if id == owner && text == "hello"),
+            "{action}"
+        );
+    }
+}
+
+/// A waking Enter submits B's terminal draft while A's unanswered Stop is
+/// queued. App's feed-before-take order must preserve B's prepared continuation.
+#[test]
+#[serial]
+fn pending_terminal_send_settles_before_an_unrelated_runtime_confirmation() {
+    use crate::daemon::{SessionMutation, TerminalTarget, TerminalTargetStatus};
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::home::panes::PaneIntent;
+    use crate::tui::session_feed::SessionRequest;
+
+    let mut env = create_test_env_with_sessions(2);
+    let owner = env.view.instance_at(0).id.clone();
+    let other = env.view.instance_at(1).id.clone();
+    env.view.mutate_instance(&owner, |instance| {
+        instance.auxiliary = vec![crate::session::AuxiliaryObservation {
+            target: crate::session::AuxiliaryTarget::Host { index: 0 },
+            pane: crate::session::PaneObservation {
+                state: crate::session::PanePresence::Alive,
+                tmux_session: Some("aoe_test_term".into()),
+                legacy_tool: None,
+            },
+        }];
+    });
+    let mut driver = env.view.session_feed.capture_request_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&owner);
+    let title = env.view.instance_at(0).title.clone();
+    env.view.open_send_dialog_for(
+        owner.clone(),
+        &title,
+        LiveSendTarget::Terminal,
+        Some("hello terminal"),
+    );
+    env.view
+        .session_feed
+        .submit(other.clone(), SessionMutation::Stop)
+        .unwrap();
+    let stop = driver().unwrap();
+    assert_eq!(stop.id, other);
+    drop(stop);
+    env.view.apply_session_feed_before_input();
+    assert!(env.view.confirm_dialog.is_none());
+    let Some(Action::SendMessage(id, text)) = env.view.handle_key(key(KeyCode::Enter), None) else {
+        panic!("the waking Enter must submit the terminal composer");
+    };
+    assert_eq!(id, owner);
+    assert_eq!(text, "hello terminal");
+    env.view
+        .prepare_send_target(&owner, LiveSendTarget::Terminal, text, None)
+        .unwrap();
+    let send = driver().unwrap();
+    assert_eq!(send.id, owner);
+    assert!(matches!(
+        &send.request,
+        SessionRequest::EnsureAuxiliary { target, .. }
+            if matches!(target, crate::session::AuxiliaryTarget::Host { index: 0 })
+    ));
+    // Match App's tick order, including a tick with the receipt still pending.
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.take_native_attachment().is_none());
+    assert!(env.view.pending_native_attachment.is_some());
+    let applied = env.view.session_feed.applied_snapshot().unwrap();
+    let row = applied
+        .contents
+        .sessions
+        .iter()
+        .find(|row| row.id == owner)
+        .unwrap();
+    send.prepared(
+        applied.cursor.clone(),
+        TerminalTarget {
+            tmux_session: "aoe_test_term".into(),
+            status: TerminalTargetStatus::Alive,
+            agent_process_confirmed: false,
+            agent_pane_id: None,
+            agent_pane_identity: None,
+            input_pane: None,
+            lifecycle_generation: row.lifecycle_generation,
+            profile: row.profile.clone(),
+        },
+    );
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_none());
+    let ready = env
+        .view
+        .take_native_attachment()
+        .expect("B's prepared send survives A");
+    assert_eq!(ready.id, owner);
+    assert!(matches!(
+        &ready.intent,
+        PaneIntent::Send { message, target: LiveSendTarget::Terminal } if message == "hello terminal"
+    ));
+    assert!(ready.lease.is_valid());
+    // No tmux text is sent in this fixture: App would deliver this exact
+    // continuation before the next feed/draw. A can now be offered visibly.
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(other.as_str())
+    );
+}
+
+/// The mount and the active Structured composer both own the next input, not a
+/// runtime confirmation that has not been offered yet.
+#[tokio::test]
+#[serial]
+async fn runtime_confirmation_waits_for_the_structured_composer() {
+    use crate::daemon::SessionMutation;
+    use crate::tui::structured_view::embedded::EmbeddedView;
+    let mut env = create_test_env_with_sessions(2);
+    let owner = env.view.instance_at(0).id.clone();
+    let other = env.view.instance_at(1).id.clone();
+    let mut driver = env.view.session_feed.capture_request_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&owner);
+    env.view.view_mode = ViewMode::Structured;
+    // The actual App marks a mount pending before it installs/activates the view.
+    env.view.structured_preview_pending = true;
+    env.view
+        .session_feed
+        .submit(other.clone(), SessionMutation::Stop)
+        .unwrap();
+    let lost = driver().unwrap();
+    assert_eq!(lost.id, other);
+    drop(lost);
+    env.view.apply_session_feed_before_input();
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(!env.view.session_feed.can_submit(&other));
+    let mut view = EmbeddedView::for_test(&owner);
+    view.activate();
+    view.handle_event(crossterm::event::Event::Paste("structured draft".into()))
+        .await
+        .unwrap();
+    assert_eq!(view.composer_text(), "structured draft");
+    env.view.structured_preview_pending = false;
+    env.view.structured_preview = Some(view);
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.structured_preview.as_ref().unwrap().is_active());
+    // Leaving the view really releases the input; only now can Home offer A.
+    env.view.structured_preview.as_mut().unwrap().deactivate();
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(other.as_str())
+    );
+    env.view.handle_key(key(KeyCode::Enter), None); // visible Keep Blocked
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(!env.view.session_feed.can_submit(&other));
+    assert_eq!(
+        env.view
+            .structured_preview
+            .as_ref()
+            .unwrap()
+            .composer_text(),
+        "structured draft"
+    );
+}
+
+#[test]
+#[serial]
+fn failed_unlock_preserves_the_refused_send_for_a_later_successful_unlock() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    let (mut env, native, ids) = a_pending_send(1, "hello");
+    let id = &ids[0];
+    drop(native);
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Send Failed"
+    );
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(id.as_str())
+    );
+    // The runtime is still disconnected, so Unlock cannot resolve the row.
+    env.view.handle_key(key(KeyCode::Left), None);
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Quarantine Retained"
+    );
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(!env.view.session_feed.can_submit(id));
+    assert!(env.view.refused_send_belongs_to(id));
+    assert!(env.view.send_message_dialog.is_none());
+    let _reconnected = env.view.session_feed.command_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, id, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    assert!(env.view.session_feed.current_snapshot_applied());
+    assert!(env.view.send_message_dialog.is_none());
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    for c in "Resolve unknown runtime change".chars() {
+        env.view.handle_key(key(KeyCode::Char(c)), None);
+    }
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(id.as_str())
+    );
+    env.view.handle_key(key(KeyCode::Left), None);
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.session_feed.can_submit(id));
+    assert!(!env.view.refused_send_belongs_to(id));
+    assert!(env.view.send_message_dialog.is_some());
+    assert_eq!(
+        env.view
+            .send_drafts
+            .get(&(id.clone(), LiveSendTarget::Agent))
+            .map(String::as_str),
+        Some("hello")
+    );
+    assert!(
+        matches!(env.view.handle_key(key(KeyCode::Enter), None), Some(Action::SendMessage(session, text)) if session == *id && text == "hello")
+    );
+}
+
+#[test]
+#[serial]
+fn unknown_outcome_labels_distinguish_same_title_sessions_by_project_path() {
+    use crate::daemon::SessionMutation;
+    let mut env = create_test_env_with_sessions(2);
+    let ids = [
+        env.view.instance_at(0).id.clone(),
+        env.view.instance_at(1).id.clone(),
+    ];
+    for id in &ids {
+        env.view
+            .mutate_instance(id, |instance| instance.title = "same-title".into());
+    }
+    let mut driver = env.view.session_feed.capture_request_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &ids[0], "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    for id in &ids {
+        env.view
+            .session_feed
+            .submit(id.clone(), SessionMutation::Stop)
+            .unwrap();
+        let command = driver().unwrap();
+        assert_eq!(command.id, *id);
+        drop(command);
+        env.view.apply_session_feed_before_input();
+    }
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_some());
+    let theme = crate::tui::styles::load_theme("empire");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            env.view.render(frame, area, &theme, None);
+        })
+        .unwrap();
+    let message = (0..40)
+        .map(|y| {
+            (0..120)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(message.contains("same-title (/tmp/0)"));
+    assert!(message.contains("same-title (/tmp/1)"));
+    for id in &ids {
+        assert!(!message.contains(id));
     }
 }
 

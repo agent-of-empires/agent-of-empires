@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { ProjectsSection } from "../ProjectsSection";
 import type { ProjectInfo, RepoGroup } from "../../lib/types";
 
-afterEach(cleanup);
+const OPEN = "aoe-projects-section-expanded";
+
+beforeEach(() => localStorage.setItem(OPEN, "true"));
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 function emptyProject(repoPath: string, over: Partial<RepoGroup> = {}): RepoGroup {
   const name = repoPath.split("/").pop() ?? repoPath;
@@ -38,6 +44,20 @@ function renderSection(props: Partial<Parameters<typeof ProjectsSection>[0]> = {
 }
 
 describe("ProjectsSection", () => {
+  it("starts closed with a count, and a filter opens it without storing that", () => {
+    localStorage.clear();
+    renderSection();
+    const toggle = screen.getByTestId("sidebar-projects-toggle");
+    expect(toggle.textContent).toContain("(1)");
+    expect(screen.queryByTestId("sidebar-project-row")).toBeNull();
+    cleanup();
+
+    renderSection({ query: "alp" });
+    fireEvent.click(screen.getByTestId("sidebar-projects-toggle"));
+    expect(screen.getByTestId("sidebar-project-row")).toBeTruthy();
+    expect(localStorage.getItem(OPEN)).toBeNull();
+  });
+
   it("renders the row with its base branch, adds a project, and starts a session", () => {
     const h = renderSection({
       projects: [

@@ -98,6 +98,8 @@ impl HomeView {
         self.split_terminal_min_height = config.session.split_terminal_min_height;
         self.show_diagnostics = config.session.show_diagnostics_pane;
         self.show_shortcut_bar = config.session.show_shortcut_bar;
+        let terminal_row_changed = self.show_terminal_row != config.session.show_terminal_row;
+        self.show_terminal_row = config.session.show_terminal_row;
         self.set_link_prefixes(&config.session.preview_link_prefixes);
         self.agent_clipboard_forward =
             config.tmux.clipboard != crate::session::config::TmuxSettingMode::Disabled;
@@ -126,7 +128,10 @@ impl HomeView {
         if unread_changed {
             self.unread_indicator_changed();
         }
-        if unread_changed || (hide_snoozed_changed && self.hide_stopped_in_groups) {
+        if unread_changed
+            || terminal_row_changed
+            || (hide_snoozed_changed && self.hide_stopped_in_groups)
+        {
             self.rebuild_flat_items_keeping_cursor();
             self.update_selected();
         }

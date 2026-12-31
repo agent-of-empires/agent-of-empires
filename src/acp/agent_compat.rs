@@ -16,16 +16,6 @@ fn floor(version: &str) -> semver::Version {
     semver::Version::parse(version).expect("version floors must be valid semver")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VersionGate {
-    pub expected: ExpectedAgent,
-    pub binary: &'static str,
-    pub package_name: &'static str,
-    pub min_version: &'static str,
-    pub install_command: &'static str,
-    pub auto_install: bool,
-}
-
 /// The adapter aoe is trying to launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExpectedAgent {
@@ -94,6 +84,10 @@ struct CompatibilityPolicy {
 }
 
 impl ExpectedAgent {
+    pub fn min_version(self) -> Option<semver::Version> {
+        self.policy().min_version
+    }
+
     fn policy(self) -> CompatibilityPolicy {
         match self {
             Self::ClaudeAgentAcp => CompatibilityPolicy {
@@ -265,11 +259,18 @@ impl StartupErrorDetail {
             ),
             Self::MissingAgentInfo {
                 expected_package,
+                required,
                 install_command,
                 ..
-            } => format!(
-                "The connector did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
-            ),
+            } => {
+                let requirement = required
+                    .as_ref()
+                    .map(|min| format!(" >={min}"))
+                    .unwrap_or_default();
+                format!(
+                    "The connector did not report its package version. aoe requires {expected_package}{requirement}. Run: {install_command}",
+                )
+            }
             Self::MismatchedAgentName {
                 expected,
                 received,
@@ -342,6 +343,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
         if policy.fail_on_missing_agent_info {
             return Err(StartupError::MissingAgentInfo {
                 expected_package: policy.expected_name.unwrap_or("(unspecified)").to_string(),
+                required: policy.min_version.as_ref().map(ToString::to_string),
                 install_command,
                 auto_install,
             });
@@ -369,6 +371,7 @@ pub fn validate(expected: ExpectedAgent, init: &InitializeResponse) -> Result<()
                         .expected_name
                         .unwrap_or(info.name.as_str())
                         .to_string(),
+                    required: Some(min.to_string()),
                     install_command,
                     auto_install,
                 });
@@ -534,33 +537,6 @@ fn auto_install_for(expected: ExpectedAgent) -> bool {
         .is_some()
 }
 
-pub fn version_gate_for(expected: ExpectedAgent) -> Option<VersionGate> {
-    let (binary, package_name, min_version) = match expected {
-        ExpectedAgent::ClaudeAgentAcp => (
-            "claude-agent-acp",
-            "@agentclientprotocol/claude-agent-acp",
-            CLAUDE_AGENT_ACP_MIN_VERSION,
-        ),
-        ExpectedAgent::OpenCode => ("opencode", "OpenCode", OPENCODE_MIN_VERSION),
-        _ => return None,
-    };
-    Some(VersionGate {
-        expected,
-        binary,
-        package_name,
-        min_version,
-        install_command: crate::acp::install_hints::install_hint_for(binary)
-            .unwrap_or("(see project docs)"),
-        auto_install: crate::acp::install_hints::npm_package_for(binary).is_some(),
-    })
-}
-
-pub fn version_gates() -> impl Iterator<Item = VersionGate> {
-    [ExpectedAgent::ClaudeAgentAcp, ExpectedAgent::OpenCode]
-        .into_iter()
-        .filter_map(version_gate_for)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,12 +666,6 @@ mod tests {
             (ClaudeAgentAcp, Some((CLAUDE, "999.0.0")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "0.103.0+build")), None),
             (ClaudeAgentAcp, Some((CLAUDE, "v0.103.0")), None),
-            (ClaudeAgentAcp, None, Some("missing_agent_info")),
-            (
-                ClaudeAgentAcp,
-                Some((CLAUDE, "")),
-                Some("missing_agent_info"),
-            ),
             (
                 ClaudeAgentAcp,
                 Some((CLAUDE, "not-semver")),
@@ -715,7 +685,6 @@ mod tests {
             ),
             (OpenCode, Some(("OpenCode", OPENCODE_MIN_VERSION)), None),
             (OpenCode, Some(("OpenCode", "1.17.9")), None),
-            (OpenCode, None, Some("missing_agent_info")),
             (
                 OpenCode,
                 Some(("opencode", OPENCODE_MIN_VERSION)),
@@ -817,6 +786,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn missing_agent_info_reports_the_launched_adapters_minimum() {
+        for (agent, package, minimum) in [
+            (
+                ExpectedAgent::ClaudeAgentAcp,
+                CLAUDE,
+                CLAUDE_AGENT_ACP_MIN_VERSION,
+            ),
+            (ExpectedAgent::OpenCode, "OpenCode", OPENCODE_MIN_VERSION),
+        ] {
+            for info in [None, Some((package, "  "))] {
+                let err = validate(agent, &init(info)).unwrap_err();
+                assert_eq!(err.kind(), "missing_agent_info");
+                assert!(
+                    err.user_message()
+                        .contains(&format!("{package} >={minimum}")),
+                    "{agent:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_agent_info_stored_before_required_version_still_reads() {
+        let detail: StartupErrorDetail = serde_json::from_value(serde_json::json!({
+            "kind": "missing_agent_info",
+            "expected_package": "OpenCode",
+            "install_command": "install",
+        }))
+        .expect("an old event reads");
+        assert!(detail
+            .user_message()
+            .contains("requires OpenCode. Run: install"));
+        let written = serde_json::to_value(&detail).expect("serializes");
+        assert!(written.get("required").is_none(), "{written}");
     }
 
     #[test]

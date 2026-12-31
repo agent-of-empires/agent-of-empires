@@ -18,6 +18,7 @@ pub(crate) struct TokenState {
 /// Manages auth tokens with rotation and grace periods.
 pub struct TokenManager {
     state: RwLock<TokenState>,
+    pinned: bool,
 }
 
 pub const DEFAULT_TOKEN_GRACE: Duration = Duration::from_secs(300);
@@ -36,6 +37,14 @@ impl TokenManager {
                 lifetime,
                 grace,
             }),
+            pinned: false,
+        }
+    }
+
+    pub fn pinned(token: String, lifetime: Duration, grace: Duration) -> Self {
+        Self {
+            pinned: true,
+            ..Self::with_grace(Some(token), lifetime, grace)
         }
     }
 
@@ -88,6 +97,15 @@ impl TokenManager {
         self.state.read().await.current.clone()
     }
 
+    /// Host-supplied credentials are not published in the Daemon's URLs.
+    pub async fn url_token(&self) -> Option<String> {
+        if self.pinned {
+            None
+        } else {
+            self.current_token().await
+        }
+    }
+
     pub async fn lifetime_secs(&self) -> u64 {
         self.state.read().await.lifetime.as_secs()
     }
@@ -106,8 +124,11 @@ impl TokenManager {
         self.state.read().await.previous.is_some()
     }
 
-    /// Rotate.
-    pub async fn rotate(&self) -> tokio::time::Instant {
+    /// Rotate a generated token and return the end of its grace period.
+    pub async fn rotate(&self) -> Option<tokio::time::Instant> {
+        if self.pinned {
+            return None;
+        }
         let mut state = self.state.write().await;
         let new_token = generate_token();
         let grace = state.grace;
@@ -135,7 +156,7 @@ impl TokenManager {
             grace_secs = grace.as_secs(),
             "auth token rotated"
         );
-        grace_expires
+        Some(grace_expires)
     }
 
     /// Spawn a background rotation task.
@@ -145,7 +166,9 @@ impl TokenManager {
             loop {
                 let lifetime = manager.state.read().await.lifetime;
                 tokio::time::sleep(lifetime).await;
-                let grace_expires = manager.rotate().await;
+                let Some(grace_expires) = manager.rotate().await else {
+                    return;
+                };
                 tokio::time::sleep_until(grace_expires).await;
                 manager.clear_previous().await;
             }
@@ -328,7 +351,7 @@ mod tests {
         let manager = TokenManager::with_grace(Some("old".into()), Duration::from_secs(60), grace);
         assert_eq!(manager.accepted_tokens().await, ["old"]);
 
-        let deadline = manager.rotate().await;
+        let deadline = manager.rotate().await.unwrap();
         let accepted = manager.accepted_tokens().await;
         assert_eq!(accepted.len(), 2);
         assert_eq!(accepted[1], "old");
@@ -352,7 +375,7 @@ mod tests {
 
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mgr = TokenManager::new(Some("old_token".to_string()), Duration::from_secs(3600));
-        mgr.rotate().await;
+        mgr.rotate().await.unwrap();
 
         // The old token stays valid through the grace window, flagged for cookie upgrade.
         assert_eq!(mgr.validate("old_token").await, (true, true));

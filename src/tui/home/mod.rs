@@ -1,5 +1,8 @@
 //! Home view - main session list and navigation
 
+pub(in crate::tui) const PREVIEW_WHEEL_MAX_BATCH: usize = 8;
+
+mod ask;
 pub(crate) mod bindings;
 mod config_refresh;
 mod creation;
@@ -205,6 +208,7 @@ pub(super) enum NamespaceIntent {
     ReorderGroup {
         switch: Option<reorder::OrderChange>,
     },
+    ArchiveUnused,
 }
 
 pub(super) enum CreationConfirmation {
@@ -333,10 +337,6 @@ pub struct HomeView {
     pub(super) storages: HashMap<String, Storage>,
     pub(super) active_profile: Option<String>,
     instances: indexmap::IndexMap<String, Instance>,
-    /// The persisted manual workspace order as this view last observed it.
-    /// The runtime publishes a merged view of it (unknown workspaces
-    /// appended), so this is what detects a peer's reorder.
-    observed_workspace_ordering: Vec<String>,
     /// Repository paths in the shared Custom order of the Repository headers.
     repository_order: Vec<String>,
     /// The Daemon's grouping and sort as of the last applied snapshot. Cleared on reconnect,
@@ -473,10 +473,12 @@ pub struct HomeView {
     pub(super) dashboard_launch: Option<super::dialogs::DashboardLaunch>,
     pub(super) dashboard_stop: Option<super::dialogs::DashboardStop>,
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
-    /// The one-line usage-count question on Home, answered with `+` or `-`.
+    /// Whether the line on Home asks the usage-count question.
     pub(super) telemetry_ask: bool,
-    /// Click targets on that line: `true` shares, `false` declines.
-    pub(super) telemetry_ask_targets: Vec<(bool, Rect)>,
+    /// How many unused Sessions the user just archived, while the line offers to do it for them.
+    pub(super) archived_unused: Option<usize>,
+    /// Click targets on that line: `true` for its `+` answer, `false` for `-`.
+    pub(super) home_ask_targets: Vec<(bool, Rect)>,
     /// Pending setting notices the schema can describe, oldest first; the first one shows.
     pub(super) setting_notices: Vec<crate::session::config::SettingNotice>,
     /// Click target of `dismiss` on that line while it is drawn.
@@ -574,6 +576,7 @@ pub struct HomeView {
     pub(super) suggestion_provider_names: HashMap<String, String>,
     pub(super) show_diagnostics: bool,
     pub(super) show_shortcut_bar: bool,
+    pub(super) show_terminal_row: bool,
     pub(super) preview_link_prefixes: Vec<String>,
     pub(super) metrics_poller: super::metrics_poller::MetricsPoller,
     pub(super) pending_metrics_refresh: bool,
@@ -635,6 +638,8 @@ pub struct HomeView {
     pub(super) tool_preview_cache: PreviewCache,
     pub(super) plugin_page_cache: PreviewCache,
     pending_plugin_page: Option<plugin_pages::PendingPluginPage>,
+    /// Lists the home terminal's row while it is selected, also when the setting hides it.
+    home_terminal_kept: bool,
     /// The page whose restart is being confirmed.
     pub(super) pending_page_restart: Option<crate::plugin::ui_state::TerminalPage>,
 
@@ -786,6 +791,7 @@ pub struct HomeView {
         crossterm::event::KeyModifiers,
     )>,
     pub(super) tool_picker_dialog: Option<super::dialogs::ToolPickerDialog>,
+    pub(super) plugin_link_picker_dialog: Option<super::dialogs::PluginLinkPickerDialog>,
 
     pub(super) file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
     pub(super) disk_watch: DiskWatchState,

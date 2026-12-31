@@ -48,7 +48,7 @@ export const OPEN_ONCE_LISTED_DEADLINE_MS = 3_000;
 
 /** Opens a Session the wizard handed off by ID once a list read has its row, so the view stacks keep
  *  their kept views. Without the row, or once the read outlasts `deadlineMs`, it opens anyway, on the
- *  standalone progress view. */
+ *  progress view inside the retained stack. */
 export async function openOnceListed(
   id: string,
   {

@@ -125,7 +125,7 @@ pub(super) fn yolo_refusal(
     ]
     .into_iter()
     .any(|view| {
-        crate::plugin::agent_integration::runs_always_yolo(
+        crate::plugin::agent_integration::runs_always_yolo_in_any_generation(
             launch,
             tool,
             view,

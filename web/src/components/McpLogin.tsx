@@ -371,10 +371,10 @@ export function McpLoginDialog({
     body = (
       <div className="space-y-2 text-xs md:text-meta">
         <p role="status" className="text-text-primary">
-          Logged in. Running sessions need a respawn.
+          Logged in. Structured sessions restart once idle.
         </p>
         {!phase.verified && (
-          <p className="text-status-warning">
+          <p className="text-status-warning-text">
             The server could not be reached to confirm the login; it was saved anyway.
           </p>
         )}

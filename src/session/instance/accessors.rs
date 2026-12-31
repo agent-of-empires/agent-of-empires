@@ -4,7 +4,7 @@
 use super::*;
 
 /// How to bind a Structured view conversation so a switch to Terminal view can carry it.
-pub const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
+pub const UNBOUND_STORE_HINT: &str = "AoE doesn't know where the agent saved it. Link it with `aoe session set-session-id <session> <conversation id> --store <folder>`, then switch again.";
 
 pub fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
@@ -87,6 +87,7 @@ impl Instance {
             ignored_at: None,
             hidden_at: None,
             snoozed_until: None,
+            unused_reset_at: None,
             unread: false,
             idle_dormant_since: None,
             pinned_at: None,
@@ -100,6 +101,7 @@ impl Instance {
             pending_attach_move: None,
             plugin_meta: std::collections::BTreeMap::new(),
             created_by_plugin: None,
+            created_from: Default::default(),
             plugin_create_idempotency: None,
             suggestion: None,
             plugin_revival_pending: false,
@@ -152,15 +154,17 @@ impl Instance {
             idempotency_key: None,
             base_branch_override: None,
             diff_base_generation: 0,
-            view: View::Terminal,
+            runtime: View::Terminal,
             agent_name: None,
             agent_model: None,
             agent_provider: None,
             acp_effort: None,
             acp_model_config: std::collections::BTreeMap::new(),
             acp_session_id: None,
+            acp_establishment: None,
             import_pending: None,
             fork_pending: None,
+            fork_source_store: None,
             terminal_rebind_pending: false,
             acp_load_session_capable: None,
             last_error_check: None,
@@ -182,6 +186,7 @@ impl Instance {
             host_terminal_takeover_owner: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
+            checked_hook_root: None,
             pi_session_path: None,
             last_error_evidence: None,
             last_error: LastError::default(),
@@ -292,23 +297,74 @@ impl Instance {
         self.execution_agent().ok()
     }
 
+    /// The declaration whose reply keys fit this pane: the one that owns it, or
+    /// the one whose program this row launches directly, with flags or through a
+    /// command override.
+    pub fn reply_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.declared_agent().or_else(|| {
+            let native = self.directly_launched_native_agent()?;
+            let config = self.declaration_config()?;
+            self.claiming_declaration(&config.session)
+                .filter(|agent| agent.contribution().command.as_deref() == Some(native.binary))
+        })
+    }
+
+    /// The native agent whose quick permission keys fit this pane, when no
+    /// declaration supplies them. A takeover keeps them for a direct launch of
+    /// the native program, flags included; a wrapper gets none.
+    pub fn quick_response_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        if self.reply_config_unreadable() || self.reply_declaration().is_some() {
+            return None;
+        }
+        crate::agents::execution_definition(&self.tool, &self.command)
+            .or_else(|| self.directly_launched_native_agent())
+    }
+
+    /// A plugin claims this tool, but the config saying who answers it cannot be read.
+    pub fn reply_config_unreadable(&self) -> bool {
+        self.may_be_declared() && self.declaration_config().is_none()
+    }
+
+    fn directly_launched_native_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        crate::agents::native_definition(&self.tool)
+            .filter(|agent| self.launch_invokes_resolved_agent_directly(agent))
+    }
+
     /// Whether structured view can carry this terminal transcript to `acp_agent`.
-    /// Resolves config only for a non-claude tool paired with a claude agent.
-    pub fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
+    /// Resolves config only for another tool paired with a transcript-sharing agent.
+    pub fn acp_transcript_cli_resumable(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> bool {
         crate::agents::acp_transcript_cli_resumable(
-            &self.execution_identity_name(acp_agent),
+            registry,
+            &self.execution_identity_name(registry, acp_agent),
             acp_agent,
         )
+    }
+
+    /// Whether `acp_agent` shares a transcript with a CLI other than this tool's name,
+    /// which only the native execution identity can then match.
+    pub fn needs_execution_identity(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> bool {
+        registry.resolved(acp_agent).is_some_and(|agent| {
+            agent.transcript_shared_with_cli
+                && agent.paired_tool.as_deref() != Some(self.tool.as_str())
+        })
     }
 
     /// As [`Self::acp_transcript_cli_resumable`], with the caller's resolved `config`.
     pub fn acp_transcript_cli_resumable_with(
         &self,
+        registry: &crate::acp::AgentRegistry,
         acp_agent: &str,
         config: &crate::session::config::SessionConfig,
     ) -> bool {
-        let identity = if self.tool == "claude"
-            || !matches!(acp_agent, "claude" | "claude-code")
+        let identity = if !self.needs_execution_identity(registry, acp_agent)
             || self.declared_agent_in(config).is_some()
         {
             self.tool.clone()
@@ -323,7 +379,7 @@ impl Instance {
             Self::execution_agent_for(&self.tool, &command, config)
                 .map_or_else(|_| self.tool.clone(), |agent| agent.name.to_string())
         };
-        crate::agents::acp_transcript_cli_resumable(&identity, acp_agent)
+        crate::agents::acp_transcript_cli_resumable(registry, &identity, acp_agent)
     }
 
     /// The ACP agent a structured switch launches; resolves config at the repo
@@ -370,8 +426,12 @@ impl Instance {
 
     /// Name of the native agent this session executes as, so a custom tool with
     /// `agent_execution_as = "claude"` counts as claude. Falls back to the tool.
-    pub fn execution_identity_name(&self, acp_agent: &str) -> String {
-        if self.tool == "claude" || !matches!(acp_agent, "claude" | "claude-code") {
+    pub fn execution_identity_name(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> String {
+        if !self.needs_execution_identity(registry, acp_agent) {
             return self.tool.clone();
         }
         self.resolved_agent()
@@ -384,15 +444,20 @@ impl Instance {
     }
 
     fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        let config = self.declaration_config()?;
+        self.tool_declaration_in(&config.session)
+    }
+
+    /// The config a declaration lookup reads; `None` when no plugin declares this tool.
+    fn declaration_config(&self) -> Option<crate::session::config::Config> {
         if !self.may_be_declared() {
             return None;
         }
-        let config = crate::session::config::repo_config::resolve_config_with_repo(
+        crate::session::config::repo_config::resolve_config_with_repo(
             &self.effective_profile(),
             Path::new(&self.project_path),
         )
-        .ok()?;
-        self.tool_declaration_in(&config.session)
+        .ok()
     }
 
     /// The in-agent command that reopens prior conversation `sid`, resolved through the
@@ -423,6 +488,22 @@ impl Instance {
             || agent.contribution().command.as_deref() == Some(self.command.as_str())
     }
 
+    /// Whether a Terminal launch of this row resumes what `acp_agent` recorded.
+    pub fn terminal_resumes_acp_transcript(
+        &self,
+        registry: &crate::acp::AgentRegistry,
+        acp_agent: &str,
+    ) -> bool {
+        self.acp_transcript_cli_resumable(registry, acp_agent) && self.declaration_resumes()
+    }
+
+    /// False under a declaration with no `resume`, whose launch cannot reopen anything.
+    pub fn declaration_resumes(&self) -> bool {
+        self.declared_agent()
+            .and_then(|declared| declared.with_definition(|agent| agent.session_support.is_none()))
+            != Some(true)
+    }
+
     fn tool_declaration_in(
         &self,
         config: &crate::session::config::SessionConfig,
@@ -437,6 +518,14 @@ impl Instance {
         {
             return None;
         }
+        self.claiming_declaration(config)
+    }
+
+    /// The registry's claim on this tool, whether or not an override hides it.
+    fn claiming_declaration(
+        &self,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         crate::plugin::agent_integration::declared_agent(
             crate::plugin::registry(),
             &self.tool,
@@ -1206,22 +1295,43 @@ impl Instance {
         self.yolo_mode
             || (!self.is_structured()
                 && self.declared_agent().is_some_and(|agent| {
-                    matches!(
-                        agent
-                            .contribution()
-                            .launch
-                            .as_ref()
-                            .and_then(|launch| launch.yolo.as_ref()),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    )
+                    agent
+                        .with_definition(|definition| {
+                            let Some(yolo) = definition.yolo.as_ref() else {
+                                return false;
+                            };
+                            if !yolo.always_on() {
+                                return false;
+                            }
+                            let generation = if definition.spans_agent_generations {
+                                self.host_agent_command(definition, None).map_or(
+                                    crate::agents::AgentGeneration::Unknown,
+                                    |command| {
+                                        crate::agents::agent_generation_for(definition, &command)
+                                    },
+                                )
+                            } else {
+                                crate::agents::AgentGeneration::Current
+                            };
+                            yolo.always_on_in(generation)
+                        })
+                        .unwrap_or(false)
                 }))
     }
 
-    /// True when this session renders in the structured (ACP) view. Rows
-    /// damaged by pre-fix writers are healed on reload by the server's
+    /// True when this Session's runtime is the worker (the structured view's ACP
+    /// runner). This is a runtime fact for the Daemon; a Client reads the surface
+    /// document (`GET /api/sessions/{id}/surfaces`) for what the Session can show.
+    /// Rows damaged by pre-fix writers are healed on reload by the server's
     /// structured row repair path.
     pub fn is_structured(&self) -> bool {
-        self.view == View::Structured
+        self.runtime == View::Structured
+    }
+
+    pub fn has_unresolved_acp_establishment(&self) -> bool {
+        self.acp_establishment
+            .as_ref()
+            .is_some_and(|authority| authority.unresolved())
     }
 
     /// Require an asserted or worker-proven native store before planning a terminal handoff.
@@ -1240,10 +1350,10 @@ impl Instance {
                 matches!(&self.resume_intent, ResumeIntent::Use(target) if target == &sid)
                     && binding.session_id == sid
                     && binding.provenance == ConversationProvenance::Asserted
-                    && binding
-                        .execution
-                        .as_ref()
-                        .is_some_and(|execution| execution.agent == "claude")
+                    && binding.execution.as_ref().is_some_and(|execution| {
+                        crate::session::capture::store::transcript_layout(&execution.agent)
+                            .is_some()
+                    })
             })
             .cloned();
         let unresolved = UNBOUND_STORE_HINT;
@@ -1279,7 +1389,14 @@ impl Instance {
             return None;
         }
         let execution = binding.execution.as_ref()?;
-        (execution.agent == "claude" && execution.filesystem == "host").then_some((sid, execution))
+        (crate::session::capture::store::transcript_layout(&execution.agent).is_some()
+            && execution.filesystem == "host")
+            .then_some((sid, execution))
+    }
+
+    /// What `before_session` printed for the launch in progress.
+    pub fn minted_host_env(&self) -> crate::acp::mcp_rewrite::McpCredentialEnv {
+        self.pending_host_env.clone().into()
     }
 
     /// Legacy route markers follow current launch configuration so alias changes stay visible.
@@ -1307,18 +1424,20 @@ impl Instance {
         Some(pin)
     }
 
-    /// Whether Claude's transcript for `sid` is where this session's agent reads it; `None`
+    /// Whether `agent`'s transcript for `sid` is where this session's agent reads it; `None`
     /// when that can't be told.
-    pub fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
+    pub fn claude_transcript_on_disk(&self, agent: &str, sid: &str) -> Option<bool> {
         if self.is_sandboxed() {
-            return crate::session::capture::claude_transcript_lookup_in(
+            return crate::session::capture::store::transcript_lookup(
+                crate::session::capture::store::transcript_layout(agent)?,
                 &self.sandbox_capture_store_dir()?,
                 &self.container_workdir(),
                 sid,
             );
         }
         let pin = self.selected_claude_store_pin();
-        crate::session::capture::claude_host_transcript_lookup(
+        crate::session::capture::store::host_transcript_lookup(
+            agent,
             &self.project_path,
             sid,
             &self.resolved_host_environment(),
@@ -1353,37 +1472,6 @@ impl Instance {
         attested
     }
 
-    /// Persist the store a worker observed for the ACP id it was just assigned,
-    /// so a dormant session can still prove it at the next terminal switch.
-    pub fn record_observed_acp_store(
-        &mut self,
-        sid: &str,
-        observed: Option<&ExecutionBinding>,
-    ) -> bool {
-        let Some(observed) = observed.filter(|o| o.agent == "claude" && o.filesystem == "host")
-        else {
-            return false;
-        };
-        if self.is_sandboxed()
-            || self.agent_session_binding.as_ref().is_some_and(|binding| {
-                binding.session_id == sid
-                    && (binding.provenance != ConversationProvenance::Observed
-                        || binding.execution.as_ref().is_some_and(|known| {
-                            known.stores == observed.stores && known.cwd == observed.cwd
-                        }))
-            })
-        {
-            return false;
-        }
-        self.agent_session_binding = Some(ConversationBinding {
-            session_id: sid.to_owned(),
-            execution: Some(observed.clone()),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-        true
-    }
-
     /// The persisted observed store for `sid`, only while its transcript still exists.
     fn persisted_observed_store(&self, sid: &str) -> Option<&ExecutionBinding> {
         let execution = self
@@ -1397,14 +1485,14 @@ impl Instance {
         let [store] = execution.stores.as_slice() else {
             return None;
         };
-        store
-            .join("projects")
-            .join(crate::session::capture::encode_claude_project_path(
-                &execution.cwd.to_string_lossy(),
-            ))
-            .join(format!("{sid}.jsonl"))
-            .is_file()
-            .then_some(execution)
+        crate::session::capture::store::transcript_path(
+            crate::session::capture::store::transcript_layout(&execution.agent)?,
+            store,
+            &execution.cwd.to_string_lossy(),
+            sid,
+        )
+        .is_file()
+        .then_some(execution)
     }
 
     fn resolved_handoff_binding(
@@ -1412,7 +1500,10 @@ impl Instance {
         sid: &str,
         worker: &ExecutionBinding,
     ) -> Result<Option<ConversationBinding>> {
-        if worker.agent != "claude" || self.is_sandboxed() || worker.filesystem != "host" {
+        if crate::session::capture::store::transcript_layout(&worker.agent).is_none()
+            || self.is_sandboxed()
+            || worker.filesystem != "host"
+        {
             return Ok(None);
         }
         let binding = ConversationBinding {
@@ -1450,6 +1541,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn custom_tool_executing_as_claude_is_transcript_resumable() {
+        let resumable = |inst: &Instance, acp| {
+            inst.acp_transcript_cli_resumable(&crate::acp::AgentRegistry::with_defaults(), acp)
+        };
         let home = tempfile::tempdir().unwrap();
         let _isolation = crate::session::test_support::isolate_app_dir_at(home.path());
         const PROFILE: &str = "custom-claude-resumable-test";
@@ -1457,12 +1551,12 @@ mod tests {
         inst.source_profile = PROFILE.to_string();
         inst.tool = "corp-claude".to_string();
         inst.command = "corp-wrapper --serve".to_string();
-        assert!(!inst.acp_transcript_cli_resumable("claude"));
+        assert!(!resumable(&inst, "claude"));
 
         declare_execution_aliases(PROFILE, &[("corp-claude", "claude")], home.path());
-        assert!(inst.acp_transcript_cli_resumable("claude"));
-        assert!(inst.acp_transcript_cli_resumable("claude-code"));
-        assert!(!inst.acp_transcript_cli_resumable("codex"));
+        assert!(resumable(&inst, "claude"));
+        assert!(resumable(&inst, "claude-code"));
+        assert!(!resumable(&inst, "codex"));
     }
 
     /// A session stored with the fallback's own command keeps its capture after
@@ -1624,7 +1718,7 @@ mod tests {
         let mut inst = Instance::new("Test Project", "/home/user/project");
         inst.group_path = "work/clients".to_string();
         inst.command = "claude --resume xyz".to_string();
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.agent_name = Some("codex".to_string());
         inst.agent_model = Some("gpt-5".to_string());
         inst.acp_session_id = Some("acp-uuid-1234".to_string());
@@ -1639,7 +1733,7 @@ mod tests {
         inst.acp_load_session_capable = Some(true);
 
         let json = serde_json::to_string(&inst).unwrap();
-        assert!(json.contains("\"view\":\"structured\""));
+        assert!(json.contains("\"runtime\":\"structured\""));
         for runtime in [
             "last_error_check",
             "last_start_time",
@@ -1667,7 +1761,7 @@ mod tests {
                 &inst.command
             )
         );
-        assert_eq!(back.view, View::Structured);
+        assert_eq!(back.runtime, View::Structured);
         assert_eq!(back.agent_name.as_deref(), Some("codex"));
         assert_eq!(back.agent_model.as_deref(), Some("gpt-5"));
         assert_eq!(back.acp_session_id.as_deref(), Some("acp-uuid-1234"));
@@ -1680,7 +1774,7 @@ mod tests {
         assert_eq!(back.acp_load_session_capable, None);
 
         let mut structured = Instance::new("Test", "/tmp/test");
-        structured.view = View::Structured;
+        structured.runtime = View::Structured;
         assert!(!serde_json::to_string(&structured)
             .unwrap()
             .contains("acp_session_id"));
@@ -1796,17 +1890,12 @@ mod tests {
             "#!/bin/sh\nexit 0\n",
         );
         let mut inst = Instance::new("claude-dormant", "/tmp");
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.acp_session_id = Some("sid-abc".to_string());
         let worker = inst.resolve_native_execution(None).unwrap().binding;
-        assert!(inst.record_observed_acp_store("sid-abc", Some(&worker)));
-        assert!(!inst.record_observed_acp_store("sid-abc", Some(&worker)));
-        let moved = ExecutionBinding {
-            stores: vec![temp.path().join("other-store")],
-            ..worker.clone()
-        };
-        assert!(inst.record_observed_acp_store("sid-abc", Some(&moved)));
-        assert!(inst.record_observed_acp_store("sid-abc", Some(&worker)));
+        let mut choice = inst.conversation_state();
+        choice.establish_acp_identity("sid-abc", Some(&worker), false, false, Some(true));
+        inst.set_agent_conversation(choice.session_id, choice.binding, choice.pi_session_path);
 
         assert!(inst.terminal_keep_context_state(None).is_err());
 

@@ -2,7 +2,9 @@ import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Command, defaultFilter, useCommandState } from "cmdk";
 import { Search, X } from "lucide-react";
 import type { SettingsFieldDescriptor } from "../../lib/types";
-import { buildSettingsSearchIndex, type SettingsSearchHit } from "./settingsSearchIndex";
+import { phoneApp } from "../../lib/phoneApp";
+import { buildSettingsSearchIndex, THIS_APP_HIT, type SettingsSearchHit } from "./settingsSearchIndex";
+import type { SettingsSearchRow } from "./settingsSearchRows";
 import type { SidebarItem } from "./settingsSidebar";
 
 interface Props {
@@ -11,11 +13,15 @@ interface Props {
   sidebar: readonly SidebarItem[];
   /** The installed plugins, each with a page of its own. */
   plugins?: readonly { id: string; name: string }[];
+  /** The hand-written rows to offer; all of them by default. */
+  rows?: readonly SettingsSearchRow[];
   loading: boolean;
   onJump: (hit: SettingsSearchHit) => void;
 }
 
-const KIND_LABEL: Record<SettingsSearchHit["kind"], string> = { page: "Page", row: "Setting", setting: "Setting" };
+type Hit = SettingsSearchHit | typeof THIS_APP_HIT;
+
+const KIND_LABEL: Record<Hit["kind"], string> = { page: "Page", app: "Page", row: "Setting", setting: "Setting" };
 
 // cmdk scores a word or prefix match near 0.9 and a scattered or transposed one under 0.1 ("yolo" in "your
 // tools"). Pages and rows carry long lines and keywords, so they drop the scattered band; settings keep it as before.
@@ -97,18 +103,20 @@ function SearchEmpty({ query, onClear }: { query: string; onClear: () => void })
 }
 
 // Fuzzy settings search over pages, hand-written rows and schema fields; selecting a hit jumps to it.
-export function SettingsSearch({ schema, sidebar, plugins, loading, onJump }: Props) {
+export function SettingsSearch({ schema, sidebar, plugins, rows, loading, onJump }: Props) {
   const [query, setQuery] = useState("");
-  const index = useMemo(
-    () => buildSettingsSearchIndex(schema, sidebar, undefined, plugins),
-    [schema, sidebar, plugins],
+  const openApp = phoneApp()?.openSettings;
+  const index = useMemo<Hit[]>(
+    () => [...(openApp ? [THIS_APP_HIT] : []), ...buildSettingsSearchIndex(schema, sidebar, rows, plugins)],
+    [openApp, schema, sidebar, rows, plugins],
   );
   const open = query.trim().length > 0;
   const countId = useId();
   const input = useRef<HTMLInputElement>(null);
 
-  const jump = (hit: SettingsSearchHit) => {
-    onJump(hit);
+  const jump = (hit: Hit) => {
+    if (hit.kind === "app") openApp?.();
+    else onJump(hit);
     setQuery("");
   };
 

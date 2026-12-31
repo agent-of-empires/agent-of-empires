@@ -238,19 +238,18 @@ impl HomeView {
                 only_if_running,
             )?,
         };
-        // An admitted resend supersedes only the unshown refusal for this target.
+        // An admitted resend supersedes this target's old reopening record and
+        // any unshown refusal, even if Send Failed was already visible earlier.
         // A legacy-tool confirmation or failed preparation is not an admission.
         if let PaneIntent::Send { target, .. } = &intent {
-            let previous_refusals = self.deferred_refusal_dialog.len();
             self.deferred_refusal_dialog
                 .retain(|(session, refused_target, _)| session != id || refused_target != target);
-            if self.deferred_refusal_dialog.len() != previous_refusals
-                && self
-                    .refused_send
-                    .as_ref()
-                    .is_some_and(|(session, refused_target, ..)| {
-                        session == id && refused_target == target
-                    })
+            if self
+                .refused_send
+                .as_ref()
+                .is_some_and(|(session, refused_target, ..)| {
+                    session == id && refused_target == target
+                })
             {
                 self.refused_send = None;
             }
@@ -516,7 +515,19 @@ impl HomeView {
             PaneIntent::LiveSend(_) | PaneIntent::Focus(_) => "Live send failed",
             PaneIntent::Send { message, target } => {
                 let title = self.send_title(&pending.id);
-                self.refuse_send(&pending.id, target, &title, &message, error);
+                // The feed queues an unknown preparation outcome for its own
+                // resolution. Send Failed explains that no text was delivered;
+                // do not repeat the raw transport cause in that dialog.
+                let refusal = if self
+                    .pending_indeterminate_queue
+                    .iter()
+                    .any(|(id, _)| id == &pending.id)
+                {
+                    send::NATIVE_UNAVAILABLE
+                } else {
+                    error
+                };
+                self.refuse_send(&pending.id, target, &title, &message, refusal);
                 return None;
             }
         };

@@ -278,7 +278,10 @@ impl HomeView {
             self.retained_reveal_dialog_pending = false;
             return;
         }
-        if self.defer_runtime_dialogs || self.has_non_live_send_overlay() {
+        if self.defer_runtime_dialogs
+            || self.runtime_dialog_input_blocked()
+            || self.has_non_live_send_overlay()
+        {
             self.retained_reveal_dialog_pending = true;
             return;
         }

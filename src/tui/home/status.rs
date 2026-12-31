@@ -15,6 +15,8 @@ impl HomeView {
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
         let changed = self.plugin_ui.apply_pending();
+        // At once: a key that comes next must not open a result of a worker that is gone.
+        let changed = self.update_palette_pages() || changed;
         let mut invoke_changed = false;
         if let Some(result) = self.plugin_ui.poll_invoke() {
             invoke_changed = true;
@@ -340,20 +342,8 @@ impl HomeView {
         changed || attention_changed
     }
 
-    /// Whether applying this runtime revision would outrun the local storage
-    /// mirror. Status and pane observations are safe to apply in place, but
-    /// durable identity/layout fields and removals must come from the locked
-    /// storage load before the revision is marked applied.
-    fn snapshot_requires_storage_reload(
-        &self,
-        snapshot: &crate::daemon::RuntimeSnapshot,
-        persisted_ordering: &[String],
-    ) -> bool {
-        // The daemon appends unknown workspaces; acknowledge the persisted manual order instead.
-        if persisted_ordering != self.observed_workspace_ordering.as_slice() {
-            return true;
-        }
-
+    /// Durable row metadata needs a compatible profile load before acknowledging the revision.
+    fn snapshot_requires_storage_reload(&self, snapshot: &crate::daemon::RuntimeSnapshot) -> bool {
         let row_ids: std::collections::HashSet<_> = snapshot
             .contents
             .sessions
@@ -435,7 +425,7 @@ impl HomeView {
                 || instance.group_path != row.group_path
                 || instance.source_profile != row.profile
                 || instance.tool != row.tool
-                || instance.view != row.view
+                || instance.runtime != row.view
                 || instance.base_branch_override != row.base_branch_override
                 || actual_worktree != expected_worktree
         })
@@ -513,6 +503,52 @@ impl HomeView {
         had_errors | (!self.defer_runtime_dialogs && self.promote_runtime_command_dialogs())
     }
 
+    /// App settles native send preparations after applying the feed. A runtime
+    /// modal must not supersede that continuation, or cover a Structured view
+    /// that owns (or is about to own) the keyboard after a mount lands.
+    pub(super) fn runtime_dialog_input_blocked(&self) -> bool {
+        self.pending_native_attachment
+            .as_ref()
+            .is_some_and(|pending| matches!(&pending.intent, panes::PaneIntent::Send { .. }))
+            || (self.view_mode == ViewMode::Structured && self.structured_preview_pending)
+            || self
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.is_active())
+    }
+
+    /// Resume a deflected, known refusal only after the draw pass has offered
+    /// every pending prompt. An unrelated resolution must not consume its draft,
+    /// and a refusal that still owns a quarantine must await that row's decision.
+    fn resume_unblocked_refused_send(&mut self) -> bool {
+        if self.has_dialog()
+            || self.runtime_dialog_input_blocked()
+            || self.pending_indeterminate_resolution.is_some()
+            || self.session_feed.namespace_indeterminate()
+            || self.namespace_dialog_pending
+            || self.retained_reveal_dialog_pending
+            || !self.deferred_refusal_dialog.is_empty()
+            || !self.runtime_command_diagnostics.is_empty()
+            || !self.runtime_command_prompts.is_empty()
+            || !self.runtime_outcome_messages.is_empty()
+            || !self.prompt_failure_queue.is_empty()
+        {
+            return false;
+        }
+        let Some((id, ..)) = self.refused_send.as_ref() else {
+            return false;
+        };
+        if self
+            .pending_indeterminate_queue
+            .iter()
+            .any(|(queued, _)| queued == id)
+        {
+            return false;
+        }
+        self.reopen_refused_send();
+        self.refused_send.is_none()
+    }
+
     pub(super) fn runtime_error_title(&self, id: &str) -> String {
         self.get_instance(id)
             .map(|instance| instance.title.clone())
@@ -525,6 +561,9 @@ impl HomeView {
     }
 
     pub(super) fn promote_runtime_command_dialogs(&mut self) -> bool {
+        if self.runtime_dialog_input_blocked() {
+            return false;
+        }
         let mut changed = false;
         if std::mem::take(&mut self.attach_project_failed) {
             self.attach_project_progress = None;
@@ -593,15 +632,33 @@ impl HomeView {
         changed
     }
 
+    /// A title alone cannot identify the row when several Sessions share it.
+    /// Keep diagnostic labels concise elsewhere; resolution needs the Project path.
+    fn runtime_quarantine_label(&self, id: &str) -> String {
+        let title = self.runtime_error_title(id);
+        let path = self
+            .get_instance(id)
+            .map(|instance| instance.project_path.as_str())
+            .or_else(|| {
+                self.session_feed
+                    .applied_session(id)
+                    .map(|row| row.project_path.as_str())
+            });
+        match path.filter(|path| !path.is_empty()) {
+            Some(path) => format!("{title} ({path})"),
+            None => title,
+        }
+    }
+
     fn open_indeterminate_dialog(&mut self, id: &str, operation: &str) {
         self.runtime_command_prompts.retain(|queued| queued != id);
         self.pending_indeterminate_resolution = Some(id.to_string());
-        let title = self.runtime_error_title(id);
+        let title = self.runtime_quarantine_label(id);
         let others: Vec<_> = self
             .pending_indeterminate_queue
             .iter()
             .filter(|(queued, _)| queued != id)
-            .map(|(queued, _)| self.runtime_error_title(queued))
+            .map(|(queued, _)| self.runtime_quarantine_label(queued))
             .collect();
         let other_sessions = if others.is_empty() {
             String::new()
@@ -766,7 +823,7 @@ impl HomeView {
             instance.tool.clone_from(&row.tool);
             instance.command.clone_from(&row.command);
             instance.extra_args.clone_from(&row.extra_args);
-            instance.view = row.view;
+            instance.runtime = row.view;
             instance
                 .base_branch_override
                 .clone_from(&row.base_branch_override);
@@ -1012,11 +1069,6 @@ impl HomeView {
                         false
                     } else {
                         self.bind_in_flight_creation(&snapshot.contents.sessions);
-                        let (persisted_ordering, ordering_error) =
-                            match crate::session::load_workspace_ordering() {
-                                Ok(ordering) => (ordering.order, None),
-                                Err(error) => (Vec::new(), Some(error)),
-                            };
                         let unknown_row = snapshot.contents.sessions.iter().any(|row| {
                             self.active_profile
                                 .as_ref()
@@ -1031,14 +1083,9 @@ impl HomeView {
                         });
                         let refresh_metadata = self.session_feed_reload_retry_at.is_some()
                             || unknown_row
-                            || self
-                                .snapshot_requires_storage_reload(&snapshot, &persisted_ordering);
+                            || self.snapshot_requires_storage_reload(&snapshot);
                         let mut metadata_changed = false;
-                        let projection = match ordering_error {
-                            Some(error) => Err(error),
-                            None => self.apply_canonical_projection(&snapshot, refresh_metadata),
-                        };
-                        match projection {
+                        match self.apply_canonical_projection(&snapshot, refresh_metadata) {
                             Err(error) => {
                                 self.record_canonical_projection_failure(&snapshot.cursor, &error);
                             }
@@ -1086,7 +1133,6 @@ impl HomeView {
                                 self.session_feed_failed_cursor = None;
                                 self.canonical_metadata_lag = None;
                                 self.reload_failure_state.record_canonical(&Ok(()));
-                                self.observed_workspace_ordering = persisted_ordering;
                                 self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
                                 let profile_was_missing = self.active_profile_missing();
                                 metadata_changed |=
@@ -1157,8 +1203,13 @@ impl HomeView {
                 self.clear_unread_on_view(&id);
             }
         }
+        // Apply bookkeeping even while a native send or Structured input owns
+        // the next action. Present queued outcomes only after that owner settles.
+        let promote_dialogs = promote_dialogs && !self.runtime_dialog_input_blocked();
         let outcomes_changed = self.apply_runtime_outcomes(promote_dialogs)
             | (promote_dialogs && self.promote_prompt_failure());
+        let outcomes_changed =
+            outcomes_changed | (promote_dialogs && self.resume_unblocked_refused_send());
         self.defer_runtime_dialogs = false;
         let pending_after =
             self.session_feed.any_pending() || self.pending_namespace_intent.is_some();
@@ -1558,7 +1609,7 @@ impl HomeView {
                 ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;
-                        self.offer_retained_reveal();
+                        self.retained_reveal_dialog_pending = true;
                     }
                     self.record_runtime_message(format!("Namespace change rejected: {message}"))
                 }
@@ -1635,6 +1686,7 @@ impl HomeView {
                             let _ = self.refresh_after_stale_move();
                         }
                     },
+                    NamespaceOutcome::ArchivedUnused(outcome) => self.unused_archived(outcome),
                 },
             }
         }
@@ -1646,6 +1698,7 @@ impl HomeView {
             changed |= self.promote_runtime_command_dialogs();
         }
         if promote_dialogs
+            && !self.runtime_dialog_input_blocked()
             && !self.has_non_live_send_overlay()
             && !self.runtime_outcome_messages.is_empty()
         {

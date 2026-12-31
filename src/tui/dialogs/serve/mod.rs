@@ -1,6 +1,7 @@
 //! Remote access view: a controller for the background `aoe serve` lifecycle, which outlives the TUI.
 
 mod daemon;
+mod device;
 mod jobs;
 mod render;
 mod words;
@@ -20,6 +21,7 @@ use crate::tui::components::hover::HoverState;
 use crate::tui::dialogs::{contains, hit, target_rects};
 use crate::tui::styles::Theme;
 use daemon::*;
+use device::{DeviceCodes, DeviceStep};
 pub(crate) use jobs::ServeJobs;
 use jobs::{Submitter, Ticket};
 use work::{run_job, Job, JobResult, StartingObservation};
@@ -909,6 +911,9 @@ pub struct ServeView {
     access_checked_at: Option<Instant>,
     /// The observed daemon serves a `--tailnet` route, so a private route is its healthy state.
     tailnet: bool,
+    /// Held while a Tunnel's view is open.
+    device_codes: Option<DeviceCodes>,
+    device: DeviceStep,
 }
 
 impl ServeView {
@@ -1009,6 +1014,8 @@ impl ServeView {
             restart_probe: RestartProbe::default(),
             access_checked_at: None,
             tailnet: false,
+            device_codes: None,
+            device: DeviceStep::default(),
             pending_launch: None,
             launch_in_flight: false,
             stop_requested: false,
@@ -1071,17 +1078,24 @@ impl ServeView {
         if self.show_help {
             return Some(KeyEvent::from(KeyCode::Esc));
         }
-        let mouse = self.mouse.get_mut();
-        let copy = mouse
-            .copies
-            .iter()
-            .find(|(_, rect)| contains(*rect, col, row))
-            .map(|(copy, _)| copy.clone());
-        if let Some((label, value)) = copy {
-            self.request(Job::Copy(label, value), PendingJob::Copy);
+        if self.copy_shown(|_, rect| contains(rect, col, row)) {
             return None;
         }
-        hit(&mouse.keys, col, row)
+        hit(&self.mouse.get_mut().keys, col, row)
+    }
+
+    /// Copies the first drawn value that `wanted` picks by its label and place.
+    fn copy_shown(&mut self, wanted: impl Fn(&str, Rect) -> bool) -> bool {
+        let copies = &self.mouse.get_mut().copies;
+        let Some(((label, value), _)) = copies
+            .iter()
+            .find(|(copy, rect)| wanted(copy.0, *rect))
+            .cloned()
+        else {
+            return false;
+        };
+        self.request(Job::Copy(label, value), PendingJob::Copy);
+        true
     }
 
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
@@ -1531,6 +1545,19 @@ impl ServeView {
             .take()
             .filter(|(_, when)| now.saturating_duration_since(*when) <= CONFIRM_TTL)
             .map(|(action, _)| action);
+        if let (DeviceStep::Asking { id, .. }, Some(codes)) = (&self.device, &self.device_codes) {
+            let allow = match code {
+                _ if armed.is_some() => None,
+                KeyCode::Char('a' | 'A') => Some(true),
+                KeyCode::Char('n' | 'N') => Some(false),
+                _ => None,
+            };
+            if let Some(allow) = allow {
+                codes.answer(id, allow);
+                self.device = codes.step();
+                return ServeAction::Continue;
+            }
+        }
         let (mode, transport) = self.context();
         let mut confirmed = None;
         let intent = match code {
@@ -1546,6 +1573,10 @@ impl ServeView {
             }
             code if is_restart_key(code) => Some(RestartIntent::Confirm(PendingConfirm::Restart)),
             KeyCode::Char('?') => Some(RestartIntent::Help),
+            KeyCode::Char('c' | 'C') => {
+                self.copy_shown(|label, rect| label == "Link" && !rect.is_empty());
+                None
+            }
             KeyCode::Tab => {
                 if let ServeViewState::Active {
                     urls, url_index, ..
@@ -1684,7 +1715,35 @@ impl ServeView {
 
     /// Drain one bounded result and expire UI clocks. No process or filesystem work.
     pub fn tick(&mut self) -> bool {
-        self.tick_at(Instant::now())
+        let changed = self.tick_at(Instant::now());
+        self.watch_devices() || changed
+    }
+
+    /// Keeps a one-time code going while a running Tunnel's view is open, and none otherwise.
+    fn watch_devices(&mut self) -> bool {
+        let wanted = cfg!(feature = "web")
+            && self.target.is_some()
+            && !self.stop_requested
+            && matches!(
+                self.state,
+                ServeViewState::Active {
+                    mode: ServeMode::Tunnel,
+                    ..
+                }
+            );
+        if !wanted {
+            self.device_codes = None;
+        } else if self.device_codes.is_none() {
+            self.device_codes = Some(DeviceCodes::open());
+        }
+        let step = self
+            .device_codes
+            .as_ref()
+            .map(DeviceCodes::step)
+            .unwrap_or_default();
+        let changed = step != self.device;
+        self.device = step;
+        changed
     }
 
     /// [`Self::tick`] at `now`, which arms and expires the confirm window.

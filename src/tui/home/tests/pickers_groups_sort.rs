@@ -51,6 +51,11 @@ pub(super) async fn settle_namespace(
             NamespaceMutation::Reorder(body) => {
                 ("POST", "/api/reorder", serde_json::to_value(body).unwrap())
             }
+            NamespaceMutation::ArchiveUnused(body) => (
+                "POST",
+                "/api/sessions/archive-unused",
+                serde_json::to_value(body).unwrap(),
+            ),
             _ => panic!("group/reorder fixture received an unsupported namespace command"),
         }
     }
@@ -82,6 +87,9 @@ pub(super) async fn settle_namespace(
         }
         NamespaceMutation::Reorder(_) => {
             NamespaceOutcome::Reordered(serde_json::from_value(value).unwrap())
+        }
+        NamespaceMutation::ArchiveUnused(_) => {
+            NamespaceOutcome::ArchivedUnused(serde_json::from_value(value).unwrap())
         }
         _ => NamespaceOutcome::Committed,
     };
@@ -355,6 +363,7 @@ pub(super) async fn settle_rename_group(
             profile: new_profile,
             path: new_path,
         },
+        expected_session_ids: None,
     });
     settle_namespace(state, view, mutation, |view| {
         view.rename_selected_group(name, profile)
@@ -2829,6 +2838,183 @@ async fn reveal_expands_only_target_profile_and_keeps_creation_attach_until_all_
         Some(target.id.as_str())
     );
     assert!(respond(Err("must not replay expansion".into())).is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn rejected_reveal_waits_for_the_structured_input_owner() {
+    use crate::daemon::NamespaceMutation;
+    use crate::tui::structured_view::embedded::EmbeddedView;
+    let (_temp, _guard) = test_home();
+    let mut target = Instance::new("hidden", "/tmp/target");
+    target.source_profile = "test".into();
+    target.group_path = "collapsed".into();
+    let mut owner = Instance::new("visible", "/tmp/owner");
+    owner.source_profile = "test".into();
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|rows, groups| {
+            *rows = vec![target.clone(), owner.clone()];
+            let mut group = Group::new("collapsed", "collapsed");
+            group.collapsed = true;
+            *groups = vec![group];
+            Ok(())
+        })
+        .unwrap();
+    let state = native_state(&["test"]).await;
+    let mut view = test_view(Some("test"));
+    view.group_by = crate::session::config::GroupByMode::Group;
+    apply_published(&mut view, &state).await;
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    assert!(!view.reveal_session(&target.id, true).unwrap());
+    view.select_session_by_id(&owner.id);
+    view.view_mode = ViewMode::Structured;
+    let mut embedded = EmbeddedView::for_test(&owner.id);
+    embedded.activate();
+    embedded
+        .handle_event(crossterm::event::Event::Paste("draft".into()))
+        .await
+        .unwrap();
+    view.structured_preview = Some(embedded);
+    assert!(matches!(
+        respond(Err("group expansion refused".into())),
+        Some(NamespaceMutation::CollapseGroup(_))
+    ));
+    view.apply_session_feed();
+    assert!(view.confirm_dialog.is_none());
+    assert!(view.retained_reveal_dialog_pending);
+    view.structured_preview.as_mut().unwrap().deactivate();
+    view.apply_session_feed();
+    assert_eq!(
+        view.confirm_dialog.as_ref().unwrap().action(),
+        "resume_reveal"
+    );
+    assert_eq!(
+        view.structured_preview.as_ref().unwrap().composer_text(),
+        "draft"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn synchronous_reveal_refusal_waits_for_the_input_owner() {
+    use crate::daemon::{GroupLocation, NamespaceMutation};
+    use crate::tui::home::{live_send::LiveSendTarget, NamespaceIntent};
+    use crate::tui::structured_view::embedded::EmbeddedView;
+    for input_owner in ["active", "mount", "native_send"] {
+        let (_temp, _guard) = test_home();
+        let mut target = Instance::new("hidden", "/tmp/target");
+        target.source_profile = "test".into();
+        target.group_path = "collapsed".into();
+        let mut owner = Instance::new("visible", "/tmp/owner");
+        owner.source_profile = "test".into();
+        Storage::new_unwatched("test")
+            .unwrap()
+            .update(|rows, groups| {
+                *rows = vec![target.clone(), owner.clone()];
+                let mut group = Group::new("collapsed", "collapsed");
+                group.collapsed = true;
+                *groups = vec![group];
+                Ok(())
+            })
+            .unwrap();
+        let state = native_state(&["test"]).await;
+        let mut view = test_view(Some("test"));
+        view.group_by = crate::session::config::GroupByMode::Group;
+        apply_published(&mut view, &state).await;
+        view.select_session_by_id(&owner.id);
+
+        if input_owner == "native_send" {
+            let mut driver = view.session_feed.capture_request_driver_for_test();
+            view.prepare_send_target(
+                &owner.id,
+                LiveSendTarget::Agent,
+                "unsent draft".into(),
+                None,
+            )
+            .unwrap();
+            let admitted = driver().unwrap();
+            assert_eq!(admitted.id, owner.id);
+            assert!(view.pending_native_attachment.is_some());
+            // The namespace write refuses synchronously, before any submission.
+            assert!(view.reveal_session(&target.id, true).is_err());
+            assert!(view.confirm_dialog.is_none());
+            assert!(view.retained_reveal_dialog_pending);
+            view.apply_session_feed();
+            assert!(view.confirm_dialog.is_none());
+            view.cancel_native_attachment();
+            view.apply_session_feed();
+            assert_eq!(
+                view.send_drafts
+                    .get(&(owner.id.clone(), LiveSendTarget::Agent))
+                    .map(String::as_str),
+                Some("unsent draft")
+            );
+            drop(admitted);
+        } else {
+            // An admitted namespace operation blocks the next expansion.
+            let mut respond = view.session_feed.namespace_driver_for_test();
+            view.set_group_collapsed(
+                GroupLocation {
+                    profile: "test".into(),
+                    path: "collapsed".into(),
+                },
+                true,
+                NamespaceIntent::Plain,
+            )
+            .unwrap();
+            view.view_mode = ViewMode::Structured;
+            if input_owner == "mount" {
+                view.structured_preview_pending = true;
+            } else {
+                let mut embedded = EmbeddedView::for_test(&owner.id);
+                embedded.activate();
+                embedded
+                    .handle_event(crossterm::event::Event::Paste("draft".into()))
+                    .await
+                    .unwrap();
+                view.structured_preview = Some(embedded);
+            }
+            assert!(view.reveal_session(&target.id, true).is_err());
+            assert!(view.confirm_dialog.is_none());
+            assert!(view.retained_reveal_dialog_pending);
+            assert!(matches!(
+                respond(Err("unrelated group change refused".into())),
+                Some(NamespaceMutation::CollapseGroup(_))
+            ));
+            view.apply_session_feed();
+            assert!(view.confirm_dialog.is_none());
+            if input_owner == "mount" {
+                let mut embedded = EmbeddedView::for_test(&owner.id);
+                embedded.activate();
+                embedded
+                    .handle_event(crossterm::event::Event::Paste("draft".into()))
+                    .await
+                    .unwrap();
+                view.structured_preview_pending = false;
+                view.structured_preview = Some(embedded);
+                view.apply_session_feed();
+                assert!(view.confirm_dialog.is_none());
+            }
+            view.structured_preview.as_mut().unwrap().deactivate();
+            view.apply_session_feed();
+            assert_eq!(
+                view.structured_preview.as_ref().unwrap().composer_text(),
+                "draft"
+            );
+            assert!(respond(Err("must not replay reveal".into())).is_none());
+        }
+        assert_eq!(
+            view.confirm_dialog.as_ref().unwrap().action(),
+            "resume_reveal"
+        );
+        assert!(!view.retained_reveal_dialog_pending);
+        assert!(matches!(
+            view.retained_reveal.as_ref(),
+            Some(NamespaceIntent::Reveal { id, attach: true, .. }) if id == &target.id
+        ));
+        assert!(view.pending_created_attach.is_none());
+    }
 }
 
 /// "+ New group…" closes the Group By popup and opens the dialog with the selected Session

@@ -252,10 +252,10 @@ function useAccountTargets(sessionId: string, limited: boolean): { targets: stri
 }
 
 /** The usage-limit banner wired to resume and to the Agent handoff. Mounted whether or not
- *  the Session is limited: a handoff clears the limit before its recap arrives, and its
- *  modal must stay until it settles. */
+ *  the Session is limited: a handoff clears the limit before its POST settles. */
 export function UsageLimitSection({
   sessionId,
+  sessionTitle,
   agent,
   rateLimit,
   autoResume,
@@ -268,6 +268,7 @@ export function UsageLimitSection({
   authStatus,
 }: {
   sessionId: string;
+  sessionTitle?: string;
   currentTool: string;
   authStatus: AuthStatus | null;
   agent: string | null;
@@ -351,6 +352,7 @@ export function UsageLimitSection({
       <SwitchAgentModal
         open={handoff !== null}
         sessionId={sessionId}
+        sessionTitle={sessionTitle}
         currentAgent={handoff?.from ?? agent}
         eligible={handoff?.eligible ?? targets}
         onClose={() => setHandoff(null)}
