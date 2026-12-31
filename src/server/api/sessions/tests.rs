@@ -16800,15 +16800,47 @@ async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
                 .await;
                 let (state, row, id) = (&fixture.state, &fixture.row, &fixture.row.id);
                 let sup = &state.acp_supervisor;
-                // Seed the durable host repair after the original worker has retired.
+                // A contended writer must leave no partial park to block the retry.
+                let (locked, held) = tokio::sync::oneshot::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let supervisor = sup.clone();
+                let repair_id = id.to_owned();
+                let timeout = std::time::Duration::from_secs(5);
+                let holder = tokio::task::spawn_blocking(move || {
+                    supervisor.with_sequence_lock(&repair_id, |_| {
+                        locked.send(()).unwrap();
+                        assert!(matches!(
+                            released.recv_timeout(timeout * 2),
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                        ));
+                    });
+                });
+                tokio::time::timeout(timeout, held).await.unwrap().unwrap();
+                let refused = tokio::time::timeout(timeout, sup.publish_repaired_rate_limit_if_seq(
+                    id,
+                    crate::acp::state::RateLimitInfo::undated(),
+                    None,
+                    fixture.head,
+                    None,
+                )).await;
+                drop(release);
+                holder.await.unwrap();
+                assert!(!refused.unwrap());
+                assert_eq!(state.acp_event_store.highest_seq(id).unwrap(), fixture.head);
+
                 assert!(sup.publish_repaired_rate_limit_if_seq(
                     id,
                     crate::acp::state::RateLimitInfo::undated(),
                     None,
                     fixture.head,
-                ));
-                assert!(sup.publish_stopped_if_seq(id, "rate_limited", fixture.head + 1));
+                    None,
+                ).await);
                 let head = fixture.head + 2;
+                let repair = state.acp_event_store.replay_from(id, fixture.head).unwrap();
+                assert!(matches!(repair.as_slice(), [park, terminal]
+                    if matches!(park.event.as_ref(), Event::RateLimit { .. })
+                        && matches!(terminal.event.as_ref(), Event::Stopped { reason, .. }
+                            if reason == "rate_limited")));
                 let mut events = state.acp_events_tx.subscribe();
 
                 if automatic {
