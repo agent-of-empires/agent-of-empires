@@ -3579,6 +3579,34 @@ command = "prime-agent"
             .unwrap();
         let name = instance.tmux_session().unwrap().name().to_owned();
         let _pane = TmuxTestSession::from_name(&name);
+        let quiesced = || crate::session::attach_project::Quiesced {
+            pane_was_live: true,
+            ..Default::default()
+        };
+        crate::session::config::update_config(|config| {
+            config.session.auto_resume_on_restart = false;
+        })
+        .unwrap();
+        let (_, failure) = crate::session::attach_project::resume_after_conversion(
+            &storage,
+            &instance.id,
+            quiesced(),
+            None,
+        );
+        assert!(
+            failure.as_ref().is_some_and(|message| {
+                message.contains(ManagedResumeCause::AutomaticResumeDisabled.message())
+            }),
+            "moving a session did not authorize a fresh launch: {failure:?}"
+        );
+        let row = storage.load().unwrap().remove(0);
+        assert!(conversation.matches(&row));
+        assert!(!births.exists());
+        crate::session::config::update_config(|config| {
+            config.session.auto_resume_on_restart = true;
+        })
+        .unwrap();
+
         let final_name = name.clone();
         let profile = instance.source_profile.clone();
         let id = instance.id.clone();
@@ -3599,10 +3627,7 @@ command = "prime-agent"
         let (_, failure) = crate::session::attach_project::resume_after_conversion(
             &storage,
             &instance.id,
-            crate::session::attach_project::Quiesced {
-                pane_was_live: true,
-                ..Default::default()
-            },
+            quiesced(),
             None,
         );
         assert!(
