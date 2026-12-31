@@ -37,7 +37,7 @@ fn runner_command(
     row.id = session_id.into();
     row.source_profile = storage.profile().into();
     row.agent_name = Some("codex".into());
-    row.view = View::Structured;
+    row.runtime = View::Structured;
     row.status = Status::Idle;
     row.lifecycle_generation = 5;
     row.resume_intent = ResumeIntent::Use(format!("retained-{session_id}"));

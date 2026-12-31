@@ -52,7 +52,7 @@ fn enter_goes_live_and_tab_attaches_unless_keybinds_swap_them() {
         let id = add_session(&mut env.view, "session-one");
         if matches!(expect, Structured) {
             env.view.mutate_instance(&id, |inst| {
-                inst.view = crate::session::View::Structured;
+                inst.runtime = crate::session::View::Structured;
             });
         }
         env.view.flat_items = env.view.build_flat_items();
@@ -177,7 +177,7 @@ fn structured_session_env() -> (TestEnv, String) {
     let mut env = create_test_env_empty();
     let id = add_session(&mut env.view, "acp-one");
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
     });
     env.view.flat_items = env.view.build_flat_items();
     env.view.cursor = 0;
@@ -210,7 +210,7 @@ fn switch_view_target_gates_by_view_and_state() {
     assert_eq!(env.view.session_switch_view_target(&id), Some(true));
     // Terminal row with an ACP-capable tool (claude): offer structured.
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
     });
     assert_eq!(env.view.session_switch_view_target(&id), Some(false));
     // Mid-lifecycle rows are excluded.
@@ -266,7 +266,7 @@ fn send_message_keeps_buffered_paste_per_session() {
     env.view.handle_key(key(KeyCode::Char('m')), None);
     let other = add_session(&mut env.view, "acp-two");
     env.view.mutate_instance(&other, |inst| {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
     });
     env.view.flat_items = env.view.build_flat_items();
     env.view.pending_paste = Some("session b draft".to_string());

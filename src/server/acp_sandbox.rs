@@ -592,7 +592,7 @@ mod tests {
     fn sandboxed(built_for: Option<&str>) -> Instance {
         let mut instance = Instance::new("claude", "/tmp/aoe-provider-stamp");
         instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.agent_provider = Some("vertex".into());
         instance.sandbox_info = Some(SandboxInfo {
             provider: built_for.map(str::to_owned),
@@ -935,7 +935,7 @@ mod tests {
         );
 
         let mut terminal = instance;
-        terminal.view = crate::session::View::Terminal;
+        terminal.runtime = crate::session::View::Terminal;
         let (_built, _container, created) = construct_for_test(store, terminal).await;
         assert!(created, "a Terminal launch still replaces it");
         assert!(!runtime.path().join("resources/old").exists());
@@ -1062,7 +1062,7 @@ mod tests {
                 }
                 let (_state, store) = native(&instance).await;
                 if !structured {
-                    instance.view = crate::session::View::Terminal;
+                    instance.runtime = crate::session::View::Terminal;
                 }
                 let result = tokio::task::spawn_blocking(move || {
                     instance
@@ -1132,7 +1132,7 @@ mod tests {
             std::fs::write(old.join("running"), "false").unwrap();
             let (_state, store) = native(&instance).await;
             if !structured {
-                instance.view = crate::session::View::Terminal;
+                instance.runtime = crate::session::View::Terminal;
             }
             let probe = instance.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -1269,7 +1269,7 @@ mod tests {
             .unwrap();
             let (_state, store) = native(&instance).await;
             if !structured {
-                instance.view = crate::session::View::Terminal;
+                instance.runtime = crate::session::View::Terminal;
             }
             let result = tokio::task::spawn_blocking(move || {
                 instance
