@@ -160,6 +160,7 @@ pub(crate) fn instance() -> Value {
     });
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     let rest = json!({
+        "created_from": "dashboard",
         "unused_reset_at": when,
         "account_pinned": true,
         "pending_initial_turn": {
@@ -284,6 +285,8 @@ pub(crate) fn instance() -> Value {
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+    });
+    let rest3 = json!({
         "mcp_links": ["peer"],
         "notify_on_waiting": true,
         "notify_on_idle": true,
@@ -292,12 +295,13 @@ pub(crate) fn instance() -> Value {
         "idempotency_key": "key",
         "base_branch_override": "dev",
         "diff_base_generation": 5_000_000_000_u64,
-        "view": "structured",
+        "runtime": "structured",
         "agent_name": "claude",
         "agent_model": "opus",
         "agent_provider": "anthropic",
         "acp_effort": "high",
         "acp_model_config": {"k": "v"},
+        "acp_establishment": {"state": "applied", "attempt_id": "00000000-0000-4000-8000-000000000001"},
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
@@ -306,11 +310,10 @@ pub(crate) fn instance() -> Value {
         "pi_session_path": "/pi",
         "retroactive_capture_excludes": [conversation],
     });
-    row["acp_fork_child"] = json!("child");
     row["fork_source_store"] = json!("/store");
     row["fork_staging_receipt"] = json!({"format": "aoe.fork-staging", "version": 1});
-    row["acp_origin"] = json!({"session_id": "parent", "adapter": "adapter", "store": "/store", "transcript_root": {"path": "/store", "dev": 1, "ino": 2}, "other_stores": [{"store": "/store", "transcript_root": {"path": "/store", "dev": 1, "ino": 2}}], "transcripts": {"root": {"path": "/store", "dev": 1, "ino": 2}, "folders": [["project", {"path": "/store", "dev": 1, "ino": 3}]], "held": true}});
-    for part in [rest, rest2] {
+    row["acp_origin"] = json!({"session_id": "parent", "adapter": "adapter", "store": "/store", "transcript_root": {"path": "/store", "dev": 1, "ino": 2}, "other_stores": [{"store": "/store", "transcript_root": {"path": "/store", "dev": 1, "ino": 2}}]});
+    for part in [rest, rest2, rest3] {
         row.as_object_mut()
             .unwrap()
             .extend(part.as_object().unwrap().clone());

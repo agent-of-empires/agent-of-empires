@@ -4,6 +4,7 @@ import type { SchemaSettings } from "./generated/settingsKeys";
 
 /** No other failover pool account is free. `next_free` is absent when no reset is known. */
 export interface PoolExhausted {
+  no_other_account?: true;
   next_free?: { account: string; free_at: string };
 }
 
@@ -142,6 +143,7 @@ export interface SessionResponse {
   /** Renaming also moves the worktree directory. */
   tie_workdir_to_name?: boolean;
   has_terminal: boolean;
+  agent_launch_at?: string;
   /** The Daemon's latest look at the Session's paired shells and tool panes. */
   auxiliary?: AuxiliaryObservation[];
   profile: string;

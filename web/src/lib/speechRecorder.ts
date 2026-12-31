@@ -247,7 +247,7 @@ export async function startRecorder(
     const sound = await inTime(given, ASK_MS);
     stillWanted();
     const first = firstBlock();
-    readBlocks(sound, (block) => onBlock(block))
+    void readBlocks(sound, (block) => onBlock(block))
       .catch(() => {})
       .then(() => {
         over = true;

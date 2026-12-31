@@ -604,7 +604,7 @@ pub(super) async fn resolve_canonical_fork_seed(
         ));
     }
     if source.tool != body.tool
-        || body.view.is_some_and(|view| source.view != view)
+        || body.view.is_some_and(|view| source.runtime != view)
         || (source.is_structured()
             && acp_agent_key(&source.tool, source.agent_name.as_deref())
                 != acp_agent_key(&body.tool, body.agent_name.as_deref()))
@@ -931,7 +931,7 @@ pub(crate) async fn first_free_pool_account(
     let mut probe = crate::session::Instance::new("", project_path);
     probe.tool = tool.to_owned();
     probe.source_profile = profile.to_owned();
-    probe.view = crate::session::View::Structured;
+    probe.runtime = crate::session::View::Structured;
     let store = Arc::clone(&state.acp_event_store);
     tokio::task::spawn_blocking(move || {
         crate::server::acp_reconciler::first_free_account_blocking(&store, &probe)
@@ -2559,17 +2559,21 @@ pub(crate) async fn create_session_with(
                 "Importing a session cannot use scratch, a worktree, extra repos, or a sandbox",
             );
         }
+        let import_cwd = body.path.trim();
         let listed = match crate::server::api::acp::importable_sessions(
             &state,
             &body.tool,
             validation_profile,
+            Some(crate::acp::session_listing::ImportLaunch {
+                project: import_cwd.into(),
+                command_override: body.command_override.clone(),
+            }),
         )
         .await
         {
             Ok(list) => list.sessions,
             Err(e) => return crate::server::api::acp::list_error_response(e),
         };
-        let import_cwd = body.path.trim();
         let Some(imported) = listed
             .into_iter()
             .find(|session| session.session_id == import_id && session.cwd == import_cwd)
@@ -2808,6 +2812,7 @@ pub(crate) async fn create_session_with(
         // Never decoded from the request body: only the plugin host path
         // stamps these, through create_structured_session (#2897).
         created_by_plugin: None,
+        created_from: body_prompt_origin,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
         pending_initial_turn: initial_turn,

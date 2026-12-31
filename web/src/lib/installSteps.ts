@@ -18,7 +18,7 @@ export const INSTALL_STEPS: Record<InstallHint, InstallSteps> = {
     ],
   },
   push: {
-    banner: { text: "Turn them on in Settings › Notifications." },
+    banner: { text: "Enable them in Settings › Notifications." },
     settings: [],
   },
   other: {

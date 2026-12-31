@@ -364,14 +364,6 @@ fn directory_seed_v1(directory: &DirId) -> Value {
 }
 
 fn origin_seed_v1(origin: &super::AcpOrigin) -> Value {
-    let transcripts = origin.transcripts.as_deref().map(|transcripts| {
-        let (root, folders, held) = transcripts.fork_seed_parts();
-        let folders: Vec<_> = folders
-            .iter()
-            .map(|(name, id)| json!([name, directory_seed_v1(id)]))
-            .collect();
-        json!({"root": directory_seed_v1(root), "folders": folders, "held": held})
-    });
     let stores: Vec<_> = origin
         .other_stores
         .iter()
@@ -385,7 +377,7 @@ fn origin_seed_v1(origin: &super::AcpOrigin) -> Value {
     json!({
         "session_id": origin.session_id, "adapter": origin.adapter, "store": origin.store,
         "transcript_root": origin.transcript_root.as_ref().map(directory_seed_v1),
-        "other_stores": stores, "transcripts": transcripts,
+        "other_stores": stores,
     })
 }
 
@@ -989,7 +981,6 @@ mod tests {
                 store: Some(source.clone()),
                 transcript_root: DirId::leading_to(&source.join("projects")),
                 other_stores: Vec::new(),
-                transcripts: None,
             });
             let (_, target) = fork_store(&row).unwrap();
             std::fs::create_dir_all(&target).unwrap();

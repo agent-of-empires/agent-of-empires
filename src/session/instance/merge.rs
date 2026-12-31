@@ -12,7 +12,7 @@ impl Instance {
             && self.fork_source_store == before.fork_source_store
             && self.tool == before.tool
             && self.agent_name == before.agent_name
-            && self.view == before.view
+            && self.runtime == before.runtime
             && self
                 .sandbox_info
                 .as_ref()
@@ -887,7 +887,7 @@ mod tests {
     fn runtime_reload_keeps_newer_disk_lifecycle_and_runtime_only_state() {
         let floor = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
         let mut previous = inst();
-        previous.view = View::Structured;
+        previous.runtime = View::Structured;
         previous.lifecycle_generation = 3;
         previous.status = Status::Error;
         previous.idle_entered_at = Some(Timestamp::now());
@@ -905,7 +905,7 @@ mod tests {
         };
 
         let mut reloaded = inst();
-        reloaded.view = View::Structured;
+        reloaded.runtime = View::Structured;
         reloaded.id = previous.id.clone();
         reloaded.lifecycle_generation = 4;
         reloaded.status = Status::Stopped;
@@ -1464,7 +1464,6 @@ mod tests {
                 store: Some("/store".into()),
                 transcript_root: None,
                 other_stores: Vec::new(),
-                transcripts: None,
             });
             inst.swap_account_from(tool, launched);
             assert_eq!(inst.acp_origin.is_some(), kept, "{fork} {tool} {launched}");

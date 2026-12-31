@@ -546,10 +546,10 @@ fn cli_add_resolves_tool_and_command_from_config() {
         if case.clear_default_tool {
             h.clear_default_tool();
             if !h.isolate_host_path() {
-                eprintln!(
-                    "skipping '{}': a required system tool is missing",
+                agent_of_empires::test_require::skip_or_fail(&format!(
+                    "'{}': a required system tool is missing",
                     case.name
-                );
+                ));
                 continue;
             }
         }

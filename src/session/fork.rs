@@ -7,7 +7,7 @@ use crate::session::ConversationProvenance;
 use aoe_plugin_api::agent_integration::AgentStoreDeclaration;
 use std::path::{Path, PathBuf};
 
-use crate::session::capture::store::{DirId, TranscriptDirs};
+use crate::session::capture::store::DirId;
 
 /// The kind of one-shot fork a freshly-created session should perform on its first launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,9 +57,6 @@ pub struct AcpOrigin {
     /// On a pending fork, the other folders that rows agreeing with `store` recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_stores: Vec<RecordedStore>,
-    /// Where `store` held this conversation's file, to tell a deleted one from a moved one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcripts: Option<Box<TranscriptDirs>>,
 }
 
 /// A store and its `transcript_root`.
@@ -72,19 +69,13 @@ pub struct RecordedStore {
 
 impl AcpOrigin {
     /// Keeps what `previous` recorded of the same conversation and this worker could not see.
-    pub fn keeping(mut self, previous: Option<&Self>) -> Self {
+    /// Only a worker that `saw` the conversation's file may move the saved root.
+    pub fn keeping(mut self, previous: Option<&Self>, saw: impl FnOnce() -> bool) -> Self {
         if let Some(previous) = previous.filter(|p| p.session_id == self.session_id) {
             self.adapter = self.adapter.or_else(|| previous.adapter.clone());
             self.store = self.store.or_else(|| previous.store.clone());
-            // Only a worker that saw the conversation may move the saved root.
-            if !self.transcripts.as_ref().is_some_and(|seen| seen.saw_it()) {
+            if self.transcript_root != previous.transcript_root && !saw() {
                 self.transcript_root.clone_from(&previous.transcript_root);
-            }
-            if self.store == previous.store {
-                self.transcripts = match (self.transcripts, &previous.transcripts) {
-                    (Some(seen), Some(before)) => Some(Box::new(seen.including(before))),
-                    (seen, before) => seen.or_else(|| before.clone()),
-                };
             }
         }
         self
@@ -987,7 +978,6 @@ mod tests {
                 store: recorded.map(dir),
                 transcript_root: None,
                 other_stores: Vec::new(),
-                transcripts: None,
             };
             let message = origin.refusal(worker.0, worker.1.map(dir).as_deref(), None, false);
             assert_eq!(message.is_some(), refusal.is_some(), "{message:?}");
@@ -1001,7 +991,6 @@ mod tests {
             store: Some(dir(folder)),
             transcript_root: None,
             other_stores: Vec::new(),
-            transcripts: None,
         };
         // A fork of two agreeing rows keeps both, so one folder's link may change later.
         let both = AcpOrigin {
@@ -1009,7 +998,6 @@ mod tests {
                 store: dir("shares"),
                 transcript_root: None,
             }],
-            transcripts: None,
             ..record("other")
         };
         assert_eq!(both.refusal(None, Some(&dir("shares")), None, false), None);
@@ -1054,7 +1042,7 @@ mod tests {
             ..record("linked")
         };
         assert_eq!(
-            unseen.keeping(Some(&saved)).transcript_root,
+            unseen.keeping(Some(&saved), || false).transcript_root,
             saved.transcript_root
         );
     }
@@ -1544,18 +1532,17 @@ mod tests {
             store: Some("/store".into()),
             transcript_root: None,
             other_stores: Vec::new(),
-            transcripts: None,
         };
         let bare = AcpOrigin {
             adapter: None,
             store: None,
             ..full.clone()
         };
-        assert_eq!(bare.clone().keeping(Some(&full)), full);
+        assert_eq!(bare.clone().keeping(Some(&full), || false), full);
         let other = AcpOrigin {
             session_id: "b".into(),
             ..bare
         };
-        assert_eq!(other.clone().keeping(Some(&full)), other);
+        assert_eq!(other.clone().keeping(Some(&full), || false), other);
     }
 }

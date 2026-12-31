@@ -129,6 +129,9 @@ impl Instance {
         ttl: crate::time::Duration,
         now: Timestamp,
     ) -> Result<u64, LifecycleReservationError> {
+        if operation == LifecycleOperation::Capture && self.has_unresolved_acp_establishment() {
+            return Err(LifecycleReservationError::Superseded);
+        }
         if operation != LifecycleOperation::Trash && self.has_pending_trash() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Trash));
         }
@@ -305,10 +308,15 @@ impl Instance {
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
             stored.launch_executable = self.launch_executable.clone();
-            stored.launch_declaration = self.launch_declaration.clone();
+            stored
+                .launch_declaration
+                .clone_from(&self.launch_declaration);
             stored
                 .host_terminal_takeover_owner
                 .clone_from(&self.host_terminal_takeover_owner);
+            stored
+                .launched_startup_turns
+                .clone_from(&self.launched_startup_turns);
             stored.active_execution = self.active_execution.clone();
             stored.sandbox_launch.clone_from(&self.sandbox_launch);
             if restart && stored.agent_session_id == self.agent_session_id {
@@ -390,6 +398,7 @@ impl Instance {
             agent_session_binding,
             pi_session_path,
             acp_session_id,
+            acp_establishment,
             prior_tool_session_ids,
             resume_intent,
             resume_binding,
@@ -406,7 +415,6 @@ impl Instance {
             import_pending,
             fork_pending,
             acp_origin,
-            acp_fork_child,
             agent_name,
         );
         restore_group!(command);
@@ -466,6 +474,8 @@ impl Instance {
             row.sandbox_launch.clone_from(&self.sandbox_launch);
             row.host_terminal_takeover_owner
                 .clone_from(&self.host_terminal_takeover_owner);
+            row.launched_startup_turns
+                .clone_from(&self.launched_startup_turns);
             if let (Some(prior), Some(current), Some(stored)) = (
                 sandbox_prior,
                 self.sandbox_info.as_ref(),
@@ -569,7 +579,7 @@ impl Instance {
     ) -> Result<u64> {
         storage.check_available()?;
         let now = Timestamp::now();
-        let generation = storage.update(|instances, _groups| {
+        let (generation, establishment) = storage.update(|instances, _groups| {
             let stored = instances
                 .iter_mut()
                 .find(|instance| instance.id == self.id)
@@ -589,12 +599,14 @@ impl Instance {
             let generation =
                 stored.next_available_lifecycle_generation(Self::LIFECYCLE_RESERVATION_TTL, now)?;
             stored.lifecycle_generation = generation;
+            stored.rebase_acp_generation(storage.storage())?;
             // Availability above rejects every fresh current-generation owner.
             // Only an expired or already-inert marker can be discarded here.
             stored.lifecycle_reservation = None;
-            Ok(generation)
+            Ok((generation, stored.acp_establishment.clone()))
         })?;
         self.lifecycle_generation = generation;
+        self.acp_establishment = establishment;
         self.lifecycle_reservation = None;
         Ok(generation)
     }
@@ -627,14 +639,20 @@ impl Instance {
                     stored.set_idle_entry(None);
                 }
             }
-            acquired = Some((generation, stored.lifecycle_reservation.clone()));
+            stored.rebase_acp_generation(storage.storage())?;
+            acquired = Some((
+                generation,
+                stored.lifecycle_reservation.clone(),
+                stored.acp_establishment.clone(),
+            ));
             Ok(())
         })?;
-        let Some((generation, reservation)) = acquired else {
+        let Some((generation, reservation, establishment)) = acquired else {
             anyhow::bail!("session {} no longer exists", self.id);
         };
         self.lifecycle_generation = generation;
         self.failed_purge = None;
+        self.acp_establishment = establishment;
         self.lifecycle_reservation = reservation;
         if let Some(status) = status {
             self.status = status;
@@ -1047,7 +1065,6 @@ mod tests {
             store: None,
             transcript_root: None,
             other_stores: Vec::new(),
-            transcripts: None,
         });
         let mut admitted = admitted;
         admitted.tool = "b".into();
@@ -1248,7 +1265,7 @@ mod tests {
     fn observed_native_resume_is_generation_owned_and_preserves_failed_reservations() {
         for case in ["resume", "superseded", "overflow", "busy"] {
             let mut row = Instance::new(case, "/tmp/native-resume");
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Stopped;
             row.mark_idle_dormant();
             row.lifecycle_generation = if case == "overflow" { u64::MAX } else { 7 };
@@ -1808,6 +1825,10 @@ mod tests {
         }));
         committed.record_launch_declaration(None);
         committed.launch_executable = Some("/opt/agent/bin/prime-agent".into());
+        committed.launched_startup_turns = Some(crate::session::capture::LaunchedTurns {
+            command: Vec::new(),
+            extra_args: vec!["review this patch".into()],
+        });
         let sandbox_launch =
             crate::session::test_support::sandbox_launch_record(temp.path(), "launch-1");
         committed.sandbox_launch = Some(sandbox_launch.clone());
@@ -1833,6 +1854,10 @@ mod tests {
         assert_eq!(
             disk.launch_executable.as_deref(),
             Some(std::path::Path::new("/opt/agent/bin/prime-agent"))
+        );
+        assert_eq!(
+            disk.launched_startup_turns,
+            committed.launched_startup_turns
         );
 
         stale

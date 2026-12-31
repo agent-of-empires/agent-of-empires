@@ -24,7 +24,7 @@ impl Fixture {
         .unwrap();
         let mut row = Instance::new("Disk must not answer", "/isolated/project");
         row.id = "daemon-only-row".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         std::fs::write(
             profile.join("sessions.json"),
             serde_json::to_vec(&vec![row]).unwrap(),
@@ -1015,7 +1015,7 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     rows[0].trash();
     let mut marked = Instance::new("Already\npinned\u{1b}", "/isolated/marked");
     marked.id = "marked-row".into();
-    marked.view = View::Structured;
+    marked.runtime = View::Structured;
     marked.pin();
     rows.push(marked);
     std::fs::write(&main, serde_json::to_vec(&rows).unwrap()).unwrap();
@@ -1414,6 +1414,10 @@ async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     );
     assert!(ready.local_owner && ready.cityhall_mode);
     assert!(!ready.epoch.is_empty());
+    let endpoint =
+        agent_of_empires::daemon::local_unix_endpoint(fixture.app.join("daemon/api.sock"), None);
+    let client = agent_of_empires::acp::client::HttpClient::new(endpoint).unwrap();
+    assert!(!client.acp_launches().await.unwrap().core_pins.is_empty());
     let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
     assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);
