@@ -1553,6 +1553,23 @@ mod tests {
         AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None)
     }
 
+    /// Metadata of an event the worker `pid` published.
+    fn owned_by(pid: u32, scope: crate::acp::event_sender::EventScope) -> EventMetadata {
+        EventMetadata {
+            scope,
+            native_origin: Some(crate::acp::state::NativeEventOrigin {
+                context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
+                generation: 1,
+                attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
+                producer: uuid::Uuid::nil(),
+                owner: Some(crate::acp::runner_lifecycle::RunnerIdentity::unattested(
+                    pid, 1,
+                )),
+            }),
+            ..EventMetadata::history()
+        }
+    }
+
     fn fold_log(store: &EventStore) -> crate::acp::state::AcpState {
         let mut state = empty_state();
         for stored in store.replay_from("s-1", 0).unwrap() {
@@ -1904,19 +1921,6 @@ mod tests {
             status: None,
             inferred: false,
         };
-        let by = |pid, scope| EventMetadata {
-            scope,
-            native_origin: Some(crate::acp::state::NativeEventOrigin {
-                context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
-                generation: 1,
-                attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
-                producer: uuid::Uuid::nil(),
-                owner: Some(crate::acp::runner_lifecycle::RunnerIdentity::unattested(
-                    pid, 1,
-                )),
-            }),
-            ..EventMetadata::history()
-        };
         let live = EventScope::SessionCurrent;
         record_projection(
             &store,
@@ -1927,16 +1931,16 @@ mod tests {
         let record = |seq, event: &Event, metadata: EventMetadata| {
             store.record("s", seq, event, &metadata).unwrap();
         };
-        record(3, &started, by(1, live));
-        record(4, &started, by(2, live));
-        record(5, &finished, by(1, EventScope::HistoryOnly));
+        record(3, &started, owned_by(1, live));
+        record(4, &started, owned_by(2, live));
+        record(5, &finished, owned_by(1, EventScope::HistoryOnly));
         assert!(store.has_unresolved_workflow_runs("s"), "worker 2's run");
         record_projection(&store, "s", 6, [stopped("prompt_complete")]);
-        record(7, &finished, by(2, EventScope::HistoryOnly));
+        record(7, &finished, owned_by(2, EventScope::HistoryOnly));
         assert!(!store.has_unresolved_workflow_runs("s"));
         let holds = || store.holds_live_work("s").unwrap();
         assert_eq!(holds(), ControlKnowledge::Known(false), "history");
-        record(8, &finished, by(2, live));
+        record(8, &finished, owned_by(2, live));
         assert_eq!(holds(), ControlKnowledge::Known(true));
     }
 
@@ -2589,6 +2593,58 @@ mod tests {
         }
         assert!(
             store.replay_from("s-1", 0).unwrap().len() < 1200,
+            "the prune must delete rows"
+        );
+    }
+
+    #[test]
+    fn a_pruned_run_log_replays_to_the_live_recent_list() {
+        use crate::acp::event_sender::EventScope;
+        let (_tmp, store) = open_store(0);
+        let start = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let finish = |id: &str, inferred| Event::WorkflowRunFinished {
+            run_id: id.into(),
+            status: None,
+            inferred,
+        };
+        let progress = Event::WorkflowRunProgress {
+            run_id: "w".into(),
+            progress: crate::acp::state::WorkflowProgress {
+                label: None,
+                completed: Some(1),
+                total: Some(2),
+            },
+        };
+        // Worker 1 never finished "w"; worker 2 reused the id and then fell out of Recent.
+        let mut events = vec![
+            (start("w"), 1),
+            (progress, 1),
+            (start("w"), 2),
+            (finish("w", false), 2),
+        ];
+        for i in 0..20 {
+            let id = format!("r{i}");
+            events.extend([
+                (start(&id), 2),
+                (finish(&id, true), 2),
+                (finish(&id, false), 2),
+            ]);
+        }
+        let mut live = empty_state();
+        for (seq, (event, pid)) in (1..).zip(&events) {
+            let metadata = owned_by(*pid, EventScope::SessionCurrent);
+            store.record("s-1", seq, event, &metadata).unwrap();
+            live.apply_scoped_event(seq, event, &metadata).unwrap();
+        }
+        // The last run started before the cutoff and finished after it.
+        let cutoff = events.len() as i64 - 2;
+        super::super::prune_completed_pairs(&store.conn(), &store.schema, "s-1", cutoff);
+        assert_eq!(fold_log(&store).lifecycle_runs, live.lifecycle_runs);
+        assert!(
+            store.replay_from("s-1", 0).unwrap().len() < events.len(),
             "the prune must delete rows"
         );
     }

@@ -81,7 +81,8 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
 /// Paired lifecycle events as (start, start's id path, end, end's id path).
 /// Teardown, cold folds, and unanswered-request checks find open work and
 /// pending attention requests by pairing them, so the retention prune pins both
-/// halves, and [`prune_completed_pairs`] drops a pair once it ends.
+/// halves, and [`prune_completed_pairs`] drops a pair once it ends, unless Recent
+/// still lists its run.
 /// Background tasks are pruned by [`prune_background_tasks`] instead.
 const PAIRED_RETENTION_EVENTS: &[(&str, &str, &str, &str)] = &[
     (
@@ -1251,10 +1252,76 @@ fn prune_superseded_turn_starts(
     }
 }
 
+/// The rows the fold needs to rebuild the finished runs it still lists in Recent:
+/// each one's opening row, its progress and its finishes.
+fn recent_run_rows(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+) -> Result<Vec<i64>> {
+    let events = schema.events_table();
+    // The clears are folded too: they drop open runs a late finish must not revive.
+    let rows: Vec<(i64, String, i64, Option<String>)> = conn
+        .prepare(&format!(
+            "SELECT seq,event_json,scope,qualification_json FROM {events}
+             WHERE session_id = ?1 AND discriminant IN ('WorkflowRunStarted',
+                 'WorkflowRunProgress', 'WorkflowRunFinished',
+                 'SessionCleared', 'SessionContextReset')
+             ORDER BY seq"
+        ))?
+        .query_map([session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut state = super::state::AcpState::default();
+    let mut rows_of = std::collections::HashMap::<String, Vec<i64>>::new();
+    for (seq, json, scope, qualification) in rows {
+        let metadata = EventMetadata::decode_private(scope, qualification.as_deref())?;
+        let event = decode(&json).with_context(|| format!("decode run event {seq}"))?;
+        let run_id = match &event {
+            Event::WorkflowRunStarted { run_id, .. }
+            | Event::WorkflowRunProgress { run_id, .. }
+            | Event::WorkflowRunFinished { run_id, .. } => Some(run_id.as_str()),
+            _ => None,
+        };
+        let record = |state: &super::state::AcpState| {
+            let run = state
+                .lifecycle_runs
+                .iter()
+                .find(|r| Some(r.run_id.as_str()) == run_id)?;
+            Some((run.finished, run.owner))
+        };
+        let before = record(&state);
+        state.apply_scoped_event(seq as u64, &event, &metadata)?;
+        let Some(run_id) = run_id else { continue };
+        let opened = match (before, record(&state)) {
+            (Some((was_finished, was)), Some((finished, owner))) => {
+                was != owner || (was_finished && !finished)
+            }
+            _ => before.is_none(),
+        };
+        let rows = rows_of.entry(run_id.to_owned()).or_default();
+        if opened {
+            rows.clear();
+        }
+        // A lease renewal adds nothing to the fold.
+        if opened || !matches!(event, Event::WorkflowRunStarted { .. }) {
+            rows.push(seq);
+        }
+    }
+    Ok(state
+        .lifecycle_runs
+        .iter()
+        .filter(|r| r.finished)
+        .filter_map(|r| rows_of.remove(&r.run_id))
+        .flatten()
+        .collect())
+}
+
 /// Deletes paired lifecycle events that have ended and fell past the retention
-/// cutoff, leaving open work and unanswered attention requests pinned. Starts go
-/// first, so an end is never removed while its start survives (that start would
-/// then read as open).
+/// cutoff, leaving open work, unanswered attention requests and the runs listed in
+/// Recent pinned. Starts go first, so an end is never removed while its start
+/// survives (that start would then read as open).
 fn prune_completed_pairs(
     conn: &Connection,
     schema: &events::Schema,
@@ -1262,21 +1329,43 @@ fn prune_completed_pairs(
     cutoff: i64,
 ) {
     let events = schema.events_table();
-    // Pinned progress of an ended run goes before its end can be deleted.
+    let recent = match recent_run_rows(conn, schema, session_id)
+        .and_then(|rows| Ok(serde_json::to_string(&rows)?))
+    {
+        Ok(recent) => recent,
+        Err(e) => {
+            warn!(target: "acp.event_store", "prune completed work {session_id}: {e:#}");
+            return;
+        }
+    };
+    // Pinned progress goes once its run ended, before that end can be deleted, or
+    // once another worker's start replaced it.
     let delete_progress = format!(
         "DELETE FROM {events} AS progress
          WHERE progress.session_id = ?1 AND progress.seq <= ?2
+           AND progress.seq NOT IN (SELECT value FROM json_each(?3))
            AND progress.discriminant = 'WorkflowRunProgress'
-           AND EXISTS (
+           AND (EXISTS (
                SELECT 1 FROM {events} AS ended
                WHERE ended.session_id = ?1 AND ended.discriminant = 'WorkflowRunFinished'
                  AND ended.seq > progress.seq
                  AND COALESCE(json_extract(ended.qualification_json, '$.native_origin.owner') =
                               json_extract(progress.qualification_json, '$.native_origin.owner'), 1)
                  AND json_extract(ended.event_json, '$.WorkflowRunFinished.run_id') =
-                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id'))"
+                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id'))
+             OR EXISTS (
+               SELECT 1 FROM {events} AS later
+               WHERE later.session_id = ?1 AND later.discriminant = 'WorkflowRunStarted'
+                 AND later.seq > progress.seq
+                 AND json_extract(later.qualification_json, '$.native_origin.owner')
+                     IS NOT json_extract(progress.qualification_json, '$.native_origin.owner')
+                 AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
+                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id')))"
     );
-    if let Err(e) = conn.execute(&delete_progress, rusqlite::params![session_id, cutoff]) {
+    if let Err(e) = conn.execute(
+        &delete_progress,
+        rusqlite::params![session_id, cutoff, recent],
+    ) {
         warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
         return;
     }
@@ -1285,6 +1374,7 @@ fn prune_completed_pairs(
     let delete_superseded = format!(
         "DELETE FROM {events} AS started
          WHERE started.session_id = ?1 AND started.seq <= ?2
+           AND started.seq NOT IN (SELECT value FROM json_each(?3))
            AND started.discriminant = 'WorkflowRunStarted'
            AND EXISTS (
                SELECT 1 FROM {events} AS later
@@ -1295,7 +1385,10 @@ fn prune_completed_pairs(
                  AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
                      json_extract(started.event_json, '$.WorkflowRunStarted.run_id'))"
     );
-    if let Err(e) = conn.execute(&delete_superseded, rusqlite::params![session_id, cutoff]) {
+    if let Err(e) = conn.execute(
+        &delete_superseded,
+        rusqlite::params![session_id, cutoff, recent],
+    ) {
         warn!(target: "acp.event_store", "prune superseded runs {session_id}: {e}");
         return;
     }
@@ -1311,6 +1404,7 @@ fn prune_completed_pairs(
         let delete_started = format!(
             "DELETE FROM {events} AS started
              WHERE started.session_id = ?1 AND started.seq <= ?2
+               AND started.seq NOT IN (SELECT value FROM json_each(?3))
                AND started.discriminant = '{start}'
                AND EXISTS (
                    SELECT 1 FROM {events} AS ended
@@ -1325,6 +1419,7 @@ fn prune_completed_pairs(
         let delete_ended = format!(
             "DELETE FROM {events} AS ended
              WHERE ended.session_id = ?1 AND ended.seq <= ?2
+               AND ended.seq NOT IN (SELECT value FROM json_each(?3))
                AND ended.discriminant = '{end}'
                AND NOT EXISTS (
                    SELECT 1 FROM {events} AS started
@@ -1337,7 +1432,7 @@ fn prune_completed_pairs(
                          json_extract(started.event_json, '$.{start_id}'))"
         );
         for sql in [delete_started, delete_ended] {
-            if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
+            if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff, recent]) {
                 warn!(target: "acp.event_store", "prune completed work {session_id}: {e}");
                 return;
             }
