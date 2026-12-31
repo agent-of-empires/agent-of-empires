@@ -791,9 +791,14 @@ impl SizeRotatingWriter {
             Err(e) => return Err(e),
         }
 
-        // Re-stat under the lock so two racing processes do not both rotate.
-        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        if size >= self.policy.max_size_bytes {
+        // Re-stat under the lock: another process may have rotated since the caller's check.
+        let current = std::fs::metadata(&self.path)
+            .ok()
+            .filter(|meta| file_inode(meta) == self.fd_inode);
+        if let Some(meta) = current {
+            if meta.len() < self.policy.max_size_bytes {
+                return Ok(());
+            }
             let _ = self.file.sync_all();
             let keep = self.policy.keep_count.max(1);
             for i in (1..keep).rev() {
@@ -816,10 +821,10 @@ impl SizeRotatingWriter {
                 }
                 i += 1;
             }
-            let (file, ino) = Self::open_and_stat(&self.path)?;
-            self.file = file;
-            self.fd_inode = ino;
         }
+        let (file, ino) = Self::open_and_stat(&self.path)?;
+        self.file = file;
+        self.fd_inode = ino;
         // Removing the lockfile would race another process about to lock it.
         Ok(())
     }
@@ -1190,6 +1195,25 @@ mod tests {
             "after\n"
         );
         assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "before\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_writer_reopens_when_another_writer_rotated_before_it_got_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker.log");
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: 64,
+            keep_count: 2,
+        };
+        let mut late = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        late.file.write_all(&[b'x'; 64]).unwrap();
+        let _winner = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        late.try_rotate().unwrap();
+        late.file.write_all(b"after\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        assert!(!path_with_suffix(&path, ".2").exists(), "rotated twice");
     }
 
     #[cfg(unix)]
