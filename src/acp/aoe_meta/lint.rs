@@ -430,24 +430,38 @@ fn option_items(list: Option<&serde_json::Value>) -> impl Iterator<Item = &serde
     list.and_then(|l| l.as_array()).into_iter().flatten()
 }
 
+// PermissionOption and EnumOption both deserialize _meta from slot 3 when positional.
+fn option_meta(option: &serde_json::Value) -> Option<&Meta> {
+    option.get("_meta").or_else(|| option.get(3))?.as_object()
+}
+
 /// The `_meta` objects on a client-bound request and its raw option locations.
 fn request_metas(frame: &serde_json::Value) -> Vec<&Meta> {
     let params = &frame["params"];
-    let mut holders = vec![params];
-    match frame["method"].as_str() {
-        Some("session/request_permission") => holders.extend(option_items(params.get("options"))),
+    let mut metas = Vec::new();
+    let request_meta = match frame["method"].as_str() {
+        Some("session/request_permission") => {
+            metas.extend(
+                option_items(params.get("options").or_else(|| params.get(2)))
+                    .filter_map(option_meta),
+            );
+            params.get("_meta").or_else(|| params.get(3))
+        }
         Some("elicitation/create") => {
             let properties = params.pointer("/requestedSchema/properties");
             for (_, property) in properties.and_then(|p| p.as_object()).into_iter().flatten() {
-                holders.extend(option_items(property.get("oneOf")));
-                holders.extend(option_items(property.pointer("/items/anyOf")));
+                metas.extend(option_items(property.get("oneOf")).filter_map(option_meta));
+                metas
+                    .extend(option_items(property.pointer("/items/anyOf")).filter_map(option_meta));
             }
+            params.get("_meta")
         }
         _ => return Vec::new(),
-    }
-    holders
+    };
+    request_meta
+        .and_then(|meta| meta.as_object())
         .into_iter()
-        .filter_map(|h| h.get("_meta")?.as_object())
+        .chain(metas)
         .collect()
 }
 
@@ -513,9 +527,7 @@ fn request_preview_findings(frame: &serde_json::Value) -> Vec<(&'static str, Str
                     if Some(path) == decoded_path {
                         continue;
                     }
-                    for meta in option_items(raw.pointer(path))
-                        .filter_map(|option| option.get("_meta")?.as_object())
-                    {
+                    for meta in option_items(raw.pointer(path)).filter_map(option_meta) {
                         if let Some(preview) = Envelope::from_meta(meta)
                             .ok()
                             .flatten()
@@ -893,6 +905,52 @@ mod tests {
     }
 
     #[test]
+    fn positional_permission_preview_targets_are_checked() {
+        use serde_json::{json, Value};
+
+        let frame = |option: Value, meta: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":[
+                "s", {"toolCallId":"t","_meta":{"aoe":1}}, [option], meta
+            ]})
+        };
+        let named = |meta: Value| json!({"optionId":"allow","name":"Allow","kind":"allow_once","_meta":meta});
+        let positional = |meta: Value| json!(["allow", "Allow", "allow_once", meta]);
+        let bad = json!({"aoe":1});
+        let stream = [
+            frame(named(preview_meta("missing")), Value::Null),
+            frame(named(Value::Null), preview_meta("missing")),
+            frame(positional(preview_meta("missing")), Value::Null),
+            frame(positional(preview_meta("allow")), preview_meta("allow")),
+            frame(positional(bad.clone()), preview_meta("missing")),
+            frame(named(Value::Null), bad),
+            json!({"method":"session/request_permission","params":{
+                "sessionId":"s","toolCall":{"toolCallId":"t"},
+                "options":[positional(preview_meta("missing"))]
+            }}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let got: Vec<_> = lint(stream.as_bytes(), LintOptions::default())
+            .into_iter()
+            .map(|f| (f.line, f.code))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, "unknown_option_preview"),
+                (2, "unknown_option_preview"),
+                (3, "unknown_option_preview"),
+                (5, "bad_envelope"),
+                (5, "unknown_option_preview"),
+                (6, "bad_envelope"),
+                (7, "unknown_option_preview"),
+            ]
+        );
+    }
+
+    #[test]
     fn option_previews_in_ignored_form_locations_have_no_target() {
         use serde_json::{json, Value};
 
@@ -922,6 +980,11 @@ mod tests {
                 json!({"type":"boolean","oneOf":[{"const":"no","title":"Choice",
                 "_meta":{"aoe":1}},choice("ghost")]}),
             ),
+            frame(
+                json!({"type":"boolean","oneOf":[["ghost","Choice",null,preview_meta("ghost")]]}),
+            ),
+            frame(json!({"type":"string","oneOf":[["real","Choice",null,preview_meta("ghost")]]})),
+            frame(json!({"type":"string","oneOf":[["real","Choice",null,preview_meta("real")]]})),
         ]
         .iter()
         .map(Value::to_string)
@@ -941,6 +1004,8 @@ mod tests {
                 (4, "unknown_option_preview"),
                 (7, "bad_envelope"),
                 (7, "unknown_option_preview"),
+                (8, "unknown_option_preview"),
+                (9, "unknown_option_preview"),
             ]
         );
     }
