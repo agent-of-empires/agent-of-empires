@@ -168,11 +168,13 @@ impl LeaseTable {
     }
 
     /// Keeps the mark current for a frame whose lease is not taken.
-    pub(crate) fn classify_untaken(&self, lease: &LeaseOp, wakeup: bool) {
+    pub(crate) fn classify_untaken(&self, lease: &LeaseOp, wakeup: bool, now_ms: i64) {
         let key = (LeaseNamespace::Explicit, lease.id.clone());
         let held = self.held.lock().expect("lease table mutex poisoned");
-        // A lease held here keeps what it covers.
-        if held.contains_key(&key) {
+        if held
+            .get(&key)
+            .is_some_and(|(_, deadline)| *deadline > now_ms)
+        {
             return;
         }
         drop(held);
@@ -266,6 +268,7 @@ mod tests {
         t.classify_untaken(
             &op("wake", LeaseKind::Task, LeaseVerb::Release, None),
             false,
+            200,
         );
         assert!(
             !t.holds_reset(200),
@@ -282,16 +285,30 @@ mod tests {
         // Frames that take no lease still end and start a mark.
         t.restore_wakeup_only(vec!["late".into()]);
         let release = op("late", LeaseKind::Task, LeaseVerb::Release, None);
-        t.classify_untaken(&release, false);
+        t.classify_untaken(&release, false, 400);
         assert!(t.wakeup_only_ids().is_empty());
         let late = op("late", LeaseKind::Task, LeaseVerb::Renew, Some(10));
-        t.classify_untaken(&late, true);
+        t.classify_untaken(&late, true, 400);
         assert_eq!(t.wakeup_only_ids(), ["late"]);
         let long = "x".repeat(MAX_EXPORTED_ID_BYTES + 1);
         let acquire = op(&long, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
         apply(&t, &acquire, 400).unwrap();
         t.classify(&acquire, true, false);
         assert_eq!(t.wakeup_only_ids(), ["late"], "too long to hand over");
+    }
+
+    #[test]
+    fn untaken_release_clears_the_mark_at_the_lease_deadline() {
+        let t = LeaseTable::default();
+        let acquire = op("wake", LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+        let release = op("wake", LeaseKind::Task, LeaseVerb::Release, None);
+        apply(&t, &acquire, 100).unwrap();
+        t.classify(&acquire, true, false);
+
+        t.classify_untaken(&release, false, 109);
+        assert_eq!(t.wakeup_only_ids(), ["wake"]);
+        t.classify_untaken(&release, false, 110);
+        assert!(t.wakeup_only_ids().is_empty());
     }
 
     fn apply_derived(

@@ -331,7 +331,7 @@ impl AoeIngress {
             if let Some(envelope) = envelope.as_ref().filter(|_| frame.live_original) {
                 if let Some(lease) = &envelope.lease {
                     self.leases
-                        .classify_untaken(lease, envelope.wakeup.is_some());
+                        .classify_untaken(lease, envelope.wakeup.is_some(), now_ms);
                 }
             }
             deliver.push(Delivered {
