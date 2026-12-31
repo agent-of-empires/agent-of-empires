@@ -778,7 +778,7 @@ pub fn log_path_for(session_id: &str) -> Result<PathBuf> {
     crate::process::worker::log_path(&workers_dir()?, session_id)
 }
 
-const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_KEEP: u8 = 2;
 
 pub fn open_log(session_id: &str) -> Result<SizeRotatingWriter> {

@@ -195,7 +195,7 @@ fn native_registration_guard(
 pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
-    let mut worker_log = init_runner_logging(&args.session_id)?;
+    let worker_log = init_runner_logging(&args.session_id)?;
     // A runner started by an older Daemon has no flag; its argv names the version.
     let adapter_version_dir = args.adapter_version_dir.clone().or_else(|| {
         let app_dir = crate::session::get_app_dir().ok()?;
@@ -304,7 +304,7 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     if let Some(stderr) = agent_stderr {
         let label = args.session_id.clone();
         tokio::spawn(async move {
-            drain_stderr(BufReader::new(stderr), &label, &mut worker_log).await;
+            drain_stderr(BufReader::new(stderr), &label, worker_log).await;
         });
     }
 
@@ -807,7 +807,7 @@ fn worker_log_line(line: &str) -> String {
 async fn drain_stderr(
     mut reader: impl AsyncBufRead + Unpin,
     session: &str,
-    log: &mut impl std::io::Write,
+    mut log: impl std::io::Write,
 ) {
     let mut buf = Vec::new();
     loop {
@@ -871,7 +871,7 @@ mod tests {
         );
 
         let mut reader = input.as_slice();
-        drain_stderr(&mut reader, "session", &mut [0u8; 0].as_mut_slice()).await;
+        drain_stderr(&mut reader, "session", &mut [0u8; 0][..]).await;
         assert!(reader.is_empty(), "a failed write stopped the drain");
     }
 
@@ -883,18 +883,18 @@ mod tests {
         let mut log = worker_registry::open_log("noisy").unwrap();
         for line in ["first\n", "second\n", "third\n"] {
             let file = std::fs::File::options().write(true).open(&path).unwrap();
-            file.set_len(10 * 1024 * 1024).unwrap();
+            file.set_len(worker_registry::LOG_MAX_BYTES).unwrap();
             drain_stderr(line.as_bytes(), "noisy", &mut log).await;
         }
         for (suffix, line) in [("", "third"), (".1", "second"), (".2", "first")] {
-            let file = PathBuf::from(format!("{}{suffix}", path.display()));
+            let file = crate::logging::path_with_suffix(&path, suffix);
             let content = std::fs::read_to_string(file).unwrap();
             assert!(
                 content.contains(line),
                 "{line} is not in the {suffix:?} file"
             );
         }
-        assert!(!PathBuf::from(format!("{}.3", path.display())).exists());
+        assert!(!crate::logging::path_with_suffix(&path, ".3").exists());
     }
 
     #[tokio::test]

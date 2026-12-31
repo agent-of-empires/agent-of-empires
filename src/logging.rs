@@ -792,13 +792,10 @@ impl SizeRotatingWriter {
         }
 
         // Re-stat under the lock: another process may have rotated since the caller's check.
-        let current = std::fs::metadata(&self.path)
-            .ok()
-            .filter(|meta| file_inode(meta) == self.fd_inode);
-        if let Some(meta) = current {
-            if meta.len() < self.policy.max_size_bytes {
-                return Ok(());
-            }
+        let still_full = std::fs::metadata(&self.path).is_ok_and(|meta| {
+            file_inode(&meta) == self.fd_inode && meta.len() >= self.policy.max_size_bytes
+        });
+        if still_full {
             let _ = self.file.sync_all();
             let keep = self.policy.keep_count.max(1);
             for i in (1..keep).rev() {
