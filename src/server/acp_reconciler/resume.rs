@@ -213,21 +213,13 @@ pub(super) async fn requeue_interrupted_monitor(state: &AppState, session_id: &s
     {
         return;
     }
-    let sender = state
-        .acp_event_store
-        .monitor_sender(session_id)
-        .unwrap_or_else(|error| {
-            tracing::warn!(target: "acp.supervisor", session = %session_id, "read the monitor's sender: {error:#}");
-            None
-        });
     state
         .session_service
-        .set_pending_initial_turn_with_sender(
+        .set_pending_initial_turn(
             session_id,
             MONITOR_RESTART_REMINDER.to_string(),
             vec![],
             crate::daemon::PromptOrigin::Aoe,
-            sender,
         )
         .await;
     tracing::debug!(target: "acp.supervisor", session = %session_id, "queued monitor re-arm reminder");
@@ -2081,70 +2073,38 @@ while True:
     #[tokio::test]
     #[serial_test::serial]
     async fn requeue_interrupted_monitor_queues_only_over_an_armed_monitor() {
-        use crate::acp::state::Event;
-        use crate::daemon::PromptOrigin::{Dashboard, Plugin};
-        use crate::session::PendingTurnSender;
-        // `None` is how a background command arms.
-        let armed = |description: Option<&str>| Event::MonitorArmed {
-            description: description.map(str::to_owned),
-            timeout_ms: None,
-            tool_call_id: None,
-        };
-        let sent = |from| {
-            let mut event = crate::acp::state::test_support::prompt("watch X");
-            if let Event::UserPromptSent { origin, .. } = &mut event {
-                *origin = from;
-            }
-            event
-        };
-        let start = || Event::ThinkingStarted;
-        let stopped = || Event::Stopped {
-            reason: "prompt_complete".into(),
-            initiator: None,
-        };
-        for (events, queued) in [
-            (vec![], None),
-            (vec![armed(None)], Some(None)),
-            (
-                vec![sent(Dashboard), start(), armed(Some("X"))],
-                Some(Some(PendingTurnSender::User)),
-            ),
-            // A plugin in the turn, before or after a person, keeps its permission check.
-            (
-                vec![sent(Plugin), start(), sent(Dashboard), armed(Some("X"))],
-                Some(Some(PendingTurnSender::Plugin)),
-            ),
-            (
-                vec![sent(Dashboard), start(), sent(Plugin), armed(Some("X"))],
-                Some(Some(PendingTurnSender::Plugin)),
-            ),
-            // The agent armed it by itself, after the person's turn had ended.
-            (
-                vec![
-                    sent(Dashboard),
-                    start(),
-                    stopped(),
-                    start(),
-                    armed(Some("X")),
-                ],
-                Some(None),
-            ),
+        // (armed, description): `None` is how a background command arms.
+        for (armed, description) in [
+            (true, Some("watch for X".to_string())),
+            (true, None),
+            (false, None),
         ] {
             let id = "sess-monitor";
             let (_home, state, _project) = test_state(id);
-            let case = format!("{events:?}");
-            crate::acp::event_store::test_support::record_projection(
-                &state.acp_event_store,
-                id,
-                1,
-                events,
-            );
+            if armed {
+                let event = crate::acp::state::Event::MonitorArmed {
+                    description,
+                    timeout_ms: None,
+                    tool_call_id: None,
+                };
+                state
+                    .acp_event_store
+                    .record(
+                        id,
+                        1,
+                        &event,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
+                    .unwrap();
+            }
 
             requeue_interrupted_monitor(&state, id).await;
 
-            let turn = state.instances.read().await[0].pending_initial_turn.clone();
-            assert!(turn.iter().all(|turn| turn.synthesized), "{case}");
-            assert_eq!(turn.map(|turn| turn.sender), queued, "{case}");
+            let synthesized = state.instances.read().await[0]
+                .pending_initial_turn
+                .as_ref()
+                .map(|t| t.synthesized);
+            assert_eq!(synthesized, armed.then_some(true), "armed={armed}");
         }
     }
 

@@ -280,38 +280,6 @@ impl EventStore {
         })
     }
 
-    /// Who the turn that armed the session's latest monitor acts for: a person only when nobody
-    /// else sent a prompt into it, `None` when no prompt since the last stop accounts for it.
-    pub fn monitor_sender(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<crate::session::PendingTurnSender>> {
-        self.with_control_snapshot(session_id, |conn, _| {
-            let mut prompts = conn.prepare(
-                "WITH armed AS (SELECT MAX(seq) AS seq FROM acp_events
-                                WHERE session_id=?1 AND discriminant='MonitorArmed')
-                 SELECT seq FROM acp_events
-                 WHERE session_id=?1 AND seq<(SELECT seq FROM armed)
-                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
-                   AND seq>COALESCE((SELECT MAX(seq) FROM acp_events
-                                     WHERE session_id=?1 AND discriminant='Stopped'
-                                       AND seq<(SELECT seq FROM armed)), -1)
-                 ORDER BY seq",
-            )?;
-            let mut sender = None;
-            for seq in prompts.query_map(params![session_id], |row| row.get::<_, i64>(0))? {
-                sender = match recorded_prompt(conn, session_id, u64::try_from(seq?)?)? {
-                    ControlKnowledge::Known(Some(prompt)) => prompt.sender,
-                    _ => None,
-                };
-                if sender != Some(crate::session::PendingTurnSender::User) {
-                    break;
-                }
-            }
-            Ok(sender)
-        })
-    }
-
     pub fn rate_limit_interrupted_agent_turn(
         &self,
         session_id: &str,

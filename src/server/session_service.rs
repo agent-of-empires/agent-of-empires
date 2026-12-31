@@ -3610,7 +3610,7 @@ impl SessionService {
         true
     }
 
-    #[cfg(test)]
+    /// A continuation with no known sender, see [`pending_turn_caller`].
     pub(crate) async fn set_pending_initial_turn(
         self: &Arc<Self>,
         id: &str,
