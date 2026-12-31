@@ -596,8 +596,6 @@ fn install_with_cancel(
         } else {
             &[][..]
         },
-        #[cfg(test)]
-        before_install_lock: None,
     };
     let installed = build_version(
         &build,
@@ -691,8 +689,6 @@ fn install_plugin_with_cancel(
         } else {
             &["--ignore-scripts"][..]
         },
-        #[cfg(test)]
-        before_install_lock: None,
     };
     let final_dir = build.parent.join(&build.digest[..16]);
     build_version(
@@ -738,8 +734,6 @@ struct VersionBuild<'a> {
     digest: String,
     files: Vec<(&'a str, &'a [u8])>,
     npm_flags: &'a [&'a str],
-    #[cfg(test)]
-    before_install_lock: Option<std::sync::mpsc::Sender<()>>,
 }
 
 pub(crate) const GRANT_LOCK: &str = ".plugin-grant.lock";
@@ -752,6 +746,21 @@ pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
 }
 
 const INSTALL_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+// Observe the installer's first actual lock conflict, not a scheduling window.
+// Each installer runs on its own thread, so other installs cannot signal it.
+#[cfg(test)]
+std::thread_local! {
+    static INSTALL_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<&'static str>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn signal_install_wait(lock: &'static str) {
+    if let Some(waiter) = INSTALL_WAIT.take() {
+        let _ = waiter.send(lock);
+    }
+}
 
 fn check_install_cancel(cancel: &CancellationToken) -> Result<(), AdapterError> {
     if cancel.is_cancelled() {
@@ -774,7 +783,11 @@ fn lock_install_serial<'a>(
         match installing.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
-            Err(TryLockError::WouldBlock) => std::thread::sleep(INSTALL_LOCK_POLL),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                signal_install_wait("serial");
+                std::thread::sleep(INSTALL_LOCK_POLL);
+            }
         }
     }
 }
@@ -801,7 +814,11 @@ fn lock_install(
                 check_install_cancel(cancel)?;
                 match file.try_lock() {
                     Ok(()) => break,
-                    Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(INSTALL_LOCK_POLL),
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        #[cfg(test)]
+                        signal_install_wait("file");
+                        std::thread::sleep(INSTALL_LOCK_POLL);
+                    }
                     Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
                 }
             }
@@ -859,10 +876,6 @@ fn build_version_with_mutex(
     let (binary, parent) = (build.binary, &build.parent);
     let final_dir = parent.join(&build.digest[..build.digest.len().min(16)]);
     // `aoe acp doctor --fix` and the Daemon can install at once.
-    #[cfg(test)]
-    if let Some(entered) = &build.before_install_lock {
-        let _ = entered.send(());
-    }
     let _install_lock = lock_install(parent, bounded_cancel)?;
     check_install_cancel(cancel)?;
     let current = std::fs::read_to_string(final_dir.join(DIGEST_FILE))
@@ -2011,7 +2024,6 @@ chmod +x node_modules/.bin/codex-acp
             digest: "0123456789abcdef".into(),
             files: vec![],
             npm_flags: &[],
-            before_install_lock: None,
         }
     }
 
@@ -2050,9 +2062,8 @@ chmod +x node_modules/.bin/codex-acp
 
         let temp = tempfile::tempdir().unwrap();
         let node = lock_test_node(&temp.path().join("node"));
-        let mut abandoned = lock_test_build(temp.path().join("abandoned"));
+        let abandoned = lock_test_build(temp.path().join("abandoned"));
         let (entered_tx, entered_rx) = mpsc::channel();
-        abandoned.before_install_lock = Some(entered_tx);
         let wanted = lock_test_build(temp.path().join("wanted"));
         let installing = Mutex::new(());
         let cancel = CancellationToken::new();
@@ -2072,6 +2083,7 @@ chmod +x node_modules/.bin/codex-acp
             let (serial, first_build, node_ref, first_cancel) =
                 (&installing, &abandoned, &node, &cancel);
             let first = scope.spawn(move || {
+                INSTALL_WAIT.set(Some(entered_tx));
                 let _ = abandoned_tx.send(install_lock_test_version(
                     serial,
                     first_build,
@@ -2079,8 +2091,6 @@ chmod +x node_modules/.bin/codex-acp
                     first_cancel,
                 ));
             });
-            // The marker is after the local gate and cancellation check.
-            // At that point the real file lock is still held by our fixture.
             let entered = entered_rx.recv_timeout(Duration::from_secs(5));
             let held_serial = matches!(installing.try_lock(), Err(TryLockError::WouldBlock));
 
@@ -2109,7 +2119,7 @@ chmod +x node_modules/.bin/codex-acp
             first.join().unwrap();
             second.join().unwrap();
             assert!(
-                entered.is_ok() && held_serial,
+                entered == Ok("file") && held_serial,
                 "the owner did not reach the contended lock"
             );
             assert!(
@@ -2141,23 +2151,18 @@ chmod +x node_modules/.bin/codex-acp
             let (result_tx, result_rx) = mpsc::channel();
             let (serial, build_ref, node_ref, token) = (&installing, &build, &node, &cancel);
             let worker = scope.spawn(move || {
-                let _ = entered_tx.send(());
+                INSTALL_WAIT.set(Some(entered_tx));
                 let _ = result_tx.send(install_lock_test_version(
                     serial, build_ref, node_ref, token,
                 ));
             });
             let entered = entered_rx.recv_timeout(Duration::from_secs(5));
-            let before_cancel = result_rx.recv_timeout(Duration::from_millis(100));
             cancel.cancel();
             let before_release = result_rx.recv_timeout(Duration::from_secs(3));
 
             drop(held);
             worker.join().unwrap();
-            assert!(entered.is_ok(), "installer did not enter");
-            assert!(matches!(
-                before_cancel,
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ));
+            assert_eq!(entered, Ok("serial"), "installer never contended");
             assert!(
                 matches!(before_release, Ok(Err(AdapterError::Cancelled))),
                 "installer waited for serial gate after cancellation: {before_release:?}"
