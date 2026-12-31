@@ -751,25 +751,68 @@ pub(crate) fn lock_grant(app_dir: &Path) -> anyhow::Result<StorageFlock> {
         .with_context(|| format!("locking {}", app_dir.join(GRANT_LOCK).display()))
 }
 
+const INSTALL_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn check_install_cancel(cancel: &CancellationToken) -> Result<(), AdapterError> {
+    if cancel.is_cancelled() {
+        return Err(AdapterError::Cancelled);
+    }
+    Ok(())
+}
+
+fn lock_install_serial<'a>(
+    installing: &'a std::sync::Mutex<()>,
+    cancel: Option<&CancellationToken>,
+) -> Result<std::sync::MutexGuard<'a, ()>, AdapterError> {
+    use std::sync::TryLockError;
+
+    let Some(cancel) = cancel else {
+        return Ok(installing.lock().unwrap_or_else(|p| p.into_inner()));
+    };
+    loop {
+        check_install_cancel(cancel)?;
+        match installing.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(INSTALL_LOCK_POLL),
+        }
+    }
+}
+
 /// Lock `parent/.install.lock`. An uninstall unlinks the file, so after locking, check the
 /// held file is still the one at the path; otherwise reopen and retry.
-fn lock_install(parent: &Path) -> std::io::Result<std::fs::File> {
+fn lock_install(
+    parent: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<std::fs::File, AdapterError> {
     let path = parent.join(".install.lock");
     for _ in 0..8 {
+        if let Some(cancel) = cancel {
+            check_install_cancel(cancel)?;
+        }
         std::fs::create_dir_all(parent)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)?;
-        file.lock()?;
+        if let Some(cancel) = cancel {
+            loop {
+                check_install_cancel(cancel)?;
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(INSTALL_LOCK_POLL),
+                    Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                }
+            }
+        } else {
+            file.lock()?;
+        }
         if lock_is_current(&file, &path) {
             return Ok(file);
         }
     }
-    Err(std::io::Error::other(
-        "the install lock keeps being removed",
-    ))
+    Err(std::io::Error::other("the install lock keeps being removed").into())
 }
 
 #[cfg(unix)]
@@ -810,10 +853,9 @@ fn build_version_with_mutex(
     installed: impl Fn() -> bool,
     verify: impl FnOnce(&Path) -> Result<Option<StorageFlock>, AdapterError>,
 ) -> Result<bool, AdapterError> {
-    let _serialized = installing.lock().unwrap_or_else(|p| p.into_inner());
-    if cancel.is_cancelled() {
-        return Err(AdapterError::Cancelled);
-    }
+    let bounded_cancel = timeout.map(|_| cancel);
+    let _serialized = lock_install_serial(installing, bounded_cancel)?;
+    check_install_cancel(cancel)?;
     let (binary, parent) = (build.binary, &build.parent);
     let final_dir = parent.join(&build.digest[..build.digest.len().min(16)]);
     // `aoe acp doctor --fix` and the Daemon can install at once.
@@ -821,10 +863,8 @@ fn build_version_with_mutex(
     if let Some(entered) = &build.before_install_lock {
         let _ = entered.send(());
     }
-    let _install_lock = lock_install(parent)?;
-    if cancel.is_cancelled() {
-        return Err(AdapterError::Cancelled);
-    }
+    let _install_lock = lock_install(parent, bounded_cancel)?;
+    check_install_cancel(cancel)?;
     let current = std::fs::read_to_string(final_dir.join(DIGEST_FILE))
         .is_ok_and(|marker| marker.trim() == build.digest);
     if current && installed() {
@@ -860,18 +900,20 @@ fn build_version_with_mutex(
     prepend_dir_to_path(&mut cmd, node.path.parent());
     let status = match timeout {
         // The Daemon's install: npm's output goes to the aoe log, not the Daemon's stdio.
-        Some(limit) => crate::process::run_until_cancelled_process_group(&mut cmd, limit, cancel)
-            .map(|output| {
-                let output = output.ok_or_else(|| {
-                    if cancel.is_cancelled() {
-                        AdapterError::Cancelled
-                    } else {
-                        AdapterError::NpmTimedOut(limit)
-                    }
-                })?;
-                log_npm_output(binary, &output);
-                Ok(output.status)
-            }),
+        Some(limit) => crate::process::run_until_cancelled_process_group_keeping_tail(
+            &mut cmd, limit, cancel, None,
+        )
+        .map(|output| {
+            let output = output.ok_or_else(|| {
+                if cancel.is_cancelled() {
+                    AdapterError::Cancelled
+                } else {
+                    AdapterError::NpmTimedOut(limit)
+                }
+            })?;
+            log_npm_output(binary, &output);
+            Ok(output.status)
+        }),
         None => cmd.status().map(Ok),
     }
     .map_err(AdapterError::from)
@@ -2017,7 +2059,7 @@ chmod +x node_modules/.bin/codex-acp
         let wanted_cancel = CancellationToken::new();
 
         std::thread::scope(|scope| {
-            let held = lock_install(&abandoned.parent).unwrap();
+            let held = lock_install(&abandoned.parent, None).unwrap();
             let probe = std::fs::OpenOptions::new()
                 .write(true)
                 .open(abandoned.parent.join(".install.lock"))
@@ -2233,12 +2275,12 @@ chmod +x node_modules/.bin/codex-acp
     fn lock_install_reopens_a_lock_file_removed_under_it() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("zeta-acp");
-        let first = lock_install(&parent).unwrap();
+        let first = lock_install(&parent, None).unwrap();
         let path = parent.join(".install.lock");
         std::fs::remove_file(&path).unwrap();
         assert!(!lock_is_current(&first, &path));
 
-        let second = lock_install(&parent).unwrap();
+        let second = lock_install(&parent, None).unwrap();
         assert!(lock_is_current(&second, &path));
         assert!(!lock_is_current(&first, &path));
     }
@@ -2248,9 +2290,9 @@ chmod +x node_modules/.bin/codex-acp
     fn cleanup_skips_a_dir_whose_lock_file_was_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("zeta-acp");
-        let old = lock_install(&parent).unwrap();
+        let old = lock_install(&parent, None).unwrap();
         std::fs::remove_file(parent.join(".install.lock")).unwrap();
-        let _new = lock_install(&parent).unwrap();
+        let _new = lock_install(&parent, None).unwrap();
 
         assert!(!clean_locked_binary_dir(&parent, &old));
         assert!(parent.exists());
@@ -2306,7 +2348,7 @@ chmod +x node_modules/.bin/codex-acp
         std::fs::create_dir_all(&version).unwrap();
         std::fs::write(version.join(LEASE_FILE), b"").unwrap();
         std::fs::write(version.join(DIGEST_FILE), "v").unwrap();
-        let held = lock_install(&parent).unwrap();
+        let held = lock_install(&parent, None).unwrap();
 
         sweep_orphaned_plugin_adapters(&app_dir);
         assert!(version.exists(), "a busy dir is left for a later sweep");

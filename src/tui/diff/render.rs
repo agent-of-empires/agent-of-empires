@@ -101,13 +101,20 @@ impl DiffView {
             .and_then(|n| n.to_str())
             .unwrap_or("repo");
 
-        let header = Line::from(vec![
+        let mut header = vec![
             Span::styled(
                 format!("  {} ", repo_name),
                 Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             ),
             Span::styled("vs ", Style::default().fg(theme.dimmed)),
-            Span::styled(&self.base_branch, Style::default().fg(theme.accent)),
+            Span::styled(
+                if self.base_branch.is_empty() {
+                    "..."
+                } else {
+                    &self.base_branch
+                },
+                Style::default().fg(theme.accent),
+            ),
             Span::styled(
                 if self.base_save.is_some()
                     && self.base_save_branch.as_deref() != Some(self.base_branch.as_str())
@@ -122,24 +129,34 @@ impl DiffView {
                 },
                 Style::default().fg(theme.waiting),
             ),
-            Span::styled("  |  ", Style::default().fg(theme.border)),
-            Span::styled(
-                format!("{} changed", file_count),
+        ];
+        if !self.files.is_empty() || self.list_ready() {
+            header.extend([
+                Span::styled("  |  ", Style::default().fg(theme.border)),
+                Span::styled(
+                    format!("{} changed", file_count),
+                    Style::default().fg(theme.dimmed),
+                ),
+                Span::styled("  ", Style::default()),
+                Span::styled(
+                    format!("+{}", additions),
+                    Style::default().fg(theme.diff_add),
+                ),
+                Span::styled(" ", Style::default()),
+                Span::styled(
+                    format!("-{}", deletions),
+                    Style::default().fg(theme.diff_delete),
+                ),
+            ]);
+        }
+        if self.scan.is_some() && !self.files.is_empty() {
+            header.push(Span::styled(
+                "  scanning",
                 Style::default().fg(theme.dimmed),
-            ),
-            Span::styled("  ", Style::default()),
-            Span::styled(
-                format!("+{}", additions),
-                Style::default().fg(theme.diff_add),
-            ),
-            Span::styled(" ", Style::default()),
-            Span::styled(
-                format!("-{}", deletions),
-                Style::default().fg(theme.diff_delete),
-            ),
-        ]);
+            ));
+        }
 
-        frame.render_widget(Paragraph::new(header), inner);
+        frame.render_widget(Paragraph::new(Line::from(header)), inner);
     }
 
     fn render_content(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -174,7 +191,14 @@ impl DiffView {
         frame.render_widget(block, area);
 
         if self.files.is_empty() {
-            let msg = Paragraph::new("No changes").style(Style::default().fg(theme.dimmed));
+            let text = if self.scan.is_some() {
+                "Scanning for changes..."
+            } else if self.scan_failed {
+                "Could not list changes"
+            } else {
+                "No changes"
+            };
+            let msg = Paragraph::new(text).style(Style::default().fg(theme.dimmed));
             frame.render_widget(msg, inner);
             return;
         }
@@ -440,7 +464,7 @@ impl DiffView {
                     Paragraph::new("Loading diff...").style(Style::default().fg(theme.dimmed));
                 frame.render_widget(msg, inner);
             }
-        } else {
+        } else if self.list_ready() {
             let msg = Paragraph::new("No file selected").style(Style::default().fg(theme.dimmed));
             frame.render_widget(msg, inner);
         }

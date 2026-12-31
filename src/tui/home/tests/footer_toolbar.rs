@@ -178,7 +178,7 @@ fn opening_hints_follow_the_view_on_screen() {
     let mut env = create_test_env_with_sessions(1);
     let id = env.view.selected_session.clone().unwrap();
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
     });
     for (mode, live) in [(ViewMode::Structured, false), (ViewMode::Terminal, true)] {
         env.view.view_mode = mode;

@@ -588,7 +588,7 @@ fn local_owner() -> Response {
 mod tests {
     use super::*;
     use crate::server::login::LoginManager;
-    use crate::server::push::{subscription_is_current, PushState};
+    use crate::server::push::{login_binding, subscription_is_current, PushState};
     use crate::server::test_support;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -926,7 +926,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let push = dash.state.push.as_ref().unwrap();
         let bound = push.store.get(endpoint).await.unwrap();
-        assert_eq!(bound.login_session.as_ref(), Some(session));
+        assert_eq!(bound.login, Some(login_binding(session)));
         assert!(subscription_is_current(push, manager, &bound).await);
 
         assert!(manager.revoke_session(session).await);

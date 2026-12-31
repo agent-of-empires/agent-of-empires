@@ -169,9 +169,7 @@ impl DiffView {
 
             // Refresh
             (KeyCode::Char('r'), _) => {
-                if let Err(e) = self.refresh_files() {
-                    self.error_message = Some(format!("Failed to refresh: {}", e));
-                }
+                self.refresh_files();
                 DiffAction::Continue
             }
 
@@ -245,6 +243,7 @@ impl DiffView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_file;
     use super::*;
     use crossterm::event::KeyModifiers;
 
@@ -254,16 +253,6 @@ mod tests {
 
     fn make_diff_view_no_warning() -> DiffView {
         DiffView::test_default()
-    }
-
-    fn diff_file(path: &str) -> crate::git::diff::DiffFile {
-        crate::git::diff::DiffFile {
-            path: std::path::PathBuf::from(path),
-            old_path: None,
-            status: crate::git::diff::FileStatus::Modified,
-            additions: 0,
-            deletions: 0,
-        }
     }
 
     fn cache_file_contents(view: &mut DiffView, path: &str, is_binary: bool) {
@@ -290,7 +279,7 @@ mod tests {
             ("README.md", true, true, 7),
         ] {
             let mut view = make_diff_view_no_warning();
-            view.files = vec![diff_file(path)];
+            view.files = vec![test_file(path)];
             cache_file_contents(&mut view, path, is_binary);
             view.scroll_offset = 7;
             assert!(matches!(
@@ -319,7 +308,7 @@ mod tests {
         let _env = crate::session::test_support::EnvGuard::set(&[("PATH", empty_bin.path())]);
         // Native clipboard tools cannot launch; OSC52 goes to captured output.
         let mut view = make_diff_view_no_warning();
-        view.files = vec![diff_file("src/app/foo.rs")];
+        view.files = vec![test_file("src/app/foo.rs")];
         view.selected_file = 0;
         let action = view.handle_key(key(KeyCode::Char('y')));
         assert!(matches!(action, DiffAction::Continue));
@@ -333,7 +322,7 @@ mod tests {
     fn file_list_scroll_tracks_the_selected_file() {
         let mut view = make_diff_view_no_warning();
         view.files = (0..20)
-            .map(|i| diff_file(&format!("src/file_{i}.rs")))
+            .map(|i| test_file(&format!("src/file_{i}.rs")))
             .collect();
 
         view.selected_file = 0;

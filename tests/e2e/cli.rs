@@ -546,10 +546,10 @@ fn cli_add_resolves_tool_and_command_from_config() {
         if case.clear_default_tool {
             h.clear_default_tool();
             if !h.isolate_host_path() {
-                eprintln!(
-                    "skipping '{}': a required system tool is missing",
+                agent_of_empires::test_require::skip_or_fail(&format!(
+                    "'{}': a required system tool is missing",
                     case.name
-                );
+                ));
                 continue;
             }
         }
@@ -1461,6 +1461,60 @@ fn stub_runtime_info(capability: &str) -> axum::response::Response {
         })),
     )
         .into_response()
+}
+
+#[tokio::test]
+#[parallel]
+async fn last_local_writers_refuse_an_older_daemon_before_sending_intent() {
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let observed = unexpected.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async { stub_runtime_info("cli_creation") }),
+        )
+        .route(
+            "/api/sessions",
+            get(|| async { Json(json!({"sessions": []})) }),
+        )
+        .fallback(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::NOT_FOUND }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    tokio::task::spawn_blocking(move || {
+        let h = TuiTestHarness::new_in_tmp("cli-writers-old-daemon");
+        for (command, operation) in [
+            (
+                &["session", "import", "--all", "--yes"][..],
+                "session import",
+            ),
+            (
+                &["session", "set-session-id", "fixture", ""][..],
+                "set-session-id",
+            ),
+            (&["worktree", "cleanup", "--force"][..], "worktree cleanup"),
+        ] {
+            let error = h.run_cli_err(&[&["--daemon-url", &url][..], command].concat());
+            assert!(
+                error.contains(&format!("Daemon does not support CLI {operation}; upgrade")),
+                "{error}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(unexpected.load(Ordering::Relaxed), 0);
+    server.abort();
 }
 
 #[test]

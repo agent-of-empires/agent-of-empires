@@ -167,9 +167,6 @@ pub struct DetectionPlan<'a> {
     declared_fallback: bool,
     /// A declaration's pane rules read the status, and the mode line stays core's.
     owned: bool,
-    /// An OMP session launched by a plugin older than 0.9.1 whose declared pane
-    /// rules did not match: treat an undecided screen as Waiting (ADR 0008).
-    legacy_omp_undecided: bool,
 }
 
 impl<'a> DetectionPlan<'a> {
@@ -187,7 +184,6 @@ impl<'a> DetectionPlan<'a> {
             mode_detector: detector,
             declared_fallback: !configured && !super::detect::has_manifest(agent),
             owned: false,
-            legacy_omp_undecided: false,
         })
     }
 
@@ -208,8 +204,6 @@ impl<'a> DetectionPlan<'a> {
                 plan.detector = Some(declared);
                 plan.declared_fallback = false;
                 plan.owned = true;
-                plan.legacy_omp_undecided =
-                    crate::plugin::agent_integration::omp_plugin_predates(instance, "0.9.1");
             }
         }
         Some(plan)
@@ -276,9 +270,7 @@ impl<'a> DetectionPlan<'a> {
         let dialog = self
             .mode_detector
             .detect(visible, &Observation::new("", None));
-        if dialog.status == Some(Status::Waiting)
-            || (self.legacy_omp_undecided && dialog.rule == Detection::idle_by_default().rule)
-        {
+        if dialog.status == Some(Status::Waiting) {
             return Some((Status::Waiting, dialog.rule));
         }
         if !idle {
@@ -1260,6 +1252,10 @@ run this command? (y/n)
                 "working ⠋",
                 "loading ⠹",
                 "┃\n◎ Working esc cancel    MAI-Code-1-Flash",
+                "\u{276f}\n────────\n ◉ Running bash · 19s · 22.3 KiB ctrl+c interrupt",
+                "      \u{2502} ◉ Running bash · 15s · 124 B ctrl+c interrupt",
+                "   > quoted line\n\u{276f}\n────────\n ◎ Working ctrl+c interrupt",
+                "/ commands · ? help · tab next tab\n\u{276f}\n────────\n ◎ Working ctrl+c interrupt",
             ],
         );
         assert_all(
@@ -1272,6 +1268,17 @@ run this command? (y/n)
                     2. Yes, and approve `ls` for the rest of the running session\n  \
                     3. No, and tell Copilot what to do differently (Esc)",
                 "pick an option\nenter to select",
+                "\u{276f} red\n  green\n \
+                    ↑/↓ select · enter accept · ctrl+d decline · esc cancel\n────────",
+                " ↑/↓ select · space toggle · enter\n \
+                    accept · tab next · shift+tab prev ·\n \
+                    ctrl+d decline · esc cancel\n────────",
+            ],
+        );
+        assert_all(
+            detect_copilot_status,
+            Status::Idle,
+            &[
                 "done\n>",
                 "done\ncopilot>",
                 "answer text\n┃\n/ commands · ? help · tab next tab",
@@ -1288,14 +1295,11 @@ run this command? (y/n)
                            It covers setup and usage.\n\
                            More detail follows here.\n\
                            >",
-            ],
-        );
-        assert_all(
-            detect_copilot_status,
-            Status::Idle,
-            &[
                 "file saved",
                 "random output text",
+                "\u{276f} what does enter accept do?\n────────\n Interactive · Manual Approval",
+                "\u{276f} what does ctrl+c interrupt do?\n────────\n Interactive · Manual Approval",
+                "• Use ctrl+c interrupt to stop the command.\n\u{276f}\n────────",
                 "need more? help is available; use tab next tab to switch",
                 "You can approve it for the rest of the running session, or tell Copilot what to do differently.",
             ],

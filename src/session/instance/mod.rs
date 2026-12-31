@@ -70,6 +70,8 @@ mod lifecycle;
 #[cfg(test)]
 mod managed_argv_parity;
 mod merge;
+mod native_input;
+pub use native_input::{NativeInputError, NativeInputFence};
 mod omp;
 mod pane_status;
 mod polling;
@@ -110,8 +112,8 @@ pub use resume::{
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub use sid_persist::{
-    persist_session_to_storage, persist_session_with_storage, CaptureCommit, SidPersistOutcome,
-    SidWrite,
+    persist_session_guarded, persist_session_to_storage, persist_session_with_storage,
+    CaptureCommit, SidPersistOutcome, SidWrite,
 };
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub use status::PassiveStatusPatch;
@@ -626,7 +628,7 @@ impl TerminalHandoffIntent {
         } else {
             target.prime = crate::acp::runner_lifecycle::PrimeOwnership::NotPrime;
         }
-        target.journalled = true;
+        target.claim_journal_ack();
         Ok(())
     }
 
@@ -817,6 +819,12 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until: Option<Timestamp>,
 
+    /// The unused count (`session::unused`) starts here when this is later than the last use. Set
+    /// by Unarchive, Restore, a pin and the end of a Snooze, and by the Daemon for a Session that
+    /// is opened, at work or kept. Additive: no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unused_reset_at: Option<Timestamp>,
+
     /// Unread marker: a session that needs attention. Set automatically when a
     /// turn finishes (`Running -> Idle`) and also by the manual `u` toggle;
     /// cleared by engaging with the session (open/attach, enter live-send,
@@ -920,6 +928,13 @@ pub struct Instance {
     /// needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_plugin: Option<String>,
+
+    /// The client that created this session. Its launches start with that client's theme.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
+    )]
+    pub created_from: crate::daemon::PromptOrigin,
 
     /// Create-idempotency record for a plugin-created session, persisted
     /// atomically with the row itself (same `Storage::update`). Scoped to
@@ -1198,7 +1213,7 @@ pub struct Instance {
     /// subprocess and renders structured events natively; tmux integration is
     /// bypassed for this session.
     #[serde(default, skip_serializing_if = "View::is_terminal")]
-    pub view: View,
+    pub runtime: View,
     /// Optional structured view agent name (e.g., "claude-code", "pi",
     /// "gemini"). When None, the structured view picks the default for the
     /// session's tool.
@@ -1232,14 +1247,11 @@ pub struct Instance {
     /// absent in older rows, no migration.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub acp_model_config: std::collections::BTreeMap<String, String>,
-    /// Agent-assigned ACP session id captured from `session/new`. When
-    /// the agent advertises `agent_capabilities.load_session = true`
-    /// (claude-agent-acp does), the next spawn calls `session/load`
-    /// with this id so the agent reloads its on-disk transcript and
-    /// the model retains context across `aoe serve` restarts. Cleared
-    /// on acp_disable, session delete, or `session/load` failure.
+    /// Native ACP identity selected only by a correlated establishment commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_establishment: Option<crate::acp::establishment::AcpEstablishment>,
 
     /// Set when this session was imported from an existing Claude Code
     /// session on disk, or switched to Structured view with its terminal
@@ -1257,6 +1269,9 @@ pub struct Instance {
     /// non-fork sessions. Skipped in serialization when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_pending: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_source_store: Option<PathBuf>,
 
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when
@@ -1368,6 +1383,9 @@ pub struct Instance {
     pi_extension_launched: bool,
     #[serde(skip)]
     pub identity_publisher_launched: bool,
+    /// The routed store the last host hook approval check compared.
+    #[serde(skip)]
+    checked_hook_root: Option<std::path::PathBuf>,
     /// Absolute transcript path this Pi pane last published. Pi indexes
     /// sessions by their starting cwd, so this is what resumes a conversation
     /// whose managed worktree has since moved; the id alone would resolve to
