@@ -484,10 +484,14 @@ impl DiffView {
             Some(Ok(contents)) => {
                 self.file_contents_cache.insert(path.clone(), contents);
             }
-            Some(Err(e)) if self.selected_file().is_some_and(|file| file.path == path) => {
+            Some(Err(e)) => {
+                // Not cached, so an error nobody saw is read again on selection.
+                if self.selected_file().is_none_or(|file| file.path != path) {
+                    return;
+                }
                 self.error_message = Some(format!("Failed to read file contents: {e}"));
             }
-            _ => {}
+            None => {}
         }
         self.diff_cache.insert(path, loaded.diff);
     }
@@ -814,6 +818,26 @@ mod tests {
         }
     }
 
+    fn pending_load(view: &mut DiffView, path: &str) -> mpsc::Sender<Result<LoadedFile, String>> {
+        let (tx, result) = mpsc::channel();
+        view.loading = Some(FileLoad {
+            path: path.into(),
+            stale: false,
+            result,
+        });
+        tx
+    }
+
+    fn loaded(path: &str, contents: Option<Result<FileContents, String>>) -> LoadedFile {
+        let diff = FileDiff {
+            file: test_file(path),
+            hunks: Vec::new(),
+            is_binary: false,
+            placeholder: None,
+        };
+        LoadedFile { diff, contents }
+    }
+
     fn screen(view: &mut DiffView) -> String {
         text(&draw(100, 30, |f, theme| view.render(f, f.area(), theme)))
     }
@@ -934,8 +958,14 @@ mod tests {
         assert!(view.file_contents_cache.is_empty());
         assert!(view.error_message.is_none());
 
+        let cached = view.diff_cache.get_mut(Path::new("a.md")).unwrap();
+        cached.placeholder = Some("cached".into());
         view.load_selected();
-        assert!(view.loading.is_none(), "a cached failure is not read again");
+        let kept = view.diff_cache[Path::new("a.md")].placeholder.as_deref();
+        assert_eq!(kept, Some("cached"), "a cached failure is not read again");
+
+        view.store("b.md".into(), loaded("b.md", Some(Err("gone".into()))));
+        assert!(!view.diff_cache.contains_key(Path::new("b.md")));
     }
 
     #[test]
@@ -948,33 +978,21 @@ mod tests {
         ] {
             let mut view = DiffView::test_default();
             view.files = ["a.txt", "b.txt", "c.txt"].map(test_file).to_vec();
-            let (tx, result) = mpsc::channel();
-            view.loading = Some(FileLoad {
-                path: "a.txt".into(),
-                stale: false,
-                result,
-            });
+            let tx = pending_load(&mut view, "a.txt");
             for _ in 0..moves {
                 view.next_file();
                 view.load_selected();
             }
             assert_eq!(view.loading.as_ref().unwrap().path, Path::new("a.txt"));
+            view.total_lines = 500;
             assert!(screen(&mut view).contains("Loading diff..."), "{case}");
+            view.handle_key(KeyCode::End.into());
+            assert_eq!(view.scroll_offset, 0, "{case}");
             if rescanned {
                 view.refresh_files();
             }
             if replies {
-                let diff = FileDiff {
-                    file: test_file("a.txt"),
-                    hunks: Vec::new(),
-                    is_binary: false,
-                    placeholder: None,
-                };
-                tx.send(Ok(LoadedFile {
-                    diff,
-                    contents: None,
-                }))
-                .unwrap();
+                tx.send(Ok(loaded("a.txt", None))).unwrap();
             }
             drop(tx);
 
