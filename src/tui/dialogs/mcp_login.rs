@@ -444,6 +444,11 @@ impl McpLoginDialog {
         }
     }
 
+    /// Whether an in-flight login request is awaiting completion.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn tick(&mut self) -> bool {
         self.tick_at(Instant::now())
     }

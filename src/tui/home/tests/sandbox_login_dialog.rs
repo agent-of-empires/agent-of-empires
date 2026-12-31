@@ -516,3 +516,30 @@ fn sandbox_login_start_again_keeps_the_target_the_dialog_opened_with() {
         "the retry logs in the file shown at open, not the new selection's"
     );
 }
+
+#[test]
+#[serial]
+fn retiring_sandbox_login_requests_fast_tick_only_until_done() {
+    let mut env = create_test_env_with_sessions(1);
+    assert!(!env.view.has_pending_async_work());
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let poller = SandboxLoginPoller::spawn_with(async move {
+        let _ = release_rx.await;
+        Err(crate::session::sandbox_login::helper::LoginError::Gone)
+    });
+    env.view.sandbox_login_retiring.push(poller.cancel());
+    assert!(env.view.has_pending_async_work());
+
+    let _ = release_tx.send(());
+    let deadline = std::time::Instant::now() + crate::session::sandbox_login::test_fake::DEADLINE;
+    while env.view.sandbox_login_retiring.iter().any(|r| !r.is_done()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "retiring sandbox login handle did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!env.view.sandbox_login_retiring.is_empty());
+    assert!(!env.view.has_pending_async_work());
+}

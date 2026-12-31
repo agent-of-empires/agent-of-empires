@@ -236,3 +236,21 @@ fn a_row_without_a_pane_says_so_and_offers_no_key() {
         );
     }
 }
+
+#[test]
+#[serial]
+fn armed_hover_dwell_requests_fast_tick_until_it_fires() {
+    let mut env = create_test_env_with_sessions(2);
+    let view = &mut env.view;
+    let ids = ids(view);
+    view.select_session_by_id(&ids[0]);
+    assert!(!view.has_pending_async_work());
+
+    let now = Instant::now();
+    view.hover_preview_moved(true, Some(ids[1].clone()), now);
+    assert!(view.has_pending_async_work());
+    assert!(!view.tick_hover_preview(now + Duration::from_millis(100)));
+    assert!(view.has_pending_async_work());
+    assert!(view.tick_hover_preview(now + Duration::from_millis(150)));
+    assert!(!view.has_pending_async_work());
+}

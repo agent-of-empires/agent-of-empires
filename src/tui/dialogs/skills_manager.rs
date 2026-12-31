@@ -134,17 +134,30 @@ impl SkillsManagerDialog {
         dialog
     }
 
+    /// Whether an in-flight share operation is awaiting completion.
+    pub fn has_pending(&self) -> bool {
+        self.syncing
+    }
+
     /// Drain a finished share; true when the caller must redraw.
     pub fn tick(&mut self) -> bool {
-        let Some(worker) = &self.sync_worker else {
+        let Some(polled) = self.sync_worker.as_ref().map(Worker::try_recv) else {
             return false;
         };
-        let Ok(outcomes) = worker.try_recv() else {
-            return false;
-        };
-        self.syncing = false;
-        self.reload_after(summarize_sync(&outcomes));
-        true
+        match polled {
+            Ok(outcomes) => {
+                self.syncing = false;
+                self.reload_after(summarize_sync(&outcomes));
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.syncing = false;
+                self.sync_worker = None;
+                self.info = Some("Share failed.".to_string());
+                true
+            }
+        }
     }
 
     fn reload(&mut self) {

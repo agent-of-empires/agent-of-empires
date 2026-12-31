@@ -55,6 +55,7 @@ async fn resolve(request: ApprovalRequest) -> ApprovalResult {
 /// Background worker for resolving approval choices from the home view.
 pub(super) struct StructuredApprovalPoller {
     worker: Worker<ApprovalRequest, ApprovalResult>,
+    in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl StructuredApprovalPoller {
@@ -81,15 +82,39 @@ impl StructuredApprovalPoller {
                     },
                 }
             }),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     pub fn request_resolve(&self, request: ApprovalRequest) {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.worker.request(request);
     }
 
     pub fn try_recv_result(&self) -> Result<ApprovalResult, TryRecvError> {
-        self.worker.try_recv()
+        let res = self.worker.try_recv();
+        match &res {
+            Ok(_) => {
+                // Single-threaded TUI event loop caller; avoid fetch_update (deprecated in
+                // 1.100) and try_update (unavailable on MSRV 1.95).
+                let current = self.in_flight.load(std::sync::atomic::Ordering::Relaxed);
+                self.in_flight.store(
+                    current.saturating_sub(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.in_flight
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        res
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 }
 

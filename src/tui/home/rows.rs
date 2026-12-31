@@ -257,6 +257,53 @@ impl HomeView {
         })
     }
 
+    /// Whether any interactive background action, reload kick, dialog poll,
+    /// background diff scan, or hover dwell timer needs the fast tick
+    /// (excluding periodic timers such as unread dwell or status flash).
+    pub(in crate::tui) fn has_pending_async_work(&self) -> bool {
+        self.pending_native_attachment.is_some()
+            || self.hover_preview.has_pending_due()
+            || self.diff_view.as_ref().is_some_and(|d| d.scan.is_some())
+            || self.pending_plugin_page.is_some()
+            || self.pending_extension_offer.is_some()
+            || self.pending_extension_decision.is_some()
+            || self.pending_creation.is_some()
+            || self.pending_created_attach.is_some()
+            || !self.restart_in_flight.is_empty()
+            || self.pending_dashboard_launch.is_some()
+            || self.pending_dashboard_stop.is_some()
+            || self.pending_legacy_tool_preparation.is_some()
+            || self.structured_preview_pending
+            || self.sandbox_login_poller.is_some()
+            || self.sandbox_login_retiring.iter().any(|r| !r.is_done())
+            || self
+                .plugin_manager_dialog
+                .as_ref()
+                .is_some_and(crate::tui::dialogs::PluginManagerDialog::has_pending)
+            || self
+                .skills_manager_dialog
+                .as_ref()
+                .is_some_and(crate::tui::dialogs::SkillsManagerDialog::has_pending)
+            || self
+                .mcp_login_dialog
+                .as_ref()
+                .is_some_and(crate::tui::dialogs::McpLoginDialog::has_pending)
+            || self.structured_approval_poller.has_pending()
+            || self.suggestions_feed.has_pending()
+            || self.session_feed.any_pending()
+            || self.retained_preview.as_ref().is_some_and(
+                crate::tui::structured_view::embedded::RetainedView::has_in_flight_load,
+            )
+            || self
+                .config_watch
+                .dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .config_watch
+                .link_policy_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Index of the first `flat_items` row that belongs to the pinned bottom
     /// shelf (the Suggested row, the synthetic Archived / Trash sections and the home
     /// terminal), or `None` when none is present. The shelf is always a contiguous suffix:

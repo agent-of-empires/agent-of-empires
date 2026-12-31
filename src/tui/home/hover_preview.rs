@@ -25,6 +25,13 @@ pub(super) struct HoverPreview {
     pub(super) cache: PreviewCache,
 }
 
+impl HoverPreview {
+    /// Whether a hover-preview dwell timer is armed and awaiting its deadline.
+    pub(super) fn has_pending_due(&self) -> bool {
+        self.due.is_some()
+    }
+}
+
 /// What the hovered row has to show: a pane, or why there is none.
 pub(super) enum HoverBody {
     Pane(String),
