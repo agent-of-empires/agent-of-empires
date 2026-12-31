@@ -118,7 +118,8 @@ login, so `aoe serve --stop` leaves it stopped. The systemd unit uses
 its panes alive.
 
 Run `aoe service install` again after an update to restart a running service
-with the new binary. Installation refuses when a Daemon is already running and
+with the new binary; for a non-default profile pass it too, as in
+`aoe -p work service install`. Installation refuses when a Daemon is already running and
 holds the app directory; stop it with `aoe serve --stop` first. The service
 only creates and removes files marked as its own. To replace or remove a
 hand-written unit at the same path, pass `--adopt`.

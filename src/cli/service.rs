@@ -217,6 +217,9 @@ fn install_with(
             )
         }
     };
+    // The daemon arguments follow the profile that is default now, not the
+    // recorded name.
+    let runs_as_default = profile == default_profile;
 
     match classify_unit(backend, &unit_path)? {
         UnitEntry::Unmanaged if !args.adopt => bail!(
@@ -252,7 +255,7 @@ fn install_with(
     let definition = ServiceDefinition {
         namespace,
         profile: profile.to_string(),
-        is_default_profile,
+        is_default_profile: runs_as_default,
         binary: binary.clone(),
         home: paths.home.clone(),
         log_path: paths.app_dir.join(SERVICE_LOG),
@@ -347,11 +350,7 @@ fn status_with(
 ) -> Result<StatusOutcome> {
     match resolve_service(backend, paths, profile, default_profile)? {
         ResolvedService::Managed(identity) => {
-            let active = if identity.file_exists {
-                backend.is_active(&identity.name)?
-            } else {
-                false
-            };
+            let active = backend.is_active(&identity.name)?;
             Ok(StatusOutcome {
                 platform: backend.platform_name(),
                 name: identity.name,
@@ -402,7 +401,7 @@ fn status_command(
                 "active": status.active,
             })
         );
-    } else if status.installed {
+    } else if status.installed || status.active {
         println!("Service: {} ({})", status.name, status.unit_path.display());
         println!(
             "State:   {}",
