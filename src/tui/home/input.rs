@@ -4100,16 +4100,8 @@ impl HomeView {
                     .selected_structured_session()
                     .filter(|id| self.structured_view_selected(id))
                 {
-                    // Drain pending_paste into the structured composer so buffered
-                    // paste or dictation is not lost when the legacy dialog is bypassed.
-                    // Drafts are keyed by target session, so a second paste appends and a
-                    // draft for another target stays put.
-                    if let Some(buf) = self.pending_paste.take() {
-                        self.pending_paste_for_structured_view
-                            .entry(id.clone())
-                            .or_default()
-                            .push_str(&buf);
-                    }
+                    // Entry is refused: keep buffered paste in the home buffer so
+                    // it stays visible instead of draining into a view that won't open.
                     self.exit_live_send_if_active();
                     return Some(Action::OpenStructuredView(id));
                 }
