@@ -7691,7 +7691,7 @@ mod tests {
         crate::session::seed_claude_transcript(&mut row, EARLIER_SID);
         if failed_kept_target {
             row.agent_session_binding.as_mut().unwrap().provenance =
-                ConversationProvenance::Observed;
+                crate::session::ConversationProvenance::Observed;
             row.resume_probe_failed_sid = Some(EARLIER_SID.into());
         } else {
             row.resume_intent = ResumeIntent::Use(EARLIER_SID.into());
