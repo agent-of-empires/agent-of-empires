@@ -149,6 +149,7 @@ impl Instance {
         let new_sid_for_closure = new_sid.clone();
         let expected_prior_intent_for_closure = expected_prior_intent.clone();
         let mut cleared_holder_ids = Vec::new();
+        let mut remaining_failed_sid = None;
         #[cfg(test)]
         let _fail_guard =
             test_support::apply(storage.storage(), &self.id, test_support::Stage::Finalize);
@@ -168,7 +169,9 @@ impl Instance {
             ) {
                 return Ok(SidWrite::Skipped);
             }
-            if !expected.matches(&instances[index]) {
+            if instances[index].has_unresolved_acp_establishment()
+                || !expected.matches(&instances[index])
+            {
                 return Ok(SidWrite::Skipped);
             }
             if let Some(sid) = new_sid_for_closure.as_deref() {
@@ -254,6 +257,11 @@ impl Instance {
                 }
             }
             let instance = &mut instances[index];
+            // Dispatching the same ID is not yet a successful recovery.
+            if instance.agent_session_id != new_sid_for_closure {
+                instance.resume_probe_failed_sid = None;
+            }
+            remaining_failed_sid.clone_from(&instance.resume_probe_failed_sid);
             instance.set_agent_conversation(
                 new_sid_for_closure.clone(),
                 self.agent_session_binding.clone(),
@@ -263,7 +271,6 @@ impl Instance {
             instance
                 .retroactive_capture_excludes
                 .clone_from(&self.retroactive_capture_excludes);
-            instance.resume_probe_failed_sid = None;
             instance.minted_launch.clone_from(&self.minted_launch);
             instance.unwritten_pin = None;
             instance.resume_intent.clone_from(&committed.intent);
@@ -294,7 +301,7 @@ impl Instance {
                         "Failed to clear taken sid from stale holder's tmux env: {e}");
                     }
                 }
-                self.resume_probe_failed_sid = None;
+                self.resume_probe_failed_sid = remaining_failed_sid;
                 if promote_one_shot {
                     if let Ok(insts) = storage.load() {
                         if let Some(disk) = insts.into_iter().find(|i| i.id == self.id) {
@@ -397,7 +404,9 @@ impl Instance {
             else {
                 return Ok(None);
             };
-            if !expected.matches(&instances[index]) {
+            if instances[index].has_unresolved_acp_establishment()
+                || !expected.matches(&instances[index])
+            {
                 return Ok(None);
             }
             instances[index].set_agent_conversation(Some(sid), binding, pi_session_path);
@@ -471,7 +480,10 @@ pub fn persist_session_guarded(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if !expected.matches(instance) || !guard(instance) {
+        if instance.has_unresolved_acp_establishment()
+            || !expected.matches(instance)
+            || !guard(instance)
+        {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
         let Some(completes_fork) = fork_capture_gate(&instance.resume_intent, expected, session_id)
