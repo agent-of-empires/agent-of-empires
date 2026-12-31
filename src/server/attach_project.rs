@@ -101,7 +101,7 @@ pub(crate) async fn attach_project(
     // workers or touching git; attach_planned repeats it under lifecycle exclusion.
     let plan_id = id.to_owned();
     let repo = repo_path.to_path_buf();
-    let (instance, plan, restarts, original_identity) =
+    let (mut instance, plan, restarts, original_identity) =
         run_blocking(state, &profile, id, move |storage| {
             let instance = storage
                 .load()?
@@ -144,18 +144,35 @@ pub(crate) async fn attach_project(
             .map_err(AttachError::SandboxPolicy)?;
     }
     if restarts && was_running {
-        state
-            .acp_supervisor
-            .shutdown_and_wait(id, std::time::Duration::from_secs(5))
+        async {
+            let target = state.acp_supervisor.capture_retirement(id)?;
+            crate::server::acp_events::retire_native_worker(
+                state,
+                id,
+                target,
+                std::time::Duration::from_secs(5),
+            )
             .await
-            .map_err(|error| {
-                let error = anyhow::anyhow!("could not stop the current worker: {error}");
-                if strict {
-                    unconfirmed(id, &error)
-                } else {
-                    AttachError::Rejected(error)
-                }
-            })?;
+        }
+        .await
+        .map_err(|error| {
+            let error = anyhow::anyhow!("could not stop the current worker: {error}");
+            if strict {
+                unconfirmed(id, &error)
+            } else {
+                AttachError::Rejected(error)
+            }
+        })?;
+        let refresh_id = id.to_owned();
+        instance = run_blocking(state, &profile, id, move |storage| {
+            storage
+                .load()?
+                .into_iter()
+                .find(|row| row.id == refresh_id)
+                .ok_or_else(|| crate::session::SessionGone.into())
+        })
+        .await
+        .map_err(AttachError::Rejected)?;
     }
     let quiesced = if restarts {
         let mut instance = instance.clone();
@@ -316,11 +333,17 @@ fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
 
 /// Include queued worker events before deciding whether attachment is safe.
 async fn turn_in_flight(state: &Arc<AppState>, id: &str) -> Result<bool, AttachError> {
-    let supervisor = Arc::clone(&state.acp_supervisor);
-    let id = id.to_owned();
-    tokio::task::spawn_blocking(move || supervisor.has_in_flight_turn(&id))
+    let control = state
+        .acp_supervisor
+        .has_in_flight_turn(id)
         .await
-        .map_err(|error| AttachError::Rejected(error.into()))
+        .map_err(AttachError::Rejected)?;
+    match control {
+        crate::acp::event_store::ControlKnowledge::Known(in_flight) => Ok(in_flight),
+        crate::acp::event_store::ControlKnowledge::Indeterminate => Err(AttachError::Rejected(
+            anyhow::anyhow!("Conversation control history is unconfirmed"),
+        )),
+    }
 }
 
 /// Refuses to move a worktree away from another Session that works in it.
@@ -557,7 +580,7 @@ mod tests {
         let (main, _) = crate::git::test_support::init_repo();
         let (added, _) = crate::git::test_support::init_repo();
         let mut row = crate::session::Instance::new("Host", main.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = support::build_test_app_state(vec![row.clone()]);
         support::refresh_canonical_metadata_for_test(&state).await;
@@ -589,7 +612,7 @@ mod tests {
             .create_worktree("feature", &shared, true, None)
             .unwrap();
         let mut row = Instance::new("First", shared.to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.worktree_info = Some(WorktreeInfo {
             branch: "feature".into(),
             main_repo_path: main.path().to_str().unwrap().into(),
@@ -708,13 +731,15 @@ mod tests {
         let hook = support::install_blocking_before_session_hook(barrier.path(), "attach");
         let mut inst =
             crate::session::Instance::new("attach-4116", barrier.path().to_str().unwrap());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.resume_intent = crate::session::ResumeIntent::Use("retained-attach-hook".into());
         let id = inst.id.clone();
         let profile = inst.source_profile.clone();
         support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
         let (launcher, launches) = support::counting_failing_launcher();
         let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
 
         let restart = tokio::spawn({
             let state = Arc::clone(&state);
@@ -742,7 +767,8 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
         let mut inst = support::workspace_instance("attach-ws", dir.path());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
+        support::select_retained_for_test(&mut inst);
         inst.status = crate::session::Status::Idle;
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
@@ -763,10 +789,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut inst =
             crate::session::Instance::new("attach-switched-agent", dir.path().to_str().unwrap());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.tool = "claude".to_string();
         inst.agent_name = Some("codex".to_string());
+        inst.acp_session_id = Some("retained-codex".into());
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -783,11 +810,12 @@ mod tests {
             })
         });
         let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
 
-        spawn_worker(&state, &id, None).await;
+        let outcome = spawn_worker(&state, &id, None).await;
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "the worker was launched once");
+        assert_eq!(seen.len(), 1, "the worker was launched once: {outcome:?}");
         assert_eq!(seen[0], ("codex".to_string(), "claude".to_string()));
     }
 }

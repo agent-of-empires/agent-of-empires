@@ -96,6 +96,7 @@ pub struct ConversationCarry {
     required: bool,
     /// A structured conversation the Daemon proved was created empty and never prompted.
     unwritten_structured_id: Option<String>,
+    reserved_unprompted: bool,
     /// Planned with one shared root and no known binding: at most a reserved id to move, so
     /// unless `required` it never refuses, even once the outgoing pane's report makes it known.
     reserved_only: bool,
@@ -294,6 +295,7 @@ pub fn classify_restart(
         session_ids: conversation_ids(instance),
         required: false,
         unwritten_structured_id: None,
+        reserved_unprompted: false,
         reserved_only,
     }))
 }
@@ -493,12 +495,12 @@ fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
     check(&mut row, "b", "", "claude", false);
     row.agent_name = Some("b".into());
     check(&mut row, "claude", "", "claude", false);
-    row.view = Structured;
+    row.runtime = Structured;
     check(&mut row, "claude", "", "claude", true);
     let agents = crate::acp::AgentRegistry::with_defaults();
     assert!(row.acp_transcript_cli_resumable(&agents, "claude"));
     assert!(!row.terminal_resumes_acp_transcript(&agents, "claude"));
-    (row.view, row.agent_name) = (Terminal, None);
+    (row.runtime, row.agent_name) = (Terminal, None);
     // The alias runs the built-in, and so does a command that isn't the declared one.
     check(&mut row, "claude", "claude", "b", true);
     check(&mut row, "b", "claude --model sonnet", "claude", true);
@@ -534,14 +536,22 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
     instance.source_profile = profile;
     instance.tool = "claude".into();
     instance.command = "claude".into();
-    instance.view = crate::session::View::Structured;
+    instance.runtime = crate::session::View::Structured;
     let observed = instance
         .asserted_resume_binding(sid, Some(&source))
         .unwrap()
         .execution;
     instance.acp_session_id = Some(sid.into());
     let agents = crate::acp::AgentRegistry::with_defaults();
-    assert!(instance.record_observed_acp_store(&agents, sid, observed.as_ref()));
+    let mut choice = instance.conversation_state();
+    choice.establish_acp_identity(
+        sid,
+        observed.as_ref(),
+        false,
+        false,
+        Some(instance.acp_transcript_cli_resumable(&agents, "claude")),
+    );
+    instance.adopt_conversation_state(choice);
     let state = instance.terminal_keep_context_state(None).unwrap();
     assert_eq!(
         state.binding.unwrap().execution.unwrap().stores,
@@ -910,6 +920,7 @@ fn a_required_carry_refuses_a_project_directory_it_cannot_search() {
         session_ids: vec!["11111111-2222-3333-4444-555555555555".into()],
         required: true,
         unwritten_structured_id: None,
+        reserved_unprompted: false,
         reserved_only: false,
     };
     set_permissions(&project, Permissions::from_mode(0o000)).unwrap();
@@ -943,10 +954,11 @@ impl ConversationCarry {
         }
     }
 
-    /// Require every transcript except the structured id the Daemon proved unwritten.
-    pub fn require(&mut self, unwritten: Option<String>) {
+    /// Require the conversation; the Daemon supplies the flushed prompt history.
+    pub fn require(&mut self, unwritten: Option<String>, reserved_unprompted: bool) {
         self.required = true;
         self.unwritten_structured_id = unwritten;
+        self.reserved_unprompted = reserved_unprompted;
     }
 
     /// Copy each planned transcript and report per-SID confirmation.
@@ -1066,15 +1078,41 @@ impl ConversationCarry {
             planned.unwritten_structured_id = None;
         }
         let terminal_id = instance
-            .agent_session_binding
+            .agent_session_id
             .as_ref()
-            .filter(|binding| {
-                binding.provenance == ConversationProvenance::Preallocated
-                    && binding.execution.is_some()
-                    && instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
-                    && !mandatory(&binding.session_id)
+            .filter(|sid| {
+                if mandatory(sid) {
+                    return false;
+                }
+                let reserved = self.reserved_unprompted
+                    && instance
+                        .agent_session_binding
+                        .as_ref()
+                        .is_some_and(|binding| {
+                            binding.provenance == ConversationProvenance::Preallocated
+                                && binding.execution.is_some()
+                                && binding.session_id == **sid
+                        });
+                let superseded = instance.is_structured()
+                    && instance.acp_session_id.as_ref().is_some_and(|acp| {
+                        acp != *sid
+                            && instance
+                                .agent_session_binding
+                                .as_ref()
+                                .is_some_and(|binding| {
+                                    binding.is_known() && binding.session_id == *acp
+                                })
+                    });
+                let unissued_fork = instance.agent_session_binding.is_none()
+                    && instance.acp_session_id.is_none()
+                    && matches!(&instance.resume_intent,
+                    crate::session::ResumeIntent::Fork { from }
+                        if from != *sid && instance.resume_binding.as_ref().is_some_and(|parent| {
+                            parent.session_id == *from && parent.is_known()
+                        }));
+                reserved || superseded || unissued_fork
             })
-            .map(|binding| binding.session_id.clone());
+            .cloned();
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
         if unwritten_fork {
@@ -2176,6 +2214,7 @@ mod tests {
             session_ids: session_ids.iter().map(|id| id.to_string()).collect(),
             required: false,
             unwritten_structured_id: None,
+            reserved_unprompted: false,
             reserved_only: false,
         }
     }
@@ -2186,9 +2225,9 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         let store = source.path().join("store");
         let mut planned = carry(&store, target.path(), &["structured"]);
-        planned.require(None);
+        planned.require(None, true);
         assert!(planned.execute().is_err());
-        planned.require(Some("structured".into()));
+        planned.require(Some("structured".into()), true);
         assert!(planned.execute().unwrap().is_empty());
         planned.retarget(vec!["terminal".into(), "structured".into()]);
         assert!(
@@ -2230,7 +2269,7 @@ mod tests {
             std::fs::write(projects.join(folder).join("sid.jsonl"), "conversation\n").unwrap();
         }
         let mut planned = carry(source.path(), target.path(), &["sid"]);
-        planned.require(None);
+        planned.require(None, true);
         assert!(planned.execute().unwrap().contains("sid"));
         for folder in segments {
             let path = target

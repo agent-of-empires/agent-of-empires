@@ -374,7 +374,7 @@ impl Instance {
             .as_ref()
             .ok_or(LifecycleReservationError::Superseded)?;
         anyhow::ensure!(
-            self.view == View::Terminal
+            self.runtime == View::Terminal
                 && self.lifecycle_generation == key.generation
                 && intent.id == key.id
                 && intent.generation == key.generation
@@ -1098,7 +1098,7 @@ impl Instance {
             }
             if let Some((_, transactions)) = prepared.sandbox_context_reset.as_ref() {
                 crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
-                    profile,
+                    storage.storage(),
                     &self.id,
                     crate::migrations::v033_isolate_sandbox_content::NativeContextView::Terminal,
                     self.lifecycle_generation,
@@ -2997,7 +2997,7 @@ preassign = true
             panic!("the other account has its own store");
         };
         if required {
-            carry.require(None);
+            carry.require(None, true);
         }
         stopped.swap_account_from("other", false);
         carry.run_for(&mut stopped).unwrap();
@@ -3013,6 +3013,51 @@ preassign = true
             .clone()
             .prepare_launch_command(stopped.conversation_state());
         (stopped, carried, launch)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_required_account_swap_carries_a_fork_before_its_first_launch() {
+        use crate::session::conversation_carry::{classify, ToolSwap};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut row, _env) = claude_row_in(directory.path());
+        row.command = "claude".into();
+        std::fs::write(
+            crate::session::get_app_dir().unwrap().join("config.toml"),
+            "[session.agent_detect_as]\nother = \"claude\"\n\
+             [session.agent_config_dir]\nother = \"~/other-account\"\n",
+        )
+        .unwrap();
+        let _registry = crate::tmux::status_rules::ProfileRegistryGuard::take(&row.source_profile);
+        crate::session::config::profile_config::resolve_config_or_warn(&row.source_profile);
+        super::super::test_helpers::seed_claude_transcript(&mut row, FORK_PARENT);
+        seed_pending_fork(&mut row);
+        assert!(row.agent_session_binding.is_none());
+        let ToolSwap::KeepConversation(Some(mut carry)) =
+            classify(&row, &row.source_profile, "other")
+        else {
+            panic!("the other account has its own store");
+        };
+        carry.require(None, true);
+        row.swap_account_from("other", false);
+        carry.run_for(&mut row).unwrap();
+        let launch = row
+            .prepare_launch_command(row.conversation_state())
+            .unwrap();
+        assert_forks_parent(&launch.command.unwrap());
+        let execution = row
+            .resume_binding
+            .as_ref()
+            .unwrap()
+            .execution
+            .as_ref()
+            .unwrap();
+        let folder = crate::session::capture::encode_claude_project_path(&row.project_path);
+        let copied = execution.stores[0]
+            .join("projects")
+            .join(folder)
+            .join(format!("{FORK_PARENT}.jsonl"));
+        assert_eq!(std::fs::read_to_string(copied).unwrap(), "seed\n");
     }
 
     #[test]
@@ -3362,7 +3407,7 @@ preassign = true
             }
         }
         match state {
-            "structured unwritten required" => row.view = crate::session::View::Structured,
+            "structured unwritten required" => row.runtime = crate::session::View::Structured,
             "linked project required" => {
                 let project = recorded
                     .as_ref()
@@ -3433,7 +3478,7 @@ preassign = true
         let recorded_binding = row.agent_session_binding.clone();
         let moved = carry.and_then(|mut carry| {
             if state.contains("required") {
-                carry.require(None);
+                carry.require(None, true);
             }
             carry.run_for(&mut row).map_err(|_| refused = true).ok()
         });
