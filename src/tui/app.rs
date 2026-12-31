@@ -995,10 +995,7 @@ impl App {
                                         }
                                     }
                                 } else {
-                                    for k in burst_keys {
-                                        self.handle_key(k, terminal).await?;
-                                        if self.should_quit { break; }
-                                    }
+                                    self.replay_short_burst(burst_keys, terminal).await?;
                                 }
                                 if !self.should_quit {
                                     if let Some(evt) = deferred {
@@ -2467,6 +2464,26 @@ pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
 }
 
 impl App {
+    /// Replay a burst too short for the paste detector. A key can open a dialog
+    /// that does not take pastes, such as the switch-to-terminal confirmation,
+    /// so paint it before the next buffered key can answer it.
+    async fn replay_short_burst<W: Write>(
+        &mut self,
+        burst_keys: Vec<KeyEvent>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
+        for k in burst_keys {
+            self.handle_key(k, terminal).await?;
+            if self.should_quit {
+                break;
+            }
+            if !self.home.wants_paste_burst() {
+                self.draw(terminal)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_key<W: Write>(
         &mut self,
         key: KeyEvent,
@@ -5240,12 +5257,9 @@ mod tests {
     }
 
     /// Sidebar double-click on a structured worker row queues the switch-to-terminal
-    /// confirmation dialog and draws its warning frame before processing any queued key.
-    /// Exercises the App's sidebar double-click path through the mouse event boundary
-    /// (execute_action → drain_pending_view_actions → draw) and the dialog-click dispatch,
-    /// observing the rendered warning frame before the queued key is handled. Fails without
-    /// the sidebar/dialog redraw fix (the `draw` after `drain_pending_view_actions` in the
-    /// mouse branches).
+    /// confirmation dialog and the shared execute_and_redraw helper draws its warning
+    /// frame before a queued key is handled. The test inspects the rendered warning
+    /// before sending `y`; it does not dispatch mouse events itself.
     #[tokio::test]
     #[serial_test::serial]
     async fn sidebar_double_click_queued_key_observes_warning_frame() {
@@ -5300,6 +5314,56 @@ mod tests {
         assert!(
             app.home.confirm_dialog.is_none(),
             "queued key 'y' should be handled by the confirm dialog, clearing it"
+        );
+        server.abort();
+    }
+
+    /// Two keys in one short burst on a worker row: `m` opens the switch
+    /// confirmation and `y` answers it. The warning frame must be painted
+    /// before the second key dispatches, so a `starts_fresh` switch never posts
+    /// without showing the warning.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn short_burst_switch_confirmation_draws_before_second_key() {
+        let (mut app, _guard, _id) = app_on_a_structured_row();
+        let (url, posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let tap = Tap::default();
+        let backend = crate::tui::hyperlink::HyperlinkBackend::new(tap.clone(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+        let keys = vec![
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        ];
+        app.replay_short_burst(keys, &mut terminal).await.unwrap();
+
+        let captured: Vec<u8> = tap.0.lock().unwrap().clone();
+        let captured_text = String::from_utf8_lossy(&captured);
+        assert!(
+            captured_text.contains("Switch to terminal"),
+            "the warning frame must be drawn between the two replayed keys, got: {:?}",
+            captured_text
+        );
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "the second key answers the dialog"
+        );
+        assert_eq!(
+            posts.lock().unwrap().as_slice(),
+            &[serde_json::json!({
+                "conversation": "fresh",
+                "expected": { "context": "starts_fresh", "reason": "conversation_not_bound" }
+            })]
         );
         server.abort();
     }
