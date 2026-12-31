@@ -1462,7 +1462,8 @@ pub struct Storage {
     /// Dispatch successful in-process writes to file-watch subscribers.
     file_watch: Arc<FileWatchService>,
     /// Length and SHA-256 of the last `sessions.json` bytes written by this handle.
-    last_sessions_digest: Mutex<Option<(u64, [u8; 32])>>,
+    /// Boxed to avoid enlarging `Storage` (which sits inside `StructuredStopTarget`).
+    last_sessions_digest: Box<Mutex<Option<(u64, [u8; 32])>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2264,7 +2265,7 @@ impl Storage {
             sessions_path,
             save_lock,
             file_watch,
-            last_sessions_digest: Mutex::new(None),
+            last_sessions_digest: Box::new(Mutex::new(None)),
         })
     }
 
@@ -2281,7 +2282,7 @@ impl Storage {
             sessions_path,
             save_lock: save_lock_for(profile),
             file_watch: FileWatchService::noop(),
-            last_sessions_digest: Mutex::new(None),
+            last_sessions_digest: Box::new(Mutex::new(None)),
         }
     }
 
@@ -2340,7 +2341,7 @@ impl Storage {
             sessions_path,
             save_lock,
             file_watch,
-            last_sessions_digest: Mutex::new(None),
+            last_sessions_digest: Box::new(Mutex::new(None)),
         })
     }
 

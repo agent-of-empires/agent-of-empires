@@ -147,6 +147,27 @@ impl LifecycleFeed {
         self.apply(|tracker| (tracker.commit(before, after), ()));
     }
 
+    /// Return `true` only when the tracker has a settled baseline for `profile`
+    /// with no pending deletion suspects and matches `instances` across its
+    /// lifecycle-tracked fields.
+    pub(super) fn matches_profile_instances(
+        &self,
+        profile: &str,
+        instances: &[crate::session::Instance],
+    ) -> bool {
+        if instances
+            .iter()
+            .any(|inst| inst.effective_profile() != profile)
+        {
+            return false;
+        }
+        let rows = crate::session::lifecycle::rows_of(instances, profile);
+        self.tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .matches_profile(profile, &rows)
+    }
+
     /// Record what is on disk before any worker can list sessions, so every later change is
     /// reported against it. A commit that lands while loading makes the snapshot stale, and a
     /// failed profile listing is no snapshot, so both read again; the commit observer must

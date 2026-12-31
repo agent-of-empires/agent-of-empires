@@ -358,6 +358,8 @@ pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
         state,
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
     )
     .await;
 }
@@ -365,6 +367,7 @@ pub(super) async fn disk_watcher_consumer(state: Arc<AppState>) {
 pub(super) async fn disk_watcher_consumer_observed(
     state: Arc<AppState>,
     #[cfg(test)] events: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+    #[cfg(test)] before_check_gate: Option<Arc<tokio::sync::RwLock<()>>>,
 ) {
     let mut retry = ReadRetry::default();
     let mut retry_in = None;
@@ -379,6 +382,10 @@ pub(super) async fn disk_watcher_consumer_observed(
         retry_in = None;
         if state.shutdown.is_cancelled() {
             break;
+        }
+        #[cfg(test)]
+        if let Some(gate) = &before_check_gate {
+            let _guard = gate.read().await;
         }
         let dirty = {
             let mut guard = state
@@ -819,8 +826,13 @@ mod tests {
         });
         let mut rx_life = state.lifecycle.subscribe();
         let (tx_ev, mut rx_ev) = tokio::sync::mpsc::unbounded_channel();
+        let before_check_gate = Arc::new(tokio::sync::RwLock::new(()));
         init_disk_watch_subscriptions(state.clone()).await;
-        let consumer = tokio::spawn(disk_watcher_consumer_observed(state.clone(), Some(tx_ev)));
+        let consumer = tokio::spawn(disk_watcher_consumer_observed(
+            state.clone(),
+            Some(tx_ev),
+            Some(before_check_gate.clone()),
+        ));
         // Consume bootstrap reload (false = full reload).
         let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
             .await
@@ -850,6 +862,7 @@ mod tests {
         );
 
         let mut instances = vec![a.clone(), b.clone()];
+        let baseline = instances.clone();
         let mut metadata = crate::server::reload::load_all_profiles(&state.file_watch)
             .unwrap()
             .metadata;
@@ -863,6 +876,9 @@ mod tests {
                 .id
                 .clone()]),
         );
+        // Hold the consumer gate until flush finishes registering the digest so the test
+        // deterministically exercises echo suppression regardless of debounce timing.
+        let hold = before_check_gate.write().await;
         crate::server::status_poll::flush_passive_transition_writes(
             state.file_watch.clone(),
             &mut instances,
@@ -870,22 +886,24 @@ mod tests {
             bundles,
             &transition,
             &guard,
-            Some(&state.disk_watch_self_writes),
+            Some(crate::server::status_poll::PassiveEchoSuppression {
+                baseline: &baseline,
+                lifecycle: &state.lifecycle,
+                self_writes: &state.disk_watch_self_writes,
+            }),
         )
         .await
         .unwrap();
         drop(guard);
-        let echo_ev = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let ev = rx_ev.recv().await.expect("closed");
-                if ev {
-                    break ev;
-                }
-            }
-        })
-        .await
-        .expect("echo wake");
-        assert!(echo_ev, "pure passive flush echo must be skipped");
+        drop(hold);
+        let echo_ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+            .await
+            .expect("echo wake")
+            .expect("closed");
+        assert!(
+            echo_ev,
+            "pure passive flush echo must be skipped without a full reload"
+        );
 
         // External delete of b must fail open, reload, and report Deleted.
         let keep_a = a.clone();
@@ -919,6 +937,249 @@ mod tests {
         assert!(
             saw_deleted,
             "lifecycle subscribers must observe Deleted for b"
+        );
+        consumer.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disk_watcher_emits_deleted_when_passive_flush_absorbs_pre_load_delete() {
+        use crate::session::lifecycle::LifecycleKind;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _ = crate::session::get_profile_dir("preload-del").expect("profile dir");
+        let live = FileWatchService::new().expect("live svc");
+        let state = test_support::build_test_app_state_configured(Vec::new(), |state| {
+            test_support::replace_file_watch(state, live);
+        });
+        let mut rx_life = state.lifecycle.subscribe();
+        let (tx_ev, mut rx_ev) = tokio::sync::mpsc::unbounded_channel();
+        let before_check_gate = Arc::new(tokio::sync::RwLock::new(()));
+        init_disk_watch_subscriptions(state.clone()).await;
+        let consumer = tokio::spawn(disk_watcher_consumer_observed(
+            state.clone(),
+            Some(tx_ev),
+            Some(before_check_gate.clone()),
+        ));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+            .await
+            .expect("bootstrap reload")
+            .expect("closed");
+        assert!(!first);
+
+        let mut a = Instance::new("a", "/tmp/a");
+        a.source_profile = "preload-del".to_string();
+        let mut b = Instance::new("b", "/tmp/b");
+        b.source_profile = "preload-del".to_string();
+        let seed_a = a.clone();
+        let seed_b = b.clone();
+        crate::session::Storage::new_unwatched("preload-del")
+            .expect("storage")
+            .update(move |rows, _| {
+                *rows = vec![seed_a, seed_b];
+                Ok(())
+            })
+            .expect("seed");
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+                .await
+                .expect("seed reload")
+                .expect("closed")
+        );
+
+        let hold = before_check_gate.write().await;
+        let keep_a = a.clone();
+        crate::session::Storage::new_unwatched("preload-del")
+            .expect("storage")
+            .update(move |rows, _| {
+                *rows = vec![keep_a];
+                Ok(())
+            })
+            .expect("external delete b");
+
+        // Exercise the actual poll reload path reading disk after the external delete
+        // while state.instances and state.lifecycle still hold [a, b].
+        let loaded = crate::server::reload::load_all_profiles(&state.file_watch).unwrap();
+        assert_eq!(loaded.instances.len(), 1);
+        let read_epoch = state
+            .mutation_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let mut bundles = std::collections::HashMap::new();
+        bundles.insert(
+            "preload-del".to_string(),
+            crate::server::status_poll::PassiveTransitionWrites::for_test_unread(vec![a
+                .id
+                .clone()]),
+        );
+        reload_state_instances_from_disk(
+            &state,
+            loaded.instances.into(),
+            Vec::new(),
+            StatusSource::TmuxApplied,
+            read_epoch,
+            Ok(loaded.metadata),
+            bundles,
+        )
+        .await;
+        assert_eq!(state.instances.read().await.len(), 1);
+        assert!(
+            !state
+                .disk_watch_self_writes
+                .lock()
+                .unwrap()
+                .contains_key("preload-del"),
+            "poll flush absorbing a pre-load external delete must not register a self-write digest"
+        );
+        drop(hold);
+
+        let del_ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+            .await
+            .expect("delete wake")
+            .expect("closed");
+        assert!(
+            !del_ev,
+            "pre-load delete absorbed by poll flush must trigger a full reload"
+        );
+        let mut saw_deleted = false;
+        while let Ok(Ok(change)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx_life.recv()).await
+        {
+            if change.kind == LifecycleKind::Deleted && change.session_id == b.id {
+                saw_deleted = true;
+                break;
+            }
+        }
+        assert!(
+            saw_deleted,
+            "lifecycle subscribers must observe Deleted for b even after passive flush"
+        );
+        consumer.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disk_watcher_emits_deleted_when_lifecycle_lags_state_instances() {
+        use crate::session::lifecycle::LifecycleKind;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _ = crate::session::get_profile_dir("stale-life").expect("profile dir");
+        let live = FileWatchService::new().expect("live svc");
+        let state = test_support::build_test_app_state_configured(Vec::new(), |state| {
+            test_support::replace_file_watch(state, live);
+        });
+        let mut rx_life = state.lifecycle.subscribe();
+        let (tx_ev, mut rx_ev) = tokio::sync::mpsc::unbounded_channel();
+        let before_check_gate = Arc::new(tokio::sync::RwLock::new(()));
+        init_disk_watch_subscriptions(state.clone()).await;
+        let consumer = tokio::spawn(disk_watcher_consumer_observed(
+            state.clone(),
+            Some(tx_ev),
+            Some(before_check_gate.clone()),
+        ));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+            .await
+            .expect("bootstrap reload")
+            .expect("closed");
+        assert!(!first);
+
+        let mut a = Instance::new("a", "/tmp/a");
+        a.source_profile = "stale-life".to_string();
+        let mut b = Instance::new("b", "/tmp/b");
+        b.source_profile = "stale-life".to_string();
+        let seed_a = a.clone();
+        let seed_b = b.clone();
+        crate::session::Storage::new_unwatched("stale-life")
+            .expect("storage")
+            .update(move |rows, _| {
+                *rows = vec![seed_a, seed_b];
+                Ok(())
+            })
+            .expect("seed");
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+                .await
+                .expect("seed reload")
+                .expect("closed")
+        );
+
+        let hold = before_check_gate.write().await;
+        let keep_a = a.clone();
+        crate::session::Storage::new_unwatched("stale-life")
+            .expect("storage")
+            .update(move |rows, _| {
+                *rows = vec![keep_a];
+                Ok(())
+            })
+            .expect("external delete b");
+
+        // First poll reload drops b from state.instances without calling observe_disk,
+        // leaving state.lifecycle tracking [a, b].
+        let first_poll = crate::server::reload::load_all_profiles(&state.file_watch).unwrap();
+        let read_epoch = state
+            .mutation_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        reload_state_instances_from_disk(
+            &state,
+            first_poll.instances.into(),
+            Vec::new(),
+            StatusSource::TmuxApplied,
+            read_epoch,
+            Ok(first_poll.metadata),
+            Default::default(),
+        )
+        .await;
+        assert_eq!(state.instances.read().await.len(), 1);
+
+        // Second poll flush sees [a] in both baseline and loaded rows, yet must not
+        // register a digest while state.lifecycle still tracks b.
+        let second_poll = crate::server::reload::load_all_profiles(&state.file_watch).unwrap();
+        let mut bundles = std::collections::HashMap::new();
+        bundles.insert(
+            "stale-life".to_string(),
+            crate::server::status_poll::PassiveTransitionWrites::for_test_unread(vec![a
+                .id
+                .clone()]),
+        );
+        reload_state_instances_from_disk(
+            &state,
+            second_poll.instances.into(),
+            Vec::new(),
+            StatusSource::TmuxApplied,
+            read_epoch,
+            Ok(second_poll.metadata),
+            bundles,
+        )
+        .await;
+        assert!(
+            !state
+                .disk_watch_self_writes
+                .lock()
+                .unwrap()
+                .contains_key("stale-life"),
+            "passive flush must not register a digest while lifecycle tracker still holds b"
+        );
+        drop(hold);
+
+        let del_ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx_ev.recv())
+            .await
+            .expect("delete wake")
+            .expect("closed");
+        assert!(
+            !del_ev,
+            "lagging lifecycle deletion must trigger a full reload"
+        );
+        let mut saw_deleted = false;
+        while let Ok(Ok(change)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx_life.recv()).await
+        {
+            if change.kind == LifecycleKind::Deleted && change.session_id == b.id {
+                saw_deleted = true;
+                break;
+            }
+        }
+        assert!(
+            saw_deleted,
+            "lifecycle subscribers must observe Deleted for b when lifecycle lags state.instances"
         );
         consumer.abort();
     }

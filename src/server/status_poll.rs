@@ -133,6 +133,18 @@ fn passive_lifecycle_fingerprint(
     rows
 }
 
+/// State consulted before recording a self-write echo digest for a passive flush.
+#[derive(Clone, Copy)]
+pub(super) struct PassiveEchoSuppression<'a> {
+    /// Canonical in-memory rows before the reload adopts `fresh`.
+    pub(super) baseline: &'a [Instance],
+    /// Lifecycle tracker whose settled rows must also match before suppressing wakes.
+    pub(super) lifecycle: &'a super::lifecycle_feed::LifecycleFeed,
+    /// Per-profile digest map checked by `disk_watcher_consumer`.
+    pub(super) self_writes:
+        &'a Arc<std::sync::Mutex<std::collections::HashMap<String, super::state::SelfWriteDigest>>>,
+}
+
 /// Apply passive writes and retain their exact rows/groups before publication.
 pub(super) async fn flush_passive_transition_writes(
     file_watch: std::sync::Arc<crate::file_watch::FileWatchService>,
@@ -141,10 +153,9 @@ pub(super) async fn flush_passive_transition_writes(
     bundles: std::collections::HashMap<String, PassiveTransitionWrites>,
     transition: &Arc<crate::session::StorageTransition>,
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
-    self_writes: Option<
-        &Arc<std::sync::Mutex<std::collections::HashMap<String, super::state::SelfWriteDigest>>>,
-    >,
+    echo_suppression: Option<PassiveEchoSuppression<'_>>,
 ) -> Result<(), super::reload::ReloadFailure> {
+    let self_writes = echo_suppression.map(|suppression| suppression.self_writes);
     let mut staged_digests: Vec<(String, Option<super::state::SelfWriteDigest>)> = Vec::new();
     for (
         profile,
@@ -156,7 +167,8 @@ pub(super) async fn flush_passive_transition_writes(
     {
         let patch_count = patches.len();
         let unread_count = unread_ids.len();
-        let before_lifecycle = passive_lifecycle_fingerprint(instances, &profile);
+        let before_lifecycle = echo_suppression
+            .map(|suppression| passive_lifecycle_fingerprint(suppression.baseline, &profile));
         let file_watch = file_watch.clone();
         let storage_profile = profile.clone();
         let transition = transition.clone();
@@ -224,9 +236,13 @@ pub(super) async fn flush_passive_transition_writes(
                 });
             }
         };
-        if self_writes.is_some() {
+        if let (Some(before_lifecycle), Some(suppression)) = (before_lifecycle, echo_suppression) {
             let after_lifecycle = passive_lifecycle_fingerprint(&rows, &profile);
-            let entry = if before_lifecycle == after_lifecycle {
+            let entry = if before_lifecycle == after_lifecycle
+                && suppression
+                    .lifecycle
+                    .matches_profile_instances(&profile, &rows)
+            {
                 digest
             } else {
                 None
@@ -245,6 +261,7 @@ pub(super) async fn flush_passive_transition_writes(
         )?;
     }
     if let Some(self_writes) = self_writes {
+        // Entries carry no TTL; any non-matching, non-regular, or non-skipped disk read clears them.
         let mut map = self_writes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1129,13 +1146,17 @@ mod tests {
             })
             .expect("seed");
         let self_writes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let lifecycle = crate::server::lifecycle_feed::LifecycleFeed::new();
         let file_watch = crate::file_watch::FileWatchService::noop();
-        let mut metadata = load_all_profiles(&file_watch).unwrap().metadata;
+        let loaded = load_all_profiles(&file_watch).unwrap();
+        let mut metadata = loaded.metadata;
+        lifecycle.observe_disk(lifecycle.commit_generation(), &loaded.instances.into());
         let publication = tokio::sync::RwLock::new(());
         let transition = Arc::new(crate::session::StorageTransition::acquire().unwrap());
         let guard = publication.write().await;
 
         let mut instances = vec![a.clone()];
+        let baseline = instances.clone();
         let mut bundles = std::collections::HashMap::new();
         bundles.insert(
             "eq-prof".to_string(),
@@ -1151,16 +1172,27 @@ mod tests {
             bundles,
             &transition,
             &guard,
-            Some(&self_writes),
+            Some(PassiveEchoSuppression {
+                baseline: &baseline,
+                lifecycle: &lifecycle,
+                self_writes: &self_writes,
+            }),
         )
         .await
         .unwrap();
         assert!(self_writes.lock().unwrap().contains_key("eq-prof"));
 
-        // External delete absorbed by flush (in-memory has [a, b], disk has [a]) must fail open.
+        // External delete absorbed by flush (baseline and lifecycle have [a, b], loaded/disk has [a])
+        // must fail open and must not register a self-write digest.
         let mut b = Instance::new("deleted-ext", "/tmp/deleted-ext");
         b.source_profile = "eq-prof".to_string();
-        let mut with_b = vec![a.clone(), b];
+        let baseline_with_b = vec![a.clone(), b.clone()];
+        let lifecycle_with_b = crate::server::lifecycle_feed::LifecycleFeed::new();
+        lifecycle_with_b.observe_disk(
+            lifecycle_with_b.commit_generation(),
+            &baseline_with_b.clone().into(),
+        );
+        let mut loaded_without_b = vec![a.clone()];
         let mut bundles = std::collections::HashMap::new();
         bundles.insert(
             "eq-prof".to_string(),
@@ -1170,13 +1202,47 @@ mod tests {
             },
         );
         flush_passive_transition_writes(
-            file_watch,
-            &mut with_b,
+            file_watch.clone(),
+            &mut loaded_without_b,
             &mut metadata,
             bundles,
             &transition,
             &guard,
-            Some(&self_writes),
+            Some(PassiveEchoSuppression {
+                baseline: &baseline_with_b,
+                lifecycle: &lifecycle_with_b,
+                self_writes: &self_writes,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!self_writes.lock().unwrap().contains_key("eq-prof"));
+        assert!(loaded_without_b[0].unread);
+
+        // Even when the in-memory baseline already omits b, a lagging lifecycle tracker
+        // that still tracks b must block echo suppression.
+        let baseline_without_b = vec![a.clone()];
+        let mut loaded_still_without_b = vec![a];
+        let mut bundles = std::collections::HashMap::new();
+        bundles.insert(
+            "eq-prof".to_string(),
+            PassiveTransitionWrites {
+                patches: std::collections::HashMap::new(),
+                unread_ids: vec![id],
+            },
+        );
+        flush_passive_transition_writes(
+            file_watch,
+            &mut loaded_still_without_b,
+            &mut metadata,
+            bundles,
+            &transition,
+            &guard,
+            Some(PassiveEchoSuppression {
+                baseline: &baseline_without_b,
+                lifecycle: &lifecycle_with_b,
+                self_writes: &self_writes,
+            }),
         )
         .await
         .unwrap();
