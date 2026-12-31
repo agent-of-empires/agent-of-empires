@@ -190,6 +190,39 @@ fn agents_answers_for_the_named_profile() {
 
 #[test]
 #[serial]
+fn agents_report_config_fallback_without_applying_broken_overrides() {
+    let home = hermetic_home();
+    let _shell = EnvGuard::new(&["SHELL"]).and_set("SHELL", "/bin/false");
+    let (home, socket) = (home.path(), tmux_socket());
+    create_profile("work").unwrap();
+    let app = app_dir(home);
+    let global = "session.custom_agents.global_custom = 'private-command'\n";
+    let profile = "session.custom_agents.work_custom = 'private-command'\n";
+    for (global, profile, global_applies) in [
+        ("sound.server_volume = 'private-value'\n", profile, false),
+        (global, "session.custom_agents.work_custom = 'private-command'\nworktree.enabled = 'private-value'\n", true),
+        (global, "[session.custom_agents\n# private-value\n", true),
+    ] {
+        std::fs::write(app.join("config.toml"), global).unwrap();
+        std::fs::write(app.join("profiles/work/config.toml"), profile).unwrap();
+        let output = run_aoe(home, &socket, "", &["-p", "work", "agents"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stdout.contains("global_custom"), global_applies, "{stdout}");
+        assert!(!stdout.contains("work_custom"), "{stdout}");
+        if global_applies {
+            assert!(stderr.contains("profile 'work'") && stderr.contains("ignored"), "{stderr}");
+        } else {
+            assert!(stderr.contains("defaults"), "{stderr}");
+        }
+        assert!(!stderr.contains("private-"), "{stderr}");
+        assert!(!stdout.contains("private-"), "{stdout}");
+    }
+}
+
+#[test]
+#[serial]
 fn settings_explain_says_what_it_ignores_in_a_profile_config() {
     let home = hermetic_home();
     let (home, socket) = (home.path(), tmux_socket());

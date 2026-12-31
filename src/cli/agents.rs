@@ -143,14 +143,26 @@ fn session_config(profile: &str) -> Result<SessionConfig> {
     if !profile.is_empty() {
         crate::session::resolve_existing_profile(profile)?;
     }
-    let global = Config::load_or_warn().session;
+    let global = match Config::load() {
+        Ok(config) => config.session,
+        Err(error) => {
+            tracing::warn!(target: "session.store", %error, "Failed to load global config, using defaults");
+            return Ok(SessionConfig::default());
+        }
+    };
     if profile.is_empty() {
         return Ok(global);
     }
-    let overrides = load_profile_config(profile).unwrap_or_else(|error| {
-        tracing::warn!(target: "session.profile", profile, %error, "Ignoring the profile config");
-        Default::default()
-    });
+    let overrides = match load_profile_config(profile) {
+        Ok(overrides) => overrides,
+        Err(error) => {
+            tracing::warn!(target: "session.profile", profile, %error, "Ignoring the profile config");
+            eprintln!(
+                "warning: The config of profile '{profile}' failed to load; its overrides are ignored. Check the profile config and try again.\n  reason: {error}"
+            );
+            return Ok(global);
+        }
+    };
     // Only `session` is carried into the merge: a non-finite float elsewhere in the global
     // config would panic its JSON round trip.
     let base = Config {
