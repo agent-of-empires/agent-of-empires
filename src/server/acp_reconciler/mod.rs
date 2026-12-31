@@ -2112,16 +2112,41 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), pass)
                 .await
                 .expect("installation admission must defer on contention");
-            assert_eq!(state.acp_supervisor.current_lease(id), Some(lease));
+            let supervisor = &state.acp_supervisor;
+            assert_eq!(supervisor.current_lease(id).as_ref(), Some(&lease));
+            assert!(lease.retirement().has_deferred());
             assert_eq!(tick.respawn_history.get(id), after_attempt.as_ref());
             drop((namespace, lifecycle));
 
-            tokio::time::timeout(
-                Duration::from_secs(20),
-                tick.run_with_rate_limit_pass_due(&state),
-            )
+            // Only a maintenance tick drives deferred installation. A readiness
+            // wait cannot advance an installation that deferred again.
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    tick.run_with_rate_limit_pass_due(&state).await;
+                    assert_eq!(
+                        supervisor.current_lease(id).as_ref(),
+                        Some(&lease),
+                        "the original constructor must retain its lease"
+                    );
+                    assert_eq!(tick.respawn_history.get(id), after_attempt.as_ref());
+                    if supervisor
+                        .is_current_worker_generation(id, lease.epoch())
+                        .await
+                        && !lease.retirement().has_deferred()
+                    {
+                        break;
+                    }
+                    assert!(
+                        lease.retirement().has_deferred(),
+                        "an uninstalled constructor must retain its payload"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
-            .unwrap();
+            .expect(
+                "real reconciliation installs the original constructor once custody is available",
+            );
             let sent = tokio::time::timeout(Duration::from_secs(10), async {
                 state.acp_supervisor.wait_until_ready(id).await?;
                 state
@@ -2168,7 +2193,7 @@ mod tests {
             drop(agent);
             assert!(
                 delivered,
-                "the next real reconcile must install a usable same-actor worker: {sent:?}"
+                "the reconciled original worker must accept a prompt: {sent:?}"
             );
             assert_eq!(active_owner, Some(owner));
             let retained = retained.unwrap();
