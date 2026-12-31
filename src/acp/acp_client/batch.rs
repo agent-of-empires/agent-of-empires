@@ -426,7 +426,7 @@ mod tests {
         let (agent_in, _agent_side_in) = tokio::io::duplex(4096);
         let mut incoming = BufReader::new(wrap(agent_out, agent_in)).lines();
         writer
-            .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\"}]\n")
+            .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"\xff\"}]\n")
             .await
             .unwrap();
         let valid = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "\u{fffd}"});

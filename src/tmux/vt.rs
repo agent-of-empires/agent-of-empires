@@ -4088,6 +4088,14 @@ mod tests {
                 assert_same_visible_grid(&whole, &split, case, bytes);
             }
         }
+        // An idle flush mid-mark must not hand the grid half of it either.
+        let bytes = b"a\xf3\xa0\x84\x80\xf3\xa0\x84\x81\x88";
+        let mut whole = new_parser(3, 24, 4);
+        let mut split = new_parser(3, 24, 4);
+        feed_whole(&mut whole, bytes);
+        feed_whole(&mut split, &bytes[..8]);
+        feed_whole(&mut split, &bytes[8..]);
+        assert_same_visible_grid(&whole, &split, 0, bytes);
     }
 
     fn assert_scanner_chunks(bytes: &[u8], mut chunk_len: impl FnMut(usize) -> usize) {
