@@ -175,7 +175,11 @@ for (const change of ["deleted", "renamed"] as const) {
     await page.getByRole("button", { name: "link.rs", exact: true }).click();
     await expect.poll(() => reads).toBe(1);
     const real = page.getByRole("button", { name: "real.rs", exact: true });
-    const done = page.waitForResponse((r) => ["DELETE", "POST"].includes(r.request().method()));
+    const done = page.waitForResponse((r) =>
+      change === "deleted"
+        ? r.request().method() === "DELETE" && /\/files\?/.test(r.url())
+        : r.request().method() === "POST" && r.url().endsWith("/files/move"),
+    );
     if (change === "deleted") {
       await real.press("Delete");
       await page.getByTestId("delete-entry-confirm").click();
