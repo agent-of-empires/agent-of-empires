@@ -37,16 +37,18 @@ struct BoundedTitles {
 }
 
 impl BoundedTitles {
-    fn insert(&mut self, id: String, title: String) {
-        if self.titles.insert(id.clone(), title).is_none() {
-            self.insertion_order.push_back(id);
+    fn insert(&mut self, id: String, title: String) -> bool {
+        if self.titles.insert(id.clone(), title).is_some() {
+            return false;
         }
+        self.insertion_order.push_back(id);
         while self.titles.len() > TOOL_CONTEXT_CACHE_LIMIT {
             let Some(oldest) = self.insertion_order.pop_front() else {
                 break;
             };
             self.titles.remove(&oldest);
         }
+        true
     }
 
     fn get(&self, id: &str) -> Option<String> {
@@ -81,14 +83,14 @@ impl ToolCallContextCache {
         }
     }
 
-    /// Sparse updates and permission requests share the same declared header keys.
+    /// Returns true on the first name admitted by the pinned table for this call.
     pub(super) fn record_presentation_keys(
         &mut self,
         presentations: &crate::acp::agent_profiles::ToolPresentations,
         id: &str,
         title: Option<&str>,
         name: Option<&str>,
-    ) {
+    ) -> bool {
         if let Some(title) = title {
             if presentations.by_title.contains_key(title) {
                 self.presented_titles
@@ -99,12 +101,13 @@ impl ToolCallContextCache {
         }
         if let Some(name) = name {
             if presentations.by_name(name).is_some() {
-                self.presented_names
+                return self
+                    .presented_names
                     .insert(id.to_string(), name.to_string());
-            } else {
-                self.presented_names.remove(id);
             }
+            self.presented_names.remove(id);
         }
+        false
     }
 
     /// The call's last title, when a card header is declared for it.
@@ -247,13 +250,12 @@ pub(super) fn update_tool_context_cache(
     }
 }
 
-/// The title, else the tool name, that `presentations` declares a card header for, when
-/// `update` does not carry it itself.
-pub(super) fn restore_presented_title(
+/// Join split header keys and arguments without replaying cached input as a new tool event.
+pub(super) fn restore_presentation(
     cache: &ToolContextCache,
     presentations: &crate::acp::agent_profiles::ToolPresentations,
     update: &SessionUpdate,
-) -> Option<String> {
+) -> Option<crate::acp::state::ToolPresentation> {
     let mut cache = cache.lock().expect("tool context cache mutex poisoned");
     match update {
         SessionUpdate::ToolCall(tc) => {
@@ -268,19 +270,23 @@ pub(super) fn restore_presented_title(
         SessionUpdate::ToolCallUpdate(u) => {
             let id = u.tool_call_id.0.as_ref();
             let title = u.fields.title.as_deref();
-            cache.record_presentation_keys(
-                presentations,
-                id,
-                title,
-                clean_tool_name(u.fields.name.as_deref()).as_deref(),
-            );
-            let restored = match title {
-                None => cache
-                    .presented_title(id)
-                    .or_else(|| cache.presented_name(id)),
-                Some(title) if presentations.by_title.contains_key(title) => None,
-                Some(_) => cache.presented_name(id),
-            };
+            let name = clean_tool_name(u.fields.name.as_deref());
+            let first_name =
+                cache.record_presentation_keys(presentations, id, title, name.as_deref());
+            let raw = u.fields.raw_input.as_ref().filter(|v| !v.is_null());
+            let input = raw.or_else(|| if first_name { cache.get(id) } else { None });
+            let restored = input.and_then(|input| {
+                // The mapper handles a declared title and input arriving together.
+                if raw.is_some() && title.is_some_and(|t| presentations.by_title.contains_key(t)) {
+                    return None;
+                }
+                let key = cache
+                    .presented_titles
+                    .titles
+                    .get(id)
+                    .or_else(|| cache.presented_names.titles.get(id))?;
+                crate::acp::agent_profiles::tool_presentation(presentations, key, None, Some(input))
+            });
             if matches!(
                 u.fields.status,
                 Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
@@ -292,21 +298,6 @@ pub(super) fn restore_presented_title(
         }
         _ => None,
     }
-}
-
-/// The header an update's input fills in for a call declared by an earlier frame.
-/// An update without input yields none, so it cannot erase a header already built.
-pub(super) fn restore_presentation(
-    cache: &ToolContextCache,
-    presentations: &crate::acp::agent_profiles::ToolPresentations,
-    update: &SessionUpdate,
-) -> Option<crate::acp::state::ToolPresentation> {
-    let title = restore_presented_title(cache, presentations, update)?;
-    let SessionUpdate::ToolCallUpdate(u) = update else {
-        return None;
-    };
-    let input = u.fields.raw_input.as_ref()?;
-    crate::acp::agent_profiles::tool_presentation(presentations, &title, None, Some(input))
 }
 
 /// Gives each header-less update event the restored header.
