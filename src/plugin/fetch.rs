@@ -621,6 +621,44 @@ pub(super) fn ls_remote_with_operation(
     reference: Option<&str>,
     operation: Arc<crate::session::StorageFlock>,
 ) -> Result<String> {
+    let target = reference.unwrap_or("HEAD");
+    let peeled = format!("{target}^{{}}");
+    let stdout = run_ls_remote_with_operation(url, &[target, &peeled], operation)?;
+    parse_ls_remote(&stdout, target)
+}
+
+/// Resolve the first version in `versions` (newest first) whose `v<version>` or
+/// `<version>` tag exists on `url`, returning `(tag, resolved_commit)`.
+pub(super) fn ls_remote_first_matching_tag(
+    url: &str,
+    versions: &[String],
+    operation: Option<Arc<crate::session::StorageFlock>>,
+) -> Result<Option<(String, String)>> {
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    let operation = match operation {
+        Some(operation) => operation,
+        None => super::install::begin_operation()?,
+    };
+    let mut owned_patterns = Vec::with_capacity(versions.len() * 4);
+    for version in versions {
+        let bare = version.strip_prefix('v').unwrap_or(version);
+        for tag in [format!("v{bare}"), bare.to_owned()] {
+            owned_patterns.push(format!("refs/tags/{tag}"));
+            owned_patterns.push(format!("refs/tags/{tag}^{{}}"));
+        }
+    }
+    let patterns: Vec<&str> = owned_patterns.iter().map(String::as_str).collect();
+    let stdout = run_ls_remote_with_operation(url, &patterns, operation)?;
+    Ok(pick_first_matching_tag(&stdout, versions))
+}
+
+fn run_ls_remote_with_operation(
+    url: &str,
+    patterns: &[&str],
+    operation: Arc<crate::session::StorageFlock>,
+) -> Result<String> {
     // Credential helpers and trusted transport configuration can write, even
     // for a reference listing. Share preparation's backend and exclusion.
     let sandbox = crate::session::Config::load()?
@@ -652,18 +690,17 @@ pub(super) fn ls_remote_with_operation(
     };
     let limit = staging.limit(STAGING_LIMIT);
     let result = super::execution::catch_panic(|| {
-        let target = reference.unwrap_or("HEAD");
-        let peeled = format!("{target}^{{}}");
-        let mut command = git_command(
-            &["ls-remote", "--", url, target, &peeled],
-            &staging.mount,
-            &staging,
-        );
+        let mut args = Vec::with_capacity(patterns.len() + 3);
+        args.push("ls-remote");
+        args.push("--");
+        args.push(url);
+        args.extend_from_slice(patterns);
+        let mut command = git_command(&args, &staging.mount, &staging);
         let output = super::execution::Budget::new().run(&mut command)?;
         if !output.status.success() {
             return Err(git_failure(&["ls-remote"], &output));
         }
-        parse_ls_remote(&String::from_utf8_lossy(&output.stdout), target)
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     });
     if super::execution::needs_recovery(&result) {
         super::install::log_recovery(&result);
@@ -706,6 +743,34 @@ fn parse_ls_remote(out: &str, target: &str) -> Result<String> {
     first
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("ref {target:?} not found on the remote"))
+}
+
+fn pick_first_matching_tag(out: &str, versions: &[String]) -> Option<(String, String)> {
+    let mut tags = std::collections::HashMap::<&str, &str>::new();
+    for line in out.lines() {
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let sha = sha.trim();
+        let name = name.trim();
+        let Some(tag_ref) = name.strip_prefix("refs/tags/") else {
+            continue;
+        };
+        if let Some(tag) = tag_ref.strip_suffix("^{}") {
+            tags.insert(tag, sha);
+        } else {
+            tags.entry(tag_ref).or_insert(sha);
+        }
+    }
+    for version in versions {
+        let bare = version.strip_prefix('v').unwrap_or(version);
+        for candidate in [format!("v{bare}"), bare.to_owned()] {
+            if let Some(sha) = tags.get(candidate.as_str()) {
+                return Some((candidate, (*sha).to_owned()));
+            }
+        }
+    }
+    None
 }
 
 /// `core.autocrlf=false` keeps the checkout byte-identical so tree hashes match across platforms.
@@ -1542,6 +1607,26 @@ fn ensure_executable(tree: &Path, rel: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_first_matching_tag_prefers_peeled_commit_and_version_order() {
+        let ls_out = "\
+1111111111111111111111111111111111111111\trefs/tags/v0.29.0\n\
+2222222222222222222222222222222222222222\trefs/tags/0.30.0\n\
+3333333333333333333333333333333333333333\trefs/tags/0.30.0^{}\n";
+        let versions = vec!["0.30.0".to_string(), "0.29.0".to_string()];
+        assert_eq!(
+            pick_first_matching_tag(ls_out, &versions),
+            Some((
+                "0.30.0".to_string(),
+                "3333333333333333333333333333333333333333".to_string()
+            ))
+        );
+        assert_eq!(
+            pick_first_matching_tag(ls_out, &["0.31.0".to_string()]),
+            None
+        );
+    }
 
     fn path_without_native_tools(directory: &Path) -> crate::session::test_support::EnvGuard {
         let guard = crate::session::test_support::EnvGuard::read_lock();

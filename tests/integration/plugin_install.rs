@@ -493,6 +493,285 @@ async fn outdated_advertises_only_featured_pinned_releases() {
     std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
+#[tokio::test]
+#[serial]
+async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
+    const WRONG_HASH: &str =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let _home = isolate();
+    let id = "agent-of-empires.desks";
+    let source = "gh:agent-of-empires/plugin-desks";
+    let base = tempfile::tempdir().unwrap();
+    let manifest = |version: &str| {
+        format!("id = \"{id}\"\nname = \"Desks\"\nversion = \"{version}\"\napi_version = 2\n")
+    };
+    let work = base.path().join("work");
+
+    make_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-desks",
+        &[("aoe-plugin.toml", &manifest("0.27.0"))],
+    );
+    tag_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-desks",
+        "v0.27.0",
+        false,
+    );
+    let v27_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(base.path(), id, source, &[("0.27.0", v27_hash.as_str())]);
+    let v27_server = spawn_latest_release("agent-of-empires", "plugin-desks", "v0.27.0").await;
+    install::install(source, true, false).await.unwrap();
+    v27_server.abort();
+
+    // Publish pinned 0.30.0 (tagged without `v` too? tested separately below) and unpinned 0.31.0.
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "plugin-desks",
+        &[("aoe-plugin.toml", &manifest("0.30.0"))],
+    );
+    tag_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-desks",
+        "v0.30.0",
+        false,
+    );
+    let v30_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "plugin-desks",
+        &[("aoe-plugin.toml", &manifest("0.31.0"))],
+    );
+    tag_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-desks",
+        "v0.31.0",
+        false,
+    );
+    let v31_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+
+    let server = spawn_latest_release("agent-of-empires", "plugin-desks", "v0.31.0").await;
+
+    // A mismatched tree hash on pinned 0.30.0 is still strictly refused.
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("0.27.0", v27_hash.as_str()), ("0.30.0", WRONG_HASH)],
+    );
+    let bad_status = status_of(id).await;
+    assert!(
+        !bad_status.needs_update && bad_status.error.is_none(),
+        "mismatched pinned tree must not be advertised: {bad_status:?}"
+    );
+    let err = install::preview_update(id, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains("does not hash to its pinned"),
+        "mismatched pinned tree must be refused: {err:#}"
+    );
+
+    // With valid pin for 0.30.0 and unpinned latest 0.31.0, outdated and update offer/install 0.30.0.
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())],
+    );
+    let status = status_of(id).await;
+    assert_eq!(status.current, "0.27.0");
+    assert_eq!(status.available.as_deref(), Some("0.30.0"), "{status:?}");
+    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+
+    match install::preview_update(id, false).await.unwrap() {
+        UpdatePreview::SafeUpdate { to_version, .. } => assert_eq!(to_version, "0.30.0"),
+        other => panic!("expected SafeUpdate to 0.30.0, got {other:?}"),
+    }
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.30.0");
+    assert_eq!(report.validation.as_str(), "featured");
+    let locked = Lockfile::load().unwrap().get(id).cloned().unwrap();
+    assert_eq!(locked.version, "0.30.0");
+    assert_eq!(locked.trust, "featured");
+    assert_eq!(locked.requested_ref.as_deref(), Some("v0.30.0"));
+    assert_eq!(
+        Config::load().unwrap().plugins[id].source.as_deref(),
+        Some(source)
+    );
+
+    // Installed 0.30.0 == newest pinned 0.30.0 with unpinned 0.31.0 upstream -> up to date.
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "already at newest pinned release must be up to date: {status:?}"
+    );
+    assert!(matches!(
+        install::preview_update(id, false).await.unwrap(),
+        UpdatePreview::NoUpdate { .. }
+    ));
+
+    // Explicit unpinned @v0.31.0 ref is still strictly refused.
+    let err = install::preview_install(&format!("{source}@v0.31.0"), false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not pinned in this build"),
+        "explicit unpinned ref must be refused: {err:#}"
+    );
+
+    // Installed 0.31.0 > newest pinned 0.30.0 -> never downgrades to 0.30.0.
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[
+            ("0.27.0", v27_hash.as_str()),
+            ("0.30.0", v30_hash.as_str()),
+            ("0.31.0", v31_hash.as_str()),
+        ],
+    );
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.31.0");
+
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())],
+    );
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "installed newer than newest pinned must not offer downgrade: {status:?}"
+    );
+    assert!(
+        install::preview_update(id, false).await.is_err(),
+        "installed 0.31.0 with unpinned 0.31.0 must refuse rather than downgrade to 0.30.0"
+    );
+    server.abort();
+
+    // Even if latest is pinned 0.30.0, installed 0.31.0 must not downgrade.
+    let v30_server = spawn_latest_release("agent-of-empires", "plugin-desks", "v0.30.0").await;
+    let status = status_of(id).await;
+    assert!(!status.needs_update && status.error.is_none(), "{status:?}");
+    assert!(
+        install::preview_update(id, false).await.is_err(),
+        "installed 0.31.0 must not downgrade to pinned 0.30.0"
+    );
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.31.0");
+    v30_server.abort();
+
+    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_UPDATE_API_BASE");
+}
+
+#[tokio::test]
+#[serial]
+async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_source() {
+    let _home = isolate();
+    let id = "agent-of-empires.unprefixed";
+    let source = "gh:agent-of-empires/plugin-unprefixed";
+    let base = tempfile::tempdir().unwrap();
+    let manifest = |version: &str| {
+        format!("id = \"{id}\"\nname = \"Unprefixed\"\nversion = \"{version}\"\napi_version = 2\n")
+    };
+    let work = base.path().join("work");
+
+    make_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-unprefixed",
+        &[("aoe-plugin.toml", &manifest("0.27.0"))],
+    );
+    tag_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-unprefixed",
+        "0.27.0",
+        false,
+    );
+    let v27_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    write_featured_versions(base.path(), id, source, &[("0.27.0", v27_hash.as_str())]);
+    let v27_server = spawn_latest_release("agent-of-empires", "plugin-unprefixed", "0.27.0").await;
+    install::install(source, true, false).await.unwrap();
+    v27_server.abort();
+
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "plugin-unprefixed",
+        &[("aoe-plugin.toml", &manifest("0.30.0"))],
+    );
+    tag_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-unprefixed",
+        "0.30.0",
+        false,
+    );
+    let v30_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+
+    push_new_commit(
+        base.path(),
+        "agent-of-empires",
+        "plugin-unprefixed",
+        &[("aoe-plugin.toml", &manifest("0.31.0"))],
+    );
+    tag_bare_repo(
+        base.path(),
+        "agent-of-empires",
+        "plugin-unprefixed",
+        "0.31.0",
+        false,
+    );
+
+    write_featured_versions(
+        base.path(),
+        id,
+        source,
+        &[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())],
+    );
+    let server = spawn_latest_release("agent-of-empires", "plugin-unprefixed", "0.31.0").await;
+
+    let status = status_of(id).await;
+    assert_eq!(status.available.as_deref(), Some("0.30.0"), "{status:?}");
+    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.30.0");
+    assert_eq!(
+        Lockfile::load()
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .requested_ref
+            .as_deref(),
+        Some("0.30.0")
+    );
+
+    // An explicit unpinned @ref in config is still refused by update even though 0.30.0 is pinned.
+    agent_of_empires::session::update_config(|config| {
+        config.plugins.get_mut(id).unwrap().source = Some(format!("{source}@0.31.0"));
+    })
+    .unwrap();
+    let err = install::preview_update(id, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains("not pinned in this build"),
+        "explicit unpinned source ref must still be refused: {err:#}"
+    );
+
+    server.abort();
+    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
+    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
+    std::env::remove_var("AOE_UPDATE_API_BASE");
+}
+
 /// Write a featured index file and point `AOE_FEATURED_INDEX_PATH` at it (debug
 /// builds only; tests run in debug). `versions` is a list of `(label, hash)`
 /// vetted releases for the single entry.

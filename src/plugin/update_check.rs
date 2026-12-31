@@ -3,10 +3,9 @@
 use serde::Serialize;
 
 use super::fetch::FetchedPlugin;
-use super::install::ReservedNamespaceRefusal;
+use super::install::{FeaturedReleaseResolution, ReservedNamespaceRefusal};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
-use crate::update::is_newer_version;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateStatus {
@@ -122,21 +121,45 @@ async fn github_available(
     };
     // The manifest version is authoritative, so a release tag only serves as
     // the ref to fetch; never decode it as a version.
-    let target_ref = match reference {
-        Some(reference) => reference.clone(),
-        None => match super::fetch::latest_release_tag(owner, repo)
+    let (target_ref, resolved_remote) = match reference {
+        Some(reference) => (reference.clone(), None),
+        None => {
+            let Some(latest_tag) = super::fetch::latest_release_tag(owner, repo)
+                .await
+                .map_err(|e| format!("{e:#}"))?
+            else {
+                return Ok(None);
+            };
+            match super::install::resolve_featured_update_tag(
+                &target.id,
+                source,
+                &latest_tag,
+                Some(&locked.version),
+                false,
+                None,
+            )
             .await
             .map_err(|e| format!("{e:#}"))?
-        {
-            Some(tag) => tag,
-            None => return Ok(None),
-        },
+            {
+                FeaturedReleaseResolution::NoNewerPinned => return Ok(None),
+                FeaturedReleaseResolution::UseTag {
+                    tag,
+                    resolved_commit,
+                    ..
+                } => (tag, resolved_commit),
+            }
+        }
     };
-    let probe = target_ref.clone();
-    let remote = tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
-        .await
-        .map_err(|e| format!("ls-remote task failed: {e}"))?
-        .map_err(|e| format!("{e:#}"))?;
+    let remote = match resolved_remote {
+        Some(remote) => remote,
+        None => {
+            let probe = target_ref.clone();
+            tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
+                .await
+                .map_err(|e| format!("ls-remote task failed: {e}"))?
+                .map_err(|e| format!("{e:#}"))?
+        }
+    };
     if remote.eq_ignore_ascii_case(&current_commit) {
         return Ok(None);
     }
@@ -177,40 +200,8 @@ async fn github_available(
 /// padded to semver first. A pair semver still cannot order compares
 /// numerically, or falls back to the commit, which must have moved.
 fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> bool {
-    let (new, locked) = (padded_version(version), padded_version(locked_version));
-    if crate::update::versions_are_orderable(&new, &locked) {
-        return is_newer_version(&new, &locked);
-    }
-    match (numeric_version(version), numeric_version(locked_version)) {
-        (Some(new), Some(locked)) => new > locked,
-        _ => commit_moved,
-    }
-}
-
-/// A dotted numeric version padded to `major.minor.patch`, others unchanged.
-fn padded_version(version: &str) -> String {
-    match numeric_version(version).as_deref() {
-        Some([major]) => format!("{major}.0.0"),
-        Some([major, minor]) => format!("{major}.{minor}.0"),
-        Some([major, minor, patch]) => format!("{major}.{minor}.{patch}"),
-        _ => version.to_owned(),
-    }
-}
-
-/// Dotted numeric components of a partial version (`1.0`, `1`), or `None` when
-/// any component is not a number. Trailing zeros are dropped so `1.0` and
-/// `1.0.0` compare equal.
-fn numeric_version(version: &str) -> Option<Vec<u64>> {
-    let mut parts: Vec<u64> = version
-        .trim()
-        .trim_start_matches('v')
-        .split('.')
-        .map(|part| part.parse().ok())
-        .collect::<Option<_>>()?;
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
-    }
-    Some(parts)
+    super::featured::version_ordering(version, locked_version)
+        .map_or(commit_moved, |ord| ord.is_gt())
 }
 
 /// The fetched candidate's version, or `None` when the update path would refuse

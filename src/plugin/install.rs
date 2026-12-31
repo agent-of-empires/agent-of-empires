@@ -1639,7 +1639,20 @@ async fn prepare_update(
     if !allow_local_source && (dev || matches!(source, PluginSource::Local(_))) {
         bail!("local plugin directories and --dev require a verified local Unix socket peer");
     }
-    let resolved = resolve_source(source, false).await?;
+    let lock = Lockfile::load()?;
+    let prior_version = lock
+        .get(id)
+        .map(|l| l.version.clone())
+        .or_else(|| installed_manifest(id).map(|(manifest, _)| manifest.version));
+    let release_tracked = matches!(
+        source,
+        PluginSource::Github {
+            reference: None,
+            ..
+        }
+    );
+    let resolved =
+        resolve_update_source(id, source, dev, prior_version.as_deref(), operation.clone()).await?;
     let mut staged = Some(fetch::fetch(&resolved.source, operation).await?);
     let result = (|| {
         let fetched = staged.as_ref().unwrap();
@@ -1650,6 +1663,17 @@ async fn prepare_update(
             );
         }
         let (gate, capabilities) = review_update_candidate(fetched, dev)?;
+        if release_tracked
+            && prior_version.as_deref().is_some_and(|installed| {
+                super::featured::is_strictly_newer(installed, &fetched.manifest.version)
+            })
+        {
+            bail!(
+                "{id} is already at {}, which is newer than release {}; keeping the installed version",
+                prior_version.as_deref().unwrap_or(""),
+                fetched.manifest.version
+            );
+        }
         let featured_verified = !dev && gate == FeaturedGate::Verified;
 
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
@@ -1688,7 +1712,6 @@ async fn prepare_update(
                 .get(id)
                 .is_some_and(|plugin| plugin.active());
 
-        let lock = Lockfile::load()?;
         let prior_locked = lock.get(id);
         let prior_tree_hash = prior_locked
             .map(|l| l.tree_hash.clone())
@@ -2554,12 +2577,8 @@ fn reject_reserved_or_builtin(
 fn pinned_hint(id: &str) -> String {
     let newest = FeaturedIndex::load().ok().and_then(|index| {
         let entry = index.get(id)?;
-        let (_, version) = entry
-            .versions
-            .keys()
-            .filter_map(|v| Some((semver::Version::parse(v).ok()?, v)))
-            .max()?;
-        Some((entry.source.clone(), version.clone()))
+        let version = entry.newest_pinned_version()?;
+        Some((entry.source.clone(), version.to_owned()))
     });
     let installed = super::plugins_dir().is_ok_and(|dir| dir.join(id).exists());
     match newest {
@@ -2577,6 +2596,155 @@ fn reject_incompatible_host(manifest: &PluginManifest) -> Result<()> {
     manifest
         .host_compat(env!("CARGO_PKG_VERSION"))
         .map_err(|msg| anyhow!("{}: {msg}", manifest.id.as_str()))
+}
+
+/// Target release tag selected for a featured plugin tracking published releases.
+pub(super) enum FeaturedReleaseResolution {
+    /// Fetch and verify this tag; `resolved_commit` is present when `ls-remote`
+    /// already resolved it during fallback tag lookup.
+    UseTag {
+        tag: String,
+        resolved_commit: Option<String>,
+        fallback_from: Option<String>,
+    },
+    /// `latest_tag` is an unpinned version for a reserved-namespace featured
+    /// plugin, and no eligible pinned fallback release exists on the remote.
+    NoNewerPinned,
+}
+
+/// When a reserved-namespace featured plugin tracks releases (`reference: None`)
+/// and `latest_tag` has no pin in this build, pick the newest pinned release tag
+/// on the remote above `installed_version` (or equal when `include_equal`).
+///
+/// The chosen tag still goes through full fetch and `review_update_candidate`,
+/// so pin and tree-hash verification is never weakened.
+pub(super) async fn resolve_featured_update_tag(
+    id: &str,
+    source: &PluginSource,
+    latest_tag: &str,
+    installed_version: Option<&str>,
+    include_equal: bool,
+    operation: Option<Arc<StorageFlock>>,
+) -> Result<FeaturedReleaseResolution> {
+    let is_reserved = PluginId::new(id.to_owned()).is_ok_and(|pid| pid.is_reserved_namespace());
+    if !is_reserved || source.reference().is_some() {
+        return Ok(FeaturedReleaseResolution::UseTag {
+            tag: latest_tag.to_owned(),
+            resolved_commit: None,
+            fallback_from: None,
+        });
+    }
+    let Some(entry) = FeaturedIndex::load()
+        .ok()
+        .and_then(|index| index.get(id).cloned())
+        .filter(|entry| entry.source.eq_ignore_ascii_case(&source.slug()))
+    else {
+        return Ok(FeaturedReleaseResolution::UseTag {
+            tag: latest_tag.to_owned(),
+            resolved_commit: None,
+            fallback_from: None,
+        });
+    };
+    if entry.is_pinned_tag(latest_tag)
+        || super::featured::parse_orderable_version(latest_tag).is_none()
+    {
+        return Ok(FeaturedReleaseResolution::UseTag {
+            tag: latest_tag.to_owned(),
+            resolved_commit: None,
+            fallback_from: None,
+        });
+    }
+    let candidates = entry.pinned_fallback_versions(latest_tag, installed_version, include_equal);
+    if candidates.is_empty() {
+        return Ok(FeaturedReleaseResolution::NoNewerPinned);
+    }
+    let Some(url) = source.github_clone_url() else {
+        return Ok(FeaturedReleaseResolution::UseTag {
+            tag: latest_tag.to_owned(),
+            resolved_commit: None,
+            fallback_from: None,
+        });
+    };
+    let matched = tokio::task::spawn_blocking(move || {
+        fetch::ls_remote_first_matching_tag(&url, &candidates, operation)
+    })
+    .await
+    .context("ls-remote task failed")??;
+    match matched {
+        Some((tag, commit)) => Ok(FeaturedReleaseResolution::UseTag {
+            tag,
+            resolved_commit: Some(commit),
+            fallback_from: Some(latest_tag.to_owned()),
+        }),
+        None => Ok(FeaturedReleaseResolution::NoNewerPinned),
+    }
+}
+
+async fn resolve_update_source(
+    id: &str,
+    source: PluginSource,
+    dev: bool,
+    installed_version: Option<&str>,
+    operation: Option<Arc<StorageFlock>>,
+) -> Result<ResolvedSource> {
+    let PluginSource::Github {
+        owner,
+        repo,
+        reference: None,
+    } = &source
+    else {
+        return resolve_source(source, false).await;
+    };
+    let Some(latest_tag) = fetch::latest_release_tag(owner, repo).await? else {
+        bail!("{owner}/{repo} has no published release to update to; the prior version is kept");
+    };
+    let resolution = if dev {
+        FeaturedReleaseResolution::UseTag {
+            tag: latest_tag.clone(),
+            resolved_commit: None,
+            fallback_from: None,
+        }
+    } else {
+        resolve_featured_update_tag(id, &source, &latest_tag, installed_version, true, operation)
+            .await?
+    };
+    let (tag, notice) = match resolution {
+        FeaturedReleaseResolution::UseTag {
+            tag,
+            fallback_from: Some(unpinned_latest),
+            ..
+        } => {
+            let notice = if installed_version.is_some_and(|installed| {
+                super::featured::version_ordering(&tag, installed).is_some_and(|ord| ord.is_eq())
+            }) {
+                format!(
+                    "already at the newest pinned release {tag} (latest release {unpinned_latest} is not pinned in this build; upgrade aoe for a newer release)"
+                )
+            } else {
+                format!(
+                    "installing the newest pinned release {tag} (latest release {unpinned_latest} is not pinned in this build)"
+                )
+            };
+            (tag, notice)
+        }
+        FeaturedReleaseResolution::UseTag { tag, .. } => {
+            let notice = format!("installing the latest release {tag}");
+            (tag, notice)
+        }
+        FeaturedReleaseResolution::NoNewerPinned => {
+            let notice = format!("installing the latest release {latest_tag}");
+            (latest_tag, notice)
+        }
+    };
+    Ok(ResolvedSource {
+        unverified: false,
+        notice,
+        source: PluginSource::Github {
+            owner: owner.clone(),
+            repo: repo.clone(),
+            reference: Some(tag),
+        },
+    })
 }
 
 struct ResolvedSource {
