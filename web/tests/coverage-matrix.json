@@ -1025,8 +1025,17 @@
       "id": "auth.token-entry",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/auth.spec.ts", "src/lib/token.test.ts"],
-      "components": ["web/src/components/TokenEntryPage.tsx", "web/src/lib/token.ts"]
+      "specs": [
+        "tests/live/auth.spec.ts",
+        "src/lib/token.test.ts",
+        "src/hooks/__tests__/useAuthGate.test.tsx",
+        "src/__tests__/appBoot.test.tsx"
+      ],
+      "components": [
+        "web/src/components/TokenEntryPage.tsx",
+        "web/src/lib/token.ts",
+        "web/src/hooks/app/useAuthGate.ts"
+      ]
     },
     {
       "id": "auth.lock-screen-keyboard",
@@ -3843,12 +3852,13 @@
       "id": "session.trash.flow",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/session-trash.spec.ts"],
+      "specs": ["tests/session-trash.spec.ts", "src/hooks/__tests__/useTrashActions.test.tsx"],
       "components": [
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/DeleteSessionDialog.tsx",
-        "web/src/hooks/useSessions.ts"
+        "web/src/hooks/useSessions.ts",
+        "web/src/hooks/app/useTrashActions.ts"
       ]
     },
     {
@@ -4075,8 +4085,11 @@
       "id": "session.stop-dialog-keyboard",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/StopSessionDialog.test.tsx"],
-      "components": ["web/src/components/StopSessionDialog.tsx"]
+      "specs": [
+        "src/components/__tests__/StopSessionDialog.test.tsx",
+        "src/hooks/__tests__/useSessionActions.test.tsx"
+      ],
+      "components": ["web/src/components/StopSessionDialog.tsx", "web/src/hooks/app/useSessionActions.ts"]
     },
     {
       "id": "storage.quota-crash-regression",
@@ -6426,8 +6439,8 @@
       "id": "acp.story.mode-picker",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/composer-controls.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx"]
+      "specs": ["tests/live/acp-stories/composer-controls.spec.ts", "src/components/acp/ComposerControls.test.tsx"],
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/ComposerControls.tsx"]
     },
     {
       "id": "story.diff-base-picker",
@@ -7451,7 +7464,7 @@
       "id": "projects.served-profile-registry.unit",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/__tests__/useProjects.test.tsx"],
+      "specs": ["src/hooks/__tests__/useProjects.test.tsx", "src/hooks/__tests__/useProjectActions.test.tsx"],
       "components": ["web/src/hooks/useProjects.ts", "web/src/hooks/app/useProjectActions.ts"]
     },
     {

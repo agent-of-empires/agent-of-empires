@@ -55,13 +55,14 @@ import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
 import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
+import { useAuthGate } from "./hooks/app/useAuthGate";
+import { useProjectActions } from "./hooks/app/useProjectActions";
+import { useSessionActions } from "./hooks/app/useSessionActions";
+import { purgeSessionLocalState, useTrashActions } from "./hooks/app/useTrashActions";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
 import { createToasts, focusNavigation, focusSessionOfUrl, noticedSessions, withFocusMode } from "./lib/focusMode";
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
-import { clearAcpCache } from "./hooks/useAcpSession";
-import { clearSessionDraft } from "./lib/acpDrafts";
-import { clearMobileOptionBaseline } from "./components/acp/mobileComposerOptions";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
@@ -80,7 +81,7 @@ import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from 
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { dispatchThemePickerChanged, useResolvedTheme } from "./hooks/useResolvedTheme";
+import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
@@ -105,7 +106,6 @@ import { preferenceFor, readSurfacePreference } from "./lib/surfacePreference";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
-import { clearStoredComments } from "./components/diff/comments/storage";
 import { useCommandActions, buildConversationActions, type SessionStateAction } from "./hooks/useCommandActions";
 import { usePluginCommands } from "./hooks/usePluginCommands";
 import { useSettingsCommands } from "./hooks/useSettingsCommands";
@@ -131,20 +131,11 @@ import { SuggestionsView } from "./components/SuggestionsView";
 import { PluginSessionMenu, type SessionMenuRequest } from "./components/plugin/PluginSessionMenu";
 import {
   deleteWorkspaceSessions,
-  restoreSessions,
   trashedWorkspaceRestoreIds,
-  trashSessions,
   sessionsSharingWorktree,
   workspaceCleanupDefaults,
-  hasPendingTrash,
-  trashRecoveryTargetIsCurrent,
-  type TrashRecoveryTarget,
 } from "./lib/trashActions";
 import {
-  loginStatus,
-  logout,
-  stopSession,
-  startSession,
   acpEnable,
   fetchSessionSurfaces,
   type SessionSurfaces,
@@ -153,7 +144,6 @@ import {
   reportTelemetrySeen,
   isDebugBuild,
   createProject,
-  updateProject,
   projectTarget,
   deleteProject,
   setSessionUnread,
@@ -162,7 +152,6 @@ import {
   setSessionArchive,
   setSessionSnooze,
   trashSession,
-  retryTrashSession,
   fetchPlugins,
   fetchSessions,
 } from "./lib/api";
@@ -194,7 +183,7 @@ import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/syst
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
-import { usePhoneAppLinks, usePhoneAppPageState } from "./lib/phoneApp";
+import { usePhoneAppLinks } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
@@ -368,7 +357,6 @@ import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
 import { TopBar, type PhoneViewChoice } from "./components/TopBar";
 import { appMenuItems, OPEN_ADD_DEVICE_EVENT } from "./lib/appMenu";
-import { scannedDeviceCode } from "./lib/deviceCode";
 import { onServersSaved, parseServers, type ServerList } from "./lib/servers";
 import { PHONE_BANNER_CARD } from "./lib/surfaces";
 import { MAIN_VIEW_IDS } from "./lib/mainViewIds";
@@ -407,14 +395,12 @@ import { shouldOpenFirstSession } from "./lib/setup";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
 import type { NewSessionLike } from "./components/acp/ContainerGoneCard";
-import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
+import type { ProjectInfo, RepoGroup, SessionResponse } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { ClockStrip } from "./components/ClockStrip";
-import { clearErrors } from "./lib/errorLog";
 import { DeviceSignIn } from "./components/DeviceSignIn";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
-import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, noteSignIn, resetTokenExpired } from "./lib/fetchInterceptor";
 import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
@@ -434,13 +420,6 @@ export default function App() {
   // paints the cached theme before hydration; this hook keeps it in
   // sync with the server's view.
   const resolvedTheme = useResolvedTheme();
-  const [loginRequired, setLoginRequired] = useState<boolean | null>(null);
-  const [loginAuthenticated, setLoginAuthenticated] = useState(true);
-  const [tokenExpired, setTokenExpired] = useState(false);
-  /** Signing in with a one-time code; a null `code` asks for one. */
-  const [deviceSignIn, setDeviceSignIn] = useState<{ code: string | null } | null>(
-    scannedDeviceCode ? { code: scannedDeviceCode } : null,
-  );
   const [idleDecayWindowMs, setIdleDecayWindowMs] = useState(IDLE_DECAY_WINDOW_MS);
   const [unreadIndicatorEnabled, setUnreadIndicatorEnabled] = useState(true);
   const [sessionRowTagMode, setSessionRowTagMode] = useState<SessionRowTagMode>("branch");
@@ -473,86 +452,18 @@ export default function App() {
   useEffect(() => onSettingsChanged(() => void refreshAppSettings()), [refreshAppSettings]);
   useEffect(() => onServersSaved((others) => setServers((now) => ({ ...now, others }))), []);
 
-  useEffect(() => {
-    const onTokenExpired = () => setTokenExpired(true);
-    window.addEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
-    // Re-arm a 401 handled before this listener attached, so boot or resume cannot swallow it.
-    resetTokenExpired();
-    return () => window.removeEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
-  }, []);
-
-  // Clearing tokenExpired here matters: the render order below shows
-  // TokenEntryPage above LoginPage, so without the reset a token that's
-  // actually fine would keep getting shown the wrong screen.
-  useEffect(() => {
-    const onLoginRequired = () => {
-      setTokenExpired(false);
-      setLoginRequired(true);
-      setLoginAuthenticated(false);
-    };
-    window.addEventListener(LOGIN_REQUIRED_EVENT, onLoginRequired);
-    return () => window.removeEventListener(LOGIN_REQUIRED_EVENT, onLoginRequired);
-  }, []);
-
-  // Settings are read once the login gate says they can be: on a
-  // login-required server an early read is rejected, and nothing would fetch
-  // again afterwards, so the whole session would run on defaults.
-  useEffect(() => {
-    loginStatus().then(({ required, authenticated }) => {
-      setLoginRequired(required);
-      setLoginAuthenticated(authenticated);
-      if (!required || authenticated) {
-        void refreshAppSettings();
-      }
-    });
-  }, [refreshAppSettings]);
-
-  const signedOut = tokenExpired || (loginRequired && !loginAuthenticated);
-  usePhoneAppPageState(!!signedOut);
-  // A browser that is signed in has no use for a scanned code, also not after it signs out. `loginRequired` is true
-  // only when the Daemon said so, not after a failed request.
-  if (deviceSignIn && loginRequired && !signedOut) setDeviceSignIn(null);
-
-  // The Daemon refuses both before a sign-in.
-  const readSettingsAndTheme = () => {
-    void refreshAppSettings();
-    dispatchThemePickerChanged();
-  };
-
-  const handleTokenSuccess = () => {
-    clearErrors();
-    setTokenExpired(false);
-    // Re-check login status now that token auth works
-    loginStatus().then(({ required, authenticated }) => {
-      setLoginRequired(required);
-      setLoginAuthenticated(authenticated);
-      if (!required || authenticated) readSettingsAndTheme();
-    });
-  };
-
-  const handleLoginSuccess = () => {
-    // A request still under way at sign-out, or an expired login, can have left errors of whoever was here before.
-    clearErrors();
-    setLoginAuthenticated(true);
-    // Before the first read of the new login, so that its own rejection counts.
-    noteSignIn();
-    readSettingsAndTheme();
-  };
-
-  const handleDeviceSignIn = () => {
-    setDeviceSignIn(null);
-    // The new login needs no token.
-    setTokenExpired(false);
-    setLoginRequired(true);
-    handleLoginSuccess();
-  };
-
-  const handleLogout = async () => {
-    await logout();
-    clearAcpCache();
-    clearErrors();
-    setLoginAuthenticated(false);
-  };
+  const {
+    loginRequired,
+    loginAuthenticated,
+    tokenExpired,
+    signedOut,
+    deviceSignIn,
+    setDeviceSignIn,
+    handleTokenSuccess,
+    handleLoginSuccess,
+    handleDeviceSignIn,
+    handleLogout,
+  } = useAuthGate(refreshAppSettings);
 
   // Only hydrate once the user is past every auth gate, so the request runs as
   // the authenticated user (and never against the login/token screens).
@@ -1678,7 +1589,6 @@ function AppContent({
   const [wizardPrefill, setWizardPrefill] = useState<WizardPrefill | undefined>(undefined);
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
   const [deletingSessions, setDeletingSessions] = useState<SessionResponse[]>([]);
-  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
   const [switchViewTarget, setSwitchViewTarget] = useState<{
     sessionId: string;
     toStructured: boolean;
@@ -1789,6 +1699,37 @@ function AppContent({
   const deletingBranchName =
     deletingSessions.find((session) => session.branch)?.branch ?? deletingSession?.branch ?? null;
 
+  const {
+    stoppingSessionId,
+    stoppingSession,
+    requestStop: handleStopSession,
+    cancelStop,
+    confirmStop: handleConfirmStop,
+    start: handleStartSession,
+  } = useSessionActions({ sessions, setSessionStatus });
+  const {
+    moveToTrash,
+    emptyTrash: handleEmptyTrash,
+    restore: handleRestoreSession,
+    retry: handleRetryTrash,
+  } = useTrashActions({
+    sessions,
+    activeSessionId,
+    setSessionStatus,
+    clearDeletingStatus,
+    applySession,
+    applySessionMutation,
+    leaveActiveSession,
+    refreshSessions,
+    runtimeEpoch,
+    readOnly: caps.readOnly,
+  });
+  const { pinProject: handlePinProject, unpinProject: handleUnpinProject } = useProjectActions(
+    projects,
+    requireProjectProfile,
+    refreshProjects,
+  );
+
   const handleDeleteSession = useCallback(
     (sessionIds: string[]) => {
       setDeletingSessions(
@@ -1801,171 +1742,25 @@ function AppContent({
     [sessions],
   );
 
-  const confirmRemovingSessions = useCallback(
-    (candidates: readonly SessionResponse[]) => confirmFileEditRemoval(candidates.map((session) => session.id)),
-    [],
-  );
-
   const handleConfirmDelete = async (options: DeleteSessionOptions) => {
     if (deletingSessions.length === 0) return;
     setDeletingSessions([]);
-    if (!confirmRemovingSessions(deletingSessions)) return;
+    if (!confirmFileEditRemoval(deletingSessions.map((session) => session.id))) return;
     await deleteWorkspaceSessions(deletingSessions, options, activeSessionId, {
       setStatus: setSessionStatus,
       clearDeleting: clearDeletingStatus,
       // Clear local state only after the daemon confirms deletion.
-      purgeLocal: (id) => {
-        clearAcpCache(id);
-        clearSessionDraft(id);
-        clearStoredComments(id);
-        clearMobileOptionBaseline(id);
-      },
+      purgeLocal: purgeSessionLocalState,
       navigateHome: leaveActiveSession,
       notify: toastBus.handler,
     });
   };
 
-  // Keep shared-repository cleanup sequential.
-  const emptyingTrashRef = useRef(false);
-  const handleEmptyTrash = useCallback(
-    async (confirmed: Workspace[]) => {
-      if (confirmed.length === 0 || emptyingTrashRef.current) return;
-      if (!confirmRemovingSessions(confirmed.flatMap((workspace) => workspace.sessions))) return;
-      emptyingTrashRef.current = true;
-      let anyFailed = false;
-      let anyBusy = false;
-      let anyKept = false;
-      try {
-        for (const ws of confirmed) {
-          const result = await deleteWorkspaceSessions(
-            ws.sessions,
-            {
-              ...workspaceCleanupDefaults(ws.sessions),
-              force_delete: true,
-              expected_trash: true,
-            },
-            activeSessionId,
-            {
-              setStatus: setSessionStatus,
-              clearDeleting: clearDeletingStatus,
-              purgeLocal: (id) => {
-                clearAcpCache(id);
-                clearSessionDraft(id);
-                clearStoredComments(id);
-                clearMobileOptionBaseline(id);
-              },
-              navigateHome: leaveActiveSession,
-              notify: null,
-            },
-          );
-          const busy = (result.busy?.length ?? 0) > 0;
-          anyBusy ||= busy;
-          anyFailed ||= (!result.ok && !busy) || (result.failed?.length ?? 0) > 0;
-          anyKept ||= (result.kept?.length ?? 0) > 0;
-        }
-      } finally {
-        emptyingTrashRef.current = false;
-      }
-      toastBus.handler?.[anyFailed || anyBusy ? "error" : "info"](
-        anyFailed
-          ? anyBusy
-            ? "Some trashed sessions could not be deleted, and some are busy with another operation; retry the busy ones when it finishes"
-            : "Some trashed sessions could not be deleted"
-          : anyBusy
-            ? "Some trashed sessions are busy with another operation; retry when it finishes"
-            : anyKept
-              ? "Some selected sessions changed and were not deleted"
-              : "Emptied trash",
-      );
-    },
-    [activeSessionId, setSessionStatus, clearDeletingStatus, leaveActiveSession, confirmRemovingSessions],
-  );
-
-  // Move-to-trash path (#2489): the safe default. Unlike permanent delete it
-  // deliberately KEEPS the per-session acp cache, draft, and stored comments
-  // so a restore is faithful; only purge clears them. Trashes every session
-  // in the row together.
+  // Trashes every session in the row together.
   const handleConfirmTrash = async () => {
-    const ids = deletingSessions.map((s) => s.id);
-    if (ids.length === 0) return;
-    const wasActive = activeSessionId != null && ids.includes(activeSessionId);
-
     setDeletingSessions([]);
-    if (!confirmRemovingSessions(deletingSessions)) return;
-    for (const id of ids) setSessionStatus(id, "Stopped");
-    if (wasActive) {
-      leaveActiveSession();
-    }
-
-    // The returned snapshot re-buckets each row into Trash immediately
-    // instead of on the next poll. See trashSessions.
-    await trashSessions(ids, {
-      applySession,
-      onError: (id) => setSessionStatus(id, "Error"),
-      notify: toastBus.handler,
-    });
+    await moveToTrash(deletingSessions);
   };
-
-  // Restore only the trashed sessions supplied by the recovery surface.
-  const handleRestoreSession = useCallback(
-    (sessionIds: string[]) => restoreSessions(sessionIds, { applySessionMutation, notify: toastBus.handler }),
-    [applySessionMutation],
-  );
-
-  const handleRetryTrash = useCallback(
-    async (target: TrashRecoveryTarget) => {
-      if (
-        caps.readOnly ||
-        !trashRecoveryTargetIsCurrent(
-          sessions.find((session) => session.id === target.id),
-          target,
-          runtimeEpoch,
-        )
-      ) {
-        toastBus.handler?.error("The Trash session changed. Reopen its recovery actions.");
-        return;
-      }
-      const result = await retryTrashSession(target.id, target, target.epoch);
-      if (result.outcome !== "committed") {
-        toastBus.handler?.error(result.message ?? "Trash retry was not confirmed. Refresh before retrying.");
-        refreshSessions();
-        return;
-      }
-      applySessionMutation(result.mutation);
-      if (hasPendingTrash(result.mutation.session)) {
-        toastBus.handler?.error(
-          result.message ?? "Trash remains unfinished. Its files and cleanup ownership are preserved.",
-        );
-      } else if (result.message) {
-        toastBus.handler?.info(result.message);
-      }
-    },
-    [caps.readOnly, sessions, runtimeEpoch, applySessionMutation, refreshSessions],
-  );
-
-  const stoppingSession = stoppingSessionId ? (sessions.find((s) => s.id === stoppingSessionId) ?? null) : null;
-
-  const handleStopSession = useCallback((sessionId: string) => {
-    setStoppingSessionId(sessionId);
-  }, []);
-
-  const handleConfirmStop = useCallback(async () => {
-    if (!stoppingSession) return;
-    const sessionId = stoppingSession.id;
-
-    // Close the dialog and show "Stopped" immediately; the 2s status poller
-    // reconciles the true state and corrects this if the request fails.
-    setStoppingSessionId(null);
-    setSessionStatus(sessionId, "Stopped");
-
-    const result = await stopSession(sessionId);
-    if (!result) {
-      setSessionStatus(sessionId, "Error");
-      toastBus.handler?.error("Failed to stop session");
-      return;
-    }
-    toastBus.handler?.info("Session stopped");
-  }, [stoppingSession, setSessionStatus]);
 
   const switchViewSession = switchViewTarget
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)
@@ -2084,22 +1879,6 @@ function AppContent({
     [setSurfacePreference, supersedeSwitchView],
   );
 
-  const handleStartSession = useCallback(
-    async (sessionId: string) => {
-      // Optimistic Starting; the status poller reconciles to the real state.
-      setSessionStatus(sessionId, "Starting");
-      const result = await startSession(sessionId);
-      if (!result.ok) {
-        // A refused start (archived or trashed) left the session as it was.
-        setSessionStatus(sessionId, result.refused ? "Stopped" : "Error");
-        toastBus.handler?.error(result.message ?? "Failed to start session");
-        return;
-      }
-      toastBus.handler?.info(result.session.message ?? "Session started");
-    },
-    [setSessionStatus],
-  );
-
   const handleCreateSession = useCallback(
     (repoPath: string) => {
       const latest = latestSession(sessions.filter((s) => (s.main_repo_path || s.project_path) === repoPath));
@@ -2147,49 +1926,6 @@ function AppContent({
       };
     },
     [caps.readOnly, projects, requireProjectProfile],
-  );
-
-  const handlePinProject = useCallback(
-    async (repoPath: string) => {
-      const profile = requireProjectProfile();
-      if (!profile) return;
-      const key = normalizeProjectPathKey(repoPath);
-      const existing = projects.filter((p) => normalizeProjectPathKey(p.path) === key);
-      let failed: { error?: string } | undefined;
-      if (existing.length > 0) {
-        const results = await Promise.all(
-          existing.map((p) => updateProject(p.path, projectTarget(p.scope, profile), { pinned: true })),
-        );
-        failed = results.find((r) => !r.ok);
-      } else {
-        const res = await createProject({ path: repoPath, scope: "global", profile, pinned: true });
-        if (!res.ok) failed = res;
-      }
-      if (failed) {
-        toastBus.handler?.error(failed.error ?? "Failed to pin project");
-        return;
-      }
-      await refreshProjects();
-    },
-    [projects, refreshProjects, requireProjectProfile],
-  );
-
-  // Unpin every returned registration without deleting saved projects.
-  const handleUnpinProject = useCallback(
-    async (group: SidebarGroup) => {
-      const profile = requireProjectProfile();
-      if (!profile || !group.registeredProjects.every((project) => projects.includes(project))) return;
-      const pinned = group.registeredProjects.filter((p) => p.pinned);
-      const results = await Promise.all(
-        pinned.map((p) => updateProject(p.path, projectTarget(p.scope, profile), { pinned: false })),
-      );
-      const failed = results.find((r) => !r.ok);
-      if (failed) {
-        toastBus.handler?.error(failed.error ?? "Failed to unpin project");
-      }
-      await refreshProjects();
-    },
-    [projects, refreshProjects, requireProjectProfile],
   );
 
   const [projectForm, setProjectForm] = useState<{ editProject: ProjectInfo | null; profile: string } | null>(null);
@@ -2697,7 +2433,7 @@ function AppContent({
             return;
           }
           if (stoppingSessionId) {
-            setStoppingSessionId(null);
+            cancelStop();
             return;
           }
           if (showPalette) {
@@ -2761,6 +2497,7 @@ function AppContent({
         setDockCollapsed,
         deletingSessions,
         stoppingSessionId,
+        cancelStop,
         showSettings,
         closeFile,
         handleCloseSettings,
@@ -4133,7 +3870,7 @@ function AppContent({
                 <StopSessionDialog
                   sessionTitle={stoppingSession.title}
                   onConfirm={handleConfirmStop}
-                  onCancel={() => setStoppingSessionId(null)}
+                  onCancel={cancelStop}
                 />
               )}
 
