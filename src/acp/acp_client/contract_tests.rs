@@ -194,11 +194,17 @@ impl ContractEnvironment {
             },
             AcpClient::spawn(config, AcpSessionId(row.id)),
         );
-        let (client, vetted) = tokio::join!(launch, async {
-            let vetted = observe_initialize.await.is_ok();
-            let _ = release.send(());
-            vetted
-        });
+        tokio::pin!(launch);
+        let (client, vetted) = tokio::select! {
+            client = &mut launch => {
+                drop(release);
+                (client, false)
+            }
+            initialized = observe_initialize => {
+                let _ = release.send(());
+                (launch.await, initialized.is_ok())
+            }
+        };
         let client = client
             .unwrap_or_else(|error| panic!("{command} initialize/compatibility failed: {error}"));
         let shutdown = client.shutdown().await;
@@ -233,6 +239,25 @@ async fn agent_contract_pinned_connectors_initialize() {
         .unwrap_or_else(|error| panic!("{binary} pinned install failed: {error}"));
         environment.initialize(binary, &[]).await;
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+#[ignore = "requires host Node; run cargo test agent_contract_early_exit_is_reaped_without_initialize -- --ignored"]
+#[should_panic(expected = "did not complete a vetted initialize")]
+async fn agent_contract_early_exit_is_reaped_without_initialize() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let environment = ContractEnvironment::new(&[]);
+    let command = environment.cwd.join("opencode");
+    std::fs::write(&command, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        environment.initialize(command.to_str().unwrap(), &[]),
+    )
+    .await
+    .expect("early exit must reach the post-cleanup failure assertion");
 }
 
 fn latest_connector_command(binary: &str) -> PathBuf {

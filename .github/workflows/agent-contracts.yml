@@ -64,6 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           for test in agent_contract_pinned_connectors_initialize \
+                      agent_contract_early_exit_is_reaped_without_initialize \
                       agent_contract_pinned_node_hashes_match_upstream \
                       agent_contract_sandbox_opencode_version_is_attested; do
             cargo nextest run --locked --lib --run-ignored only --no-tests=fail --no-capture -E "test($test)"
