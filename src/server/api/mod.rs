@@ -996,7 +996,7 @@ mod tests {
             "POST",
             "/api/acp/prune/plan",
             "api::plan_acp_prune",
-            "Preview only counts events and reads file sizes.",
+            "Preview counts events and reads file sizes; the cleanup it tries is rolled back.",
         ),
         (
             "POST",

@@ -110,9 +110,18 @@ fn prune_cutoff(
 }
 
 impl EventStore {
-    /// Approximate: leaves out the ended approvals and background work a prune also deletes.
+    /// Approximate: counts the ended approvals and background work a prune also deletes only
+    /// when there is nothing else, so an empty plan means a prune deletes nothing.
     pub fn prune_plan(&self, before_ms: i64) -> Result<PrunePlan> {
         let sessions = self.stored_sessions()?;
+        let plan = self.plan_unpinned(&sessions, before_ms)?;
+        if plan.events > 0 {
+            return Ok(plan);
+        }
+        self.plan_ended(&sessions, before_ms)
+    }
+
+    fn plan_unpinned(&self, sessions: &[String], before_ms: i64) -> Result<PrunePlan> {
         let conn = self.reader();
         let pinned = serde_json::to_string(RETENTION_PINNED_EVENT_DISCRIMINANTS)?;
         // Another index would read `discriminant` from the row, past `event_json`.
@@ -124,7 +133,7 @@ impl EventStore {
         ))?;
         let mut plan = PrunePlan::default();
         for session_id in sessions {
-            let Some(cutoff) = prune_cutoff(&conn, &self.schema, &session_id, before_ms)? else {
+            let Some(cutoff) = prune_cutoff(&conn, &self.schema, session_id, before_ms)? else {
                 continue;
             };
             let events: i64 =
@@ -135,6 +144,31 @@ impl EventStore {
             }
         }
         Ok(plan)
+    }
+
+    /// Runs the cleanup of ended rows in transactions that are rolled back.
+    fn plan_ended(&self, sessions: &[String], before_ms: i64) -> Result<PrunePlan> {
+        let mut plan = PrunePlan::default();
+        for session_id in sessions {
+            let cutoff = prune_cutoff(&self.reader(), &self.schema, session_id, before_ms)?;
+            let Some(cutoff) = cutoff else {
+                continue;
+            };
+            let mut conn = self.conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let events = self.prune_ended(&tx, session_id, cutoff)?;
+            tx.rollback()?;
+            plan.events += events as u64;
+            plan.sessions += u64::from(events > 0);
+        }
+        Ok(plan)
+    }
+
+    fn prune_ended(&self, conn: &Connection, session_id: &str, cutoff: i64) -> Result<usize> {
+        Ok(
+            prune_completed_pairs(conn, &self.schema, session_id, cutoff)?
+                + prune_superseded_turn_starts(conn, &self.schema, session_id, cutoff)?,
+        )
     }
 
     pub fn stored_sessions(&self) -> Result<Vec<String>> {
@@ -158,21 +192,28 @@ impl EventStore {
         while after < cutoff {
             let through = cutoff.min(after + BATCH);
             *deleted += self.prune_batch(session_id, |tx| {
-                Ok(events::prune_through(
+                let pruned = events::prune_through(
                     tx,
                     &self.schema,
                     session_id,
                     after,
                     through,
                     RETENTION_PINNED_EVENT_DISCRIMINANTS,
-                )?)
+                )?;
+                if pruned > 0 {
+                    events::prune_attachments_through(
+                        tx,
+                        &self.schema,
+                        session_id,
+                        after,
+                        through,
+                    )?;
+                }
+                Ok(pruned)
             })?;
             after = through;
         }
-        *deleted += self.prune_batch(session_id, |tx| {
-            Ok(prune_completed_pairs(tx, &self.schema, session_id, cutoff)?
-                + prune_superseded_turn_starts(tx, &self.schema, session_id, cutoff)?)
-        })?;
+        *deleted += self.prune_batch(session_id, |tx| self.prune_ended(tx, session_id, cutoff))?;
         Ok(())
     }
 
@@ -339,6 +380,32 @@ mod tests {
         let outside_the_floor: Vec<u64> = kept.iter().copied().filter(|seq| *seq <= 10).collect();
         assert_eq!(outside_the_floor, [1, 2, 6, 7, 8, 9]);
         assert_eq!(kept.len(), 1_006);
+    }
+
+    #[test]
+    fn a_plan_is_empty_only_when_a_prune_deletes_nothing() {
+        let turn = |ordinal| Event::TurnStarted {
+            generation: 1,
+            ordinal,
+        };
+        let mut log = vec![
+            approval("done"),
+            approval_resolved("done"),
+            turn(1),
+            turn(2),
+        ];
+        log.extend(vec![agent_chunk("x"); 999]);
+        log.push(Event::ThinkingStarted);
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store.test_record_all("s-1", &log);
+        stamp(&store, "s-1", 1..=1_004, OLD);
+        let expected = PrunePlan {
+            events: 3,
+            sessions: 1,
+        };
+        assert_eq!(store.prune_plan(BEFORE).unwrap(), expected);
+        assert_eq!(prune(&store, "s-1"), 3);
+        assert_eq!(store.prune_plan(BEFORE).unwrap(), PrunePlan::default());
     }
 
     #[test]

@@ -358,6 +358,9 @@ pub fn prune_retention(
                 cap = max_events,
                 "pruned oldest events past retention cap"
             );
+            if let Err(e) = prune_attachments_through(conn, schema, topic, 0, cutoff) {
+                warn!(target: "events", "prune attachments {topic}: {e}");
+            }
             pruned
         }
         Err(e) => {
@@ -367,8 +370,7 @@ pub fn prune_retention(
     }
 }
 
-/// Deletes the unpinned events above `after` and at or below `cutoff`, and the attachments
-/// of deleted events. Returns how many events were deleted.
+/// Deletes the unpinned events above `after` and at or below `cutoff`. Returns how many.
 pub(crate) fn prune_through(
     conn: &Connection,
     schema: &Schema,
@@ -378,9 +380,7 @@ pub(crate) fn prune_through(
     pinned_prefixes: &[&str],
 ) -> rusqlite::Result<usize> {
     let events = schema.events_table();
-    let attachments = schema.attachments_table();
     let (clauses, patterns) = not_like_clauses(pinned_prefixes);
-    // Deleting blobs whose events survive would leave replay pointing at missing data.
     let prune_sql =
         format!("DELETE FROM {events} WHERE session_id = ? AND seq > ? AND seq <= ? {clauses}");
     let mut prune_params: Vec<Value> = vec![
@@ -389,11 +389,19 @@ pub(crate) fn prune_through(
         Value::Integer(cutoff),
     ];
     prune_params.extend(patterns.into_iter().map(Value::Text));
-    let pruned = conn.execute(&prune_sql, params_from_iter(prune_params))?;
-    if pruned == 0 {
-        return Ok(0);
-    }
-    // Tie the delete to event existence so a pinned event keeps its blobs.
+    conn.execute(&prune_sql, params_from_iter(prune_params))
+}
+
+/// Deletes the attachments above `after` and at or below `cutoff` whose event is gone.
+pub(crate) fn prune_attachments_through(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    after: i64,
+    cutoff: i64,
+) -> rusqlite::Result<usize> {
+    let events = schema.events_table();
+    let attachments = schema.attachments_table();
     conn.execute(
         &format!(
             "DELETE FROM {attachments}
@@ -404,8 +412,7 @@ pub(crate) fn prune_through(
                    WHERE event.session_id = ?1 AND event.seq = {attachments}.seq)"
         ),
         params![topic, after, cutoff],
-    )?;
-    Ok(pruned)
+    )
 }
 
 /// Whether no unpinned row at or below `seq` survives. Retention deletes every
@@ -1110,6 +1117,19 @@ mod tests {
             load_attachment(&conn, &schema, "t", "pruned-att").is_none(),
             "blob owned by a pruned event must be dropped"
         );
+    }
+
+    #[test]
+    fn retention_counts_deleted_events_when_the_attachment_cleanup_fails() {
+        let schema = Schema::new("demo").unwrap();
+        let conn = mem(&schema);
+        for seq in 1..=3u64 {
+            insert_event(&conn, &schema, "t", seq, "{\"Chunk\":{}}", seq as i64).unwrap();
+        }
+        conn.execute_batch(&format!("DROP TABLE {}", schema.attachments_table()))
+            .unwrap();
+        assert_eq!(prune_retention(&conn, &schema, "t", 2, &[]), 1);
+        assert_eq!(lowest_seq(&conn, &schema, "t"), Some(2));
     }
 
     #[test]
