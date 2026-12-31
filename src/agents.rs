@@ -1260,14 +1260,31 @@ impl AgentDef<'_> {
         if argv.switches.contains(&option) {
             return false;
         }
+        let has_operand = next.is_some_and(|value| !value.starts_with('-') && !value.is_empty());
+        if let Some(turns) = self.startup_turns {
+            if turns.value_options.contains(&option) {
+                return true;
+            }
+            if turns.optional_value_options.contains(&option) {
+                return has_operand;
+            }
+        }
+        let resume_operand = self
+            .session_support
+            .is_some_and(|support| match support.resume {
+                ResumeStrategy::Flag(flag) => option == flag,
+                ResumeStrategy::FlagPair {
+                    existing,
+                    new_session,
+                } => option == existing || option == new_session,
+                ResumeStrategy::Subcommand(_) => false,
+            });
+        if resume_operand {
+            return has_operand;
+        }
         argv.hook_disabling_unless
             .iter()
             .any(|(name, _)| *name == option)
-            || self.startup_turns.is_some_and(|turns| {
-                turns.value_options.contains(&option)
-                    || (turns.optional_value_options.contains(&option)
-                        && next.is_some_and(|value| !value.starts_with('-') && !value.is_empty()))
-            })
             || [self.model_flag, self.session_name_flag].contains(&Some(option))
             || (self.oneshot_flag_takes_prompt && self.oneshot_flag == Some(option))
             || self.instruction_value_option() == Some(option)

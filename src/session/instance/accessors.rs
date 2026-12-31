@@ -2058,6 +2058,8 @@ mod tests {
         claude.model_flag = Some("-m");
         claude.oneshot_flag = Some("run");
         claude.oneshot_flag_takes_prompt = true;
+        claude.session_support.as_mut().unwrap().resume =
+            crate::agents::ResumeStrategy::Flag("--pick");
         claude.startup_turns = Some(crate::agents::StartupTurns {
             value_options: &[],
             optional_value_options: &["--mode"],
@@ -2066,11 +2068,25 @@ mod tests {
         claude.managed_argv = Some(crate::agents::ManagedArgv {
             value_options: &["--system-prompt", "--model"],
             switches: &["-m"],
+            hook_disabling_unless: &[("--setting-sources", "user"), ("--mode", "project")],
             ..claude
                 .managed_argv
                 .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV)
         });
         for (args, allowed) in [
+            ("--pick run --bare", false),
+            ("--mode --bare --mode project", false),
+            ("--pick --bare", false),
+            ("--pick '' --bare", false),
+            ("--pick", true),
+            ("--continue run --bare", true),
+            ("--mode project", true),
+            ("--mode=project", true),
+            ("--mode= --bare --mode project", false),
+            ("--mode '' --bare --mode project", false),
+            ("--mode", false),
+            ("--mode=", false),
+            ("--mode ''", false),
             ("--system-prompt --bare", true),
             ("--context --bare", true),
             ("--context --setting-sources project", true),
@@ -2093,5 +2109,19 @@ mod tests {
                 "{args}"
             );
         }
+        claude.managed_argv = Some(crate::agents::ManagedArgv {
+            value_options: &["--system-prompt", "--model", "--mode"],
+            ..claude.managed_argv.unwrap()
+        });
+        let words = shell_words::split("claude --mode --bare --mode project").unwrap();
+        assert!(super::hook_publisher_allowed(&claude, &words));
+
+        claude.managed_argv = Some(crate::agents::ManagedArgv {
+            value_options: &["--system-prompt", "--model"],
+            switches: &["-m", "--mode"],
+            ..claude.managed_argv.unwrap()
+        });
+        let words = shell_words::split("claude --mode run --bare --mode project").unwrap();
+        assert!(super::hook_publisher_allowed(&claude, &words));
     }
 }

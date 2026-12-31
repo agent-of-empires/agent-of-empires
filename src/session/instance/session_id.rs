@@ -1762,7 +1762,9 @@ mod tests {
                  [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
                  [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
                  host = \"pane_scoped\"\nsandbox = \"unsupported\"\n\
-                 [agent_integrations.launch.startup_turns]\noptional_value_options = [\"--mode\"]\n",
+                 [agent_integrations.launch.startup_turns]\noptional_value_options = [\"--mode\"]\n\
+                 [agent_integrations.launch.managed_argv]\nvalue_options = [\"--system-prompt\"]\n\
+                 hook_disabling_unless = [{ option = \"--mode\", contains = \"project\" }]\n",
             )
             .unwrap(),
             enabled: true,
@@ -1780,6 +1782,10 @@ mod tests {
         )
         .unwrap();
         for (args, selector) in [
+            ("--mode --pick id", Some("--pick")),
+            ("--pick", Some("--pick")),
+            ("--mode= --pick id", Some("--pick")),
+            ("--mode '' --pick id", Some("--pick")),
             ("--system-prompt --pick", None),
             ("--system-prompt x --pick y", Some("--pick")),
             ("--context --pick", None),
@@ -1788,7 +1794,6 @@ mod tests {
             ("run --name --pick external", Some("--pick")),
             ("--mode run --pick external", Some("--pick")),
             ("--mode=run --pick external", Some("--pick")),
-            ("--mode --pick external", Some("--pick")),
             ("--mode '' run --pick external", None),
         ] {
             let words = shell_words::split(&format!("zeta {args}")).unwrap();
@@ -1802,6 +1807,20 @@ mod tests {
 
                 let mut agent = agent.clone();
                 agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    // Prefer the later selector so the result shows whether it was scanned.
+                    selector_flags: &["--bare", "--pick"],
+                    ..agent.managed_argv.unwrap()
+                });
+                for args in ["--pick run --bare", "--pick --bare", "--pick '' --bare"] {
+                    let words = shell_words::split(&format!("zeta {args}")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        Some("--bare"),
+                        "{args}"
+                    );
+                }
+
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
                     switches: &["--mode"],
                     ..agent
                         .managed_argv
@@ -1809,6 +1828,28 @@ mod tests {
                 });
                 let words = shell_words::split("zeta --mode run --pick external").unwrap();
                 assert_eq!(super::session_selector(&agent, &words), None);
+
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    value_options: &["--system-prompt", "--mode"],
+                    switches: &[],
+                    ..agent.managed_argv.unwrap()
+                });
+                let words = shell_words::split("zeta --mode --pick id").unwrap();
+                assert_eq!(super::session_selector(&agent, &words), None);
+
+                agent.session_support.as_mut().unwrap().resume =
+                    crate::agents::ResumeStrategy::FlagPair {
+                        existing: "--pick",
+                        new_session: "--new",
+                    };
+                for flag in ["--pick", "--new"] {
+                    let words = shell_words::split(&format!("zeta {flag} run --bare")).unwrap();
+                    assert_eq!(
+                        super::session_selector(&agent, &words).as_deref(),
+                        Some("--bare"),
+                        "{flag} must consume the conversation name"
+                    );
+                }
 
                 agent.oneshot_flag = Some("--draft");
                 for (template, args, selector) in [
