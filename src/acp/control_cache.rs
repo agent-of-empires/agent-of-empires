@@ -1390,7 +1390,7 @@ mod tests {
             ),
         ] {
             let mut row = Instance::new("recover", home.path().to_str().unwrap());
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.source_profile = "default".into();
             row.resume_intent = intent;
             let fresh = matches!(&row.resume_intent, ResumeIntent::Default).then(|| {
@@ -1461,7 +1461,7 @@ mod tests {
         let storage = Storage::new_unwatched("default").unwrap();
         let cache = ControlStateCache::new();
         let mut row = Instance::new("recover", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.resume_intent = ResumeIntent::Use("saved".into());
         let attempt = row.arm_acp_establishment(&storage, None).unwrap();
@@ -1501,7 +1501,7 @@ mod tests {
 
         for (birth, can_retry) in [(birth, false), (previous_boot, true)] {
             let mut row = Instance::new("recover", home.path().to_str().unwrap());
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.source_profile = "default".into();
             row.resume_intent = ResumeIntent::Use("saved".into());
             let attempt = row.arm_acp_establishment(&storage, None).unwrap();

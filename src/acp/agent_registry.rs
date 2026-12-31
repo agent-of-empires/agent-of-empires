@@ -1408,15 +1408,41 @@ mod tests {
         }
 
         // Copilot has a Terminal definition but no adapter of its own, so it launches Pi's.
-        let copilot_as_pi = HashMap::from([("copilot".to_string(), "pi".to_string())]);
-        for (view, always) in [
-            (crate::session::View::Structured, true),
-            (crate::session::View::Terminal, false),
+        let copilot_as_pi = HashMap::from([
+            ("copilot".to_string(), "pi".to_string()),
+            ("claude".to_string(), "pi".to_string()),
+        ]);
+        let own_copilot_acp = HashMap::from([("copilot".to_string(), "copilot-acp".to_string())]);
+        for (agent, view, acp_cmd, always) in [
+            (
+                "copilot",
+                crate::session::View::Structured,
+                &HashMap::new(),
+                true,
+            ),
+            (
+                "copilot",
+                crate::session::View::Terminal,
+                &HashMap::new(),
+                false,
+            ),
+            (
+                "copilot",
+                crate::session::View::Structured,
+                &own_copilot_acp,
+                false,
+            ),
+            (
+                "claude",
+                crate::session::View::Structured,
+                &HashMap::new(),
+                false,
+            ),
         ] {
             assert_eq!(
-                runs_always_yolo("copilot", view, &HashMap::new(), &copilot_as_pi),
+                runs_always_yolo(agent, view, acp_cmd, &copilot_as_pi),
                 always,
-                "{view:?}"
+                "{agent} / {view:?}"
             );
         }
 

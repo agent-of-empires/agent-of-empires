@@ -2148,7 +2148,7 @@ mod tests {
         let mut row = crate::session::Instance::new("recovery privacy", "/tmp/recovery-privacy");
         row.id = "recovery-privacy".into();
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut row);
         let binding = serde_json::json!({
             "agent": "claude", "stores": ["SENSITIVE_REVISION_STORE"],
@@ -3934,7 +3934,7 @@ mod tests {
                 let mut row = crate::session::Instance::new("turn replay", "/tmp");
                 row.id = id.to_owned();
                 row.source_profile = "default".into();
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 crate::server::test_support::seed_applied_acp_selection_for_test(&mut row);
                 state.instances.write().await.push(row.clone());
                 crate::server::test_support::seed_native_rows_for_test(&state).await;

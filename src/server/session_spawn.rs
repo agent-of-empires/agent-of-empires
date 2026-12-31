@@ -484,7 +484,7 @@ pub(crate) async fn spawn_structured_session(
                 sandbox.custom_instruction = custom_instruction;
             }
         }
-        instance.view = view;
+        instance.runtime = view;
         // Imports resume the existing structured conversation.
         if let Some(import_id) = import_acp_session_id.filter(|id| !id.is_empty()) {
             if matches!(instance.tool.as_str(), "claude" | "claude-code") {
@@ -504,7 +504,7 @@ pub(crate) async fn spawn_structured_session(
                 );
                 instance.set_agent_conversation(Some(import_id.clone()), Some(binding), None);
             }
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.acp_session_id = Some(import_id);
             instance.import_pending = Some(true);
         }
@@ -627,7 +627,7 @@ pub(crate) async fn spawn_structured_session(
                         validation_error = Some(anyhow::Error::new(error));
                     } else {
                         build_warnings.push(format!("{error}; using terminal view"));
-                        instance.view = crate::session::View::Terminal;
+                        instance.runtime = crate::session::View::Terminal;
                     }
                 }
             }
@@ -653,7 +653,7 @@ pub(crate) async fn spawn_structured_session(
                 };
                 let capable = acp_capable_key(resolved) || acp_capable_key(&instance.tool);
                 if capable {
-                    instance.view = crate::session::View::Structured;
+                    instance.runtime = crate::session::View::Structured;
             } else if instance.acp_establishment.as_ref()
                 .and_then(crate::acp::establishment::AcpEstablishment::attempt)
                 .is_some_and(|attempt| attempt.target != crate::acp::establishment::EstablishmentTarget::New)
@@ -662,7 +662,7 @@ pub(crate) async fn spawn_structured_session(
                     "the selected agent cannot establish the requested structured conversation"
                 ));
             } else {
-                instance.view = crate::session::View::Terminal;
+                instance.runtime = crate::session::View::Terminal;
                 }
             }
 
@@ -675,7 +675,7 @@ pub(crate) async fn spawn_structured_session(
             };
             let always_yolo = crate::acp::runs_always_yolo(
                 runs,
-                instance.view,
+                instance.runtime,
                 &resolved_config.session.agent_acp_cmd,
                 &resolved_config.session.agent_detect_as,
             );
@@ -791,7 +791,7 @@ pub(crate) async fn spawn_structured_session(
                         row.discard_acp_creation(native.storage(), &expected)?;
                     }
                 }
-                row.view = instance.view;
+                row.runtime = instance.runtime;
                 row.yolo_mode = instance.yolo_mode;
                 row.yolo_chosen = instance.yolo_chosen;
                 row.agent_model = instance.agent_model.clone();
@@ -1620,7 +1620,7 @@ mod tests {
         let storage = Storage::open_unwatched(profile).unwrap();
         let mut row = Instance::new("waiting on sandbox login", home.path().to_str().unwrap());
         row.source_profile = profile.into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         let mut rows = Vec::new();
         insert_created_instance(&mut rows, &mut row, &storage).unwrap();
         let prepared = row
@@ -1714,7 +1714,7 @@ mod tests {
         let storage = Storage::open_unwatched(profile).unwrap();
         let mut row = Instance::new("sandbox creation", project.to_str().unwrap());
         row.source_profile = profile.into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Starting;
         session_support::sandbox_needing_login(home.path(), &mut row);
         insert_created_instance(&mut Vec::new(), &mut row, &storage).unwrap();

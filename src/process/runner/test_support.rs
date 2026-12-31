@@ -100,7 +100,7 @@ impl OwnedNativeFixture {
         };
         let mut row = Instance::new("owned raw native", project.path().to_str().unwrap());
         row.source_profile = storage.profile().into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.lifecycle_generation = 5;
         row.agent_name = Some("claude".into());
