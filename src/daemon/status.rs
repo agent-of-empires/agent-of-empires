@@ -222,14 +222,6 @@ impl DaemonStatus {
     pub fn is_absent_or_self(self, self_pid: u32) -> bool {
         matches!(self, Self::Absent) || matches!(self, Self::Verified(pid) if pid == self_pid)
     }
-
-    /// PID of another verified daemon process, excluding `self_pid`.
-    pub fn other_verified_pid(self, self_pid: u32) -> Option<u32> {
-        match self {
-            Self::Verified(pid) if pid != self_pid => Some(pid),
-            _ => None,
-        }
-    }
 }
 
 pub fn daemon_status() -> DaemonStatus {
