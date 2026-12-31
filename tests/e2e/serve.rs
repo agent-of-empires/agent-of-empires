@@ -3811,6 +3811,39 @@ fn cli_serve_passphrase_completion_boundary() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[parallel]
+async fn cli_serve_passphrase_rejects_non_utf8_profile_before_reading_stdin() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Stdio;
+
+    let h = TuiTestHarness::new("serve_passphrase_invalid_profile");
+    let mut child = tokio::process::Command::from(h.cli_command(&["serve", "--passphrase-stdin"]))
+        .env("AGENT_OF_EMPIRES_PROFILE", OsStr::from_bytes(b"\xff"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn aoe serve");
+    // wait_with_output closes its stdin handle unless the writer is taken first.
+    let stdin = child.stdin.take().expect("piped stdin");
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("aoe must reject the profile while stdin is still open")
+        .expect("collect aoe serve output");
+    drop(stdin);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("AGENT_OF_EMPIRES_PROFILE must be valid UTF-8"),
+        "{stderr}"
+    );
+    assert!(!app_dir_in(h.home_path()).join("serve.pid").exists());
+}
+
 /// TCP requires login; native clients use kernel-authenticated Unix sockets.
 #[test]
 #[parallel]
