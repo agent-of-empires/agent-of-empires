@@ -2817,6 +2817,10 @@ function AppContent({
     },
     [applySession, handleRestoreSession],
   );
+  const unarchiveAction = (session: SessionResponse) =>
+    session.archived_at && session.status !== "Deleting" && !caps.readOnly
+      ? () => handleSessionStateAction(session.id, "unarchive")
+      : undefined;
 
   // A phone keeps the Session's other views in the header's ⋯, as Claude's app does: the agent fills the screen,
   // and the views it is reviewed with are a tap away. TopBar builds the items, since a pick switches views.
@@ -3183,11 +3187,7 @@ function AppContent({
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
                           archivedAt={session.archived_at ?? null}
-                          onUnarchive={
-                            session.archived_at && session.status !== "Deleting" && !caps.readOnly
-                              ? () => handleSessionStateAction(session.id, "unarchive")
-                              : undefined
-                          }
+                          onUnarchive={unarchiveAction(session)}
                           snoozedUntil={session.snoozed_until ?? null}
                           queuedCount={session.queued_count}
                           trashedAt={session.trashed_at ?? null}
@@ -3520,6 +3520,7 @@ function AppContent({
       return (
         <MobileMainPane
           onStartSession={(id) => void handleStartSession(id)}
+          unarchiveAction={unarchiveAction}
           onDeleteSession={caps.readOnly ? undefined : handleDeleteSession}
           onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
           onSessionMutation={applySessionMutation}

@@ -528,7 +528,12 @@ function ArchivedWorkerStoppedBanner({
       title="Session archived"
       action={
         onUnarchive && (
-          <button type="button" onClick={() => void handleUnarchive()} disabled={unarchiving} className={WARNING_BUTTON}>
+          <button
+            type="button"
+            onClick={() => void handleUnarchive()}
+            disabled={unarchiving}
+            className={WARNING_BUTTON}
+          >
             {unarchiving ? "Unarchiving…" : "Unarchive"}
           </button>
         )

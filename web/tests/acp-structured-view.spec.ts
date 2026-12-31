@@ -260,37 +260,40 @@ test.describe("trashed structured session is read-only", () => {
   });
 
   // #4116: an archived session cannot start either, so it gets no composer that would drop a prompt.
-  test("unarchives from the banner and restores the composer", async ({ page }) => {
-    const mock = await mockAcpSession(page, {
-      title: "story-archived",
-      archivedAt: new Date().toISOString(),
-      initialEvents: [agentMessageChunk("earlier reply"), stopped("user_stopped")],
+  for (const width of [360, 1200]) {
+    test(`unarchives from the banner at ${width}px and restores the composer`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 740 });
+      const mock = await mockAcpSession(page, {
+        title: "story-archived",
+        archivedAt: new Date().toISOString(),
+        initialEvents: [agentMessageChunk("earlier reply"), stopped("user_stopped")],
+      });
+      const [list] = await Promise.all([
+        page.waitForResponse((r) => new URL(r.url()).pathname === "/api/sessions" && r.ok()),
+        openStructuredSession(page, mock),
+      ]);
+      const { sessions } = await list.json();
+
+      const archivePath = `/api/sessions/${mock.sessionId}/archive`;
+      await page.route(`**${archivePath}`, (route) => {
+        mock.setSessionFields({ archived_at: null });
+        return route.fulfill({ json: { ...sessions[0], archived_at: null } });
+      });
+
+      const banner = page.getByTestId(`acp-archived-banner-${mock.sessionId}`);
+      await expect(banner).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByText("earlier reply")).toBeVisible();
+      await expect(page.getByTestId("composer-footer")).toHaveCount(0);
+
+      const [request] = await Promise.all([
+        page.waitForRequest((r) => r.method() === "PATCH" && new URL(r.url()).pathname === archivePath),
+        banner.getByRole("button", { name: "Unarchive", exact: true }).click(),
+      ]);
+      expect(request.postDataJSON()).toMatchObject({ archived: false });
+      await expect(banner).toHaveCount(0);
+      await expect(page.getByTestId("composer-footer")).toBeVisible();
     });
-    const [list] = await Promise.all([
-      page.waitForResponse((r) => new URL(r.url()).pathname === "/api/sessions" && r.ok()),
-      openStructuredSession(page, mock),
-    ]);
-    const { sessions } = await list.json();
-
-    const archivePath = `/api/sessions/${mock.sessionId}/archive`;
-    await page.route(`**${archivePath}`, (route) => {
-      mock.setSessionFields({ archived_at: null });
-      return route.fulfill({ json: { ...sessions[0], archived_at: null } });
-    });
-
-    const banner = page.getByTestId(`acp-archived-banner-${mock.sessionId}`);
-    await expect(banner).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByText("earlier reply")).toBeVisible();
-    await expect(page.getByTestId("composer-footer")).toHaveCount(0);
-
-    const [request] = await Promise.all([
-      page.waitForRequest((r) => r.method() === "PATCH" && new URL(r.url()).pathname === archivePath),
-      banner.getByRole("button", { name: "Unarchive", exact: true }).click(),
-    ]);
-    expect(request.postDataJSON()).toMatchObject({ archived: false });
-    await expect(banner).toHaveCount(0);
-    await expect(page.getByTestId("composer-footer")).toBeVisible();
-  });
+  }
 });
 
 // ────────────────────────── seen telemetry ────────────────────────

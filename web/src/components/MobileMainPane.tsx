@@ -41,6 +41,7 @@ const StructuredView = lazyView(() => import("./acp/StructuredView").then((m) =>
 interface Props {
   /** Start a Session, for a queued row's "Start and send". */
   onStartSession?: (sessionId: string) => void;
+  unarchiveAction?: (session: SessionResponse) => (() => Promise<void>) | undefined;
   /** Opens the delete confirmation, for a Session whose create's outcome is unknown. */
   onDeleteSession?: (sessionIds: string[]) => void;
   onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
@@ -114,6 +115,7 @@ function layerClass(active: boolean): string {
  *  surface owns keyboard input. */
 export function MobileMainPane({
   onStartSession,
+  unarchiveAction,
   onDeleteSession,
   onRestoreTrashed,
   onSessionMutation,
@@ -226,6 +228,7 @@ export function MobileMainPane({
                   agentProfile={session.agent_profile}
                   onStartSession={onStartSession && (() => onStartSession(session.id))}
                   archivedAt={session.archived_at ?? null}
+                  onUnarchive={unarchiveAction?.(session)}
                   snoozedUntil={session.snoozed_until ?? null}
                   queuedCount={session.queued_count}
                   trashedAt={session.trashed_at ?? null}
