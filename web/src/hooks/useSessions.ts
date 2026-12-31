@@ -62,6 +62,7 @@ export interface SharedRead {
   sort?: SidebarView["sort"];
 }
 
+/** Admitted live-list reads, including those that do not change the rendered snapshot. */
 export type SessionReadSubscribe = (listener: (sessions: readonly SessionResponse[]) => void) => () => void;
 
 interface SessionState {
@@ -511,7 +512,6 @@ export function useSessions() {
           if (liveIdsRef.current.has(id)) continue;
           if (!covered.has(id) || !(outranks(held, cursor) || waiting)) pushed.delete(id);
         }
-        notifySessionRead(data.sessions, cursor);
         setTrashEpoch(cursor.epoch);
         setTrashError(false);
       } catch {
@@ -524,7 +524,7 @@ export function useSessions() {
       trashInFlightRef.current = null;
     });
     return run;
-  }, [noteSeen, notifySessionRead]);
+  }, [noteSeen]);
 
   const loadTrash = useCallback(() => {
     trashWantedRef.current = true;

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { useState, type ComponentProps } from "react";
+import { useMemo, useState, type ComponentProps } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession, makeWorkspace, stubFetch } from "../../__tests__/fixtures";
@@ -9,7 +9,13 @@ import { useSessions } from "../../../hooks/useSessions";
 import type { SessionMutation } from "../../../lib/api";
 import { SessionActionProvider } from "../../sidebar/SessionActionProvider";
 
-function PluginSessionMenu(props: ComponentProps<typeof MenuContent>) {
+const noSessionReads = () => () => {};
+type MenuProps = ComponentProps<typeof MenuContent>;
+
+function PluginSessionMenu({
+  onSessionRead = noSessionReads,
+  ...props
+}: Omit<MenuProps, "onSessionRead"> & Partial<Pick<MenuProps, "onSessionRead">>) {
   return (
     <SessionActionProvider
       sessions={props.workspaces.flatMap((ws) => ws.sessions)}
@@ -18,7 +24,7 @@ function PluginSessionMenu(props: ComponentProps<typeof MenuContent>) {
       onSessionMutation={props.handlers.onSessionMutation}
       readOnly={props.readOnly}
     >
-      <MenuContent {...props} />
+      <MenuContent onSessionRead={onSessionRead} {...props} />
     </SessionActionProvider>
   );
 }
@@ -33,6 +39,7 @@ const observation = {
 
 function CanonicalMenu({ request, defer = false }: { request: SessionMenuRequest; defer?: boolean }) {
   const sessions = useSessions();
+  const workspaces = useMemo(() => [makeWorkspace("w1", sessions.sessions)], [sessions.sessions]);
   const [receipt, setReceipt] = useState<SessionMutation | null>(null);
   const cursor = sessions.observedById.s1;
   return (
@@ -51,7 +58,8 @@ function CanonicalMenu({ request, defer = false }: { request: SessionMenuRequest
       {sessions.loaded && (
         <PluginSessionMenu
           request={request}
-          workspaces={[makeWorkspace("w1", sessions.sessions)]}
+          workspaces={workspaces}
+          onSessionRead={sessions.onSessionRead}
           readOnly={false}
           handlers={{
             ...handlers,
@@ -135,6 +143,61 @@ describe("PluginSessionMenu", () => {
     fireEvent.click(screen.getByRole("button", { name: "Move to Done" }));
     expect(screen.queryByTestId("sidebar-context-menu")).toBeNull();
     expect(onClose).toHaveBeenCalledExactlyOnceWith("move:done");
+  });
+
+  it("releases an in-place pin override on an equal-cursor read before a later external pin", async () => {
+    const session = makeSession({ id: "s1", title: "Ethiopians", pinned_at: null });
+    const listResponse = (pinned: boolean, revision: number) =>
+      new Response(
+        JSON.stringify({
+          sessions: [{ ...session, pinned_at: pinned ? "2026-12-31T12:00:00Z" : null }],
+          workspace_ordering: [],
+        }),
+        {
+          headers: { "aoe-runtime-epoch": "native-test", "aoe-runtime-revision": String(revision) },
+        },
+      );
+    fetchSpy.mockResolvedValueOnce(listResponse(false, 1));
+    const request: SessionMenuRequest = {
+      key: 1,
+      sessionId: "s1",
+      x: 40,
+      y: 50,
+      items: [],
+      source: "Board",
+      onClose: vi.fn(),
+    };
+    await act(async () => {
+      render(<CanonicalMenu request={request} />);
+    });
+    arm();
+    const pin = screen.getByTestId("sidebar-context-menu-pin");
+    expect(pin.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => {
+      fireEvent.click(pin);
+    });
+    expect(pin.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => {
+      fireEvent.click(pin);
+    });
+    expect(pin.getAttribute("aria-pressed")).toBe("false");
+
+    // The identical read retains the sessions/workspaces references, so only the read subscription
+    // can acknowledge the final unpin before the next list changes its canonical value.
+    fetchSpy.mockResolvedValueOnce(listResponse(false, 1));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByTestId("canonical-cursor").textContent).toBe("native-test:1");
+    expect(pin.getAttribute("aria-pressed")).toBe("false");
+
+    fetchSpy.mockResolvedValueOnce(listResponse(true, 2));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByTestId("canonical-cursor").textContent).toBe("native-test:2");
+    expect(screen.getByTestId("sidebar-context-menu-pin").getAttribute("aria-pressed")).toBe("true");
+    expect(request.onClose).not.toHaveBeenCalled();
   });
 
   it("completes rename only after the real session consumer installs its canonical receipt", async () => {

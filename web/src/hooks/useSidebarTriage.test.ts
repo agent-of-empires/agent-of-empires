@@ -7,7 +7,14 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SessionResponse, Workspace } from "../lib/types";
 import type * as ApiModule from "../lib/api";
 import { useSidebarTriage } from "./useSidebarTriage";
-import { fetchSessions, setSessionArchive, setSessionHidden, setSessionPin, setSessionUnread } from "../lib/api";
+import {
+  fetchSessions,
+  fetchTrashedSessions,
+  setSessionArchive,
+  setSessionHidden,
+  setSessionPin,
+  setSessionUnread,
+} from "../lib/api";
 import { effectivePinnedOf } from "../lib/sidebarOptimistic";
 import { useSessions } from "./useSessions";
 import { reportFeatureUse } from "../lib/featureUse";
@@ -15,6 +22,7 @@ import { reportFeatureUse } from "../lib/featureUse";
 vi.mock("../lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof ApiModule>()),
   fetchSessions: vi.fn(),
+  fetchTrashedSessions: vi.fn(),
   setSessionArchive: vi.fn(),
   setSessionHidden: vi.fn(),
   setSessionPin: vi.fn(),
@@ -48,6 +56,64 @@ beforeEach(() => {
 });
 
 describe("useSidebarTriage pending actions", () => {
+  it("does not acknowledge an unpin from a trash row rejected as still live", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      cleanup();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    });
+    const stamp = "2026-12-31T12:00:00Z";
+    const row = { id: "a", pinned_at: stamp, trashed_at: null } as SessionResponse;
+    const read = { sessions: [row], workspace_ordering: [], cursor: { epoch: "e", revision: 1n } };
+    vi.mocked(fetchSessions).mockResolvedValue(read);
+    vi.mocked(fetchTrashedSessions).mockResolvedValue({
+      ...read,
+      sessions: [{ ...row, pinned_at: null, trashed_at: stamp }],
+      cursor: { epoch: "e", revision: 2n },
+    });
+    vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    const { result } = renderHook(() => {
+      const polled = useSessions();
+      const workspaces = useMemo(() => [{ ...archivedSlice, sessions: polled.sessions }], [polled.sessions]);
+      return { polled, workspace: workspaces[0]!, triage: useSidebarTriage(workspaces, polled.onSessionRead) };
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await result.current.triage.pinToggle(result.current.workspace, false);
+    });
+    await act(async () => {
+      await result.current.polled.loadTrash();
+    });
+    expect(result.current.workspace.sessions[0]).toBe(row);
+    expect(
+      effectivePinnedOf(
+        result.current.triage.optimisticFor(result.current.workspace),
+        result.current.workspace.sessions[0]!.pinned_at != null,
+      ),
+    ).toBe(false);
+    vi.mocked(fetchSessions).mockResolvedValue({
+      ...read,
+      sessions: [{ ...row, pinned_at: null }],
+      cursor: { epoch: "e", revision: 3n },
+    });
+    await act(async () => {
+      await result.current.polled.refresh();
+    });
+    vi.mocked(fetchSessions).mockResolvedValue({ ...read, cursor: { epoch: "e", revision: 4n } });
+    await act(async () => {
+      await result.current.polled.refresh();
+    });
+    expect(
+      effectivePinnedOf(
+        result.current.triage.optimisticFor(result.current.workspace),
+        result.current.workspace.sessions[0]!.pinned_at != null,
+      ),
+    ).toBe(true);
+  });
+
   it("reconciles an unpin on an unchanged read before another client pins the row", async () => {
     vi.useFakeTimers();
     onTestFinished(() => {

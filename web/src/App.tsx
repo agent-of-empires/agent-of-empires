@@ -2855,6 +2855,7 @@ function AppContent({
     <PluginSessionMenu
       request={request}
       workspaces={workspaces}
+      onSessionRead={onSessionRead}
       readOnly={caps.readOnly}
       observedById={observedById}
       runtimeEpoch={runtimeEpoch}
