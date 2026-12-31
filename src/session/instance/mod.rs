@@ -37,8 +37,8 @@ mod container;
 #[cfg(any(test, debug_assertions))]
 pub use container::before_start_slot_waiters;
 pub use container::{
-    forget_before_start_resolution, BeforeStartHook, BeforeStartHookError,
-    DestinationContainerDeferred, Releasing,
+    forget_before_start_resolution, AgentStillStarting, BeforeStartHook, BeforeStartHookError,
+    ContainerHeldByWorker, ContainerNotAttachable, DestinationContainerDeferred, Releasing,
 };
 mod execution;
 pub use capture_slot::{Held, Unserved};
@@ -1385,6 +1385,12 @@ pub struct Instance {
     /// it is left for retirement ([`container::DestinationContainerDeferred`]).
     #[serde(skip)]
     pub terminal_destination_preflight: bool,
+    /// Another worker is up or coming up in the container: a come-up may not remove it.
+    #[serde(skip)]
+    pub keep_container: bool,
+    /// That worker is still coming up, so a new launch generation would end its launch.
+    #[serde(skip)]
+    pub agent_starting: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_started_at: Option<std::time::SystemTime>,

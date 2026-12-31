@@ -734,13 +734,13 @@ fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -
         crate::session::LaunchConfig,
         crate::session::config::SessionConfig,
     )>;
-    let mut resolved: HashMap<(String, String), Resolved> = HashMap::new();
+    let mut resolved: HashMap<(String, std::path::PathBuf), Resolved> = HashMap::new();
     rows.into_iter()
         .filter(|(_, row)| {
             row.as_ref().is_none_or(|i| {
                 // A store that cannot be read keeps the session held.
                 let config = resolved
-                    .entry((i.source_profile.clone(), i.project_path.clone()))
+                    .entry((i.source_profile.clone(), i.repo_config_path().to_path_buf()))
                     .or_insert_with(|| {
                         crate::server::session_store::NativeSessionStore::open(
                             state.clone(),
@@ -749,7 +749,7 @@ fn logged_in_ids(state: &Arc<AppState>, rows: Vec<(String, Option<Instance>)>) -
                         )
                         .and_then(|native| {
                             use crate::session::SessionStore;
-                            let project = std::path::Path::new(&i.project_path);
+                            let project = i.repo_config_path();
                             let launch = (&native as &dyn SessionStore).launch_configuration(project)?;
                             let session =
                                 crate::session::config::repo_config::resolve_config_with_repo_or_warn(
@@ -1661,12 +1661,28 @@ mod tests {
         let _diag = crate::test_diag::on_panic("a purge that meets a waiting resume", || {
             format!("events: {:?}", state.acp_event_store.replay_from(id, 0))
         });
-        let _guard = state.instance_lock(id).await.lock_owned().await;
+        let lock = state.instance_lock(id).await;
+        let held = lock.clone().lock_owned().await;
+        let unwaited = Arc::strong_count(&lock);
         let tick = tokio::spawn({
             let state = Arc::clone(&state);
             async move { Tick::default().run(&state).await }
         });
         let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&lock) == unwaited {
+            assert!(Instant::now() < deadline, "the resume never asked");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state.acp_supervisor.worker_state(id).await,
+            AcpWorkerState::Absent,
+            "admitted while another holds the session"
+        );
+        // Queued behind the admission, so the guard is ours before the resume prepares.
+        let mut next = std::pin::pin!(lock.clone().lock_owned());
+        assert!(futures_util::FutureExt::now_or_never(next.as_mut()).is_none());
+        drop(held);
+        let _guard = next.await;
         while state.acp_supervisor.worker_state(id).await != AcpWorkerState::Resuming {
             assert!(Instant::now() < deadline, "the resume was never admitted");
             tokio::task::yield_now().await;

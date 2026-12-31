@@ -136,11 +136,15 @@ pub(super) async fn requeue_interrupted_monitor(state: &AppState, session_id: &s
     tracing::debug!(target: "acp.supervisor", session = %session_id, "queued monitor re-arm reminder");
 }
 
+/// A container terminal holds `session` while it advances the launch generation, which
+/// would abandon a launch admitted on the old one.
 async fn admit(
     state: &AppState,
     id: &str,
     kind: ResumeKind,
+    session: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Option<crate::acp::supervisor::ResumeReservation>, SupervisorError> {
+    let _session = session;
     match state
         .acp_supervisor
         .begin_resume(
@@ -179,6 +183,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
 
+    // Taken before the record is read, which its holder may change.
+    let session = state.instance_lock(&id).await.lock_owned().await;
     // Take the lease before any preparation so a stop landing from here on is honored.
     let record = worker_registry::load(&id).unwrap_or_else(|error| {
         tracing::warn!(target: "acp.supervisor", session = %id, %error, "resume: worker record unreadable, treating as absent");
@@ -207,7 +213,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         AdoptDecision::Attach | AdoptDecision::AdoptStaleForDrain => ResumeKind::Attach,
         _ => target.spawn_kind(),
     };
-    let mut reservation = match admit(&state, &id, kind).await {
+    let mut reservation = match admit(&state, &id, kind, session).await {
         Ok(Some(reservation)) => reservation,
         Ok(None) => return ResumeOutcome::SpawnFinished,
         Err(error @ SupervisorError::CapacityFull { .. }) => {
@@ -307,7 +313,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     }
                 }
                 // The failed attach released its lease; the spawn needs one that counts toward capacity.
-                reservation = match admit(&state, &id, target.spawn_kind()).await {
+                let session = state.instance_lock(&id).await.lock_owned().await;
+                reservation = match admit(&state, &id, target.spawn_kind(), session).await {
                     Ok(Some(reservation)) => reservation,
                     Ok(None) => return ResumeOutcome::SpawnFinished,
                     Err(error @ SupervisorError::CapacityFull { .. }) => {
@@ -503,7 +510,14 @@ async fn prepare_launch(
     origin: LaunchOrigin,
     reservation: &ResumeReservation,
 ) -> Result<SpawnRequest, PrepFailure> {
-    let prepared = build_spawn_request(service, target, origin, reservation.cancellation()).await;
+    let prepared = build_spawn_request(
+        service,
+        target,
+        origin,
+        reservation.cancellation(),
+        Some(reservation.lease()),
+    )
+    .await;
     if prepared.is_err() {
         service
             .acp_supervisor
@@ -520,6 +534,7 @@ async fn build_spawn_request(
     target: &ResumeTarget,
     origin: LaunchOrigin,
     cancelled: &CancellationToken,
+    lease: Option<&crate::acp::runner_lifecycle::Lease>,
 ) -> Result<SpawnRequest, PrepFailure> {
     let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
     let exclusion =
@@ -527,6 +542,10 @@ async fn build_spawn_request(
             .await
             .ok_or(PrepFailure::Cancelled)?
             .map_err(|_| PrepFailure::Raced)?;
+    let exclusion = match lease {
+        Some(lease) => exclusion.holding(lease.clone()),
+        None => exclusion,
+    };
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -608,7 +627,7 @@ async fn build_spawn_request(
         Vec::new(),
     )
     .await;
-    let (sandbox_info, _exclusion) = match ensured {
+    let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         // A stop that won during preparation is a cancellation, whatever the preparation returned.
         Err(_) if cancelled.is_cancelled() => return Err(PrepFailure::Cancelled),
@@ -652,6 +671,11 @@ async fn build_spawn_request(
             });
         }
     };
+
+    // Another worker took the session, so the container was not prepared for this lease.
+    if exclusion.occupied() {
+        return Err(PrepFailure::Raced);
+    }
 
     Ok(SpawnRequest {
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
@@ -709,8 +733,8 @@ pub(crate) enum ResumeTrigger {
 /// Reserves a resume slot for `id`, then spawns the worker in a detached task
 /// that survives the originating request (#1748).
 ///
-/// Nothing may hold `instance_lock` while awaiting worker readiness: the
-/// detached spawn takes it in `build_spawn_request` (#3172, #3621).
+/// Callers must not hold `instance_lock`: the admission takes it, and so does the
+/// detached spawn in `build_spawn_request` (#3172, #3621).
 pub(crate) async fn trigger_resume_background(
     service: &Arc<SessionService>,
     id: &str,
@@ -751,12 +775,21 @@ pub(crate) async fn trigger_resume_observing(
     .flatten() else {
         return Err(SupervisorError::EventStoreUnavailable(id.to_string()));
     };
-    let has_stored_id = service
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|i| i.id == id && i.acp_session_id.is_some());
+    // As in `admit`.
+    let admission = service.instance_lock(id).await.lock_owned().await;
+    let (has_stored_id, held) = {
+        let instances = service.instances.read().await;
+        let row = instances.iter().find(|row| row.id == id);
+        (
+            row.is_some_and(|row| row.acp_session_id.is_some()),
+            row.is_some_and(|row| !row.launch_is_finalized()),
+        )
+    };
+    // A terminal in its hook gives the lock up and keeps its reservation: the caller's wait
+    // for a worker then answers "not ready", not "no such session".
+    if held {
+        return Ok(ResumeTrigger::AlreadyResuming);
+    }
     let reservation = match service
         .acp_supervisor
         .begin_resume_observing(
@@ -773,6 +806,7 @@ pub(crate) async fn trigger_resume_observing(
     let Some(target) = resume_target_for_session(service, id).await else {
         return Ok(ResumeTrigger::NotFound);
     };
+    drop(admission);
     let service = Arc::clone(service);
     crate::task_util::spawn_supervised(
         "acp.prompt_wake_resume",
@@ -874,6 +908,52 @@ mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
 
+    /// The container was left to another worker, so no request spawns into it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resume_does_not_spawn_into_another_workers_container() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("occupied", "/tmp/aoe-occupied");
+        row.source_profile = "default".into();
+        row.view = crate::session::View::Structured;
+        row.tool = "bash".into();
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test".into(),
+            container_name: "aoe-occupied".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
+            container_workdir: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let _other = state
+            .acp_supervisor
+            .reserve_spawn(
+                &row.id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+
+        let request = build_spawn_request(
+            &state.session_service,
+            &ResumeTarget::from_instance(&row),
+            LaunchOrigin::Unattended,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(matches!(request, Err(PrepFailure::Raced)));
+    }
+
     /// A wake can move the session to another account after the launch target was taken; the
     /// launch must run as the account it is recorded against.
     #[tokio::test]
@@ -902,6 +982,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("the launch is built");
@@ -939,6 +1020,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -950,6 +1032,7 @@ mod tests {
             &ResumeTarget::from_instance(&unpinned),
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -972,6 +1055,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1004,6 +1088,7 @@ mod tests {
                 &ResumeTarget::from_instance(&inst),
                 LaunchOrigin::Unattended,
                 &CancellationToken::new(),
+                None,
             )
             .await
             .unwrap();
@@ -1033,6 +1118,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1091,6 +1177,7 @@ mod tests {
             &target,
             LaunchOrigin::Unattended,
             &CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -1209,6 +1296,17 @@ mod tests {
     async fn prompt_wake_defers_while_the_open_turn_is_unknown() {
         let id = "sess-wake-unknown";
         let (_home, state, _project) = test_state(id);
+        let status = state.instances.read().await[0].status;
+        state.instances.write().await[0].status = crate::session::Status::Creating;
+        let held = trigger_resume_background(
+            &state.session_service,
+            id,
+            crate::process::worker_registry::ResumeAuthority::Explicit,
+            LaunchOrigin::Interactive,
+        )
+        .await;
+        assert!(matches!(held, Ok(ResumeTrigger::AlreadyResuming)));
+        state.instances.write().await[0].status = status;
         let chunk = crate::acp::Event::AgentMessageChunk {
             text: "woken".into(),
             message_id: None,

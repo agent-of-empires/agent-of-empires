@@ -536,7 +536,11 @@ sandbox and outlive the Daemon. `index` is 0 to 31, 0 by default; shell 0 is the
 Any signed-in caller may use them, without re-entering the passphrase, as with paired terminals. Plugin and
 session credentials can't. A read-only server answers 403 `read_only` and CityHall mode 403 `cityhall_mode`, an
 index out of range 400. Errors of `POST`, as `AoE-Error-Code` too: 409 `session_not_running` with
-`only_if_running`, and 500 `terminal_failed`.
+`only_if_running`, and 500 `terminal_failed`. Both `POST /container-terminal` and its `live-ws` upgrade answer 409
+`sandbox_container_in_use`, as `AoE-Error-Code` too, and start nothing, when the sandbox container would
+have to be started, restarted or rebuilt while the session's agent is starting or running, or when the
+container changes while the terminal opens. Apple Container reports a container's name as its ID, so a
+replacement under the same name is not detected there.
 
 ## Plugin commands
 
@@ -1035,7 +1039,9 @@ the profile's, as that session's row and a switch in that project do, and from
 the profile's alone without a `path`. A structured session row's
 `acp_providers` lists the same fields for its own agent and project, which are
 the ids `POST /api/sessions/{id}/acp/switch-provider` accepts (`400 unknown_provider`); it refuses an agent that
-declares none (`409 provider_switch_unsupported`). Its response carries
+declares none (`409 provider_switch_unsupported`). A switch of agent or provider answers
+`409 switch_interrupted` when the session changes or is started elsewhere while it is switching;
+the message says what to do. Its response carries
 `provider`, `model_cleared`, `status` and `context_reset`. `model_cleared` is
 `true` when the switch reset a model the session had chosen; the adapter's
 configured default or a model pin can still decide the next one. `context_reset` is `true` when

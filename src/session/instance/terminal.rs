@@ -1,5 +1,6 @@
 //! Companion terminal panes, on the host and inside a container.
 
+use super::container::refuse_if_gone;
 use super::*;
 
 /// Command run inside the sandbox container for the web Container terminal tab.
@@ -446,46 +447,102 @@ impl Instance {
             return Ok((session, false));
         }
         anyhow::ensure!(!only_if_running, refuse_start(session.name()));
-        let generation =
-            self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None)?;
+        anyhow::ensure!(
+            self.terminal_handoff.is_none(),
+            LifecycleReservationError::Busy(LifecycleOperation::Launch)
+        );
+        let existing = containers::DockerContainer::from_session_id(&self.id);
+        let exists = existing.exists()?;
+        // A running container of this tool is only attached to, with no reservation: one
+        // would end a launch admitted after the caller looked for a worker.
+        // Its ID, which a replacement under the same name does not have. Read before the
+        // checks, and needed only to attach.
+        let admit_running = || -> Result<Option<String>> {
+            if !exists {
+                return Ok(None);
+            }
+            let id = existing.id()?;
+            Ok((existing.is_running()?
+                && existing.agent_tool_matches(&self.container_agent_identity()?)? != Some(false))
+            .then_some(id))
+        };
+        let admitted = refuse_if_gone(&existing, admit_running())?;
+        let attach = admitted.is_some();
+        // Refuse before the reservation, which ends the launch of a starting worker.
+        anyhow::ensure!(
+            !self.agent_starting || attach,
+            crate::session::AgentStillStarting
+        );
+        anyhow::ensure!(
+            !self.keep_container || attach,
+            crate::session::ContainerHeldByWorker
+        );
+        let generation = (!attach)
+            .then(|| self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None))
+            .transpose()?;
+        // Compared after a hook, which gives the locks up.
+        let entry_generation = self.lifecycle_generation;
         let result = (|| {
-            let (container, _) = self.ensure_container_with_hook_in(
-                store,
-                &tokio_util::sync::CancellationToken::new(),
-                None,
-                // The title and lifecycle locks are given up around the hook and taken back,
-                // in that order, once the slot is free and the caller's own locks are back.
-                Releasing::new(
-                    (&mut run_hook, &mut ownership, false),
-                    |(inner, ownership, released), instance, config| {
-                        drop(ownership.take());
-                        *released = true;
-                        inner.run(instance, config)
-                    },
-                    |(inner, ownership, released), instance| {
-                        let result = inner.restore(instance);
-                        if !std::mem::take(released) {
-                            return result;
-                        }
-                        let title = crate::session::acquire_session_title_lock(&instance.id)?;
-                        let lifecycle = store
-                            .storage()
-                            .acquire_instance_lifecycle_lock(&instance.id)?;
-                        **ownership = Some((title, lifecycle));
-                        store.check_available()?;
-                        instance.reconcile_from_store(store)?;
-                        instance.ensure_startable()?;
+            // The title and lifecycle locks are given up around the hook and taken back, in
+            // that order, once the slot is free and the caller's own locks are back.
+            let hook = Releasing::new(
+                (&mut run_hook, &mut ownership, false),
+                |(inner, ownership, released), instance, config| {
+                    drop(ownership.take());
+                    *released = true;
+                    inner.run(instance, config)
+                },
+                |(inner, ownership, released), instance| {
+                    let result = inner.restore(instance);
+                    if !std::mem::take(released) {
+                        return result;
+                    }
+                    let title = crate::session::acquire_session_title_lock(&instance.id)?;
+                    let lifecycle = store
+                        .storage()
+                        .acquire_instance_lifecycle_lock(&instance.id)?;
+                    **ownership = Some((title, lifecycle));
+                    store.check_available()?;
+                    instance.reconcile_from_store(store)?;
+                    instance.ensure_startable()?;
+                    if generation.is_none() {
                         anyhow::ensure!(
+                            instance.terminal_handoff.is_none(),
+                            LifecycleReservationError::Busy(LifecycleOperation::Launch)
+                        );
+                    }
+                    // Attaching holds no reservation, so any operation since entry moved
+                    // the generation.
+                    let unclaimed = generation.map_or(
+                        instance.lifecycle_generation == entry_generation,
+                        |generation| {
                             instance.lifecycle_reservation_is_owned(
                                 LifecycleOperation::Launch,
-                                generation
-                            ),
-                            LifecycleReservationError::Superseded
-                        );
-                        result
-                    },
-                ),
-            )?;
+                                generation,
+                            )
+                        },
+                    );
+                    anyhow::ensure!(unclaimed, LifecycleReservationError::Superseded);
+                    result
+                },
+            );
+            // Attaching never touches the container's lifecycle, which may have changed since
+            // the probe above.
+            let container = if let Some(id) = &admitted {
+                let container = self.attach_to_running_container_in(store, hook)?;
+                // It may have exited while being prepared, and keeps its ID when it does.
+                let still_attached =
+                    || -> Result<bool> { Ok(container.is_running()? && container.id()? == *id) };
+                anyhow::ensure!(
+                    refuse_if_gone(&container, still_attached())?,
+                    crate::session::ContainerNotAttachable
+                );
+                container
+            } else {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                self.ensure_container_with_hook_in(store, &cancel, None, hook)?
+                    .0
+            };
             let sandbox = self
                 .sandbox_info
                 .as_ref()
@@ -515,7 +572,8 @@ impl Instance {
 
             let resolver_command =
                 container_terminal_autodetect_command("/etc/passwd", "/etc/shells");
-            let cmd = container.exec_command(
+            let cmd = container.exec_command_in(
+                admitted.as_deref().unwrap_or(&container.name),
                 Some(&container_terminal_exec_options(
                     &container_workdir,
                     &env_part,
@@ -560,6 +618,13 @@ impl Instance {
                         .iter_mut()
                         .find(|row| row.id == self.id)
                         .ok_or(LifecycleReservationError::Superseded)?;
+                    let Some(generation) = generation else {
+                        // Written only while no other operation has taken the row.
+                        if row.lifecycle_generation == self.lifecycle_generation {
+                            row.sandbox_info = self.sandbox_info.clone();
+                        }
+                        return Ok(());
+                    };
                     anyhow::ensure!(
                         row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                         LifecycleReservationError::Superseded
@@ -571,10 +636,15 @@ impl Instance {
                     );
                     Ok(())
                 })?;
-                self.lifecycle_reservation = None;
+                if generation.is_some() {
+                    self.lifecycle_reservation = None;
+                }
                 Ok(outcome)
             }
             Err(error) => {
+                let Some(generation) = generation else {
+                    return Err(error);
+                };
                 if let Err(release_error) = store.update(|rows, _| {
                     if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
                         row.release_lifecycle_reservation_if_owned(

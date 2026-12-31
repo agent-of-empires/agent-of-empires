@@ -4427,6 +4427,174 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn container_terminal_routes_refuse_without_mutating_the_container() -> anyhow::Result<()>
+    {
+        use crate::server::acp_sandbox::test_support::construction_runtime;
+        use tokio_tungstenite::tungstenite::Error as WsError;
+
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let limit = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        let http = reqwest::Client::builder().timeout(limit).build()?;
+        for case in ["running", "starting", "changed"] {
+            for socket in [false, true] {
+                let _home = crate::session::test_support::isolate_app_dir();
+                crate::session::config::update_config(|config| {
+                    config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+                })?;
+                let (runtime, _path) = construction_runtime();
+                let project = runtime.path().join("project");
+                std::fs::create_dir(&project)?;
+                let mut row =
+                    crate::session::Instance::new("container refusal", project.to_str().unwrap());
+                row.source_profile = "default".into();
+                row.tool = "bash".into();
+                row.view = crate::session::View::Structured;
+                row.sandbox_store_generation =
+                    crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+                let name = crate::containers::DockerContainer::generate_name(&row.id);
+                row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+                    "enabled": true, "image": "test-image", "container_name": name
+                }))?);
+                let resource = runtime.path().join("resources/old");
+                std::fs::create_dir(&resource)?;
+                let generation = row.sandbox_store_generation.to_string();
+                for (field, value) in [
+                    ("name", name.as_str()),
+                    ("workdir", "/workspace/project"),
+                    ("generation", generation.as_str()),
+                    (
+                        "agent",
+                        if case == "changed" {
+                            ""
+                        } else {
+                            "another-tool"
+                        },
+                    ),
+                    ("fingerprint", ""),
+                    ("running", "true"),
+                    ("layer", "retained-container-content"),
+                ] {
+                    std::fs::write(resource.join(field), value)?;
+                }
+                // The runtime reports running once, then an external exit before attachment.
+                if case == "changed" {
+                    std::fs::write(resource.join("stops"), "0")?;
+                }
+                let state =
+                    crate::server::test_support::build_native_test_app_state(vec![row.clone()])
+                        .await;
+                let lease = if case == "starting" {
+                    Some(
+                        state
+                            .acp_supervisor
+                            .reserve_spawn(
+                                &row.id,
+                                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                                crate::process::worker_registry::ResumeAuthority::Explicit,
+                            )
+                            .await?,
+                    )
+                } else {
+                    state.acp_supervisor.test_insert_worker(&row.id).await;
+                    None
+                };
+                let before =
+                    crate::server::test_support::load_instances_from_disk_for_test("default");
+                let router = axum::Router::new()
+                    .route(
+                        "/api/sessions/{id}/container-terminal",
+                        axum::routing::post(
+                            crate::server::api::sessions::ensure_container_terminal,
+                        ),
+                    )
+                    .route(
+                        "/sessions/{id}/container-terminal/live-ws",
+                        axum::routing::get(live_container_terminal_ws),
+                    )
+                    .with_state(state.clone());
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let address = listener.local_addr()?;
+                let server = tokio::spawn(async move { axum::serve(listener, router).await });
+                let (status, headers, body) = if socket {
+                    let request = tokio_tungstenite::connect_async(format!(
+                        "ws://{address}/sessions/{}/container-terminal/live-ws",
+                        row.id
+                    ));
+                    let result = tokio::time::timeout(limit, request).await?;
+                    let Err(WsError::Http(response)) = result else {
+                        panic!("{case}: expected an HTTP refusal before socket upgrade");
+                    };
+                    let status = response.status();
+                    let headers = response.headers().clone();
+                    (status, headers, response.into_body().expect("refusal body"))
+                } else {
+                    let response = http
+                        .post(format!(
+                            "http://{address}/api/sessions/{}/container-terminal",
+                            row.id
+                        ))
+                        .send()
+                        .await?;
+                    let status = response.status();
+                    let headers = response.headers().clone();
+                    (status, headers, response.bytes().await?.to_vec())
+                };
+                server.abort();
+                state.shutdown.cancel();
+                drop(lease);
+                assert_eq!(
+                    status,
+                    axum::http::StatusCode::CONFLICT,
+                    "{case}, socket={socket}"
+                );
+                assert_eq!(
+                    headers[crate::daemon::ERROR_CODE_HEADER],
+                    "sandbox_container_in_use"
+                );
+                let message = match case {
+                    "running" => crate::session::ContainerHeldByWorker.to_string(),
+                    "starting" => crate::session::AgentStillStarting.to_string(),
+                    _ => crate::session::ContainerNotAttachable.to_string(),
+                };
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body)?,
+                    serde_json::json!({
+                        "error": "sandbox_container_in_use", "message": message
+                    }),
+                    "{case}, socket={socket}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(resource.join("layer"))?,
+                    "retained-container-content"
+                );
+                assert_eq!(std::fs::read_to_string(resource.join("name"))?, name);
+                let calls = std::fs::read_to_string(runtime.path().join("calls"))?;
+                assert!(
+                    !calls.lines().any(|line| matches!(
+                        line.split_whitespace().next(),
+                        Some("run" | "create" | "start" | "stop" | "rm" | "rename" | "exec")
+                    )),
+                    "{case}, socket={socket}: {calls}"
+                );
+                let after =
+                    crate::server::test_support::load_instances_from_disk_for_test("default");
+                assert_eq!(
+                    after[0].lifecycle_generation,
+                    before[0].lifecycle_generation
+                );
+                assert!(after[0].lifecycle_reservation.is_none());
+            }
+        }
+        Ok(())
+    }
+
     /// The session has no tmux session, so the terminal would wait for one and close with 1013.
     #[tokio::test]
     #[serial_test::serial]

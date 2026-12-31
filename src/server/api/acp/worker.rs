@@ -295,6 +295,9 @@ pub async fn spawn_acp(
         Err(SupervisorError::AlreadyRunning(_)) if rate_limit_resume_resets_at.is_some() => None,
         Err(e) => return supervisor_error_response("spawn failed", &e),
     };
+    if reservation.is_some() && exclusion.occupied() {
+        return container_occupied_response(super::START_OCCUPIED);
+    }
     if spawn_request.cancellation().is_cancelled() {
         drop(reservation);
         return supervisor_error_response(
@@ -1774,6 +1777,16 @@ async fn switch_agent(
             )
             .await
             .map_err(|error| before.not_started(&state, "agent", &error))?;
+        if exclusion.occupied() {
+            drop(reservation);
+            before.ask_back(&state);
+            return Err(SwitchRefused::new(
+                Left::On("agent"),
+                StatusCode::CONFLICT,
+                "switch_interrupted",
+                "because another start of it ended at the same time. Switch again.",
+            ));
+        }
         let launch_epoch = reservation.lease().epoch();
         let started = state
             .acp_supervisor
@@ -2457,6 +2470,16 @@ async fn switch_provider_checked(
         )
         .await
         .map_err(|error| before.not_started(&state, "provider", &error))?;
+    if exclusion.occupied() {
+        drop(reservation);
+        before.ask_back(&state);
+        return Err(SwitchRefused::new(
+            Left::On("provider"),
+            StatusCode::CONFLICT,
+            "switch_interrupted",
+            "because another start of it ended at the same time. Switch again.",
+        ));
+    }
     let launch_epoch = reservation.lease().epoch();
     let started =
         state

@@ -179,10 +179,16 @@ impl DockerContainer {
         Ok(())
     }
 
+    /// Notes a replaced container still set aside, without settling or restoring it.
+    pub(crate) fn note_aside(&mut self) -> Result<()> {
+        self.aside = !self.asides()?.is_empty();
+        Ok(())
+    }
+
     /// Puts the containers in order at the start of a launch, whatever an earlier one left.
     /// `recorded` is the container id the session's row holds.
     pub(crate) fn recover_aside(&mut self, recorded: Option<&str>) -> Result<()> {
-        self.aside = !self.asides()?.is_empty();
+        self.note_aside()?;
         if !self.aside {
             return Ok(());
         }

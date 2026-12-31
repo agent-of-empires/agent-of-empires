@@ -1625,6 +1625,15 @@ pub(crate) fn lifecycle_rejection(
             error.to_string(),
         ));
     }
+    if error.is::<crate::session::ContainerHeldByWorker>()
+        || error.is::<crate::session::AgentStillStarting>()
+        || error.is::<crate::session::ContainerNotAttachable>()
+    {
+        return Some(crate::server::api::api_error_with_code_header(
+            ApiErrorCode::SandboxContainerInUse,
+            error.to_string(),
+        ));
+    }
     if let Some(refused) = error.downcast_ref::<crate::server::pane::ShellDuringSwitch>() {
         return Some(crate::server::api::api_error_with_code_header(
             ApiErrorCode::LifecycleLocked,

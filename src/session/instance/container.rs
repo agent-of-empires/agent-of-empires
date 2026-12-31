@@ -167,6 +167,50 @@ fn drop_if_stale(state: &mut Option<ResolvedBeforeStart>, fingerprint: u64) {
 #[error("the sandbox container of the running agent cannot be replaced before the switch")]
 pub struct DestinationContainerDeferred;
 
+/// A come-up would remove the container another worker is using.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Opening this terminal would restart or replace the sandbox container the agent is using. Stop the Session, then open the terminal again."
+)]
+pub struct ContainerHeldByWorker;
+
+/// A container terminal opened while a worker is coming up: the open would end that launch.
+#[derive(Debug, thiserror::Error)]
+#[error("The agent is still starting in the sandbox container. Open the terminal again once it has started.")]
+pub struct AgentStillStarting;
+
+/// An attach-only caller found that the container would have to be started or replaced.
+#[derive(Debug, thiserror::Error)]
+#[error("The sandbox container changed while the terminal was opening. Open the terminal again.")]
+pub struct ContainerNotAttachable;
+
+/// Refuses an attach whose container went away outside AoE, between two probes of it.
+pub(super) fn refuse_if_gone<T>(container: &DockerContainer, attach: Result<T>) -> Result<T> {
+    attach.map_err(|error| {
+        // A not-found answer for this name stands even if another container has taken it
+        // since. One for another name (a `--volumes-from` source) or an inconclusive
+        // failure says nothing about this container, so it is asked again.
+        let gone = match error.downcast_ref::<containers::error::DockerError>() {
+            Some(containers::error::DockerError::ContainerNotFound(name))
+                if *name == container.name =>
+            {
+                true
+            }
+            Some(
+                containers::error::DockerError::ContainerNotFound(_)
+                | containers::error::DockerError::InspectFailed(_)
+                | containers::error::DockerError::IoError(_),
+            ) => matches!(container.exists(), Ok(false)),
+            _ => false,
+        };
+        if gone {
+            error.context(ContainerNotAttachable)
+        } else {
+            error
+        }
+    })
+}
+
 /// What the sandbox login admission of a launch ran with, kept on the row for the come-up
 /// of that launch. The request's environment may hold a key: it is never printed.
 #[derive(Clone)]
@@ -532,6 +576,7 @@ impl Instance {
             launch_generation,
             run_hook,
             agent_launch,
+            false,
             None,
         )?;
         // A structured launch still has to record the container, and a Terminal one to run its
@@ -560,11 +605,40 @@ impl Instance {
         switch: Option<&str>,
     ) -> Result<(containers::DockerContainer, bool)> {
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.ensure_container_guarded(store, &cancel, None, run_hook, true, switch)
+        self.ensure_container_guarded(store, &cancel, None, run_hook, true, false, switch)
+    }
+
+    /// [`Self::ensure_structured_agent_container_in`] for a Terminal preflight under a
+    /// coming worker: it only attaches to the running container.
+    pub fn preflight_running_container_in(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<containers::DockerContainer> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let named = DockerContainer::from_session_id(&self.id);
+        let attached =
+            self.ensure_container_guarded(store, &cancel, None, run_hook, true, true, None);
+        refuse_if_gone(&named, attached).map(|(container, _)| container)
+    }
+
+    /// Prepares the running container of this session's tool for another process in it.
+    /// It never starts, replaces, creates or removes a container.
+    pub fn attach_to_running_container_in(
+        &mut self,
+        store: &dyn SessionStore,
+        run_hook: impl BeforeStartHook,
+    ) -> Result<containers::DockerContainer> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let named = DockerContainer::from_session_id(&self.id);
+        let attached =
+            self.ensure_container_guarded(store, &cancel, None, run_hook, false, true, None);
+        refuse_if_gone(&named, attached).map(|(container, _)| container)
     }
 
     /// `agent_launch` starts the agent, so a running container that does not hold its
     /// provider inputs is replaced; without it a running container is always reused.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_container_guarded(
         &mut self,
         store: &dyn SessionStore,
@@ -572,6 +646,7 @@ impl Instance {
         launch_generation: Option<u64>,
         mut run_hook: impl BeforeStartHook,
         agent_launch: bool,
+        attach_only: bool,
         switch: Option<&str>,
     ) -> Result<(containers::DockerContainer, bool)> {
         let acp_workspace_guard = self.is_structured();
@@ -602,9 +677,21 @@ impl Instance {
             .sandbox_info
             .as_ref()
             .and_then(|sandbox| sandbox.container_id.clone());
-        container.recover_aside(recorded.as_deref())?;
+        // The container an attachment is for, told apart from one that takes its name.
+        let attached = if attach_only {
+            anyhow::ensure!(container.exists()?, ContainerNotAttachable);
+            let id = container.id()?;
+            anyhow::ensure!(container.is_running()?, ContainerNotAttachable);
+            // So the row keeps naming the old container of an unsaved switch.
+            container.note_aside()?;
+            Some(id)
+        } else {
+            container.recover_aside(recorded.as_deref())?;
+            None
+        };
         // Nothing runs in the container of a switch that was cut off.
-        if (container.has_aside() || self.unsaved_container.is_some())
+        if !attach_only
+            && (container.has_aside() || self.unsaved_container.is_some())
             && self.is_structured()
             && !container.is_running()?
         {
@@ -631,7 +718,11 @@ impl Instance {
             Ok(resolved_image.insert(resolved).clone())
         };
         // The move sets a stopped container aside, of the current store generation too.
-        if self.sandbox_store_move_pending() && container.exists()? && !container.is_running()? {
+        if !attach_only
+            && self.sandbox_store_move_pending()
+            && container.exists()?
+            && !container.is_running()?
+        {
             container.ensure_replaceable()?;
         }
         // A come-up resolves its `before_start` environment, and gates on it again if it has
@@ -643,6 +734,7 @@ impl Instance {
         self.before_start_minted_for_launch = false;
         let admitted = self.launch_admission.is_some();
         if !launch_config.profile.host_hooks.before_start.is_empty()
+            && !attach_only
             && (admitted || self.sandbox_store_move_pending() && container.exists()?)
             && !container.is_running()?
         {
@@ -653,9 +745,10 @@ impl Instance {
             self.before_start_minted_for_launch = true;
         }
         // Migration takes the transition lock exclusively, before the shared guard below.
-        if self.sandbox_store_move_pending() {
+        if !attach_only && self.sandbox_store_move_pending() {
             // Refuse a conflicting mount and get the new image before the move.
             if container.exists()? && !container.is_running()? {
+                anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
                 }
@@ -672,7 +765,11 @@ impl Instance {
         self.warn_legacy_agent_config_mounts(profile_config);
         let mut transition_lock = self.container_transition_lock()?;
         // Decided on the disk row, as below.
-        if container.has_aside() && !container.exists()? && self.try_reconcile_from_store(store)? {
+        if !attach_only
+            && container.has_aside()
+            && !container.exists()?
+            && self.try_reconcile_from_store(store)?
+        {
             container.take_back_built_for(self.container_agent_identity()?)?;
         }
         // A container built for another agent mounts that agent's config.
@@ -683,12 +780,18 @@ impl Instance {
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
             if self.built_for_other_tool(&container)? {
+                // Only a preflight has a deferral of its own to report first.
+                anyhow::ensure!(
+                    !attach_only || self.terminal_destination_preflight,
+                    ContainerNotAttachable
+                );
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
                 }
+                anyhow::ensure!(!attach_only, ContainerNotAttachable);
                 container.ensure_replaceable()?;
                 if acp_workspace_guard {
                     self.ensure_planned_mount_is_project(&launch_config)?;
@@ -795,6 +898,13 @@ impl Instance {
             // Already up: not a come-up, so don't re-mint. Fill lazily only if a
             // fresh process attached to a running container with no values yet.
             self.ensure_before_start_env(false, &launch_config, &mut scoped_hook)?;
+            // The hook gave the locks up: the container may have stopped or been replaced.
+            if let Some(id) = &attached {
+                anyhow::ensure!(
+                    container.is_running()? && container.id()? == *id,
+                    ContainerNotAttachable
+                );
+            }
             // Still rotating the copy in its store.
             if self.predates_shared_credential(&container, &command, &profile_config.session)? {
                 anyhow::bail!(
@@ -844,6 +954,9 @@ impl Instance {
             }
             replace = Some(true);
         }
+
+        // Everything below starts, replaces or creates a container.
+        anyhow::ensure!(!attach_only, ContainerNotAttachable);
 
         if self.sandbox_store_generation < container_config::CURRENT_SANDBOX_STORE_GENERATION {
             anyhow::bail!(
@@ -909,6 +1022,7 @@ impl Instance {
                         &self.container_workdir(),
                         self.is_yolo_mode(),
                     )?;
+                    anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
                     container.start()?;
                     container.ensure_up_over_aside()?;
                     self.finish_container_reuse(
@@ -925,6 +1039,7 @@ impl Instance {
 
         let used_image = replacement_image()?;
         if replace.is_some() {
+            anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
             container.ensure_replaceable()?;
         }
         // Before the config below seeds credentials that the old container could still rotate,
@@ -946,6 +1061,7 @@ impl Instance {
         if replace.is_none() {
             self.ensure_before_start_env(true, &launch_config, &mut scoped_hook)?;
         }
+        anyhow::ensure!(!self.keep_container, ContainerHeldByWorker);
         // A `before_start` hook may have reloaded the row, which records the
         // requested image again.
         if let Some(sandbox) = self.sandbox_info.as_mut() {
@@ -1224,7 +1340,7 @@ impl Instance {
     pub(crate) fn test_launch_config(&self) -> crate::session::LaunchConfig {
         crate::session::storage::local_launch_configuration(
             &self.effective_profile(),
-            Path::new(&self.project_path),
+            self.repo_config_path(),
         )
     }
 
@@ -1299,7 +1415,7 @@ impl Instance {
         request_env: &[(String, String)],
         run_hook: &mut impl BeforeStartHook,
     ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = store.launch_configuration(self.repo_config_path())?;
         self.launch_admission = Some(LaunchAdmission {
             agent: launch_agent.map(str::to_string),
             provider: provider.map(str::to_string),
@@ -1384,7 +1500,7 @@ impl Instance {
     /// lifecycle locks, immediately before it stops or discards anything (hooks may call
     /// `aoe` on the session, so none runs there).
     pub fn ensure_sandbox_launchable_strict(&self, store: &dyn SessionStore) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = store.launch_configuration(self.repo_config_path())?;
         let gate = self.sandbox_login_gate_with(
             &config,
             None,
@@ -1404,7 +1520,7 @@ impl Instance {
         store: &dyn SessionStore,
         reconcile: bool,
     ) -> anyhow::Result<()> {
-        let config = store.launch_configuration(Path::new(&self.project_path))?;
+        let config = store.launch_configuration(self.repo_config_path())?;
         self.resolve_before_start_if_refused(
             reconcile.then_some(store),
             &config,
@@ -1744,15 +1860,14 @@ impl Instance {
             ..sandbox.clone()
         };
         let structured = self.view == View::Structured;
-        // A structured launch resolves profile and repository settings, so admission does too.
+        // Every view's launch resolves profile and repository settings, so admission does too.
         let resolved;
-        let session = match (structured, repo_session) {
-            (false, _) => &launch_config.profile.session,
-            (true, Some(session)) => session,
-            (true, None) => {
+        let session = match repo_session {
+            Some(session) => session,
+            None => {
                 resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                     profile,
-                    std::path::Path::new(&self.project_path),
+                    self.repo_config_path(),
                 )
                 .session;
                 &resolved
@@ -2435,6 +2550,26 @@ mod tests {
     use super::*;
     use crate::session::config::SharedCredentialMode;
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn another_containers_absence_does_not_refuse_the_attach() {
+        use std::os::unix::fs::PermissionsExt;
+        let _app = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        let docker = bin.path().join("docker");
+        // Every container the runtime is asked about exists.
+        std::fs::write(&docker, "#!/bin/sh\necho '[]'\n").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(bin.path());
+        let container = DockerContainer::from_session_id("attached");
+        for (missing, refused) in [(container.name.as_str(), true), ("volume-source", false)] {
+            let error = containers::error::DockerError::ContainerNotFound(missing.into());
+            let error = refuse_if_gone::<()>(&container, Err(error.into())).unwrap_err();
+            assert_eq!(error.is::<ContainerNotAttachable>(), refused, "{missing}");
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn a_reload_keeps_the_admitted_agent_for_the_container_providers() {
@@ -2720,6 +2855,55 @@ mod tests {
         }
         std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
         std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn login_admission_reads_repository_providers_in_both_views() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        // The profile resolves a login agent; the launch repo of a workspace remaps it.
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-claude".to_string(), "codex".to_string())
+        })
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let checkout = workspace.path().join("app");
+        std::fs::create_dir_all(checkout.join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            checkout.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-claude = \"claude\" }\n",
+        )
+        .unwrap();
+        let mut inst = sandboxed_instance("work-claude");
+        inst.project_path = workspace.path().to_string_lossy().into_owned();
+        inst.workspace_info = Some(crate::session::WorkspaceInfo {
+            branch: "feat".to_string(),
+            workspace_dir: inst.project_path.clone(),
+            repos: vec![crate::session::WorkspaceRepo {
+                name: "app".to_string(),
+                source_path: checkout.to_string_lossy().into_owned(),
+                branch: "feat".to_string(),
+                worktree_path: checkout.to_string_lossy().into_owned(),
+                main_repo_path: checkout.to_string_lossy().into_owned(),
+                managed_by_aoe: true,
+                branch_preexisting: false,
+                base_branch: None,
+                base_branch_override: None,
+                diff_base_generation: 0,
+            }],
+            created_at: crate::time::Timestamp::now(),
+            cleanup_on_delete: true,
+        });
+        inst.agent_provider = Some("vertex".to_string());
+        let name = inst.effective_profile();
+        let config =
+            crate::session::storage::local_launch_configuration(&name, inst.repo_config_path());
+        for view in [View::Terminal, View::Structured] {
+            inst.view = view;
+            let auth = inst.launch_auth(&config, &name, None, None, &[], Vec::new());
+            assert!(auth.var("CLAUDE_CODE_USE_VERTEX").is_some(), "{view:?}");
+        }
     }
 
     fn sandboxed_instance(tool: &str) -> Instance {
@@ -3773,6 +3957,7 @@ mod tests {
              *sandbox-store-generation*) echo 2 ;;\n\
              *provider-inputs*) echo '[]' ;;\n\
              *State.Running*) echo false ;;\n\
+             *.Id*) echo fake ;;\n\
              esac\n\
              exit 0\n\
              fi\n\

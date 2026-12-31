@@ -17,6 +17,12 @@ find_resource() {
     echo "Error: No such container: $1, container not found: $1" >&2
     return 1
 }
+# The probe addressed the old container; by its next lookup, the name belongs to a new ID.
+miss_reusing_name() {
+    if [ -e "$resource/stops" ]; then printf false > "$resource/running"; fi
+    mv "$resource" "$resource-reused"
+    echo "Error: No such container: $target" >&2
+}
 # One `-e` value or env-file entry; a bare name takes the caller's value, if it has one.
 set_env() {
     case "$1" in
@@ -168,8 +174,39 @@ case "$1" in
             printf '[{"Id":"%s","State":{"Running":true},"Mounts":%s}]\n' "$id" "$mounts"
         else
             case "$4" in
-                '{{.Id}}') printf '%s\n' "$id" ;;
-                '{{.State.Running}}') cat "$resource/running" ;;
+                '{{.Id}}')
+                    if [ -e "$resource/id-misses" ]; then
+                        rm "$resource/id-misses"
+                        miss_reusing_name
+                        exit 1
+                    fi
+                    printf '%s\n' "$id" ;;
+                '{{.State.Running}}')
+                    running=$(cat "$resource/running")
+                    if [ -e "$resource/probe-hold" ]; then
+                        rm "$resource/probe-hold"
+                        printf 'up\n' > "$resource/probe-up"
+                        read -r go < "$resource/probe-go"
+                    fi
+                    printf '%s\n' "$running"
+                    if [ -e "$resource/probe-values" ]; then
+                        printf '%s\n' "$running" >> "$resource/probe-values"
+                    fi
+                    # `stops` and `vanishes` count the probes still answered before that happens.
+                    for change in stops vanishes replaced; do
+                        [ -e "$resource/$change" ] || continue
+                        left=$(cat "$resource/$change")
+                        if [ "${left:-0}" -gt 0 ]; then
+                            echo $((left - 1)) > "$resource/$change"
+                        elif [ "$change" = stops ]; then
+                            printf false > "$resource/running"
+                        elif [ "$change" = replaced ]; then
+                            rm "$resource/replaced"
+                            mv "$resource" "$resource-next"
+                        else
+                            rm -r "$resource"
+                        fi
+                    done ;;
                 '{{.State.StartedAt}}')
                     if [ -e "$resource/never-started" ]; then
                         echo 0001-01-01T00:00:00Z
@@ -178,7 +215,18 @@ case "$1" in
                     fi ;;
                 '{{.Config.WorkingDir}}') cat "$resource/workdir" ;;
                 *sandbox-store-generation*) cat "$resource/generation" ;;
-                *agent-tool*) cat "$resource/agent" ;;
+                *agent-tool*)
+                    if [ -e "$resource/label-misses" ]; then
+                        left=$(cat "$resource/label-misses")
+                        if [ "$left" -gt 0 ]; then
+                            echo $((left - 1)) > "$resource/label-misses"
+                        else
+                            rm "$resource/label-misses"
+                            miss_reusing_name
+                            exit 1
+                        fi
+                    fi
+                    cat "$resource/agent" ;;
                 *empires.switch*) cat "$resource/switch" 2>/dev/null || true ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;
@@ -189,6 +237,11 @@ case "$1" in
                     list_env < "$resource/env"
                     echo ;;
                 '{{json .Config.Labels}}')
+                    if [ -e "$resource/root-misses" ]; then
+                        rm "$resource/root-misses"
+                        miss_reusing_name
+                        exit 1
+                    fi
                     if [ -e "$resource/root" ]; then
                         printf '{"com.agent-of-empires.workspace-root":"%s"}\n' "$(cat "$resource/root")"
                     else

@@ -179,6 +179,8 @@ impl Instance {
             launch_admission: None,
             before_start_minted_for_launch: false,
             terminal_destination_preflight: false,
+            keep_container: false,
+            agent_starting: false,
             capture_started_at: None,
             unproven_native_birth_generation: None,
             native_birth_checkpoint: None,
