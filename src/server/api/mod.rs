@@ -926,7 +926,13 @@ mod tests {
         (
             "voice.rs",
             include_str!("voice.rs"),
-            &["delete_voice", "put_voice"],
+            &[
+                "delete_voice",
+                "post_voice_end",
+                "post_voice_sdp",
+                "post_voice_session",
+                "put_voice",
+            ],
         ),
         (
             "groups.rs",

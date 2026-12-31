@@ -153,6 +153,21 @@ export const SETTINGS_GROUPS = [
         ]
       },
       {
+        "id": "voice",
+        "label": "Voice",
+        "blurb": "Talk to AoE with realtime voice sessions.",
+        "intro": "Turn on realtime voice sessions and choose how a call connects.",
+        "keywords": [
+          "voice",
+          "realtime",
+          "talk",
+          "microphone"
+        ],
+        "sections": [
+          "voice"
+        ]
+      },
+      {
         "id": "suggestions",
         "label": "Suggestions",
         "blurb": "Sessions your suggestion plugins propose.",

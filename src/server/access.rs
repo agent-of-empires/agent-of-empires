@@ -576,6 +576,9 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Voice configuration stores each user's provider credential.
     ("PUT", "/api/voice"),
     ("DELETE", "/api/voice"),
+    ("POST", "/api/voice/sessions"),
+    ("POST", "/api/voice/sessions/{id}/sdp"),
+    ("POST", "/api/voice/sessions/{id}/end"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -2045,6 +2048,9 @@ mod tests {
         ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
         ("PUT", "/api/voice", Elevation::Elevated, "{}"),
         ("DELETE", "/api/voice", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions/{id}/sdp", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions/{id}/end", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),

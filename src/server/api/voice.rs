@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -32,6 +32,28 @@ async fn stored<T: Send + 'static>(
         })
 }
 
+async fn voice_enabled() -> bool {
+    tokio::task::spawn_blocking(|| crate::session::Config::load_or_warn().voice.enabled)
+        .await
+        .unwrap_or(false)
+}
+
+async fn require_enabled() -> Result<(), Response> {
+    if voice_enabled().await {
+        Ok(())
+    } else {
+        Err(api_error_with_code_header(
+            ApiErrorCode::VoiceDisabled,
+            "Voice sessions are off. Enable the voice setting first.",
+        ))
+    }
+}
+
+fn current_profile(state: &AppState) -> String {
+    let profile = state.profile.read().unwrap();
+    profile.clone()
+}
+
 fn describe(connection: &Connection) -> serde_json::Value {
     json!({
         "provider": connection.provider,
@@ -46,6 +68,9 @@ pub async fn get_voice(State(state): State<Arc<AppState>>) -> Response {
         return response;
     }
     if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    if let Err(response) = require_enabled().await {
         return response;
     }
     let connection = match stored(providers::load).await {
@@ -66,14 +91,15 @@ pub async fn put_voice(
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
+    if let Err(response) = require_enabled().await {
+        return response;
+    }
     let seen = match stored(|| Ok(providers::changes())).await {
         Ok(seen) => seen,
         Err(response) => return response,
     };
-    let saved = match stored(providers::load).await {
-        Ok(saved) => saved,
-        Err(response) => return response,
-    };
+    // A saved file that cannot be read must not block setting up a new one.
+    let saved = stored(providers::load).await.unwrap_or_default();
     let (connection, seconds) = match providers::connect(request, saved).await {
         Ok(tested) => tested,
         Err(e) => return e.into_response(),
@@ -97,6 +123,9 @@ pub async fn delete_voice(
     State(_state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
 ) -> Response {
+    if let Err(response) = require_enabled().await {
+        return response;
+    }
     match stored(providers::forget).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(response) => response,
@@ -106,13 +135,21 @@ pub async fn delete_voice(
 pub async fn post_voice_session(
     State(state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
-    body: Result<Json<providers::ConnectRequest>, JsonRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    match body {
-        Ok(_) => {}
-        Err(rejection) => return rejection.into_response(),
-    };
-    let voice_enabled = true; // TODO: read from state.config.voice.enabled when available
+    if let Err(rejection) = body {
+        return rejection.into_response();
+    }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    let voice_enabled = voice_enabled().await;
+    if !voice_enabled {
+        return api_error_with_code_header(
+            ApiErrorCode::VoiceDisabled,
+            "Voice sessions are off. Enable the voice setting first.",
+        );
+    }
     let read_only = state.read_only;
     let cityhall_mode = state.cityhall_mode;
 
@@ -127,10 +164,7 @@ pub async fn post_voice_session(
         Err(e) => return e.into_response(),
     };
 
-    let profile = {
-        let profile_guard = state.profile.read().unwrap();
-        profile_guard.clone()
-    };
+    let profile = current_profile(&state);
 
     let session = match VoiceRegistry::instance().start(
         &profile,
@@ -147,13 +181,16 @@ pub async fn post_voice_session(
 }
 
 pub async fn get_voice_session(State(state): State<Arc<AppState>>) -> Response {
+    if let Some(response) = read_only_block(&state) {
+        return response;
+    }
     if let Some(response) = cityhall_block(&state) {
         return response;
     }
-    let profile = {
-        let profile_guard = state.profile.read().unwrap();
-        profile_guard.clone()
-    };
+    if let Err(response) = require_enabled().await {
+        return response;
+    }
+    let profile = current_profile(&state);
     let registry = VoiceRegistry::instance();
     if let Some(session) = registry.get(&profile) {
         let described = session.describe();
@@ -163,28 +200,58 @@ pub async fn get_voice_session(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+fn active_session(profile: &str, id: &str) -> Result<(), Response> {
+    match VoiceRegistry::instance().get(profile) {
+        Some(session) if session.id == id => Ok(()),
+        _ => Err(api_error_with_code_header(
+            ApiErrorCode::VoiceNotConfigured,
+            "No such voice session for this profile.",
+        )),
+    }
+}
+
 pub async fn post_voice_sdp(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
     _guard: ElevatedMutationGuard,
     body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
-    let _offer = match body {
-        Ok(o) => o,
-        Err(e) => return e.into_response(),
-    };
+    if let Err(e) = body {
+        return e.into_response();
+    }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    if let Err(response) = require_enabled().await {
+        return response;
+    }
+    let profile = current_profile(&state);
+    if let Err(response) = active_session(&profile, &id) {
+        return response;
+    }
     Json(json!({ "status": "sdp_recorded" })).into_response()
 }
 
 pub async fn post_voice_end(
     State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
     _guard: ElevatedMutationGuard,
 ) -> Response {
-    let profile = {
-        let profile_guard = state.profile.read().unwrap();
-        profile_guard.clone()
-    };
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    if let Err(response) = require_enabled().await {
+        return response;
+    }
+    let profile = current_profile(&state);
     let registry = VoiceRegistry::instance();
     if let Some(session) = registry.get(&profile) {
+        if session.id != id {
+            return api_error_with_code_header(
+                ApiErrorCode::VoiceNotConfigured,
+                "No such voice session for this profile.",
+            );
+        }
         if let Err(e) = registry.end(&profile, &session.id) {
             return e.into_response();
         }
@@ -193,10 +260,21 @@ pub async fn post_voice_end(
 }
 
 pub async fn voice_call_ws(
+    Path(id): Path<String>,
     ws: axum::extract::WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> Response {
     if let Some(response) = read_only_block(&state) {
+        return response;
+    }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    if let Err(response) = require_enabled().await {
+        return response;
+    }
+    let profile = current_profile(&state);
+    if let Err(response) = active_session(&profile, &id) {
         return response;
     }
     ws.on_upgrade(|ws| async move {

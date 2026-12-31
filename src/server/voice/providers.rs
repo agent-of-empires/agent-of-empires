@@ -45,8 +45,11 @@ impl Provider {
             .header(header::AUTHORIZATION, format!("Bearer {key}"))
             .header(header::CONTENT_TYPE, "application/json")
             .json(&serde_json::json!({
-                "model": connection.model,
-                "voice": connection.voice,
+                "session": {
+                    "type": "realtime",
+                    "model": connection.model,
+                    "audio": { "output": { "voice": connection.voice } },
+                }
             }))
             .timeout(Duration::from_secs(10))
             .send()
@@ -58,14 +61,20 @@ impl Provider {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(VoiceError::new(
+            tracing::warn!(target: "voice.provider", status = %status, "provider refused the request: {body}");
+            let (code, message) =
                 if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    VoiceErrorCode::VoiceSignInRefused
+                    (
+                        VoiceErrorCode::VoiceSignInRefused,
+                        "The voice provider refused the sign-in. Check the API key and try again.",
+                    )
                 } else {
-                    VoiceErrorCode::VoiceFailed
-                },
-                format!("Provider error {status}: {body}"),
-            ));
+                    (
+                        VoiceErrorCode::VoiceFailed,
+                        "The voice provider could not complete the request. Try again.",
+                    )
+                };
+            return Err(VoiceError::new(code, message));
         }
 
         let secret: ClientSecret = response.json().await.map_err(|_| {
@@ -77,7 +86,7 @@ impl Provider {
 
     /// Provider sideband WebSocket URL for the Daemon to connect with the key.
     pub fn sideband_url(&self, _connection: &Connection, call_id: &str) -> String {
-        format!("https://api.openai.com/v1/realtime/sessions/{}", call_id)
+        format!("wss://api.openai.com/v1/realtime?call_id={call_id}")
     }
 
     /// Map a provider-specific event to a neutral VoiceEvent.
@@ -350,7 +359,14 @@ impl VoiceErrorCode {
             VoiceErrorCode::VoiceFailed => ApiErrorCode::VoiceFailed,
             VoiceErrorCode::VoiceChanged => ApiErrorCode::VoiceChanged,
             VoiceErrorCode::VoiceSdpExchangeFailed => ApiErrorCode::VoiceSdpExchangeFailed,
-            _ => ApiErrorCode::VoiceNotConfigured,
+            VoiceErrorCode::VoiceReadOnly => ApiErrorCode::ReadOnly,
+            VoiceErrorCode::VoiceCityhallMode => ApiErrorCode::CityhallMode,
+            VoiceErrorCode::VoiceToolDenied => ApiErrorCode::VoiceToolDenied,
+            VoiceErrorCode::VoiceToolTimeout => ApiErrorCode::VoiceToolTimeout,
+            VoiceErrorCode::VoiceToolConfirmationRequired => {
+                ApiErrorCode::VoiceToolConfirmationRequired
+            }
+            VoiceErrorCode::VoiceToolRateLimited => ApiErrorCode::VoiceToolRateLimited,
         }
     }
 }

@@ -804,6 +804,20 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route(
+            "/api/voice/sessions",
+            get(api::get_voice_session)
+                .post(api::post_voice_session)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/sdp",
+            post(api::post_voice_sdp).layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/end",
+            post(api::post_voice_end).layer(read_only.clone()),
+        )
+        .route(
             "/api/voice/sessions/{id}/ws",
             get(api::voice_call_ws).layer(read_only.clone()),
         )

@@ -192,6 +192,13 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
                 ..page("speech", "Speech")
             },
             SettingsPage {
+                blurb: Some("Talk to AoE with realtime voice sessions."),
+                intro: Some("Turn on realtime voice sessions and choose how a call connects."),
+                keywords: &["voice", "realtime", "talk", "microphone"],
+                sections: &["voice"],
+                ..page("voice", "Voice")
+            },
+            SettingsPage {
                 blurb: Some("Sessions your suggestion plugins propose."),
                 intro: Some("Sessions your suggestion plugins propose, and how they start."),
                 tui: false,

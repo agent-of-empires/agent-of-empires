@@ -206,6 +206,7 @@ const SCHEMA_BACKED_TABS = new Set<TabId>([
   "defaults",
   "sandbox",
   "worktrees",
+  "voice",
   "theme",
   "tmux",
   "idle-and-sleep",
@@ -1087,6 +1088,16 @@ export function SettingsView({
             readOnly={readOnly}
             onSuggested={countSuggestedWords}
             showSuggested={anchorRequest?.id === SUGGEST_WORDS_ROW.id ? anchorRequest : null}
+          />
+        );
+      case "voice":
+        return (
+          <SchemaSection
+            {...common}
+            title="Voice"
+            description="Realtime voice sessions that talk to AoE with your tools."
+            section="voice"
+            values={settings?.voice ?? {}}
           />
         );
       case "suggestions":
