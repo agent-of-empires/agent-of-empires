@@ -119,7 +119,7 @@ fn load_fresh_cache_for(current_version: &str) -> Option<UpdateCache> {
         return None;
     }
     tracing::debug!(
-        target: "update.cache",
+        target: "update.cache.hit",
         age_hours = age.whole_hours(),
         latest = %cache.latest_version,
         "update cache hit"

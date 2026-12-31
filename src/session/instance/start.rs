@@ -374,7 +374,7 @@ impl Instance {
             .as_ref()
             .ok_or(LifecycleReservationError::Superseded)?;
         anyhow::ensure!(
-            self.view == View::Terminal
+            self.runtime == View::Terminal
                 && self.lifecycle_generation == key.generation
                 && intent.id == key.id
                 && intent.generation == key.generation

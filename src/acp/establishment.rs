@@ -3768,7 +3768,7 @@ mod tests {
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("agent-switch-source", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.agent_name = Some("claude".into());
         row.agent_model = Some("source-model".into());
@@ -3827,7 +3827,7 @@ mod tests {
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("rejected-live-fresh", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.acp_session_id = Some("original".into());
         row.agent_session_id = Some("terminal-original".into());
@@ -3885,7 +3885,7 @@ mod tests {
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("unissued-stop", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.resume_intent = ResumeIntent::Use("retained".into());
         let previous = AttemptId(uuid::Uuid::new_v4());
@@ -3957,7 +3957,7 @@ mod tests {
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("fresh-retry", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.acp_session_id = Some("old-conversation".into());
         let recovery = EstablishmentRecovery {
@@ -4007,7 +4007,7 @@ mod tests {
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("durable-launch", home.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.acp_session_id = Some("retained".into());
         let initial = row.arm_acp_establishment(&storage, None).unwrap();
@@ -4074,7 +4074,7 @@ mod tests {
         let home = crate::session::test_support::isolate_app_dir();
         let storage = Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("deferred-creation", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         let mut rows = Vec::new();
         row.status = Status::Idle;
         insert_created_instance(&mut rows, &mut row, &storage).unwrap();
