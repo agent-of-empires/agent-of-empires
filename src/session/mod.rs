@@ -2048,7 +2048,7 @@ mod tests {
         create_profile("source").unwrap();
         let storage = Storage::new_unwatched("source").unwrap();
         let mut pending = Instance::new("pending", temp.path().to_str().unwrap());
-        pending.view = View::Structured;
+        pending.runtime = View::Structured;
         pending.status = Status::Idle;
         storage
             .update(|rows, _| {

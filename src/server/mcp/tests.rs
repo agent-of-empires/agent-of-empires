@@ -702,7 +702,7 @@ fn structured_session(id: &str) -> Instance {
     let mut inst = Instance::new(id, &format!("/tmp/aoe-{id}"));
     inst.id = id.to_string();
     inst.source_profile = "default".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = crate::session::Status::Idle;
     inst
 }

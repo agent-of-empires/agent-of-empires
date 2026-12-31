@@ -1201,7 +1201,7 @@ pub fn plan_instance(
                 // Structured fork: force the structured view, seed the parent for the ACP
                 // session/fork handshake, and replay history into the (empty) event store on first
                 // connect.
-                instance.view = crate::session::View::Structured;
+                instance.runtime = crate::session::View::Structured;
                 instance.fork_pending = Some(parent_acp_session_id);
                 instance.fork_source_store = source_store;
                 instance.import_pending = Some(true);
@@ -1695,7 +1695,7 @@ pub mod structured {
             );
             return;
         }
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         // Pin the per-agent default model so the composer shows it and the session stays on it
         // (mirrors the CLI and web create paths).
         let defaults = config.acp.acp_defaults_for(&instance.tool);
@@ -2947,7 +2947,7 @@ mod tests {
         // and import_pending replays history into the fresh event store. A
         // regression on any of the three should fail here, not only in the
         // aggregate structured e2e.
-        assert_eq!(inst.view, crate::session::View::Structured);
+        assert_eq!(inst.runtime, crate::session::View::Structured);
         assert_eq!(inst.fork_pending.as_deref(), Some("parent-acp-id"));
         assert_eq!(inst.import_pending, Some(true));
         // Structured fork does not pre-pin an agent id (the adapter mints the

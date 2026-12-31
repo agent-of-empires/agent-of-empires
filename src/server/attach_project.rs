@@ -580,7 +580,7 @@ mod tests {
         let (main, _) = crate::git::test_support::init_repo();
         let (added, _) = crate::git::test_support::init_repo();
         let mut row = crate::session::Instance::new("Host", main.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = support::build_test_app_state(vec![row.clone()]);
         support::refresh_canonical_metadata_for_test(&state).await;
@@ -612,7 +612,7 @@ mod tests {
             .create_worktree("feature", &shared, true, None)
             .unwrap();
         let mut row = Instance::new("First", shared.to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.worktree_info = Some(WorktreeInfo {
             branch: "feature".into(),
             main_repo_path: main.path().to_str().unwrap().into(),
@@ -731,7 +731,7 @@ mod tests {
         let hook = support::install_blocking_before_session_hook(barrier.path(), "attach");
         let mut inst =
             crate::session::Instance::new("attach-4116", barrier.path().to_str().unwrap());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.resume_intent = crate::session::ResumeIntent::Use("retained-attach-hook".into());
         let id = inst.id.clone();
@@ -767,7 +767,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
         let mut inst = support::workspace_instance("attach-ws", dir.path());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         support::select_retained_for_test(&mut inst);
         inst.status = crate::session::Status::Idle;
         let id = inst.id.clone();
@@ -789,7 +789,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut inst =
             crate::session::Instance::new("attach-switched-agent", dir.path().to_str().unwrap());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.tool = "claude".to_string();
         inst.agent_name = Some("codex".to_string());

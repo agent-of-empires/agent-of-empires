@@ -490,12 +490,12 @@ fn a_resume_less_takeover_carries_only_a_structured_row_onto_claude() {
     check(&mut row, "b", "", "claude", false);
     row.agent_name = Some("b".into());
     check(&mut row, "claude", "", "claude", false);
-    row.view = Structured;
+    row.runtime = Structured;
     check(&mut row, "claude", "", "claude", true);
     let agents = crate::acp::AgentRegistry::with_defaults();
     assert!(row.acp_transcript_cli_resumable(&agents, "claude"));
     assert!(!row.terminal_resumes_acp_transcript(&agents, "claude"));
-    (row.view, row.agent_name) = (Terminal, None);
+    (row.runtime, row.agent_name) = (Terminal, None);
     // The alias runs the built-in, and so does a command that isn't the declared one.
     check(&mut row, "claude", "claude", "b", true);
     check(&mut row, "b", "claude --model sonnet", "claude", true);
@@ -531,7 +531,7 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
     instance.source_profile = profile;
     instance.tool = "claude".into();
     instance.command = "claude".into();
-    instance.view = crate::session::View::Structured;
+    instance.runtime = crate::session::View::Structured;
     let observed = instance
         .asserted_resume_binding(sid, Some(&source))
         .unwrap()
