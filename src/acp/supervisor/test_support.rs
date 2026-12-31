@@ -1606,7 +1606,7 @@ for line in sys.stdin:
     }
 
     pub async fn started(&self) -> (u32, crate::process::ProcessBirthFingerprint) {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let pid = std::fs::read_to_string(&self.pid_file)
                     .ok()
@@ -1642,7 +1642,7 @@ for line in sys.stdin:
     }
 
     pub async fn wait_for_call(&self, method: &str, count: usize) {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while self
                 .calls()
                 .iter()
