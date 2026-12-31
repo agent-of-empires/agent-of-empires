@@ -48,9 +48,9 @@ type ServerMessage =
   | { kind: "protocol"; version?: number }
   | {
       kind: "reduced_state";
+      seq?: number;
       state?: ReducedState;
       unchanged?: string[];
-      seq?: number;
     }
   | {
       kind: "transcript_snapshot";
@@ -337,8 +337,6 @@ export function useAcpConnection(
       else receive(action);
     };
 
-    let snapshotApplied = false;
-
     // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
     // `boundBase` marks a bounded reset: rows the tail failed to replace are stale, so they go before the snapshot.
     const startTailRecovery = (
@@ -395,7 +393,7 @@ export function useAcpConnection(
         case "heartbeat":
           return;
         case "lagged":
-          snapshotApplied = false;
+          dispatch({ kind: "native_authority_pending" });
           setSnapshotSeen(false);
           dispatch({
             kind: "lagged",
@@ -414,23 +412,17 @@ export function useAcpConnection(
             state: reduced,
             unchanged,
             seq,
-          } = data as {
-            state?: ReducedState;
-            unchanged?: string[];
-            seq?: number;
-          };
+          } = data as { seq?: number; state?: ReducedState; unchanged?: string[] };
           if (!reduced) return;
           lastActivityRef.current = Date.now();
           setSnapshotSeen(true);
-          receive({
+          // The reducer rejects a snapshot older than the replay, so the buffer must not take one as applied.
+          (seq !== undefined && seq < lastSeqRef.current ? dispatch : receive)({
             kind: "reduced_state",
             state: reduced,
             unchanged: unchanged ?? [],
             seq,
           });
-          // `snapshotSeen` vouches for the state on screen, so the first one cannot wait behind a chunk.
-          if (!snapshotApplied) flush();
-          snapshotApplied = true;
           return;
         }
         case "transcript_snapshot": {
@@ -497,8 +489,8 @@ export function useAcpConnection(
       const myGen = dialGenRef.current;
       const isCurrentDial = () => !cancelled && dialGenRef.current === myGen;
       setStatus("connecting");
-      snapshotApplied = false;
       setSnapshotSeen(false);
+      dispatch({ kind: "native_authority_pending" });
       void (async () => {
         // Replay is best effort and the socket's `since=` covers the gap, so a hung fetch must not block the dial.
         // On timeout the replay is aborted so a late snapshot cannot overwrite rows the socket has since updated.
@@ -549,11 +541,13 @@ export function useAcpConnection(
         ws.onerror = () => {
           if (!isCurrentDial()) return;
           setStatus("error");
+          dispatch({ kind: "native_authority_pending" });
           setSnapshotSeen(false);
         };
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
+          dispatch({ kind: "native_authority_pending" });
           setStatus("closed");
           setSnapshotSeen(false);
           wsRef.current = null;

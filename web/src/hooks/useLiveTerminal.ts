@@ -48,6 +48,8 @@ export interface LiveTerminalState {
   /** Which kind of window holds control, when this socket isn't the owner and the Daemon says (#5543). */
   ownerKind: LiveOwnerKind | null;
   transport: "grid" | "snapshot" | null;
+  launchAtDial?: string;
+  agentLaunchAt?: string;
   /** Why the server is on the snapshot fallback, when it said. */
   transportReason: "pipe_owned" | null;
   /** The agent exited and left a dead pane; redialing cannot help until it is restarted. */
@@ -80,15 +82,20 @@ function ownerKindOf(msg: object): LiveOwnerKind | null {
 }
 
 export function useLiveTerminal(
-  sessionId: string | null,
+  targetId: string | null,
   readOnly: boolean,
   wsPath: string = "live-ws",
   onClipboard?: (text: string) => void,
   /** The server confirmed this socket's grid transport, so it holds the pane pipe. */
   onGridTransport?: () => void,
   onInputFailure?: (reason: InputFailure) => void,
+  agent?: { errorHeld: boolean; starting: boolean; launchAt?: string },
 ) {
-  const handleClipboard = useEffectEvent((text: string) => onClipboard?.(text));
+  const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
+  const handleClipboard = useEffectEvent((text: string, launchAt?: string) => {
+    if (readOnly || agent?.errorHeld || !text) return;
+    if (agent?.launchAt === state.launchAtDial || agent?.launchAt === launchAt) onClipboard?.(text);
+  });
   const handleGridTransport = useEffectEvent(() => onGridTransport?.());
   const handleInputFailure = useEffectEvent((reason: InputFailure) => onInputFailure?.(reason));
   const wsRef = useRef<WebSocket | null>(null);
@@ -118,18 +125,26 @@ export function useLiveTerminal(
     claimAfterResizeRef.current = undefined;
     pendingClaimRef.current = null;
   }, []);
+  const sessionId = agent?.errorHeld && !state.paneDead ? null : targetId;
+  const agentRef = useRef(agent);
   const readOnlyRef = useRef(readOnly);
   useLayoutEffect(() => {
-    readOnlyRef.current = readOnly;
-    if (readOnly) {
+    agentRef.current = agent;
+    const listed = agent?.launchAt;
+    const replaced =
+      state.connected &&
+      listed &&
+      (state.launchAtDial || state.transport) &&
+      listed !== state.launchAtDial &&
+      (!state.transport || listed !== state.agentLaunchAt);
+    readOnlyRef.current = readOnly || !!agent?.errorHeld || !!replaced;
+    if (readOnlyRef.current) {
       pendingInputRef.current = [];
-      desiredRef.current.resize = null;
+      if (readOnly) desiredRef.current.resize = null;
       claimOnOpenRef.current = false;
       cancelDeferredClaim();
     }
-  }, [readOnly, cancelDeferredClaim]);
-
-  const { state, read, setState } = useSnapshotStore(() => INITIAL_STATE);
+  }, [readOnly, agent, state.connected, state.launchAtDial, state.transport, state.agentLaunchAt, cancelDeferredClaim]);
 
   const sendIfOpen = useCallback((data: string | ArrayBufferView<ArrayBuffer>) => {
     const ws = wsRef.current;
@@ -253,11 +268,13 @@ export function useLiveTerminal(
       discardPendingInput();
       ownerKnownRef.current = false;
       // A replaced socket's onclose returns early, so its ownership must not outlive it here.
-      setState((prev) =>
-        prev.ownerKnown || prev.isOwner || prev.ownerKind !== null
-          ? { ...prev, isOwner: false, ownerKnown: false, ownerKind: null }
-          : prev,
-      );
+      setState((prev) => ({
+        ...prev,
+        launchAtDial: agentRef.current?.launchAt,
+        isOwner: false,
+        ownerKnown: false,
+        ownerKind: null,
+      }));
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const url = wsPath.startsWith("/")
         ? `${proto}//${location.host}${wsPath}`
@@ -339,10 +356,13 @@ export function useLiveTerminal(
         if (msg.type === "transport") {
           const transport = msg.grid ? "grid" : "snapshot";
           const transportReason = msg.grid ? null : (msg.reason ?? null);
+          const agentLaunchAt = msg.agent_launch_at;
           setState((prev) =>
-            prev.transport === transport && prev.transportReason === transportReason
+            prev.transport === transport &&
+            prev.transportReason === transportReason &&
+            prev.agentLaunchAt === agentLaunchAt
               ? prev
-              : { ...prev, transport, transportReason },
+              : { ...prev, transport, transportReason, agentLaunchAt },
           );
           if (msg.grid) handleGridTransport();
           return;
@@ -352,8 +372,7 @@ export function useLiveTerminal(
           return;
         }
         if (msg.type === "clipboard") {
-          if (msg.text.length === 0) return;
-          handleClipboard(msg.text);
+          handleClipboard(msg.text, msg.agent_launch_at);
           return;
         }
         if (msg.type !== "frame" && msg.type !== "patch") return;
@@ -425,6 +444,7 @@ export function useLiveTerminal(
 
       ws.onclose = (event: CloseEvent) => {
         if (disposed || wsRef.current !== ws) return;
+        cancelDeferredClaim();
         discardPendingInput();
         disposeInflater();
         if (probedSocket === ws) stopProbe();
@@ -471,6 +491,7 @@ export function useLiveTerminal(
     const tryAutoReconnect = (resumed = false) => {
       // A pending redial reconnects from its socket's onclose, after the server releases the old claim.
       if (redialRef.current) return;
+      if (read().paneDead && (agentRef.current?.errorHeld || agentRef.current?.starting)) return;
       const ws = wsRef.current;
       const readyState = ws?.readyState;
       const now = Date.now();
@@ -725,8 +746,15 @@ export function useLiveTerminal(
     redialNow(true);
   }, [redialNow]);
 
+  const captureSocket = useCallback(() => {
+    const socket = wsRef.current;
+    return () =>
+      socket !== null && socket === wsRef.current && socket.readyState <= WebSocket.OPEN && !readOnlyRef.current;
+  }, []);
+
   return {
     state,
+    captureSocket,
     sendData,
     sendPaste,
     submitPaste,

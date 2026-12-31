@@ -10,8 +10,8 @@ export const FLUSH_FALLBACK_MS = 100;
 export interface ActionBuffer {
   /** Applies what waits, then `action`, so the reducer sees every action in the order it was made. */
   dispatch: Dispatch<Action>;
-  /** Takes a live socket action. A chunk waits, with the control snapshot behind it; anything else applies at once,
-   *  so a turn or card change still renders on its own. */
+  /** Takes a live socket action. A chunk waits, as does a control snapshot that only moves its position; anything
+   *  else applies at once, so readiness, connection, turn and card changes are never a frame late. */
   receive: Dispatch<Action>;
   flush: () => void;
   drop: () => void;
@@ -25,11 +25,18 @@ function isChunk(action: Action): boolean {
   return typeof event === "object" && ("AgentMessageChunk" in event || "AgentThoughtChunk" in event);
 }
 
+/** All a snapshot says apart from where it was taken. Every other field counts, including ones added later. */
+function controlKey({ state, unchanged }: Extract<Action, { kind: "reduced_state" }>): string {
+  return JSON.stringify([{ ...state, last_seq: 0, updated_at: 0, thinking: !!state.thinking }, unchanged]);
+}
+
 export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
   let pending: Action[] = [];
   let frame = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const drop = () => {
+  // The last snapshot's key, while nothing but chunks has been applied since.
+  let snapshotKey: string | null = null;
+  const cancel = () => {
     cancelAnimationFrame(frame);
     clearTimeout(timer);
     pending = [];
@@ -37,19 +44,30 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
   const flush = () => {
     const actions = pending;
     if (actions.length === 0) return;
-    drop();
+    cancel();
     apply({ kind: "batch", actions });
   };
   const dispatch = (action: Action) => {
+    snapshotKey = null;
     flush();
     apply(action);
   };
   return {
-    drop,
+    drop: () => {
+      cancel();
+      snapshotKey = null;
+    },
     flush,
     dispatch,
     receive: (action: Action) => {
-      if (!isChunk(action) && (action.kind !== "reduced_state" || pending.length === 0)) {
+      if (action.kind === "reduced_state") {
+        const key = controlKey(action);
+        if (key !== snapshotKey || pending.length === 0) {
+          dispatch(action);
+          snapshotKey = key;
+          return;
+        }
+      } else if (!isChunk(action)) {
         dispatch(action);
         return;
       }

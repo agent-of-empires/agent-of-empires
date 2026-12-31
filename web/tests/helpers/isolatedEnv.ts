@@ -55,11 +55,14 @@ export const HOST_STATE_VARS = new Set([
   "AOE_PROJECT_FIFO_TEST_ENTERED",
   "AOE_HOOK_ATOMIC_UMASK_CHILD_BASE",
   "AOE_PRIME_CENSUS_CHILD",
+  "AOE_PRIME_CENSUS_READY",
   "AOE_RUNNER_EXPIRY_CHILD",
+  "AOE_TEST_ACP_RUNNER_EXE",
   "AOE_TUI_TEST_CHILD",
   "AOE_TUI_TEST_ENTERED",
   "AOE_UDS_UMASK_TEST_CHILD",
   "AOE_UDS_UMASK_TEST_ENTERED",
+  "AOE_VT_BRIDGE_TEST_SOCKET",
   "AOE_GITHUB_CLONE_BASE", // redirects plugin clones at a host path or tree
   // Set by aoe for the sandbox MCP forwarder it spawns (a credential
   // reference plus the session it belongs to); a host value could only
@@ -70,6 +73,7 @@ export const HOST_STATE_VARS = new Set([
   "AOE_SERVE_INSTANCE_ID", // identifies a host daemon process as this one
   "AOE_SERVE_PASSPHRASE", // host credential for the daemon's own auth
   "AOE_SERVE_PORT", // would move the private daemon off the port the harness probes
+  "AOE_SERVE_TOKEN", // would replace the fixture's Daemon credential
   // Names one launch's publication. The launch routes its own value into the
   // pane, so a host shell exporting it would only make a hook or an
   // `extract-session-id` call read a launch that is not this run's.

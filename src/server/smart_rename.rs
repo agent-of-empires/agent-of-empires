@@ -342,9 +342,11 @@ pub(crate) async fn apply_auto_title(
                         )
                         .is_err()
                         {
-                            return Err(SmartRenameError::Skipped(format!(
+                            let taken = format!(
                                 "Another session in this folder is already titled \"{title}\""
-                            )));
+                            );
+                            apply_title_outcome(instances, &id_owned, None, force);
+                            return Err(SmartRenameError::Skipped(taken));
                         }
                     }
                     Ok(apply_title_outcome(instances, &id_owned, new_title, force))
@@ -570,6 +572,11 @@ mod tests {
         let in_memory = state.instances.read().await.clone();
         for rows in [&persisted, &in_memory] {
             assert_eq!(title_of(rows, &target_id), "Franks");
+            let target = rows.iter().find(|row| row.id == target_id).unwrap();
+            assert!(
+                target.smart_rename_attempted,
+                "a taken title is not asked for again"
+            );
             assert_eq!(title_of(rows, &manual_id), "Regenerated title");
         }
     }

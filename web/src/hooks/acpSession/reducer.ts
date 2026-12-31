@@ -6,6 +6,8 @@ import {
   applyReducedState,
   deriveTurnActive,
   emptyAcpState,
+  nativeInputAvailable,
+  revokeNativeAuthority,
   mergePrependedActivity,
   mergeServerRows,
   mergeSnapshotRows,
@@ -42,6 +44,7 @@ export type Action =
       unchanged: string[];
       seq?: number;
     }
+  | { kind: "native_authority_pending" }
   | {
       kind: "frames";
       frames: AcpFrame[];
@@ -129,7 +132,11 @@ export type Action =
   | { kind: "edit_queued_prompt"; id: string; text: string }
   | { kind: "clear_queue"; ids: ReadonlySet<string>; keepPending?: boolean }
   | { kind: "defer_queue_posts"; ids: ReadonlySet<string>; defer: boolean }
-  | { kind: "hydrate_server_queue"; rows: ServerQueuedPrompt[] }
+  | {
+      kind: "hydrate_server_queue";
+      rows: ServerQueuedPrompt[];
+      queueAtRead: QueuedPrompt[];
+    }
   | { kind: "confirm_queued_prompt"; id: string; text?: string }
   | { kind: "dismiss_primer" }
   /** `retriedError` marks a Retry from the startup error banner, which replaces the banner with the startup line. */
@@ -138,6 +145,7 @@ export type Action =
       kind: "restart_failed";
       epoch: number;
       message: string;
+      code?: string;
     }
   | { kind: "dismiss_compaction_reminder" }
   | { kind: "dismiss_rejected_prompt"; id: string }
@@ -365,6 +373,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
     }
     case "reduced_state":
       return applyReducedState(state, action.state, action.unchanged, action.seq);
+    case "native_authority_pending":
+      return revokeNativeAuthority(state);
     case "frames": {
       // Frames feed control state; the transcript comes from the server-folded rows.
       let next = action.frames.reduce(applyEvent, state);
@@ -416,8 +426,6 @@ export function reducer(state: AcpState, action: Action): AcpState {
         currentModeId: state.currentModeId ?? hs.currentModeId,
         availableCommands: state.availableCommands.length > 0 ? state.availableCommands : hs.availableCommands,
         configOptions: state.configOptions.length > 0 ? state.configOptions : hs.configOptions,
-        // The assignment can sit only in the prefix, and a forwarded `/new` clears the stored id.
-        sessionAssigned: state.sessionAssigned || hs.sessionAssigned,
       };
     }
     case "lagged":
@@ -446,6 +454,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         promptRecoveries,
         startupError: action.message,
         startupCause: action.cause,
+        startupRefusalCode: undefined,
       };
     }
     case "prompt_answered": {
@@ -469,6 +478,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
             ? null
             : state.interactionError,
         pendingApprovals,
+        originalDecisionNonces: state.originalDecisionNonces.filter((nonce) => nonce !== action.nonce),
         locallyResolved: [...state.locallyResolved, action.nonce],
       };
     }
@@ -484,6 +494,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
             ? null
             : state.interactionError,
         pendingElicitations,
+        originalDecisionNonces: state.originalDecisionNonces.filter((nonce) => nonce !== action.nonce),
         locallyResolved: [...state.locallyResolved, action.nonce],
         optimisticRows: appendElicitationAnswerRow(state.optimisticRows, action.nonce, answers),
       };
@@ -508,6 +519,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...(!action.keepErrors && {
           startupError: null,
           startupCause: null,
+          startupRefusalCode: undefined,
           // A Retry still running keeps its line.
           retriedError: state.restartInFlight ? state.retriedError : null,
           restartFailure: null,
@@ -517,7 +529,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
           ? state.inflightPromptIds
           : state.inflightPromptIds.concat(id),
         promptSeq: state.promptSeq + 1,
-        turnActive: true,
+        turnActive: nativeInputAvailable(state) || state.serverTurnActive,
       };
     }
     case "prompt_send_rejected":
@@ -613,6 +625,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, queuedPrompts: state.queuedPrompts.concat(entry) };
     }
     case "dequeue_prompt":
+      // Even an already-removed row gets a new queue snapshot: the final
+      // acknowledgement must fence reads begun during optimistic delivery.
       return {
         ...state,
         queuedPrompts: state.queuedPrompts.filter((q) => q.id !== action.id),
@@ -640,7 +654,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, unresolvedRemovals: action.unresolved ? [...rest, action.id] : rest };
     }
     case "hydrate_server_queue":
-      return hydrateServerQueue(state, action.rows);
+      return state.queuedPrompts === action.queueAtRead ? hydrateServerQueue(state, action.rows) : state;
     case "confirm_queued_prompt":
       return mapQueued(state, action.id, (q) => {
         if (action.text !== undefined && (!q.pending || q.text !== action.text)) return q;
@@ -664,13 +678,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...(action.retriedError !== undefined && {
           startupError: null,
           startupCause: null,
+          startupRefusalCode: undefined,
           retriedError: action.retriedError,
         }),
       };
     case "restart_failed":
-      // A failure answered after the replacement's own startup error still failed the restart.
+      // Only a startup error that ended this restart can claim its late failure.
       if (action.epoch !== state.restartEpoch)
-        return state.startupError !== null && state.retriedError === null
+        return action.epoch + 1 === state.restartEpoch && state.startupError !== null && state.retriedError === null
           ? { ...state, restartFailedStart: true }
           : state;
       // A refused Retry fails like the start it retried.
@@ -680,6 +695,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
           restartInFlight: false,
           restartEpoch: state.restartEpoch + 1,
           startupError: action.message,
+          startupRefusalCode: action.code,
         };
       return { ...state, restartFailure: action.message };
     case "dismiss_compaction_reminder":

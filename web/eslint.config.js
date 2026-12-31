@@ -57,6 +57,12 @@ export default defineConfig([
     },
   },
   {
+    files: ["src/lib/api.ts"],
+    rules: {
+      "@typescript-eslint/no-unsafe-assignment": "error",
+    },
+  },
+  {
     // Test specs match ANSI escape codes in regexes by design (terminal output).
     // Playwright fixture callbacks use `use(value)`; eslint-plugin-react-hooks v7
     // misidentifies these as the React `use` hook.
