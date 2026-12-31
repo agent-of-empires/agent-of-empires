@@ -41,7 +41,7 @@ import { pluginSettingsPath } from "./components/settings/settingsRoutes";
 import { SETTINGS_BACK_EVENT, settingsSubPageOf, type SettingsSubPage } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
-import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
+import { diffSelectionStale, keptSelectionListed, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
@@ -1461,6 +1461,11 @@ function AppContent({
   // diffSelectionStale so it can be unit-tested. See #1810.
   if (activeSessionId && diffSelectionStale(selectedFile, diffFilesLoading, diffFiles)) {
     setSelectedFile(null);
+  } else if (selectedFile && keptSelectionListed(selectedFile, diffFilesLoading, diffFiles)) {
+    // The same copy for the Agent tab keeps its identity check with the selection.
+    const plain = { ...selectedFile, kept: false };
+    setSelectedFile(plain);
+    if (agentTabFor === selectedFile) setAgentTabFor(plain);
   }
 
   // Mount the paired shell on first activation and keep it mounted after.

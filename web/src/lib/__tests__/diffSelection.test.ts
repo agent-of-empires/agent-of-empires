@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { diffSelectionStale, selectedFileRevision } from "../diffSelection";
+import { diffSelectionStale, keptSelectionListed, selectedFileRevision } from "../diffSelection";
 import type { RichDiffFile } from "../types";
 
 const file = (path: string, repo_name?: string): RichDiffFile => ({
@@ -26,8 +26,13 @@ it("selectedFileRevision follows only the selected file's entry", () => {
   expect(selectedFileRevision(3, sel, [{ ...a, old_path: "old.ts" }])).not.toBe(base);
 });
 
-it("diffSelectionStale clears a plain pick that left the diff list, but keeps a kept one", () => {
+it("diffSelectionStale clears a plain pick that left the diff list, but keeps a kept one until the list shows it", () => {
   const files = [file("other.ts")];
   expect(diffSelectionStale({ path: "a.ts" }, false, files)).toBe(true);
   expect(diffSelectionStale({ path: "a.ts", kept: true }, false, files)).toBe(false);
+  // Moved, a pick waits for the list to catch up, then can go stale like any other.
+  expect(keptSelectionListed({ path: "a.ts", kept: true }, false, files)).toBe(false);
+  expect(keptSelectionListed({ path: "a.ts", kept: true }, true, [file("a.ts")])).toBe(false);
+  expect(keptSelectionListed({ path: "a.ts", kept: true }, false, [file("a.ts")])).toBe(true);
+  expect(keptSelectionListed({ path: "a.ts" }, false, [file("a.ts")])).toBe(false);
 });
