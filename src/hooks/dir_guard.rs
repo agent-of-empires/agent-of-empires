@@ -51,7 +51,7 @@ pub fn hook_base_path() -> PathBuf {
             return p;
         }
         // A test that spawns `aoe` cannot reach the thread-local.
-        if let Some(p) = std::env::var_os("AOE_HOOK_BASE") {
+        if let Some(p) = std::env::var_os("AOE_HOOK_BASE").filter(|p| !p.is_empty()) {
             return p.into();
         }
     }
@@ -657,6 +657,37 @@ mod tests {
     use serial_test::serial;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    #[serial(hook_base)]
+    fn hook_base_override_treats_empty_as_unset() {
+        use crate::session::test_support::EnvGuard;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("hooks");
+        let default = PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()));
+        for value in [
+            None,
+            Some(std::ffi::OsStr::new("")),
+            Some(custom.as_os_str()),
+        ] {
+            let _env = match value {
+                None => EnvGuard::unset(&["AOE_HOOK_BASE"]),
+                Some(value) => EnvGuard::set(&[("AOE_HOOK_BASE", value)]),
+            };
+            let expected = if value.is_some_and(|p| !p.is_empty()) {
+                &custom
+            } else {
+                &default
+            };
+            assert_eq!(hook_base_path(), *expected, "value={value:?}");
+            assert_eq!(
+                crate::hooks::status_file::hook_status_dir("instance").unwrap(),
+                expected.join("instance"),
+                "value={value:?}"
+            );
+        }
+    }
 
     #[test]
     #[serial(hook_base)]
