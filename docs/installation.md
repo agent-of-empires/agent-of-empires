@@ -94,6 +94,25 @@ If you installed shell completions as a static file, regenerate it afterwards so
 
 If an upgrade stops at a schema or Daemon check, see [Upgrades and recovery](upgrading.md).
 
+## Run as a login service
+
+On macOS and Linux, `aoe` can run its Daemon as a login service: a launchd
+agent on macOS, a systemd user unit on Linux. The service runs
+`aoe serve --foreground --no-open` and keeps it alive. For a profile other than
+the default, it passes `-p <profile>` and uses a service name for that profile.
+
+```bash
+aoe service install       # write, load and start the service
+aoe service status        # show the service file and whether it is running
+aoe service uninstall     # stop and remove the service
+```
+
+`aoe service install --no-start` writes the file without loading it, and
+`--binary PATH` points the service at another `aoe` executable. Run the command
+with the binary you want the service to use. The macOS agent loads at login and
+keeps the Daemon running; the systemd unit uses `Type=notify` and restarts on
+failure.
+
 ## Uninstalling
 
 ```bash

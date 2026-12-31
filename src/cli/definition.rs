@@ -23,6 +23,7 @@ use super::remove::RemoveArgs;
 use super::sandbox::SandboxCommands;
 use super::send::SendArgs;
 use super::serve::ServeArgs;
+use super::service::ServiceArgs;
 use super::session::SessionCommands;
 use super::settings::SettingsCommands;
 use super::setup::SetupArgs;
@@ -296,6 +297,9 @@ pub enum Commands {
     #[command(name = "__extract-session-id", hide = true)]
     ExtractSessionId(ExtractSessionIdArgs),
 
+    /// Install the Daemon as a login service (launchd or systemd)
+    Service(ServiceArgs),
+
     /// Uninstall Agent of Empires
     Uninstall(UninstallArgs),
 
@@ -387,6 +391,7 @@ pub fn command_name(command: &Commands) -> Option<&'static str> {
         Commands::Skill { .. } => "skill",
         Commands::Hooks { .. } => "hooks",
         Commands::Serve(_) => "serve",
+        Commands::Service(_) => "service",
         Commands::Url(_) => "url",
         Commands::Acp { .. } => "acp",
         Commands::AcpRunner(_) | Commands::PrimeRunner(_) => return None,

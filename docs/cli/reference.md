@@ -155,6 +155,10 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe acp switch-agent`↴](#aoe-acp-switch-agent)
 * [`aoe acp switch-account`↴](#aoe-acp-switch-account)
 * [`aoe acp switch-provider`↴](#aoe-acp-switch-provider)
+* [`aoe service`↴](#aoe-service)
+* [`aoe service install`↴](#aoe-service-install)
+* [`aoe service uninstall`↴](#aoe-service-uninstall)
+* [`aoe service status`↴](#aoe-service-status)
 * [`aoe uninstall`↴](#aoe-uninstall)
 * [`aoe update`↴](#aoe-update)
 * [`aoe migrate`↴](#aoe-migrate)
@@ -205,6 +209,7 @@ Use `aoe plugin commands` to list CLI commands from the selected Daemon.
 * `daemon` — Control the background aoe daemon; `start` is `aoe serve --no-open`, the other verbs are its `--stop`, `--status` and `--restart` flags
 * `url` — Print the URL of a running `aoe serve` daemon
 * `acp` — Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
+* `service` — Install the Daemon as a login service (launchd or systemd)
 * `uninstall` — Uninstall Agent of Empires
 * `update` — Update aoe to the latest release
 * `migrate` — Run pending migrations or restore complete original lifecycle authority. Stop the daemon with `aoe serve --stop` first. By default, also move eligible sandbox stores and retry deferred ownership recovery
@@ -2516,6 +2521,53 @@ Re-route a Claude session to a different LLM provider, keeping the transcript. R
 
   Possible values: `api`, `bedrock`, `vertex`
 
+
+
+
+## `aoe service`
+
+Install the Daemon as a login service (launchd or systemd)
+
+**Usage:** `aoe service <COMMAND>`
+
+###### **Subcommands:**
+
+* `install` — Install and start the Daemon as a login service (launchd on macOS, systemd on Linux)
+* `uninstall` — Stop and remove the Daemon login service
+* `status` — Show whether the Daemon login service is installed and running
+
+
+
+## `aoe service install`
+
+Install and start the Daemon as a login service (launchd on macOS, systemd on Linux)
+
+**Usage:** `aoe service install [OPTIONS]`
+
+###### **Options:**
+
+* `--binary <PATH>` — The aoe executable the service runs [default: this executable]
+* `--no-start` — Write the unit file without loading or starting it
+
+
+
+## `aoe service uninstall`
+
+Stop and remove the Daemon login service
+
+**Usage:** `aoe service uninstall`
+
+
+
+## `aoe service status`
+
+Show whether the Daemon login service is installed and running
+
+**Usage:** `aoe service status [OPTIONS]`
+
+###### **Options:**
+
+* `--json` — Print the status as JSON
 
 
 
