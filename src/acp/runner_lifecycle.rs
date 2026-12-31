@@ -3032,6 +3032,63 @@ mod tests {
         assert!(!escapee.child_up());
     }
 
+    /// The #7978 stall: `terminate_group` used to wait on a stalled `ps` start, miss its
+    /// capture budget and leave the `setsid` child alive. Re-exec with a `ps` on `PATH` that
+    /// records its start and blocks past the budget; the child must still be captured and
+    /// die with the stop, and `ps` must not run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminate_group_captures_the_setsid_child_while_ps_stalls() {
+        const CHILD: &str = "_AOE_TERMINATE_GROUP_PS_STALL";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("ps-started");
+            let shim = dir.path().join("ps");
+            std::fs::write(
+                &shim,
+                format!("#!/bin/sh\n: > '{}'\n/bin/sleep 5\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::terminate_group_captures_the_setsid_child_while_ps_stalls"),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("AOE_TEST_PS_MARKER", &marker)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let marker = std::path::PathBuf::from(std::env::var_os("AOE_TEST_PS_MARKER").unwrap());
+        let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
+        assert!(escapee.child_up());
+        control.kill_group(escapee.id);
+        wait_until("the stopped child to exit", || !escapee.child_up());
+        assert!(!marker.exists(), "terminate_group started ps");
+    }
+
     /// A runner whose agent child starts a `setsid` child, then the agent dies as when an
     /// agent CLI exits on `session/close`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
