@@ -30,6 +30,13 @@ pub struct PrunePlan {
     pub sessions: u64,
 }
 
+impl PrunePlan {
+    fn add(&mut self, events: u64) {
+        self.events += events;
+        self.sessions += u64::from(events > 0);
+    }
+}
+
 /// Size of the database at `db_path` together with its `-wal`.
 pub fn store_bytes(db_path: &Path) -> u64 {
     let mut wal = db_path.as_os_str().to_owned();
@@ -114,14 +121,6 @@ impl EventStore {
     /// when there is nothing else, so an empty plan means a prune deletes nothing.
     pub fn prune_plan(&self, before_ms: i64) -> Result<PrunePlan> {
         let sessions = self.stored_sessions()?;
-        let plan = self.plan_unpinned(&sessions, before_ms)?;
-        if plan.events > 0 {
-            return Ok(plan);
-        }
-        self.plan_ended(&sessions, before_ms)
-    }
-
-    fn plan_unpinned(&self, sessions: &[String], before_ms: i64) -> Result<PrunePlan> {
         let conn = self.reader();
         let pinned = serde_json::to_string(RETENTION_PINNED_EVENT_DISCRIMINANTS)?;
         // Another index would read `discriminant` from the row, past `event_json`.
@@ -132,34 +131,25 @@ impl EventStore {
             events = self.schema.events_table()
         ))?;
         let mut plan = PrunePlan::default();
+        let mut cutoffs = Vec::new();
         for session_id in sessions {
-            let Some(cutoff) = prune_cutoff(&conn, &self.schema, session_id, before_ms)? else {
+            let Some(cutoff) = prune_cutoff(&conn, &self.schema, &session_id, before_ms)? else {
                 continue;
             };
             let events: i64 =
                 count.query_row(params![session_id, cutoff, pinned], |row| row.get(0))?;
-            if events > 0 {
-                plan.events += events as u64;
-                plan.sessions += 1;
-            }
+            plan.add(events as u64);
+            cutoffs.push((session_id, cutoff));
         }
-        Ok(plan)
-    }
-
-    /// Runs the cleanup of ended rows in transactions that are rolled back.
-    fn plan_ended(&self, sessions: &[String], before_ms: i64) -> Result<PrunePlan> {
-        let mut plan = PrunePlan::default();
-        for session_id in sessions {
-            let cutoff = prune_cutoff(&self.reader(), &self.schema, session_id, before_ms)?;
-            let Some(cutoff) = cutoff else {
-                continue;
-            };
-            let mut conn = self.conn();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let events = self.prune_ended(&tx, session_id, cutoff)?;
-            tx.rollback()?;
-            plan.events += events as u64;
-            plan.sessions += u64::from(events > 0);
+        drop(count);
+        drop(conn);
+        if plan.events == 0 {
+            for (session_id, cutoff) in cutoffs {
+                let mut conn = self.conn();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                plan.add(self.prune_ended(&tx, &session_id, cutoff)? as u64);
+                tx.rollback()?;
+            }
         }
         Ok(plan)
     }
@@ -181,17 +171,18 @@ impl EventStore {
 
     /// Adds each committed delete to `deleted`, so a failure still tells what is gone.
     pub fn prune_before(&self, session_id: &str, before_ms: i64, deleted: &mut u64) -> Result<()> {
-        let (mut after, cutoff) = {
+        let (newest, mut after, cutoff) = {
             let conn = self.reader();
+            let newest = events::try_highest_seq(&conn, &self.schema, session_id)?;
             let Some(cutoff) = prune_cutoff(&conn, &self.schema, session_id, before_ms)? else {
                 return Ok(());
             };
             let first = events::try_lowest_seq(&conn, &self.schema, session_id)?.unwrap_or(1);
-            (first as i64 - 1, cutoff)
+            (newest, first as i64 - 1, cutoff)
         };
         while after < cutoff {
             let through = cutoff.min(after + BATCH);
-            *deleted += self.prune_batch(session_id, |tx| {
+            *deleted += self.prune_batch(session_id, newest, |tx| {
                 let pruned = events::prune_through(
                     tx,
                     &self.schema,
@@ -213,17 +204,25 @@ impl EventStore {
             })?;
             after = through;
         }
-        *deleted += self.prune_batch(session_id, |tx| self.prune_ended(tx, session_id, cutoff))?;
+        *deleted += self.prune_batch(session_id, newest, |tx| {
+            self.prune_ended(tx, session_id, cutoff)
+        })?;
         Ok(())
     }
 
+    /// Deletes nothing once the newest seq is below `newest`: the log was replaced since the
+    /// cutoff was read, and the cutoff would hit new events.
     fn prune_batch(
         &self,
         session_id: &str,
+        newest: u64,
         delete: impl FnOnce(&Connection) -> Result<usize>,
     ) -> Result<u64> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if events::try_highest_seq(&tx, &self.schema, session_id)? < newest {
+            return Ok(0);
+        }
         let deleted = delete(&tx)?;
         if deleted == 0 {
             return Ok(0);
@@ -267,7 +266,9 @@ impl EventStore {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::acp::event_store::AttachmentBlob;
     use crate::acp::state::Event;
+    use crate::daemon::PromptAttachmentKind;
 
     const BEFORE: i64 = 5_000;
     const OLD: i64 = BEFORE - 1;
@@ -292,11 +293,12 @@ mod tests {
     #[test]
     fn only_rows_before_the_date_and_outside_the_last_1000_are_deleted() {
         // (session, runs of (rows, created_at), rows deleted)
-        let cases: [(&str, &[(u64, i64)], u64); 5] = [
+        let cases: [(&str, &[(u64, i64)], u64); 6] = [
             ("date", &[(300, OLD), (1_700, BEFORE)], 300),
             ("floor", &[(1_500, OLD), (100, BEFORE)], 600),
             ("small", &[(900, OLD)], 0),
             ("all-old", &[(1_200, OLD)], 200),
+            ("batches", &[(6_100, OLD)], 5_100),
             (
                 "late-stamp",
                 &[(100, OLD), (1, BEFORE), (200, OLD), (1_200, BEFORE)],
@@ -315,6 +317,14 @@ mod tests {
                 first += rows;
             }
         }
+        let blob = AttachmentBlob {
+            id: "blob".into(),
+            kind: PromptAttachmentKind::Image,
+            mime_type: "image/png".into(),
+            name: None,
+            data: vec![1],
+        };
+        assert!(store.record_attachment("batches", 5_050, &blob));
         let plan = store.prune_plan(BEFORE).unwrap();
         for (session, runs, deleted) in cases {
             let rows: u64 = runs.iter().map(|(rows, _)| rows).sum();
@@ -325,10 +335,11 @@ mod tests {
             assert_eq!(count, deleted, "{session}");
         }
         let expected = PrunePlan {
-            events: 1_200,
-            sessions: 4,
+            events: 6_300,
+            sessions: 5,
         };
         assert_eq!(plan, expected);
+        assert!(store.load_attachment("batches", "blob").is_none());
     }
 
     #[test]
@@ -406,6 +417,16 @@ mod tests {
         assert_eq!(store.prune_plan(BEFORE).unwrap(), expected);
         assert_eq!(prune(&store, "s-1"), 3);
         assert_eq!(store.prune_plan(BEFORE).unwrap(), PrunePlan::default());
+    }
+
+    #[test]
+    fn a_log_replaced_during_the_prune_keeps_its_new_events() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store.test_record_all("s-1", &vec![agent_chunk("new"); 3]);
+        let delete = |tx: &Connection| Ok(tx.execute("DELETE FROM acp_events", [])?);
+        assert_eq!(store.prune_batch("s-1", 1_100, delete).unwrap(), 0);
+        assert_eq!(seqs(&store.replay_from("s-1", 0).unwrap()), [1, 2, 3]);
+        assert_eq!(store.prune_batch("s-1", 3, delete).unwrap(), 3);
     }
 
     #[test]
