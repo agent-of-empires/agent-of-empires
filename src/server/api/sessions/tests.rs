@@ -11375,11 +11375,27 @@ async fn workspace_preflight_checks_the_repos_another_session_does_not_keep() {
         .unwrap();
 
     let ids = vec![instance.id.clone()];
-    let message = super::delete::workspace_dirty_message(instance, ids).await;
+    let message = super::delete::workspace_dirty_message(instance.clone(), ids.clone()).await;
     assert!(
         message.as_deref().is_some_and(|m| m.starts_with("b: ")),
         "{message:?}"
     );
+
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("workspace-alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        Storage::new_unwatched("workspace-preflight")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(Instance::new("root-holder", alias.to_str().unwrap()));
+                Ok(())
+            })
+            .unwrap();
+
+        let message = super::delete::workspace_dirty_message(instance, ids).await;
+        assert!(message.is_none(), "{message:?}");
+    }
 }
 
 /// #4084 review: deleting one session of a shared managed worktree, through

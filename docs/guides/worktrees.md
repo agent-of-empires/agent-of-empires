@@ -89,7 +89,7 @@ Bare repos are auto-detected and use `bare_repo_path_template` instead, so workt
 
 After `git worktree add`, a checkout with a `.gitmodules` file gets `git submodule update --init --recursive`. Set `init_submodules = false` (or pass `--no-submodules`) for repos vendoring deep submodule trees, where every new session would otherwise sit in `Creating…` for minutes. On delete, AoE runs `git worktree remove`. If Git refuses because of submodules, AoE removes `<main>/.git/worktrees/<name>/modules/` and the checkout, then prunes the stale entry.
 
-That removes each submodule's own repository. A delete without force keeps the worktree and names any submodule with work that no tracked remote branch contains, including local tags, stashes, and detached commits still in the reflog. A tag alone does not prove that the commit was pushed. Push the work to a branch on a remote, or force delete to discard it.
+That removes each submodule's own repository. A delete without force keeps the worktree and names any submodule with work that no tracked remote branch contains, including local tags, stashes, and detached commits still in the reflog. The exception is a recognized initial clone tip or initial parent pin inherited when the submodule was initialized: that inherited commit can allow deletion even when no tracked remote branch reaches it. Other local work remains protected; a tag alone does not prove that the commit was pushed. If inspection fails, AoE keeps the worktree. Push local work to a branch on a remote, or force delete to discard it.
 
 ## Cleanup
 

@@ -873,10 +873,14 @@ async fn committed_submodule_refusal_keeps_only_allowed_bounded_details() {
     let anonymous = DaemonClient::new("http://localhost", None).unwrap();
     let authenticated = DaemonClient::new("http://localhost", Some("token")).unwrap();
     let detail = "submodule fixture: push or force";
+    let controls = "submodule fi\u{001b}xt\u{0085}ure:\n push\r or force";
     let oversized = "x".repeat(MAX_ERROR_BODY_BYTES);
     for (client, body, expected) in [
         (&local, detail, Some(detail)),
         (&anonymous, detail, Some(detail)),
+        (&local, controls, Some(detail)),
+        (&anonymous, controls, Some(detail)),
+        (&authenticated, controls, None),
         (&authenticated, detail, None),
         (&local, oversized.as_str(), None),
     ] {
@@ -907,8 +911,31 @@ async fn committed_submodule_refusal_keeps_only_allowed_bounded_details() {
             ),
             "{error:?}"
         );
-        assert!(error.to_string().contains("force"));
+        let displayed = error.to_string();
+        assert!(displayed.contains("force"));
+        assert!(displayed.chars().all(|ch| !ch.is_control()));
+        if expected.is_none() {
+            assert!(displayed.contains("could not verify"), "{displayed}");
+            assert!(!displayed.contains("has commits that are on no remote"));
+            assert!(displayed.contains("worktree was kept"));
+        }
     }
+}
+
+#[test]
+fn submodule_status_refusal_details_are_printable_and_missing_details_are_uncertain() {
+    let code = Some(ApiErrorCode::UnpushedSubmoduleCommits);
+    let message = daemon_status_message(
+        StatusCode::CONFLICT,
+        code,
+        &serde_json::json!({"message": "fixture\u{001b}\u{0085}:\n check local work"}).to_string(),
+    );
+    assert_eq!(message, "fixture: check local work");
+    assert!(message.chars().all(|ch| !ch.is_control()));
+    let fallback = daemon_status_message(StatusCode::CONFLICT, code, "");
+    assert!(fallback.contains("could not verify"));
+    assert!(fallback.contains("worktree was kept"));
+    assert!(fallback.contains("force"));
 }
 
 #[cfg(unix)]

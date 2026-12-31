@@ -1518,7 +1518,12 @@ impl PathsInUse {
 
     pub fn contains_exact_path(&self, target: &Path) -> bool {
         match self {
-            Self::Known(paths) => paths.iter().any(|path| path == target),
+            Self::Known(paths) => {
+                let target = canonicalize_or_raw(target);
+                paths
+                    .iter()
+                    .any(|path| same_directory(&canonicalize_or_raw(path), &target))
+            }
             Self::Unknown(_) => true,
         }
     }
@@ -2921,6 +2926,23 @@ mod tests {
 
         assert!(same_directory(&one, &alias));
         assert!(!same_directory(&one, &other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_path_matches_root_identity_not_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        let alias = tmp.path().join("alias");
+        std::fs::create_dir_all(&child).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+
+        let held = PathsInUse::Known(vec![alias.clone()]);
+        assert!(held.contains_exact_path(&root));
+        assert!(PathsInUse::Known(vec![root.clone()]).contains_exact_path(&alias));
+        assert!(!PathsInUse::Known(vec![child]).contains_exact_path(&alias));
+        assert!(PathsInUse::Unknown("unreadable store".into()).contains_exact_path(&root));
     }
 
     #[test]

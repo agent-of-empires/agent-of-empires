@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import type { DeleteSessionOptions } from "../lib/api";
 import type { CleanupDefaults } from "../lib/types";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
@@ -240,6 +240,8 @@ function Checkbox({
   detail?: string;
   testId?: string;
 }) {
+  const detailId = useId();
+
   return (
     <label
       className="flex items-start gap-2.5 cursor-pointer group"
@@ -252,6 +254,7 @@ function Checkbox({
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
         aria-label={label}
+        aria-describedby={detail ? detailId : undefined}
         className="peer sr-only"
       />
       <span
@@ -270,7 +273,11 @@ function Checkbox({
         <span className="text-[13px] md:text-body text-text-secondary group-hover:text-text-primary transition-colors">
           {label}
         </span>
-        {detail && <span className="text-meta text-text-secondary">{detail}</span>}
+        {detail && (
+          <span id={detailId} className="text-meta text-text-secondary">
+            {detail}
+          </span>
+        )}
       </span>
     </label>
   );

@@ -160,7 +160,7 @@ fn committed_failure_message(code: ApiErrorCode) -> &'static str {
         }
         ApiErrorCode::StartFailed => "Session start failed; check the Daemon logs for the cause",
         ApiErrorCode::PurgeFailed => "Purge failed; apply its committed state before retrying",
-        ApiErrorCode::UnpushedSubmoduleCommits => "A submodule has commits that are on no remote, so the worktree was kept. Push them, or delete with force to discard them.",
+        ApiErrorCode::UnpushedSubmoduleCommits => "AoE could not verify that the submodule work is available remotely, so the worktree was kept. Check and push any local work, or delete with force to discard it.",
         ApiErrorCode::ResumeFailed => {
             "Resume failed after start committed; the conversation is preserved for explicit retry"
         }
@@ -184,6 +184,12 @@ fn rejection_message(body: &str) -> Option<String> {
     serde_json::from_str::<Refusal>(body)
         .ok()
         .map(|refusal| refusal.message)
+}
+
+fn submodule_refusal_message(body: &str) -> Option<String> {
+    let mut message = rejection_message(body)?;
+    message.retain(|ch| !ch.is_control());
+    Some(message)
 }
 
 fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &str) -> String {
@@ -282,7 +288,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         }
         Some(ApiErrorCode::WorkingDirMissing | ApiErrorCode::BranchNotFound) => body.into(),
         Some(ApiErrorCode::PurgeFailed) => "Session purge failed".into(),
-        Some(ApiErrorCode::UnpushedSubmoduleCommits) => rejection_message(body)
+        Some(ApiErrorCode::UnpushedSubmoduleCommits) => submodule_refusal_message(body)
             .unwrap_or_else(|| committed_failure_message(ApiErrorCode::UnpushedSubmoduleCommits).into()),
         Some(ApiErrorCode::AccountSwapUnavailable) => "Account swap refused, nothing changed. The target must be another account (a tool with its own `agent_config_dir`) of the same agent, the session needs a recorded Claude conversation and a launch that can carry it, and a terminal session needs `auto_resume_on_restart` on for the target profile".into(),
         Some(ApiErrorCode::HostOnlyAgentInSandbox) => "That agent only runs on the host, without a sandbox or worktree; nothing changed".into(),
@@ -1816,7 +1822,13 @@ impl DaemonClient {
                             self.read_error_body(&mut response)
                                 .await
                                 .ok()
-                                .and_then(|(body, _)| rejection_message(&body))
+                                .and_then(|(body, _)| {
+                                    if code == ApiErrorCode::UnpushedSubmoduleCommits {
+                                        submodule_refusal_message(&body)
+                                    } else {
+                                        rejection_message(&body)
+                                    }
+                                })
                         } else {
                             None
                         };
