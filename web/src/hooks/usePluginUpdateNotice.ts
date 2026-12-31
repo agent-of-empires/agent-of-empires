@@ -16,7 +16,7 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
 
   // Moved on by each read, a dismissal and a lost Daemon, so an older answer is dropped.
   const latest = useRef(0);
-  // Hidden for this page even when the Daemon refuses to save the dismissal.
+  // Hidden for this Daemon epoch even when the Daemon refuses to save the dismissal.
   const dismissed = useRef(new Set<string>());
 
   useEffect(() => {
@@ -37,7 +37,8 @@ export function usePluginUpdateNotice(): { updates: PluginUpdateNotice[]; dismis
     const offDown = onServerDownChange((down) => {
       if (down) forget();
     });
-    const offChanged = onDaemonChanged(() => {
+    const offChanged = onDaemonChanged((restarted) => {
+      if (restarted) dismissed.current.clear();
       forget();
       void read();
     });

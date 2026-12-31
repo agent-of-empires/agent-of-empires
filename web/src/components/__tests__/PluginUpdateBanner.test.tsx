@@ -44,6 +44,29 @@ it("names the pending updates and dismisses exactly those", async () => {
   await screen.findByRole("status", { name: "Plugin updates available: a" });
 });
 
+it("keeps a refused dismissal through reconnect but shows the same notice after a restart", async () => {
+  const pending = [{ id: "a", source: "gh:o/a", version: "2" }];
+  const title = "Plugin updates available: a";
+  api.fetchCachedPluginUpdates.mockResolvedValue({ updates: [], pending, checked_at: null });
+  api.dismissPluginUpdateNotice.mockResolvedValue(false);
+  render(
+    <MemoryRouter>
+      <Banner />
+    </MemoryRouter>,
+  );
+  await screen.findByRole("status", { name: title });
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss plugin update notice" }));
+  expect(screen.queryByRole("status", { name: title })).toBeNull();
+
+  act(() => setServerDown(true));
+  // Reconnecting emits onDaemonChanged(false). The notice is still pending on the Daemon.
+  await act(async () => setServerDown(false));
+  expect(screen.queryByRole("status", { name: title })).toBeNull();
+
+  act(() => noteDaemonChanged(true));
+  await screen.findByRole("status", { name: title });
+});
+
 it.each([
   ["refuses the read", null],
   ["has nothing to announce", { updates: [], pending: [], checked_at: null }],

@@ -614,8 +614,10 @@ operation is running. See [plugin consent and job recovery](plugins.md#installin
 None of these install anything. All four return 403 in `cityhall_mode`.
 
 - `GET /api/plugins/updates` checks now and returns `{"updates": [status],
-  "saved": bool}`. A status is `{"id", "source", "installation_id", "current",
-  "available", "needs_update", "error"}`. `installation_id` is the opaque identity
+  "saved": bool}`. Checks include installed plugins even when the running build
+  cannot load them. Clients ignore results with no corresponding row.
+  A status is `{"id", "source", "installation_id", "checked_at",
+  "current", "available", "needs_update", "error"}`. `installation_id` is the opaque identity
   of the installation actually checked, or `null` when it could not be read.
   Match it against the same field on `GET /api/plugins`; a reinstall changes it
   even when the revision stays the same. Never infer it from a Client's list.
@@ -631,7 +633,9 @@ None of these install anything. All four return 403 in `cityhall_mode`.
 - `GET /api/plugins/updates/cached` reads the last check with no network:
   `{"updates": [status], "pending": [{"id", "source", "version"}],
   "checked_at": timestamp | null}`. `pending` lists the updates to announce and
-  is empty when update checks are off.
+  is empty when update checks are off. Each status has its own `checked_at`, the
+  time its check started. Use that time for verdict ordering. The top-level
+  `checked_at` is the oldest cached check, for display only.
 - `POST /api/plugins/updates/dismiss` takes `{"updates": [{"id", "source",
   "version"}]}` from `pending`. An entry whose `source` is no longer the
   installed one is ignored. A dismissal covers that `id`, `source` and

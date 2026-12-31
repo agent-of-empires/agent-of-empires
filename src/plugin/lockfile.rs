@@ -57,6 +57,12 @@ impl LockedPlugin {
         )
     }
 
+    /// Whether a loaded manifest belongs to this publication: the installed one, or one the user
+    /// has approved since.
+    pub fn describes(&self, manifest_hash: &str, granted: bool) -> bool {
+        granted || self.manifest_hash == manifest_hash
+    }
+
     /// Identifies the installed files: a reinstall can change them without changing the version.
     pub fn revision(&self) -> &str {
         match &self.resolved_commit {

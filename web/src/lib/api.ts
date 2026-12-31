@@ -971,6 +971,8 @@ export interface PluginUpdateStatus {
   source: string;
   /** Identity of the installed lock snapshot checked by the Daemon. */
   installation_id: string | null;
+  /** When the Daemon started the check that produced this verdict. */
+  checked_at?: string | null;
   current: string;
   available: string | null;
   needs_update: boolean;

@@ -18,6 +18,9 @@ pub struct UpdateStatus {
     pub id: String,
     pub source: String,
     pub installation_id: Option<String>,
+    /// Supplied in API responses. On disk, `Entry` owns the timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<crate::time::Timestamp>,
     pub current: String,
     pub available: Option<String>,
     pub needs_update: bool,
@@ -49,6 +52,15 @@ struct Entry {
     /// The candidate commit probed, so it is staged once and not at every check.
     remote: Option<String>,
     status: UpdateStatus,
+}
+
+impl Entry {
+    fn into_status(self) -> UpdateStatus {
+        UpdateStatus {
+            checked_at: Some(self.checked_at),
+            ..self.status
+        }
+    }
 }
 
 struct Target<'a> {
@@ -126,7 +138,10 @@ async fn check_all(
             .filter(|e| e.matches(target.source, installed.as_deref()));
         let status = match previous {
             Some(entry) if !force && now - entry.checked_at < max_age => {
-                out.push(entry.status.clone());
+                out.push(UpdateStatus {
+                    checked_at: Some(entry.checked_at),
+                    ..entry.status.clone()
+                });
                 entries.insert(target.id.to_owned(), entry);
                 continue;
             }
@@ -148,7 +163,10 @@ async fn check_all(
                 status
             }
         };
-        out.push(status);
+        out.push(UpdateStatus {
+            checked_at: Some(now),
+            ..status
+        });
     }
     if shutdown.is_cancelled() {
         return Ok((Vec::new(), false));
@@ -245,7 +263,7 @@ fn current_entries(config: &Config, lock: &Lockfile) -> Vec<Entry> {
 }
 
 fn statuses(entries: Vec<Entry>) -> Vec<UpdateStatus> {
-    let mut out: Vec<UpdateStatus> = entries.into_iter().map(|e| e.status).collect();
+    let mut out: Vec<UpdateStatus> = entries.into_iter().map(Entry::into_status).collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
@@ -459,6 +477,7 @@ async fn check_one(
             id: target.id.to_owned(),
             source: target.source.to_owned(),
             installation_id: Some(locked.identity()),
+            checked_at: None,
             current,
             needs_update: available.is_some(),
             available,
@@ -475,6 +494,7 @@ fn failure(target: &Target<'_>, locked: Option<&LockedPlugin>, msg: String) -> U
         id: target.id.to_owned(),
         source: target.source.to_owned(),
         installation_id: locked.map(LockedPlugin::identity),
+        checked_at: None,
         current: String::new(),
         available: None,
         needs_update: false,
@@ -726,6 +746,7 @@ mod tests {
             id: id.into(),
             source: source.into(),
             installation_id: None,
+            checked_at: None,
             current: "1.0.0".into(),
             available: available.map(Into::into),
             needs_update: available.is_some(),
@@ -836,6 +857,7 @@ mod tests {
                 id: "acme.kit".into(),
                 source: "gh:acme/kit".into(),
                 installation_id: Some(identity.clone()),
+                checked_at: None,
                 current: "1.0.0".into(),
                 available: Some(available.into()),
                 needs_update: true,

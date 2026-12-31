@@ -147,9 +147,10 @@ pub struct App {
     /// The plugin updates the Daemon says to announce.
     plugin_updates: Vec<PendingUpdate>,
     plugin_updates_rx: Option<tokio::sync::oneshot::Receiver<Vec<PendingUpdate>>>,
-    /// The epoch of the connected Daemon the plugin update reads belong to.
+    plugin_updates_connected: bool,
+    /// The last connected Daemon's epoch, retained while disconnected.
     plugin_updates_epoch: Option<String>,
-    /// Hidden with Ctrl+X, even when the Daemon could not save it.
+    /// Hidden with Ctrl+X for this Daemon epoch, even if it could not save the dismissal.
     dismissed_plugin_updates: Vec<PendingUpdate>,
     image_update: Option<ImageUpdate>,
     pull: PullWatch,
@@ -438,6 +439,7 @@ impl App {
             dismissed_update_version,
             plugin_updates: Vec::new(),
             plugin_updates_rx: None,
+            plugin_updates_connected: false,
             plugin_updates_epoch: None,
             dismissed_plugin_updates: Vec::new(),
             image_update: None,
@@ -1822,7 +1824,7 @@ impl App {
 
     /// A cached read on the Daemon's side, so it costs no network.
     fn spawn_plugin_updates_poll(&mut self) {
-        if self.plugin_updates_epoch.is_none() {
+        if !self.plugin_updates_connected {
             return;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1842,10 +1844,18 @@ impl App {
         let epoch = (self.home.sidebar_source == SidebarSource::Daemon)
             .then(|| self.home.session_feed.applied_epoch())
             .flatten();
-        if epoch == self.plugin_updates_epoch.as_deref() {
+        let connected = epoch.is_some();
+        let epoch_changed = connected && epoch != self.plugin_updates_epoch.as_deref();
+        if connected == self.plugin_updates_connected && !epoch_changed {
             return false;
         }
-        self.plugin_updates_epoch = epoch.map(str::to_owned);
+        if epoch_changed {
+            if self.plugin_updates_epoch.is_some() {
+                self.dismissed_plugin_updates.clear();
+            }
+            self.plugin_updates_epoch = epoch.map(str::to_owned);
+        }
+        self.plugin_updates_connected = connected;
         self.plugin_updates.clear();
         self.plugin_updates_rx = None;
         let settings = self.home.settings_view.as_mut();
@@ -1857,7 +1867,7 @@ impl App {
         {
             dialog.forget_updates();
         }
-        if self.plugin_updates_epoch.is_some() {
+        if connected {
             self.spawn_plugin_updates_poll();
         }
         true
@@ -5590,25 +5600,55 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_dismissed_plugin_update_stays_hidden_when_the_daemon_repeats_it() {
+    async fn a_dismissed_plugin_update_stays_hidden_until_the_daemon_is_replaced() {
+        use crate::tui::session_feed::{SessionFeedResult, SidebarSource};
         let _home = crate::session::test_support::isolate_app_dir();
         let (mut app, mut terminal) = key_app();
         app.follow_plugin_updates_daemon();
-        let update = PendingUpdate {
+        let notice = vec![PendingUpdate {
             id: "acme.demo".into(),
             source: "gh:acme/demo".into(),
             version: "1.1.0".into(),
+        }];
+        let offer_notice = |app: &mut App| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.plugin_updates_rx = Some(rx);
+            tx.send(notice.clone()).unwrap();
+            app.poll_plugin_updates();
         };
-        app.plugin_updates = vec![update.clone()];
+        let disconnect = |app: &mut App| {
+            app.home
+                .set_sidebar_source(SidebarSource::Disconnected, None);
+            assert!(app.poll_plugin_updates());
+        };
+        let reconnect = |app: &mut App, epoch: &str| {
+            let revision = app.home.session_feed.next_revision_for_test();
+            let snapshot =
+                crate::tui::home::tests::fixture_snapshot(Vec::new(), "test", epoch, revision);
+            app.home
+                .session_feed
+                .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)));
+            app.home.apply_session_feed();
+            assert!(app.follow_plugin_updates_daemon());
+        };
+
+        offer_notice(&mut app);
         assert!(draw(&mut app).contains("plugin updates"));
         app.handle_key(CTRL_X, &mut terminal).await.unwrap();
 
-        // The Daemon could not save it, so the next poll offers it again.
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.plugin_updates_rx = Some(rx);
-        tx.send(vec![update]).unwrap();
-        app.poll_plugin_updates();
+        // Refusing to save the dismissal means the Daemon keeps offering the same notice.
+        offer_notice(&mut app);
         assert!(!draw(&mut app).contains("plugin updates"));
+        disconnect(&mut app);
+        reconnect(&mut app, "test");
+        offer_notice(&mut app);
+        assert!(!draw(&mut app).contains("plugin updates"));
+
+        disconnect(&mut app);
+        reconnect(&mut app, "replacement");
+        offer_notice(&mut app);
+        assert_eq!(app.plugin_updates, notice);
+        assert!(draw(&mut app).contains("plugin updates"));
     }
 
     #[tokio::test]

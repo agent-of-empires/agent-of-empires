@@ -105,14 +105,15 @@ impl LoadedPlugin {
         }
     }
 
-    /// [`Self::view`] with what `lock` records. A row loaded from another publication than the
-    /// lock entry takes no identity, so no update check attaches to it.
+    /// [`Self::view`] with what `lock` records. A row the lock entry does not describe takes no
+    /// identity, so no update check attaches to it.
     pub fn locked_view(&self, lock: &Lockfile) -> PluginView {
         let mut view = self.view();
         if let Some(locked) = lock.get(self.id()) {
             view.revision = Some(locked.revision().to_string());
-            view.installation_id =
-                (locked.manifest_hash == self.manifest_hash).then(|| locked.identity());
+            view.installation_id = locked
+                .describes(&self.manifest_hash, self.granted)
+                .then(|| locked.identity());
         }
         view
     }

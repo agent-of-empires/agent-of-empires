@@ -345,6 +345,20 @@ capabilities = ["net"]
         .unwrap()
         .needs_reapproval());
 
+    let checked = || async {
+        let shutdown = CancellationToken::new();
+        update_check::check_now(&shutdown, true).await.unwrap().0
+    };
+    let lock = Lockfile::load().unwrap();
+    let before = load_registry();
+    assert!(before
+        .get("acme.regrant")
+        .unwrap()
+        .locked_view(&lock)
+        .installation_id
+        .is_none());
+    assert_eq!(checked().await[0].id, "acme.regrant");
+
     let consent = install::reapprove_consent("acme.regrant").unwrap();
     assert_eq!(consent.capabilities, vec!["net", "notifications"]);
     assert!(consent.agent_integrations.is_empty());
@@ -365,6 +379,26 @@ capabilities = ["net"]
     let plugin = reg.get("acme.regrant").unwrap();
     assert!(plugin.active(), "re-approval must reactivate the plugin");
     assert!(!plugin.needs_reapproval());
+    let listed = plugin
+        .locked_view(&Lockfile::load().unwrap())
+        .installation_id;
+    assert!(listed.is_some());
+    assert_eq!(checked().await[0].installation_id, listed);
+
+    // An AoE upgrade can leave an installed manifest that this build refuses to load.
+    let text = std::fs::read_to_string(&installed).unwrap().replace(
+        "api_version = 2",
+        "api_version = 2\naoe_version = \"<0.1.0\"",
+    );
+    std::fs::write(&installed, &text).unwrap();
+    assert!(agent_of_empires::plugin::reload_registry()
+        .get("acme.regrant")
+        .is_none());
+    assert_eq!(checked().await[0].installation_id, listed);
+    assert_eq!(
+        update_check::snapshot().unwrap().updates[0].id,
+        "acme.regrant"
+    );
 
     // A builtin is always granted; re-approval is meaningless for it. Only
     // checkable when a builtin is compiled in, and `aoe.web` needs `web`.
@@ -504,6 +538,8 @@ async fn invalid_config_refuses_update_checks_without_erasing_the_cache() {
     let (fresh, saved) = update_check::check_now(&shutdown, true).await.unwrap();
     assert!(saved && !fresh[0].needs_update && fresh[0].error.is_none());
     let before = update_check::snapshot().unwrap();
+    assert!(fresh[0].checked_at.is_some());
+    assert_eq!(before.updates[0].checked_at, fresh[0].checked_at);
     let state = build_test_app_state_configured(Vec::new(), |state| state.read_only = false);
     let config = agent_of_empires::session::config::config_path().unwrap();
     let original = std::fs::read(&config).unwrap();

@@ -1302,11 +1302,31 @@ impl PluginManagerDialog {
 
     fn finish_update_check(&mut self, checked: CheckedUpdates) {
         let CheckedUpdates {
-            statuses,
+            mut statuses,
             saved,
             shared,
         } = checked;
-        let empty = statuses.is_empty();
+        let checked_any = !statuses.is_empty();
+        let has_visible_lock_error = |status: &UpdateStatus| {
+            status.installation_id.is_none()
+                && status.error.is_some()
+                && (self
+                    .installations
+                    .get(&status.id)
+                    .is_some_and(|(source, _)| source == &status.source)
+                    || self
+                        .plugin(&status.id)
+                        .and_then(|row| row.source.as_deref())
+                        == Some(status.source.as_str()))
+        };
+        // A non-null verdict can signal a replacement only if we know what it replaced.
+        statuses.retain(|status| {
+            if status.installation_id.is_some() {
+                self.installations.contains_key(&status.id)
+            } else {
+                has_visible_lock_error(status)
+            }
+        });
         let shared_unavailable = matches!(&shared, Some(Err(_)));
         let shared_available = matches!(&shared, Some(Ok(_)));
         let changed = statuses
@@ -1320,7 +1340,11 @@ impl PluginManagerDialog {
         self.check_errors = statuses
             .iter()
             .chain(shared_statuses)
-            .filter(|s| s.error.is_some() && error_ids.insert(s.id.as_str()))
+            .filter(|s| {
+                s.error.is_some()
+                    && (self.matches_installation(s) || has_visible_lock_error(s))
+                    && error_ids.insert(s.id.as_str())
+            })
             .map(|s| {
                 let detail = if s.installation_id.is_some() {
                     "Update check failed. Press c to try again."
@@ -1379,11 +1403,14 @@ impl PluginManagerDialog {
                 }
             }
         }
+        // A failed first check has no cache entry to confirm.
         let unconfirmed = saved
             && shared_available
-            && statuses
-                .iter()
-                .any(|status| !self.updates.contains_key(&status.id));
+            && statuses.iter().any(|status| {
+                status.error.is_none()
+                    && self.matches_installation(status)
+                    && !self.updates.contains_key(&status.id)
+            });
         for (id, known) in unsaved_known {
             self.unsaved_updates.insert(id.clone());
             self.updates.insert(id, known);
@@ -1391,7 +1418,7 @@ impl PluginManagerDialog {
         // A saved result may have lost to a newer shared verdict or its removal.
         if !saved {
             for mut status in statuses {
-                if status.installation_id.is_none() && status.error.is_some() {
+                if status.installation_id.is_none() {
                     continue;
                 }
                 if !self.matches_installation(&status) {
@@ -1417,7 +1444,11 @@ impl PluginManagerDialog {
                 self.updates.insert(status.id.clone(), status);
             }
         }
-        let outdated = self.updates.values().filter(|s| s.needs_update).count();
+        let outdated = self
+            .updates
+            .values()
+            .filter(|status| status.needs_update && self.matches_installation(status))
+            .count();
         self.info = Some(if changed {
             "Plugins changed during the check. Press r to refresh, then c to check again.".into()
         } else if shared_unavailable || unconfirmed {
@@ -1426,8 +1457,21 @@ impl PluginManagerDialog {
             } else {
                 format!("Could not confirm shared plugin updates; {errors} check error(s). Press c to check again.")
             }
-        } else if empty && self.updates.is_empty() && errors == 0 {
-            "No external plugins installed.".into()
+        } else if outdated == 0
+            && errors == 0
+            && !self
+                .updates
+                .values()
+                .any(|status| status.error.is_none() && self.matches_installation(status))
+        {
+            if !checked_any
+                && self.installations.is_empty()
+                && self.rows.iter().all(|row| row.builtin)
+            {
+                "No external plugins installed.".into()
+            } else {
+                "No update results for the listed plugins.".into()
+            }
         } else {
             match (outdated, errors) {
                 (0, 0) => "All plugins up to date.".into(),
@@ -2841,11 +2885,103 @@ mod cached_updates_tests {
             id: "acme.demo".into(),
             source: "gh:acme/demo".into(),
             installation_id: Some("installation-a".into()),
+            checked_at: None,
             current: "1.0.0".into(),
             available: Some("1.1.0".into()),
             needs_update: true,
             error: None,
         }
+    }
+
+    fn unbound_row(id: &str) -> crate::plugin::PluginView {
+        crate::plugin::PluginView {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            icon: None,
+            icon_asset_url: None,
+            enabled: true,
+            builtin: false,
+            validation: "valid".into(),
+            source: Some("gh:acme/demo".into()),
+            capabilities: Vec::new(),
+            ui_contributions: Vec::new(),
+            granted: true,
+            needs_reapproval: false,
+            revision: None,
+            installation_id: None,
+        }
+    }
+
+    #[test]
+    fn mixed_update_results_only_report_verdicts_for_bound_plugins() {
+        let _home = isolate_app_dir();
+        let mut dialog = PluginManagerDialog::new();
+        dialog.rows.push(unbound_row("acme.unbound"));
+        dialog.installations.insert(
+            "acme.demo".into(),
+            ("gh:acme/demo".into(), "installation-a".into()),
+        );
+        let skipped = vec![
+            UpdateStatus {
+                id: "acme.unlisted".into(),
+                ..known_update()
+            },
+            UpdateStatus {
+                id: "acme.unlisted-error".into(),
+                installation_id: None,
+                error: Some("no lockfile entry for acme.unlisted-error".into()),
+                ..known_update()
+            },
+            UpdateStatus {
+                id: "acme.unbound".into(),
+                ..known_update()
+            },
+        ];
+        let mut mixed = skipped.clone();
+        mixed.push(known_update());
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: mixed.clone(),
+            saved: true,
+            shared: Some(Ok(mixed)),
+        });
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("1 plugin(s) have updates available.")
+        );
+        assert!(dialog.check_errors.is_empty());
+        assert_eq!(dialog.updates.len(), 1);
+        assert!(dialog.updates["acme.demo"].needs_update);
+
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: skipped.clone(),
+            saved: true,
+            shared: Some(Ok(skipped.clone())),
+        });
+        assert!(dialog.updates.is_empty());
+        assert!(dialog.check_errors.is_empty());
+        assert_eq!(
+            dialog.info.as_deref(),
+            Some("No update results for the listed plugins.")
+        );
+
+        let mut replaced = skipped;
+        replaced.push(UpdateStatus {
+            installation_id: Some("installation-b".into()),
+            ..known_update()
+        });
+        dialog.finish_update_check(CheckedUpdates {
+            statuses: replaced,
+            saved: false,
+            shared: None,
+        });
+        assert!(dialog.updates.is_empty());
+        assert!(dialog
+            .info
+            .as_deref()
+            .unwrap()
+            .starts_with("Plugins changed"));
     }
 
     #[test]
@@ -3098,11 +3234,15 @@ mod cached_updates_tests {
             ),
         ] {
             let mut dialog = PluginManagerDialog::new();
-            dialog.installations.insert(
-                "acme.demo".into(),
-                ("gh:acme/demo".into(), "installation-a".into()),
-            );
-            dialog.updates.insert("acme.demo".into(), known_update());
+            if identity.is_some() {
+                dialog.installations.insert(
+                    "acme.demo".into(),
+                    ("gh:acme/demo".into(), "installation-a".into()),
+                );
+                dialog.updates.insert("acme.demo".into(), known_update());
+            } else {
+                dialog.rows.push(unbound_row("acme.demo"));
+            }
             dialog.finish_update_check(CheckedUpdates {
                 statuses: vec![UpdateStatus {
                     installation_id: identity,
@@ -3115,6 +3255,11 @@ mod cached_updates_tests {
                 shared: Some(Ok(Vec::new())),
             });
             assert!(dialog.updates.is_empty());
+            assert!(!dialog
+                .info
+                .as_deref()
+                .unwrap()
+                .contains("Could not confirm"));
             let buffer = draw(100, 20, |f, theme| dialog.render(f, f.area(), theme));
             find(&buffer, expected);
             assert!(dialog
