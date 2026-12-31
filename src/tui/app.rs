@@ -7751,7 +7751,9 @@ mod tests {
         let producer = tokio::spawn(async move {
             for _ in 0..5 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
-                let _ = tx.send(wheel());
+                if tx.send(wheel()).is_err() {
+                    break;
+                }
             }
         });
         let (n, def) = coalesce_preview_wheel(
@@ -7770,6 +7772,8 @@ mod tests {
         );
         assert!(def.is_none());
         producer.abort();
-        let _ = producer.await;
+        if let Err(error) = producer.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
     }
 }
