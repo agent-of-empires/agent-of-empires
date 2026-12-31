@@ -42,8 +42,9 @@ pub use acp::{
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
     acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
-    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
-    shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent, switch_acp_provider,
+    list_acp_agents, list_acp_launches, list_importable_sessions, resolve_approval,
+    resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent,
+    switch_acp_provider,
 };
 pub(crate) use acp::{
     admit_startup_error, publish_startup_error_if_current,
@@ -299,9 +300,10 @@ pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
 pub(crate) fn sandbox_required_response(
     required: &crate::session::config::SandboxRequired,
 ) -> Response {
+    tracing::debug!(target: "http.api", %required, "sandbox policy refused a launch");
     api_error_with_code_header(
         crate::daemon::ApiErrorCode::SandboxRequired,
-        required.to_string(),
+        "This server only runs agents in a sandbox. Create a session with the sandbox enabled.",
     )
 }
 
