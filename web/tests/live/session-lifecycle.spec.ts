@@ -118,9 +118,17 @@ test("enabling structured view reaps owned panes and preserves an unverified too
   // #1869: owned panes must not leave unreachable shells after the view switch.
   const title = "modeswitch";
   const { serve, sessionId } = await startAcpSession(spawnServe, { title, tool: "claude" });
-  const session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)!;
+  let session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)!;
+  await expect
+    .poll(
+      async () => {
+        session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)!;
+        return session.acp_session_id;
+      },
+      { timeout: 15_000 },
+    )
+    .toEqual(expect.any(String));
   const acpSessionId = session.acp_session_id as string;
-  expect(acpSessionId).toEqual(expect.any(String));
   expect(acpSessionId).not.toBe("");
   const cwd = realpathSync(session.project_path as string);
   const transcriptDir = join(serve.home, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9-]/g, "-"));
