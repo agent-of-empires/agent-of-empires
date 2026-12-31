@@ -47,7 +47,7 @@ interface Props {
    * Asked as a New File starts: the opener App returns opens it only if nothing else was opened meanwhile. App
    * decides, since this tree may unmount before the Daemon answers.
    */
-  deferOpen?: () => (path: string) => void;
+  deferOpen?: () => (path: string | null) => void;
   /** A row to focus once listed, or the filter once it is gone; App names it, since the tree may be unmounted. */
   focusPath?: string | null;
   /** The focus request is settled: taken, or dropped because focus moved elsewhere. */
@@ -268,12 +268,15 @@ function ProjectTree({
       return move(edit.path, fromRoot ? name : joinPath(parentOf(edit.path), name));
     }
     const path = joinPath(edit.parent, name);
-    const open = edit.kind === "file" ? (deferOpen?.() ?? onOpenFile) : undefined;
+    const open =
+      edit.kind === "file"
+        ? (deferOpen?.() ?? ((created: string | null) => created && onOpenFile(created)))
+        : undefined;
     return oneAtATime(sessionId, async () => {
       const result = await createSessionEntry(sessionId, path, edit.kind);
       load(parentOf(path));
+      open?.(result.ok ? path : null);
       if (!result.ok) return fail("create", "created", path, result);
-      open?.(path);
     });
   };
 

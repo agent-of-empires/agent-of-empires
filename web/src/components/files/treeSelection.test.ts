@@ -87,7 +87,7 @@ describe("tree selection", () => {
     expect(movedAway({ path: "link/a.rs", external: true }, from, folderOf, "src/a.rs")).toBe(closed);
   });
 
-  it("opens a late New File only if it is the latest create, nothing opened since, and still() holds", () => {
+  it("opens a late New File only if no newer one is pending, nothing opened since, and still() holds", () => {
     const opened: string[] = [];
     const open = (path: string) => opened.push(path);
     const gate = openingGate();
@@ -96,11 +96,15 @@ describe("tree selection", () => {
     const second = gate.defer(() => true, open);
     first("first.rs");
     second("second.rs");
+    // A newer create that failed opens nothing, so it does not hold back the one before it.
+    const kept = gate.defer(() => true, open);
+    gate.defer(() => true, open)(null);
+    kept("kept.rs");
     const beforeTab = gate.defer(() => true, open);
     gate.opened();
     beforeTab("tab.rs");
     gate.defer(() => false, open)("other-session.rs");
-    expect(opened).toEqual(["plain.rs", "second.rs"]);
+    expect(opened).toEqual(["plain.rs", "second.rs", "kept.rs"]);
   });
 
   it("counts what the person opened or showed, not the tree following a move or closing a deleted file", () => {

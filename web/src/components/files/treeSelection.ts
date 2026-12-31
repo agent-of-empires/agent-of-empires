@@ -115,15 +115,22 @@ export function reopenedSelection(
   return file.external ? "tree" : "diff";
 }
 
-/** Lets a New File that settles late open only if it is the latest, nothing was opened since, and `still()` holds. */
+/** Lets a New File that settles late open only if no newer one is pending, nothing was opened since, and `still()`. */
 export function openingGate() {
   let openings = 0;
+  let tickets = 0;
+  const pending = new Set<number>();
   return {
     opened: () => void (openings += 1),
+    /** Its result takes the created path, or null for a create that failed and so opens nothing. */
     defer(still: () => boolean, open: (path: string) => void) {
-      const at = ++openings;
-      return (path: string) => {
-        if (openings === at && still()) open(path);
+      const at = openings;
+      const ticket = ++tickets;
+      pending.add(ticket);
+      return (path: string | null) => {
+        pending.delete(ticket);
+        const newer = [...pending].some((other) => other > ticket);
+        if (path !== null && openings === at && !newer && still()) open(path);
       };
     },
   };
