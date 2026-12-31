@@ -21,16 +21,23 @@ pub fn strip_ansi(content: &str) -> String {
             cursor += 1;
             continue;
         }
-        let end = match bytes[cursor + 1] {
-            b'[' => {
+        let escape_start = cursor;
+        while bytes.get(cursor + 1) == Some(&b'\x1b') {
+            cursor += 1;
+        }
+        let end = match bytes.get(cursor + 1) {
+            Some(b'[') => {
                 let mut end = cursor + 2;
-                while end < bytes.len() && !bytes[end].is_ascii_alphabetic() {
+                while end < bytes.len()
+                    && bytes[end] != b'\x1b'
+                    && !bytes[end].is_ascii_alphabetic()
+                {
                     end += 1;
                 }
-                // CSI ends at the first ASCII letter, or consumes an unfinished tail.
-                end + usize::from(end < bytes.len())
+                // A new ESC cancels the unfinished CSI without being consumed.
+                end + usize::from(bytes.get(end).is_some_and(u8::is_ascii_alphabetic))
             }
-            b']' if scan_osc => {
+            Some(b']') if scan_osc => {
                 let mut end = cursor + 2;
                 while end < bytes.len()
                     && bytes[end] != b'\x07'
@@ -53,7 +60,7 @@ pub fn strip_ansi(content: &str) -> String {
             }
         };
         // Escape markers and terminators are ASCII, hence UTF-8 boundaries.
-        result.push_str(&content[span..cursor]);
+        result.push_str(&content[span..escape_start]);
         span = end;
         cursor = end;
     }
@@ -1926,13 +1933,14 @@ mod tests {
             ("BEL before ST", "a\x1b]t\x07b\x1b\\c", "ab\x1b\\c"),
             ("ST before BEL", "a\x1b]t\x1b\\b\x07c", "ab\x07c"),
             ("repeated CSI", "a\x1b[\x1b[31mz", "az"),
-            ("repeated ESC", "a\x1b\x1b[31mz", "a\x1bz"),
-            ("repeated OSC", "a\x1b]x\x1b]y\x07z", "az"),
+            ("repeated ESC", "a\x1b\x1b[31mz", "az"),
             (
-                "overlapping CSI OSC",
-                "a\x1b[0\x1b]title\x1b\\z",
-                "aitle\x1b\\z",
+                "ESC before literal brackets",
+                "\x1b\x1b[0m[31mred",
+                "[31mred",
             ),
+            ("repeated OSC", "a\x1b]x\x1b]y\x07z", "az"),
+            ("overlapping CSI OSC", "a\x1b[0\x1b]title\x1b\\z", "az"),
             ("incomplete CSI", "前\x1b[31🦀", "前"),
             ("bare CSI", "前\x1b[", "前"),
             ("incomplete OSC", "前\x1b]标题🦀", "前\x1b]标题🦀"),

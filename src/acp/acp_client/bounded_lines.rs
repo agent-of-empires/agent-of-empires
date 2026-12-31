@@ -38,7 +38,7 @@ impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
                 return if self.line.discarding || self.line.bytes.is_empty() {
                     Ok(None)
                 } else {
-                    Ok(self.line.finish())
+                    Ok(Some(self.line.finish()))
                 };
             }
             let newline = available.iter().position(|byte| *byte == b'\n');
@@ -49,8 +49,8 @@ impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
                 self.line.pending_cr = false;
                 if self.line.discarding {
                     self.line.discarding = false;
-                } else if let Some(line) = self.line.finish() {
-                    return Ok(Some(line));
+                } else {
+                    return Ok(Some(self.line.finish()));
                 }
             }
         }
@@ -97,14 +97,10 @@ impl LineBuffer {
         self.bytes.extend_from_slice(chunk);
     }
 
-    fn finish(&mut self) -> Option<String> {
+    fn finish(&mut self) -> String {
         match String::from_utf8(std::mem::take(&mut self.bytes)) {
-            Ok(line) => Some(line),
-            Err(_) => {
-                tracing::warn!(target: "acp.protocol",
-                    "discarding agent stdout line with invalid UTF-8");
-                None
-            }
+            Ok(line) => line,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
         }
     }
 }
@@ -129,8 +125,8 @@ mod tests {
             (b"abcd\r", &[]),
             (b"ab\rc\n", &["ab\rc"]),
             (b"\n\r\n", &["", ""]),
-            (b"\xff\nok\n", &["ok"]),
-            (b"\xff", &[]),
+            (b"\xff\nok\n", &["\u{fffd}", "ok"]),
+            (b"\xff", &["\u{fffd}"]),
             ("\u{fffd}\nok\n".as_bytes(), &["\u{fffd}", "ok"]),
         ];
         for &(input, expected) in cases {
@@ -138,8 +134,11 @@ mod tests {
                 let mut lines = BoundedLines::new(BufReader::with_capacity(capacity, input), 4);
                 let mut actual = Vec::new();
                 while let Some(line) = lines.next_line().await.unwrap() {
+                    // Lossy decoding can expand a byte into a three-byte replacement.
+                    if line.is_ascii() {
+                        assert!(line.capacity() <= 4);
+                    }
                     actual.push(line);
-                    assert!(lines.line.bytes.capacity() <= 4);
                 }
                 assert_eq!(
                     actual, expected,

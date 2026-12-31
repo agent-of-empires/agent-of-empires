@@ -421,19 +421,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_utf8_line_does_not_close_or_mutate_the_transport() {
+    async fn invalid_utf8_is_replaced_without_closing_the_transport() {
         let (mut writer, agent_out) = tokio::io::duplex(4096);
         let (agent_in, _agent_side_in) = tokio::io::duplex(4096);
         let mut incoming = BufReader::new(wrap(agent_out, agent_in)).lines();
         writer
-            .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"\xff\"}]\n")
+            .write_all(b"\xff\n[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"update\",\"params\":{\"label\":\"a\xffb\"}}]\n")
             .await
             .unwrap();
-        let valid = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "\u{fffd}"});
+        let valid = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "after"});
         writer
             .write_all(format!("[{valid}]\n").as_bytes())
             .await
             .unwrap();
+        // Forward the bare byte as malformed JSON for the SDK's parse-error path.
+        assert_eq!(
+            incoming.next_line().await.unwrap().as_deref(),
+            Some("\u{fffd}")
+        );
+        assert_eq!(
+            read_value(&mut incoming).await,
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "update", "params": {"label": "a\u{fffd}b"}}),
+        );
         assert_eq!(read_value(&mut incoming).await, valid);
     }
 

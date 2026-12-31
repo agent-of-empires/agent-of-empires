@@ -149,11 +149,11 @@ observed; neither zero nor nonzero exit establishes a crash cause.
 Malformed JSON retains the SDK's existing parse-error response behavior. That
 response alone does not prove closure; real transport closure remains fatal.
 
-Agent stdout lines are limited to 64 MiB. Where the Daemon reads stdout itself
-(capability probes and native session listing), an invalid UTF-8 or oversized
-line is skipped through its newline and logged under `acp.protocol`, and a
-skipped reply leaves its request to time out. In a Session's runner, a longer
-line ends the connection.
+Agent stdout lines are limited to 64 MiB before decoding. Where the Daemon
+reads stdout itself (capability probes and native session listing), it
+replaces invalid UTF-8 and skips oversized lines through their newline,
+logging the skip under `acp.protocol`. A skipped reply leaves its request to
+time out. In a Session's runner, an oversized line ends the connection.
 
 | Producer | Evidence and consumer behavior |
 | --- | --- |

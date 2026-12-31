@@ -453,8 +453,8 @@ impl GridLinks {
     ///
     /// A read ending on a linked glyph, or on escapes that leave the cursor
     /// after it, holds the mark (and those bytes) for the next read, since a
-    /// zero-width code point there still joins that cell. [`Self::flush`]
-    /// gives them up when no read follows.
+    /// zero-width code point there still joins that cell. A partial mark
+    /// is held too, so the next read cannot join its prefix to another mark.
     pub(crate) fn mark<'a>(&mut self, bytes: &'a [u8]) -> (std::borrow::Cow<'a, [u8]>, usize) {
         let held = std::mem::take(&mut self.held);
         let skip = held.len();
@@ -541,7 +541,7 @@ impl GridLinks {
         (marked, consumed)
     }
 
-    /// The mark and bytes held for a next read, for output that may not come.
+    /// Release delayed output except a partial mark, which needs the next read.
     pub(crate) fn flush(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(o) = self.owed.take().filter(|o| o.cell < MARKED_CELL_LIMIT) {
