@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { copyDocumentationAssets, readDocumentation, remapLinks, rewriteLinks } from "./sync-docs-links.mjs";
 
-function fixture(t) {
+function fixture(t, extraDocs = []) {
   const root = mkdtempSync(join(tmpdir(), "aoe-doc-links-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "docs", "guides"), { recursive: true });
@@ -14,6 +14,7 @@ function fixture(t) {
   mkdirSync(join(root, "docs", "assets"), { recursive: true });
   writeFileSync(join(root, "docs", "assets", "example.md"), "# Asset\n");
   writeFileSync(join(root, "docs", "encoded #?.md"), "# Encoded\n");
+  for (const name of extraDocs) writeFileSync(join(root, "docs", name), "# Extra\n");
   mkdirSync(join(root, "docs", "directory.md"));
   const urls = {
     "docs/published.md": "/docs/published/",
@@ -155,6 +156,8 @@ test("ignores Markdown and HTML examples inside inline, fenced and indented code
     }
   }
   assert.equal(rewrite(String.raw`\<a href=../missing.md>Example</a>`), String.raw`\<a href=../missing.md>Example</a>`);
+  const entityEscaped = '> - &lt;a href="../missing.md">Literal&lt;/a>';
+  assert.equal(rewrite(entityEscaped), entityEscaped);
   assert.equal(
     rewrite('`[Example](../missing.md)` and [Published](../published.md "Title")'),
     '`[Example](../missing.md)` and [Published](/docs/published/ "Title")',
@@ -189,6 +192,33 @@ test("rewrites HTML attribute forms with raw suffixes and unpublished fallback",
   }
 });
 
+test("rewrites multiline HTML blocks and inline tags inside Markdown containers", (t) => {
+  const rewrite = fixture(t);
+  const block = [
+    "> - <div>",
+    ">   <a",
+    ">     data-label='example'",
+    ">     HREF =",
+    ">       '../published.md&#63;raw=1&amp;x=2#part'>Published</a>",
+    ">   <a href='../published.html#other'>Other</a>",
+    ">   </div>",
+  ].join("\r\n");
+  assert.equal(rewrite(block), block.replace("../published.md", "/docs/published/")
+    .replace("../published.html", "/docs/published/"));
+
+  const inline = [
+    "> - See <a",
+    ">     HREF=",
+    '>       "../unpublished.md?raw=1&amp;x=2',
+    '>       #part">this</a>.',
+  ].join("\n");
+  const github = "https://github.com/agent-of-empires/agent-of-empires/blob/main/docs/unpublished.md";
+  const rewritten = rewrite(inline);
+  assert.equal(rewritten, inline.replace("../unpublished.md", github));
+  assert.equal(remapLinks(rewritten, { [github]: "/docs/unpublished.md" }),
+    inline.replace("../unpublished.md", "/docs/unpublished.md"));
+});
+
 test("decodes percent pathnames without decoding their query or fragment", (t) => {
   const rewrite = fixture(t);
   const suffix = String.raw`?file=missing.md&amp;q=%23%3F\)#part\)`;
@@ -203,12 +233,43 @@ test("decodes percent pathnames without decoding their query or fragment", (t) =
   }), '[Doc](/docs/published.md?raw=1&amp;x=2#part) <a HREF = "/docs/published.md?raw=1#part">');
 });
 
+test("decodes valid UTF-8 beside literal percent signs and preserves invalid percent bytes", (t) => {
+  const rewrite = fixture(t, ["café 🚀 50% ready.md", "literal%FF space.md", "literal%20.md"]);
+  const github = "https://github.com/agent-of-empires/agent-of-empires/blob/main/docs/";
+  for (const [input, encoded] of [
+    ["caf%C3%A9%20%F0%9F%9A%80%2050%%20ready.md", "caf%C3%A9%20%F0%9F%9A%80%2050%25%20ready.md"],
+    ["literal%FF%20space.md", "literal%25FF%20space.md"],
+    ["literal%2520.md", "literal%2520.md"],
+  ]) {
+    assert.equal(rewrite(`[Doc](../${input}#part%zz)`), `[Doc](${github}${encoded}#part%zz)`);
+  }
+  assert.equal(rewrite("![Unrelated](../50%.png) ![Asset](../assets/50%.png?raw=%)"),
+    "![Unrelated](../50%.png) ![Asset](/assets/50%25.png?raw=%)");
+});
+
+test("escapes RFC3986 path segments in Markdown and HTML without changing suffixes", (t) => {
+  const rewrite = fixture(t, ["guide(draft)!*.md", "author's guide.md"]);
+  const github = "https://github.com/agent-of-empires/agent-of-empires/blob/main/docs/";
+  const suffix = String.raw`?x=a\)&amp;y=%21#part\)`;
+  assert.equal(rewrite(String.raw`[Doc](../guide\(draft\)!*.md${suffix})`),
+    `[Doc](${github}guide%28draft%29%21%2A.md${suffix})`);
+  const html = "<a href='../author%27s%20guide.md&#63;x=%21&amp;y=2#part'>Doc</a>";
+  assert.equal(rewrite(html), html.replace("../author", `${github}author`));
+  const asset = "<a href='../assets/author%27s%20guide.png?raw=1&amp;x=2'>Image</a>";
+  assert.equal(rewrite(asset), asset.replace("../assets/", "/assets/"));
+});
+
 test("copies referenced Markdown assets and their nested references to public assets", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "aoe-doc-assets-"));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "aoe-doc-assets-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "docs", "assets", "nested"), { recursive: true });
   mkdirSync(join(root, "assets", "nested"), { recursive: true });
-  writeFileSync(join(root, "docs", "published.md"), "[Asset](assets/example.md?raw=1#part)\n[Root](../assets/root.md)\n");
+  writeFileSync(join(root, "docs", "published.md"), [
+    String.raw`[Asset](.\assets\example.md?raw=1#part)`,
+    "[Again](assets/example.md)",
+    "[Root](../assets/root.md)",
+    "",
+  ].join("\n"));
   writeFileSync(join(root, "docs", "assets", "example.md"), "[Nested](nested/encoded%20%23%3F.md?raw=1&amp;x=2#part)\n");
   writeFileSync(join(root, "docs", "assets", "nested", "encoded #?.md"), "# Nested\n");
   writeFileSync(join(root, "assets", "root.md"), "[Nested](nested/root-child.md)\n");
@@ -217,13 +278,31 @@ test("copies referenced Markdown assets and their nested references to public as
   const pages = readDocumentation(root, { "docs/published.md": "/docs/published/" }, assets);
   const publicDirectory = join(root, "website", "public");
   assert.equal(existsSync(publicDirectory), false);
-  assert.equal(pages.get("docs/published.md"), "[Asset](/assets/example.md?raw=1#part)\n[Root](/assets/root.md)\n");
+  assert.equal(pages.get("docs/published.md"), "[Asset](/assets/example.md?raw=1#part)\n[Again](/assets/example.md)\n[Root](/assets/root.md)\n");
+  assets.set(String.raw`assets\nested\extra.md`, "# Extra\n");
   copyDocumentationAssets(assets, publicDirectory);
+  assert.equal(readFileSync(join(publicDirectory, "assets", "nested", "extra.md"), "utf8"), "# Extra\n");
   assert.equal(readFileSync(join(publicDirectory, "assets", "example.md"), "utf8"), "[Nested](/assets/nested/encoded%20%23%3F.md?raw=1&amp;x=2#part)\n");
   assert.equal(readFileSync(join(publicDirectory, "assets", "nested", "encoded #?.md"), "utf8"), "# Nested\n");
   assert.equal(readFileSync(join(publicDirectory, "assets", "nested", "root-child.md"), "utf8"), "# Root child\n");
   rmSync(join(root, "docs", "assets", "nested", "encoded #?.md"));
   assert.throws(() => readDocumentation(root, {}), /is not a file/);
+});
+
+test("rejects colliding Markdown assets before handing off any assets for output", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "aoe-doc-assets-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "docs", "assets"), { recursive: true });
+  mkdirSync(join(root, "assets"));
+  writeFileSync(join(root, "docs", "published.md"), "[Docs](assets/shared.md)\n[Root](../assets/root.md)\n");
+  writeFileSync(join(root, "docs", "assets", "shared.md"), "# Docs shared\n");
+  writeFileSync(join(root, "assets", "root.md"), "[Root shared](shared.md)\n");
+  writeFileSync(join(root, "assets", "shared.md"), "# Root shared\n");
+  const assets = new Map();
+  assert.throws(() => readDocumentation(root, {}, assets), {
+    message: 'Documentation asset destination collision at "assets/shared.md": "docs/assets/shared.md" and "assets/shared.md"',
+  });
+  assert.deepEqual([...assets], []);
 });
 
 test("does not publish Markdown assets reached through symlinks", (t) => {

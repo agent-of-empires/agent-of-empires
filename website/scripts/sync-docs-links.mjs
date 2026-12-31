@@ -1,5 +1,5 @@
 import { lstatSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { parseFragment } from "parse5";
 
@@ -10,6 +10,33 @@ const GITHUB_BASE =
 function splitTarget(url) {
   const boundary = url.search(/[?#]/);
   return boundary < 0 ? url : url.slice(0, boundary);
+}
+
+function decodePathname(pathname) {
+  // Decode one escaped UTF-8 character at a time so an unrelated literal `%`
+  // or invalid UTF-8 byte does not prevent neighboring escapes from decoding.
+  return pathname.replace(/%(?:[0-7][\da-f]|[cd][\da-f]%[89ab][\da-f]|e[\da-f](?:%[89ab][\da-f]){2}|f[0-4](?:%[89ab][\da-f]){3})/gi, (escaped) => {
+    try {
+      return decodeURIComponent(escaped);
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      return escaped;
+    }
+  });
+}
+
+function encodePathname(pathname) {
+  return pathname.split("/").map((segment) => encodeURIComponent(segment)
+    .replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)).join("/");
+}
+
+function normalizeSeparators(pathname) {
+  return pathname.replaceAll("\\", "/");
+}
+
+function isDescendant(directory, path) {
+  const child = relative(directory, path);
+  return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
 function rawPathEnd(raw, markdown) {
@@ -36,7 +63,13 @@ export function readDocumentation(root, urlMap, assets = new Map()) {
   function read(source) {
     if (contents.has(source)) return;
     const content = rewriteLinks(readFileSync(join(root, source), "utf8"), source, root, urlMap,
-      (resolved, destination) => referencedAssets.set(resolved, destination));
+      (resolved, destination) => {
+        const previous = referencedAssets.get(destination);
+        if (previous !== undefined && previous !== resolved) {
+          throw new Error(`Documentation asset destination collision at "${destination}": "${previous}" and "${resolved}"`);
+        }
+        referencedAssets.set(destination, resolved);
+      });
     contents.set(source, content);
     if (Object.hasOwn(urlMap, source)) pages.set(source, content);
   }
@@ -49,50 +82,88 @@ export function readDocumentation(root, urlMap, assets = new Map()) {
   }
   visit("docs");
   // Map iteration includes newly discovered nested assets, including root assets/.
-  for (const [source, destination] of referencedAssets) {
-    read(source);
-    assets.set(destination, contents.get(source));
-  }
+  for (const source of referencedAssets.values()) read(source);
+  for (const [destination, source] of referencedAssets) assets.set(destination, contents.get(source));
   return pages;
 }
 
 export function copyDocumentationAssets(assets, publicDirectory) {
+  const publicRoot = resolve(publicDirectory);
+  const checkedDirectories = new Set();
+  function checkDirectory(directory) {
+    if (checkedDirectories.has(directory)) return;
+    const parent = dirname(directory);
+    if (parent !== directory) checkDirectory(parent);
+    const entry = lstatSync(directory, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) {
+      throw new Error(`Unsafe documentation asset output: "${directory}" must be a directory without symlinks`);
+    }
+    checkedDirectories.add(directory);
+  }
+  // Preflight every destination before creating directories or writing files.
+  const outputs = [];
   for (const [destination, content] of assets) {
-    const path = join(publicDirectory, destination);
-    mkdirSync(dirname(path), { recursive: true });
+    const path = resolve(publicRoot, normalizeSeparators(destination));
+    if (!isDescendant(publicRoot, path)) {
+      throw new Error(`Unsafe documentation asset output "${destination}": destination must stay inside "${publicRoot}"`);
+    }
+    const directory = dirname(path);
+    checkDirectory(directory);
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+    if (entry && !entry.isFile()) {
+      throw new Error(`Unsafe documentation asset output: "${path}" must be a regular file without symlinks`);
+    }
+    outputs.push({ directory, path, content });
+  }
+  for (const { directory, path, content } of outputs) {
+    mkdirSync(directory, { recursive: true });
     writeFileSync(path, content);
   }
 }
 
 export function rewriteLinks(content, source, root, urlMap, onAsset = () => {}) {
+  const repository = resolve(root);
+  const sourceDirectory = posix.dirname(normalizeSeparators(source));
   function resolveTarget(link) {
     if (/^(?:[a-z][a-z\d+.-]*:|\/|#|\?)/i.test(link)) return null;
-    const pathname = decodeURIComponent(splitTarget(link));
-    const resolved = join(dirname(source), pathname.replace(/\.html$/, ".md"))
-      .replace(/\\/g, "/").replace(/^\.\//, "");
+    const pathname = normalizeSeparators(decodePathname(splitTarget(link)));
+    if (pathname.startsWith("/")) return null;
+    const html = pathname.endsWith(".html");
+    const resolved = posix.join(sourceDirectory, html ? pathname.slice(0, -5) + ".md" : pathname);
     const websiteUrl = urlMap[resolved];
     const asset = /^(?:docs\/)?assets\//.test(resolved)
       ? resolved.replace(/^docs\//, "") : null;
     const markdown = pathname.endsWith(".md");
-    if (pathname.endsWith(".html") && !websiteUrl) return null;
-    if (!markdown && !(pathname.endsWith(".html") && websiteUrl)) {
-      return asset ? `/${asset.split("/").map(encodeURIComponent).join("/")}` : null;
+    if (html && !websiteUrl) return null;
+    if (!markdown && !html) return asset ? `/${encodePathname(asset)}` : null;
+
+    const path = resolve(repository, resolved);
+    if (!isDescendant(repository, path)) {
+      throw new Error(`Unsafe documentation link "${link}" in ${source}: target must stay inside the repository`);
     }
-    if (!statSync(join(root, resolved), { throwIfNoEntry: false })?.isFile()) {
+    let file;
+    if (asset && markdown) {
+      const segments = relative(repository, path).split(sep);
+      let current = repository;
+      for (const [index, segment] of segments.entries()) {
+        current = join(current, segment);
+        const entry = lstatSync(current, { throwIfNoEntry: false });
+        if (entry?.isSymbolicLink()) {
+          throw new Error(`Unsafe documentation asset "${link}" in ${source}: asset must stay inside the repository without symlinks`);
+        }
+        if (index === segments.length - 1) file = entry;
+        else if (!entry?.isDirectory()) break;
+      }
+    } else {
+      file = statSync(path, { throwIfNoEntry: false });
+    }
+    if (!file?.isFile()) {
       throw new Error(
         `Broken documentation link "${link}" in ${source}: ${resolved} is not a file`,
       );
     }
-    if (asset && markdown) {
-      const segments = resolved.split("/");
-      if (segments[0] === ".." || segments.some((_, index) =>
-        lstatSync(join(root, ...segments.slice(0, index + 1))).isSymbolicLink())) {
-        throw new Error(`Unsafe documentation asset "${link}" in ${source}: asset must stay inside the repository without symlinks`);
-      }
-      onAsset(resolved, asset);
-    }
-    return asset ? `/${asset.split("/").map(encodeURIComponent).join("/")}`
-      : websiteUrl ?? GITHUB_BASE + resolved.split("/").map(encodeURIComponent).join("/");
+    if (asset && markdown) onAsset(resolved, asset);
+    return asset ? `/${encodePathname(asset)}` : websiteUrl ?? GITHUB_BASE + encodePathname(resolved);
   }
   return transformLinks(content, resolveTarget);
 }
@@ -101,54 +172,95 @@ export function remapLinks(content, urlMap) {
   return transformLinks(content, (url) => urlMap[splitTarget(url)] ?? null);
 }
 
+// Locate the source character for a parse5 offset in the normalized HTML.
+function htmlSourceOffset(spans, offset) {
+  let first = 0;
+  let last = spans.length;
+  while (first < last) {
+    const middle = Math.floor((first + last) / 2);
+    if (offset < spans[middle].end) last = middle;
+    else first = middle + 1;
+  }
+  const { end, sourceStart, sourceEnd } = spans[first];
+  // A partially consumed indentation tab can contribute virtual leading spaces.
+  return Math.max(sourceStart, sourceEnd - (end - offset));
+}
+
 function transformLinks(content, resolveTarget) {
   const destinations = new WeakMap();
+  const htmlSpans = new WeakMap();
+  const sourceBase = content.charCodeAt(0) === 0xfeff ? 1 : 0; // micromark skips a BOM.
   const tree = fromMarkdown(content, {
     mdastExtensions: [{
       beforeEnter(token) {
         if (token.type === "resourceDestinationString" ||
             token.type === "definitionDestinationString") {
           destinations.set(this.stack.at(-1), token);
+        } else if (token.type === "htmlFlowData" || token.type === "htmlTextData" || token.type === "lineEnding") {
+          // mdast builds html.value from these tokens in an HTML node's buffer.
+          // Their offsets already account for Markdown container prefixes.
+          const html = this.stack.at(-2);
+          if (html?.type !== "html") return;
+          const size = this.sliceSerialize(token).length;
+          if (size === 0) return;
+          let spans = htmlSpans.get(html);
+          if (!spans) htmlSpans.set(html, spans = []);
+          const sourceStart = sourceBase + token.start.offset;
+          spans.push({
+            end: (spans.at(-1)?.end ?? 0) + size,
+            sourceStart,
+            // A line ending token's end offset may already include the next line's prefix.
+            sourceEnd: token.type === "lineEnding" ? sourceStart + size : sourceBase + token.end.offset,
+          });
         }
       },
     }],
   });
   const edits = [];
-  function replaceDestination(url, start, end, markdown) {
+  function replaceDestination(url, input, start, end, markdown, sourceOffset) {
     const replacement = resolveTarget(url);
-    if (replacement !== null) {
-      edits.push({ start, end: start + rawPathEnd(content.slice(start, end), markdown), replacement });
-    }
+    if (replacement === null) return;
+    const length = rawPathEnd(input.slice(start, end), markdown);
+    const originalStart = sourceOffset ? sourceOffset(start) : start;
+    // Map the last replaced character, not the next one (which can be after a prefix).
+    const originalEnd = sourceOffset && length > 0 ? sourceOffset(start + length - 1) + 1 : originalStart + length;
+    edits.push({ start: originalStart, end: originalEnd, replacement });
   }
-  function visitHtml(node, start, markdownText) {
+  function visitHtml(node, input, sourceOffset, markdownText) {
     for (const attr of node.attrs ?? []) {
       if (attr.name !== "href") continue;
+      const location = node.sourceCodeLocation?.attrs?.[attr.name];
+      if (!location) continue;
       if (markdownText) {
-        let tagStart = start + node.sourceCodeLocation.startOffset;
+        let tagStart = sourceOffset(node.sourceCodeLocation.startOffset);
         let escapes = 0;
         while (content[--tagStart] === "\\") escapes++;
         if (escapes % 2) continue;
       }
-      const location = node.sourceCodeLocation?.attrs?.[attr.name];
-      if (!location) continue;
-      const raw = content.slice(start + location.startOffset, start + location.endOffset);
+      const raw = input.slice(location.startOffset, location.endOffset);
       // parse5 owns HTML recognition; this only locates the value inside its span.
       const value = /^[^=]+=[\t\n\f\r ]*(["']?)/.exec(raw);
       if (!value) continue;
-      const valueStart = start + location.startOffset + value[0].length;
-      replaceDestination(attr.value, valueStart,
-        start + location.endOffset - (value[1] ? 1 : 0), false);
+      const valueStart = location.startOffset + value[0].length;
+      replaceDestination(attr.value, input, valueStart, location.endOffset - (value[1] ? 1 : 0), false, sourceOffset);
     }
-    for (const child of node.childNodes ?? []) visitHtml(child, start, markdownText);
-    if (node.content) visitHtml(node.content, start, markdownText);
+    for (const child of node.childNodes ?? []) visitHtml(child, input, sourceOffset, markdownText);
+    if (node.content) visitHtml(node.content, input, sourceOffset, markdownText);
   }
   function visit(node) {
     if (node.type === "link" || node.type === "image" || node.type === "definition") {
       const destination = destinations.get(node);
-      if (destination) replaceDestination(node.url, destination.start.offset, destination.end.offset, true);
-    } else if (node.type === "html" || (node.type === "text" && node.value.includes("<"))) {
-      const start = node.position.start.offset;
-      visitHtml(parseFragment(content.slice(start, node.position.end.offset), { sourceCodeLocationInfo: true }), start, node.type === "text");
+      if (destination) replaceDestination(node.url, content, sourceBase + destination.start.offset,
+        sourceBase + destination.end.offset, true);
+    } else if (node.type === "html") {
+      const spans = htmlSpans.get(node);
+      visitHtml(parseFragment(node.value, { sourceCodeLocationInfo: true }), node.value,
+        (offset) => htmlSourceOffset(spans, offset), false);
+    } else if (node.type === "text" && node.value.includes("<")) {
+      // Use raw text here so entity-escaped HTML stays literal.
+      const start = sourceBase + node.position.start.offset;
+      const raw = content.slice(start, sourceBase + node.position.end.offset);
+      visitHtml(parseFragment(raw, { sourceCodeLocationInfo: true }), raw, (offset) => start + offset, true);
     }
     for (const child of node.children ?? []) visit(child);
   }
