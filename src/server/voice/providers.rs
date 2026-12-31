@@ -121,19 +121,6 @@ impl Provider {
     }
 }
 
-/// A cloud provider as a Client offers it.
-#[derive(Serialize, Debug)]
-pub struct Cloud {
-    pub name: &'static str,
-    pub keys_at: &'static str,
-    #[serde(skip)]
-    pub address: &'static str,
-    #[serde(skip)]
-    pub realtime_endpoint: &'static str,
-    #[serde(skip)]
-    pub client_secret_endpoint: &'static str,
-}
-
 /// Neutral event set for call WebSocket messages.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -314,6 +301,7 @@ impl Connection {
 }
 
 /// Voice-specific error codes.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceErrorCode {
     VoiceDisabled,
@@ -368,6 +356,7 @@ impl VoiceErrorCode {
 }
 
 /// Voice error used by handlers.
+#[derive(Debug)]
 pub struct VoiceError {
     pub code: VoiceErrorCode,
     pub message: String,

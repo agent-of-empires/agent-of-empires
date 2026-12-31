@@ -2,29 +2,21 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::mpsc;
 
 use super::providers::VoiceErrorCode;
-use super::providers::{Connection, VoiceEvent, VoiceState};
+use super::providers::{Connection, VoiceState};
 use super::VoiceError;
-use crate::daemon::ApiErrorCode;
 
 /// A live voice call, in memory only. No audio, no transcript text is ever logged.
+#[derive(Debug)]
 pub struct VoiceSession {
     pub id: String,
     /// Snapshot of the connection at start; the key never leaves this struct.
     pub connection: Connection,
     pub state: VoiceState,
-    /// Transcript kept in memory only, never logged.
-    pub transcript: Vec<super::providers::VoiceEvent>,
-    /// When the session started, for idle timeout accounting.
-    pub started_at: Instant,
-    /// Sender side of the sideband events channel: daemon -> call WS.
-    pub events: mpsc::Sender<VoiceEvent>,
 }
 
 impl VoiceSession {
@@ -115,14 +107,10 @@ impl VoiceRegistry {
                 "A voice session is already active for this profile.",
             ));
         }
-        let (events, _receiver) = mpsc::channel(64);
         let session = Arc::new(VoiceSession {
             id: uuid::Uuid::new_v4().to_string(),
             connection,
             state: VoiceState::Connecting,
-            transcript: Vec::new(),
-            started_at: Instant::now(),
-            events,
         });
         sessions.insert(profile.to_string(), session.clone());
         // Log metadata only: no key, no audio, no transcript text.
@@ -150,20 +138,6 @@ impl VoiceRegistry {
     pub fn get(&self, profile: &str) -> Option<Arc<VoiceSession>> {
         self.sessions.lock().get(profile).cloned()
     }
-
-    /// Whether the profile has an active session.
-    pub fn is_busy(&self, profile: &str) -> bool {
-        self.sessions.lock().contains_key(profile)
-    }
-
-    /// The profile that owns a session id, if any.
-    pub fn profile_of(&self, id: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .iter()
-            .find(|(_, session)| session.id == id)
-            .map(|(profile, _)| profile.clone())
-    }
 }
 
 #[cfg(test)]
@@ -185,7 +159,7 @@ mod tests {
 
     #[test]
     fn refuses_when_disabled() {
-        let registry = VoiceRegistry::get();
+        let registry = VoiceRegistry::instance();
         let err = registry
             .start("p", connection(), false, false, false)
             .unwrap_err();
@@ -194,7 +168,7 @@ mod tests {
 
     #[test]
     fn refuses_read_only() {
-        let registry = VoiceRegistry::get();
+        let registry = VoiceRegistry::instance();
         let err = registry
             .start("p", connection(), true, true, false)
             .unwrap_err();
@@ -203,7 +177,7 @@ mod tests {
 
     #[test]
     fn refuses_cityhall_mode() {
-        let registry = VoiceRegistry::get();
+        let registry = VoiceRegistry::instance();
         let err = registry
             .start("p", connection(), true, false, true)
             .unwrap_err();
@@ -223,7 +197,7 @@ mod tests {
 
     #[test]
     fn one_session_per_profile() {
-        let registry = VoiceRegistry::get();
+        let registry = VoiceRegistry::instance();
         let first = registry
             .start("p", connection(), true, false, false)
             .unwrap();

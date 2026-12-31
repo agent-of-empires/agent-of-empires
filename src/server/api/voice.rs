@@ -12,9 +12,7 @@ use serde_json::json;
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, cityhall_block, AppState};
 use crate::daemon::ApiErrorCode;
-use crate::server::voice::providers::{
-    self, Connection, Provider, SignIn, VoiceError, VoiceErrorCode,
-};
+use crate::server::voice::providers::{self, Connection, SignIn, VoiceError};
 use crate::server::voice::session::VoiceRegistry;
 
 async fn stored<T: Send + 'static>(
@@ -57,7 +55,7 @@ pub async fn get_voice(State(state): State<Arc<AppState>>) -> Response {
 }
 
 pub async fn put_voice(
-    State(state): State<Arc<AppState>>,
+    State(_state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
     body: Result<Json<providers::ConnectRequest>, JsonRejection>,
 ) -> Response {
@@ -107,8 +105,8 @@ pub async fn post_voice_session(
     _guard: ElevatedMutationGuard,
     body: Result<Json<providers::ConnectRequest>, JsonRejection>,
 ) -> Response {
-    let Json(request) = match body {
-        Ok(body) => body,
+    match body {
+        Ok(_) => {}
         Err(rejection) => return rejection.into_response(),
     };
     let voice_enabled = true; // TODO: read from state.config.voice.enabled when available
@@ -155,7 +153,8 @@ pub async fn get_voice_session(State(state): State<Arc<AppState>>) -> Response {
     };
     let registry = VoiceRegistry::instance();
     if let Some(session) = registry.get(&profile) {
-        Json(json!({ "session_id": session.id, "state": session.state })).into_response()
+        let described = session.describe();
+        Json(json!({ "session_id": described.id, "state": described.state })).into_response()
     } else {
         Json(json!({ "session_id": null, "state": "idle" })).into_response()
     }

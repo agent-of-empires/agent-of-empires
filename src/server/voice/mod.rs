@@ -5,4 +5,4 @@ pub mod providers;
 pub mod session;
 pub mod sideband;
 
-pub use providers::{Connection, Provider, VoiceError, VoiceErrorCode};
+pub use providers::VoiceError;
