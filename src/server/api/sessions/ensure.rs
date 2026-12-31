@@ -761,7 +761,10 @@ pub(super) async fn agent_target_response(
         );
     }
     if instance.is_structured() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::SurfaceUnavailable,
+            "This Session runs in Structured view only and has no terminal.",
+        );
     }
     if resume_outcome.is_some() {
         instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {

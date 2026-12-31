@@ -1686,6 +1686,8 @@ pub(super) enum LifecycleTargetError {
     Busy,
     #[error("session is not in structured view")]
     NotStructured,
+    #[error("the runtime serves no terminal surface")]
+    SurfaceUnavailable,
     #[error("the selected Terminal session changed")]
     TerminalTargetStale,
     /// A requested account swap that would not keep the conversation.
@@ -1733,6 +1735,12 @@ pub(crate) fn lifecycle_rejection(
                 StatusCode::CONFLICT,
                 "not_structured",
                 "Switch the session to structured view before stopping an ACP worker",
+            ))
+        }
+        Some(LifecycleTargetError::SurfaceUnavailable) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::SurfaceUnavailable,
+                "This Session runs in Structured view only and has no terminal. Open it in the Web dashboard, or run `aoe acp attach -- <id>`. Nothing changed.",
             ))
         }
         Some(LifecycleTargetError::TerminalTargetStale) => {
@@ -5736,12 +5744,21 @@ fn check_preparation_observation(row: &Instance, snapshot: &Instance) -> anyhow:
     Ok(())
 }
 
+/// A guarded terminal launch names the Terminal surface, so a worker runtime has none to
+/// launch. The refusal is the surface document's, not a stale row, and a profile mismatch on a
+/// pane runtime stays stale.
 fn check_terminal_launch_target(
     row: &Instance,
     profile: &str,
     expected_profile: Option<&str>,
 ) -> Result<(), LifecycleTargetError> {
-    if expected_profile.is_some_and(|expected| row.is_structured() || profile != expected) {
+    let Some(expected) = expected_profile else {
+        return Ok(());
+    };
+    if row.is_structured() {
+        return Err(LifecycleTargetError::SurfaceUnavailable);
+    }
+    if profile != expected {
         return Err(LifecycleTargetError::TerminalTargetStale);
     }
     Ok(())
@@ -5988,7 +6005,10 @@ async fn prepare_agent_session_inner(
         instance.clone()
     };
     if preparation == AgentPreparation::Ensure && instance.is_structured() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::SurfaceUnavailable,
+            "This Session runs in Structured view only and has no terminal.",
+        );
     }
     if let RestartOrigin::Failover {
         park_seq: expected_seq,

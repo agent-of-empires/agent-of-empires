@@ -2575,30 +2575,34 @@ async fn guarded_start_refuses_another_profile_view_or_epoch_without_effect() ->
     use tower::ServiceExt;
 
     let home = crate::session::test_support::isolate_app_dir();
-    for (view, expected, request_epoch, code) in [
+    for (view, expected, request_epoch, code, status) in [
         (
             crate::session::View::Terminal,
             "previous-profile",
             Some("current"),
             "stale_target",
+            StatusCode::CONFLICT,
         ),
         (
             crate::session::View::Structured,
             "receipt",
             Some("current"),
-            "stale_target",
+            "surface_unavailable",
+            StatusCode::BAD_REQUEST,
         ),
         (
             crate::session::View::Terminal,
             "receipt",
             Some("old-epoch"),
             "runtime_epoch_mismatch",
+            StatusCode::CONFLICT,
         ),
         (
             crate::session::View::Terminal,
             "receipt",
             None,
             "runtime_epoch_mismatch",
+            StatusCode::CONFLICT,
         ),
     ] {
         let mut row = Instance::new("selected before change", home.path().to_str().unwrap());
@@ -2638,7 +2642,7 @@ async fn guarded_start_refuses_another_profile_view_or_epoch_without_effect() ->
                 serde_json::json!({"expected_terminal_profile": expected}).to_string(),
             ))?)
             .await?;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.status(), status);
         assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
     }

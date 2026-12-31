@@ -3012,6 +3012,42 @@ pub struct SessionsEnvelope {
     pub incomplete: bool,
 }
 
+/// `GET /api/sessions/{id}/surfaces`: what a Session's runtime can serve each Client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSurfaces {
+    pub runtime: SurfaceRuntime,
+    /// Absent on a worker runtime, whose agent is a piped adapter with no terminal.
+    pub terminal: Option<TerminalSurface>,
+    pub structured: StructuredSurface,
+}
+
+/// Which process owns the agent: a tmux pane or a detached ACP worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceRuntime {
+    Pane,
+    Worker,
+}
+
+/// What the terminal surface carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSurface {
+    pub keys: bool,
+    pub live_send: String,
+    pub attachment: String,
+}
+
+/// What the structured surface carries. Each capability is `worker` or `plugin` where the
+/// Daemon carries it, `control` for a worker's approvals, and `none` where nothing does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredSurface {
+    pub transcript: String,
+    pub prompt: String,
+    pub plan: String,
+    pub approvals: String,
+    pub keys: bool,
+}
+
 /// The companion extension one active plugin offers a tool, as the Daemon answers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentExtensionOffer {
