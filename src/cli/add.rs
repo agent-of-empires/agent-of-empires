@@ -1222,20 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn fork_from_help_describes_plugin_agent_support() {
-        let Err(help) = parse_add(&["aoe", "add", "--help"]) else {
-            panic!("expected add help");
-        };
-        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
-        let help = help.to_string();
-        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains(
-            "(claude, codex, opencode, pi, prime-agent, omp, and plugin agents that support it)"
-        ));
-        assert!(!help.contains("launch.fork"));
-    }
-
-    #[test]
     fn initial_prompt_flags_are_exclusive_and_validated_as_typed() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("p.md");

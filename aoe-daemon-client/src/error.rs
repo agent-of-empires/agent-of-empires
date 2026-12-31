@@ -32,6 +32,8 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// The page takes no links, or not this one.
+    PluginLinkInvalid,
     /// No running worker for a plugin command's plugin.
     NoWorker,
     /// No active plugin command matches the requested id.
@@ -83,6 +85,10 @@ pub enum ApiErrorCode {
     ImportRefused,
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
+    /// The agent connection could not accept an ACP request.
+    AcpConnectionUnavailable,
+    /// The Daemon could not read the current control state safely.
+    AcpControlStateUnavailable,
     LaunchIndeterminate,
     RestoredShellCollision,
     ManagedResumeRefused(ManagedResumeCause),
@@ -225,6 +231,32 @@ pub enum ApiErrorCode {
     /// The connection was replaced or forgotten while a new one was being tested.
     SpeechChanged,
     SpeechBusy,
+    /// Voice sessions are off by default; user must enable them first.
+    VoiceDisabled,
+    /// No API key configured for the voice provider.
+    VoiceNotConfigured,
+    /// A voice session already exists for this profile.
+    VoiceBusy,
+    /// No voice session with this id for this profile.
+    VoiceSessionNotFound,
+    /// The provider rejected the API key.
+    VoiceSignInRefused,
+    /// The provider is unreachable.
+    VoiceUnreachable,
+    /// The provider answered, but not in the expected shape.
+    VoiceFailed,
+    /// The stored voice connection was replaced meanwhile.
+    VoiceChanged,
+    /// SDP exchange with the provider failed.
+    VoiceSdpExchangeFailed,
+    /// Tool calls are not enabled yet.
+    VoiceToolDenied,
+    /// Tool call timed out.
+    VoiceToolTimeout,
+    /// Tool call requires user confirmation before proceeding.
+    VoiceToolConfirmationRequired,
+    /// Tool call exceeded rate limits.
+    VoiceToolRateLimited,
     /// Adding a device needs a passphrase, so each one has its own sign-in.
     DeviceCodeNeedsPassphrase,
     /// No address another device can open.
@@ -252,6 +284,7 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::PluginLinkInvalid => "invalid_link",
             Self::NoWorker => "no_worker",
             Self::UnknownCommand => "unknown_command",
             Self::PluginCliUnsupported => "plugin_cli_unsupported",
@@ -289,6 +322,8 @@ impl ApiErrorCode {
             Self::ResumeTargetRefused => "resume_target_refused",
             Self::ImportRefused => "import_refused",
             Self::WorkerNotReady => "worker_not_ready",
+            Self::AcpConnectionUnavailable => "acp_connection_unavailable",
+            Self::AcpControlStateUnavailable => "control_state_unavailable",
             Self::LaunchIndeterminate => "launch_indeterminate",
             Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
@@ -399,6 +434,19 @@ impl ApiErrorCode {
             Self::SpeechFailed => "speech_failed",
             Self::SpeechChanged => "speech_changed",
             Self::SpeechBusy => "speech_busy",
+            Self::VoiceDisabled => "voice_disabled",
+            Self::VoiceNotConfigured => "voice_not_configured",
+            Self::VoiceBusy => "voice_busy",
+            Self::VoiceSessionNotFound => "voice_session_not_found",
+            Self::VoiceSignInRefused => "voice_sign_in_refused",
+            Self::VoiceUnreachable => "voice_unreachable",
+            Self::VoiceFailed => "voice_failed",
+            Self::VoiceChanged => "voice_changed",
+            Self::VoiceSdpExchangeFailed => "voice_sdp_exchange_failed",
+            Self::VoiceToolDenied => "voice_tool_denied",
+            Self::VoiceToolTimeout => "voice_tool_timeout",
+            Self::VoiceToolConfirmationRequired => "voice_tool_confirmation_required",
+            Self::VoiceToolRateLimited => "voice_tool_rate_limited",
             Self::DeviceCodeNeedsPassphrase => "device_code_needs_passphrase",
             Self::DeviceCodeUnreachable => "device_code_unreachable",
             Self::DeviceCodeEnded => "device_code_ended",
@@ -426,6 +474,7 @@ impl ApiErrorCode {
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
+            | Self::AcpConnectionUnavailable
             | Self::LaunchIndeterminate
             | Self::RestoredShellCollision
             | Self::ManagedResumeRefused(_)
@@ -526,10 +575,16 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
+            | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
+            | Self::VoiceDisabled
+            | Self::VoiceNotConfigured
+            | Self::VoiceToolDenied
+            | Self::VoiceToolConfirmationRequired
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
+            | Self::VoiceSessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
@@ -540,12 +595,15 @@ impl ApiErrorCode {
             | Self::UnknownCommand
             | Self::UnknownSession => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
-                StatusCode::TOO_MANY_REQUESTS
-            }
-            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded | Self::McpServerExists => {
-                StatusCode::CONFLICT
-            }
+            Self::McpLoginRateLimited
+            | Self::SpeechBusy
+            | Self::CleanupPlanCapacity
+            | Self::VoiceBusy
+            | Self::VoiceToolRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::SmartRenameSkipped
+            | Self::McpServerNoLoginNeeded
+            | Self::McpServerExists
+            | Self::VoiceChanged => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
             | Self::PluginReservedNamespace
@@ -556,8 +614,12 @@ impl ApiErrorCode {
             | Self::McpAuthFailed
             | Self::SpeechSignInRefused
             | Self::SpeechUnreachable
-            | Self::SpeechFailed => StatusCode::BAD_GATEWAY,
-            Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
+            | Self::SpeechFailed
+            | Self::VoiceSignInRefused
+            | Self::VoiceUnreachable
+            | Self::VoiceFailed
+            | Self::VoiceSdpExchangeFailed => StatusCode::BAD_GATEWAY,
+            Self::SmartRenameTimeout | Self::VoiceToolTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed
             | Self::SandboxMigrationFailed
             | Self::QueueClearNotSaved
@@ -570,7 +632,8 @@ impl ApiErrorCode {
             | Self::CleanupInventoryUnavailable
             | Self::MaintenanceUnavailable
             | Self::RenameNotApplied
-            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::WorkerNotReady
+            | Self::AcpControlStateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -621,6 +684,7 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"invalid_link" => Self::PluginLinkInvalid,
             b"no_worker" => Self::NoWorker,
             b"unknown_command" => Self::UnknownCommand,
             b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
@@ -665,6 +729,8 @@ impl ApiErrorCode {
             b"resume_target_refused" => Self::ResumeTargetRefused,
             b"import_refused" => Self::ImportRefused,
             b"worker_not_ready" => Self::WorkerNotReady,
+            b"acp_connection_unavailable" => Self::AcpConnectionUnavailable,
+            b"control_state_unavailable" => Self::AcpControlStateUnavailable,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"restored_shell_collision" => Self::RestoredShellCollision,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
@@ -768,6 +834,19 @@ impl ApiErrorCode {
             b"speech_failed" => Self::SpeechFailed,
             b"speech_changed" => Self::SpeechChanged,
             b"speech_busy" => Self::SpeechBusy,
+            b"voice_disabled" => Self::VoiceDisabled,
+            b"voice_not_configured" => Self::VoiceNotConfigured,
+            b"voice_busy" => Self::VoiceBusy,
+            b"voice_session_not_found" => Self::VoiceSessionNotFound,
+            b"voice_sign_in_refused" => Self::VoiceSignInRefused,
+            b"voice_unreachable" => Self::VoiceUnreachable,
+            b"voice_failed" => Self::VoiceFailed,
+            b"voice_changed" => Self::VoiceChanged,
+            b"voice_sdp_exchange_failed" => Self::VoiceSdpExchangeFailed,
+            b"voice_tool_denied" => Self::VoiceToolDenied,
+            b"voice_tool_timeout" => Self::VoiceToolTimeout,
+            b"voice_tool_confirmation_required" => Self::VoiceToolConfirmationRequired,
+            b"voice_tool_rate_limited" => Self::VoiceToolRateLimited,
             b"device_code_needs_passphrase" => Self::DeviceCodeNeedsPassphrase,
             b"device_code_unreachable" => Self::DeviceCodeUnreachable,
             b"device_code_ended" => Self::DeviceCodeEnded,
@@ -1192,6 +1271,7 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            PluginLinkInvalid,
             NoWorker,
             UnknownCommand,
             PluginCliUnsupported,
@@ -1231,6 +1311,8 @@ mod tests {
             ResumeTargetRefused,
             ImportRefused,
             WorkerNotReady,
+            AcpConnectionUnavailable,
+            AcpControlStateUnavailable,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
             RestoredShellCollision,
@@ -1339,6 +1421,19 @@ mod tests {
             SpeechFailed,
             SpeechChanged,
             SpeechBusy,
+            VoiceBusy,
+            VoiceChanged,
+            VoiceDisabled,
+            VoiceFailed,
+            VoiceNotConfigured,
+            VoiceSdpExchangeFailed,
+            VoiceSessionNotFound,
+            VoiceSignInRefused,
+            VoiceToolConfirmationRequired,
+            VoiceToolDenied,
+            VoiceToolRateLimited,
+            VoiceToolTimeout,
+            VoiceUnreachable,
             DeviceCodeNeedsPassphrase,
             DeviceCodeUnreachable,
             DeviceCodeEnded,

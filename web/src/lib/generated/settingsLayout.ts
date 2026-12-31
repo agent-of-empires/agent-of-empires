@@ -153,6 +153,21 @@ export const SETTINGS_GROUPS = [
         ]
       },
       {
+        "id": "voice",
+        "label": "Voice",
+        "blurb": "Realtime voice sessions. Calls are not available yet.",
+        "intro": "Turn on realtime voice sessions. Calls are not available yet.",
+        "keywords": [
+          "voice",
+          "realtime",
+          "talk",
+          "microphone"
+        ],
+        "sections": [
+          "voice"
+        ]
+      },
+      {
         "id": "suggestions",
         "label": "Suggestions",
         "blurb": "Sessions your suggestion plugins propose.",

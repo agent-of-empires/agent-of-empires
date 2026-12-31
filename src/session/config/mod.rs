@@ -41,7 +41,8 @@ pub struct Config {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub speech: SpeechConfig,
-
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
@@ -667,9 +668,11 @@ pub struct AcpConfig {
     /// It covers an adapter that finishes streaming but never sends
     /// `PromptResponse` (agentclientprotocol/claude-agent-acp#688). Default
     /// 120s; `0` disables it, and other values clamp up to 120 so a typo
-    /// cannot. Claude gets at least 480s and Codex 300s, since both can work
+    /// cannot. Claude gets at least 480s, Codex and omp 300s, since they can work
     /// for minutes without reporting anything. A turn that launched an async
-    /// agent gets at least 30 minutes. See #1240, #1360, #7378.
+    /// agent gets at least 30 minutes. So does a running omp background job,
+    /// until it ends or has not reported for 30 minutes. See #1240, #1360,
+    /// #7378, #8459.
     #[serde(default = "default_silent_orphan_grace_secs")]
     #[setting(
         label = "Cancel a stuck reply after",
@@ -678,16 +681,11 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         advanced,
-        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds and Codex 300."
+        summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds, Codex and omp 300."
     )]
     pub silent_orphan_grace_secs: u32,
-    /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
-    /// in-flight turn, and no wakeup, Monitor or background work that may
-    /// still wake the agent) after which the daemon shuts a worker down and
-    /// marks its session dormant so the reconciler does not respawn it. The
-    /// next user prompt wakes the session and the reconciler spawns a fresh
-    /// worker. Default 3600 (1 hour); `0` disables the feature entirely, so
-    /// no worker is ever stopped for inactivity.
+    /// Seconds before automatically stopping an idle ACP worker with a verified saved conversation.
+    /// The next prompt loads the same conversation. Default 3600 (1 hour); `0` disables it.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",
@@ -696,7 +694,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         web_tab = "idle-and-sleep",
-        summary = "Stopping frees the Agent's memory, and it starts again when you send a message."
+        summary = "Stops an idle Agent only when AoE can verify its saved conversation. The next message wakes it."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
@@ -3469,6 +3467,21 @@ impl Default for SpeechConfig {
     }
 }
 
+/// Realtime duplex voice sessions: the feature switch (off by default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "voice", category = "Voice")]
+pub struct VoiceConfig {
+    /// Enable the realtime voice sessions feature (calls are not available yet).
+    #[serde(default)]
+    #[setting(
+        label = "Enable voice sessions",
+        widget = "toggle",
+        global_only,
+        summary = "Realtime voice sessions. Calls are not available yet. Off by default."
+    )]
+    pub enabled: bool,
+}
+
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy
 /// posture of [`UpdatesConfig`] (the only other outbound call in the tool).
 ///
@@ -4716,6 +4729,11 @@ fn user_tmux_config_sets_any(options: &[&str]) -> bool {
             .map(|contents| tmux_config_sets_any(&contents, options))
             .unwrap_or(false)
     })
+}
+
+/// Whether the user's tmux config colors its windows, which aoe then leaves alone.
+pub(crate) fn user_sets_window_style() -> bool {
+    user_tmux_config_sets_any(&["window-style", "window-active-style"])
 }
 
 pub fn config_path() -> Result<PathBuf> {

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { OverflowMenu } from "../OverflowMenu";
+import { closeOtherContextMenus } from "../../lib/menuBus";
 
 afterEach(cleanup);
 
@@ -17,6 +18,14 @@ describe("OverflowMenu", () => {
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
     expect(onClick).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("closes for a context menu that opens", () => {
+    render(<OverflowMenu items={[{ label: "Delete", onClick: () => {} }]} />);
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    expect(screen.queryByRole("menu")).not.toBeNull();
+    act(() => closeOtherContextMenus());
     expect(screen.queryByRole("menu")).toBeNull();
   });
 });

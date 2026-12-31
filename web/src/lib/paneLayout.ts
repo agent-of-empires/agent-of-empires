@@ -700,7 +700,7 @@ export interface PaneLayoutApi {
   placeTab: (tabId: TabId, target: PlaceTarget) => void;
   toggleKind: (kind: "diff" | "terminal" | "agents" | "files", defaultDock: DockLocation) => void;
   togglePlugin: (id: TabId, defaultDock: DockLocation) => void;
-  setDockCollapsed: (dock: DockLocation, collapsed: boolean) => void;
+  setDockCollapsed: (dock: DockLocation, collapsed: boolean) => boolean;
 }
 
 function revealDock(layout: DockLayout, dock: DockLocation): DockLayout {
@@ -776,9 +776,12 @@ export function usePaneLayout(
     },
     [shownRef],
   );
+  /** False when the user keeps an unsaved file open. */
   const guardedMutate = useCallback(
     (fn: (l: DockLayout) => DockLayout) => {
-      if (confirmLeaving(fn)) mutate(fn);
+      const confirmed = confirmLeaving(fn);
+      if (confirmed) mutate(fn);
+      return confirmed;
     },
     [mutate, confirmLeaving],
   );

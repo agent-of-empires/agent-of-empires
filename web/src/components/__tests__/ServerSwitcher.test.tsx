@@ -47,7 +47,7 @@ it.each([
 
 it("in the phone app, shows the app's name for this server and opens the app's list", () => {
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
-  const app = { serverName: "Studio", openServers: vi.fn(), hasSwitcher: vi.fn() };
+  const app = { serverName: "Studio", openServers: vi.fn(), hasSwitcher: vi.fn(), hasSettings: vi.fn() };
   window.aoeApp = app;
   render(<ServerSwitcher servers={parseServers({ web: { server_name: "Desk" } })} />);
   fireEvent.click(screen.getByRole("button", { name: "Studio, switch server" }));
@@ -58,6 +58,7 @@ it("in the phone app, shows the app's name for this server and opens the app's l
   act(() => void window.dispatchEvent(new Event("aoe-app-renamed")));
   expect(screen.getByRole("button").textContent).toContain("Loft");
   expect(app.hasSwitcher).toHaveBeenCalledOnce();
+  expect(app.hasSettings).toHaveBeenCalledOnce();
 
   delete window.aoeApp;
   vi.restoreAllMocks();

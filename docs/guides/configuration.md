@@ -49,7 +49,7 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 | Variable | Description |
 |----------|-------------|
 | `AGENT_OF_EMPIRES_PROFILE` | Default profile |
-| `AOE_LOG_LEVEL` | File log level for AoE's own targets: `trace`, `debug`, `info`, `warn`, `error`. Dependency crates stay at `warn`. One-shot CLI commands always log to the same file at the configured level once the app directory exists; `[logging].output = "stdout"` applies only to an `aoe serve` that stays in the foreground; see [Running under systemd or launchd](web-dashboard.md#running-under-systemd-or-launchd) |
+| `AOE_LOG_LEVEL` | File log level for AoE's own targets: `trace`, `debug`, `info`, `warn`, `error`. Dependency crates stay at `warn`. One-shot CLI commands always log to the same file at the configured level once the app directory exists, without the lines that only say they started (setting this variable to `debug` or `trace` brings back all but `aoe started`); `[logging].output = "stdout"` applies only to an `aoe serve` that stays in the foreground; see [Running under systemd or launchd](web-dashboard.md#running-under-systemd-or-launchd) |
 | `AGENT_OF_EMPIRES_DEBUG` | Legacy alias for `AOE_LOG_LEVEL=debug` |
 | `AOE_DEFER_SANDBOX_MIGRATION` | Start without moving sandboxed sessions' agent stores; retried later or by `aoe migrate`. See [Per-session agent stores](sandbox.md#per-session-agent-stores) |
 | `AOE_SERVE_PORT` | Port for a newly started `aoe serve` daemon, below `--port` and above `[serve] port`. See [Serve](#serve) |
@@ -70,6 +70,12 @@ color_mode = "truecolor"  # truecolor | palette (TUI only)
 | `web_name` | `""` | Theme for the web dashboard only, in every browser. Empty follows `name`. |
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon. 0 turns it off. |
+
+Agents that ask their terminal for light or dark follow the theme. In Claude Code, choose **Auto (match terminal)** in `/theme` once.
+
+With tmux 3.6 or later, running agents switch too; with older tmux, an agent keeps what it saw when it started. If the dashboard and the TUI have different themes, an agent starts with the theme of the one that created its session, then follows the one it was last used in. Tools, host terminals and page views start with the TUI's theme. While you are attached with your own terminal, its background counts.
+
+To turn this off, put `set -g window-style default` in your `tmux.conf`. A style of your own there is kept as well.
 
 Custom themes are TOML files in `<app_dir>/themes/`, listed in the picker under their filename stem. Run `aoe theme dir` for the active directory; see [File Locations](#file-locations) for Linux and macOS resolution.
 
@@ -578,6 +584,15 @@ suggest_words = true   # suggest a word you fixed in two dictated messages for M
 ```
 
 Only with your own Speech server, see [Dictation](../structured-view/interface.md#dictation). It is the switch **Suggest words I fix twice** under **Settings > Speech**. Global only. The connection to the server is not in this file.
+
+## Voice
+
+```toml
+[voice]
+enabled = false   # turn on realtime voice sessions
+```
+
+Off by default. This is the switch **Enable voice sessions** under **Settings > Voice**. Global only. Voice calls are not available yet. The provider connection and API key are stored in `voice.json` in the app directory, not in this file; the routes are described under [Voice](../api.md#voice).
 
 ## Updates
 

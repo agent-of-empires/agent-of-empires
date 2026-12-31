@@ -257,6 +257,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PluginTerminalFailed) => rejection_message(body)
             .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
         Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
+        Some(ApiErrorCode::PluginLinkInvalid) => "This page can't open that link".into(),
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
@@ -418,6 +419,20 @@ impl DaemonClient {
         let query = ListSessionsQuery { state };
         self.request_json(self.http.get(self.sessions_url.clone()).query(&query))
             .await
+    }
+
+    /// `GET /api/sessions/{id}/surfaces`: what this Session's runtime can serve a Client,
+    /// instead of implying a surface from the Session's runtime.
+    pub async fn session_surfaces(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionSurfaces, DaemonClientError> {
+        let url = format!(
+            "{}/{}/surfaces",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        self.request_json(self.http.get(url)).await
     }
 
     pub async fn runtime_info(&self) -> Result<RuntimeInfo, DaemonClientError> {
@@ -590,6 +605,26 @@ impl DaemonClient {
             .join(&path)
             .map_err(|_| DaemonClientError::Transport)?;
         self.request_json(self.http.post(url).json(body)).await
+    }
+
+    /// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for `text`.
+    pub async fn search_plugin_page(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        text: &str,
+    ) -> Result<PluginSearchResults, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/search",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.get(url).query(&[("q", text)]))
+            .await
     }
 
     /// `POST /api/home-terminal`: start the home terminal's first shell, or find the running one.
@@ -1463,6 +1498,38 @@ impl DaemonClient {
         let url = format!("{}/worktree-cleanup/apply", self.sessions_url);
         let request = self.http.post(url).json(body).timeout(EMPTY_TRASH_TIMEOUT);
         self.request_committed_outcome(request, epoch).await
+    }
+
+    pub async fn plan_prune_history(
+        &self,
+        body: &PruneHistoryBody,
+        epoch: &str,
+    ) -> Result<PruneHistoryPlan, DaemonClientError> {
+        let request = self
+            .http
+            .post(self.prune_history_url("plan")?)
+            .json(body)
+            .timeout(MAINTENANCE_PREVIEW_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
+    }
+
+    pub async fn apply_prune_history(
+        &self,
+        body: &PruneHistoryBody,
+        epoch: &str,
+    ) -> Result<PruneHistoryOutcome, DaemonClientError> {
+        let request = self
+            .http
+            .post(self.prune_history_url("apply")?)
+            .json(body)
+            .timeout(EMPTY_TRASH_TIMEOUT);
+        self.request_committed_outcome(request, epoch).await
+    }
+
+    fn prune_history_url(&self, step: &str) -> Result<Url, DaemonClientError> {
+        self.sessions_url
+            .join(&format!("acp/prune/{step}"))
+            .map_err(|_| DaemonClientError::Transport)
     }
 
     pub async fn plan_orphan_sessions(
