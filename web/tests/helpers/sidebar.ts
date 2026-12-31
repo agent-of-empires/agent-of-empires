@@ -69,7 +69,9 @@ export async function openMobileSidebar(page: Page) {
 export async function readVisibleSessionTitles(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const rows = Array.from(document.querySelectorAll<HTMLElement>("[data-testid='sidebar-session-row']"));
-    return rows.map((r) => r.querySelector("span.truncate[title]")?.getAttribute("title") ?? "").filter(Boolean);
+    return rows
+      .map((r) => r.querySelector("[data-testid='sidebar-row-name']")?.getAttribute("title") ?? "")
+      .filter(Boolean);
   });
 }
 

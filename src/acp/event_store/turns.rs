@@ -404,32 +404,37 @@ impl EventStore {
         {
             return Some(title);
         }
-        let conn = self.conn();
-        let started =
-            events::latest_by_discriminant(&conn, &self.schema, session_id, "ToolCallStarted")
-                .and_then(|(seq, json)| {
-                    match decode_logged(&json, session_id, "latest_activity")? {
-                        Event::ToolCallStarted { tool_call } => Some((seq, tool_call.name)),
-                        _ => None,
-                    }
-                });
-        let updated =
-            events::latest_by_discriminant(&conn, &self.schema, session_id, "ToolCallUpdated")
-                .and_then(|(seq, json)| {
-                    match decode_logged(&json, session_id, "latest_activity")? {
-                        Event::ToolCallUpdated { title, .. } => title.map(|title| (seq, title)),
-                        _ => None,
-                    }
-                });
+        // Project the two fields in SQL so larger tool payloads are never decoded on this path.
+        let conn = self.reader();
+        let table = self.schema.events_table();
+        let one = |sql: &str| {
+            conn.query_row(sql, params![session_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|(seq, title)| title.map(|title| (seq, title)))
+        };
+        let started = one(&format!(
+            "SELECT seq, json_extract(event_json, '$.ToolCallStarted.tool_call.name')
+             FROM {table}
+             WHERE session_id = ?1 AND discriminant = 'ToolCallStarted'
+             ORDER BY seq DESC LIMIT 1"
+        ));
+        let updated = one(&format!(
+            "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
+             FROM {table}
+             WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
+               AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
+             ORDER BY seq DESC LIMIT 1"
+        ));
         let (_, title) = match (started, updated) {
-            (Some(started), Some(updated)) => {
-                if updated.0 > started.0 {
-                    updated
-                } else {
-                    started
-                }
-            }
-            (Some(started), None) => started,
+            (Some(started), Some(updated)) if updated.0 > started.0 => updated,
+            (Some(started), _) => started,
             (None, Some(updated)) => updated,
             (None, None) => return None,
         };
@@ -2752,6 +2757,25 @@ mod tests {
             &store,
             "s",
             3,
+            [Event::ToolCallUpdated {
+                tool_call_id: "t1".into(),
+                title: None,
+                args_preview: Some("{\"path\":\"package.json\"}".into()),
+                prompt: None,
+                started_at: None,
+                diffs: None,
+                parent_tool_call_id: None,
+                tool_presentation: None,
+            }],
+        );
+        assert_eq!(
+            store.latest_activity("s").as_deref(),
+            Some("Reading package.json")
+        );
+        record_from(
+            &store,
+            "s",
+            4,
             [Event::ApprovalRequested {
                 approval: Approval {
                     nonce: Nonce("n1".into()),

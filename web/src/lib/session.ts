@@ -43,14 +43,9 @@ export const STATUS_WORD: Record<SessionStatus, string> = {
 /** Running and Waiting take their own colours, Idle stays plain, and the rest use their status colour. */
 export function statusWordClass(status: SessionStatus): string {
   if (status === "Idle" || status === "Unknown") return "text-text-secondary";
+  if (status === "Waiting") return "text-status-waiting-text";
+  if (status === "Error" || status === "Deleting") return "text-status-error-text";
   return STATUS_TEXT_CLASS[status] ?? "text-text-secondary";
-}
-
-/** The phone row's second line: the status word, then any unused days and the branch. */
-export function statusLineText(status: SessionStatus, branch: string | null, unusedDays?: number | null): string {
-  return [STATUS_WORD[status], unusedDays != null ? `unused for ${unusedDays} days` : null, branch]
-    .filter(Boolean)
-    .join(" · ");
 }
 
 /** Null unless Idle with a non-future `idle_entered_at`. */

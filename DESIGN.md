@@ -105,8 +105,8 @@ content. It is denser and quieter than the marketing site.
   `text-status-running`, and `border-surface-700`.
 - Each status colour means one thing. `waiting` is a Session or a plugin page
   that needs you: its glyph, "Needs you", the needs-you bar and a group's
-  count while one waits, which also shows the Waiting glyph, moving as in
-  rows, so it differs by more than colour. `unread` is unseen work and the
+  unread count while one of those unread Sessions waits, which also shows the
+  Waiting glyph, moving as in rows, so it differs by more than colour. `unread` is unseen work and the
   needs-you counts otherwise. `running` is work in progress, `warning` a plain
   warning and `error` an error. The accent is the main action, never a state.
   `statusWaitingUses.test.ts` keeps `status-waiting` to its uses. A plugin

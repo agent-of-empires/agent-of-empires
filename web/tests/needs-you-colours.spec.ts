@@ -69,7 +69,7 @@ const THEMES = {
 } as const;
 
 const SESSIONS = [
-  sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting" }),
+  sessionResponse({ id: "plan", title: "Plan", project_path: "/repo/shop", status: "Waiting", unread: true }),
   sessionResponse({ id: "read", title: "Read", project_path: "/repo/shop", status: "Idle", unread: true }),
   sessionResponse({ id: "notes", title: "Notes", project_path: "/repo/docs", status: "Idle", unread: true }),
   sessionResponse({ id: "build", title: "Build", project_path: "/repo/ops", status: "Error" }),
@@ -136,7 +136,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
     const header = (text: string) => page.getByTestId("sidebar-group-header").filter({ hasText: text });
     const count = (text: string) => header(text).getByTestId("sidebar-group-needs-you-badge");
     await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting-count-text"]));
-    await expect(count("shop")).toContainText("1 unread, 1 needs you");
+    await expect(count("shop")).toContainText("2 unread, 1 needs you");
     await expect(count("docs")).toContainText("1 unread");
     await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-count-text"]));
     expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);

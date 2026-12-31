@@ -203,6 +203,11 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   // Only a recorded error's first line is a detail; the glyph's aria-label doesn't carry it.
   const errorLine = tooltip.detail;
   const statusWord = STATUS_WORD[model.status] ?? model.status;
+  // Waiting and Error already say why they need you; other attention gets a word of its own on a phone.
+  const phoneAttention =
+    attention && model.status !== "Waiting" && model.status !== "Error"
+      ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+      : null;
   const statusRest = [model.unusedDays != null ? `unused for ${model.unusedDays} days` : null, model.branchLabel]
     .filter(Boolean)
     .join(" · ");
@@ -371,6 +376,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                     />
                   </span>
                   <span className={`shrink-0 ${statusWordClass(model.status)}`}>{statusWord}</span>
+                  {phoneAttention && <span className="shrink-0 text-text-secondary">{phoneAttention}</span>}
                   {statusRest && <span className="truncate text-text-secondary">{` · ${statusRest}`}</span>}
                 </span>
               )}

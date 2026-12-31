@@ -11058,6 +11058,73 @@ async fn creation_progress_http_preserves_web_access_and_hides_unix_owner_entrie
 }
 
 #[tokio::test]
+async fn list_sessions_projects_the_latest_tool_activity() {
+    use crate::acp::event_sender::EventMetadata;
+    use crate::acp::state::{Event, ToolCall};
+
+    let mut inst = Instance::new("activity", "/tmp/activity");
+    inst.view = crate::session::View::Structured;
+    let id = inst.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let started = Event::ToolCallStarted {
+        tool_call: ToolCall {
+            prompt: None,
+            id: "tool-1".to_string(),
+            name: "Read".to_string(),
+            kind: "read".to_string(),
+            args_preview: String::new(),
+            started_at: crate::time::Timestamp::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            tool_presentation: None,
+            diffs: Vec::new(),
+        },
+    };
+    state
+        .acp_event_store
+        .record(&id, 1, &started, &EventMetadata::history())
+        .unwrap();
+    let titled = Event::ToolCallUpdated {
+        tool_call_id: "tool-1".to_string(),
+        title: Some("Reading package.json".to_string()),
+        args_preview: None,
+        prompt: None,
+        started_at: None,
+        diffs: None,
+        parent_tool_call_id: None,
+        tool_presentation: None,
+    };
+    state
+        .acp_event_store
+        .record(&id, 2, &titled, &EventMetadata::history())
+        .unwrap();
+    let sparse = Event::ToolCallUpdated {
+        tool_call_id: "tool-1".to_string(),
+        title: None,
+        args_preview: Some("{\"path\":\"package.json\"}".to_string()),
+        prompt: None,
+        started_at: None,
+        diffs: None,
+        parent_tool_call_id: None,
+        tool_presentation: None,
+    };
+    state
+        .acp_event_store
+        .record(&id, 3, &sparse, &EventMetadata::history())
+        .unwrap();
+
+    let rows = project_sessions(
+        &state,
+        &std::collections::HashMap::new(),
+        &queue_control_states(&state).await,
+    )
+    .await
+    .expect("project canonical sessions");
+    assert_eq!(rows[0].activity.as_deref(), Some("Reading package.json"));
+    state.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
     use crate::acp::permissions::build_approval;
     use crate::acp::state::ToolCall;

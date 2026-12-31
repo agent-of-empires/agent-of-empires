@@ -76,12 +76,12 @@ describe("SidebarGroupHeader", () => {
   it.each([
     ["unread only", views(unread("u")), undefined, "1", "unread", "1 unread"],
     [
-      "one waiting among unread",
+      "a read waiting beside unread",
       views(unread("u"), workspace("a", ["Waiting", "Running"])),
       undefined,
       "1",
-      "waiting",
-      "1 unread, 1 needs you",
+      "unread",
+      "1 unread",
     ],
     ["two unread, one needs you", views(unreadWaiting("u")), undefined, "2", "waiting", "2 unread, 1 needs you"],
     ["only waiting", views(workspace("a", ["Waiting", "Waiting"])), undefined, undefined, undefined, undefined],

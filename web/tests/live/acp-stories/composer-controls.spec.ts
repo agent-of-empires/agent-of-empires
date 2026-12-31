@@ -101,7 +101,7 @@ test("cancelling preserves unattributed output without inventing a tool result",
     fakeAcpScript: script(endTurn(chunk(partial), STOP_CASES[2]!.updates[0]!, HOLD)),
   });
   await openStructuredView(page, serve, sessionId, "run a slow tool");
-  const card = page.getByText("Slow tool", { exact: true });
+  const card = page.getByRole("button", { name: "Slow tool", exact: true });
   await expect(card).toBeVisible();
   await expect(page.getByText(partial, { exact: true })).toBeVisible();
   await stopButton(page).click();

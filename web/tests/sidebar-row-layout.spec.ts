@@ -6,6 +6,7 @@ import { installSidebarMocks } from "./helpers/sidebarMocks";
 import { iPhone13 } from "./helpers/viewports";
 
 const LONG_NAME = "Investigate the long session name that must wrap on a phone without being cut off";
+const TWELVE_DAYS_AGO = new Date(Date.now() - (12 * 86_400_000 + 86_400_000 / 2)).toISOString();
 
 test.describe("on a phone", () => {
   test.use(iPhone13);
@@ -34,7 +35,14 @@ test.describe("on a phone", () => {
           title: "Refactor parser",
           project_path: "/repo/shop",
           branch: "aoe-contributor",
-          fields: { status: "Idle", activity: "Reading package.json" },
+          fields: { status: "Idle", activity: "Reading package.json", unused_since: TWELVE_DAYS_AGO },
+        },
+        {
+          id: "urgent",
+          title: "Urgent",
+          project_path: "/repo/shop",
+          branch: "hotfix",
+          fields: { status: "Idle", urgent: true },
         },
       ],
     });
@@ -61,7 +69,14 @@ test.describe("on a phone", () => {
     await expect(build.getByTestId("sidebar-row-status-line")).toContainText("· aoe-ui-worker");
     await expect(build.getByTestId("sidebar-status-glyph-phone")).toBeVisible();
 
+    const urgent = row("Urgent");
+    await expect(urgent.getByTestId("sidebar-row-status-line")).toContainText("Idle");
+    await expect(urgent.getByTestId("sidebar-row-status-line")).toContainText("Needs your attention");
+
     const read = row("Refactor parser");
+    await expect(read.getByTestId("sidebar-row-status-line")).toContainText(
+      "Idle · unused for 12 days · aoe-contributor",
+    );
     const activity = read.getByTestId("sidebar-row-activity");
     await expect(activity).toHaveText("Reading package.json");
     await expect(activity).toBeVisible();
@@ -101,6 +116,20 @@ test("desktop keeps the name on one truncated line and draws the activity under 
   const height = await name.evaluate((el) => el.getBoundingClientRect().height);
   const lineHeight = await name.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight) || 24);
   expect(height).toBeLessThan(lineHeight * 1.5);
+  const clip = await name.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      overflowX: style.overflowX,
+      textOverflow: style.textOverflow,
+      whiteSpace: style.whiteSpace,
+    };
+  });
+  expect(clip.overflowX).toBe("hidden");
+  expect(clip.textOverflow).toBe("ellipsis");
+  expect(clip.whiteSpace).toBe("nowrap");
+  expect(clip.scrollWidth).toBeGreaterThan(clip.clientWidth);
 
   const activity = work.getByTestId("sidebar-row-activity");
   await expect(activity).toHaveText("Wants to run git push");

@@ -271,15 +271,10 @@ export function triageMenuShape(state: TriageState): TriageMenuShape {
   }
 }
 
-/** Whether a Session's own row shows the unread dot while the indicator is on: a live status outranks it, and an
- *  archived or snoozed row hides it. The open row hides it too, but opening a Session marks it read. */
+/** Whether a Session's own row shows the unread dot while the indicator is on: an archived or snoozed row hides it.
+ *  The open row hides it too, but opening a Session marks it read. */
 export function showsUnread(s: SessionResponse): boolean {
-  return (
-    s.unread === true &&
-    (s.status === "Idle" || s.status === "Unknown") &&
-    s.archived_at == null &&
-    s.snoozed_until == null
-  );
+  return s.unread === true && s.archived_at == null && s.snoozed_until == null;
 }
 
 /** A live session that is Waiting, in Error, flagged urgent, carries a plugin danger/warn tone, or, with
@@ -341,6 +336,13 @@ export function errorCountText(errors: number): string {
 export function workspaceUnreadCount(ws: Workspace, unreadCounts = true): number {
   if (!unreadCounts) return 0;
   return ws.sessions.filter((s) => s.unread === true && s.hidden !== true && !isDismissed(s)).length;
+}
+
+/** The Waiting Sessions among those `workspaceUnreadCount` counts. */
+export function workspaceUnreadWaitingCount(ws: Workspace, unreadCounts = true): number {
+  if (!unreadCounts) return 0;
+  return ws.sessions.filter((s) => s.unread === true && s.hidden !== true && !isDismissed(s) && s.status === "Waiting")
+    .length;
 }
 
 /** A Group's count pill says how many Sessions are unread, and how many of those need you. */

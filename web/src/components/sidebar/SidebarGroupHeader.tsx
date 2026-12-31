@@ -9,7 +9,7 @@ import {
   groupCountText,
   workspaceErrorCount,
   workspaceUnreadCount,
-  workspaceWaitingCount,
+  workspaceUnreadWaitingCount,
 } from "../../lib/sidebarSort";
 import { useSidebarCountsShown } from "../../lib/sidebarCounts";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
@@ -102,7 +102,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const sessionCount = rowSessionCount(shown, props.countSession);
   const unreadCount = shown.reduce((n, v) => n + workspaceUnreadCount(v.workspace, unreadCounts), 0);
   const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
-  const waitingCount = shown.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
+  const waitingCount = shown.reduce((n, v) => n + workspaceUnreadWaitingCount(v.workspace, unreadCounts), 0);
   // One count of the unread Sessions, in the waiting colour while one of them waits.
   const countText = groupCountText(unreadCount, waitingCount);
 

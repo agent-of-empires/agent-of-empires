@@ -2,7 +2,10 @@ import type { StatusMeaning } from "./statusLegend";
 
 /** What the sidebar's non-status marks mean, shared by Help and each mark's tooltip. */
 export const MARK_MEANING = {
-  unread: { label: "Unread", description: "activity you haven't opened yet; replaces the status glyph" },
+  unread: {
+    label: "Unread",
+    description: "activity you haven't opened yet; shows a dot in its own gutter beside the status glyph",
+  },
   pinned: { label: "Pinned Session", description: "its title is bold too" },
   // The ◆ wording is the Project marker's own; Help repeats it rather than redefining it.
   pinnedProject: { label: "Pinned project", description: "persists without sessions" },
