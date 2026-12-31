@@ -554,7 +554,7 @@ mod tests {
         // `install_allowed` is false exactly where `install-agent` refuses.
         let structured_session = |id, tool, agent, sandboxed| {
             let mut inst = session(id, tool, agent, sandboxed);
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst
         };
         let cityhall = crate::server::test_support::build_test_app_state_cityhall(vec![
