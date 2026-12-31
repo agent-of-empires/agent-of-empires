@@ -298,6 +298,10 @@ While a check is talking to GitHub, another plugin operation can be refused with
 Git step ends after two minutes or when the Daemon shuts down.
 
 `aoe plugin outdated` and the dashboard's update check only report a release this
-build can install. A newer upstream release is not an update when the featured
-index does not pin its version and source-tree hash, so a reserved-namespace
-plugin is never advertised an update that `aoe plugin update` then refuses.
+build can install. When a reserved-namespace featured plugin tracks releases
+with no explicit `@ref` and the latest upstream release is not pinned in this
+build, both the update check and `aoe plugin update` fall back to the newest
+published pinned release above the installed version, still verifying its
+version and source-tree hash before installing. When the installed version is
+already at or above the newest published pinned release, the unpinned newer
+release is not advertised as an update.

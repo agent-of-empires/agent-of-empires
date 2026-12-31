@@ -1450,6 +1450,41 @@ impl HttpClient {
         }
     }
 
+    /// `GET /api/sessions/{id}/surfaces`, retrying once after a fresh passphrase
+    /// login when a cached login session comes back 401 (same as `list_sessions`).
+    pub async fn session_surfaces(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::daemon::SessionSurfaces, HttpError> {
+        let may_retry = self.may_retry_with_login();
+        match self.session_surfaces_once(session_id, false).await {
+            Err(HttpError::Unauthorized) if may_retry => {
+                self.passphrase_session.invalidate(&self.endpoint);
+                self.session_surfaces_once(session_id, true).await
+            }
+            result => result,
+        }
+    }
+
+    async fn session_surfaces_once(
+        &self,
+        session_id: &str,
+        force_session: bool,
+    ) -> Result<crate::daemon::SessionSurfaces, HttpError> {
+        let client = self.daemon_client_with(force_session).await?;
+        client
+            .session_surfaces(session_id)
+            .await
+            .map_err(|error| match error {
+                crate::daemon::DaemonClientError::Status { status, .. }
+                    if status == StatusCode::UNAUTHORIZED =>
+                {
+                    HttpError::Unauthorized
+                }
+                error => HttpError::Daemon(error),
+            })
+    }
+
     async fn list_sessions_once(
         &self,
         state: Option<crate::session::SessionScope>,
