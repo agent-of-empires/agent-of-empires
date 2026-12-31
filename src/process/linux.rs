@@ -6,6 +6,412 @@ use std::fs;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+pub mod service {
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{bail, Result};
+
+    use super::super::service::{
+        BuildNamespace, CommandOutput, CommandRunner, ServiceBackend, ServiceDefinition,
+        SystemRunner,
+    };
+
+    pub const MANAGED_MARKER: &str = "# aoe-managed-service";
+    const UNIT_RELEASE: &str = "aoe";
+    const UNIT_DEBUG: &str = "aoe-dev";
+
+    pub struct LinuxBackend<R = SystemRunner> {
+        runner: R,
+    }
+
+    impl LinuxBackend<SystemRunner> {
+        pub fn system() -> Self {
+            Self {
+                runner: SystemRunner,
+            }
+        }
+    }
+
+    fn systemd_escape(value: &str) -> String {
+        let mut out = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                out.push(byte as char);
+            } else {
+                let _ = write!(out, "\\x{byte:02x}");
+            }
+        }
+        out
+    }
+
+    fn systemd_escape_value(value: &str) -> String {
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+    }
+
+    fn systemd_quote(value: &str) -> String {
+        let plain = !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:@+,".contains(c));
+        if plain {
+            return value.to_string();
+        }
+        format!("\"{}\"", systemd_escape_value(value).replace('$', "$$"))
+    }
+
+    fn unit_name(namespace: BuildNamespace, profile: &str, is_default_profile: bool) -> String {
+        let base = match namespace {
+            BuildNamespace::Release => UNIT_RELEASE,
+            BuildNamespace::Debug => UNIT_DEBUG,
+        };
+        if is_default_profile {
+            format!("{base}.service")
+        } else {
+            format!("{base}@{}.service", systemd_escape(profile))
+        }
+    }
+
+    fn program_args(definition: &ServiceDefinition) -> Vec<String> {
+        let mut args = vec![definition.binary.display().to_string()];
+        if !definition.is_default_profile {
+            args.push("-p".to_string());
+            args.push(definition.profile.clone());
+        }
+        args.push("serve".to_string());
+        args.push("--foreground".to_string());
+        args.push("--no-open".to_string());
+        args
+    }
+
+    fn render_unit(definition: &ServiceDefinition) -> String {
+        let exec: Vec<String> = program_args(definition)
+            .iter()
+            .map(|arg| systemd_quote(arg))
+            .collect();
+        let mut environment = String::new();
+        if let Some(path) = &definition.path_env {
+            let _ = writeln!(
+                environment,
+                "Environment=\"PATH={}\"",
+                systemd_escape_value(path)
+            );
+        }
+        if let Some(xdg) = &definition.xdg_config_home {
+            let _ = writeln!(
+                environment,
+                "Environment=\"XDG_CONFIG_HOME={}\"",
+                systemd_escape_value(xdg)
+            );
+        }
+        format!(
+            "{MANAGED_MARKER}\n\
+             [Unit]\n\
+             Description=Agent of Empires daemon\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\
+             \n\
+             [Service]\n\
+             Type=notify\n\
+             ExecStart={exec}\n\
+             Restart=on-failure\n\
+             RestartSec=2\n\
+             TimeoutStartSec=120\n\
+             TimeoutStopSec=30\n\
+             KillMode=process\n\
+             {environment}\n\
+             [Install]\n\
+             WantedBy=default.target\n",
+            exec = exec.join(" "),
+        )
+    }
+
+    fn failure_detail(output: &CommandOutput) -> String {
+        let stderr = output.stderr.trim();
+        if stderr.is_empty() {
+            "the service manager returned an error".to_string()
+        } else {
+            stderr.to_string()
+        }
+    }
+
+    impl<R: CommandRunner> LinuxBackend<R> {
+        #[cfg(test)]
+        fn with_runner(runner: R) -> Self {
+            Self { runner }
+        }
+
+        fn run_checked(&self, args: &[&str]) -> Result<CommandOutput> {
+            let output = self.runner.run("systemctl", args)?;
+            if !output.success {
+                bail!(
+                    "systemctl {} failed: {}",
+                    args.join(" "),
+                    failure_detail(&output)
+                );
+            }
+            Ok(output)
+        }
+    }
+
+    impl<R: CommandRunner> ServiceBackend for LinuxBackend<R> {
+        fn platform_name(&self) -> &'static str {
+            "systemd"
+        }
+
+        fn name(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+        ) -> String {
+            unit_name(namespace, profile, is_default_profile)
+        }
+
+        fn unit_path(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+            _home: &Path,
+            xdg_config_base: &Path,
+        ) -> PathBuf {
+            xdg_config_base.join("systemd/user").join(self.name(
+                namespace,
+                profile,
+                is_default_profile,
+            ))
+        }
+
+        fn render(&self, definition: &ServiceDefinition) -> String {
+            render_unit(definition)
+        }
+
+        fn managed_marker(&self) -> &'static str {
+            MANAGED_MARKER
+        }
+
+        fn load(&self, name: &str, _unit_path: &Path, changed: bool) -> Result<()> {
+            self.run_checked(&["--user", "daemon-reload"])?;
+            let active = self
+                .runner
+                .run("systemctl", &["--user", "is-active", "--quiet", name])?
+                .success;
+            if changed && active {
+                self.run_checked(&["--user", "enable", name])?;
+                self.run_checked(&["--user", "restart", name])?;
+            } else {
+                self.run_checked(&["--user", "enable", "--now", name])?;
+            }
+            Ok(())
+        }
+
+        fn stop_and_disable(&self, name: &str) -> Result<()> {
+            let output = self
+                .runner
+                .run("systemctl", &["--user", "disable", "--now", name])?;
+            if !output.success {
+                let state = self.runner.run(
+                    "systemctl",
+                    &["--user", "show", "--property=LoadState", "--value", name],
+                )?;
+                let absent = state.success && state.stdout.trim() == "not-found";
+                if !absent {
+                    bail!(
+                        "systemctl --user disable --now {name} failed: {}",
+                        failure_detail(&output)
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        fn reload(&self) -> Result<()> {
+            self.run_checked(&["--user", "daemon-reload"])?;
+            Ok(())
+        }
+
+        fn is_active(&self, name: &str) -> Result<bool> {
+            Ok(self
+                .runner
+                .run("systemctl", &["--user", "is-active", "--quiet", name])?
+                .success)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::RefCell;
+
+        use super::*;
+
+        fn output(success: bool, stdout: &str, stderr: &str) -> CommandOutput {
+            CommandOutput {
+                success,
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            }
+        }
+
+        struct TestRunner {
+            calls: RefCell<Vec<String>>,
+            script: Box<dyn Fn(&str, &[&str]) -> Result<CommandOutput>>,
+        }
+
+        impl CommandRunner for TestRunner {
+            fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("{program} {}", args.join(" ")));
+                (self.script)(program, args)
+            }
+        }
+
+        fn definition(profile: &str, is_default_profile: bool) -> ServiceDefinition {
+            ServiceDefinition {
+                namespace: BuildNamespace::Release,
+                profile: profile.to_string(),
+                is_default_profile,
+                binary: PathBuf::from("/opt/homebrew/bin/aoe"),
+                home: PathBuf::from("/home/ada"),
+                log_path: PathBuf::from("/home/ada/.agent-of-empires/service.log"),
+                path_env: Some("/usr/local/bin:/usr/bin:/bin".to_string()),
+                xdg_config_home: None,
+            }
+        }
+
+        #[test]
+        fn names_reserve_a_debug_namespace() {
+            let backend = LinuxBackend::system();
+            assert_eq!(
+                backend.name(BuildNamespace::Release, "main", true),
+                "aoe.service"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Debug, "main", true),
+                "aoe-dev.service"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Release, "my-app", false),
+                "aoe@my\\x2dapp.service"
+            );
+            assert_eq!(
+                backend.name(BuildNamespace::Debug, "my-app", false),
+                "aoe-dev@my\\x2dapp.service"
+            );
+            assert_eq!(
+                backend.unit_path(
+                    BuildNamespace::Release,
+                    "main",
+                    true,
+                    Path::new("/home/ada"),
+                    Path::new("/home/ada/.config")
+                ),
+                PathBuf::from("/home/ada/.config/systemd/user/aoe.service")
+            );
+        }
+
+        #[test]
+        fn unit_preserves_tmux_and_the_config_directory() {
+            let mut definition = definition("main", true);
+            definition.xdg_config_home = Some("/home/ada/custom".to_string());
+            let unit = LinuxBackend::system().render(&definition);
+            assert!(unit.starts_with(MANAGED_MARKER));
+            assert!(unit.contains("Type=notify"));
+            assert!(unit.contains("KillMode=process"));
+            assert!(unit.contains("Restart=on-failure"));
+            assert!(unit.contains("ExecStart=/opt/homebrew/bin/aoe serve --foreground --no-open"));
+            assert!(unit.contains("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\""));
+            assert!(unit.contains("Environment=\"XDG_CONFIG_HOME=/home/ada/custom\""));
+            assert!(unit.contains("WantedBy=default.target"));
+        }
+
+        #[test]
+        fn exec_start_quotes_paths_and_keeps_dollars_literal() {
+            let mut definition = definition("${USER}", false);
+            definition.binary = PathBuf::from("/home/Ad a/aoe");
+            definition.path_env = Some("100%".to_string());
+            let unit = LinuxBackend::system().render(&definition);
+            assert!(
+                unit.contains(
+                    "ExecStart=\"/home/Ad a/aoe\" -p \"$${USER}\" serve --foreground --no-open"
+                ),
+                "unit:\n{unit}"
+            );
+            assert!(unit.contains("Environment=\"PATH=100%%\""));
+            assert_eq!(
+                systemd_escape_value("100% \"x\"\\y"),
+                "100%% \\\"x\\\"\\\\y"
+            );
+        }
+
+        #[test]
+        fn load_restarts_an_active_job_when_the_definition_changes() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, _| Ok(output(true, "", ""))),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            backend
+                .load("aoe.service", Path::new("/tmp/aoe.service"), true)
+                .unwrap();
+            let calls = backend.runner.calls.borrow();
+            assert_eq!(calls[0], "systemctl --user daemon-reload");
+            assert_eq!(calls[1], "systemctl --user is-active --quiet aoe.service");
+            assert_eq!(calls[2], "systemctl --user enable aoe.service");
+            assert_eq!(calls[3], "systemctl --user restart aoe.service");
+
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    let active = args.contains(&"is-active");
+                    Ok(output(active, "", ""))
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            backend
+                .load("aoe.service", Path::new("/tmp/aoe.service"), true)
+                .unwrap();
+            let calls = backend.runner.calls.borrow();
+            assert_eq!(calls[2], "systemctl --user enable --now aoe.service");
+            assert_eq!(calls.len(), 3);
+        }
+
+        #[test]
+        fn removal_failure_is_an_error_and_an_absent_unit_is_ok() {
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"show") {
+                        Ok(output(true, "loaded\n", ""))
+                    } else {
+                        Ok(output(false, "", "Failed to connect to bus"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            let error = backend.stop_and_disable("aoe.service").unwrap_err();
+            assert!(error.to_string().contains("disable --now"));
+
+            let runner = TestRunner {
+                calls: RefCell::new(Vec::new()),
+                script: Box::new(|_, args| {
+                    if args.contains(&"show") {
+                        Ok(output(true, "not-found\n", ""))
+                    } else {
+                        Ok(output(false, "", "Unit aoe.service not loaded"))
+                    }
+                }),
+            };
+            let backend = LinuxBackend::with_runner(runner);
+            backend.stop_and_disable("aoe.service").unwrap();
+        }
+    }
+}
+
 pub(super) use super::unix::{
     close_frozen_payload, configure_process_group, exec_command, kill_process_group,
     restore_environment_value, terminate_process_group, try_wait_status_hook,

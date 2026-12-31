@@ -2548,6 +2548,7 @@ Install and start the Daemon as a login service (launchd on macOS, systemd on Li
 
 * `--binary <PATH>` — The aoe executable the service runs [default: this executable]
 * `--no-start` — Write the unit file without loading or starting it
+* `--adopt` — Replace a service definition at the install path that `aoe service install` did not create
 
 
 
@@ -2555,7 +2556,11 @@ Install and start the Daemon as a login service (launchd on macOS, systemd on Li
 
 Stop and remove the Daemon login service
 
-**Usage:** `aoe service uninstall`
+**Usage:** `aoe service uninstall [OPTIONS]`
+
+###### **Options:**
+
+* `--adopt` — Remove a service definition that `aoe service install` did not create
 
 
 

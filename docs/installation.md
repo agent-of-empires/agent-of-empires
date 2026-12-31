@@ -100,6 +100,7 @@ On macOS and Linux, `aoe` can run its Daemon as a login service: a launchd
 agent on macOS, a systemd user unit on Linux. The service runs
 `aoe serve --foreground --no-open` and keeps it alive. For a profile other than
 the default, it passes `-p <profile>` and uses a service name for that profile.
+Debug builds use a separate name and do not replace the release service.
 
 ```bash
 aoe service install       # write, load and start the service
@@ -109,11 +110,22 @@ aoe service uninstall     # stop and remove the service
 
 `aoe service install --no-start` writes the file without loading it, and
 `--binary PATH` points the service at another `aoe` executable. Run the command
-with the binary you want the service to use. The macOS agent loads at login and
-keeps the Daemon running; the systemd unit uses `Type=notify` and restarts on
-failure.
+with the binary you want the service to use. A Homebrew Cellar path is replaced
+by the stable `bin/aoe` link when that link exists. The macOS agent loads at
+login and restarts only after a failed exit, so `aoe serve --stop` leaves it
+stopped. The systemd unit uses `Type=notify`, restarts on failure, and sets
+`KillMode=process` so a stop keeps the tmux server and its panes alive.
+
+Run `aoe service install` again after an update to restart a running service
+with the new binary. Installation refuses when a Daemon is already running and
+holds the app directory; stop it with `aoe serve --stop` first. The service
+only creates and removes files marked as its own. To replace or remove a
+hand-written unit at the same path, pass `--adopt`.
 
 ## Uninstalling
+
+Before `aoe uninstall`, run `aoe service uninstall` for each profile that has a
+login service. The service runs the binary that `aoe uninstall` removes.
 
 ```bash
 aoe uninstall

@@ -1,0 +1,97 @@
+//! Shared types for the login service backends.
+//!
+//! Platform-specific names, unit files and service-manager calls live in
+//! `src/process/{macos,linux}.rs`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildNamespace {
+    Release,
+    Debug,
+}
+
+impl BuildNamespace {
+    pub fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Debug
+        } else {
+            Self::Release
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Debug => "debug",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub trait CommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
+}
+
+pub struct SystemRunner;
+
+impl CommandRunner for SystemRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("running {program}"))?;
+        Ok(CommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Everything a unit file needs, apart from the platform's naming and paths.
+pub struct ServiceDefinition {
+    pub namespace: BuildNamespace,
+    pub profile: String,
+    pub is_default_profile: bool,
+    pub binary: PathBuf,
+    pub home: PathBuf,
+    pub log_path: PathBuf,
+    pub path_env: Option<String>,
+    pub xdg_config_home: Option<String>,
+}
+
+pub trait ServiceBackend {
+    fn platform_name(&self) -> &'static str;
+    fn name(&self, namespace: BuildNamespace, profile: &str, is_default_profile: bool) -> String;
+    fn unit_path(
+        &self,
+        namespace: BuildNamespace,
+        profile: &str,
+        is_default_profile: bool,
+        home: &Path,
+        xdg_config_base: &Path,
+    ) -> PathBuf;
+    fn render(&self, definition: &ServiceDefinition) -> String;
+    fn managed_marker(&self) -> &'static str;
+    fn is_managed(&self, contents: &str) -> bool {
+        contents
+            .lines()
+            .any(|line| line.trim() == self.managed_marker())
+    }
+    /// Write is already done. Load the job, applying a changed definition when
+    /// the old job is already running.
+    fn load(&self, name: &str, unit_path: &Path, changed: bool) -> Result<()>;
+    /// Stop and disable the job. Ok only when the job is confirmed absent.
+    fn stop_and_disable(&self, name: &str) -> Result<()>;
+    fn reload(&self) -> Result<()>;
+    fn is_active(&self, name: &str) -> Result<bool>;
+}

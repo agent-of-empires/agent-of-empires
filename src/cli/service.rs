@@ -1,16 +1,18 @@
 //! `aoe service` command implementation: install the Daemon as a login service.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
 
+use crate::cli::serve::{daemon_status, DaemonStatus};
+use crate::process::service::{BuildNamespace, ServiceBackend, ServiceDefinition};
 use crate::session::config::effective_profile;
 
-const LAUNCHD_LABEL: &str = "com.agentofempires.daemon";
-const SYSTEMD_UNIT: &str = "aoe";
 const SERVICE_LOG: &str = "service.log";
+const RECORD_FILE: &str = "service.json";
+const RECORD_SCHEMA: u32 = 1;
 
 #[derive(Args)]
 pub struct ServiceArgs {
@@ -23,7 +25,7 @@ pub enum ServiceCommands {
     /// Install and start the Daemon as a login service (launchd on macOS, systemd on Linux)
     Install(InstallArgs),
     /// Stop and remove the Daemon login service
-    Uninstall,
+    Uninstall(UninstallArgs),
     /// Show whether the Daemon login service is installed and running
     Status(StatusArgs),
 }
@@ -36,6 +38,16 @@ pub struct InstallArgs {
     /// Write the unit file without loading or starting it
     #[arg(long)]
     pub no_start: bool,
+    /// Replace a service definition at the install path that `aoe service install` did not create
+    #[arg(long)]
+    pub adopt: bool,
+}
+
+#[derive(Args)]
+pub struct UninstallArgs {
+    /// Remove a service definition that `aoe service install` did not create
+    #[arg(long)]
+    pub adopt: bool,
 }
 
 #[derive(Args)]
@@ -45,560 +57,942 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Platform {
-    Launchd,
-    Systemd,
-}
-
-impl Platform {
-    fn current() -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        {
-            Ok(Self::Launchd)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Ok(Self::Systemd)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            bail!("aoe service supports macOS and Linux only")
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Launchd => "launchd",
-            Self::Systemd => "systemd",
-        }
-    }
-}
-
-/// What the service runs and where it lives, independent of the OS calls that load it.
-struct ServiceSpec {
-    platform: Platform,
+/// The service identity chosen at install time, kept so later status and
+/// uninstall calls do not depend on the current default profile.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct ServiceRecord {
+    schema: u32,
+    platform: String,
+    namespace: String,
     profile: String,
-    default_profile: String,
+    is_default_profile: bool,
+    name: String,
+    unit_path: PathBuf,
     binary: PathBuf,
+}
+
+struct ServicePaths {
     home: PathBuf,
+    xdg_config_base: PathBuf,
     app_dir: PathBuf,
     path_env: Option<String>,
+    xdg_config_home: Option<String>,
+    namespace: BuildNamespace,
+    current_exe: Option<PathBuf>,
 }
 
-impl ServiceSpec {
-    fn label(&self) -> String {
-        launchd_label(&self.profile, &self.default_profile)
-    }
-
-    fn unit_name(&self) -> String {
-        systemd_unit_name(&self.profile, &self.default_profile)
-    }
-
-    fn unit_path(&self) -> PathBuf {
-        match self.platform {
-            Platform::Launchd => self
-                .home
-                .join("Library/LaunchAgents")
-                .join(format!("{}.plist", self.label())),
-            Platform::Systemd => self.systemd_config_dir().join(self.unit_name()),
-        }
-    }
-
-    fn systemd_config_dir(&self) -> PathBuf {
-        self.home.join(".config/systemd/user")
-    }
-
-    fn program_args(&self) -> Vec<String> {
-        program_args(&self.binary, &self.profile, &self.default_profile)
-    }
-
-    fn log_path(&self) -> PathBuf {
-        self.app_dir.join(SERVICE_LOG)
-    }
-
-    fn render(&self) -> String {
-        match self.platform {
-            Platform::Launchd => self.render_launchd(),
-            Platform::Systemd => self.render_systemd(),
-        }
-    }
-
-    fn render_launchd(&self) -> String {
-        let mut args = String::new();
-        for arg in self.program_args() {
-            args.push_str(&format!("    <string>{}</string>\n", xml_escape(&arg)));
-        }
-        let environment = self
-            .path_env
-            .as_ref()
-            .map(|path| {
-                format!(
-                    "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    \
-                     <string>{}</string>\n  </dict>\n",
-                    xml_escape(path)
-                )
-            })
-            .unwrap_or_default();
-        let log = xml_escape(&self.log_path().display().to_string());
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
-             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-             <plist version=\"1.0\">\n\
-             <dict>\n\
-             \x20 <key>Label</key>\n\
-             \x20 <string>{label}</string>\n\
-             \x20 <key>ProgramArguments</key>\n\
-             \x20 <array>\n\
-             {args}\
-             \x20 </array>\n\
-             \x20 <key>RunAtLoad</key>\n\
-             \x20 <true/>\n\
-             \x20 <key>KeepAlive</key>\n\
-             \x20 <true/>\n\
-             \x20 <key>WorkingDirectory</key>\n\
-             \x20 <string>{home}</string>\n\
-             \x20 <key>StandardOutPath</key>\n\
-             \x20 <string>{log}</string>\n\
-             \x20 <key>StandardErrorPath</key>\n\
-             \x20 <string>{log}</string>\n\
-             {environment}\
-             </dict>\n\
-             </plist>\n",
-            label = xml_escape(&self.label()),
-            home = xml_escape(&self.home.display().to_string()),
-        )
-    }
-
-    fn render_systemd(&self) -> String {
-        let exec: Vec<String> = self
-            .program_args()
-            .iter()
-            .map(|arg| systemd_quote(arg))
-            .collect();
-        let environment = self
-            .path_env
-            .as_ref()
-            .map(|path| format!("Environment=\"PATH={}\"\n", systemd_escape_value(path)))
-            .unwrap_or_default();
-        format!(
-            "[Unit]\n\
-             Description=Agent of Empires daemon\n\
-             After=network-online.target\n\
-             Wants=network-online.target\n\
-             \n\
-             [Service]\n\
-             Type=notify\n\
-             ExecStart={exec}\n\
-             Restart=on-failure\n\
-             RestartSec=2\n\
-             TimeoutStartSec=120\n\
-             TimeoutStopSec=30\n\
-             {environment}\
-             \n\
-             [Install]\n\
-             WantedBy=default.target\n",
-            exec = exec.join(" "),
-        )
-    }
-}
-
-/// The launchd job label for `profile`. The default profile keeps the label
-/// that `launchctl kickstart` advice in AoE errors names.
-fn launchd_label(profile: &str, default_profile: &str) -> String {
-    if profile == default_profile {
-        return LAUNCHD_LABEL.to_string();
-    }
-    let escaped: String = profile
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    format!("{LAUNCHD_LABEL}.{escaped}")
-}
-
-/// The systemd user unit name for `profile`: `aoe.service` for the default,
-/// `aoe@<profile>.service` for another profile.
-fn systemd_unit_name(profile: &str, default_profile: &str) -> String {
-    if profile == default_profile {
-        return format!("{SYSTEMD_UNIT}.service");
-    }
-    format!("{SYSTEMD_UNIT}@{}.service", systemd_escape(profile))
-}
-
-fn program_args(binary: &Path, profile: &str, default_profile: &str) -> Vec<String> {
-    let mut args = vec![binary.display().to_string()];
-    if profile != default_profile {
-        args.push("-p".to_string());
-        args.push(profile.to_string());
-    }
-    args.push("serve".to_string());
-    args.push("--foreground".to_string());
-    args.push("--no-open".to_string());
-    args
-}
-
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-/// systemd escapes the bytes it cannot put in a unit name. `-` is escaped in an
-/// instance name so `aoe@my-app` and `aoe@my\x2dapp` cannot collide.
-fn systemd_escape(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'_' {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("\\x{byte:02x}"));
-        }
-    }
-    out
-}
-
-fn systemd_quote(value: &str) -> String {
-    let plain = !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./:@+,".contains(c));
-    if plain {
-        return value.to_string();
-    }
-    format!("\"{}\"", systemd_escape_value(value))
-}
-
-/// Escape a value for a double-quoted systemd `Environment=` or `ExecStart=`.
-fn systemd_escape_value(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%")
-}
-
-impl ServiceSpec {
-    fn current(profile: &str, binary: Option<PathBuf>) -> Result<Self> {
-        let platform = Platform::current()?;
-        let binary = match binary {
-            Some(path) => path,
-            None => std::env::current_exe()
-                .context("locating the aoe executable")?
-                .canonicalize()
-                .context("resolving the aoe executable path")?,
-        };
-        anyhow::ensure!(
-            binary.is_file(),
-            "The service executable does not exist: {}",
-            binary.display()
-        );
+impl ServicePaths {
+    fn from_env() -> Result<Self> {
         let home = dirs::home_dir().context("Cannot find home directory")?;
+        let xdg_config_base = crate::session::xdg_config_base()?;
+        let app_dir = crate::session::get_app_dir()?;
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(|path| path.display().to_string());
         Ok(Self {
-            platform,
-            profile: effective_profile(profile),
-            default_profile: effective_profile(""),
-            binary,
             home,
-            app_dir: crate::session::get_app_dir()?,
+            xdg_config_base,
+            app_dir,
             path_env: std::env::var("PATH").ok().filter(|path| !path.is_empty()),
+            xdg_config_home,
+            namespace: BuildNamespace::current(),
+            current_exe: std::env::current_exe().ok(),
         })
+    }
+
+    fn record_path(&self) -> PathBuf {
+        self.app_dir.join(RECORD_FILE)
+    }
+}
+
+struct InstalledIdentity {
+    name: String,
+    unit_path: PathBuf,
+    file_exists: bool,
+}
+
+enum ResolvedService {
+    Managed(InstalledIdentity),
+    Unmanaged { name: String, unit_path: PathBuf },
+    None,
+}
+
+struct StatusOutcome {
+    platform: &'static str,
+    name: String,
+    unit_path: PathBuf,
+    installed: bool,
+    active: bool,
+}
+
+fn backend() -> Result<Box<dyn ServiceBackend>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(
+            crate::process::macos_service::MacosBackend::system(),
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(
+            crate::process::linux_service::LinuxBackend::system(),
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        bail!("aoe service supports macOS and Linux only")
     }
 }
 
 #[tracing::instrument(target = "cli.service", skip_all)]
 pub async fn run(profile: &str, command: ServiceCommands) -> Result<()> {
+    let paths = ServicePaths::from_env()?;
+    let backend = backend()?;
+    let target_profile = effective_profile(profile);
+    let default_profile = effective_profile("");
     match command {
-        ServiceCommands::Install(args) => install(profile, args),
-        ServiceCommands::Uninstall => uninstall(profile),
-        ServiceCommands::Status(args) => status(profile, args),
+        ServiceCommands::Install(args) => {
+            let daemon = daemon_status();
+            install_with(
+                &*backend,
+                &paths,
+                &target_profile,
+                &default_profile,
+                &args,
+                daemon,
+            )
+        }
+        ServiceCommands::Uninstall(args) => {
+            uninstall_with(&*backend, &paths, &target_profile, &default_profile, &args).map(|_| ())
+        }
+        ServiceCommands::Status(args) => {
+            status_command(&*backend, &paths, &target_profile, &default_profile, &args)
+        }
     }
 }
 
-fn install(profile: &str, args: InstallArgs) -> Result<()> {
-    let spec = ServiceSpec::current(profile, args.binary)?;
-    let unit_path = spec.unit_path();
-    if let Some(parent) = unit_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+fn install_with(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+    profile: &str,
+    default_profile: &str,
+    args: &InstallArgs,
+    daemon: DaemonStatus,
+) -> Result<()> {
+    let namespace = paths.namespace;
+    let record_path = paths.record_path();
+    let existing_record = load_record(&record_path, backend, namespace);
+    if let Some(record) = &existing_record {
+        if record.profile != profile {
+            bail!(
+                "A login service is already installed for profile '{}' ({}). Remove it with `aoe -p {} service uninstall` first.",
+                record.profile,
+                record.name,
+                record.profile
+            );
+        }
     }
-    std::fs::create_dir_all(&spec.app_dir)
-        .with_context(|| format!("creating {}", spec.app_dir.display()))?;
-    write_unit(&unit_path, spec.render().as_bytes())?;
+
+    // Keep the installed identity stable when the default profile changes.
+    let (name, unit_path, is_default_profile) = match &existing_record {
+        Some(record) => (
+            record.name.clone(),
+            record.unit_path.clone(),
+            record.is_default_profile,
+        ),
+        None => {
+            let is_default = profile == default_profile;
+            (
+                backend.name(namespace, profile, is_default),
+                backend.unit_path(
+                    namespace,
+                    profile,
+                    is_default,
+                    &paths.home,
+                    &paths.xdg_config_base,
+                ),
+                is_default,
+            )
+        }
+    };
+
+    let existing_contents = if unit_path.exists() {
+        let contents = std::fs::read_to_string(&unit_path)
+            .with_context(|| format!("reading {}", unit_path.display()))?;
+        if !backend.is_managed(&contents) && !args.adopt {
+            bail!(
+                "Refusing to replace {}: it was not created by `aoe service install`. Remove it or pass --adopt to replace it.",
+                unit_path.display()
+            );
+        }
+        Some(contents)
+    } else {
+        None
+    };
+
+    match daemon {
+        DaemonStatus::Absent => {}
+        DaemonStatus::Verified(pid) => {
+            let managed_running =
+                existing_record.is_some() && backend.is_active(&name).unwrap_or(false);
+            if !managed_running {
+                bail!(
+                    "A Daemon is already running (process {pid}) and holds this app directory. Stop it with `aoe serve --stop`, then run `aoe service install` again."
+                );
+            }
+        }
+        DaemonStatus::Unverified => {
+            bail!(
+                "A Daemon may already be running and holds this app directory. Stop it with `aoe serve --stop`, then run `aoe service install` again."
+            );
+        }
+    }
+
+    let binary = resolve_service_binary_in(
+        args.binary.as_deref(),
+        paths.current_exe.as_deref(),
+        &std::env::current_dir().context("Cannot read the current directory")?,
+    )?;
+    let definition = ServiceDefinition {
+        namespace,
+        profile: profile.to_string(),
+        is_default_profile,
+        binary: binary.clone(),
+        home: paths.home.clone(),
+        log_path: paths.app_dir.join(SERVICE_LOG),
+        path_env: paths.path_env.clone(),
+        xdg_config_home: paths.xdg_config_home.clone(),
+    };
+    let rendered = backend.render(&definition);
+    let changed = existing_contents.as_deref() != Some(rendered.as_str());
+    write_atomic(&unit_path, rendered.as_bytes())?;
+    let record = ServiceRecord {
+        schema: RECORD_SCHEMA,
+        platform: backend.platform_name().to_string(),
+        namespace: namespace.as_str().to_string(),
+        profile: profile.to_string(),
+        is_default_profile,
+        name: name.clone(),
+        unit_path: unit_path.clone(),
+        binary,
+    };
+    write_record(&record_path, &record)?;
     println!(
         "Installed the {} service {} at {}",
-        spec.platform.name(),
-        match spec.platform {
-            Platform::Launchd => spec.label(),
-            Platform::Systemd => spec.unit_name(),
-        },
+        backend.platform_name(),
+        name,
         unit_path.display()
     );
     if args.no_start {
-        println!("Not started (--no-start). Start it with `aoe service install` again or your service manager.");
+        println!("Not started (--no-start). Run `aoe service install` again or start it with your service manager.");
         return Ok(());
     }
-    load(&spec, &unit_path)?;
+    backend.load(&name, &unit_path, changed)?;
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
 
-fn uninstall(profile: &str) -> Result<()> {
-    let spec = ServiceSpec::current(profile, None)?;
-    let unit_path = spec.unit_path();
-    if unit_path.exists() {
-        stop_and_remove(&spec, &unit_path)?;
-        println!(
-            "Removed the aoe daemon login service ({})",
-            unit_path.display()
-        );
-    } else {
-        println!(
-            "No aoe daemon login service is installed ({} is absent)",
-            unit_path.display()
-        );
+fn uninstall_with(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+    profile: &str,
+    default_profile: &str,
+    args: &UninstallArgs,
+) -> Result<bool> {
+    let resolved = resolve_service(backend, paths, profile, default_profile)?;
+    let identity = match resolved {
+        ResolvedService::None => {
+            println!("No aoe daemon login service is installed.");
+            return Ok(false);
+        }
+        ResolvedService::Unmanaged { name, unit_path } => {
+            if !args.adopt {
+                bail!(
+                    "Refusing to remove {}: it was not created by `aoe service install`. Remove it with your service manager or pass --adopt to remove it.",
+                    unit_path.display()
+                );
+            }
+            InstalledIdentity {
+                name,
+                unit_path,
+                file_exists: true,
+            }
+        }
+        ResolvedService::Managed(identity) => {
+            if identity.file_exists {
+                let contents = std::fs::read_to_string(&identity.unit_path)
+                    .with_context(|| format!("reading {}", identity.unit_path.display()))?;
+                if !backend.is_managed(&contents) && !args.adopt {
+                    bail!(
+                        "Refusing to remove {}: it was not created by `aoe service install`. Remove it with your service manager or pass --adopt to remove it.",
+                        identity.unit_path.display()
+                    );
+                }
+            }
+            identity
+        }
+    };
+
+    // Keep the file and record until the manager confirms the job is gone,
+    // so a failed removal can be retried.
+    backend.stop_and_disable(&identity.name)?;
+    if identity.file_exists && identity.unit_path.exists() {
+        std::fs::remove_file(&identity.unit_path)
+            .with_context(|| format!("removing {}", identity.unit_path.display()))?;
     }
-    Ok(())
+    let record_path = paths.record_path();
+    if record_path.exists() {
+        std::fs::remove_file(&record_path)
+            .with_context(|| format!("removing {}", record_path.display()))?;
+    }
+    backend.reload()?;
+    println!(
+        "Removed the aoe daemon login service ({})",
+        identity.unit_path.display()
+    );
+    Ok(true)
 }
 
-fn status(profile: &str, args: StatusArgs) -> Result<()> {
-    let spec = ServiceSpec::current(profile, None)?;
-    let unit_path = spec.unit_path();
-    let installed = unit_path.exists();
-    let active = installed && is_active(&spec);
-    let name = match spec.platform {
-        Platform::Launchd => spec.label(),
-        Platform::Systemd => spec.unit_name(),
-    };
+fn status_with(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+    profile: &str,
+    default_profile: &str,
+) -> Result<StatusOutcome> {
+    match resolve_service(backend, paths, profile, default_profile)? {
+        ResolvedService::Managed(identity) => {
+            let active = if identity.file_exists {
+                backend.is_active(&identity.name)?
+            } else {
+                false
+            };
+            Ok(StatusOutcome {
+                platform: backend.platform_name(),
+                name: identity.name,
+                unit_path: identity.unit_path,
+                installed: identity.file_exists,
+                active,
+            })
+        }
+        ResolvedService::Unmanaged { name, unit_path } => Ok(StatusOutcome {
+            platform: backend.platform_name(),
+            name,
+            unit_path,
+            installed: false,
+            active: false,
+        }),
+        ResolvedService::None => Ok(StatusOutcome {
+            platform: backend.platform_name(),
+            name: backend.name(paths.namespace, profile, profile == default_profile),
+            unit_path: backend.unit_path(
+                paths.namespace,
+                profile,
+                profile == default_profile,
+                &paths.home,
+                &paths.xdg_config_base,
+            ),
+            installed: false,
+            active: false,
+        }),
+    }
+}
+
+fn status_command(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+    profile: &str,
+    default_profile: &str,
+    args: &StatusArgs,
+) -> Result<()> {
+    let status = status_with(backend, paths, profile, default_profile)?;
     if args.json {
         println!(
             "{}",
             serde_json::json!({
-                "platform": spec.platform.name(),
-                "name": name,
-                "unit_path": unit_path.display().to_string(),
-                "installed": installed,
-                "active": active,
+                "platform": status.platform,
+                "name": status.name,
+                "unit_path": status.unit_path.display().to_string(),
+                "installed": status.installed,
+                "active": status.active,
             })
         );
-    } else if installed {
-        println!("Service: {} ({})", name, unit_path.display());
-        println!("State:   {}", if active { "running" } else { "stopped" });
+    } else if status.installed {
+        println!("Service: {} ({})", status.name, status.unit_path.display());
+        println!(
+            "State:   {}",
+            if status.active { "running" } else { "stopped" }
+        );
     } else {
         println!("Service: not installed");
     }
-    if !installed || !active {
+    if !status.installed || !status.active {
         return Err(super::Exit(1).into());
     }
     Ok(())
 }
 
-fn write_unit(path: &Path, contents: &[u8]) -> Result<()> {
-    let temp = path.with_extension("tmp");
+fn resolve_service(
+    backend: &dyn ServiceBackend,
+    paths: &ServicePaths,
+    profile: &str,
+    default_profile: &str,
+) -> Result<ResolvedService> {
+    let namespace = paths.namespace;
+    if let Some(record) = load_record(&paths.record_path(), backend, namespace) {
+        let file_exists = record.unit_path.exists();
+        if file_exists {
+            let contents = std::fs::read_to_string(&record.unit_path)
+                .with_context(|| format!("reading {}", record.unit_path.display()))?;
+            if !backend.is_managed(&contents) {
+                return Ok(ResolvedService::Unmanaged {
+                    name: record.name,
+                    unit_path: record.unit_path,
+                });
+            }
+        }
+        return Ok(ResolvedService::Managed(InstalledIdentity {
+            name: record.name,
+            unit_path: record.unit_path,
+            file_exists,
+        }));
+    }
+
+    // Without a record, look only at names this profile could have been
+    // installed under. A nondefault profile never claims the current default
+    // service, which may belong to another profile.
+    let candidates: &[bool] = if profile == default_profile {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let mut unmanaged = None;
+    for &is_default in candidates {
+        let name = backend.name(namespace, profile, is_default);
+        let unit_path = backend.unit_path(
+            namespace,
+            profile,
+            is_default,
+            &paths.home,
+            &paths.xdg_config_base,
+        );
+        if !unit_path.exists() {
+            continue;
+        }
+        let contents = std::fs::read_to_string(&unit_path)
+            .with_context(|| format!("reading {}", unit_path.display()))?;
+        if backend.is_managed(&contents) {
+            return Ok(ResolvedService::Managed(InstalledIdentity {
+                name,
+                unit_path,
+                file_exists: true,
+            }));
+        }
+        if unmanaged.is_none() {
+            unmanaged = Some((name, unit_path));
+        }
+    }
+    Ok(match unmanaged {
+        Some((name, unit_path)) => ResolvedService::Unmanaged { name, unit_path },
+        None => ResolvedService::None,
+    })
+}
+
+fn load_record(
+    path: &Path,
+    backend: &dyn ServiceBackend,
+    namespace: BuildNamespace,
+) -> Option<ServiceRecord> {
+    let bytes = std::fs::read(path).ok()?;
+    let record: ServiceRecord = serde_json::from_slice(&bytes).ok()?;
+    if record.schema != RECORD_SCHEMA
+        || record.platform != backend.platform_name()
+        || record.namespace != namespace.as_str()
+    {
+        return None;
+    }
+    Some(record)
+}
+
+fn write_record(path: &Path, record: &ServiceRecord) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(record).context("encoding the service record")?;
+    write_atomic(path, &bytes)
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let temp = path.with_extension("aoe-tmp");
     std::fs::write(&temp, contents).with_context(|| format!("writing {}", temp.display()))?;
     std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
-fn run_tool(program: &str, args: &[&str]) -> Result<()> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .with_context(|| format!("running {program}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+fn resolve_service_binary_in(
+    explicit: Option<&Path>,
+    current_exe: Option<&Path>,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    let binary = match explicit {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => cwd.join(path),
+        None => {
+            let exe = current_exe
+                .context("Cannot locate the running aoe executable. Pass --binary PATH.")?;
+            stable_install_path(exe)
+        }
+    };
+    if !binary.is_file() {
         bail!(
-            "{program} {} failed: {}",
-            args.join(" "),
-            if stderr.is_empty() {
-                format!("exit status {}", output.status)
-            } else {
-                stderr
-            }
+            "The service executable does not exist: {}. Check the path and try again.",
+            binary.display()
         );
     }
-    Ok(())
-}
-
-fn run_tool_best_effort(program: &str, args: &[&str]) {
-    let _ = Command::new(program).args(args).output();
-}
-
-fn load(spec: &ServiceSpec, unit_path: &Path) -> Result<()> {
-    match spec.platform {
-        Platform::Launchd => {
-            let domain = format!("gui/{}", nix::unistd::getuid().as_raw());
-            let target = format!("{domain}/{}", spec.label());
-            let path = unit_path.display().to_string();
-            let _ = Command::new("launchctl")
-                .args(["bootout", &target])
-                .output();
-            let output = Command::new("launchctl")
-                .args(["bootstrap", &domain, &path])
-                .output()
-                .context("running launchctl bootstrap")?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if !stderr.contains("already loaded") && !stderr.contains("already bootstrapped") {
-                    bail!("launchctl bootstrap failed: {}", stderr.trim());
-                }
-            }
-        }
-        Platform::Systemd => {
-            run_tool("systemctl", &["--user", "daemon-reload"])?;
-            run_tool(
-                "systemctl",
-                &["--user", "enable", "--now", &spec.unit_name()],
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn stop_and_remove(spec: &ServiceSpec, unit_path: &Path) -> Result<()> {
-    match spec.platform {
-        Platform::Launchd => {
-            let domain = format!("gui/{}", nix::unistd::getuid().as_raw());
-            let target = format!("{domain}/{}", spec.label());
-            run_tool_best_effort("launchctl", &["bootout", &target]);
-        }
-        Platform::Systemd => {
-            run_tool_best_effort(
-                "systemctl",
-                &["--user", "disable", "--now", &spec.unit_name()],
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let metadata =
+            std::fs::metadata(&binary).with_context(|| format!("reading {}", binary.display()))?;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            bail!(
+                "The service executable is not executable: {}. Run `chmod +x` on it and try again.",
+                binary.display()
             );
         }
     }
-    std::fs::remove_file(unit_path).with_context(|| format!("removing {}", unit_path.display()))?;
-    if spec.platform == Platform::Systemd {
-        run_tool_best_effort("systemctl", &["--user", "daemon-reload"]);
-    }
-    Ok(())
+    Ok(binary)
 }
 
-fn is_active(spec: &ServiceSpec) -> bool {
-    match spec.platform {
-        Platform::Launchd => {
-            let target = format!("gui/{}/{}", nix::unistd::getuid().as_raw(), spec.label());
-            Command::new("launchctl")
-                .args(["print", &target])
-                .output()
-                .is_ok_and(|output| output.status.success())
+/// Map a Homebrew Cellar path back to the stable `bin/aoe` link when that link
+/// exists, so a package upgrade does not leave the service pointing at a
+/// removed version.
+fn stable_install_path(exe: &Path) -> PathBuf {
+    let text = exe.to_string_lossy();
+    if let Some((prefix, rest)) = text.split_once("/Cellar/") {
+        if rest.starts_with("aoe/") {
+            let candidate = Path::new(prefix).join("bin/aoe");
+            if candidate.is_file() {
+                return candidate;
+            }
         }
-        Platform::Systemd => Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", &spec.unit_name()])
-            .status()
-            .is_ok_and(|status| status.success()),
     }
+    exe.to_path_buf()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
 
-    fn spec(platform: Platform, profile: &str) -> ServiceSpec {
-        ServiceSpec {
-            platform,
-            profile: profile.to_string(),
-            default_profile: "main".to_string(),
-            binary: PathBuf::from("/Applications/AoE.app/Contents/Resources/aoe"),
-            home: PathBuf::from("/Users/ada"),
-            app_dir: PathBuf::from("/Users/ada/.agent-of-empires"),
-            path_env: Some("/opt/homebrew/bin:/usr/bin:/bin".to_string()),
+    struct FakeBackend {
+        marker: &'static str,
+        active: Cell<bool>,
+        load_fails: Cell<bool>,
+        stop_fails: Cell<bool>,
+        loads: RefCell<Vec<(String, bool)>>,
+        stops: RefCell<Vec<String>>,
+        reloads: Cell<usize>,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            Self {
+                marker: "# fake-service",
+                active: Cell::new(false),
+                load_fails: Cell::new(false),
+                stop_fails: Cell::new(false),
+                loads: RefCell::new(Vec::new()),
+                stops: RefCell::new(Vec::new()),
+                reloads: Cell::new(0),
+            }
+        }
+    }
+
+    impl ServiceBackend for FakeBackend {
+        fn platform_name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn name(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+        ) -> String {
+            if is_default_profile {
+                format!("fake-{}-default", namespace.as_str())
+            } else {
+                format!("fake-{}-{}", namespace.as_str(), profile.replace(' ', "-"))
+            }
+        }
+
+        fn unit_path(
+            &self,
+            namespace: BuildNamespace,
+            profile: &str,
+            is_default_profile: bool,
+            home: &Path,
+            _xdg_config_base: &Path,
+        ) -> PathBuf {
+            home.join("fake-units").join(format!(
+                "{}.unit",
+                self.name(namespace, profile, is_default_profile)
+            ))
+        }
+
+        fn render(&self, definition: &ServiceDefinition) -> String {
+            format!(
+                "{}\nprofile={}\nbin={}\n",
+                self.marker,
+                definition.profile,
+                definition.binary.display()
+            )
+        }
+
+        fn managed_marker(&self) -> &'static str {
+            self.marker
+        }
+
+        fn load(&self, name: &str, _unit_path: &Path, changed: bool) -> Result<()> {
+            self.loads.borrow_mut().push((name.to_string(), changed));
+            if self.load_fails.get() {
+                bail!("load failed");
+            }
+            self.active.set(true);
+            Ok(())
+        }
+
+        fn stop_and_disable(&self, name: &str) -> Result<()> {
+            self.stops.borrow_mut().push(name.to_string());
+            if self.stop_fails.get() {
+                bail!("stop failed");
+            }
+            self.active.set(false);
+            Ok(())
+        }
+
+        fn reload(&self) -> Result<()> {
+            self.reloads.set(self.reloads.get() + 1);
+            Ok(())
+        }
+
+        fn is_active(&self, _name: &str) -> Result<bool> {
+            Ok(self.active.get())
+        }
+    }
+
+    fn setup(root: &Path) -> (ServicePaths, PathBuf) {
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("aoe");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let paths = ServicePaths {
+            home: root.join("home"),
+            xdg_config_base: root.join("config"),
+            app_dir: root.join("app"),
+            path_env: Some("/usr/bin:/bin".to_string()),
+            xdg_config_home: Some("/tmp/custom".to_string()),
+            namespace: BuildNamespace::Release,
+            current_exe: Some(exe.clone()),
+        };
+        (paths, exe)
+    }
+
+    fn install_args() -> InstallArgs {
+        InstallArgs {
+            binary: None,
+            no_start: false,
+            adopt: false,
+        }
+    }
+
+    fn uninstall_args() -> UninstallArgs {
+        UninstallArgs { adopt: false }
+    }
+
+    #[test]
+    fn install_writes_marker_record_and_loads_the_service() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, exe) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "work",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        let unit = paths.home.join("fake-units/fake-release-work.unit");
+        assert!(std::fs::read_to_string(&unit)
+            .unwrap()
+            .starts_with("# fake-service"));
+        let record = load_record(&paths.record_path(), &backend, BuildNamespace::Release).unwrap();
+        assert_eq!(record.name, "fake-release-work");
+        assert_eq!(record.unit_path, unit);
+        assert_eq!(record.binary, exe);
+        assert_eq!(
+            backend.loads.borrow().as_slice(),
+            [("fake-release-work".to_string(), true)]
+        );
+        let status = status_with(&backend, &paths, "work", "main").unwrap();
+        assert!(status.installed && status.active);
+    }
+
+    #[test]
+    fn install_and_uninstall_refuse_unmanaged_definitions_without_adopt() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        let unit = backend.unit_path(
+            BuildNamespace::Release,
+            "main",
+            true,
+            &paths.home,
+            &paths.xdg_config_base,
+        );
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "hand-written\n").unwrap();
+
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("not created by `aoe service install`"));
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), "hand-written\n");
+
+        let error =
+            uninstall_with(&backend, &paths, "main", "main", &uninstall_args()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("not created by `aoe service install`"));
+        assert!(unit.exists());
+
+        let adopt = InstallArgs {
+            adopt: true,
+            ..install_args()
+        };
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &adopt,
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(&unit)
+            .unwrap()
+            .starts_with("# fake-service"));
+    }
+
+    #[test]
+    fn uninstall_refuses_unmanaged_until_adopted() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        let unit = backend.unit_path(
+            BuildNamespace::Release,
+            "main",
+            true,
+            &paths.home,
+            &paths.xdg_config_base,
+        );
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "hand-written\n").unwrap();
+        let error =
+            uninstall_with(&backend, &paths, "main", "main", &uninstall_args()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("not created by `aoe service install`"));
+        assert!(unit.exists());
+        uninstall_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &UninstallArgs { adopt: true },
+        )
+        .unwrap();
+        assert!(!unit.exists());
+        assert!(!paths.record_path().exists());
+    }
+
+    #[test]
+    fn install_refuses_while_another_daemon_holds_the_app_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Verified(42),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Stop it with `aoe serve --stop`"));
+        assert!(backend.loads.borrow().is_empty());
+
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        backend.active.set(true);
+        install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &InstallArgs {
+                no_start: true,
+                ..install_args()
+            },
+            DaemonStatus::Verified(42),
+        )
+        .unwrap();
+        assert_eq!(backend.loads.borrow().len(), 1);
+    }
+
+    #[test]
+    fn install_refuses_a_second_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "work",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        let error = install_with(
+            &backend,
+            &paths,
+            "other",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("already installed for profile 'work'"));
+    }
+
+    #[test]
+    fn failed_removal_keeps_the_definition_for_a_successful_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "work",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        let unit = paths.home.join("fake-units/fake-release-work.unit");
+        backend.stop_fails.set(true);
+        let error =
+            uninstall_with(&backend, &paths, "work", "main", &uninstall_args()).unwrap_err();
+        assert!(error.to_string().contains("stop failed"));
+        assert!(unit.exists());
+        assert!(paths.record_path().exists());
+
+        backend.stop_fails.set(false);
+        uninstall_with(&backend, &paths, "work", "main", &uninstall_args()).unwrap();
+        assert!(!unit.exists());
+        assert!(!paths.record_path().exists());
+        assert_eq!(backend.reloads.get(), 1);
+    }
+
+    #[test]
+    fn installed_identity_survives_a_default_profile_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        install_with(
+            &backend,
+            &paths,
+            "work",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap();
+        // The default profile is now "work"; the service must still be the
+        // nondefault one installed earlier.
+        let status = status_with(&backend, &paths, "work", "work").unwrap();
+        assert_eq!(status.name, "fake-release-work");
+        assert!(status.installed);
+        uninstall_with(&backend, &paths, "work", "work", &uninstall_args()).unwrap();
+        assert_eq!(backend.stops.borrow().as_slice(), ["fake-release-work"]);
+    }
+
+    #[test]
+    fn explicit_binary_paths_stay_absolute_without_resolving_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_paths, exe) = setup(temp.path());
+        let relative =
+            resolve_service_binary_in(Some(Path::new("bin/aoe")), None, temp.path()).unwrap();
+        assert_eq!(relative, exe);
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link-aoe");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            let resolved = resolve_service_binary_in(Some(&link), None, temp.path()).unwrap();
+            assert_eq!(resolved, link);
         }
     }
 
     #[test]
-    fn default_profile_keeps_the_known_service_names() {
-        assert_eq!(launchd_label("main", "main"), "com.agentofempires.daemon");
-        assert_eq!(systemd_unit_name("main", "main"), "aoe.service");
+    fn homebrew_cellar_paths_map_to_the_stable_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("homebrew");
+        let cellar = prefix.join("Cellar/aoe/1.2.3/bin/aoe");
+        std::fs::create_dir_all(cellar.parent().unwrap()).unwrap();
+        std::fs::write(&cellar, "bin").unwrap();
+        let stable = prefix.join("bin/aoe");
+        std::fs::create_dir_all(stable.parent().unwrap()).unwrap();
+        std::fs::write(&stable, "bin").unwrap();
+        assert_eq!(stable_install_path(&cellar), stable);
+        let unrelated = temp.path().join("Cellar/other/1.0/bin/other");
+        assert_eq!(stable_install_path(&unrelated), unrelated);
     }
 
     #[test]
-    fn another_profile_gets_its_own_escaped_service() {
-        assert_eq!(
-            launchd_label("work box", "main"),
-            "com.agentofempires.daemon.work-box"
-        );
-        assert_eq!(
-            systemd_unit_name("my-app", "main"),
-            "aoe@my\\x2dapp.service"
-        );
-        assert_eq!(
-            spec(Platform::Systemd, "my-app").program_args(),
-            [
-                "/Applications/AoE.app/Contents/Resources/aoe",
-                "-p",
-                "my-app",
-                "serve",
-                "--foreground",
-                "--no-open"
-            ]
-        );
-    }
-
-    #[test]
-    fn launchd_plist_runs_serve_in_the_foreground_and_keeps_it_alive() {
-        let plist = spec(Platform::Launchd, "main").render();
-        assert!(plist.contains("<key>Label</key>\n  <string>com.agentofempires.daemon</string>"));
-        assert!(plist.contains("<string>/Applications/AoE.app/Contents/Resources/aoe</string>"));
-        assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
-        assert!(plist.contains("<key>KeepAlive</key>\n  <true/>"));
-        assert!(plist.contains("<string>--foreground</string>"));
-        assert!(
-            plist.contains("<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin:/bin</string>")
-        );
-        assert!(plist.contains("/Users/ada/.agent-of-empires/service.log"));
-    }
-
-    #[test]
-    fn systemd_unit_notifies_and_restarts_on_failure() {
-        let unit = spec(Platform::Systemd, "main").render();
-        assert!(unit.contains("[Unit]\nDescription=Agent of Empires daemon"));
-        assert!(unit.contains("Type=notify"));
-        assert!(unit.contains(
-            "ExecStart=/Applications/AoE.app/Contents/Resources/aoe serve --foreground --no-open"
-        ));
-        assert!(unit.contains("Restart=on-failure"));
-        assert!(unit.contains("WantedBy=default.target"));
-        assert!(
-            unit.contains("Environment=\"PATH=/opt/homebrew/bin:/usr/bin:/bin\""),
-            "unit:\n{unit}"
-        );
-    }
-
-    #[test]
-    fn paths_and_values_are_escaped_for_each_format() {
-        assert_eq!(xml_escape("a&b<c>\"'"), "a&amp;b&lt;c&gt;&quot;&apos;");
-        assert_eq!(
-            systemd_escape_value("100% \"x\"\\y"),
-            "100%% \\\"x\\\"\\\\y"
-        );
-        let mut spec = spec(Platform::Systemd, "main");
-        spec.binary = PathBuf::from("/Users/Ad a/aoe");
-        spec.path_env = Some("100%".to_string());
-        let unit = spec.render();
-        assert!(unit.contains("ExecStart=\"/Users/Ad a/aoe\" serve --foreground --no-open"));
-        assert!(unit.contains("Environment=\"PATH=100%%\""));
-    }
-
-    #[test]
-    fn unit_paths_follow_the_platform_layout() {
-        assert_eq!(
-            spec(Platform::Launchd, "main").unit_path(),
-            PathBuf::from("/Users/ada/Library/LaunchAgents/com.agentofempires.daemon.plist")
-        );
-        assert_eq!(
-            spec(Platform::Systemd, "main").unit_path(),
-            PathBuf::from("/Users/ada/.config/systemd/user/aoe.service")
-        );
+    fn fake_backend_marker_is_used_for_ownership() {
+        let backend = FakeBackend::new();
+        assert!(backend.is_managed("# fake-service\nprofile=main"));
+        assert!(!backend.is_managed("# aoe-managed-service"));
     }
 }

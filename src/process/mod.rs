@@ -22,8 +22,14 @@ mod linux;
 
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod service;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
+
+#[cfg(target_os = "linux")]
+pub use linux::service as linux_service;
+#[cfg(target_os = "macos")]
+pub use macos::service as macos_service;
 pub(crate) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
