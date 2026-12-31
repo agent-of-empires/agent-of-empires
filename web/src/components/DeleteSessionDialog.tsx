@@ -189,7 +189,7 @@ export function DeleteSessionDialog({
                     checked={forceDelete}
                     onChange={setForceDelete}
                     label="Force delete"
-                    detail="Delete even if worktree has uncommitted changes"
+                    detail="Delete even with uncommitted changes or unpushed submodule commits"
                     testId="delete-session-checkbox-force"
                   />
                 </div>

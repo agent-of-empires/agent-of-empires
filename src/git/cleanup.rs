@@ -290,6 +290,185 @@ pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
     Some(out)
 }
 
+/// Names the submodules whose git dir goes away with `worktree_path` and holds commits that are on
+/// no remote. A git dir that cannot be checked counts too.
+///
+/// A tag never proves a push.
+pub fn unpushed_submodule_message(worktree_path: &Path) -> Option<String> {
+    let mut found = Vec::new();
+    if let Some(admin) = read_linked_worktree_gitdir(worktree_path) {
+        let modules = admin.join("modules");
+        if modules.exists() {
+            let recorded = recorded_gitlinks(worktree_path, &[]);
+            check_module_dirs(&modules, "", recorded.as_deref(), &mut found);
+        }
+    }
+    check_embedded_submodules(worktree_path, "", &mut found);
+    (!found.is_empty()).then(|| {
+        format!(
+            "Kept the worktree: these submodules hold commits or stashes that are on no remote, \
+             or could not be checked: {}. Push that work, or delete again with Force delete \
+             (`--force` on the command line) to discard it.",
+            found.join(", ")
+        )
+    })
+}
+
+/// Runs a submodule git dir as its own repository: `--work-tree` overrides a `core.worktree` whose
+/// checkout may be gone.
+const AS_GIT_DIR: &[&str] = &["--git-dir=.", "--work-tree=."];
+
+/// The submodule commits that the unpushed history of `repo` records. A commit made on a detached
+/// HEAD is on no submodule ref once the submodule moves off it.
+fn recorded_gitlinks(repo: &Path, location: &[&str]) -> Option<Vec<String>> {
+    let log = [
+        "log",
+        "--all",
+        "-m",
+        "--format=",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--not",
+        "--remotes",
+    ];
+    let output = super::command::run_git(repo, location.iter().chain(&log)).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut ids: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.strip_prefix(':')?.split(' ').skip(1);
+            (fields.next()? == "160000").then(|| fields.nth(1).map(str::to_owned))?
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+/// Git dirs under a `modules/` directory. A submodule name may contain `/`, and a git dir keeps
+/// its own submodules in a nested `modules/`. `recorded` is what the repository above records.
+fn check_module_dirs(
+    modules: &Path,
+    prefix: &str,
+    recorded: Option<&[String]>,
+    found: &mut Vec<String>,
+) {
+    let entries = match std::fs::read_dir(modules) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            found.push(format!("{} (not checked: {error})", modules.display()));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if dir.join("HEAD").is_file() {
+            check_submodule_git_dir(&dir, &name, recorded, found);
+            check_nested_modules(&dir, &name, found);
+        } else {
+            check_module_dirs(&dir, &format!("{name}/"), recorded, found);
+        }
+    }
+}
+
+fn check_nested_modules(git_dir: &Path, name: &str, found: &mut Vec<String>) {
+    let modules = git_dir.join("modules");
+    if modules.exists() {
+        let recorded = recorded_gitlinks(git_dir, AS_GIT_DIR);
+        check_module_dirs(&modules, &format!("{name}/"), recorded.as_deref(), found);
+    }
+}
+
+/// Submodules that keep their git dir inside the checkout instead of under `modules/`.
+fn check_embedded_submodules(checkout: &Path, prefix: &str, found: &mut Vec<String>) {
+    const GITLINK: u32 = 0o160000;
+    let Ok(index) = open_repo_at(checkout).and_then(|repo| repo.index()) else {
+        return;
+    };
+    for entry in index.iter().filter(|entry| entry.mode == GITLINK) {
+        let path = String::from_utf8_lossy(&entry.path);
+        let submodule = checkout.join(path.as_ref());
+        let git = submodule.join(".git");
+        let name = format!("{prefix}{path}");
+        if git.is_dir() {
+            let recorded = recorded_gitlinks(checkout, &[]);
+            check_submodule_git_dir(&git, &name, recorded.as_deref(), found);
+            check_nested_modules(&git, &name, found);
+        }
+        if git.exists() {
+            check_embedded_submodules(&submodule, &format!("{name}/"), found);
+        }
+    }
+}
+
+/// Tags made or fetched since the clone. The clone's own are packed, and upstream tags often sit
+/// on no branch, so counting those would keep nearly every submodule.
+fn loose_tags(dir: &Path, name: &str, tags: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = format!("{name}/{}", entry.file_name().to_string_lossy());
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            loose_tags(&entry.path(), &name, tags);
+        } else {
+            tags.push(name);
+        }
+    }
+}
+
+fn check_submodule_git_dir(
+    git_dir: &Path,
+    name: &str,
+    recorded: Option<&[String]>,
+    found: &mut Vec<String>,
+) {
+    let Some(recorded) = recorded else {
+        found.push(format!("{name} (not checked)"));
+        return;
+    };
+    let mut tags = Vec::new();
+    loose_tags(&git_dir.join("refs/tags"), "refs/tags", &mut tags);
+    let head = [
+        "rev-list",
+        "--max-count=1",
+        "--ignore-missing",
+        "--exclude=refs/tags/*",
+        "--all",
+    ];
+    // A shallow clone's fetched pin has no path to a remote branch; only `FETCH_HEAD` names it.
+    let fetched = git_dir.join("shallow").is_file().then_some("FETCH_HEAD");
+    // `--` because `FETCH_HEAD` is also a file name in the git dir.
+    let args = AS_GIT_DIR
+        .iter()
+        .copied()
+        .chain(head)
+        .chain(tags.iter().chain(recorded).map(String::as_str))
+        .chain(["--not", "--remotes"])
+        .chain(fetched)
+        .chain(["--"]);
+    match super::command::run_git(git_dir, args) {
+        Ok(output) if output.status.success() => {
+            if !output.stdout.is_empty() {
+                found.push(name.to_string());
+            }
+        }
+        _ => found.push(format!("{name} (not checked)")),
+    }
+}
+
+/// Why a delete without force must keep `worktree_path`. Submodule commits come first: the list
+/// of dirty files would not tell the user that force also discards them.
+pub fn unsaved_work_message(worktree_path: &Path) -> Option<String> {
+    unpushed_submodule_message(worktree_path).or_else(|| dirty_worktree_message(worktree_path))
+}
+
 /// Build an enriched error message for a failed worktree removal. When the
 /// failure is caused by uncommitted/untracked files, list the offending paths
 /// (capped at `MAX_DIRTY_FILES_LISTED`) so the user can decide whether

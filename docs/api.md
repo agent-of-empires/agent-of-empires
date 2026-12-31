@@ -1998,6 +1998,11 @@ includes the finite code header and its canonical receipt; clients wait for that
 snapshot before retrying or escalating. Unlike an unknown outcome, this committed
 cleanup failure does not require an operator to resolve mutation authority.
 
+Deleting with `delete_worktree` and without `force_delete` answers
+`409 unpushed_submodule_commits` when a submodule holds commits or stashes that
+are on no remote. Nothing is removed and no destroy hook runs.
+`DELETE /api/workspaces` reports the same refusal as `409 dirty_worktree`.
+
 With an active local daemon, CLI profile renames and deletions go through its
 namespace epoch. Deleting its served profile returns `409 served_profile` and
 preserves the profile; renaming it retargets the live identity. A daemon refusal

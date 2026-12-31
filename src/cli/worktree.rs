@@ -464,7 +464,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
                 terminal_text(wt.branch.as_deref().unwrap_or("(unknown)"))
             );
             if wt.changed {
-                println!("    Uncommitted changes: kept");
+                println!("    Uncommitted changes or unpushed submodule commits: kept");
             }
         }
         println!();
@@ -535,7 +535,10 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
                 eprintln!("✗ Failed to remove {path}: check the Daemon logs")
             }
             CleanupCheckoutStatus::Changed { repo } => {
-                eprintln!("✗ Kept {path}: it had uncommitted changes, or could not be read.");
+                eprintln!(
+                    "✗ Kept {path}: it had uncommitted changes or unpushed submodule commits, \
+                     or could not be read."
+                );
                 // Do not suggest a command if either path changes when made printable.
                 if path == result.path && terminal_text(&repo) == repo {
                     eprintln!("To remove it anyway, on the Daemon host:\n    git -C {} worktree remove --force --force {}",

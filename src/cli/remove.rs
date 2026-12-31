@@ -27,7 +27,7 @@ pub struct RemoveArgs {
     #[arg(long = "delete-branch")]
     delete_branch: bool,
 
-    /// Force worktree removal even with untracked/modified files
+    /// Force worktree removal even with untracked/modified files or unpushed submodule commits
     #[arg(long)]
     force: bool,
 

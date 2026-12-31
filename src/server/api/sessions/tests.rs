@@ -11196,6 +11196,82 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
     assert_eq!(states, ["inactive", "inactive", "pending"]);
 }
 
+/// The refusal answers before the destroy hooks, which may tear down what the Session still uses.
+#[tokio::test]
+#[serial_test::serial]
+async fn delete_refusing_unpushed_submodule_commits_touches_nothing() {
+    use crate::git::test_support::{repo_with_nested_submodules, run_git};
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    let dirs = repo_with_nested_submodules("feat", std::path::Path::new("sub"));
+    let wt = tmp.path().join("wt");
+    let main_repo = dirs[0].path();
+    run_git(
+        main_repo,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"],
+    );
+    run_git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+        ],
+    );
+    let identity = ["-c", "user.name=T", "-c", "user.email=t@t"];
+    run_git(
+        &wt.join("sub"),
+        &[&identity[..], &["commit", "-qm", "local", "--allow-empty"]].concat(),
+    );
+
+    let mut instance = Instance::new("sub", wt.to_str().unwrap());
+    instance.source_profile = "unpushed-submodule".into();
+    instance.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "feat".into(),
+        main_repo_path: main_repo.to_string_lossy().into_owned(),
+        managed_by_aoe: true,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
+    let storage = Storage::new_unwatched("unpushed-submodule").unwrap();
+    storage
+        .update(|rows, _| {
+            rows.push(instance.clone());
+            Ok(())
+        })
+        .unwrap();
+    let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)
+            .unwrap()
+            .metadata;
+
+    let body = DeleteSessionBody {
+        delete_worktree: true,
+        delete_branch: true,
+        ..Default::default()
+    };
+    let response = delete_session(State(state), Path(instance.id.clone()), Some(Json(body)))
+        .await
+        .into_response();
+
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "unpushed_submodule_commits"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("fixture"));
+    assert_eq!(storage.load().unwrap().len(), 1);
+    assert!(wt.join("sub/mid.md").exists());
+}
+
 /// #4084 review: deleting one session of a shared managed worktree, through
 /// either delete endpoint, removes that record but keeps the worktree and
 /// branch a surviving session still works in. A dirty worktree kept this way

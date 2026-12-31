@@ -104,6 +104,7 @@ pub enum ApiErrorCode {
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
     PurgeFailed,
+    UnpushedSubmoduleCommits,
     NoRevive,
     CreationTrustChanged,
     CreationCancelled,
@@ -289,6 +290,7 @@ impl ApiErrorCode {
             Self::SandboxMigrationDeferred => "sandbox_migration_deferred",
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
             Self::PurgeFailed => "purge_failed",
+            Self::UnpushedSubmoduleCommits => "unpushed_submodule_commits",
             Self::TlsRequired => "tls_required",
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
@@ -441,6 +443,7 @@ impl ApiErrorCode {
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
             | Self::PurgeFailed
+            | Self::UnpushedSubmoduleCommits
             | Self::NoRevive
             | Self::CreationTrustChanged
             | Self::CreationCancelled
@@ -695,6 +698,7 @@ impl ApiErrorCode {
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
             b"purge_failed" => Self::PurgeFailed,
+            b"unpushed_submodule_commits" => Self::UnpushedSubmoduleCommits,
             b"creation_not_pending" => Self::CreationNotPending,
             b"create_hook_failed" => Self::CreateHookFailed,
             b"working_dir_missing" => Self::WorkingDirMissing,
@@ -1240,6 +1244,7 @@ mod tests {
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
             PurgeFailed,
+            UnpushedSubmoduleCommits,
             TlsRequired,
             ProtocolMismatch,
             RuntimeEpochMismatch,

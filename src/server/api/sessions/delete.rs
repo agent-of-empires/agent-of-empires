@@ -236,7 +236,9 @@ async fn purge_session_artifacts_inner(
         Some(protection) => transaction.with_additional_protection(protection),
         None => transaction,
     };
-    let transaction = tokio::task::spawn_blocking(move || transaction.run_hooks()).await??;
+    let transaction =
+        tokio::task::spawn_blocking(move || transaction.refuse_unpushed_submodules()?.run_hooks())
+            .await??;
     let retained_worktree = transaction
         .retained_worktree_path()
         .map(|path| format!("Worktree preserved at: {path}"));
@@ -1021,6 +1023,14 @@ pub async fn delete_session(
                 if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
+                if let Some(refusal) =
+                    error.downcast_ref::<crate::session::deletion::UnpushedSubmodules>()
+                {
+                    return crate::server::api::api_error_with_code_header(
+                        crate::daemon::ApiErrorCode::UnpushedSubmoduleCommits,
+                        refusal.to_string(),
+                    );
+                }
                 if error.is::<PurgeCleanupFailed>() {
                     let snapshot = match state.runtime.publish(&state).await {
                         Ok(snapshot) => snapshot,
@@ -1454,7 +1464,7 @@ fn workspace_dirty_message_blocking(
     if let Some(wt) = &instance.worktree_info {
         let path = std::path::PathBuf::from(&instance.project_path);
         if wt.managed_by_aoe && !kept.covers(&path) {
-            if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
+            if let Some(msg) = crate::git::cleanup::unsaved_work_message(&path) {
                 return Some(msg);
             }
         }
@@ -1464,7 +1474,7 @@ fn workspace_dirty_message_blocking(
             for repo in &ws.repos {
                 if repo.managed_by_aoe {
                     let path = std::path::PathBuf::from(&repo.worktree_path);
-                    if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
+                    if let Some(msg) = crate::git::cleanup::unsaved_work_message(&path) {
                         return Some(format!("{}: {}", repo.name, msg));
                     }
                 }

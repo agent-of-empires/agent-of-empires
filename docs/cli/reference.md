@@ -408,7 +408,7 @@ Remove a session
 
    Without --purge, trashing moves a managed worktree into a sibling `.aoe-trash` folder, unless another session uses it.
 * `--delete-branch` — Delete git branch after worktree removal (default: per config)
-* `--force` — Force worktree removal even with untracked/modified files
+* `--force` — Force worktree removal even with untracked/modified files or unpushed submodule commits
 * `--keep-container` — Keep container instead of deleting it (default: delete per config)
 * `--keep-scratch` — For scratch sessions, keep the scratch directory on disk instead of removing it. The session record is still deleted; the kept path is logged so you can find the files later. No effect on non-scratch sessions
 * `--purge` — Permanently delete instead of moving to trash.
