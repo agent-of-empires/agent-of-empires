@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
-use crate::harness::{require_node, require_tmux, wait_until, TuiTestHarness};
+use crate::harness::{app_dir_in, require_node, require_tmux, wait_until, TuiTestHarness};
 
 /// The runner pids `aoe ps --acp` lists as alive for the session.
 fn alive_worker_pids(h: &TuiTestHarness, session_id: &str) -> Vec<u64> {
@@ -26,12 +26,37 @@ fn alive_worker_pids(h: &TuiTestHarness, session_id: &str) -> Vec<u64> {
 fn restart_replaces_a_live_structured_worker() {
     require_tmux!();
     require_node!();
-    let h = TuiTestHarness::new_acp(
+    let mut h = TuiTestHarness::new_acp(
         "RestartStructured",
         r#"{ "turns": [ { "updates": [], "stopReason": "end_turn" } ] }"#,
     );
+    let captured = h.home_path().join("adapter-env");
+    let script = h.home_path().join("fake-acp-script.json");
+    h.install_acp_shim_capturing_env(&script, "fake-agent-acp", &captured);
+    let config = app_dir_in(h.home_path()).join("config.toml");
+    let runs = h.home_path().join("hook-runs");
+    let hook = format!(
+        "echo run >> '{0}'; echo HOOK_RUN=$(grep -c run '{0}')",
+        runs.display()
+    );
+    let config_text = std::fs::read_to_string(&config).unwrap();
+    let hook_value = serde_json::to_string(&hook).unwrap();
+    std::fs::write(
+        &config,
+        format!("{config_text}\n[host_hooks]\nbefore_session = {hook_value}\n"),
+    )
+    .unwrap();
     let (port, session_id) = h.start_structured_session("RestartStructured");
     h.prompt_until_accepted(&session_id, "hello", Duration::from_secs(30));
+    // Admission may only queue the prompt while the first conversation is still
+    // pending. A completed native turn witnesses an attested, usable conversation.
+    wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let out = h.run_cli(&["acp", "history", &session_id, "--json"]);
+        let history = String::from_utf8_lossy(&out.stdout);
+        (out.status.success() && history.contains("\"Stopped\""))
+            .then_some(())
+            .ok_or_else(|| format!("warm-up has not finished: {history}"))
+    });
     let before = wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
         alive_worker_pids(&h, &session_id)
             .first()
@@ -81,5 +106,26 @@ fn restart_replaces_a_live_structured_worker() {
             },
         );
     assert_ne!(after, before);
+    assert_eq!(std::fs::read_to_string(runs).unwrap(), "run\nrun\n");
     h.prompt_until_accepted(&session_id, "hello again", Duration::from_secs(30));
+    let log_path = app_dir_in(h.home_path()).join("fake-acp.log");
+    wait_until(Duration::from_secs(15), Duration::from_millis(100), || {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        log.lines()
+            .any(|line| line.contains("session/prompt prompt=") && line.contains("\"hello again\""))
+            .then_some(())
+            .ok_or_else(|| format!("replacement did not receive the prompt: {log}"))
+    });
+    let mut hook_env: Vec<_> = std::fs::read_dir(captured)
+        .unwrap()
+        .map(|entry| {
+            let env = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            env.lines()
+                .find_map(|line| line.strip_prefix("HOOK_RUN="))
+                .expect("hook environment reached the adapter")
+                .to_owned()
+        })
+        .collect();
+    hook_env.sort_unstable();
+    assert_eq!(hook_env, ["1", "2"]);
 }

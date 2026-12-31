@@ -112,11 +112,7 @@ async fn split_incoming<R: AsyncRead + Unpin>(
     ready: mpsc::Sender<Value>,
     broken: CancellationToken,
 ) {
-    let mut lines = BoundedLines::new(
-        BufReader::new(agent_out),
-        MAX_AGENT_FRAME_BYTES,
-        "agent stdout",
-    );
+    let mut lines = BoundedLines::new(BufReader::new(agent_out), MAX_AGENT_FRAME_BYTES);
     'pump: loop {
         let line = tokio::select! {
             _ = broken.cancelled() => break,

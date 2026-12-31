@@ -12,11 +12,10 @@ struct LineBuffer {
     pending_cr: bool,
     discarding: bool,
     limit: usize,
-    source: &'static str,
 }
 
 impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
-    pub(super) fn new(reader: R, limit: usize, source: &'static str) -> Self {
+    pub(super) fn new(reader: R, limit: usize) -> Self {
         Self {
             reader,
             line: LineBuffer {
@@ -24,7 +23,6 @@ impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
                 pending_cr: false,
                 discarding: false,
                 limit,
-                source,
             },
         }
     }
@@ -82,8 +80,8 @@ impl LineBuffer {
             return;
         }
         if chunk.len() > self.limit - self.bytes.len() {
-            tracing::warn!(target: "acp.protocol", source = self.source, limit = self.limit,
-                "discarding oversized ACP line");
+            tracing::warn!(target: "acp.protocol", limit = self.limit,
+                "discarding oversized agent stdout line");
             self.bytes.clear();
             self.pending_cr = false;
             self.discarding = true;
@@ -103,8 +101,8 @@ impl LineBuffer {
         match String::from_utf8(std::mem::take(&mut self.bytes)) {
             Ok(line) => Some(line),
             Err(_) => {
-                tracing::warn!(target: "acp.protocol", source = self.source,
-                    "discarding ACP line with invalid UTF-8");
+                tracing::warn!(target: "acp.protocol",
+                    "discarding agent stdout line with invalid UTF-8");
                 None
             }
         }
@@ -137,8 +135,7 @@ mod tests {
         ];
         for &(input, expected) in cases {
             for capacity in 1..=input.len() {
-                let mut lines =
-                    BoundedLines::new(BufReader::with_capacity(capacity, input), 4, "test");
+                let mut lines = BoundedLines::new(BufReader::with_capacity(capacity, input), 4);
                 let mut actual = Vec::new();
                 while let Some(line) = lines.next_line().await.unwrap() {
                     actual.push(line);
@@ -160,7 +157,6 @@ mod tests {
         let mut lines = BoundedLines::new(
             BufReader::new(input),
             crate::acp::control_protocol::MAX_AGENT_FRAME_BYTES,
-            "test",
         );
         let line = lines.next_line().await.unwrap().unwrap();
         assert_eq!(line.len() as u64, size);
@@ -185,7 +181,7 @@ mod tests {
             (b"abcde", b"discard\nok\n", "ok"),
         ] {
             let (mut writer, reader) = tokio::io::duplex(64);
-            let mut lines = BoundedLines::new(BufReader::new(reader), 4, "test");
+            let mut lines = BoundedLines::new(BufReader::new(reader), 4);
             writer.write_all(prefix).await.unwrap();
             cancel_pending(&mut lines).await;
             writer.write_all(suffix).await.unwrap();
