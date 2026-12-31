@@ -180,6 +180,7 @@ fn install_with(
     args: &InstallArgs,
     daemon: DaemonStatus,
 ) -> Result<()> {
+    ensure_install_profile(&paths.app_dir, profile)?;
     let namespace = paths.namespace;
     let record_path = paths.record_path();
     let existing_record = load_record(&record_path, backend, namespace);
@@ -216,20 +217,17 @@ fn install_with(
             )
         }
     };
+    // The daemon arguments follow the profile that is default now, not the
+    // recorded name.
+    let runs_as_default = profile == default_profile;
 
-    let existing_contents = if unit_path.exists() {
-        let contents = std::fs::read_to_string(&unit_path)
-            .with_context(|| format!("reading {}", unit_path.display()))?;
-        if !backend.is_managed(&contents) && !args.adopt {
-            bail!(
-                "Refusing to replace {}: it was not created by `aoe service install`. Remove it or pass --adopt to replace it.",
-                unit_path.display()
-            );
-        }
-        Some(contents)
-    } else {
-        None
-    };
+    match classify_unit(backend, &unit_path)? {
+        UnitEntry::Unmanaged if !args.adopt => bail!(
+            "Refusing to replace {}: it was not created by `aoe service install`. Remove it or pass --adopt to replace it.",
+            unit_path.display()
+        ),
+        _ => {}
+    }
 
     match daemon {
         DaemonStatus::Absent => {}
@@ -257,7 +255,7 @@ fn install_with(
     let definition = ServiceDefinition {
         namespace,
         profile: profile.to_string(),
-        is_default_profile,
+        is_default_profile: runs_as_default,
         binary: binary.clone(),
         home: paths.home.clone(),
         log_path: paths.app_dir.join(SERVICE_LOG),
@@ -265,7 +263,6 @@ fn install_with(
         xdg_config_home: paths.xdg_config_home.clone(),
     };
     let rendered = backend.render(&definition);
-    let changed = existing_contents.as_deref() != Some(rendered.as_str());
     write_atomic(&unit_path, rendered.as_bytes())?;
     let record = ServiceRecord {
         schema: RECORD_SCHEMA,
@@ -288,7 +285,7 @@ fn install_with(
         println!("Not started (--no-start). Run `aoe service install` again or start it with your service manager.");
         return Ok(());
     }
-    backend.load(&name, &unit_path, changed)?;
+    backend.load(&name, &unit_path)?;
     println!("Started the aoe daemon as a login service. Check it with `aoe service status`.");
     Ok(())
 }
@@ -319,25 +316,16 @@ fn uninstall_with(
                 file_exists: true,
             }
         }
-        ResolvedService::Managed(identity) => {
-            if identity.file_exists {
-                let contents = std::fs::read_to_string(&identity.unit_path)
-                    .with_context(|| format!("reading {}", identity.unit_path.display()))?;
-                if !backend.is_managed(&contents) && !args.adopt {
-                    bail!(
-                        "Refusing to remove {}: it was not created by `aoe service install`. Remove it with your service manager or pass --adopt to remove it.",
-                        identity.unit_path.display()
-                    );
-                }
-            }
-            identity
-        }
+        ResolvedService::Managed(identity) => identity,
     };
 
     // Keep the file and record until the manager confirms the job is gone,
     // so a failed removal can be retried.
     backend.stop_and_disable(&identity.name)?;
-    if identity.file_exists && identity.unit_path.exists() {
+    if !matches!(
+        classify_unit(backend, &identity.unit_path)?,
+        UnitEntry::Absent
+    ) {
         std::fs::remove_file(&identity.unit_path)
             .with_context(|| format!("removing {}", identity.unit_path.display()))?;
     }
@@ -362,11 +350,7 @@ fn status_with(
 ) -> Result<StatusOutcome> {
     match resolve_service(backend, paths, profile, default_profile)? {
         ResolvedService::Managed(identity) => {
-            let active = if identity.file_exists {
-                backend.is_active(&identity.name)?
-            } else {
-                false
-            };
+            let active = backend.is_active(&identity.name)?;
             Ok(StatusOutcome {
                 platform: backend.platform_name(),
                 name: identity.name,
@@ -417,7 +401,7 @@ fn status_command(
                 "active": status.active,
             })
         );
-    } else if status.installed {
+    } else if status.installed || status.active {
         println!("Service: {} ({})", status.name, status.unit_path.display());
         println!(
             "State:   {}",
@@ -440,22 +424,22 @@ fn resolve_service(
 ) -> Result<ResolvedService> {
     let namespace = paths.namespace;
     if let Some(record) = load_record(&paths.record_path(), backend, namespace) {
-        let file_exists = record.unit_path.exists();
-        if file_exists {
-            let contents = std::fs::read_to_string(&record.unit_path)
-                .with_context(|| format!("reading {}", record.unit_path.display()))?;
-            if !backend.is_managed(&contents) {
-                return Ok(ResolvedService::Unmanaged {
-                    name: record.name,
-                    unit_path: record.unit_path,
-                });
-            }
-        }
-        return Ok(ResolvedService::Managed(InstalledIdentity {
-            name: record.name,
-            unit_path: record.unit_path,
-            file_exists,
-        }));
+        return Ok(match classify_unit(backend, &record.unit_path)? {
+            UnitEntry::Absent => ResolvedService::Managed(InstalledIdentity {
+                name: record.name,
+                unit_path: record.unit_path,
+                file_exists: false,
+            }),
+            UnitEntry::Managed => ResolvedService::Managed(InstalledIdentity {
+                name: record.name,
+                unit_path: record.unit_path,
+                file_exists: true,
+            }),
+            UnitEntry::Unmanaged => ResolvedService::Unmanaged {
+                name: record.name,
+                unit_path: record.unit_path,
+            },
+        });
     }
 
     // Without a record, look only at names this profile could have been
@@ -476,26 +460,63 @@ fn resolve_service(
             &paths.home,
             &paths.xdg_config_base,
         );
-        if !unit_path.exists() {
-            continue;
-        }
-        let contents = std::fs::read_to_string(&unit_path)
-            .with_context(|| format!("reading {}", unit_path.display()))?;
-        if backend.is_managed(&contents) {
-            return Ok(ResolvedService::Managed(InstalledIdentity {
-                name,
-                unit_path,
-                file_exists: true,
-            }));
-        }
-        if unmanaged.is_none() {
-            unmanaged = Some((name, unit_path));
+        match classify_unit(backend, &unit_path)? {
+            UnitEntry::Absent => continue,
+            UnitEntry::Managed => {
+                return Ok(ResolvedService::Managed(InstalledIdentity {
+                    name,
+                    unit_path,
+                    file_exists: true,
+                }));
+            }
+            UnitEntry::Unmanaged => {
+                if unmanaged.is_none() {
+                    unmanaged = Some((name, unit_path));
+                }
+            }
         }
     }
     Ok(match unmanaged {
         Some((name, unit_path)) => ResolvedService::Unmanaged { name, unit_path },
         None => ResolvedService::None,
     })
+}
+
+enum UnitEntry {
+    Absent,
+    Managed,
+    Unmanaged,
+}
+
+/// Classifies the directory entry at `path` without following a symlink, so a
+/// dangling or hand-managed link counts as an unmanaged definition.
+fn classify_unit(backend: &dyn ServiceBackend, path: &Path) -> Result<UnitEntry> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(UnitEntry::Absent),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(UnitEntry::Unmanaged);
+    }
+    let contents =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    if backend.is_managed(&contents) {
+        Ok(UnitEntry::Managed)
+    } else {
+        Ok(UnitEntry::Unmanaged)
+    }
+}
+
+fn ensure_install_profile(app_dir: &Path, profile: &str) -> Result<()> {
+    let known = crate::session::list_profiles_in(app_dir)?;
+    if known.is_empty() || known.iter().any(|name| name == profile) {
+        return Ok(());
+    }
+    let shown = profile.escape_debug();
+    bail!(
+        "Profile '{shown}' does not exist. Create it explicitly with `aoe profile create {shown}` first."
+    );
 }
 
 fn load_record(
@@ -592,7 +613,7 @@ mod tests {
         active: Cell<bool>,
         load_fails: Cell<bool>,
         stop_fails: Cell<bool>,
-        loads: RefCell<Vec<(String, bool)>>,
+        loads: RefCell<Vec<String>>,
         stops: RefCell<Vec<String>>,
         reloads: Cell<usize>,
     }
@@ -656,8 +677,8 @@ mod tests {
             self.marker
         }
 
-        fn load(&self, name: &str, _unit_path: &Path, changed: bool) -> Result<()> {
-            self.loads.borrow_mut().push((name.to_string(), changed));
+        fn load(&self, name: &str, _unit_path: &Path) -> Result<()> {
+            self.loads.borrow_mut().push(name.to_string());
             if self.load_fails.get() {
                 bail!("load failed");
             }
@@ -742,7 +763,7 @@ mod tests {
         assert_eq!(record.binary, exe);
         assert_eq!(
             backend.loads.borrow().as_slice(),
-            [("fake-release-work".to_string(), true)]
+            ["fake-release-work".to_string()]
         );
         let status = status_with(&backend, &paths, "work", "main").unwrap();
         assert!(status.installed && status.active);
@@ -987,6 +1008,61 @@ mod tests {
         assert_eq!(stable_install_path(&cellar), stable);
         let unrelated = temp.path().join("Cellar/other/1.0/bin/other");
         assert_eq!(stable_install_path(&unrelated), unrelated);
+    }
+
+    #[test]
+    fn dangling_unmanaged_symlink_is_refused_without_adopt() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        let backend = FakeBackend::new();
+        let unit = backend.unit_path(
+            BuildNamespace::Release,
+            "main",
+            true,
+            &paths.home,
+            &paths.xdg_config_base,
+        );
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/nonexistent/dotfiles/aoe.service", &unit).unwrap();
+        let error = install_with(
+            &backend,
+            &paths,
+            "main",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("not created by `aoe service install`"));
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(&unit)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn install_refuses_an_unknown_profile_before_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, _) = setup(temp.path());
+        std::fs::create_dir_all(paths.app_dir.join("profiles/work")).unwrap();
+        let backend = FakeBackend::new();
+        let error = install_with(
+            &backend,
+            &paths,
+            "wrok",
+            "main",
+            &install_args(),
+            DaemonStatus::Absent,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("does not exist"));
+        assert!(backend.loads.borrow().is_empty());
+        assert!(!paths.record_path().exists());
+        assert!(!paths.home.join("fake-units").exists());
     }
 
     #[test]

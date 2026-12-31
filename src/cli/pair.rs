@@ -107,14 +107,24 @@ async fn create(client: &HttpClient, args: CreateArgs) -> Result<()> {
 }
 
 fn print_create(made: &NewDeviceCode) {
-    println!("Add a device");
-    println!("Address: {}", made.address);
-    println!(
-        "Code:    {} (expires in {}s)",
-        made.code, made.expires_in_secs
-    );
-    println!("Link:    {}", made.link);
-    println!("Scan the QR code or open the link on the new device.");
+    print!("{}", create_text(made));
+}
+
+fn create_text(made: &NewDeviceCode) -> String {
+    format!(
+        "Add a device\n\
+         ID:      {id}\n\
+         Address: {address}\n\
+         Code:    {code} (expires in {expires}s)\n\
+         Link:    {link}\n\
+         Scan the QR code or open the link on the new device.\n\
+         Then check it with `aoe pair status {id}`, allow it with `aoe pair allow {id}`, or end it with `aoe pair close {id}`.\n",
+        id = made.id,
+        address = made.address,
+        code = made.code,
+        expires = made.expires_in_secs,
+        link = made.link,
+    )
 }
 
 async fn status(client: &HttpClient, args: StatusArgs) -> Result<()> {
@@ -184,6 +194,23 @@ fn server_message(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_text_prints_the_code_id_and_next_commands() {
+        let made = NewDeviceCode {
+            id: "abc".to_string(),
+            code: "BCDF-GHJK".to_string(),
+            address: "https://mac.example.ts.net".to_string(),
+            link: "https://mac.example.ts.net/login#code=BCDF-GHJK".to_string(),
+            qr_svg: None,
+            expires_in_secs: 120,
+        };
+        let text = create_text(&made);
+        assert!(text.contains("ID:      abc"), "text:\n{text}");
+        assert!(text.contains("aoe pair status abc"));
+        assert!(text.contains("aoe pair allow abc"));
+        assert!(text.contains("aoe pair close abc"));
+    }
 
     #[test]
     fn daemon_error_message_is_shown_without_the_json_envelope() {
