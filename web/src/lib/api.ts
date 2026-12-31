@@ -2504,7 +2504,11 @@ export async function acpDisable(
       method: "POST",
       ...((conversation || expected) && {
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversation, expected, ...(preserveNativeHistory && { preserve_native_history: true }) }),
+        body: JSON.stringify({
+          conversation,
+          expected,
+          ...(preserveNativeHistory && { preserve_native_history: true }),
+        }),
       }),
     });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };

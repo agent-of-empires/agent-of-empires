@@ -33,9 +33,7 @@ fn migrate_sessions(path: &Path) -> Result<()> {
     };
     let mut raw = Vec::new();
     snapshot.read_to_end(&mut raw)?;
-    let Some(mut rows) = read_component::<Vec<UniqueJson>>(&raw, path) else {
-        return Ok(());
-    };
+    let mut rows: Vec<UniqueJson> = read_component(&raw, path)?;
     let mut changed = 0;
     let mut handoffs = false;
     for (index, UniqueJson(row)) in rows.iter_mut().enumerate() {
@@ -70,17 +68,13 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
     let file = root.bind_file(crate::session::purge_owners::FILE_NAME.as_ref())?;
     let (lock, lock_path) = file.open_sidecar()?;
     let _guard = crate::session::acquire_open_storage_flock(lock, &lock_path)?;
-    let raw = match file.read() {
-        Ok(Some(raw)) => raw,
-        Ok(None) => return Ok(()),
-        Err(error) => {
-            tracing::warn!(target: "migrations.v094", path = %path.display(), %error, "Preserved unreadable purge journal; repair it and run aoe migrate");
-            return Ok(());
-        }
-    };
-    let Some(UniqueJson(mut journal)) = read_component(raw.as_bytes(), &path) else {
+    let Some(raw) = file
+        .read()
+        .with_context(|| format!("could not read purge journal {}", path.display()))?
+    else {
         return Ok(());
     };
+    let UniqueJson(mut journal) = read_component(raw.as_bytes(), &path)?;
     anyhow::ensure!(
         journal.get("version").and_then(Value::as_u64) == Some(3),
         "unsupported pending purge journal version"
@@ -116,14 +110,14 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> Option<T> {
-    match serde_json::from_slice(bytes) {
-        Ok(component) => Some(component),
-        Err(error) => {
-            tracing::warn!(target: "migrations.v094", path = %path.display(), %error, "Preserved unreadable component; repair it and run aoe migrate");
-            None
-        }
-    }
+fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> Result<T> {
+    // Skipping a component could let runtime persist an unmigrated handoff with the new default.
+    serde_json::from_slice(bytes).with_context(|| {
+        format!(
+            "could not migrate terminal handoff history in {}; repair it and run aoe migrate",
+            path.display()
+        )
+    })
 }
 
 // A whole-component rewrite must not turn duplicate fields into unambiguous authority.
@@ -349,10 +343,37 @@ mod tests {
         let bytes = format!(r#"[{handoff},{{"terminal_scopes":null,{}]"#, &plain[1..]);
         fs::write(&path, &bytes)?;
 
-        run_in(root.path())?;
-
+        assert!(run_in(root.path()).is_err());
         assert_eq!(fs::read(&path)?, bytes.as_bytes());
         assert!(crate::session::migration_backups(&path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_unknown_key_blocks_migration_until_healthy_handoff_can_be_preserved() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sessions.json");
+        let mut healthy = old_row()?;
+        healthy["acp_session_id"] = json!("failed");
+        let handoff = serde_json::to_string(&healthy)?;
+        let plain = serde_json::to_string(&Instance::new("plain", "/tmp/repo"))?;
+        let bytes = format!(r#"[{handoff},{{"extra":1,"extra":2,{}]"#, &plain[1..]);
+        fs::write(&path, &bytes)?;
+
+        assert!(run_in(root.path()).is_err());
+        assert_eq!(fs::read(&path)?, bytes.as_bytes());
+        assert!(crate::session::migration_backups(&path)?.is_empty());
+
+        fs::write(&path, format!(r#"[{handoff},{{"extra":2,{}]"#, &plain[1..]))?;
+        run_in(root.path())?;
+
+        let migrated: Vec<Value> = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(
+            migrated[0]["terminal_handoff"]["preserve_native_history"],
+            json!(true)
+        );
+        assert_eq!(migrated[1]["extra"], json!(2));
         Ok(())
     }
 
@@ -366,8 +387,7 @@ mod tests {
         );
         fs::write(&path, &bytes)?;
 
-        run_in(root.path())?;
-
+        assert!(run_in(root.path()).is_err());
         assert_eq!(fs::read(&path)?, bytes.as_bytes());
         assert!(crate::session::migration_backups(&path)?.is_empty());
         Ok(())
