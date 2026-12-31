@@ -252,7 +252,7 @@ mod tests {
         archived.archive();
         let mut trashed = row.clone();
         trashed.trash();
-        row.view = crate::daemon::View::Structured;
+        row.runtime = crate::daemon::View::Structured;
         assert!(!eligible(&archived));
         assert!(!eligible(&trashed));
         assert!(!eligible(&row));

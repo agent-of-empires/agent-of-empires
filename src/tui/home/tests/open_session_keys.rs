@@ -52,7 +52,7 @@ fn enter_goes_live_and_tab_attaches_unless_keybinds_swap_them() {
         let id = add_session(&mut env.view, "session-one");
         if matches!(expect, Structured) {
             env.view.mutate_instance(&id, |inst| {
-                inst.view = crate::session::View::Structured;
+                inst.runtime = crate::session::View::Structured;
             });
         }
         env.view.flat_items = env.view.build_flat_items();
@@ -104,7 +104,7 @@ fn structured_session_env() -> (TestEnv, String) {
     let mut env = create_test_env_empty();
     let id = add_session(&mut env.view, "acp-one");
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
     });
     env.view.flat_items = env.view.build_flat_items();
     env.view.cursor = 0;
@@ -137,7 +137,7 @@ fn switch_view_target_gates_by_view_and_state() {
     assert_eq!(env.view.session_switch_view_target(&id), Some(true));
     // Terminal row with an ACP-capable tool (claude): offer structured.
     env.view.mutate_instance(&id, |inst| {
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
     });
     assert_eq!(env.view.session_switch_view_target(&id), Some(false));
     env.view.prompt_switch_view_for_selected();
@@ -284,5 +284,40 @@ fn a_whitespace_only_enter_freezes_no_segment() {
     assert_eq!(
         draft.text, "   ",
         "the text stays the draft the reader can edit"
+    );
+}
+
+/// A paste captured for another structured session gets its own entry, so the earlier
+/// target's unsent draft survives and neither session's draft leaks into the other.
+#[test]
+#[serial]
+fn send_message_keeps_buffered_paste_per_session() {
+    let (mut env, id_a) = structured_session_env();
+    env.view.pending_paste = Some("session a draft".to_string());
+    env.view.handle_key(key(KeyCode::Char('m')), None);
+    let other = add_session(&mut env.view, "acp-two");
+    env.view.mutate_instance(&other, |inst| {
+        inst.runtime = crate::session::View::Structured;
+    });
+    env.view.flat_items = env.view.build_flat_items();
+    env.view.pending_paste = Some("session b draft".to_string());
+    // Select the other structured session and press 'm' again.
+    env.view.select_session_by_id(&other);
+    env.view.handle_key(key(KeyCode::Char('m')), None);
+    assert_eq!(
+        env.view
+            .pending_paste_for_structured_view
+            .get(&other)
+            .map(crate::tui::home::PendingStructuredInput::text),
+        Some("session b draft".to_string()),
+        "the new target owns its own draft"
+    );
+    assert_eq!(
+        env.view
+            .pending_paste_for_structured_view
+            .get(&id_a)
+            .map(crate::tui::home::PendingStructuredInput::text),
+        Some("session a draft".to_string()),
+        "the previous target's unsent draft must survive the switch"
     );
 }
