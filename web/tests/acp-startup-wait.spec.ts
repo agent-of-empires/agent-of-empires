@@ -3,6 +3,30 @@
 import { test, expect } from "./helpers/mockedTest";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
 
+test("Send now stops the turn opened by a raw thought before the next snapshot or frame", async ({ page }) => {
+  await page.clock.install();
+  const mock = await mockAcpSession(page, { title: "thought-opens-turn" });
+  await page.route("**/api/sessions/*/queue", (route) =>
+    route.fulfill({ json: [{ id: "queued", seq: 1, text: "follow up", created_at: "2026-01-01T00:00:00Z" }] }),
+  );
+  await page.route("**/api/sessions/*/acp/cancel", (route) => route.fulfill({ status: 204 }));
+  await openStructuredSession(page, mock);
+  const action = page.getByTestId("queued-send-now");
+  await expect(action).toHaveAccessibleName("Send this queued message now");
+  await expect(action).toBeEnabled();
+
+  // No reduced_state, animation frame or 100 ms fallback may supply the turn change.
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+  mock.sendRawFrame(1, { AgentThoughtChunk: { text: "opening thought" } });
+  await expect(action).toHaveText("Stop and send");
+  const request = page.waitForRequest((req) => /\/acp\/(?:cancel|prompt)$/.test(req.url()));
+  await action.dispatchEvent("click");
+  const sent = await request;
+  expect(sent.method()).toBe("POST");
+  expect(new URL(sent.url()).pathname).toBe(`/api/sessions/${mock.sessionId}/acp/cancel`);
+  expect(mock.promptBodies).toEqual([]);
+});
+
 async function openStarting(page: import("@playwright/test").Page) {
   const mock = await mockAcpSession(page, { title: "story-starting", workerStarting: true });
   await openStructuredSession(page, mock);

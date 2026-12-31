@@ -954,6 +954,9 @@ export function useAcpSession(
   const [state, apply] = useReducer(reducer, sessionId, initialState);
   const [buffer] = useState(() => createActionBuffer(apply));
   const { dispatch } = buffer;
+  useLayoutEffect(() => {
+    buffer.observeServerTurn(state.serverTurnActive);
+  }, [buffer, state]);
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),

@@ -422,6 +422,7 @@ describe("live message batching (#8578)", () => {
         last_seq: seq,
         updated_at: `t${seq}`,
         thinking: { started_at: `t${seq}` },
+        turn_active: true,
       },
     });
     lastSocket().deliver(control(0));
@@ -440,6 +441,32 @@ describe("live message batching (#8578)", () => {
     lastSocket().deliver(delta("c", 3));
     lastSocket().deliver({ kind: "transcript_snapshot", seq: 4, rows: [row("d")] });
     expect(ids(hook)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("applies a turn-opening thought after earlier rows and batches the following thought", async () => {
+    vi.useFakeTimers();
+    const hook = await openSession("sess-batch-turn-opening");
+    lastSocket().deliver(delta("earlier", 1));
+    lastSocket().deliver({
+      session_id: "sess-batch-turn-opening",
+      seq: 2,
+      event: { AgentThoughtChunk: { text: "opening" } },
+    });
+    expect(hook.result.current.state.turnActive).toBe(true);
+    expect(ids(hook)).toEqual(["earlier"]);
+
+    lastSocket().deliver(delta("opening", 2));
+    lastSocket().deliver({
+      session_id: "sess-batch-turn-opening",
+      seq: 3,
+      event: { AgentThoughtChunk: { text: "following" } },
+    });
+    lastSocket().deliver(delta("following", 3));
+    expect(hook.result.current.state.lastSeq).toBe(2);
+    expect(ids(hook)).toEqual(["earlier"]);
+    act(() => void vi.advanceTimersToNextFrame());
+    expect(hook.result.current.state.lastSeq).toBe(3);
+    expect(ids(hook)).toEqual(["earlier", "opening", "following"]);
   });
 
   // A turn end folded together with the next prompt would never render, and the queue re-list waits for it.

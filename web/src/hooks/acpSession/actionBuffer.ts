@@ -10,19 +10,21 @@ export const FLUSH_FALLBACK_MS = 100;
 export interface ActionBuffer {
   /** Applies what waits, then `action`, so the reducer sees every action in the order it was made. */
   dispatch: Dispatch<Action>;
-  /** Takes a live socket action. A chunk waits, as does a control snapshot that only moves its position; anything
-   *  else applies at once, so readiness, connection, turn and card changes are never a frame late. */
+  /** Buffers text-only updates. Action availability changes flush earlier updates and apply immediately. */
   receive: Dispatch<Action>;
+  /** Only a committed active turn makes a raw thought safe to batch. */
+  observeServerTurn: (active: boolean) => void;
   flush: () => void;
   drop: () => void;
 }
 
-/** A streamed chunk's raw frame or transcript row. */
-function isChunk(action: Action): boolean {
+function isTextOnly(action: Action, serverTurnActive: boolean): boolean {
   if (action.kind === "transcript_append") return isChunkRow(action.row);
   if (action.kind !== "frame") return false;
   const { event } = action.frame;
-  return typeof event === "object" && ("AgentMessageChunk" in event || "AgentThoughtChunk" in event);
+  return (
+    typeof event === "object" && ("AgentMessageChunk" in event || (serverTurnActive && "AgentThoughtChunk" in event))
+  );
 }
 
 /** All a snapshot says apart from where it was taken. Every other field counts, including ones added later. */
@@ -36,6 +38,7 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The last snapshot's key, while nothing but chunks has been applied since.
   let snapshotKey: string | null = null;
+  let serverTurnActive = false;
   const cancel = () => {
     cancelAnimationFrame(frame);
     clearTimeout(timer);
@@ -49,6 +52,8 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
   };
   const dispatch = (action: Action) => {
     snapshotKey = null;
+    // An earlier immediate update could end the turn before React commits it.
+    serverTurnActive = false;
     flush();
     apply(action);
   };
@@ -56,6 +61,10 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
     drop: () => {
       cancel();
       snapshotKey = null;
+      serverTurnActive = false;
+    },
+    observeServerTurn: (active) => {
+      serverTurnActive = active;
     },
     flush,
     dispatch,
@@ -67,7 +76,8 @@ export function createActionBuffer(apply: Dispatch<Action>): ActionBuffer {
           snapshotKey = key;
           return;
         }
-      } else if (!isChunk(action)) {
+        if (!action.state.turn_active) serverTurnActive = false;
+      } else if (!isTextOnly(action, serverTurnActive)) {
         dispatch(action);
         return;
       }
