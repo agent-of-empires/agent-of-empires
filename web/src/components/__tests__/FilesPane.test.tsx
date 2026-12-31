@@ -130,12 +130,38 @@ describe("FilesPane", () => {
     setFileDraft(key, null);
   });
 
+  it("offers no filter match through a link to a folder, whose entries no draft is keyed by", async () => {
+    editingOn();
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    vi.mocked(api.listSessionDir).mockImplementation(async (id, path) =>
+      path === ""
+        ? listing([
+            { name: "alias", kind: "symlink" },
+            { name: "docs", kind: "dir" },
+          ])
+        : path === "alias"
+          ? listing([{ name: "notes.txt", kind: "file" }])
+          : base(id, path),
+    );
+    vi.spyOn(api, "createSessionEntry").mockResolvedValue({ ok: true });
+    indexed = ["docs/notes.txt"];
+    render(<FilesPane sessionId="s30" onOpenFile={vi.fn()} />);
+    // A path typed through the link lists the folder behind it under the link's name.
+    fireEvent.click(await screen.findByRole("button", { name: "New file" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "File name" }), { target: { value: "alias/new.txt" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "File name" }), { key: "Enter" });
+    await waitFor(() => expect(api.listSessionDir).toHaveBeenCalledWith("s30", "alias"));
+    fireEvent.change(screen.getByLabelText("Filter files"), { target: { value: "notes" } });
+    expect(await screen.findByRole("button", { name: "docs/notes.txt" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "alias/notes.txt" })).toBeNull();
+  });
+
   it("sends a tree change only once the one before it was answered and followed", async () => {
     editingOn();
     const first = Promise.withResolvers<{ ok: boolean }>();
     const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(first.promise).mockResolvedValue({ ok: true });
     const onEntryMoved = vi.fn();
-    render(<FilesPane sessionId="s16" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    render(<FilesPane sessionId="s31" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
     const rename = (row: string, to: string) => {
       fireEvent.keyDown(screen.getByRole("button", { name: row }), { key: "F2" });
       fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: to } });
@@ -149,7 +175,7 @@ describe("FilesPane", () => {
     // Sent at once, its answer could reach App first and leave the open file at lib/main.rs.
     expect(move).toHaveBeenCalledTimes(1);
     first.resolve({ ok: true });
-    await waitFor(() => expect(move).toHaveBeenLastCalledWith("s16", "src", "lib"));
+    await waitFor(() => expect(move).toHaveBeenLastCalledWith("s31", "src", "lib"));
     await waitFor(() => expect(onEntryMoved).toHaveBeenCalledTimes(2));
     expect(onEntryMoved.mock.calls).toEqual([
       ["src/main.rs", "src/lib.rs"],
@@ -175,7 +201,7 @@ describe("FilesPane", () => {
     const error = vi.fn();
     toastBus.handler = { error } as unknown as ToastApi;
     const onOpenFile = vi.fn();
-    render(<FilesPane sessionId="s15" onOpenFile={onOpenFile} />);
+    render(<FilesPane sessionId="s33" onOpenFile={onOpenFile} />);
     fireEvent.click(await screen.findByRole("button", { name: "link" }));
     if (!toast) await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith("link"));
     else await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining(toast)));
@@ -190,9 +216,9 @@ describe("FilesPane", () => {
     const moved = Promise.withResolvers<{ ok: boolean }>();
     const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(moved.promise);
     const onEntryMoved = vi.fn();
-    render(<FilesPane sessionId="s14" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    render(<FilesPane sessionId="s32" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
     vi.spyOn(window, "confirm").mockReturnValueOnce(true).mockReturnValue(false);
-    const key = draft("s14", ".env");
+    const key = draft("s32", ".env");
     fireEvent.keyDown(await screen.findByRole("button", { name: ".env" }), { key: "F2" });
     fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
