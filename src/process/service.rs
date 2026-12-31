@@ -61,7 +61,11 @@ impl CommandRunner for SystemRunner {
 pub struct ServiceDefinition {
     pub namespace: BuildNamespace,
     pub profile: String,
+    /// Whether the installed name is the default-profile name.
     pub is_default_profile: bool,
+    /// Whether the daemon args must omit `-p` because the profile is the
+    /// current default.
+    pub runs_as_default: bool,
     pub binary: PathBuf,
     pub home: PathBuf,
     pub log_path: PathBuf,
