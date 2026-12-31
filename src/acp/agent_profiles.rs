@@ -562,7 +562,12 @@ fn core(change: impl FnOnce(&mut AgentProfile)) -> Arc<AgentProfile> {
 
 type CoreProfile = LazyLock<Arc<AgentProfile>>;
 
-pub static DEFAULT: CoreProfile = LazyLock::new(|| core(|_| {}));
+pub static DEFAULT: CoreProfile = LazyLock::new(|| {
+    core(|p| {
+        // A custom command can run any agent, an old gemini-cli included.
+        p.replays_after_load = true;
+    })
+});
 
 /// Claude via `claude-agent-acp`.
 pub static CLAUDE: CoreProfile = LazyLock::new(|| {

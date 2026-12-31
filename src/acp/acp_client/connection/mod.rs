@@ -1031,9 +1031,7 @@ pub(super) async fn run_connection_task<W, R>(
     );
     shared.pre_assignment = pre_assignment;
     shared.carried_prompts = carried_prompts;
-    if !reattaching {
-        shared.logged_subagents = std::sync::Mutex::new(logged_subagents);
-    }
+    shared.logged_subagents = std::sync::Mutex::new(logged_subagents);
     let shared = Arc::new(shared);
     #[cfg(any(test, debug_assertions))]
     if let Some(observer) = tracking_observer {
