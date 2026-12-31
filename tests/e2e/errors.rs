@@ -31,3 +31,27 @@ fn test_fatal_error_reaches_stderr_and_the_debug_log() {
         "a one-shot CLI fatal must reach the tracing sink; debug.log was:\n{contents}"
     );
 }
+
+/// One-shot commands share `debug.log` with the Daemon, so they leave out the
+/// lines that only say they started (#8570).
+#[test]
+#[parallel]
+fn a_one_shot_command_logs_its_failure_but_not_its_start() {
+    let mut h = TuiTestHarness::new("cli_quiet_start");
+    h.append_config("[logging]\ndefault_level = \"trace\"\n");
+    let debug_log = crate::harness::app_dir_in(h.home_path()).join("debug.log");
+    let log = || std::fs::read_to_string(&debug_log).unwrap_or_default();
+
+    let output = h.run_cli(&["--no-autostart", "remove", "nonexistent-session-id-12345"]);
+    assert!(!output.status.success(), "a fatal error must exit non-zero");
+    let contents = log();
+    assert!(contents.contains("fatal:"), "{contents}");
+    for line in ["aoe started", "Current schema version", "config resolves"] {
+        assert!(!contents.contains(line), "{line:?} in:\n{contents}");
+    }
+
+    h.stop_daemon_on_drop();
+    h.start_daemon();
+    let contents = log();
+    assert!(contents.contains("aoe started"), "{contents}");
+}
