@@ -2291,7 +2291,13 @@ mod tests {
                     parked.expect("replacement Retry reaches preparation").expect("gate open");
                 }
             }
-            let new_attempt = state.retry_starting.lock().unwrap()[&id].attempt;
+            let new_attempt = state
+                .retry_starting
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap_or_else(|| panic!("{endpoint}: lost Retry before preparation"))
+                .attempt;
             assert_ne!(
                 old_attempt, new_attempt,
                 "{endpoint}: preparation owns the Retry"
@@ -2403,6 +2409,12 @@ mod tests {
                 .expect("gate open");
             let before = state.instances.read().await[0].clone();
             assert_eq!(before.status, Starting);
+            let expected = if canonical_reload {
+                crate::session::Status::Idle
+            } else {
+                Starting
+            };
+            let mut changes = state.status_tx.subscribe();
             if canonical_reload {
                 let storage = crate::session::Storage::open_reference("default").unwrap();
                 storage
@@ -2416,21 +2428,23 @@ mod tests {
                     .unwrap();
                 crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
                 assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+                let change = changes.try_recv().expect("released inherited Starting");
+                assert_eq!((change.old, change.new), (Starting, expected));
+                assert!(change.restores_prior);
             } else {
                 // Exercise the guard itself, independent of canonical invalidation.
                 state.instances.write().await[0].lifecycle_generation += 1;
             }
-            assert_eq!(state.instances.read().await[0].status, Starting);
+            assert_eq!(state.instances.read().await[0].status, expected);
             assert!(
                 state.instances.read().await[0].lifecycle_generation > before.lifecycle_generation
             );
-            let mut changes = state.status_tx.subscribe();
             rollback.release();
             tokio::time::timeout(deadline, state.runtime.work.drain())
                 .await
                 .expect("superseded rollback finishes");
             state.acp_supervisor.flush_events();
-            assert_eq!(state.instances.read().await[0].status, Starting);
+            assert_eq!(state.instances.read().await[0].status, expected);
             assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
             assert!(changes.try_recv().is_err());
             assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);

@@ -147,6 +147,14 @@ impl RetryAttempt {
     }
 }
 
+/// The status a Retry starts from, which decides what a failed launch leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryOrigin {
+    Error,
+    /// A `Stopped` row that `resume_structured_stop` saved `Idle`.
+    ResumedStop,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,12 +198,4 @@ mod tests {
         assert_eq!(owner.retired_through(Some((7, 13))), 13);
         assert_eq!(owner.retired_through(Some((8, 13))), 10);
     }
-}
-
-/// The status a Retry starts from, which decides what a failed launch leaves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetryOrigin {
-    Error,
-    /// A `Stopped` row that `resume_structured_stop` saved `Idle`.
-    ResumedStop,
 }

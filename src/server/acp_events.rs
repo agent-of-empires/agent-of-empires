@@ -2996,48 +2996,88 @@ async fn revert_retry_starting(
             else {
                 return;
             };
-            // The durable diagnostic is host history, not a Native status observation.
-            let mut rows = state.instances.write().await;
-            let changed = state.acp_supervisor.with_sequence_lock(id, |latest| {
-                if latest != seq {
-                    return false;
+            // The durable diagnostic is history, not a Native status observation.
+            // A later allocation is safe only when every intervening durable
+            // event is explicitly status- and start-error-cache-neutral.
+            let mut frontier = seq;
+            loop {
+                let mut rows = state.instances.write().await;
+                let changed = state.acp_supervisor.with_sequence_lock(id, |latest| {
+                    if latest != frontier {
+                        return Err(latest);
+                    }
+                    let mut owners = state
+                        .retry_starting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !owners
+                        .get(id)
+                        .is_some_and(|owner| owner.attempt == attempt && !owner.rolled_back)
+                    {
+                        return Ok(false);
+                    }
+                    let Some(row) = rows.iter_mut().find(|row| {
+                        row.id == id
+                            && row.status == Status::Starting
+                            && row.created_at == identity.0
+                            && row.lifecycle_generation == identity.1
+                            && row.source_profile == identity.2
+                    }) else {
+                        return Ok(false);
+                    };
+                    let Some(old) =
+                        commit_status_intent(row, StatusPolicy::Authoritative, Status::Error)
+                    else {
+                        return Ok(false);
+                    };
+                    owners.remove(id);
+                    drop(owners);
+                    state.acp_control_cache.record_start_error(id, &diagnostic);
+                    publish_status_change(&state.status_tx, row, old);
+                    state.note_row_mutation();
+                    Ok(true)
+                });
+                drop(rows);
+                match changed {
+                    Ok(changed) => {
+                        if changed {
+                            state.runtime.request_publish();
+                        }
+                        return;
+                    }
+                    Err(latest) if latest > frontier => {
+                        // Read outside rows, counter and owner locks; a later
+                        // allocation will be rechecked under those locks.
+                        let supervisor = Arc::clone(&state.acp_supervisor);
+                        let store = Arc::clone(&state.acp_event_store);
+                        let session = id.to_owned();
+                        let Ok(Ok(events)) = tokio::task::spawn_blocking(move || {
+                            // Summary allocation can precede its durable write.
+                            supervisor.flush_events();
+                            store.replay_through(&session, frontier, latest)
+                        })
+                        .await
+                        else {
+                            return;
+                        };
+                        for event in events {
+                            if frontier.checked_add(1) != Some(event.seq)
+                                || !matches!(
+                                    event.event.as_ref(),
+                                    Event::ConversationSummary { .. }
+                                )
+                            {
+                                return;
+                            }
+                            frontier = event.seq;
+                        }
+                        if frontier != latest {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
                 }
-                let mut owners = state
-                    .retry_starting
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !owners
-                    .get(id)
-                    .is_some_and(|owner| owner.attempt == attempt && !owner.rolled_back)
-                {
-                    return false;
-                }
-                let Some(row) = rows.iter_mut().find(|row| {
-                    row.id == id
-                        && row.status == Status::Starting
-                        && row.created_at == identity.0
-                        && row.lifecycle_generation == identity.1
-                        && row.source_profile == identity.2
-                }) else {
-                    return false;
-                };
-                let Some(old) =
-                    commit_status_intent(row, StatusPolicy::Authoritative, Status::Error)
-                else {
-                    return false;
-                };
-                owners.remove(id);
-                drop(owners);
-                state.acp_control_cache.record_start_error(id, &diagnostic);
-                publish_status_change(&state.status_tx, row, old);
-                state.note_row_mutation();
-                true
-            });
-            drop(rows);
-            if changed {
-                state.runtime.request_publish();
             }
-            return;
         }
         let restored = commit_status_intent(
             inst,
@@ -4889,6 +4929,13 @@ mod tests {
         assert_resumed_retry_startup_publication("same-row").await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn resumed_retry_startup_settles_after_later_conversation_summary() {
+        assert_resumed_retry_startup_publication("summary").await;
+        assert_resumed_retry_startup_publication("summary-replacement").await;
+    }
+
     /// Retry startup publication is an attempt-owned diagnostic. A replacement
     /// after sequence allocation cannot receive it; after a valid old publication
     /// neither a delayed listener nor the delayed receipt may fail its replacement.
@@ -4954,7 +5001,7 @@ mod tests {
                 drop(rows);
                 gate.release();
             }
-            "delayed-listener" => {
+            "delayed-listener" | "summary" | "summary-replacement" => {
                 // Force the durable publication to precede replacement,
                 // while both the listener and rollback receipt are unable
                 // to acquire the rows lock. Writer must not require it.
@@ -4976,12 +5023,27 @@ mod tests {
                 })
                 .await
                 .expect("writer persists and broadcasts without the rows lock");
-                rows.iter_mut()
-                    .find(|row| row.id == id)
-                    .unwrap()
-                    .lifecycle_generation += 1;
-                prune_superseded_resumed_retries(&state.retry_starting, &rows);
-                assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+                if matches!(case, "summary" | "summary-replacement") {
+                    let startup_seq = state.acp_supervisor.latest_seq(&id);
+                    state.acp_supervisor.publish_conversation_summary(
+                        &id,
+                        "summary written after startup".into(),
+                        0,
+                    );
+                    state.acp_supervisor.flush_events();
+                    assert_eq!(state.acp_supervisor.latest_seq(&id), startup_seq + 1);
+                    assert!(rows
+                        .iter()
+                        .any(|row| row.id == id && row.status == Status::Starting));
+                }
+                if case != "summary" {
+                    rows.iter_mut()
+                        .find(|row| row.id == id)
+                        .unwrap()
+                        .lifecycle_generation += 1;
+                    prune_superseded_resumed_retries(&state.retry_starting, &rows);
+                    assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+                }
                 drop(rows);
             }
             "same-row" => gate.release(),
@@ -5042,7 +5104,7 @@ mod tests {
             .unwrap()
             .clone();
         let cache = state.acp_control_cache.start_error(&id);
-        if case == "same-row" {
+        if matches!(case, "same-row" | "summary") {
             assert_eq!(row.lifecycle_generation, original_generation);
             assert_eq!(row.status, Status::Error);
             assert_eq!(errors, 1, "{case}");
@@ -5064,7 +5126,7 @@ mod tests {
                 cache.is_none(),
                 "{case}: replacement has no stale start error"
             );
-            if case == "delayed-listener" {
+            if matches!(case, "delayed-listener" | "summary-replacement") {
                 // This diagnostic was legitimately stored for the old
                 // generation, before the replacement; retain it as history.
                 assert_eq!(count_raw, 1, "{case}");

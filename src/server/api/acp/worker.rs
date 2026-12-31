@@ -1574,7 +1574,9 @@ async fn retire_restart_worker(
             Ok(()) => {
                 let mut attempt = None;
                 let store: &dyn crate::session::SessionStore = &native;
-                store.update(|rows, _| {
+                // Arming the selection changes metadata, not lifecycle status. Replaying
+                // the stored Idle here would drop a still-owned Starting before takeover.
+                store.commit_metadata(&mut |rows, _| {
                     let row = rows
                         .iter_mut()
                         .find(|row| row.id == prepare_id)
