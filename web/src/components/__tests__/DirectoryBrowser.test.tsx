@@ -51,6 +51,26 @@ describe("DirectoryBrowser", () => {
     expect(onSelect).toHaveBeenCalledWith("/home/user");
   });
 
+  it("goes home even with a filter still waiting to be applied", async () => {
+    vi.useFakeTimers();
+    try {
+      const home = Promise.withResolvers<string>();
+      getHomePath.mockReturnValue(home.promise);
+      browseFilesystem.mockResolvedValue(response([dir("project")]));
+      render(<DirectoryBrowser initialPath="/home/user/a" onSelect={vi.fn()} />);
+      await act(async () => {});
+
+      fireEvent.change(screen.getByPlaceholderText("Type to filter..."), { target: { value: "proj" } });
+      fireEvent.click(screen.getByRole("button", { name: "~" }));
+      act(() => vi.advanceTimersByTime(1000));
+      await act(async () => home.resolve("/home/user"));
+
+      expect(browseFilesystem.mock.calls.map(([path]) => path)).toEqual(["/home/user/a", "/home/user"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("ignores stale browse responses after a newer navigation finishes", async () => {
     getHomePath.mockResolvedValue("/home/user");
     let resolveSlow!: (value: BrowseResponse & { ok: boolean }) => void;
@@ -213,11 +233,32 @@ describe("DirectoryBrowser HTTP navigation", () => {
     await screen.findByRole("option", { name: "child-1" });
 
     fireEvent.click(screen.getByRole("button", { name: "~" }));
-    fireEvent.click(screen.getByRole("option", { name: "child-1" }));
+    fireEvent.click(screen.getByRole("button", { name: "home" }));
     await screen.findByRole("option", { name: "child-2" });
     await act(async () => home.resolve("/home/user"));
 
-    expect(paths).toEqual(["/home/user/a", "/home/user/a/child"]);
+    expect(paths).toEqual(["/home/user/a", "/home"]);
+  });
+
+  it("looks home up again on Retry after the lookup failed", async () => {
+    const paths: string[] = [];
+    server.use(
+      http.get("*/api/filesystem/browse", ({ request }) => {
+        const path = new URL(request.url).searchParams.get("path")!;
+        paths.push(path);
+        if (path === "/") return HttpResponse.json({ error: "Path is outside the home directory" }, { status: 400 });
+        return HttpResponse.json({ entries: [dir(`child-${paths.length}`)], has_more: false });
+      }),
+    );
+    render(<DirectoryBrowser initialPath="/home/user/a" onSelect={vi.fn()} />);
+    await screen.findByRole("option", { name: "child-1" });
+
+    getHomePath.mockResolvedValueOnce(null);
+    fireEvent.click(screen.getByRole("button", { name: "~" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+
+    await screen.findByRole("option", { name: "child-3" });
+    expect(paths).toEqual(["/home/user/a", "/", "/home/user"]);
   });
 
   it("retries the folder that failed to open, not the one still shown", async () => {

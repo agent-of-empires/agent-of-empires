@@ -5,6 +5,8 @@ import type { DirEntry } from "../lib/types";
 
 const LAST_DIR_KEY = "aoe-last-browse-dir";
 const BROWSE_PAGE_SIZE = 100;
+// Stands for the Daemon's home: `loadPath` looks it up, so Retry repeats a failed lookup.
+const HOME = "~";
 
 interface Props {
   initialPath?: string;
@@ -51,7 +53,9 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         setFilter("");
       }
       try {
-        const resp = await browseFilesystem(path, limit, options.filter, options.showHidden ?? showHidden);
+        const target = path === HOME ? (await getHomePath()) || "/" : path;
+        if (seq !== loadSeq.current) return false;
+        const resp = await browseFilesystem(target, limit, options.filter, options.showHidden ?? showHidden);
         if (seq !== loadSeq.current) return false;
         if (!resp.ok) {
           setError("Can't access this folder. It may not exist or is outside the home directory.");
@@ -61,7 +65,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
         setEntries(resp.entries);
         setHasMore(resp.has_more);
         setEntryLimit(limit);
-        setCurrentPath(path);
+        setCurrentPath(target);
         loadedFilter.current = options.filter ?? "";
         return true;
       } catch {
@@ -80,13 +84,6 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
     async (path: string): Promise<boolean> => loadPath(path, BROWSE_PAGE_SIZE, { resetFilter: true }),
     [loadPath],
   );
-
-  const goHome = async () => {
-    const seq = loadSeq.current;
-    const home = await getHomePath();
-    // A folder picked while the Daemon answered wins.
-    if (seq === loadSeq.current) await navigate(home || "/");
-  };
 
   // A toggle is a discrete action, unlike typing, so it reloads immediately instead of waiting out the filter
   // debounce.
@@ -119,7 +116,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   }, [clearFilterDebounce, currentPath, filter, loadPath]);
 
   // Discover and navigate to a starting dir on mount.
-  // Priority: explicit initialPath -> last-used dir from localStorage -> home -> "/".
+  // Priority: explicit initialPath -> last-used dir from localStorage -> home.
   useEffect(() => {
     if (initialized.current) return;
     initialized.current = true;
@@ -128,8 +125,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
       if (initialPath && (await navigate(initialPath))) return;
       const lastDir = safeGetItem(LAST_DIR_KEY);
       if (lastDir && (await navigate(lastDir))) return;
-      const home = await getHomePath();
-      await navigate(home || "/");
+      await navigate(HOME);
     });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -204,7 +200,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
       {/* Breadcrumbs */}
       <nav aria-label="Directory path" className="flex items-center flex-wrap gap-0.5 mb-3 min-h-[28px]">
         <button
-          onClick={() => void goHome()}
+          onClick={() => void navigate(HOME)}
           className="text-text-dim hover:text-text-secondary cursor-pointer text-sm"
           title="Go to home"
         >
