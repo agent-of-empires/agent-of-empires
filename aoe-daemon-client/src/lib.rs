@@ -421,6 +421,20 @@ impl DaemonClient {
             .await
     }
 
+    /// `GET /api/sessions/{id}/surfaces`: what this Session's runtime can serve a Client,
+    /// instead of implying a surface from the Session's runtime.
+    pub async fn session_surfaces(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionSurfaces, DaemonClientError> {
+        let url = format!(
+            "{}/{}/surfaces",
+            self.sessions_url,
+            transport::path_segment(session_id)?
+        );
+        self.request_json(self.http.get(url)).await
+    }
+
     pub async fn runtime_info(&self) -> Result<RuntimeInfo, DaemonClientError> {
         self.runtime_info_with_peer(None).await
     }
