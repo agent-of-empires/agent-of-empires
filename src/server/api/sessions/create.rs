@@ -755,6 +755,29 @@ pub(crate) async fn resolve_omitted_view(
     .await
 }
 
+/// The runtime a create that names no view opens in after the default adapter fallback. A
+/// defaulted Structured view whose adapter is missing opens Terminal; an explicit request is
+/// refused instead. Shared with MCP so it decides prompt delivery from the runtime the create
+/// will actually use.
+pub(crate) async fn resolve_effective_view(
+    body: &CreateSessionBody,
+    profile: &str,
+) -> crate::session::View {
+    let view = resolve_omitted_view(body, profile).await;
+    let importing = body
+        .import_acp_session_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty());
+    if body.view.is_some()
+        || importing
+        || view != crate::session::View::Structured
+        || missing_structured_adapter(body, profile).await.is_none()
+    {
+        return view;
+    }
+    crate::session::View::Terminal
+}
+
 /// Why a Structured-view create cannot start: its adapter resolves nowhere. Judged in the
 /// create's own context, with the hooks and launch directory it will launch with.
 async fn missing_structured_adapter(body: &CreateSessionBody, profile: &str) -> Option<String> {

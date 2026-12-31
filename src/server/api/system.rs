@@ -303,14 +303,32 @@ fn build_custom_agent_infos(
     agent_detect_as: &HashMap<String, String>,
     policy: &crate::acp::agent_policy::AgentPolicy,
 ) -> Vec<AgentInfo> {
-    let mut entries: Vec<_> = custom_agents
+    // A custom agent with only a valid ACP command and no terminal command is a worker-only
+    // identity: creation accepts it, so the picker must offer it too.
+    let mut names: Vec<&String> = custom_agents
         .iter()
         .filter(|(name, command)| {
             !name.trim().is_empty()
                 && !command.trim().is_empty()
                 && crate::agents::get_agent(name).is_none()
         })
-        .map(|(name, _command)| {
+        .map(|(name, _)| name)
+        .chain(
+            agent_acp_cmd
+                .iter()
+                .filter(|(name, cmd)| {
+                    !name.trim().is_empty()
+                        && crate::agents::get_agent(name).is_none()
+                        && crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok()
+                })
+                .map(|(name, _)| name),
+        )
+        .collect();
+    names.sort();
+    names.dedup();
+    let entries: Vec<_> = names
+        .into_iter()
+        .map(|name| {
             let own_adapter = agent_acp_cmd
                 .get(name)
                 .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok());
@@ -355,7 +373,6 @@ fn build_custom_agent_infos(
             }
         })
         .collect();
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
     entries
 }
 
@@ -4728,6 +4745,37 @@ mod tests {
         // Unrestricted leaves both true, so the default path is unchanged.
         let entries = build_custom_agent_infos(&custom, &acp, &HashMap::new(), &unrestricted());
         assert!(entries.iter().all(|e| e.acp_capable && e.acp_allowed));
+    }
+
+    #[test]
+    fn acp_only_custom_agents_are_listed_once_without_command_values() {
+        let acp = custom_agents(&[
+            ("worker-only", "claude-agent-acp"),
+            ("broken", "my-agent 'unclosed"),
+        ]);
+        let entries =
+            build_custom_agent_infos(&HashMap::new(), &acp, &HashMap::new(), &unrestricted());
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "worker-only")
+            .expect("worker-only is listed");
+        assert_eq!(entry.kind, "custom");
+        assert!(entry.acp_capable);
+        assert!(entries.iter().all(|e| e.name != "broken"));
+        assert!(!serde_json::to_string(&entries)
+            .unwrap()
+            .contains("claude-agent-acp"));
+        let both = build_custom_agent_infos(
+            &custom_agents(&[("worker-only", "claude")]),
+            &acp,
+            &HashMap::new(),
+            &unrestricted(),
+        );
+        assert_eq!(
+            both.iter().filter(|e| e.name == "worker-only").count(),
+            1,
+            "an ACP-only command must not duplicate a listed custom agent"
+        );
     }
 
     #[test]

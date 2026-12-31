@@ -593,6 +593,13 @@ fn resolve_host_creation(
                 Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
                 Err(None) => return Err(retired_agent_refusal(command)),
             };
+        } else if config
+            .session
+            .agent_acp_cmd
+            .get(command.trim())
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(command.trim(), cmd).is_ok())
+        {
+            body.tool = command.trim().to_owned();
         } else {
             body.tool = match normalize_tool(command) {
                 Some(tool) => tool,
@@ -644,8 +651,6 @@ fn resolve_host_creation(
                 Err(Some(held)) => return Err(anyhow::Error::new(AgentUnavailable(held))),
                 Err(None) => return Err(retired_agent_refusal(name)),
             };
-        } else if let Some(tool) = normalize_tool(name) {
-            body.tool = tool;
         } else if config
             .session
             .agent_acp_cmd
@@ -653,6 +658,8 @@ fn resolve_host_creation(
             .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
         {
             body.tool = name.to_owned();
+        } else if let Some(tool) = normalize_tool(name) {
+            body.tool = tool;
         } else {
             body.tool = match plugin_tool(name) {
                 Ok(tool) => tool,
@@ -1051,6 +1058,29 @@ provider_versions = ["^18"]
                 .expect("retired command is refused");
             assert!(err.to_string().contains("retired"), "{command}: {err}");
         }
+    }
+
+    /// An exact ACP-only tool name must not be matched as a substring of a built-in agent name.
+    #[test]
+    #[serial_test::serial]
+    fn an_exact_acp_only_tool_wins_over_a_substring_match() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude-review".into(), "claude-agent-acp".into());
+        })
+        .unwrap();
+        let body: CreateSessionBody = serde_json::from_value(serde_json::json!({
+            "path": home.path(), "tool": "claude-review"
+        }))
+        .unwrap();
+        let resolved = resolve_host_creation(body, Default::default(), None, None, "default")
+            .expect("an ACP-only tool resolves")
+            .0;
+        assert_eq!(resolved.tool, "claude-review");
     }
 
     /// Sets the sandbox default and registers `repo` with a project setting.

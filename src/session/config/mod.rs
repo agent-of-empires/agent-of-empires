@@ -2615,7 +2615,7 @@ impl SessionConfig {
             }
             if !self.custom_agents.contains_key(name) {
                 tracing::warn!(target: "session.store",
-                    "agent_acp_cmd: '{}' has no matching custom_agents entry; it will not appear in the agent picker",
+                    "agent_acp_cmd: '{}' has no matching custom_agents entry; it runs as a worker only",
                     name
                 );
             }

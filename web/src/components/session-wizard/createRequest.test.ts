@@ -132,6 +132,8 @@ describe("buildCreateRequest body", () => {
     expect(plain.view).toBeUndefined();
     const importOver = { ...base, structuredViewDirty: true, importAcpSessionId: "native" };
     expect(buildCreateRequest(importOver, true).view).toBe("structured");
+    const activeImport = { ...base, structuredViewDirty: false, importAcpSessionId: "native" };
+    expect(buildCreateRequest(activeImport, true).view).toBe("structured");
     const prefillTerminal = { ...base, structuredViewDirty: true, useStructuredView: false };
     expect(buildCreateRequest(prefillTerminal, true).view).toBe("terminal");
   });

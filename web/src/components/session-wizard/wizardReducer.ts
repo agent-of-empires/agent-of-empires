@@ -91,6 +91,8 @@ export interface WizardData {
   agentEffort: string;
   /** Existing native ACP session id to import and resume. */
   importAcpSessionId: string;
+  /** The view the form held before an active import forced Structured, restored when it ends. */
+  importStructuredView?: boolean;
   [key: string]: unknown;
 }
 
@@ -276,6 +278,7 @@ function setField(data: WizardData, field: string, value: unknown, agents: Agent
     next.importAcpSessionId = "";
   }
   if (field === "importAcpSessionId" && value) {
+    if (!data.importAcpSessionId) next.importStructuredView = data.useStructuredView;
     Object.assign(next, {
       scratch: false,
       useWorktree: false,
@@ -290,6 +293,7 @@ function setField(data: WizardData, field: string, value: unknown, agents: Agent
       projectToolOverride: undefined,
       worktreeDirty: false,
       sandboxDirty: false,
+      useStructuredView: true,
     });
   }
   if (field === "path") next.pathIsGitRepo = true;
@@ -308,9 +312,14 @@ function setField(data: WizardData, field: string, value: unknown, agents: Agent
   if (field === "useWorkspace") next.workspaceDirty = true;
   if (field === "sandboxEnabled") next.sandboxDirty = true;
   if (field === "useStructuredView") next.structuredViewDirty = true;
-  // An import is the one thing that outranks `off`, so the choice it forced ends with it.
-  if (data.importAcpSessionId && !next.importAcpSessionId && !next.structuredViewOffered) {
-    next.useStructuredView = false;
+  // An import forces the worker runtime while active; leaving it restores the prefill or default.
+  if (data.importAcpSessionId && !next.importAcpSessionId) {
+    next.useStructuredView = !next.structuredViewOffered
+      ? false
+      : data.structuredViewDirty
+        ? (data.importStructuredView ?? data.useStructuredView)
+        : defaultStructuredView(next, next.tool, agents);
+    next.importStructuredView = undefined;
   }
   return next;
 }

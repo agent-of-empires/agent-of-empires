@@ -1321,6 +1321,19 @@ export function SessionWizard({
     const agent = agents.find((a) => a.name === chosen.tool);
     const edited = chosen;
     const structured = structuredAvailable(agent, edited);
+    const firstTurn = edited.initialPrompt.trim() !== "" || (edited.includeIssueText && !!issueText?.trim());
+    // A plain form shows First message only for a predicted Structured session; keep it worker-only
+    // and refuse to guess while the profile settings that decide the runtime are unconfirmed.
+    const plainWorkerPrompt = !showPrompt && structured && edited.useStructuredView && firstTurn;
+    const viewConfirmed = settingsRead || (agent?.worker_only === true && !edited.commandOverride.trim());
+    if (plainWorkerPrompt && !viewConfirmed) {
+      dispatch({
+        type: "SUBMIT_ERROR",
+        error:
+          "Couldn't confirm this Agent's runtime, so First message was not sent. Retry the profile settings, then launch again.",
+      });
+      return;
+    }
     // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
     const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
     // A seeded default can leave the sandbox on while it is unavailable; the server would reject it.
@@ -1347,6 +1360,8 @@ export function SessionWizard({
         pullLatest: pullLatestChecked(pullOfferRef.current, d.pullLatestImage),
         issueText,
       }),
+      // A plain First message goes only to a worker; name the runtime so the Daemon cannot fall back to a pane.
+      ...(plainWorkerPrompt ? { view: "structured" as const } : {}),
       // Always named: the Daemon that takes the request may serve another Profile than the form shows.
       profile: d.profile || servedProfile,
       suggestion: prefill?.suggestion ?? restore?.suggestion,
@@ -1557,13 +1572,15 @@ export function SessionWizard({
         return;
       }
       case "launch_without_sandbox": {
-        const agent = agents.find((a) => a.name === state.data.tool);
-        const withoutSandbox = { ...state.data, sandboxEnabled: false };
+        const data = state.data;
+        const agent = agents.find((a) => a.name === data.tool);
+        const withoutSandbox = { ...data, sandboxEnabled: false };
+        const firstTurn = data.initialPrompt.trim() !== "" || (data.includeIssueText && !!issueText?.trim());
         if (
-          state.data.useStructuredView &&
-          state.data.initialPrompt.trim() !== "" &&
-          (!showPrompt || agent?.kind === "custom") &&
-          structuredAvailable(agent, state.data) &&
+          data.useStructuredView &&
+          firstTurn &&
+          (!showPrompt || agent?.kind === "custom" || !!data.commandOverride.trim()) &&
+          structuredAvailable(agent, data) &&
           !structuredAvailable(agent, withoutSandbox)
         ) {
           dispatch({
@@ -1572,6 +1589,23 @@ export function SessionWizard({
               "Turning Sandbox off would start this Session in Terminal instead of Structured view and leave out First message. Keep Sandbox on and clear First message, or install Structured view's adapter, then try again.",
           });
           return;
+        }
+        const forcedYolo = (launch: WizardData) =>
+          (launch.useStructuredView && structuredAvailable(agent, launch)
+            ? agent?.acp_always_yolo
+            : agent?.always_yolo) === true;
+        const beforeYolo = data.yoloMode || forcedYolo(data);
+        const afterYolo = data.yoloMode || forcedYolo(withoutSandbox);
+        if (beforeYolo !== afterYolo) {
+          const hostPermissions = afterYolo
+            ? "always runs with Yolo mode, which skips permission prompts"
+            : "asks before running commands";
+          if (
+            !window.confirm(
+              `Turning Sandbox off runs ${data.tool} on the host, where it ${hostPermissions}. Launch without Sandbox?`,
+            )
+          )
+            return;
         }
         handleChange("sandboxEnabled", false);
         // A relaunch, not a retry: handleSubmit sends it under a new key.

@@ -276,15 +276,16 @@ impl McpServer {
                 .await;
         }
         let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
-        // The create resolves an omitted view the same way, so the prompt is normalized and
-        // stored along the path it will actually take.
+        // The create resolves an omitted view the same way, including the missing-adapter
+        // fallback, so the prompt is normalized, stored and awaited along the path the
+        // created session will actually take.
         let profile = body
             .profile
             .clone()
             .unwrap_or_else(|| self.state.served_profile().to_string());
         let resolved_view = match body.view {
             Some(view) => view,
-            None => crate::server::api::sessions::resolve_omitted_view(&body, &profile).await,
+            None => crate::server::api::sessions::resolve_effective_view(&body, &profile).await,
         };
         let stored_with_create = resolved_view == View::Structured;
         // A structured prompt keeps its bytes; a terminal one gets what `send` does to keys,

@@ -198,6 +198,36 @@ describe("leaving an import under structured_view off", () => {
   });
 });
 
+describe("leaving an import restores the prefill or default", () => {
+  it("restores a terminal prefill after Scratch", () => {
+    const importing = run(
+      makeState({
+        tool: "claude",
+        structuredViewDirty: true,
+        useStructuredView: false,
+        profileStructuredDefault: true,
+        structuredViewOffered: true,
+      }),
+      set("importAcpSessionId", "abc"),
+    );
+    expect(importing.data.useStructuredView).toBe(true);
+    expect(reducer(importing, set("scratch", true)).data.useStructuredView).toBe(false);
+  });
+
+  it("restores the Agent default after Scratch without a prefill", () => {
+    const importing = run(
+      makeState({
+        tool: "claude",
+        profileStructuredDefault: false,
+        structuredViewOffered: true,
+      }),
+      set("importAcpSessionId", "abc"),
+    );
+    expect(importing.data.useStructuredView).toBe(true);
+    expect(reducer(importing, set("scratch", true)).data.useStructuredView).toBe(false);
+  });
+});
+
 describe("SET_FIELD mutual exclusion", () => {
   it("switching agent drops the previous agent's seeded model and effort", () => {
     const seeded = makeState({ tool: "pi", agentModel: "p/m", agentEffort: "high" });

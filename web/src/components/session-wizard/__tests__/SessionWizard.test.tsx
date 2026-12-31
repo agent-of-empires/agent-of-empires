@@ -2300,6 +2300,60 @@ describe("SessionWizard create failures", () => {
     expect(createSession).toHaveBeenCalledTimes(1);
   });
 
+  it("Launch without Sandbox confirms when host permissions change to Yolo", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false, acp_create_ready: false }),
+    ]);
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
+    vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+    createSession.mockResolvedValueOnce(
+      failure("sandbox_image_pull_failed", "starting_container", "Couldn't pull the Sandbox image ghcr.io/x/y:1."),
+    );
+    renderWizard({ path: "/tmp/proj", tool: "own-pi", sandboxEnabled: true });
+    await launch();
+    await screen.findByTestId("create-failure");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    onTestFinished(() => confirm.mockRestore());
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await act(async () => {});
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Yolo mode"));
+    expect(createSession).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(2));
+    expect(payload(1).sandbox).toBeFalsy();
+  });
+
+  it("Launch without Sandbox refuses rather than drop Issue text from a custom-agent suggestion", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false, acp_create_ready: false }),
+    ]);
+    vi.mocked(fetchDockerStatus).mockResolvedValueOnce({
+      available: true,
+      runtime: "docker",
+      runtime_name: "Docker",
+    });
+    vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
+    createSession.mockResolvedValueOnce(
+      failure("sandbox_image_pull_failed", "starting_container", "Couldn't pull the Sandbox image ghcr.io/x/y:1."),
+    );
+    renderWizard({
+      path: "/tmp/proj",
+      tool: "own-pi",
+      sandboxEnabled: true,
+      source: { label: "GitHub", title: "Fix", url: "https://example.test/issues/1", text: "issue body" },
+    });
+    fireEvent.click(await screen.findByRole("switch", { name: "Add the issue text to the prompt" }));
+    await launch();
+    await screen.findByTestId("create-failure");
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await waitFor(() => expect(screen.getByTestId("session-wizard").textContent).toContain("leave out First message"));
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
   it("Create without setup resends with skip_on_create under a new key, and only that once", async () => {
     createSession
       .mockResolvedValueOnce(failure("hook_failed", "running_hooks", "An on_create hook exited with code 1."))
@@ -2486,6 +2540,28 @@ describe("SessionWizard First message", () => {
     await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
     fireEvent.click(screen.getByTestId("wizard-more-options"));
     expect(field()).toBeNull();
+  });
+
+  it("sends an explicit worker view for a plain First message", async () => {
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    expect(payload()).toMatchObject({ view: "structured", initial_prompt: "fix the test" });
+  });
+
+  it("holds a plain First message until the profile settings confirm the runtime", async () => {
+    vi.mocked(fetchSettings).mockRejectedValue(new Error("offline"));
+    renderWizard();
+    await waitFor(() => expect(field()?.disabled).toBe(false));
+    type("fix the test");
+    await launch();
+    await waitFor(() =>
+      expect(screen.getByTestId("session-wizard").textContent).toContain("Couldn't confirm this Agent's runtime"),
+    );
+    expect(createSession).not.toHaveBeenCalled();
+    expect(field()?.value).toBe("fix the test");
   });
 });
 
