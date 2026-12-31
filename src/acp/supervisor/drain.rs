@@ -1513,6 +1513,15 @@ impl<S: BroadcastSink> Drain<S> {
                         item
                     }
                 };
+                #[cfg(any(test, debug_assertions))]
+                if matches!(&incoming, SdkEvent::Data(data) if matches!(data.event.as_ref(), Event::UsageUpdated { .. }))
+                {
+                    crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+                        "{}#sdk-usage",
+                        drain.session_id
+                    ))
+                    .await;
+                }
                 // Complete exactly one item at a time: later reads cannot run its
                 // authority checks, advance replay, or resolve acknowledgments.
                 let complete = drain.complete_incoming(
