@@ -2,41 +2,44 @@ import Foundation
 
 /// Finds the Tailscale command the Daemon uses for `--tailnet`.
 public enum Tailscale {
-    /// Tailscale's command line tool, from the app bundle or a package manager.
+    /// Tailscale's `tailscale` command on the PATH the child `aoe` process gets.
     public static func cliPath(
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
     ) -> URL? {
-        var candidates = [
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            "/usr/local/bin/tailscale",
-            "/opt/homebrew/bin/tailscale",
-            homeDirectory.appendingPathComponent(".local/bin/tailscale").path,
-        ]
-        for entry in (pathEnvironment ?? "").split(separator: ":") {
+        let childPath = ChildEnvironment.localValue(
+            current: ["PATH": pathEnvironment ?? ""]
+        )["PATH"] ?? ""
+        for entry in childPath.split(separator: ":") {
             let directory = String(entry)
-            if !directory.isEmpty {
-                candidates.append(
-                    URL(fileURLWithPath: directory).appendingPathComponent("tailscale").path
-                )
+            guard !directory.isEmpty else { continue }
+            let candidate = URL(fileURLWithPath: directory)
+                .appendingPathComponent("tailscale").path
+            if fileExists(candidate) {
+                return URL(fileURLWithPath: candidate)
             }
-        }
-        for candidate in candidates where fileExists(candidate) {
-            return URL(fileURLWithPath: candidate)
         }
         return nil
     }
 
     public static func isInstalled(
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
         fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
     ) -> Bool {
-        cliPath(
-            homeDirectory: homeDirectory,
-            pathEnvironment: pathEnvironment,
-            fileExists: fileExists
-        ) != nil
+        cliPath(pathEnvironment: pathEnvironment, fileExists: fileExists) != nil
+    }
+
+    /// Whether the Tailscale app bundle is installed. The app bundle's
+    /// `Tailscale` helper is not named `tailscale`, so it cannot serve the
+    /// child's `--tailnet` lookup.
+    public static func appInstalled(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        fileExists: (String) -> Bool = FileManager.default.fileExists(atPath:)
+    ) -> Bool {
+        let candidates = [
+            "/Applications/Tailscale.app",
+            homeDirectory.appendingPathComponent("Applications/Tailscale.app").path,
+        ]
+        return candidates.contains(where: fileExists)
     }
 }

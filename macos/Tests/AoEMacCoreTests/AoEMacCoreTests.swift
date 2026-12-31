@@ -168,6 +168,37 @@ final class DaemonControllerTests: XCTestCase {
         )
         try controller.stop()
         XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--stop"] })
+        let restarted = try controller.restart(tailnet: true)
+        XCTAssertTrue(restarted.running)
+        XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--restart"] })
+        XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("serve")
+            && $0.arguments.contains("--no-open") })
+    }
+
+    func testRestartStartsDaemonWhenNoneIsRunning() throws {
+        let runner = FakeRunner()
+        var hasStarted = false
+        runner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                return hasStarted
+                    ? self.runningStatus
+                    : CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
+            }
+            if invocation.arguments.contains("--no-open") {
+                hasStarted = true
+            }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        let restarted = try controller.restart(tailnet: false)
+        XCTAssertTrue(restarted.running)
+        XCTAssertTrue(runner.invocations.contains { $0.arguments == [
+            "serve", "--no-open", "--auth", "passphrase", "--passphrase-stdin",
+        ] })
     }
 
     func testVersionAndChildEnvironment() throws {
@@ -182,12 +213,19 @@ final class DaemonControllerTests: XCTestCase {
             binary: binary,
             vault: PassphraseVault(store: InMemorySecretStore()),
             runner: runner,
-            environment: ChildEnvironment.value(current: ["PATH": "/usr/bin:/bin"])
+            environment: [
+                "PATH": "/usr/bin:/bin",
+                "AOE_DAEMON_URL": "https://remote.example",
+                "AOE_DAEMON_TOKEN": "secret",
+            ]
         )
         XCTAssertEqual(try controller.version(), "1.32.0")
-        let environment = try XCTUnwrap(runner.invocations.first?.environment?["PATH"])
-        XCTAssertTrue(environment.hasPrefix("/opt/homebrew/bin:/usr/local/bin:"))
-        XCTAssertTrue(environment.hasSuffix("/usr/bin:/bin"))
+        let environment = try XCTUnwrap(runner.invocations.first?.environment)
+        let path = try XCTUnwrap(environment["PATH"])
+        XCTAssertTrue(path.hasPrefix("/opt/homebrew/bin:/usr/local/bin:"))
+        XCTAssertTrue(path.hasSuffix("/usr/bin:/bin"))
+        XCTAssertNil(environment["AOE_DAEMON_URL"])
+        XCTAssertNil(environment["AOE_DAEMON_TOKEN"])
     }
 }
 
@@ -234,15 +272,18 @@ final class StorageTests: XCTestCase {
 
     func testTailscaleAndLoginItemDetection() {
         XCTAssertTrue(Tailscale.isInstalled(
-            homeDirectory: URL(fileURLWithPath: "/Users/ada"),
+            pathEnvironment: "",
+            fileExists: { $0 == "/opt/homebrew/bin/tailscale" }
+        ))
+        XCTAssertFalse(Tailscale.isInstalled(
             pathEnvironment: "",
             fileExists: { $0 == "/Applications/Tailscale.app/Contents/MacOS/Tailscale" }
         ))
         XCTAssertFalse(Tailscale.isInstalled(
-            homeDirectory: URL(fileURLWithPath: "/Users/ada"),
             pathEnvironment: "",
             fileExists: { _ in false }
         ))
+        XCTAssertTrue(Tailscale.appInstalled(fileExists: { $0 == "/Applications/Tailscale.app" }))
         XCTAssertEqual(LoginItemMapping.map(.enabled), .enabled)
         XCTAssertEqual(LoginItemMapping.map(.notRegistered), .notRegistered)
         XCTAssertEqual(LoginItemMapping.map(.requiresApproval), .requiresApproval)

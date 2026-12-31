@@ -63,6 +63,7 @@ public enum BinaryLocator {
 /// `PATH`, so Homebrew and user bin directories are added in front of it.
 public enum ChildEnvironment {
     public static let extraPathEntries = ["/opt/homebrew/bin", "/usr/local/bin"]
+    public static let daemonOverrideKeys = ["AOE_DAEMON_URL", "AOE_DAEMON_TOKEN"]
 
     public static func value(current: [String: String]) -> [String: String] {
         var environment = current
@@ -75,6 +76,17 @@ public enum ChildEnvironment {
             merged.append(entry)
         }
         environment["PATH"] = merged.joined(separator: ":")
+        return environment
+    }
+
+    /// The child environment for local Daemon commands. A remote override in
+    /// the app's environment must not make status talk to another machine
+    /// while stop and restart act on the local Daemon.
+    public static func localValue(current: [String: String]) -> [String: String] {
+        var environment = value(current: current)
+        for key in daemonOverrideKeys {
+            environment.removeValue(forKey: key)
+        }
         return environment
     }
 }

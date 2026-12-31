@@ -14,6 +14,7 @@ final class AppModel: ObservableObject {
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
     private var timer: Timer?
+    private var didAutoStart = false
     private var refreshing = false
 
     init(
@@ -55,6 +56,12 @@ final class AppModel: ObservableObject {
     func startMonitoring() {
         guard timer == nil else { return }
         refresh()
+        // Start or attach once on launch. Later timer ticks only read status,
+        // so an explicit Stop stays stopped.
+        if !didAutoStart {
+            didAutoStart = true
+            startDaemon()
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()

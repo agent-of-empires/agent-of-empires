@@ -67,6 +67,7 @@ public struct SystemCommandRunner: CommandRunning {
 public enum DaemonControllerError: Error, LocalizedError {
     case startFailed(detail: String)
     case stopFailed(detail: String)
+    case restartFailed(detail: String)
     case commandFailed(program: String, detail: String)
 
     public var errorDescription: String? {
@@ -79,6 +80,10 @@ public enum DaemonControllerError: Error, LocalizedError {
             return detail.isEmpty
                 ? "The Daemon did not stop. Try again."
                 : "The Daemon did not stop. \(detail)"
+        case .restartFailed(let detail):
+            return detail.isEmpty
+                ? "The Daemon did not restart. Try again."
+                : "The Daemon did not restart. \(detail)"
         case .commandFailed(let program, let detail):
             return detail.isEmpty
                 ? "Could not run \(program)."
@@ -110,14 +115,14 @@ public final class DaemonController: @unchecked Sendable {
         binary: URL,
         vault: PassphraseVault,
         runner: CommandRunning = SystemCommandRunner(),
-        environment: [String: String] = ChildEnvironment.value(
+        environment: [String: String] = ChildEnvironment.localValue(
             current: ProcessInfo.processInfo.environment
         )
     ) {
         self.binary = binary
         self.vault = vault
         self.runner = runner
-        self.environment = environment
+        self.environment = ChildEnvironment.localValue(current: environment)
     }
 
     /// Reads the Daemon's state without starting it. An existing Daemon that
@@ -164,9 +169,22 @@ public final class DaemonController: @unchecked Sendable {
         }
     }
 
+    /// Restarts a running Daemon with its recorded launch options, or starts
+    /// one when none is running.
     public func restart(tailnet: Bool) throws -> DaemonStatus {
-        try stop()
-        return try start(tailnet: tailnet)
+        let current = try status()
+        guard current.running else {
+            return try start(tailnet: tailnet)
+        }
+        let result = try run(["serve", "--restart"], stdin: nil)
+        guard result.exitCode == 0 else {
+            throw DaemonControllerError.restartFailed(detail: Self.detail(result))
+        }
+        let restarted = try status()
+        guard restarted.running else {
+            throw DaemonControllerError.restartFailed(detail: Self.detail(result))
+        }
+        return restarted
     }
 
     private func run(_ arguments: [String], stdin: String?) throws -> CommandResult {

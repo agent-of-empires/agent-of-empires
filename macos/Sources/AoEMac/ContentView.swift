@@ -50,7 +50,8 @@ struct ContentView: View {
                     .foregroundStyle(.red)
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-                    row("Version", model.version ?? "Not reported")
+                    row("CLI version", model.version ?? "Not reported")
+                    row("Daemon version", "Unknown")
                     if let pid = model.status.pid {
                         row("Process", String(pid))
                     }

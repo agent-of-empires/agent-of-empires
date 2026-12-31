@@ -20,10 +20,17 @@ if [[ -n "${AOE_BINARY:-}" ]]; then
 fi
 
 identity="${CODESIGN_IDENTITY:--}"
-if [[ "$identity" == "-" ]]; then
-  codesign --force --deep --sign - "$app"
-else
-  codesign --force --deep --options runtime --sign "$identity" "$app"
+sign_nested() {
+  if [[ "$identity" == "-" ]]; then
+    codesign --force --sign - "$1"
+  else
+    codesign --force --options runtime --sign "$identity" "$1"
+  fi
+}
+
+if [[ -f "$app/Contents/Resources/bin/aoe" ]]; then
+  sign_nested "$app/Contents/Resources/bin/aoe"
 fi
+sign_nested "$app"
 
 echo "$app"
