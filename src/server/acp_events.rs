@@ -3500,7 +3500,7 @@ mod tests {
 
         let profile = "acp-idle-stamp";
         let mut inst = Instance::new("acp-session", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = profile.to_string();
         let id = inst.id.clone();
         seed_profile_store(profile, vec![inst]);
@@ -3550,7 +3550,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("sessions.json")).expect("sessions.json dir");
 
         let mut inst = Instance::new("acp-session", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = profile.to_string();
         let id = inst.id.clone();
         let instances = RwLock::new(vec![inst]);
@@ -3786,7 +3786,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::set_unread_enabled(true);
         let mut row = Instance::new("history-only status", "/tmp/history-only");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = "history-only-status".into();
         row.status = Status::Running;
         let id = row.id.clone();
@@ -4359,7 +4359,7 @@ mod tests {
     async fn a_daemon_startup_error_updates_the_sidebar_and_notifies() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("acp-startup-error", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
         let id = inst.id.clone();
         let state = test_support::build_test_app_state(vec![inst]);
@@ -4388,7 +4388,7 @@ mod tests {
     async fn acp_event_listener_ignores_a_historical_startup_error_outside_the_log() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("acp-unpersisted", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Idle;
         let id = inst.id.clone();
         let state = test_support::build_test_app_state(vec![inst]);
@@ -4500,7 +4500,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
         let mut inst = Instance::new("acp-run-end", "/tmp/acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Running;
         let id = inst.id.clone();
         let state = test_support::build_test_app_state(vec![inst]);
@@ -4549,7 +4549,7 @@ mod tests {
         ];
         for (fresh, want) in cases {
             let mut inst = Instance::new("acp-5671", "/tmp/acp");
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = Status::Error;
             let id = inst.id.clone();
             let state = test_support::build_test_app_state(vec![inst]);
@@ -4947,7 +4947,7 @@ mod tests {
     #[test]
     fn non_fork_assignment_preserves_import_pending() {
         let mut inst = Instance::new("seed", "/tmp/seed");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = None;
         inst.fork_pending = None;
         inst.import_pending = Some(true);
@@ -4995,7 +4995,7 @@ mod tests {
             (crate::session::ConversationProvenance::Asserted, true, true),
         ] {
             let mut inst = Instance::new("seed", "/tmp/seed");
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.acp_session_id = Some("old-id".into());
             inst.resume_binding = Some(binding(provenance));
             if pinned {
@@ -5016,7 +5016,7 @@ mod tests {
     #[test]
     fn identity_observation_cannot_mutate_terminal_conversation() {
         let mut inst = Instance::new("terminal", "/tmp/terminal");
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.resume_intent = crate::session::ResumeIntent::Use("native-id".into());
         let expected = inst.conversation_state();
 
@@ -5038,7 +5038,7 @@ mod tests {
 
     fn stopped_structured_instance() -> Instance {
         let mut inst = Instance::new("s", "/tmp/s");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = Status::Stopped;
         inst
     }
@@ -6469,7 +6469,7 @@ mod tests {
     /// A session a delayed push can still reach: listed, not trashed, worker running.
     async fn live_window_session(state: &AppState, title: &str) -> String {
         let mut row = Instance::new(title, "/tmp/aoe-response-window");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         state.instances.write().await.push(row);
         let lease = state.acp_supervisor.test_hold_starting(&id);

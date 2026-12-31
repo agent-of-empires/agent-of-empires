@@ -3875,7 +3875,7 @@ mod tests {
         let dir = home.path().to_str().unwrap();
         let mut a = Instance::new("worker", dir);
         a.source_profile = "source".into();
-        a.view = View::Structured;
+        a.runtime = View::Structured;
         a.status = Status::Running;
         let mut b = Instance::new("receiver", dir);
         b.source_profile = "default".into();
@@ -4230,7 +4230,7 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("source")?;
         let mut row = crate::session::Instance::new("rename producer", "/tmp");
         row.source_profile = "source".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         storage.update(|rows, _| {
             rows.push(row.clone());
