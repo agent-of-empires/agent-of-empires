@@ -105,7 +105,7 @@ mod tests {
     fn database() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("acp_events.db");
-        drop(EventStore::open(&path, 100).unwrap());
+        drop(EventStore::open(&path, 100, Default::default()).unwrap());
         (dir, path)
     }
 
