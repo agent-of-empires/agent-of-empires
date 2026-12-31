@@ -6,6 +6,13 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { SessionResponse } from "../../lib/types";
 import { makeSession as baseSession } from "./fixtures";
 import type { useDiffComments } from "../../hooks/useDiffComments";
+import type { PluginUiEntry } from "../../lib/api";
+
+const { pluginEntriesRef } = vi.hoisted(() => ({ pluginEntriesRef: { current: [] as PluginUiEntry[] } }));
+vi.mock("../../lib/pluginUiContext", async (original) => ({
+  ...(await original<typeof import("../../lib/pluginUiContext")>()),
+  usePluginUiEntries: () => pluginEntriesRef.current,
+}));
 
 vi.mock("../TerminalSessionStack", () => ({
   TerminalSessionStack: () => <div data-testid="agent-terminal" />,
@@ -184,17 +191,20 @@ describe("MobileMainPane", () => {
   it("renders the plugin pane body and its title for a plugin view", () => {
     const pane = {
       id: "plugin:acme.kit:gh" as const,
+      pluginId: "acme.kit",
       title: "GitHub",
       defaultDock: "right" as const,
       icon: undefined,
-      entry: {
+    };
+    pluginEntriesRef.current = [
+      {
         plugin_id: "acme.kit",
-        slot: "pane" as const,
+        slot: "pane",
         id: "gh",
         session_id: "s1",
         payload: { title: "GitHub", body: "PR #1 open" },
       },
-    };
+    ];
     setup({ view: pane.id, pluginPanes: [pane] });
     expect(screen.getByTestId("plugin-pane-body")).toBeDefined();
     expect(screen.getByText("PR #1 open")).toBeDefined();

@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiEntry } from "../../../lib/api";
-import { PluginPaneBody } from "../PluginPane";
+import { PluginPaneBody, SessionPluginPaneBody } from "../PluginPane";
 import {
   PluginComposerActionRows,
   PluginComposerActions,
@@ -72,6 +72,22 @@ beforeEach(() => {
 });
 
 describe("plugin slots", () => {
+  it("resolves a docked pane's current full payload without crossing Session scope", () => {
+    entriesRef.current = [pane({ body: "First body" }), { ...pane({ body: "Other Session" }), session_id: "s2" }];
+    const body = (sessionId: string) => <SessionPluginPaneBody paneId="plugin:acme.kit:p" sessionId={sessionId} />;
+    const view = render(body("s1"));
+    expect(view.getByText("First body")).toBeTruthy();
+    entriesRef.current = [pane({ body: "Fresh body" }), { ...pane({ body: "Other Session" }), session_id: "s2" }];
+    view.rerender(body("s1"));
+    expect(view.getByText("Fresh body")).toBeTruthy();
+    expect(view.queryByText("First body")).toBeNull();
+    expect(view.queryByText("Other Session")).toBeNull();
+    view.rerender(body("s2"));
+    expect(view.getByText("Other Session")).toBeTruthy();
+    view.rerender(body("gone"));
+    expect(view.queryByTestId("plugin-pane-body")).toBeNull();
+  });
+
   it("row-badge renders only the addressed session's entries as safe links with icons", async () => {
     entriesRef.current = [
       rowBadge({ text: "PR #12", icon: "git-pull-request-arrow", href: "https://github.com/o/r/pull/12" }),

@@ -22,7 +22,7 @@ import {
   type GroupOrder,
 } from "../../lib/groupOrder";
 import { buildSortValueMap, pluginSortSpecs } from "../../lib/pluginUi";
-import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
+import { usePluginPages, usePluginSidebarSortEntries } from "../../lib/pluginUiContext";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
 import { loadedFocusSessionId } from "../../lib/sessionRoute";
 import { reportInfo, toastBus } from "../../lib/toastBus";
@@ -204,7 +204,7 @@ export function useSidebarModel({
   onSharedRead,
   refresh,
 }: Options) {
-  const pluginUiEntries = usePluginUiEntries();
+  const pluginUiEntries = usePluginSidebarSortEntries();
   const pluginPages = usePluginPages();
   // Plugin entries die with the Daemon, so a restored ref may have no entry: it is inert and the shared sort
   // applies until the entry appears. A focus window shows no list, so it restores nothing.

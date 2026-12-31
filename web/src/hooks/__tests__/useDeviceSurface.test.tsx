@@ -7,14 +7,14 @@ vi.mock("../../lib/api", () => ({
   fetchSessionSurfaces: (id: string, signal?: AbortSignal) => surfaces(id, signal),
 }));
 
-const { entries, registryRevision, configRevision } = vi.hoisted(() => ({
-  entries: { current: [] as { plugin_id: string }[] },
+const { pluginIdsKey, registryRevision, configRevision } = vi.hoisted(() => ({
+  pluginIdsKey: { current: "" },
   registryRevision: { current: 0 },
   configRevision: { current: 0 },
 }));
 vi.mock("../../lib/pluginUiContext", () => ({
-  usePluginUiEntries: () => entries.current,
   usePluginUiGeneration: () => 0,
+  usePluginUiPluginIdsKey: () => pluginIdsKey.current,
   usePluginUiRegistryRevision: () => registryRevision.current,
   usePluginUiConfigRevision: () => configRevision.current,
 }));
@@ -43,7 +43,7 @@ const paneWithFeed = {
 describe("useDeviceSurface", () => {
   beforeEach(() => {
     surfaces.mockReset();
-    entries.current = [];
+    pluginIdsKey.current = "";
     registryRevision.current = 0;
     configRevision.current = 0;
     localStorage.clear();
@@ -120,7 +120,7 @@ describe("useDeviceSurface", () => {
     const { result, rerender } = renderHook(() => useDeviceSurface(pane));
     await waitFor(() => expect(result.current.surface).toBe("structured"));
 
-    entries.current = [{ plugin_id: "acme.feed" }];
+    pluginIdsKey.current = "acme.feed";
     rerender();
     await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(1));
     await waitFor(() => expect(result.current.surface).toBe("structured"));
@@ -165,7 +165,7 @@ describe("useDeviceSurface", () => {
 
     // A re-read in flight keeps the terminal, not the cards the id used to stand for.
     surfaces.mockImplementation(() => new Promise(() => {}));
-    entries.current = [{ plugin_id: "acme.feed" }];
+    pluginIdsKey.current = "acme.feed";
     rerender();
     await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(1));
     expect(result.current.surface).toBe("terminal");

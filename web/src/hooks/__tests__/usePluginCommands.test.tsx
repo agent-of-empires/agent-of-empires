@@ -53,13 +53,23 @@ describe("usePluginCommands keybinds", () => {
   it("opens the single resolved link on the open-ui-link chord", async () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     fetchMock.mockResolvedValue({ commands: [openPr] });
-    const entries = [badge({ href: "https://example.com/pr/1" })];
-    const { result } = renderHook(() => usePluginCommands(entries, "s1"));
+    const { result, rerender } = renderHook(({ entries, sessionId }) => usePluginCommands(entries, sessionId), {
+      initialProps: { entries: [badge({ href: "https://example.com/pr/1" })], sessionId: "s1" },
+    });
     await waitFor(() => expect(result.current.actions.length).toBe(1));
 
     fireEvent.keyDown(document, ctrl("g"));
     expect(open).toHaveBeenCalledWith("https://example.com/pr/1", "_blank", "noopener,noreferrer");
     expect(result.current.overlay).toBeNull();
+
+    // No palette is open: its always-mounted keybind consumer must still follow new links and Sessions.
+    rerender({ entries: [badge({ href: "https://example.com/pr/2" })], sessionId: "s1" });
+    fireEvent.keyDown(document, ctrl("g"));
+    expect(open).toHaveBeenLastCalledWith("https://example.com/pr/2", "_blank", "noopener,noreferrer");
+    rerender({ entries: [badge({ href: "https://example.com/pr/2" })], sessionId: "s2" });
+    open.mockClear();
+    fireEvent.keyDown(document, ctrl("g"));
+    expect(open).not.toHaveBeenCalled();
   });
 
   it("invokes the worker on an action-less chord", async () => {

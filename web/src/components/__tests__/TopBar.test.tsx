@@ -11,9 +11,17 @@ import type { PhoneNeedsYou } from "../../hooks/useNeedsYouCount";
 import { SidebarCountsShownContext } from "../../lib/sidebarCounts";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
+import type { PluginUiEntry } from "../../lib/api";
+
+const { pluginEntriesRef } = vi.hoisted(() => ({ pluginEntriesRef: { current: [] as PluginUiEntry[] } }));
+vi.mock("../../lib/pluginUiContext", async (original) => ({
+  ...(await original<typeof import("../../lib/pluginUiContext")>()),
+  usePluginUiEntries: () => pluginEntriesRef.current,
+}));
 
 afterEach(() => {
   cleanup();
+  pluginEntriesRef.current = [];
   vi.clearAllTimers();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -71,6 +79,46 @@ describe("TopBar", () => {
     expect(search()).not.toEqual([]);
     rerender(<TopBar {...topBarProps()} sidebarColumnVisible />);
     expect(search()).toEqual([]);
+  });
+
+  it("refreshes phone record links while the menu is closed, in place between the Session's actions", () => {
+    const badge = (href: string, text: string, session_id = "s1"): PluginUiEntry => ({
+      plugin_id: "gh",
+      plugin_name: "GitHub",
+      slot: "row-badge",
+      id: text,
+      session_id,
+      payload: { href, text },
+    });
+    const groups = {
+      beforeLinks: [{ label: "Copy branch", onClick: vi.fn() }],
+      afterLinks: [{ label: "Pin", onClick: vi.fn() }],
+      recordSessionId: "s1",
+    };
+    const bar = (recordSessionId?: string) => (
+      <TopBar
+        {...topBarProps()}
+        sessionItems={{ ...groups, recordSessionId }}
+        appMenu={[{ label: "Help", onClick: vi.fn() }]}
+      />
+    );
+    pluginEntriesRef.current = [badge("https://example.com/old", "Old PR")];
+    const view = render(bar("s1"), { wrapper: MemoryRouter });
+    pluginEntriesRef.current = [
+      badge("https://example.com/new", "New PR"),
+      badge("javascript:alert(1)", "Unsafe"),
+      badge("https://example.com/other", "Other", "s2"),
+    ];
+    view.rerender(bar("s1"));
+    fireEvent.click(view.getByRole("button", { name: "More options" }));
+    const items = view.getAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual(["Copy branch", "Open New PR in GitHub ↗", "Pin", "Help"]);
+    expect(items[1]!.getAttribute("href")).toBe("https://example.com/new");
+    expect(items[1]!.getAttribute("target")).toBe("_blank");
+    expect(items[1]!.getAttribute("rel")).toContain("noopener");
+    // Outside a writable single-pane Session the caller supplies no link scope.
+    view.rerender(bar());
+    expect(view.queryByRole("menuitem", { name: "Open New PR in GitHub ↗" })).toBeNull();
   });
 
   it("drops the number, its label and its announcement while sidebar counts are off", () => {

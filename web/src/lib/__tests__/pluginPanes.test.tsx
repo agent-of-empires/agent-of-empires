@@ -6,7 +6,7 @@ import type { PluginUiEntry } from "../api";
 import { isPluginPaneId, usePluginPanes } from "../pluginPanes";
 
 const { entriesRef } = vi.hoisted(() => ({ entriesRef: { current: [] as PluginUiEntry[] } }));
-vi.mock("../pluginUiContext", () => ({ usePluginUiEntries: () => entriesRef.current }));
+vi.mock("../pluginUiContext", () => ({ usePluginPaneEntries: () => entriesRef.current }));
 
 function set(entries: PluginUiEntry[]) {
   entriesRef.current = entries;
@@ -27,7 +27,12 @@ describe("usePluginPanes", () => {
     ]);
     const { result } = renderHook(() => usePluginPanes("s1"));
     expect(result.current).toHaveLength(1);
-    expect(result.current[0]).toMatchObject({ id: "plugin:gh:main", title: "GitHub", defaultDock: "bottom" });
+    expect(result.current[0]).toMatchObject({
+      id: "plugin:gh:main",
+      pluginId: "gh",
+      title: "GitHub",
+      defaultDock: "bottom",
+    });
     expect(isPluginPaneId(result.current[0]!.id)).toBe(true);
   });
 });

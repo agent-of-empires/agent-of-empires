@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import type { SessionResponse } from "../lib/types";
 import { listedPluginPages, pageCount, pageCountedSessions, pageName } from "../lib/pluginPages";
-import { usePluginAttention, usePluginPages, usePluginUiEntries } from "../lib/pluginUiContext";
+import { usePluginAttention, usePluginPageCountEntries, usePluginPages } from "../lib/pluginUiContext";
 import { sessionNeedsAttention, sessionNeedsYou } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
 
@@ -34,7 +34,7 @@ export interface PhoneNeedsYou {
 export function usePhoneNeedsYou(sessions: readonly SessionResponse[]): PhoneNeedsYou {
   const needing = useNeedsYouSessions(sessions);
   const pages = usePluginPages();
-  const entries = usePluginUiEntries();
+  const entries = usePluginPageCountEntries();
   return useMemo(() => {
     const listed = listedPluginPages(pages);
     const waiting = listed.filter((page) => pageCount(entries, page));

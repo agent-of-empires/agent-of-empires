@@ -626,6 +626,27 @@ describe("useSessions polling", () => {
 });
 
 describe("canonical session receipts", () => {
+  it("still installs a full list whose cursor equals a partial mutation receipt", async () => {
+    const listed = envelope(["A", "B"], 10n);
+    vi.mocked(fetchSessions).mockResolvedValueOnce(listed);
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    act(() =>
+      result.current.applySessionMutation({
+        session: { ...listed.sessions[0]!, branch: "red" },
+        cursor: cursor(11n),
+      }),
+    );
+    const complete = envelope(["B", "A", "C"], 11n);
+    complete.sessions[0]!.branch = "green";
+    complete.sessions[1]!.branch = "red";
+    vi.mocked(fetchSessions).mockResolvedValueOnce(complete);
+    await settle(GAP);
+    expect(ids(result)).toEqual(["B", "A", "C"]);
+    expect(result.current.sessions.map((row) => row.branch)).toEqual(["green", "red", null]);
+    expect(result.current.observedById).toEqual({ A: cursor(11n), B: cursor(11n), C: cursor(11n) });
+  });
+
   it("synchronously fences same-batch GETs but compares mutation ACKs only to their own row", async () => {
     const poll = Promise.withResolvers<SessionsEnvelope>();
     vi.mocked(fetchSessions)

@@ -12,7 +12,7 @@ import { FilesPane } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
 import { FileContentViewer } from "./diff/FileContentViewer";
 import { CommentsBanner } from "./diff/comments/CommentsBanner";
-import { PluginPaneBody } from "./plugin/PluginPane";
+import { SessionPluginPaneBody } from "./plugin/PluginPane";
 import type { RightPanelView } from "../lib/rightPanelView";
 import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
 import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
@@ -372,7 +372,7 @@ export function MobileMainPane({
             data-testid="mobile-plugin-layer"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            <PluginPaneBody entry={activePluginPane.entry} />
+            <SessionPluginPaneBody paneId={activePluginPane.id} sessionId={activeSessionId} />
           </div>
         )}
       </div>

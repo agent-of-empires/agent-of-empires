@@ -17,7 +17,7 @@ let pluginEntries: PluginUiEntry[] = [];
 const pluginPages: never[] = [];
 vi.mock("../../lib/pluginUiContext", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/pluginUiContext")>()),
-  usePluginUiEntries: () => pluginEntries,
+  usePluginSidebarSortEntries: () => pluginEntries,
   usePluginPages: () => pluginPages,
 }));
 

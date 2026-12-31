@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionResponse } from "../lib/types";
+import { useIdleDecayWindowMs } from "../lib/idleDecay";
+import { formatSnoozeRemainingShort } from "../lib/session";
 import {
   fetchSessions,
   fetchTrashedSessions,
@@ -64,6 +66,52 @@ interface SessionState {
   sessions: SessionResponse[];
   observedById: Record<string, RuntimeCursor>;
   epoch: string | null;
+  listSampledAt: number;
+}
+
+function crossedRowClockBoundary(row: SessionResponse, windowMs: number, before: number, now: number): boolean {
+  if (windowMs > 0 && row.status === "Idle" && row.idle_entered_at) {
+    const start = Date.parse(row.idle_entered_at);
+    const end = start + windowMs;
+    // A push or mutation can have shown the fresh tier between list samples.
+    if ((start <= before && before < end) !== (start <= now && now < end) || (before < start && end <= now))
+      return true;
+  }
+  if (
+    row.snoozed_until &&
+    !row.archived_at &&
+    formatSnoozeRemainingShort(row.snoozed_until, before) !== formatSnoozeRemainingShort(row.snoozed_until, now)
+  )
+    return true;
+  if (row.unused_since && !row.archived_at && !row.pinned_at && !row.snoozed_until) {
+    const start = Date.parse(row.unused_since);
+    return (
+      Number.isFinite(start) && Math.floor((before - start) / 86_400_000) !== Math.floor((now - start) / 86_400_000)
+    );
+  }
+  return false;
+}
+
+function reuseState(
+  previous: SessionState,
+  sessions: SessionResponse[],
+  observedById: Record<string, RuntimeCursor>,
+  epoch: string | null,
+  listSampledAt = previous.listSampledAt,
+): SessionState {
+  const sameRows =
+    sessions.length === previous.sessions.length && sessions.every((row, i) => row === previous.sessions[i]);
+  if (
+    sameRows &&
+    previous.epoch === epoch &&
+    Object.keys(observedById).length === Object.keys(previous.observedById).length &&
+    Object.entries(observedById).every(([id, cursor]) => {
+      const held = previous.observedById[id];
+      return held?.epoch === cursor.epoch && held.revision === cursor.revision;
+    })
+  )
+    return previous;
+  return { sessions: sameRows ? previous.sessions : sessions, observedById, epoch, listSampledAt };
 }
 
 function mergeSession(session: SessionResponse, previous: SessionResponse): SessionResponse {
@@ -106,7 +154,8 @@ function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: P
 }
 
 export function useSessions() {
-  const [state, setState] = useState<SessionState>({ sessions: [], observedById: {}, epoch: null });
+  const idleDecayWindowMs = useIdleDecayWindowMs();
+  const [state, setState] = useState<SessionState>({ sessions: [], observedById: {}, epoch: null, listSampledAt: 0 });
   const [workspaceOrdering, setWorkspaceOrdering] = useState<string[]>([]);
   const [repositoryOrder, setRepositoryOrder] = useState<string[]>([]);
   const [sidebarView, setSidebarView] = useState<SidebarView>(DEFAULT_SIDEBAR_VIEW);
@@ -303,6 +352,7 @@ export function useSessions() {
         }
         setTrashedCount(data.trashed_count ?? 0);
         setIncomplete(data.incomplete ?? false);
+        const sampledAt = Date.now();
         setState((prev) => {
           // A row last observed at a newer revision of this epoch than this read (a trash read, for one) is not rolled
           // back, whether this read carries it or omits it. Rows of another epoch are not kept: the next read of this
@@ -334,12 +384,13 @@ export function useSessions() {
           }
           const next = [...rows, ...carried].map((row) => {
             const held = previous.get(row.id);
-            // A fresh-idle row's look depends on the clock, so it re-renders each poll.
-            const timed = row.status === "Idle" && row.idle_entered_at;
-            return !timed && held && JSON.stringify(held) === JSON.stringify(row) ? held : row;
+            // A stable snapshot still needs to advance the row's time-dependent labels.
+            if (held && crossedRowClockBoundary(row, idleDecayWindowMs, prev.listSampledAt, sampledAt)) {
+              return row === held ? { ...row } : row;
+            }
+            return held && JSON.stringify(held) === JSON.stringify(row) ? held : row;
           });
-          const unchanged = next.length === prev.sessions.length && next.every((row, i) => row === prev.sessions[i]);
-          return { sessions: unchanged ? prev.sessions : next, observedById, epoch: cursor.epoch };
+          return reuseState(prev, next, observedById, cursor.epoch, sampledAt);
         });
         const read: SharedRead = { cursor };
         if (pollMayReplace(orderHold.current, cursor)) {
@@ -375,7 +426,7 @@ export function useSessions() {
         }
       }
     },
-    [noteSeen],
+    [idleDecayWindowMs, noteSeen],
   );
 
   // One trash read at a time, so a slow link still completes one instead of every poll superseding the last.
@@ -434,7 +485,7 @@ export function useSessions() {
               noteSeen(s.id, cursor);
               return withPushedStatus(s, cursor, pushed.get(s.id));
             });
-          return { ...prev, sessions: [...live, ...trashed, ...kept], observedById };
+          return reuseState(prev, [...live, ...trashed, ...kept], observedById, prev.epoch);
         });
         // The list keeps pushes for rows it does not carry while the trash is wanted; this read now covers them.
         const covered = new Set(data.sessions.map((s) => s.id));
@@ -671,6 +722,7 @@ export function useSessions() {
         // A mutation response cannot resurrect an id absent from the canonical list.
         if (!prev.sessions.some((s) => s.id === session.id)) return prev;
         return {
+          ...prev,
           sessions: prev.sessions.map((s) =>
             s.id === session.id
               ? withPushedStatus(mergeSession(session, s), cursor, pushedRef.current.get(session.id))
