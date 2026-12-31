@@ -13,6 +13,7 @@ pub mod test_support {
 use self::connection::{fanout_agent_stdout, handle_control_connection};
 use self::shared::RunnerShared;
 use crate::acp::control_protocol;
+use crate::logging::SizeRotatingWriter;
 use crate::process::worker::RunnerRecordState;
 use crate::process::worker_registry::{self, WorkerRecord};
 use crate::util::now_secs;
@@ -194,7 +195,7 @@ fn native_registration_guard(
 pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
-    init_runner_logging(&args.session_id)?;
+    let mut worker_log = init_runner_logging(&args.session_id)?;
     // A runner started by an older Daemon has no flag; its argv names the version.
     let adapter_version_dir = args.adapter_version_dir.clone().or_else(|| {
         let app_dir = crate::session::get_app_dir().ok()?;
@@ -302,9 +303,8 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Drain stderr so the child cannot block on a full pipe.
     if let Some(stderr) = agent_stderr {
         let label = args.session_id.clone();
-        let log = worker_registry::open_log(&args.session_id).ok();
         tokio::spawn(async move {
-            drain_stderr(BufReader::new(stderr), &label, log).await;
+            drain_stderr(BufReader::new(stderr), &label, &mut worker_log).await;
         });
     }
 
@@ -760,11 +760,12 @@ async fn wait_for_shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn init_runner_logging(session_id: &str) -> Result<()> {
+fn init_runner_logging(session_id: &str) -> Result<SizeRotatingWriter> {
     let startup = worker_log_line(&format!(
         "runner.startup: structured view runner up session={session_id}"
     ));
-    let _ = worker_registry::open_log(session_id)?.write_all(startup.as_bytes());
+    let mut worker_log = worker_registry::open_log(session_id)?;
+    let _ = worker_log.write_all(startup.as_bytes());
 
     let filter = crate::logging::LogConfig::from_env()
         .filter_string()
@@ -794,7 +795,7 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
     if let Some(w) = resolution.warning {
         tracing::warn!(target: "log.runtime", "{}", w);
     }
-    Ok(())
+    Ok(worker_log)
 }
 
 fn worker_log_line(line: &str) -> String {
@@ -806,7 +807,7 @@ fn worker_log_line(line: &str) -> String {
 async fn drain_stderr(
     mut reader: impl AsyncBufRead + Unpin,
     session: &str,
-    mut log: Option<impl std::io::Write>,
+    log: &mut impl std::io::Write,
 ) {
     let mut buf = Vec::new();
     loop {
@@ -821,10 +822,8 @@ async fn drain_stderr(
         };
         let line = String::from_utf8_lossy(line);
         debug!(target: "acp.runner.agent.stderr", session = %session, "{line}");
-        if let Some(log) = log.as_mut() {
-            let entry = worker_log_line(&format!("agent.stderr: {line}"));
-            let _ = log.write_all(entry.as_bytes());
-        }
+        let entry = worker_log_line(&format!("agent.stderr: {line}"));
+        let _ = log.write_all(entry.as_bytes());
     }
 }
 
@@ -859,7 +858,7 @@ mod tests {
         let input = [piece.as_bytes(), b"tail\nbad \xff byte\r\ngood\nlast"].concat();
         let mut reader = input.as_slice();
         let mut log = RecordingLog(Vec::new());
-        drain_stderr(&mut reader, "session", Some(&mut log)).await;
+        drain_stderr(&mut reader, "session", &mut log).await;
         let logged: Vec<_> = log
             .0
             .iter()
@@ -872,8 +871,30 @@ mod tests {
         );
 
         let mut reader = input.as_slice();
-        drain_stderr(&mut reader, "session", Some(&mut [0u8; 0][..])).await;
+        drain_stderr(&mut reader, "session", &mut [0u8; 0].as_mut_slice()).await;
         assert!(reader.is_empty(), "a failed write stopped the drain");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn stderr_alone_rotates_the_worker_log_and_keeps_two_old_files() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = worker_registry::log_path_for("noisy").unwrap();
+        let mut log = worker_registry::open_log("noisy").unwrap();
+        for line in ["first\n", "second\n", "third\n"] {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_len(10 * 1024 * 1024).unwrap();
+            drain_stderr(line.as_bytes(), "noisy", &mut log).await;
+        }
+        for (suffix, line) in [("", "third"), (".1", "second"), (".2", "first")] {
+            let file = PathBuf::from(format!("{}{suffix}", path.display()));
+            let content = std::fs::read_to_string(file).unwrap();
+            assert!(
+                content.contains(line),
+                "{line} is not in the {suffix:?} file"
+            );
+        }
+        assert!(!PathBuf::from(format!("{}.3", path.display())).exists());
     }
 
     #[tokio::test]
