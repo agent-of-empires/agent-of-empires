@@ -259,12 +259,11 @@ fn ensure_standalone_worktree_idle(before: &Instance, tied: bool) -> anyhow::Res
         WorktreeEditError::NotManaged
     );
     anyhow::ensure!(!tied, RenameRefusal::Tied);
-    let safe = if before.is_structured() {
+    anyhow::ensure!(
         !before.status.blocks_worktree_edit()
-    } else {
-        before.terminal_worktree_edit_is_safe()
-    };
-    anyhow::ensure!(safe, RenameRefusal::Running);
+            && (before.is_structured() || before.terminal_worktree_edit_is_safe()),
+        RenameRefusal::Running
+    );
     Ok(())
 }
 
@@ -823,11 +822,13 @@ async fn edit_session(
         )?;
         if let Some(change) = change {
             if allow_unchanged {
+                // A CLI rename of a Terminal Session trusts the fresh read over the cached status.
                 let blocked = if before.is_structured() {
                     before.status.blocks_worktree_edit()
                 } else {
                     (change.moves_dir || change.renames_branch)
-                        && !before.terminal_worktree_edit_is_safe()
+                        && (!cli_rename && before.status.blocks_worktree_edit()
+                            || !before.terminal_worktree_edit_is_safe())
                 };
                 ensure_idle(blocked, change, false)?;
             } else {

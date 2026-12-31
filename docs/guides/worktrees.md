@@ -24,10 +24,10 @@ By default, a managed worktree session's title and directory stay tied (`session
 
 - Changing the title of a tied session moves the directory to the title's path-safe slug before committing the title. A failed move leaves the title unchanged.
 - The git branch is never renamed by default, since it may carry an upstream or an open PR. Opt in with the TUI rename dialog's "Also rename git branch", `--rename-branch`, or `rename_branch: true`. The TUI warns when the branch tracks a remote, because the remote branch and any open PR do not follow.
-- A tied rename that would relocate the checkout or rename its branch needs an idle or stopped session. A title-only rename whose slug leaves the directory unchanged is allowed on a running session from the CLI and REST (the TUI still asks for a stopped session).
+- A tied rename that would relocate the checkout or rename its branch needs an idle or stopped session. A title-only rename whose slug leaves the directory unchanged is allowed on a running session.
 - `aoe session rename <session> --branch team/task` renames an AoE-managed branch to that exact name without moving the checkout, even while the Session runs. It can be combined with `--title` and `--group`, but not with `--rename-branch`. On a tied Session, combining `--branch` and `--title` leaves the directory at its old name. Shared worktrees and default branches are protected.
 
-Guarded Terminal worktree edits require a fresh idle reading or a confirmed stopped terminal. A Session can show Idle without one: behind a transcript viewer or model picker, when a configured status rule does not match, or for an agent with no idle screen rule and no idle hook. Close the viewer or picker, or stop the Session, before editing.
+For a Terminal session, a rename that moves the checkout or renames its branch, a workdir name edit, and a CLI project attachment that restarts it all require a fresh idle reading or a confirmed stopped terminal. A Session can show Idle without one: behind a transcript viewer or model picker, when a configured status rule does not match, or when neither an idle screen rule nor an idle hook confirms it. Close the viewer or picker, or stop the Session, before editing.
 
 The CLI sends `session rename` to the Daemon. It uses the Daemon's default Profile unless you specify `--profile`. You can omit `<session>` only from a local AoE agent pane. If the command reports an unconfirmed outcome, inspect the Session and worktree before retrying.
 
@@ -43,7 +43,7 @@ Disable `session.tie_workdir_to_name` in settings or configuration to relabel ru
 
 ## Editing the Workdir Name After Creation
 
-With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or discarded a stopped sandbox. The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
+With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of idle or stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or discarded a stopped sandbox. The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
 
 | Surface | How |
 |---------|-----|

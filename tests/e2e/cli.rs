@@ -1306,6 +1306,8 @@ fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("cli_worktree_rename");
     h.use_codex_agent();
+    // The caller pane below only sleeps; this rule reads any screen as idle.
+    h.append_config("[[agents.codex.status_rules]]\nstatus = \"idle\"\nregex = \"^\"");
     h.stop_daemon_on_drop();
     let app = app_dir_in(h.home_path());
     let profile = app.join("profiles/work");
