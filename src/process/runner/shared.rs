@@ -697,6 +697,11 @@ const MAX_SHED_MARKER_BYTES: usize =
 impl ControlChannel {
     /// Follows the explicit lease of a live update as the daemon does.
     fn observe_lease(&self, params: &serde_json::Value) {
+        // The daemon takes no lease from a child session's own frames.
+        let session = params.get("sessionId").or_else(|| params.get(0));
+        if session.and_then(serde_json::Value::as_str) != Some(self.leases.0.as_str()) {
+            return;
+        }
         let Some(update) = aoe_meta::session_update_of(params)
             .filter(|update| update.pointer("/_meta/aoe/lease").is_some())
         else {
@@ -774,10 +779,7 @@ impl ControlChannel {
                 *turn_signals_kept = kept;
                 let (session, leases) = &mut self.leases;
                 if session != acp_session_id {
-                    // Unnamed leases belong to this first conversation.
-                    if !session.is_empty() {
-                        leases.clear();
-                    }
+                    leases.clear();
                     session.clone_from(acp_session_id);
                 }
                 let marks = leases.wakeup_only_ids();
@@ -6188,5 +6190,26 @@ mod tests {
         );
         shared.disconnect_control(attachment_id, &stdin, "s").await;
         assert!(queued(&shared).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_root_session_marks_a_wakeup_lease() {
+        let (shared, stdin, _child) = shared_with_stdin().await;
+        shared.control.lock().await.leases.0 = "root".into();
+        for session in ["child", "root"] {
+            let aoe = serde_json::json!({"v": 4, "key": session,
+                "wakeup": {"at": "2030-01-01T00:00:00Z"},
+                "lease": {"id": session, "kind": "task", "op": "acquire", "ttl_ms": 60000}});
+            let line = serde_json::json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": session, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": ""},
+                    "_meta": {"aoe": aoe}}}});
+            shared
+                .deliver_line(line.to_string().as_bytes(), &stdin)
+                .await;
+        }
+        let marks = shared.control.lock().await.leases.1.wakeup_only_ids();
+        assert_eq!(marks, ["root"]);
     }
 }

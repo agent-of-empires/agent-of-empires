@@ -9,6 +9,9 @@ use std::sync::Mutex;
 /// derived leases that lapsed and are not yet reported.
 pub const MAX_LEASES: usize = 256;
 
+/// Longer ids are not handed to another daemon, so the marks fit a control frame.
+const MAX_EXPORTED_ID_BYTES: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("lease table is full ({MAX_LEASES})")]
 pub struct LeaseTableFull;
@@ -173,19 +176,22 @@ impl LeaseTable {
             return;
         }
         drop(held);
-        match lease.op {
-            LeaseVerb::Release => {
-                let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-                wakeup_only.remove(&lease.id);
-            }
-            LeaseVerb::Acquire if wakeup => self.mark_wakeup_only(&lease.id),
-            _ => {}
+        if lease.op == LeaseVerb::Release {
+            let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+            wakeup_only.remove(&lease.id);
+        } else {
+            // Not held, so a renewal acquires it too.
+            self.classify(lease, wakeup, false);
         }
     }
 
     pub(crate) fn wakeup_only_ids(&self) -> Vec<String> {
         let wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        wakeup_only.iter().cloned().collect()
+        wakeup_only
+            .iter()
+            .filter(|id| id.len() <= MAX_EXPORTED_ID_BYTES)
+            .cloned()
+            .collect()
     }
 
     /// Takes over the marks a runner kept. Acquires no lease and sets no deadline.
@@ -274,14 +280,18 @@ mod tests {
         );
 
         // Frames that take no lease still end and start a mark.
-        let release = op("late", LeaseKind::Task, LeaseVerb::Release, None);
         t.restore_wakeup_only(vec!["late".into()]);
+        let release = op("late", LeaseKind::Task, LeaseVerb::Release, None);
         t.classify_untaken(&release, false);
-        t.classify_untaken(
-            &op("gap", LeaseKind::Task, LeaseVerb::Acquire, Some(10)),
-            true,
-        );
-        assert_eq!(t.wakeup_only_ids(), ["gap"]);
+        assert!(t.wakeup_only_ids().is_empty());
+        let late = op("late", LeaseKind::Task, LeaseVerb::Renew, Some(10));
+        t.classify_untaken(&late, true);
+        assert_eq!(t.wakeup_only_ids(), ["late"]);
+        let long = "x".repeat(MAX_EXPORTED_ID_BYTES + 1);
+        let acquire = op(&long, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+        apply(&t, &acquire, 400).unwrap();
+        t.classify(&acquire, true, false);
+        assert_eq!(t.wakeup_only_ids(), ["late"], "too long to hand over");
     }
 
     fn apply_derived(

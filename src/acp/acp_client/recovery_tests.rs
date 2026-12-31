@@ -443,10 +443,14 @@ impl Runner {
         .await;
     }
 
-    async fn published(&mut self, start: usize, lease: &str) {
+    /// Sends a lease frame and waits for the daemon to publish it.
+    async fn leased(&mut self, id: &str, op: &str, wakeup: bool) {
+        let start = self.events.len();
+        let sent = format!("{id} {op}");
+        self.lease(id, op, wakeup).await;
         self.event_since(
             start,
-            |event| matches!(event, Event::AgentMessageChunk { text, .. } if text == lease),
+            |event| matches!(event, Event::AgentMessageChunk { text, .. } if *text == sent),
         )
         .await;
     }
@@ -733,31 +737,33 @@ async fn a_wakeup_only_lease_stays_one_after_control_recovery() {
     with_managed(|scope| {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
-            runner.lease("wake", "acquire", true).await;
-            runner.published(0, "wake acquire").await;
+            runner.leased("wake", "acquire", true).await;
             let old = runner.close_control().await;
             // The runner may be the only one to see this one acquired.
             runner.lease("gap", "acquire", true).await;
             runner.recover(&old).await;
+            runner.leased("wake", "renew", false).await;
+            runner.leased("gap", "renew", false).await;
+            // An open prompt's text takes no lease, and this one is not in the
+            // runner's reply either, so only the frame itself can mark it.
             let start = runner.events.len();
-            runner.lease("wake", "renew", false).await;
-            runner.published(start, "wake renew").await;
-            runner.lease("gap", "renew", false).await;
-            runner.published(start, "gap renew").await;
-            runner.lease("work", "acquire", false).await;
-            runner.published(start, "work acquire").await;
+            let prompt = runner.start("go").await;
+            runner.leased("late", "acquire", true).await;
+            runner.reply(&prompt, "end_turn").await;
+            runner.stopped_since(start, "prompt_complete").await;
+            runner.leased("late", "renew", false).await;
+            runner.leased("work", "acquire", false).await;
             runner.clear_conversation().await;
             assert_eq!(
                 runner.native.requests(),
-                ["initialize", "session/new"],
+                ["initialize", "session/new", "session/prompt"],
                 "a lease for other work refuses the reset before the agent"
             );
-            runner.lease("work", "release", false).await;
-            runner.published(start, "work release").await;
+            runner.leased("work", "release", false).await;
             runner.clear_conversation().await;
             assert_eq!(
                 runner.native.requests(),
-                ["initialize", "session/new", "session/new"],
+                ["initialize", "session/new", "session/prompt", "session/new"],
                 "the renewed wakeup leases hold no reset"
             );
             runner.shutdown().await;
