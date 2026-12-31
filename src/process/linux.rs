@@ -77,7 +77,7 @@ pub mod service {
 
     fn program_args(definition: &ServiceDefinition) -> Vec<String> {
         let mut args = vec![definition.binary.display().to_string()];
-        if !definition.is_default_profile {
+        if !definition.runs_as_default {
             args.push("-p".to_string());
             args.push(definition.profile.clone());
         }
@@ -274,6 +274,7 @@ pub mod service {
                 namespace: BuildNamespace::Release,
                 profile: profile.to_string(),
                 is_default_profile,
+                runs_as_default: is_default_profile,
                 binary: PathBuf::from("/opt/homebrew/bin/aoe"),
                 home: PathBuf::from("/home/ada"),
                 log_path: PathBuf::from("/home/ada/.agent-of-empires/service.log"),
