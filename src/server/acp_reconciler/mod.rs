@@ -1397,6 +1397,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum ConstructorOutcome {
         Resume,
+        Refused,
         SupervisorStop,
         HttpStop,
         CliStop,
@@ -1410,7 +1411,10 @@ mod tests {
         use crate::acp::supervisor::test_support::{
             pause_owned_installation, runner_record, ScriptedAcpAgent,
         };
-        let stop_deferred = !matches!(outcome, ConstructorOutcome::Resume);
+        let stop_deferred = !matches!(
+            outcome,
+            ConstructorOutcome::Resume | ConstructorOutcome::Refused
+        );
         let _home = crate::session::test_support::isolate_app_dir();
         crate::session::config::update_app_state(|state| state.has_acknowledged_agent_hooks = true)
             .expect("acknowledge fixture hooks");
@@ -1595,6 +1599,18 @@ mod tests {
             .unwrap();
         let after_uncharged_tick = tick.respawn_history.get(id).cloned();
         drop(registry);
+        if matches!(outcome, ConstructorOutcome::Refused) {
+            agent.refuse_initialize();
+            tokio::time::timeout(Duration::from_secs(20), tick.run(&state))
+                .await
+                .unwrap();
+            state.acp_supervisor.flush_events();
+            let reported = startup_errors(&state, id);
+            agent.wait_for_call("initialize", 1).await;
+            agent.settle(&state.acp_supervisor, id).await;
+            assert_eq!(reported, 1, "the creation already reported this launch");
+            return;
+        }
         if stop_deferred {
             let before_stop_generation = state.instances.read().await[0].lifecycle_generation;
             let mut cli_stop = None;
@@ -1638,7 +1654,9 @@ mod tests {
                         );
                         Ok(())
                     }
-                    ConstructorOutcome::Resume => unreachable!("stop branch"),
+                    ConstructorOutcome::Resume | ConstructorOutcome::Refused => {
+                        unreachable!("stop branch")
+                    }
                 }
             })
             .await;
@@ -2019,6 +2037,12 @@ mod tests {
     #[serial_test::serial]
     async fn owned_registration_contention_reconciles_original_authorized_new_once() {
         owned_constructor_registry_deferral_recovers(false, ConstructorOutcome::Resume).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_kept_launch_that_later_fails_reports_one_startup_error() {
+        owned_constructor_registry_deferral_recovers(false, ConstructorOutcome::Refused).await;
     }
 
     #[tokio::test]

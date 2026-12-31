@@ -2639,6 +2639,8 @@ pub(crate) struct RetryStartingGuard {
     epoch: Option<u64>,
     origin: RetryOrigin,
     failure: Option<RetryFailure>,
+    /// The supervisor reported the launch failure; the drop settles the row on Error.
+    launch_failed: bool,
     armed: bool,
 }
 
@@ -2741,6 +2743,7 @@ impl RetryStartingGuard {
             epoch,
             origin,
             failure: None,
+            launch_failed: false,
             armed: true,
         })
     }
@@ -2796,11 +2799,10 @@ impl RetryStartingGuard {
         });
     }
 
-    /// A final launch failure leaves the row to the supervisor's event; a refusal rolls back.
+    /// A final launch failure settles on Error without waiting for the supervisor's event, which
+    /// may be unstored or missed; a refusal rolls back.
     pub(crate) fn fail(mut self, error: &crate::acp::supervisor::SupervisorError) {
-        if error.is_final_startup_failure() {
-            self.armed = false;
-        }
+        self.launch_failed = error.is_final_startup_failure();
     }
 
     /// The launch succeeded: the new worker's own frames now move the row.
@@ -2826,11 +2828,13 @@ impl Drop for RetryStartingGuard {
         let (attempt, epoch) = (self.attempt, self.epoch);
         let origin = self.origin;
         let failure = self.failure.take();
+        let launch_failed = self.launch_failed;
         self.state
             .runtime
             .work
             .spawn("server.acp.retry_starting_revert", async move {
-                revert_retry_starting(&state, &id, attempt, epoch, origin, failure).await;
+                revert_retry_starting(&state, &id, attempt, epoch, origin, failure, launch_failed)
+                    .await;
             });
     }
 }
@@ -2842,6 +2846,7 @@ async fn revert_retry_starting(
     epoch: Option<u64>,
     origin: RetryOrigin,
     failure: Option<RetryFailure>,
+    launch_failed: bool,
 ) {
     #[cfg(test)]
     retry_test_gate::RevertGate::wait(id).await;
@@ -2858,7 +2863,9 @@ async fn revert_retry_starting(
         }
     }
     let mut instances = state.instances.write().await;
+    // A Retry from Error is already settled by its rollback.
     let failure = failure.filter(|_| origin == RetryOrigin::ResumedStop);
+    let launch_failed = launch_failed && origin == RetryOrigin::ResumedStop;
     {
         let mut owners = state
             .retry_starting
@@ -2867,7 +2874,7 @@ async fn revert_retry_starting(
         // A newer frame settled the row, or a later attempt owns it now.
         match owners.get_mut(id) {
             Some(owner) if owner.attempt == attempt && !owner.rolled_back => {
-                owner.rolled_back = failure.is_none();
+                owner.rolled_back = failure.is_none() && !launch_failed;
             }
             _ => return,
         }
@@ -2943,6 +2950,22 @@ async fn revert_retry_starting(
             });
             drop(rows);
             if changed {
+                state.runtime.request_publish();
+            }
+            return;
+        }
+        if launch_failed {
+            if let Some(old) =
+                commit_status_intent(inst, StatusPolicy::Authoritative, Status::Error)
+            {
+                state
+                    .retry_starting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                publish_status_change(&state.status_tx, inst, old);
+                state.note_row_mutation();
+                drop(instances);
                 state.runtime.request_publish();
             }
             return;
@@ -4553,7 +4576,7 @@ mod tests {
     /// event, while refusals restore the resumed stop's prior status.
     #[tokio::test]
     #[serial_test::serial]
-    async fn retry_guard_leaves_final_failures_to_the_supervisor_and_rolls_back_refusals() {
+    async fn retry_guard_settles_final_failures_without_publishing_and_rolls_back_refusals() {
         use crate::acp::{acp_client::AcpError, supervisor::SupervisorError};
         use crate::process::worker_registry::ControlAdmissionRefusal;
         let temp = tempfile::tempdir().expect("tempdir");
@@ -4664,7 +4687,7 @@ mod tests {
                     | "incompatible"
             );
             let (status, rollback) = if final_failure {
-                (Status::Starting, false)
+                (Status::Error, false)
             } else {
                 (Status::Idle, true)
             };

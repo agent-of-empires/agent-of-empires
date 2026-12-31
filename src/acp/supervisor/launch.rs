@@ -1170,6 +1170,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                         .report_failed_spawn(
                             &lease,
                             admission,
+                            &req.agent,
                             reservation.scheduled_wake,
                             error,
                             incompatible_command,
@@ -1230,6 +1231,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         lease: &Lease,
         admission: Option<super::LaunchAdmission>,
+        agent: &str,
         scheduled_wake: bool,
         error: &SupervisorError,
         incompatible_command: Option<String>,
@@ -1257,8 +1259,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                         }),
                         error.message.clone(),
                     ),
-                    SupervisorError::Acp(error) => (None, error.to_string()),
-                    _ => (None, error.to_string()),
+                    // The dashboard reads the agent's name from this prefix.
+                    _ => (
+                        None,
+                        format!("Failed to start structured view agent {agent:?}: {error}"),
+                    ),
                 };
                 (
                     detail,
@@ -1615,17 +1620,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                     &err,
                     AcpError::RegistryBusy | AcpError::RetainedRuntimeUnavailable(_)
                 ) {
-                    let mut finish = super::ConstructionFinish::new(
-                        WorkerKind::Runner {
-                            spawn_config: Box::new(config),
-                        },
-                        context_reset,
-                        mode,
-                        false,
-                    )
-                    .with_manual_rate_limit_resume(reservation.manual_rate_limit_resume);
-                    finish.scheduled_wake = reservation.scheduled_wake;
-                    lease.retirement().finish_registration(finish);
+                    lease.retirement().finish_registration(
+                        super::ConstructionFinish::new(
+                            WorkerKind::Runner {
+                                spawn_config: Box::new(config),
+                            },
+                            context_reset,
+                            mode,
+                            false,
+                        )
+                        .with_manual_rate_limit_resume(reservation.manual_rate_limit_resume),
+                    );
                     reservation.preserve_refused_owner();
                     return Err(if matches!(err, AcpError::RegistryBusy) {
                         SupervisorError::RegistryBusy
@@ -2236,7 +2241,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                     drop(
                         worker_registry::registry_lock_until(session_id, deadline)
                             .await
-                            .map_err(registry_error)?,
+                            .map_err(|error| match registry_error(error) {
+                                SupervisorError::RegistryBusy => SupervisorError::RegistryBusy,
+                                // The installation stays owned, so this is not a launch failure.
+                                _ => AcpError::RetainedRuntimeUnavailable(Box::new(
+                                    worker_registry::ControlAdmissionRefusal::unconfirmed(identity),
+                                ))
+                                .into(),
+                            })?,
                     );
                 }
             }
@@ -2519,10 +2531,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
             result = admit_durable_launch(admission.as_ref(), session_id) => result?,
         }
-        if let Some(Pending::Registration {
-            connection, finish, ..
-        }) = reservation.deferred.as_mut()
-        {
+        if let Some(Pending::Registration { connection, .. }) = reservation.deferred.as_mut() {
             let attested = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
@@ -2536,7 +2545,6 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .spawned_runner()
                     .expect("owned connection's physical runner"),
             )?;
-            let scheduled_wake = finish.as_ref().is_some_and(|finish| finish.scheduled_wake);
             let outcome = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(AcpError::Spawn("runner construction cancelled".into())),
@@ -2553,28 +2561,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                         error.into()
                     });
                 }
-                let error = SupervisorError::Acp(error);
-                let report = if cancellation.is_cancelled() {
-                    Err(SupervisorError::spawn_cancelled(session_id))
-                } else {
-                    self.report_failed_spawn(
-                        &lease,
-                        admission.clone(),
-                        scheduled_wake,
-                        &error,
-                        None,
-                    )
-                    .await
-                };
                 reservation.yield_to_retirement();
                 self.reap_failed_launch(&lease).await;
-                if report.is_ok()
-                    && matches!(error, SupervisorError::Acp(AcpError::RateLimited(_)))
-                    && !lease.defers_rate_limit_rejection()
-                {
-                    self.rate_limit_wake.notify_one();
-                }
-                return report.and(Err(error));
+                return Err(error.into());
             }
             let constructor;
             let pending = reservation.deferred.take();
@@ -4143,18 +4132,30 @@ async fn with_durable_row<T: Send + 'static>(
     };
     tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let _lock = admission
+        let locked = admission
             .store
             .storage()
             .acquire_instance_lifecycle_lock(&session_id)
-            .map_err(|error| admission_error(error, &session_id))?;
-        let stored = admission
-            .store
-            .load()
-            .map_err(|error| admission_error(error, &session_id))?
-            .into_iter()
-            .find(|row| row.id == session_id);
-        match stored {
+            .and_then(|lock| Ok((lock, admission.store.load()?)));
+        let (_lock, rows) = match locked {
+            Ok(locked) => locked,
+            Err(error) => {
+                let refusal = admission_error(error, &session_id);
+                // An unreadable store decides nothing, so a report rests on the lease alone.
+                if row_use == RowUse::Report
+                    && matches!(
+                        refusal,
+                        SupervisorError::NativeStoreUnavailable | SupervisorError::Acp(_)
+                    )
+                {
+                    warn!(target: "acp.supervisor", session = %session_id, %refusal,
+                        "reporting a launch failure without its stored row");
+                    return operation().map_err(SupervisorError::Acp);
+                }
+                return Err(refusal);
+            }
+        };
+        match rows.into_iter().find(|row| row.id == session_id) {
             None => Err(SupervisorError::SessionGone(session_id)),
             Some(row) => {
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
@@ -6813,10 +6814,17 @@ time.sleep(60)
                 .iter()
                 .filter_map(|(_, _, event)| match event {
                     Event::AgentStartupError {
+                        message,
                         cause,
                         scheduled_wake,
                         ..
-                    } => Some((cause, *scheduled_wake)),
+                    } => {
+                        assert!(
+                            message.starts_with("Failed to start structured view agent \""),
+                            "{message}"
+                        );
+                        Some((cause, *scheduled_wake))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -6828,7 +6836,12 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn failed_launch_reports_only_while_it_still_owns_the_row() {
-        for (case, expected) in [("cancelled", 0), ("stale", 0), ("blocked", 1)] {
+        for (case, expected) in [
+            ("cancelled", 0),
+            ("stale", 0),
+            ("blocked", 1),
+            ("unreadable", 1),
+        ] {
             let _home = isolate_home();
             let mut row = crate::session::Instance::new("s-fenced", "/tmp");
             row.id = "s-fenced".into();
@@ -6874,6 +6887,8 @@ time.sleep(60)
                 .unwrap();
             if case == "cancelled" {
                 cancellation.cancel();
+            } else if case == "unreadable" {
+                std::fs::write(storage.sessions_path(), "{").unwrap();
             } else {
                 let _lock = storage.acquire_instance_lifecycle_lock("s-fenced").unwrap();
                 storage

@@ -1485,7 +1485,11 @@ for line in sys.stdin:
     method, params = request.get("method"), request.get("params", {})
     if "id" not in request:
         continue
-    if method == "initialize":
+    if method == "initialize" and os.path.exists(capture + ".refuse-initialize"):
+        send({"jsonrpc": "2.0", "id": request["id"],
+              "error": {"code": -32603, "message": "refused by fixture"}})
+        continue
+    elif method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
     elif method == "session/new":
         new_count += 1
@@ -1539,6 +1543,12 @@ for line in sys.stdin:
 
     pub fn launcher(&self, owned_runner: bool) -> Launcher {
         self.launcher_with_runner(owned_runner.then(|| cargo_runner_executable().into()))
+    }
+
+    /// Answer any later `initialize` with an error.
+    pub fn refuse_initialize(&self) {
+        let marker = format!("{}.refuse-initialize", self.capture.display());
+        std::fs::write(marker, "").unwrap();
     }
 
     pub fn managed_launcher(&self) -> Launcher {

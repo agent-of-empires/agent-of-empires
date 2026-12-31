@@ -556,7 +556,6 @@ pub(crate) struct ConstructionFinish {
     respawn: bool,
     attached: Option<(Option<String>, Classified)>,
     manual_rate_limit_resume: Option<crate::time::Timestamp>,
-    scheduled_wake: bool,
 }
 
 impl ConstructionFinish {
@@ -576,7 +575,6 @@ impl ConstructionFinish {
             respawn,
             attached: None,
             manual_rate_limit_resume: None,
-            scheduled_wake: false,
         }
     }
 
