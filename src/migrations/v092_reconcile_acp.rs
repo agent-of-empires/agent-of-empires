@@ -5,6 +5,8 @@ mod establishment;
 mod event_scope;
 mod prompt_publication;
 
+pub(super) use event_scope::migrate_with_snapshot;
+
 use std::path::Path;
 
 use crate::acp::event_store::EventStore;
@@ -174,6 +176,7 @@ mod tests {
         }
         drop(conn);
         migrate_database(&db).unwrap();
+        migrate_with_snapshot(&db, EventStore::migrate_workflow_ledger).unwrap();
         let store = EventStore::open(&db, 0, Default::default()).unwrap();
 
         let ControlKnowledge::Known(Some(park)) = store.rate_limit_park("parked").unwrap() else {

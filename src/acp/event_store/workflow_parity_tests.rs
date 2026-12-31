@@ -1,6 +1,7 @@
 use super::test_support::{approval, approval_resolved, open_store, record_projection, seqs};
 use super::{prune_completed_pairs, EventStore};
-use crate::acp::state::{AcpState, Event};
+use crate::acp::event_sender::{EventMetadata, EventScope};
+use crate::acp::state::{AcpState, Event, NativeEventOrigin, WorkflowProgress};
 
 const SESSION: &str = "workflow-prune-parity";
 
@@ -30,7 +31,7 @@ fn replay(store: &EventStore) -> AcpState {
 }
 
 #[test]
-fn reopening_an_eviction_witness_does_not_resurrect_a_retained_first_report() {
+fn reopening_an_eviction_witness_does_not_resurrect_an_obsolete_run() {
     let (_tmp, store) = open_store(0);
     let mut events = vec![start("target"), finish("target", false)];
     for index in 0..20 {
@@ -38,8 +39,6 @@ fn reopening_an_eviction_witness_does_not_resurrect_a_retained_first_report() {
         events.extend([start(&id), finish(&id, true)]);
     }
     events.push(start("later-0"));
-    // These independent task rows can still prune after the paired candidate
-    // rolls back, even inside the caller's transaction.
     for _ in 0..2 {
         events.extend([
             Event::BackgroundTaskStarted {
@@ -80,14 +79,67 @@ fn reopening_an_eviction_witness_does_not_resurrect_a_retained_first_report() {
         tx.commit().unwrap();
         deleted
     };
-    // Rolled-back workflow deletes must not inflate the reported count.
-    assert_eq!(deleted, 2);
+    assert_eq!(deleted, 6);
     let retained = store.replay_from(SESSION, 0).unwrap();
-    assert!(!retained.iter().any(|row| row.seq == 44 || row.seq == 45));
-    assert!(retained.iter().any(|row| row.seq == 4));
+    assert!(!retained
+        .iter()
+        .any(|row| matches!(row.seq, 1..=4 | 44 | 45)));
     let cold = replay(&store);
     assert_eq!(cold.lifecycle_runs, live.lifecycle_runs);
     assert_eq!(cold.background_tasks, live.background_tasks);
+}
+
+#[test]
+fn workflow_parity_refusal_does_not_restore_closed_approvals() {
+    let (_tmp, store) = open_store(0);
+    let by = |pid| EventMetadata {
+        scope: EventScope::SessionCurrent,
+        native_origin: Some(NativeEventOrigin {
+            context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
+            generation: 1,
+            attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
+            producer: uuid::Uuid::nil(),
+            owner: Some(crate::acp::runner_lifecycle::RunnerIdentity::unattested(
+                pid, 1,
+            )),
+        }),
+        ..EventMetadata::history()
+    };
+    store.record(SESSION, 1, &start("target"), &by(1)).unwrap();
+    let progress = Event::WorkflowRunProgress {
+        run_id: "target".into(),
+        progress: WorkflowProgress {
+            label: None,
+            completed: Some(1),
+            total: Some(2),
+        },
+    };
+    // Progress is visible on the open row; the second owner's finish does not close it.
+    store.record(SESSION, 2, &progress, &by(2)).unwrap();
+    store
+        .record(SESSION, 3, &finish("target", false), &by(2))
+        .unwrap();
+    record_projection(
+        &store,
+        SESSION,
+        4,
+        [approval("request"), approval_resolved("request")],
+    );
+    let live = replay(&store);
+    assert!(live
+        .lifecycle_runs
+        .iter()
+        .any(|run| !run.finished && run.progress.is_some()));
+    let mut conn = store.conn();
+    let tx = conn.transaction().unwrap();
+    assert_eq!(
+        prune_completed_pairs(&tx, &store.schema, SESSION, 5).unwrap(),
+        2
+    );
+    tx.commit().unwrap();
+    drop(conn);
+    assert_eq!(seqs(&store.replay_from(SESSION, 0).unwrap()), [1, 2, 3]);
+    assert_eq!(replay(&store).lifecycle_runs, live.lifecycle_runs);
 }
 
 #[test]
@@ -121,14 +173,14 @@ fn failed_paired_delete_rolls_back_without_aborting_the_callers_transaction() {
         &store,
         SESSION,
         1,
-        [approval("request"), approval_resolved("request")],
+        [finish("unknown-a", true), finish("unknown-b", true)],
     );
     {
         let mut conn = store.conn();
         conn.execute_batch(
             "CREATE TEMP TRIGGER fail_paired_delete AFTER DELETE ON acp_events
              WHEN OLD.session_id = 'workflow-prune-parity'
-               AND OLD.discriminant = 'ApprovalRequested'
+               AND OLD.discriminant = 'WorkflowRunFinished' AND OLD.seq = 2
              BEGIN SELECT RAISE(FAIL, 'injected paired delete failure'); END;",
         )
         .unwrap();

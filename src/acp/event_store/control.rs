@@ -952,6 +952,7 @@ impl super::EventStore {
             let recorded = insert(&tx)?;
             if recorded == super::RecordDisposition::Inserted {
                 next.initialize_first_append_budget(seq);
+                super::workflow_ledger::record(&tx, session_id, seq, event, metadata, created_at_ms)?;
                 super::wakeups::track_waits(&tx, session_id, seq, event, created_at_ms)?;
                 if let crate::acp::state::Event::WorkflowRunProgress { run_id, .. } = event {
                     super::replace_run_progress(&tx, &self.schema, session_id, run_id)?;
@@ -978,6 +979,20 @@ impl super::EventStore {
                 }
                 if before != next.projection.budget {
                     Self::write_control_budget(&tx, session_id, next.projection.budget)?;
+                }
+                if next.projection.stopped_through == ControlKnowledge::Known(seq)
+                    || seq.is_multiple_of(super::COMPLETED_WORK_SWEEP_INTERVAL)
+                {
+                    let stopped = match next.projection.stopped_through {
+                        ControlKnowledge::Known(seq) => Some(seq),
+                        ControlKnowledge::Indeterminate => None,
+                    };
+                    super::workflow_ledger::retire(
+                        &tx,
+                        session_id,
+                        stopped,
+                        created_at_ms - super::turns::BACKGROUND_AGENT_STALE_AFTER_MS,
+                    )?;
                 }
             }
 let stored_ms=match recorded { super::RecordDisposition::Inserted=>created_at_ms, super::RecordDisposition::Existing{seq}=>tx.query_row("SELECT created_at FROM acp_events WHERE session_id=?1 AND seq=?2", rusqlite::params![session_id,i64::try_from(seq)?],|row| row.get::<_,i64>(0)).optional()?.unwrap_or(created_at_ms) };

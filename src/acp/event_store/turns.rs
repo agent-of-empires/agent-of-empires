@@ -1188,20 +1188,16 @@ impl EventStore {
                 Indeterminate => None,
             };
             let recent: bool = conn.query_row(
-                &format!(
-                    "{} SELECT EXISTS (
-                         SELECT 1 FROM acp_events f
-                         WHERE f.session_id = ?1
-                           AND f.discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
-                           AND f.created_at >= ?3 AND (?2 IS NULL OR f.seq > ?2)
-                         UNION ALL
-                         SELECT 1 FROM first_reports
-                         WHERE created_at >= ?3 AND (?2 IS NULL OR seq > ?2))",
-                    super::workflow_evidence::first_reports(&self.schema)
-                ),
+                "SELECT EXISTS (
+                     SELECT 1 FROM acp_events f
+                     WHERE f.session_id = ?1
+                       AND f.discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
+                       AND f.created_at >= ?3 AND (?2 IS NULL OR f.seq > ?2))",
                 params![session_id, stopped, stale_cutoff],
                 |row| row.get(0),
             )?;
+            let recent =
+                recent || super::workflow_ledger::pending(conn, session_id, stopped, stale_cutoff)?;
             Ok(if !recent {
                 Known(false)
             } else if stopped.is_some() {

@@ -36,9 +36,11 @@ mod transcript_checkpoint;
 pub mod transcript_grouping;
 mod turns;
 mod wakeups;
-mod workflow_evidence;
 #[cfg(test)]
 mod workflow_evidence_tests;
+mod workflow_ledger;
+#[cfg(test)]
+mod workflow_migration_tests;
 #[cfg(test)]
 mod workflow_parity_tests;
 
@@ -482,6 +484,53 @@ impl EventStore {
         rate_limit::preserve_legacy_budgets(tx, schema)
     }
 
+    /// Install private workflow evidence from the original stored publications.
+    pub(crate) fn migrate_workflow_ledger(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        if workflow_ledger::schema_present(tx)? {
+            return workflow_ledger::validate_schema(tx);
+        }
+        workflow_ledger::create_schema(tx)?;
+        let mut query = tx.prepare(
+            "SELECT session_id, seq, event_json, created_at, scope, qualification_json
+             FROM acp_events WHERE scope IN (2, 3)
+               AND discriminant IN ('WorkflowRunStarted', 'WorkflowRunFinished')
+             ORDER BY session_id, seq",
+        )?;
+        let mut rows = query.query([])?;
+        let schema = events::Schema::new("acp")?;
+        let cutoff =
+            crate::time::Timestamp::now().as_millis() - turns::BACKGROUND_AGENT_STALE_AFTER_MS;
+        let retire = |id: &str| -> Result<()> {
+            let stopped = match control::ControlCursor::load(tx, &schema, id)?
+                .projection
+                .stopped_through
+            {
+                ControlKnowledge::Known(seq) => Some(seq),
+                ControlKnowledge::Indeterminate => None,
+            };
+            workflow_ledger::retire(tx, id, stopped, cutoff)
+        };
+        let mut session = None::<String>;
+        while let Some(row) = rows.next()? {
+            let id = row.get_ref(0)?.as_str()?;
+            if session.as_deref() != Some(id) {
+                if let Some(previous) = session.replace(id.to_owned()) {
+                    retire(&previous)?;
+                }
+            }
+            let seq = u64::try_from(row.get::<_, i64>(1)?)?;
+            let event: Event = decode(row.get_ref(2)?.as_str()?)
+                .with_context(|| format!("decode stored workflow publication at sequence {seq}"))?;
+            let qualification = row.get::<_, Option<String>>(5)?;
+            let metadata = EventMetadata::decode_private(row.get(4)?, qualification.as_deref())?;
+            workflow_ledger::record(tx, id, seq, &event, &metadata, row.get(3)?)?;
+        }
+        if let Some(id) = session {
+            retire(&id)?;
+        }
+        Ok(())
+    }
+
     /// Open or create the database using its sole control-state cache.
     pub fn open(
         db_path: &Path,
@@ -509,6 +558,7 @@ impl EventStore {
                      ADD COLUMN known INTEGER NOT NULL DEFAULT 1 CHECK (known IN (0,1));",
                 )?;
                 Self::create_establishment_metadata(&tx)?;
+                workflow_ledger::create_schema(&tx)?;
                 tx.commit()?;
             }
             EventTableShape::Scoped => {
@@ -516,6 +566,7 @@ impl EventStore {
                     .and_then(|()| Self::validate_prompt_commit_schema(&conn))
                     .and_then(|()| Self::validate_autonomous_commit_schema(&conn))
                     .and_then(|()| Self::validate_budget_knowledge(&conn))
+                    .and_then(|()| workflow_ledger::validate_schema(&conn))
                     .with_context(recovery)?;
                 events::initialize_schema(&conn, &schema)?;
             }
@@ -1175,6 +1226,7 @@ impl EventStore {
                         rusqlite::params![session_id],
                     )?;
                 }
+                workflow_ledger::purge(&tx, session_id)?;
                 tx.commit()?;
                 self.bump_revision();
                 *cursor = None;
@@ -1342,40 +1394,7 @@ fn prune_completed_pairs(
     cutoff: i64,
 ) -> Result<usize> {
     let events = schema.events_table();
-    let (mut protected, runs_before) = recent_run_rows(conn, schema, session_id)?;
-    // Neither Stop nor expiry consumes first-report identity. Keep the latest
-    // admitted start too: a late report for it must not join an older generation.
-    let mut reports = conn.prepare(&format!(
-        "{}, latest_starts AS (
-             SELECT MAX(s.seq) AS seq,
-                    json_extract(s.event_json, '$.WorkflowRunStarted.run_id') AS run_id,
-                    json_extract(s.qualification_json, '$.native_origin.owner') AS owner
-             FROM {events} s
-             WHERE s.session_id = ?1 AND s.discriminant = 'WorkflowRunStarted'
-               AND s.scope IN (2, 3)
-               AND EXISTS (SELECT 1 FROM first_reports r
-                           WHERE r.run_id = json_extract(s.event_json, '$.WorkflowRunStarted.run_id')
-                             AND r.owner IS json_extract(s.qualification_json, '$.native_origin.owner'))
-             GROUP BY run_id, owner
-         ), anchors AS (
-             SELECT start_seq AS seq, run_id, owner FROM first_reports WHERE start_seq IS NOT NULL
-             UNION SELECT seq, run_id, owner FROM latest_starts
-         )
-         SELECT seq FROM first_reports
-         UNION SELECT seq FROM anchors
-         UNION SELECT MIN(closed.seq) FROM anchors a JOIN {events} closed
-           ON closed.session_id = ?1 AND closed.discriminant = 'WorkflowRunFinished'
-          AND closed.seq > a.seq
-          AND json_extract(closed.event_json, '$.WorkflowRunFinished.run_id') = a.run_id
-          AND COALESCE(json_extract(closed.qualification_json, '$.native_origin.owner') = a.owner, 1)
-         GROUP BY a.seq HAVING MIN(closed.seq) IS NOT NULL",
-        workflow_evidence::first_reports(schema)
-    ))?;
-    protected.extend(
-        reports
-            .query_map([session_id], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-    );
+    let (protected, runs_before) = recent_run_rows(conn, schema, session_id)?;
     let recent = serde_json::to_string(&protected)?;
     conn.execute_batch("SAVEPOINT prune_workflow_pairs")?;
     let pruned = (|| -> Result<Option<usize>> {
@@ -1431,57 +1450,29 @@ fn prune_completed_pairs(
                 rusqlite::params![session_id, cutoff, recent],
             )
             .context("prune superseded runs")?;
-        for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
-            // Another worker's finish does not close a workflow run.
-            let same_owner = if *start == "WorkflowRunStarted" {
-                "AND COALESCE(json_extract(ended.qualification_json, '$.native_origin.owner') =
-                              json_extract(started.qualification_json, '$.native_origin.owner'), 1)"
-            } else {
-                ""
-            };
-            // An end closes only the starts before it: ids may be reused.
-            let delete_started = format!(
-                "DELETE FROM {events} AS started
-                 WHERE started.session_id = ?1 AND started.seq <= ?2
-                   AND started.seq NOT IN (SELECT value FROM json_each(?3))
-                   AND started.discriminant = '{start}'
-                   AND EXISTS (
-                       SELECT 1 FROM {events} AS ended
-                       WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
-                         AND ended.seq > started.seq
-                         AND json_extract(ended.qualification_json, '$.resource_ref')
-                             IS json_extract(started.qualification_json, '$.resource_ref')
-                         {same_owner}
-                         AND json_extract(ended.event_json, '$.{end_id}') =
-                             json_extract(started.event_json, '$.{start_id}'))"
-            );
-            let mut delete_ended = format!(
-                "DELETE FROM {events} AS ended
-                 WHERE ended.session_id = ?1 AND ended.seq <= ?2
-                   AND ended.seq NOT IN (SELECT value FROM json_each(?3))
-                   AND ended.discriminant = '{end}'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM {events} AS started
-                       WHERE started.session_id = ?1 AND started.discriminant = '{start}'
-                         AND started.seq < ended.seq
-                         AND json_extract(ended.qualification_json, '$.resource_ref')
-                             IS json_extract(started.qualification_json, '$.resource_ref')
-                         {same_owner}
-                         AND json_extract(ended.event_json, '$.{end_id}') =
-                             json_extract(started.event_json, '$.{start_id}'))"
-            );
-            if *start == "WorkflowRunStarted" {
-                // Its opening row may stay solely for duplicate suppression. Unpinned
-                // finishes (including duplicates) do not need to stay with it.
-                delete_ended = format!(
-                    "DELETE FROM {events} WHERE session_id = ?1 AND seq <= ?2
-                       AND seq NOT IN (SELECT value FROM json_each(?3))
-                       AND discriminant = 'WorkflowRunFinished'"
-                );
-            }
-            for sql in [delete_started, delete_ended] {
-                deleted += conn.execute(&sql, rusqlite::params![session_id, cutoff, recent])?;
-            }
+        let delete_started = format!(
+            "DELETE FROM {events} AS started
+             WHERE started.session_id = ?1 AND started.seq <= ?2
+               AND started.discriminant = 'WorkflowRunStarted'
+               AND started.seq NOT IN (SELECT value FROM json_each(?3))
+               AND EXISTS (
+                   SELECT 1 FROM {events} AS ended
+                   WHERE ended.session_id = ?1 AND ended.discriminant = 'WorkflowRunFinished'
+                     AND ended.seq > started.seq
+                     AND json_extract(ended.qualification_json, '$.resource_ref')
+                         IS json_extract(started.qualification_json, '$.resource_ref')
+                     AND COALESCE(json_extract(ended.qualification_json, '$.native_origin.owner') =
+                                  json_extract(started.qualification_json, '$.native_origin.owner'), 1)
+                     AND json_extract(ended.event_json, '$.WorkflowRunFinished.run_id') =
+                         json_extract(started.event_json, '$.WorkflowRunStarted.run_id'))"
+        );
+        let delete_ended = format!(
+            "DELETE FROM {events} WHERE session_id = ?1 AND seq <= ?2
+               AND seq NOT IN (SELECT value FROM json_each(?3))
+               AND discriminant = 'WorkflowRunFinished'"
+        );
+        for sql in [delete_started, delete_ended] {
+            deleted += conn.execute(&sql, rusqlite::params![session_id, cutoff, recent])?;
         }
         let (_, runs_after) = recent_run_rows(conn, schema, session_id)?;
         if runs_after != runs_before {
@@ -1520,12 +1511,42 @@ fn prune_completed_pairs(
             });
         }
     };
+    for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
+        if *start == "WorkflowRunStarted" {
+            continue;
+        }
+        // An end closes only the starts before it, within the same resource.
+        let pair = format!(
+            "started.session_id = ended.session_id AND started.seq < ended.seq
+             AND json_extract(ended.qualification_json, '$.resource_ref')
+                 IS json_extract(started.qualification_json, '$.resource_ref')
+             AND json_extract(ended.event_json, '$.{end_id}') =
+                 json_extract(started.event_json, '$.{start_id}')"
+        );
+        let delete_started = format!(
+            "DELETE FROM {events} AS started
+             WHERE started.session_id = ?1 AND started.seq <= ?2
+               AND started.discriminant = '{start}' AND EXISTS (
+                   SELECT 1 FROM {events} AS ended
+                   WHERE ended.discriminant = '{end}' AND {pair})"
+        );
+        let delete_ended = format!(
+            "DELETE FROM {events} AS ended
+             WHERE ended.session_id = ?1 AND ended.seq <= ?2
+               AND ended.discriminant = '{end}' AND NOT EXISTS (
+                   SELECT 1 FROM {events} AS started
+                   WHERE started.discriminant = '{start}' AND {pair})"
+        );
+        for sql in [delete_started, delete_ended] {
+            deleted += conn.execute(&sql, rusqlite::params![session_id, cutoff])?;
+        }
+    }
     deleted += conn
         .execute(
             &format!(
                 "DELETE FROM {events} AS started
                  WHERE started.session_id = ?1 AND started.seq <= ?2
-                   AND started.discriminant = 'MonitorTaskStarted'
+                 AND started.discriminant = 'MonitorTaskStarted'
                    AND NOT EXISTS (
                        SELECT 1 FROM {waits} AS wait
                        WHERE wait.session_id = ?1
@@ -1536,6 +1557,12 @@ fn prune_completed_pairs(
             rusqlite::params![session_id, cutoff],
         )
         .context("prune ended monitors")?;
+    workflow_ledger::retire(
+        conn,
+        session_id,
+        None,
+        crate::time::Timestamp::now().as_millis() - turns::BACKGROUND_AGENT_STALE_AFTER_MS,
+    )?;
     match prune_background_tasks(conn, schema, session_id, cutoff) {
         Ok(tasks) => deleted += tasks,
         Err(e) if e.is::<rusqlite::Error>() => return Err(e.context("prune background tasks")),

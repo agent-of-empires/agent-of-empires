@@ -70,7 +70,7 @@ fn resolve_database_path(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-pub(super) fn migrate_with_snapshot(
+pub(in crate::migrations) fn migrate_with_snapshot(
     path: &Path,
     apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
 ) -> Result<()> {
