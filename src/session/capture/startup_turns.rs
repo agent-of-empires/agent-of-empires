@@ -508,12 +508,6 @@ pub(crate) fn inspect_shell_syntax(input: &str) -> anyhow::Result<Vec<ShellWordI
     Ok(words)
 }
 
-pub(crate) fn expansion_cannot_produce_flag(word: &str) -> bool {
-    word.as_bytes()
-        .first()
-        .is_some_and(|byte| !matches!(byte, b'-' | b'*' | b'?' | b'[' | b'{' | b'}'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

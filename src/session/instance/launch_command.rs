@@ -7,7 +7,6 @@ use crate::session::capture::CodexRolloutScanLimit;
 pub(super) struct LaunchCommandParts {
     command: Option<String>,
     is_existing: bool,
-    omp_capture_plan: Option<OmpCapturePlan>,
     launch_env: LaunchEnvironment,
     fork_mints_child: bool,
     fork_child_capturable: bool,
@@ -24,7 +23,6 @@ pub(super) struct LaunchEnvironment {
 pub(super) struct PreparedLaunch {
     pub(super) command: Option<String>,
     pub(super) is_existing: bool,
-    pub(super) omp_capture_plan: Option<OmpCapturePlan>,
     pub(super) fork_mints_child: bool,
     /// Whether a minted child can be captured; if not, the launch spends the fork.
     pub(super) fork_child_capturable: bool,
@@ -1328,7 +1326,6 @@ impl Instance {
             LaunchCommandParts {
                 command,
                 is_existing,
-                omp_capture_plan,
                 mut launch_env,
                 fork_mints_child,
                 fork_child_capturable,
@@ -1355,11 +1352,6 @@ impl Instance {
                 .map(|environment| environment.env)
                 .unwrap_or_default();
         }
-        if omp_capture_plan.is_some() && !self.is_sandboxed() {
-            launch_env.pane.extend(omp_host_routing_environment(
-                &self.resolved_host_environment(),
-            ));
-        }
         let require_conversation_publication = execution
             .as_ref()
             .is_some_and(|execution| execution.binding.agent == "opencode")
@@ -1368,7 +1360,6 @@ impl Instance {
         Ok(PreparedLaunch {
             command,
             is_existing,
-            omp_capture_plan,
             launch_env,
             fork_mints_child,
             fork_child_capturable,
@@ -1733,15 +1724,6 @@ impl Instance {
                 .then(|| agent.and_then(|agent| resolved_yolo(agent, launch_context)))
                 .flatten();
 
-            let omp_capture_plan = execution
-                .and_then(|execution| execution.omp.as_ref())
-                .and_then(|context| {
-                    self.resolve_omp_capture_plan(
-                        context,
-                        snapshot.map(|snapshot| snapshot.runtime.kind),
-                    )
-                });
-
             // The guard is about the text the user or declaration wrote, before
             // AoE renders and pins it: quoting AoE adds for a model value or a
             // program path is not a shell construct.
@@ -1855,16 +1837,7 @@ impl Instance {
                 daemon_command.as_deref(),
                 !env_info.env.is_empty(),
             )?;
-            let launch_command = if let Some(plan) = omp_capture_plan.as_ref() {
-                let marked_tool_cmd = wrap_omp_launch(&tool_cmd, plan);
-                let marked_command = exec_command(
-                    &wrap_native_container_command(&marked_tool_cmd, execution, container_cwd)?,
-                    true,
-                );
-                gate_omp_launch(&raw_command, &marked_command, plan)
-            } else {
-                raw_command
-            };
+            let launch_command = raw_command;
             let runtime_cwd = runtime.cwd.to_str().context("runtime cwd is not UTF-8")?;
             let runtime_routing = runtime.routing.as_slice();
             let wrapped =
@@ -1872,7 +1845,6 @@ impl Instance {
             LaunchCommandParts {
                 command: Some(wrapped),
                 is_existing,
-                omp_capture_plan,
                 fork_mints_child,
                 fork_child_capturable,
                 launch_env: LaunchEnvironment {
@@ -2059,10 +2031,6 @@ impl Instance {
                     .and_then(|agent| resolved_yolo(agent, launch_context))
             })
             .flatten();
-        let omp_capture_plan = execution
-            .and_then(|execution| execution.omp.as_ref())
-            .and_then(|context| self.resolve_omp_capture_plan(context, None));
-
         let fallback_profile;
         let profile = if let Some(execution) = execution {
             execution.inputs.profile.as_str()
@@ -2160,12 +2128,7 @@ impl Instance {
                         env_prefix,
                         wrap_prime_launch(&cmd, execution, None, false)?
                     );
-                    let command = if let Some(plan) = omp_capture_plan.as_ref() {
-                        let marked_command = wrap_omp_host_launch(&env_prefix, &cmd, plan);
-                        gate_omp_launch(&raw_command, &marked_command, plan)
-                    } else {
-                        raw_command
-                    };
+                    let command = raw_command;
                     Ok(LaunchCommandParts {
                         command: if let Some(snapshot) = host_command
                             .as_ref()
@@ -2197,7 +2160,6 @@ impl Instance {
                             ))
                         },
                         is_existing,
-                        omp_capture_plan,
                         fork_mints_child,
                         fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
@@ -2208,7 +2170,6 @@ impl Instance {
                 None => Ok(LaunchCommandParts {
                     command: None,
                     is_existing: false,
-                    omp_capture_plan,
                     fork_mints_child,
                     fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
@@ -2268,12 +2229,7 @@ impl Instance {
                 env_prefix,
                 wrap_prime_launch(&cmd, execution, None, false)?
             );
-            let command = if let Some(plan) = omp_capture_plan.as_ref() {
-                let marked_command = wrap_omp_host_launch(&env_prefix, &cmd, plan);
-                gate_omp_launch(&raw_command, &marked_command, plan)
-            } else {
-                raw_command
-            };
+            let command = raw_command;
             Ok(LaunchCommandParts {
                 command: if let Some(snapshot) = host_command
                     .as_ref()
@@ -2303,7 +2259,6 @@ impl Instance {
                     ))
                 },
                 is_existing,
-                omp_capture_plan,
                 fork_mints_child,
                 fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
@@ -3227,9 +3182,6 @@ mod tests {
     fn managed_resume_refuses_unattestable_execution_without_changing_identity() {
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-        let _omp_env = crate::session::test_support::EnvGuard::unset(
-            &crate::session::capture::OMP_STORE_ENV_KEYS,
-        );
         let codex_home = root.path().join("codex");
         std::fs::create_dir_all(&codex_home).unwrap();
         let _env = crate::session::test_support::EnvGuard::set(&[
@@ -3260,63 +3212,16 @@ mod tests {
                     Some("original-generation")
                 );
             }
-            if tool == "omp" {
-                let mut inst = tool_instance(tool, project.to_str().unwrap());
-                let native = inst.resolve_native_execution(None).unwrap();
-                let store = &native.binding.stores[0];
-                assert!(store.starts_with(root.path().canonicalize().unwrap()));
-                let transcript = store.join(format!("original/time_{sid}.jsonl"));
-                std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-                let foreign = root.path().join("foreign");
-                std::fs::create_dir_all(&foreign).unwrap();
-                for cwd in [&project, &foreign] {
-                    std::fs::write(
-                        &transcript,
-                        format!(
-                            "{}\n",
-                            serde_json::json!({"type":"session","id":sid,"cwd":cwd})
-                        ),
-                    )
-                    .unwrap();
-                    let binding = inst
-                        .asserted_resume_binding(sid, Some(&transcript))
-                        .unwrap();
-                    inst.set_agent_conversation(Some(sid.into()), Some(binding), None);
-                    let before = inst.conversation_state();
-                    let prepared = inst.prepare_launch_command(before.clone());
-                    if cwd == &project {
-                        let prepared = prepared.unwrap();
-                        assert!(
-                            prepared.is_existing,
-                            "a bound transcript must resume, not start fresh"
-                        );
-                        assert_eq!(
-                            prepared.execution.unwrap().omp.unwrap().layout.sessions,
-                            transcript.parent().unwrap().canonicalize().unwrap()
-                        );
-                    } else {
-                        assert!(prepared.is_err(), "a foreign working directory must refuse");
-                    }
-                    assert_eq!(inst.conversation_state(), before);
-                }
-                std::fs::remove_file(&transcript).unwrap();
-                let before = inst.conversation_state();
-                assert!(inst.prepare_launch_command(before.clone()).is_err());
-                assert_eq!(inst.conversation_state(), before);
-            }
         }
     }
 
-    /// A positional OMP argument is a turn. The pane that opened the conversation
-    /// sends it once; a relaunch resumes instead of sending it again.
+    /// Without its plugin, OMP still launches, but claims no conversation.
     #[test]
     #[serial_test::serial]
-    fn omp_relaunch_keeps_its_flags_but_not_the_startup_prompt() {
+    fn bundled_omp_fallback_launches_without_a_managed_conversation() {
         let root = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(&root.path().join("app"));
-        let _omp_env = crate::session::test_support::EnvGuard::unset(
-            &crate::session::capture::OMP_STORE_ENV_KEYS,
-        );
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let _env =
             crate::session::test_support::EnvGuard::set(&[("HOME", root.path().to_path_buf())]);
         let project = root.path().join("project");
@@ -3325,6 +3230,51 @@ mod tests {
             root.path(),
             "omp",
             "#!/bin/sh\nexit 0\n",
+        );
+        let mut fresh = tool_instance("omp", project.to_str().unwrap());
+        assert!(fresh.resolve_native_execution(None).is_err());
+        let prepared = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .unwrap();
+        assert!(prepared.execution.is_none());
+        assert!(prepared.command.unwrap().contains("omp"));
+    }
+
+    /// A positional OMP argument is a turn. The pane that opened the conversation
+    /// sends it once; a relaunch resumes instead of sending it again.
+    #[test]
+    #[serial_test::serial]
+    fn omp_relaunch_keeps_its_flags_but_not_the_startup_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(&root.path().join("app"));
+        let _env =
+            crate::session::test_support::EnvGuard::set(&[("HOME", root.path().to_path_buf())]);
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _omp = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        crate::session::test_support::install_agent_plugin(
+            "agent-of-empires.omp",
+            r#"
+id = "agent-of-empires.omp"
+name = "OMP"
+version = "1.0.0"
+api_version = 75
+[[agent_integrations]]
+tool = "omp"
+command = "omp"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
         );
         let sid = "11111111-2222-4333-8444-555555555555";
         let extra_args = "--model haiku 'Reply with exactly: ok'";
@@ -3341,33 +3291,18 @@ mod tests {
         let mut resumed = tool_instance("omp", project.to_str().unwrap());
         resumed.extra_args = extra_args.into();
         let native = resumed.resolve_native_execution(None).unwrap();
-        let transcript = native.binding.stores[0].join(format!("original/time_{sid}.jsonl"));
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        std::fs::write(
-            &transcript,
-            format!(
-                "{}\n",
-                serde_json::json!({"type":"session","id":sid,"cwd":project})
-            ),
-        )
-        .unwrap();
-        let binding = resumed
-            .asserted_resume_binding(sid, Some(&transcript))
-            .unwrap();
+        let binding = ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(native.binding.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        };
         // A custom command that ends on a value-taking option keeps the value
         // that this session supplies in its extra args.
         let mut custom = resumed.clone();
         custom.command = "omp --model".into();
         custom.extra_args = "haiku 'Reply with exactly: ok'".into();
-        custom.set_agent_conversation(
-            Some(sid.into()),
-            Some(
-                resumed
-                    .asserted_resume_binding(sid, Some(&transcript))
-                    .unwrap(),
-            ),
-            None,
-        );
+        custom.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
         assert_eq!(custom.launch_extra_args(None), "haiku");
         // A command whose last word is a consumed value leaves no pending option,
         // so the message here is still a message.
@@ -3418,24 +3353,14 @@ mod tests {
         let mut stored = resumed.clone();
         stored.command = "omp --model haiku 'Reply with exactly: ok'".into();
         stored.extra_args = String::new();
-        let command = stored
-            .prepare_launch_command(stored.conversation_state())
-            .unwrap()
-            .command
-            .expect("resume command");
-        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        let command = stored.launch_base_command(stored.get_launch_command());
         assert!(command.contains("--model haiku"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");
 
         let mut supplied = stored.clone();
         supplied.command = "omp --model haiku 'Reply with exactly: ok' 'and then stop'".into();
         supplied.command_delivered_turns = Some(vec!["Reply with exactly: ok".into()]);
-        let command = supplied
-            .prepare_launch_command(supplied.conversation_state())
-            .unwrap()
-            .command
-            .expect("resume command");
-        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        let command = supplied.launch_base_command(supplied.get_launch_command());
         assert!(command.contains("--model haiku"), "{command}");
         assert!(command.contains("and then stop"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");

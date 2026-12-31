@@ -26,9 +26,8 @@ use crate::tmux;
 use crate::session::capture::{
     codex_poll_fn_sandboxed_store, gemini_poll_fn_sandboxed_store, generate_session_uuid,
     hermes_poll_fn_sandboxed_store, is_valid_session_id, kimi_poll_fn_sandboxed_store,
-    omp_host_routing_environment, omp_sandbox_launch_marker, prime_agent_poll_fn_sandboxed,
-    reject_omp_secret_args, validated_session_id, OmpCaptureMetadata, OmpCapturePlan,
-    OmpCliCaptureOptions, PrimeRootPublication,
+    prime_agent_poll_fn_sandboxed, reject_omp_secret_args, validated_session_id,
+    OmpCaptureMetadata, PrimeRootPublication,
 };
 mod accessors;
 pub use accessors::generate_id;
@@ -203,10 +202,9 @@ pub use hooks::{
     sidecar_host_config_path_for, HostHookDisclosure,
 };
 use launch_command::{
-    append_resume_flags, build_fork_flags, parse_launch_command, shell_stdin_command,
-    splice_subcommand_or_append, PreparedLaunch,
+    append_resume_flags, build_fork_flags, parse_launch_command, splice_subcommand_or_append,
+    PreparedLaunch,
 };
-use omp::{gate_omp_launch, wrap_omp_host_launch, wrap_omp_launch};
 use pane_status::{pane_error_line, resolve_detected_status, summarize_error_from_pane};
 
 use status::{
