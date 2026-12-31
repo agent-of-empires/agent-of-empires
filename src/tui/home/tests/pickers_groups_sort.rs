@@ -3128,6 +3128,98 @@ async fn refused_send_waits_for_namespace_resolution() {
     }
 }
 
+/// A plain namespace operation does not choose a new row when it finishes.
+/// A user who navigated meanwhile should not get the old row's composer.
+#[tokio::test]
+#[serial]
+async fn refused_send_stays_with_its_owner_after_navigation() {
+    use crate::daemon::{GroupLocation, MutationReceipt, NamespaceMutation, NamespaceOutcome};
+    use crate::tui::home::{live_send::LiveSendTarget, NamespaceIntent};
+    let (_temp, _guard) = test_home();
+    let mut owner = Instance::new("visible", "/tmp/owner");
+    owner.source_profile = "test".into();
+    let mut other = Instance::new("other", "/tmp/other");
+    other.source_profile = "test".into();
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|rows, groups| {
+            *rows = vec![owner.clone(), other.clone()];
+            let mut group = Group::new("collapsed", "collapsed");
+            group.collapsed = true;
+            *groups = vec![group];
+            Ok(())
+        })
+        .unwrap();
+    let state = native_state(&["test"]).await;
+    let mut view = test_view(Some("test"));
+    apply_published(&mut view, &state).await;
+    view.select_session_by_id(&owner.id);
+    let mut respond = view.session_feed.namespace_driver_for_test();
+    view.set_group_collapsed(
+        GroupLocation {
+            profile: "test".into(),
+            path: "collapsed".into(),
+        },
+        false,
+        NamespaceIntent::Plain,
+    )
+    .unwrap();
+    let refusal = view
+        .prepare_send_target(&owner.id, LiveSendTarget::Agent, "draft".into(), None)
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("namespace change pending"),
+        "{refusal}"
+    );
+    assert_eq!(view.info_dialog.as_ref().unwrap().title(), "Send Failed");
+    view.handle_key(key(KeyCode::Enter), None);
+    assert!(view.session_feed.namespace_blocked());
+    assert!(view.refused_send_belongs_to(&owner.id));
+    view.select_session_by_id(&other.id);
+
+    let (status, headers, body) = request_with_headers(
+        &state,
+        "PATCH",
+        "/api/groups/collapse",
+        serde_json::json!({"group":{"profile":"test","path":"collapsed"},"collapsed":false}),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(matches!(
+        respond(Ok(MutationReceipt {
+            cursor: receipt_cursor(&headers),
+            outcome: NamespaceOutcome::Committed,
+        })),
+        Some(NamespaceMutation::CollapseGroup(command))
+            if command.group.profile == "test" && command.group.path == "collapsed" && !command.collapsed
+    ));
+    view.apply_session_feed();
+    apply_published(&mut view, &state).await;
+    view.apply_session_feed();
+    assert!(!view.session_feed.namespace_blocked());
+    assert_eq!(view.selected_session.as_deref(), Some(other.id.as_str()));
+    assert!(view.send_message_dialog.is_none());
+    assert!(!view.refused_send_belongs_to(&owner.id));
+    assert!(view
+        .status_flash_text()
+        .is_some_and(|text| text.contains("kept as a draft")));
+    assert!(!view
+        .send_drafts
+        .contains_key(&(other.id.clone(), LiveSendTarget::Agent)));
+    assert!(respond(Err("must not replay the collapse".into())).is_none());
+
+    view.select_session_by_id(&owner.id);
+    view.open_send_dialog_for(owner.id.clone(), &owner.title, LiveSendTarget::Agent, None);
+    let Some(Action::SendMessage(id, text)) = view.handle_key(key(KeyCode::Enter), None) else {
+        panic!("expected the original draft");
+    };
+    assert_eq!((&id, text.as_str()), (&owner.id, "draft"));
+    let target = view.take_send_target();
+    let mut capture = view.session_feed.capture_request_driver_for_test();
+    view.prepare_send_target(&id, target, text, None).unwrap();
+    assert_eq!(capture().expect("owner's send is admitted").id, owner.id);
+}
+
 /// A refused reveal retains its real collapse request. Retry commits it and
 /// restores the selected row before the unrelated send composer is reopened.
 #[tokio::test]

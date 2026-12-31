@@ -524,7 +524,7 @@ impl HomeView {
         if self.has_dialog()
             || self.runtime_dialog_input_blocked()
             || self.pending_indeterminate_resolution.is_some()
-            || self.session_feed.namespace_indeterminate()
+            || self.session_feed.namespace_blocked()
             || self.namespace_dialog_pending
             || self.retained_reveal_dialog_pending
             || !self.deferred_refusal_dialog.is_empty()
@@ -535,7 +535,7 @@ impl HomeView {
         {
             return false;
         }
-        let Some((id, ..)) = self.refused_send.as_ref() else {
+        let Some((id, target, _, message, _)) = self.refused_send.as_ref() else {
             return false;
         };
         if self
@@ -545,7 +545,16 @@ impl HomeView {
         {
             return false;
         }
-        self.reopen_refused_send();
+        // The user can navigate while a plain namespace change is in flight.
+        // Never open the old row's composer over a new selection. If the row
+        // vanished, the refusal itself can still hold the only copy of the text.
+        if self.selected_session.as_deref() != Some(id.as_str())
+            && self.send_drafts.get(&(id.clone(), target.clone())) == Some(message)
+        {
+            self.keep_refused_send_as_draft();
+        } else {
+            self.reopen_refused_send();
+        }
         self.refused_send.is_none()
     }
 
