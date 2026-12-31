@@ -124,7 +124,6 @@ function draftsWithin(sessionId: string, entry: string): [string, FileDraft][] {
   });
 }
 
-/** The draft texts at or below an entry that the user agreed to discard. */
 /** Per draft, the text agreed to be discarded and how many saves had been pressed by then. */
 export type FileEditsConsent = ReadonlyMap<string, { text: string; saves: number }>;
 
