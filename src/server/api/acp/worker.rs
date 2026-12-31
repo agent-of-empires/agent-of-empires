@@ -323,7 +323,7 @@ pub async fn spawn_acp(
         crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
         if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
             if let Some(starting) = starting {
-                starting.fail(&agent, &e);
+                starting.fail(&e);
             }
             return supervisor_error_response("spawn failed", &e);
         }
@@ -884,7 +884,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         }
         Err(e) => {
             if let Some(starting) = starting {
-                starting.fail(&agent, &e);
+                starting.fail(&e);
             }
             if restart.is_cancelled() {
                 return cancelled(installed_turn).await;

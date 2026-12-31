@@ -249,6 +249,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(ResumeReservationOutcome::Reserved(ResumeReservation {
             lease,
             expected_lifecycle_generation: None,
+            scheduled_wake: false,
             manual_rate_limit_resume: None,
             attach_record,
             lifecycle: Arc::clone(&self.lifecycle),
@@ -256,11 +257,151 @@ impl<S: BroadcastSink> Supervisor<S> {
         }))
     }
 
-    /// Spawn body, run under the reservation from `begin_resume`.
+    /// Publish the final outcome before releasing the admitted launch's lease.
     pub async fn spawn_inner(
         &self,
         mut req: SpawnRequest,
         reservation: ResumeReservation,
+    ) -> Result<(), SupervisorError> {
+        let mut incompatible_command = None;
+        let result = self
+            .spawn_attempt(&mut req, &reservation, &mut incompatible_command)
+            .await;
+        let Err(mut error) = result else {
+            return Ok(());
+        };
+        let reap = error.is_final_startup_failure()
+            || matches!(
+                error,
+                SupervisorError::Acp(
+                    AcpError::RateLimited(_) | AcpError::AdapterDefinitionChanged { .. }
+                )
+            );
+        if let Err(refusal) = self
+            .report_failed_spawn(&req, &reservation, &error, incompatible_command)
+            .await
+        {
+            error = refusal;
+        }
+        if reap {
+            self.reap_failed_launch(reservation.lease()).await;
+        }
+        if matches!(error, SupervisorError::Acp(AcpError::RateLimited(_)))
+            && !reservation.lease().defers_rate_limit_rejection()
+        {
+            self.rate_limit_wake.notify_one();
+        }
+        Err(error)
+    }
+
+    async fn report_failed_spawn(
+        &self,
+        req: &SpawnRequest,
+        reservation: &ResumeReservation,
+        error: &SupervisorError,
+        incompatible_command: Option<String>,
+    ) -> Result<(), SupervisorError> {
+        let lease = reservation.lease();
+        let rate_limited = matches!(error, SupervisorError::Acp(AcpError::RateLimited(_)));
+        if !error.is_final_startup_failure() && !rate_limited {
+            return Ok(());
+        }
+        if rate_limited && lease.defers_rate_limit_rejection() {
+            return Ok(());
+        }
+        // A failed capture has no durable authority under which to report.
+        if req.source_profile.is_some() && req.launch_admission.is_none() {
+            return Ok(());
+        }
+        let mut events = Vec::with_capacity(2);
+        match error {
+            SupervisorError::Acp(AcpError::RateLimited(error)) => {
+                events.push(Event::RateLimit {
+                    info: (**error).clone(),
+                });
+                events.push(Event::Stopped {
+                    reason: "rate_limited".into(),
+                    initiator: None,
+                });
+            }
+            _ => {
+                let message = match error {
+                    SupervisorError::Acp(AcpError::IncompatibleAgent(error)) => {
+                        events.push(Event::IncompatibleAgent {
+                            detail: error.detail.clone(),
+                        });
+                        error.message.clone()
+                    }
+                    _ => error.to_string(),
+                };
+                events.push(Event::AgentStartupError {
+                    message,
+                    cause: error.startup_cause(),
+                    scheduled_wake: reservation.scheduled_wake,
+                });
+            }
+        }
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let lease = lease.clone();
+        let sink = Arc::clone(&self.sink);
+        let incompatible_binaries = Arc::clone(&self.incompatible_binaries);
+        let counter = super::session_seq(&self.next_seqs, &req.session_id);
+        let session_id = req.session_id.clone();
+        let receipts = with_durable_row(
+            req.launch_admission.clone(),
+            session_id.clone(),
+            false,
+            move || {
+                super::sink::blocking_io(|| loop {
+                    let table = lock_recover(&lifecycle);
+                    if !table.construction_is_pending(&lease)
+                        || lease.cancellation().is_cancelled()
+                        || table.cancel_requested(&lease).is_some()
+                    {
+                        return Ok(None);
+                    }
+                    let Some(mut last) = super::try_lock_recover(&counter.next) else {
+                        drop(table);
+                        drop(lock_recover(&counter.next));
+                        continue;
+                    };
+                    let first = counter.allocate(&mut last);
+                    if let Some(command) = incompatible_command {
+                        lock_recover(&incompatible_binaries).insert(session_id.clone(), command);
+                    }
+                    drop(table);
+                    let receipts = events
+                        .iter()
+                        .enumerate()
+                        .map(|(index, event)| {
+                            let seq = if index == 0 {
+                                first
+                            } else {
+                                counter.allocate(&mut last)
+                            };
+                            sink.queue_persisted_in_life(&session_id, seq, event, counter.life)
+                        })
+                        .collect::<Vec<_>>();
+                    return Ok(Some(receipts));
+                })
+            },
+        )
+        .await?;
+        let Some(receipts) = receipts else {
+            return Err(SupervisorError::spawn_cancelled(&req.session_id));
+        };
+        for receipt in receipts {
+            // The sink reports a failed save; preserve the launch's original API error.
+            let _ = receipt.wait();
+        }
+        Ok(())
+    }
+
+    async fn spawn_attempt(
+        &self,
+        req: &mut SpawnRequest,
+        reservation: &ResumeReservation,
+        incompatible_command: &mut Option<String>,
     ) -> Result<(), SupervisorError> {
         if self.native_admission_required
             && req.source_profile.is_none()
@@ -343,12 +484,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         match setup {
             AdapterSetup::Ready => {}
-            AdapterSetup::Failed(error) => {
-                publish_rejection(&error, |event| {
-                    self.publish_next(session_id, &event);
-                });
-                return Err(SupervisorError::Acp(error));
-            }
+            AdapterSetup::Failed(error) => return Err(SupervisorError::Acp(error)),
             AdapterSetup::Cancelled => {
                 drop(warmup_guard);
                 return Err(self.cancelled_spawn(&lease).await);
@@ -501,18 +637,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(self.cancelled_spawn(&lease).await);
                 }
                 if blames_adapter_binary(&err) {
-                    self.mark_incompatible_binary(session_id, &config.spec.command);
-                }
-                let deferred =
-                    matches!(err, AcpError::RateLimited(_)) && lease.defers_rate_limit_rejection();
-                if !deferred {
-                    publish_rejection(&err, |event| {
-                        self.publish_next(session_id, &event);
-                    });
-                }
-                self.reap_failed_launch(&lease).await;
-                if matches!(err, AcpError::RateLimited(_)) && !deferred {
-                    self.rate_limit_wake.notify_one();
+                    *incompatible_command = Some(config.spec.command.clone());
                 }
                 return Err(SupervisorError::Acp(err));
             }
@@ -618,8 +743,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    /// The failed-launch tail for a re-admission that refuses: a stop that landed
-    /// owns the outcome, otherwise the refusal is published before the reap.
+    /// A stop that landed during re-admission owns its outcome.
     #[track_caller]
     fn refused_readmission<'a>(
         &'a self,
@@ -636,12 +760,6 @@ impl<S: BroadcastSink> Supervisor<S> {
                 self.reap_failed_launch(lease).await;
                 return SupervisorError::spawn_cancelled_at(session_id, site);
             }
-            if let SupervisorError::Acp(err) = &error {
-                publish_rejection(err, |event| {
-                    self.publish_next(session_id, &event);
-                });
-            }
-            self.reap_failed_launch(lease).await;
             error
         }
     }
@@ -923,7 +1041,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     async fn install_worker(
         &self,
         session_id: &str,
-        reservation: ResumeReservation,
+        reservation: &ResumeReservation,
         client: Arc<AcpClient>,
         inbound: mpsc::Receiver<Event>,
         installation: (
@@ -1044,7 +1162,6 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let _ = resuming.resume_task_tailing(open_tasks).await;
             }
         }
-        drop(reservation);
         self.worker_notify.notify_waiters();
         Ok(client)
     }
@@ -1353,7 +1470,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let container = enabled_container(sandbox.as_ref().map(|(info, _)| info));
         self.install_worker(
             &session_id,
-            reservation,
+            &reservation,
             client,
             inbound,
             (Some(identity), context_reset, container, pinned),
@@ -4135,9 +4252,10 @@ time.sleep(60)
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn spawn_rejects_unknown_agents_and_running_sessions() {
+    async fn spawn_reports_unknown_agents_and_invalid_commands_but_refuses_running_sessions() {
         let _home = isolate_home();
-        let sup = Supervisor::new(VecSink::new());
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
         let mut req = spawn_request("s-1");
         req.agent = "no-such-agent".into();
         assert!(matches!(
@@ -4147,6 +4265,17 @@ time.sleep(60)
             )
             .await,
             Err(SupervisorError::UnknownAgent(_))
+        ));
+        let mut req = spawn_request("s-command");
+        (req.agent, req.tool) = ("opencode".into(), "opencode".into());
+        req.agent_command_override = Some(super::super::AgentCommandOverride {
+            logical_tool: "opencode".into(),
+            command: "'".into(),
+        });
+        assert!(matches!(
+            sup.spawn(req, worker_registry::ResumeAuthority::Explicit)
+                .await,
+            Err(SupervisorError::InvalidAgentCommand(_))
         ));
 
         sup.test_insert_worker("s-1").await;
@@ -4158,6 +4287,253 @@ time.sleep(60)
             .await,
             Err(SupervisorError::AlreadyRunning(_))
         ));
+        assert_eq!(
+            sink.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, event)| matches!(event, Event::AgentStartupError { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_admitted_launches_report_once_per_attempt_with_the_original_cause() {
+        let _home = isolate_home();
+        let failures = std::collections::VecDeque::from([
+            AcpError::Spawn("generic failure".into()),
+            AcpError::Spawn("generic failure".into()),
+            AcpError::AuthRequired("authentication required".into()),
+            AcpError::AgentCliMissing {
+                agent: "claude".into(),
+                message: "install claude".into(),
+            },
+            AcpError::AdapterUnavailable {
+                adapter: "claude-code-acp".into(),
+                reason: crate::acp::state::AdapterUnavailable::AutoInstallOff,
+                repair: Some("aoe doctor --fix".into()),
+                message: "install the adapter".into(),
+            },
+            AcpError::AdapterSetup {
+                adapter: "claude-code-acp".into(),
+                repair: "aoe doctor --fix".into(),
+                message: "setup failed".into(),
+            },
+            bad_hello(),
+        ]);
+        let expected: Vec<_> = failures.iter().map(|error| error.startup_cause()).collect();
+        let failures = std::sync::Mutex::new(failures);
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone()).with_launcher(Arc::new(move |_, _| {
+            let error = failures.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Err(error) })
+        }));
+        for (index, cause) in expected.iter().enumerate() {
+            let mut reservation = sup
+                .reserve_spawn(
+                    "s-failed",
+                    ResumeKind::SpawnFirst,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            reservation.scheduled_wake = index % 2 == 0;
+            let result = sup
+                .spawn_inner(spawn_request("s-failed"), reservation)
+                .await;
+            assert!(result.unwrap_err().is_final_startup_failure());
+            let frames = sink.frames.lock().unwrap();
+            let errors: Vec<_> = frames
+                .iter()
+                .filter_map(|(_, _, event)| match event {
+                    Event::AgentStartupError {
+                        cause,
+                        scheduled_wake,
+                        ..
+                    } => Some((cause, *scheduled_wake)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(errors.len(), index + 1);
+            assert_eq!(errors[index], (cause, index % 2 == 0));
+        }
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|(_, _, event)| matches!(event, Event::IncompatibleAgent { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_adapter_setup_reports_once_without_launching() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = isolate_home();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        crate::session::test_support::install_zeta_acp_plugin(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\nupstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n",
+        );
+        let sink = VecSink::new();
+        let (launcher, launches) = counting_failing_launcher();
+        let sup = Supervisor::new(sink.clone())
+            .with_launcher(launcher)
+            .with_adapter_installer(Arc::new(|_| {
+                Box::pin(async {
+                    Err(AcpError::AdapterSetup {
+                        adapter: "zeta-acp".into(),
+                        repair: "aoe doctor --fix".into(),
+                        message: "setup failed".into(),
+                    })
+                })
+            }));
+        let mut request = spawn_request("s-setup-failed");
+        (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+        let result = sup
+            .spawn(request, worker_registry::ResumeAuthority::Explicit)
+            .await;
+        assert!(matches!(
+            result,
+            Err(SupervisorError::Acp(AcpError::AdapterSetup { .. }))
+        ));
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let frames = sink.frames.lock().unwrap();
+        let errors: Vec<_> = frames
+            .iter()
+            .filter_map(|(_, _, event)| match event {
+                Event::AgentStartupError { cause, .. } => Some(cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            [&Some(crate::acp::state::StartupCause::AdapterSetupFailed {
+                adapter: "zeta-acp".into(),
+                repair: Some("aoe doctor --fix".into()),
+            })]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_launch_under_cancellation_or_stale_durable_authority_is_silent() {
+        for stale_row in [false, true] {
+            let _home = isolate_home();
+            let mut row = crate::session::Instance::new("s-fenced", "/tmp");
+            row.id = "s-fenced".into();
+            row.view = crate::session::View::Structured;
+            let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+            storage
+                .update(|rows, _| {
+                    rows.push(row.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let gate = Gate::default();
+            let (entered, open) = (gate.entered.clone(), gate.open.clone());
+            let sink = VecSink::new();
+            let sup = Arc::new(Supervisor::new(sink.clone()).with_launcher(Arc::new(
+                move |_, _| {
+                    let (entered, open) = (entered.clone(), open.clone());
+                    Box::pin(async move {
+                        entered.notify_one();
+                        open.notified().await;
+                        Err(AcpError::AuthRequired("authentication required".into()))
+                    })
+                },
+            )));
+            let reservation = sup
+                .reserve_spawn(
+                    "s-fenced",
+                    ResumeKind::SpawnFirst,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            let cancellation = reservation.cancellation().clone();
+            let mut request = spawn_request("s-fenced");
+            request.source_profile = Some(row.source_profile.clone());
+            let launching = {
+                let sup = sup.clone();
+                tokio::spawn(async move { sup.spawn_inner(request, reservation).await })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .unwrap();
+            if stale_row {
+                let _lock = storage.acquire_instance_lifecycle_lock("s-fenced").unwrap();
+                storage
+                    .update(|rows, _| {
+                        rows[0].lifecycle_generation += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+            } else {
+                cancellation.cancel();
+            }
+            gate.open.notify_one();
+            let result = launching.await.unwrap();
+            assert!(
+                matches!(result, Err(SupervisorError::SpawnCancelled(_))),
+                "{result:?}"
+            );
+            assert!(!sink
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. })));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rate_limited_launch_parks_or_defers_without_a_startup_error() {
+        for deferred in [false, true] {
+            let _home = isolate_home();
+            let sink = VecSink::new();
+            let sup = Supervisor::new(sink.clone()).with_launcher(Arc::new(|_, _| {
+                Box::pin(async {
+                    Err(AcpError::RateLimited(Box::new(
+                        crate::acp::state::RateLimitInfo::undated(),
+                    )))
+                })
+            }));
+            let reservation = sup
+                .reserve_spawn(
+                    "s-limited",
+                    ResumeKind::SpawnFirst,
+                    worker_registry::ResumeAuthority::Explicit,
+                )
+                .await
+                .unwrap();
+            if deferred {
+                reservation.lease().defer_rate_limit_rejection();
+            }
+            let result = sup
+                .spawn_inner(spawn_request("s-limited"), reservation)
+                .await;
+            assert!(matches!(
+                result,
+                Err(SupervisorError::Acp(AcpError::RateLimited(_)))
+            ));
+            let frames = sink.frames.lock().unwrap();
+            assert!(!frames
+                .iter()
+                .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. })));
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|(_, _, event)| matches!(event, Event::RateLimit { .. }))
+                    .count(),
+                usize::from(!deferred)
+            );
+            assert_eq!(frames.iter().filter(|(_, _, event)| matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited")).count(), usize::from(!deferred));
+        }
     }
 
     #[tokio::test]
@@ -7058,6 +7434,53 @@ time.sleep(60)
         }
         assert_eq!(configs.len(), 1);
         assert!(degraded_notices(&events).is_empty());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::AgentStartupError { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::IncompatibleAgent { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn neutral_boot_reports_only_the_final_failed_launch() {
+        let (result, configs, events) = spawn_with_proxy(
+            "s-neutral-final",
+            ProxyFailurePolicy::NeutralBoot,
+            vec![
+                Err(bad_hello()),
+                Err(AcpError::AuthRequired("authentication required".into())),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SupervisorError::Acp(AcpError::AuthRequired(_)))
+        ));
+        assert_eq!(configs.len(), 2);
+        let errors: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::AgentStartupError { cause, .. } => Some(cause),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            [&Some(crate::acp::state::StartupCause::AuthRequired)]
+        );
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Event::IncompatibleAgent { .. })));
     }
 
     #[tokio::test]
@@ -7103,6 +7526,9 @@ time.sleep(60)
         let installs = harness.installs.as_ref().unwrap().lock().unwrap().clone();
         assert_eq!(installs, [("pi-acp".to_string(), 1)]);
         assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Event::AgentStartupError { .. })));
         let at_launch = harness.signals_at_launch.lock().unwrap();
         assert!(at_launch[0].is_empty());
         assert!(

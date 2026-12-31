@@ -282,6 +282,21 @@ impl SupervisorError {
             _ => None,
         }
     }
+
+    /// A final launch failure, rather than a refusal, cancellation or provider limit.
+    pub fn is_final_startup_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownAgent(_)
+                | Self::AgentRetired(_)
+                | Self::AgentNotAllowed(_)
+                | Self::InvalidAgentCommand(_)
+                | Self::Acp(_)
+        ) && !matches!(
+            self,
+            Self::Acp(AcpError::RateLimited(_) | AcpError::AdapterDefinitionChanged { .. })
+        )
+    }
 }
 
 /// What the caller does with prompt text after it was published.
@@ -446,6 +461,8 @@ pub struct Supervisor<S: BroadcastSink> {
 pub struct ResumeReservation {
     lease: Lease,
     pub expected_lifecycle_generation: Option<u64>,
+    /// The launch exists only to deliver a due scheduled prompt.
+    pub scheduled_wake: bool,
     /// Set only after the explicit restart has secured the next turn on disk.
     pub manual_rate_limit_resume: Option<crate::time::Timestamp>,
     attach_record: Option<Box<crate::process::worker_registry::WorkerRecord>>,

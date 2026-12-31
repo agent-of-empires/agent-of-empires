@@ -1166,9 +1166,16 @@ pub(crate) async fn spawn_structured_session(
                         refused => refused,
                     };
                     let source_profile_for_spawn = Some(source_profile);
-                    let mut launch_cause = None;
                     let spawned = match validation {
-                        Err(error) => Err(error),
+                        Err(error) => {
+                            report_failed_create_preparation(
+                                &service_for_check,
+                                &id,
+                                origin,
+                                &error,
+                            );
+                            Err(error)
+                        }
                         Ok(()) => supervisor
                             .spawn_inner(
                                 crate::acp::supervisor::SpawnRequest {
@@ -1213,21 +1220,11 @@ pub(crate) async fn spawn_structured_session(
                             )
                             .await
                             .map_err(|error| {
-                                launch_cause = error.startup_cause();
                                 anyhow::anyhow!(crate::server::api::structured_spawn_error_message(
                                     &error, &agent
                                 ))
                             }),
                     };
-                    if let Err(error) = &spawned {
-                        report_failed_auto_spawn(
-                            &service_for_check,
-                            &id,
-                            origin,
-                            error,
-                            launch_cause,
-                        );
-                    }
                     let settled =
                         finish_structured_launch(&spawn_state, native, &id, generation, spawned)
                             .await;
@@ -1261,15 +1258,12 @@ pub(crate) async fn spawn_structured_session(
     }
 }
 
-/// Reports an auto-spawn after a create that did not start: the startup error every client
-/// shows, and for a launch refused for the sandbox login the hold that releases it when the
-/// login appears (a push notice only for an unattended origin).
-fn report_failed_auto_spawn(
+/// Reports preparation that failed before the supervisor could start a created session.
+fn report_failed_create_preparation(
     service: &SessionService,
     id: &str,
     origin: crate::server::sandbox_login::LaunchOrigin,
     error: &anyhow::Error,
-    cause: Option<crate::acp::state::StartupCause>,
 ) {
     if let Some(blocked) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
         tracing::warn!(target: "acp.supervisor", session = %id,
@@ -1283,7 +1277,7 @@ fn report_failed_auto_spawn(
     service.acp_supervisor.publish_startup_error_with_cause(
         id,
         crate::server::acp_sandbox::launch_error_text(error),
-        cause.or_else(|| crate::acp::state::StartupCause::of_launch_error(error)),
+        crate::acp::state::StartupCause::of_launch_error(error),
     );
 }
 

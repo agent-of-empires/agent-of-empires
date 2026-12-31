@@ -1748,11 +1748,33 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_respawn_request_waits_out_a_teardown_in_flight() {
+        use crate::acp::acp_client::AcpError;
+        use crate::server::test_support as support;
         let id = "s-req";
-        let (_home, state, _project) = test_state(id);
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = test_fixtures::structured_instance(id, project.path().to_str().unwrap());
+        row.agent_name = Some("codex".into());
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(|_, _| {
+            Box::pin(async {
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: "Install codex before starting this Session.".into(),
+                })
+            })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+        support::seed_native_rows_for_test(&state).await;
         let mut tick = Tick::default();
         tick.run(&state).await;
         let attempts = startup_errors(&state, id);
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            test_fixtures::newest_startup_cause(&state, id),
+            Some(StartupCause::AgentCliMissing {
+                agent: "codex".into()
+            })
+        );
         assert!(tick.attempted.contains(id), "precondition");
 
         let lease = state.acp_supervisor.test_hold_stopping(id).unwrap();

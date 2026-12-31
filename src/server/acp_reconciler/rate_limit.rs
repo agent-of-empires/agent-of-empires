@@ -1058,6 +1058,49 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_failed_scheduled_launch_is_reported_and_charged_once() {
+        use crate::acp::{acp_client::AcpError, state::StartupCause};
+        use crate::server::{acp_reconciler::test_fixtures, test_support as support};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "scheduled-launch-failure";
+        let mut row = test_fixtures::structured_instance(id, project.path().to_str().unwrap());
+        row.agent_name = Some("codex".into());
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(|_, _| {
+            Box::pin(async {
+                Err(AcpError::AgentCliMissing {
+                    agent: "codex".into(),
+                    message: "Install codex before starting this Session.".into(),
+                })
+            })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+        support::seed_native_rows_for_test(&state).await;
+        test_fixtures::log_rate_limit_park(&state, id, false);
+        enable_auto_resume(false);
+        save_due_schedule(&state).await;
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        tick.run_with_rate_limit_pass_due(&state).await;
+        assert_eq!(startup_errors(&state, id), 1);
+        assert_eq!(
+            newest_startup_cause(&state, id),
+            Some(StartupCause::AgentCliMissing {
+                agent: "codex".into()
+            })
+        );
+        assert_eq!(
+            state
+                .acp_event_store
+                .rate_limit_park(id)
+                .unwrap()
+                .scheduled_wake_failures,
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_due_schedule_waits_for_the_interrupted_turn_with_auto_resume_on() {
         let id = "scheduled-after-continuation";
         let (_home, state, _project) = parked(id, 0).await;

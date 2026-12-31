@@ -399,9 +399,6 @@ fn spawn_enabled_worker(
         {
             let message = structured_spawn_error_message(&e, &agent_name);
             tracing::warn!(target: "acp.switch", session = %session_id, "spawn after enable: {message}");
-            publish_startup_error_with_cause_if_current(&state, &session_id,
-                &expected.source_profile, expected.lifecycle_generation, message,
-                e.startup_cause(), false).await;
         }
     });
 }
@@ -4834,12 +4831,7 @@ mod tests {
             )
             .await
             .expect("a resumed stop starts")
-            .fail(
-                "codex",
-                &crate::acp::supervisor::SupervisorError::Acp(
-                    crate::acp::acp_client::AcpError::Spawn("boom".into()),
-                ),
-            );
+            .fail_preparation("codex", &anyhow::anyhow!("boom"), None);
             tokio::time::timeout(Duration::from_secs(10), entered).await??;
             let startup_errors = || {
                 new_events

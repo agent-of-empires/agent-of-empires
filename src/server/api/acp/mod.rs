@@ -780,6 +780,98 @@ mod tests {
         }
     }
 
+    fn failing_startup_launcher(
+        agent: &'static str,
+        typed: bool,
+    ) -> (
+        crate::acp::supervisor::Launcher,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        if !typed {
+            return crate::server::test_support::counting_failing_launcher();
+        }
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = launches.clone();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Err(AcpError::AgentCliMissing {
+                    agent: agent.into(),
+                    message: "test launcher: agent CLI missing".into(),
+                })
+            })
+        });
+        (launcher, launches)
+    }
+
+    fn startup_failures(
+        state: &AppState,
+        id: &str,
+    ) -> Vec<(String, Option<crate::acp::state::StartupCause>)> {
+        state.acp_supervisor.flush_events();
+        state
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                crate::acp::Event::AgentStartupError { message, cause, .. } => {
+                    Some((message, cause))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_deferred_enable_reports_one_startup_error_with_its_cause() {
+        use crate::acp::state::StartupCause;
+        use crate::server::test_support as support;
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+        let project = tempfile::tempdir().unwrap();
+        for typed in [false, true] {
+            let mut row =
+                crate::session::Instance::new("failed-enable", project.path().to_str().unwrap());
+            row.source_profile = "default".into();
+            row.tool = "claude".into();
+            row.agent_name = Some("claude".into());
+            row.view = crate::session::View::Terminal;
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let (launcher, launches) = failing_startup_launcher("claude", typed);
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+
+            let response = acp_enable(State(state.clone()), Path(id.clone()))
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::OK, "typed={typed}");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.runtime.work.drain(),
+            )
+            .await
+            .expect("the deferred enable finishes");
+
+            assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                state.instances.read().await[0].view,
+                crate::session::View::Structured,
+            );
+            let failures = startup_failures(&state, &id);
+            assert_eq!(failures.len(), 1, "typed={typed}: {failures:?}");
+            assert!(failures[0].0.contains("test launcher"), "{failures:?}");
+            assert_eq!(
+                failures[0].1,
+                typed.then(|| StartupCause::AgentCliMissing {
+                    agent: "claude".into(),
+                }),
+                "typed={typed}",
+            );
+        }
+    }
+
     /// A Retry from a Stopped row shows `Starting` through either handler, and its failed
     /// launch lands in the log as the Agent's startup error: the row ends `Error`, boot's fold
     /// says so, and it notifies once. A dormant `Idle` row's Retry shows no `Starting`.
@@ -789,10 +881,16 @@ mod tests {
         use crate::session::Status::{Error, Idle, Starting, Stopped};
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
-        let mut got = Vec::new();
-        for (endpoint, dormant) in [("spawn", false), ("restart", false), ("spawn", true)] {
-            let id = format!("sess-5977-{endpoint}-{dormant}");
-            let state = errored_retry_state(project.path(), &id).await;
+        for (endpoint, dormant, typed) in [
+            ("spawn", false, false),
+            ("restart", false, false),
+            ("spawn", true, false),
+            ("spawn", false, true),
+            ("restart", false, true),
+        ] {
+            let id = format!("sess-5977-{endpoint}-{dormant}-{typed}");
+            let (launcher, launches) = failing_startup_launcher("codex", typed);
+            let state = errored_retry_state_with(project.path(), &id, launcher, None).await;
             {
                 let mut rows = state.instances.write().await;
                 if dormant {
@@ -808,8 +906,15 @@ mod tests {
             }
             let listener =
                 tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while state.acp_events_tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("listener subscribes before the launch");
             let mut changes = state.status_tx.subscribe();
-            let _ = if endpoint == "spawn" {
+            let response = if endpoint == "spawn" {
                 spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
                     .await
                     .into_response()
@@ -818,19 +923,22 @@ mod tests {
                     .await
                     .into_response()
             };
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("test launcher"));
             let mut sent = Vec::new();
-            if !dormant {
-                loop {
-                    let change =
-                        tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
-                            .await
-                            .expect("a status change")
-                            .expect("status channel open");
-                    let error = change.new == Error;
-                    sent.push(change);
-                    if error {
-                        break;
-                    }
+            loop {
+                let change =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                        .await
+                        .expect("a status change")
+                        .expect("status channel open");
+                let error = change.new == Error;
+                sent.push(change);
+                if error {
+                    break;
                 }
             }
             tokio::time::timeout(
@@ -838,48 +946,63 @@ mod tests {
                 state.runtime.work.drain(),
             )
             .await
-            .expect("the rollback finishes");
+            .expect("the failed launch and Retry cleanup finish");
             while let Ok(change) = changes.try_recv() {
                 sent.push(change);
             }
             listener.abort();
-            let failures: Vec<_> = state
-                .acp_event_store
-                .replay_from(&id, 0)
-                .into_iter()
-                .filter_map(|(_, event)| match event {
-                    crate::acp::Event::AgentStartupError { message, .. } => Some(message),
-                    _ => None,
-                })
-                .collect();
-            got.push((
-                endpoint,
-                dormant,
-                sent.iter().map(|c| (c.old, c.new)).collect::<Vec<_>>(),
-                state.instances.read().await[0].status,
-                crate::server::acp_events::folded_sidebar_status(&state.session_service, &id).await,
-                failures
-                    .iter()
-                    .map(|m| m.starts_with("Failed to start structured view agent \"codex\""))
-                    .collect::<Vec<_>>(),
-                crate::server::push::pushes_for_test(sent),
-            ));
-        }
-        let failed = vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)];
-        let want = [
-            (
-                "spawn",
-                false,
-                failed.clone(),
-                Error,
-                Some(Error),
-                vec![true],
+            let failures = startup_failures(&state, &id);
+            let cause = typed.then(|| crate::acp::state::StartupCause::AgentCliMissing {
+                agent: "codex".into(),
+            });
+            assert_eq!(failures.len(), 1, "{id}: {failures:?}");
+            assert!(
+                failures[0].0.contains("test launcher"),
+                "{id}: {failures:?}"
+            );
+            assert_eq!(failures[0].1, cause, "{id}");
+            assert_eq!(
+                launches.load(std::sync::atomic::Ordering::SeqCst),
                 1,
-            ),
-            ("restart", false, failed, Error, Some(Error), vec![true], 1),
-            ("spawn", true, vec![], Idle, None, vec![], 0),
-        ];
-        assert_eq!(got, want);
+                "{id}"
+            );
+            let expected = if dormant {
+                vec![(Idle, Error)]
+            } else {
+                vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)]
+            };
+            assert_eq!(
+                sent.iter().map(|c| (c.old, c.new)).collect::<Vec<_>>(),
+                expected,
+                "{id}",
+            );
+            assert_eq!(state.instances.read().await[0].status, Error, "{id}");
+            assert_eq!(
+                crate::server::acp_events::folded_sidebar_status(&state.session_service, &id).await,
+                Some(Error),
+                "{id}",
+            );
+            assert_eq!(crate::server::push::pushes_for_test(sent), 1, "{id}");
+
+            if typed && endpoint == "spawn" {
+                let response = spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
+                    .await
+                    .into_response();
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    state.runtime.work.drain(),
+                )
+                .await
+                .expect("the second failed admitted launch finishes");
+                let failures = startup_failures(&state, &id);
+                assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 2);
+                assert_eq!(failures.len(), 2, "{id}: {failures:?}");
+                assert!(failures.iter().all(|(message, actual)| {
+                    message.contains("test launcher") && actual == &cause
+                }));
+            }
+        }
     }
 
     /// A Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the

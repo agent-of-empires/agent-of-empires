@@ -1925,39 +1925,10 @@ impl RetryStartingGuard {
         });
     }
 
-    /// The launch failed with `error`: for a resumed stop, the Agent's startup error when the Agent
-    /// failed to start. A refusal the handler answers itself rolls back quietly, as does a failure
-    /// the supervisor already reported: it parks a rate-limited session, and publishes an
-    /// incompatible Agent's own startup error.
-    pub(crate) fn fail(mut self, agent: &str, error: &crate::acp::supervisor::SupervisorError) {
-        use crate::acp::{acp_client::AcpError, supervisor::SupervisorError as E};
-        let agent_failed = match error {
-            E::Acp(AcpError::RateLimited(_) | AcpError::IncompatibleAgent(_)) => false,
-            E::Acp(_) | E::InvalidAgentCommand(_) => true,
-            E::UnknownSession(_)
-            | E::UnknownAgent(_)
-            | E::AgentRetired(_)
-            | E::AgentNotAllowed(_)
-            | E::AlreadyRunning(_)
-            | E::RestartInProgress(_)
-            | E::CapacityFull { .. }
-            | E::SpawnCancelled(_)
-            | E::PurgeInProgress(_)
-            | E::TeardownPending(_)
-            | E::Superseded(_)
-            | E::Blocked(_)
-            | E::SandboxRequired(_)
-            | E::StopSuperseded(_)
-            | E::SessionGone(_)
-            | E::NativeStoreUnavailable
-            | E::EventStoreUnavailable(_) => false,
-        };
-        if agent_failed {
-            self.failure = Some(RetryFailure {
-                message: format!("Failed to start structured view agent {agent:?}: {error}"),
-                cause: error.startup_cause(),
-                exclusion: None,
-            });
+    /// A reported launch failure leaves the row to its event; a refusal rolls back.
+    pub(crate) fn fail(mut self, error: &crate::acp::supervisor::SupervisorError) {
+        if error.is_final_startup_failure() {
+            self.armed = false;
         }
     }
 
@@ -3155,119 +3126,12 @@ mod tests {
         .expect("the released rollback finishes");
     }
 
-    /// A resumed stop's Agent failing to start publishes its startup error. A refusal the
-    /// response answers, or a failure the supervisor already reported, publishes nothing and puts
-    /// back the `Idle` the resume saved, as a rollback.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn only_a_resumed_stops_own_failure_is_published() {
-        use crate::acp::supervisor::SupervisorError;
-        let temp = tempfile::tempdir().expect("tempdir");
-        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
-        for (case, error) in [
-            (
-                "spawn-failed",
-                SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn("boom".into())),
-            ),
-            (
-                "agent-exited",
-                SupervisorError::Acp(crate::acp::acp_client::AcpError::AgentExited),
-            ),
-            (
-                "invalid-agent-command",
-                SupervisorError::InvalidAgentCommand("bad".into()),
-            ),
-            ("cancelled", SupervisorError::SpawnCancelled("s".into())),
-            (
-                "already-running",
-                SupervisorError::AlreadyRunning("s".into()),
-            ),
-            (
-                "blocked-archived",
-                // A peer archived the row after the handler's check.
-                SupervisorError::Blocked(crate::session::StartBlocked::Archived),
-            ),
-            (
-                "unknown-agent",
-                SupervisorError::UnknownAgent("nope".into()),
-            ),
-            ("session-gone", SupervisorError::SessionGone("s".into())),
-            (
-                "capacity-full",
-                SupervisorError::CapacityFull {
-                    current: 1,
-                    limit: 1,
-                },
-            ),
-            // The supervisor already parked it: Stopped{rate_limited} follows from its frames.
-            (
-                "rate-limited",
-                SupervisorError::Acp(crate::acp::acp_client::AcpError::RateLimited(Box::new(
-                    crate::acp::state::RateLimitInfo {
-                        status: "limited".into(),
-                        resets_at: None,
-                        kind: "usage".into(),
-                    },
-                ))),
-            ),
-            // The supervisor already published its startup error, which settles the row.
-            (
-                "incompatible",
-                SupervisorError::Acp(crate::acp::acp_client::AcpError::IncompatibleAgent(
-                    Box::new(crate::acp::acp_client::IncompatibleAgentError {
-                        detail: crate::acp::state::StartupErrorDetail::InvalidProxyHello {
-                            reason: "no hello".into(),
-                        },
-                        message: "incompatible".into(),
-                    }),
-                )),
-            ),
-        ] {
-            let mut inst = stopped_structured_instance();
-            inst.status = Status::Idle;
-            let id = inst.id.clone();
-            let state = test_support::build_test_app_state(vec![inst]);
-            let mut changes = state.status_tx.subscribe();
-            let guard = RetryStartingGuard::begin(&state, &id, RetryOrigin::ResumedStop, NO_LAUNCH)
-                .await
-                .expect("a resumed stop starts");
-            guard.fail("codex", &error);
-            drained(&state).await;
-            let mut rolled_back = false;
-            while let Ok(change) = changes.try_recv() {
-                rolled_back |= change.new == Status::Idle && change.restores_prior;
-            }
-            let published = state
-                .acp_event_store
-                .replay_from(&id, 0)
-                .into_iter()
-                .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
-                .count();
-            let row = (
-                published,
-                state.instances.read().await[0].status,
-                rolled_back,
-            );
-            let reported = matches!(
-                case,
-                "spawn-failed" | "agent-exited" | "invalid-agent-command"
-            );
-            let want = if reported {
-                (1, Status::Starting, false)
-            } else {
-                (0, Status::Idle, true)
-            };
-            assert_eq!(row, want, "{case}");
-        }
-    }
-
     /// A permanent purge that lands while a failed Retry's rollback is between
     /// releasing the rows and storing its startup error leaves the purged topic empty, and a row
     /// that later comes back under the same id still publishes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     #[serial_test::serial]
     async fn a_rollback_resuming_after_a_purge_leaves_its_topic_deleted() {
-        use crate::acp::supervisor::SupervisorError;
         use retry_test_gate::BlockingGate;
         use std::time::{Duration, Instant};
         let temp = tempfile::tempdir().expect("tempdir");
@@ -3290,10 +3154,7 @@ mod tests {
             RetryStartingGuard::begin(state, id, RetryOrigin::ResumedStop, NO_LAUNCH)
                 .await
                 .expect("a resumed stop starts")
-                .fail(
-                    "codex",
-                    &SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn("boom".into())),
-                );
+                .fail_preparation("codex", &anyhow::anyhow!("boom"), None);
         }
         async fn until(what: &str, mut done: impl FnMut() -> bool) {
             let deadline = Instant::now() + Duration::from_secs(10);
