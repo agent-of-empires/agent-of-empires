@@ -218,8 +218,16 @@ fn render_choice_picker(
     // Padded to the reserved height so the option rows keep their position.
     detail.resize(detail_rows, Line::default());
     lines.extend(detail);
-    let drawn = render_popup_above(frame, composer_area, theme, picker.title.clone(), lines);
-    record_picker(state, PickerKind::Choice, drawn, first, rows, context_rows);
+    let accepts_choice = state.can_accept_choice();
+    let title = if accepts_choice {
+        picker.title.clone()
+    } else {
+        " The agent is not ready for an answer · Esc dismiss ".into()
+    };
+    let drawn = render_popup_above(frame, composer_area, theme, title, lines);
+    if accepts_choice {
+        record_picker(state, PickerKind::Choice, drawn, first, rows, context_rows);
+    }
 }
 
 pub(super) const LINK_CLIPPED_HINT: &str =
@@ -738,6 +746,7 @@ fn render_approval_shelf(
         active,
         row.choice && !row.options.is_empty(),
         strict_hotkeys,
+        state.can_decide(&row.nonce),
     );
     frame.render_widget(Paragraph::new(actions), actions_area);
     // An open choice picker owns the keyboard, so the decision buttons go
@@ -942,9 +951,19 @@ fn approval_actions_line(
     active: bool,
     choice: bool,
     strict_hotkeys: bool,
+    native_available: bool,
 ) -> (Line<'static>, Vec<(u16, u16, Intent)>) {
     use crate::acp::protocol::ApprovalDecisionWire as Decision;
 
+    if !native_available {
+        return (
+            Line::from(Span::styled(
+                "Cannot send an answer to the agent",
+                Style::default().fg(theme.hint),
+            )),
+            Vec::new(),
+        );
+    }
     if !active {
         // The preview takes Home's keys, not this view's. Choice requests are
         // answered in the Web dashboard, where the options render.
@@ -2119,20 +2138,38 @@ fn render_status(
             Style::default().fg(color),
         ));
     }
-    if state.is_working() {
-        let banner = state.transcript.status_text.as_deref().unwrap_or("working");
-        spans.push(Span::styled(
-            format!("· {} {banner} ", working_glyph()),
-            Style::default().fg(theme.running),
-        ));
-    } else if state.ws.is_none() {
+    if state.ws.is_none() {
         spans.push(Span::styled(
             "· ○ Disconnected ",
             Style::default().fg(theme.error),
         ));
-    } else {
+    } else if state.transcript.connection_unavailable.is_some() {
+        spans.push(Span::styled(
+            "· ○ Cannot send to agent ",
+            Style::default().fg(theme.error),
+        ));
+    } else if state.host_prompt_intent().is_some() && !state.transcript.turn_active {
+        spans.push(Span::styled(
+            "· ○ Sending your message ",
+            Style::default().fg(theme.hint),
+        ));
+    } else if !state.native_input_available() {
+        let label = if state.can_submit_prompt_intent() {
+            "· ○ Agent asleep, send to wake it "
+        } else {
+            "· ○ Waiting for agent "
+        };
+        spans.push(Span::styled(label, Style::default().fg(theme.hint)));
+    } else if !state.is_working() {
         spans.push(Span::styled(
             "· ● Ready ",
+            Style::default().fg(theme.running),
+        ));
+    }
+    if state.is_working() {
+        let banner = state.transcript.status_text.as_deref().unwrap_or("working");
+        spans.push(Span::styled(
+            format!("· {} {banner} ", working_glyph()),
             Style::default().fg(theme.running),
         ));
     }
@@ -2205,11 +2242,27 @@ fn render_status(
             );
         }
     }
-    let hint = if active {
+    let hint = if state.choice.is_some() && !state.can_accept_choice() {
+        " The agent is not ready for an answer · Esc dismiss · Ctrl+Q exit "
+    } else if active
+        && state.host_prompt_intent().is_some()
+        && matches!(state.focus, Focus::Composer | Focus::Transcript)
+    {
+        " Ctrl+C stops pending message · Ctrl+Q exit "
+    } else if active {
         help_hint(
             state.focus,
             selected_approval_is_choice(state),
             state.visible_notices().next().is_some(),
+            if state.focus == Focus::Approval {
+                state
+                    .selected_approval
+                    .as_deref()
+                    .is_some_and(|nonce| state.can_decide(nonce))
+            } else {
+                state.native_input_available()
+            },
+            state.can_submit_prompt_intent(),
             state.prompt_above.get().is_some(),
         )
     } else {
@@ -2501,9 +2554,7 @@ fn is_user_turn_row(kind: TranscriptRowKind) -> bool {
 /// A visible top-level agent reply row.
 fn is_agent_reply_row(row: &TranscriptRow, starts: &HashSet<&str>) -> bool {
     match row.kind {
-        TranscriptRowKind::Message
-        | TranscriptRowKind::Thinking
-        | TranscriptRowKind::EmptyOutput => true,
+        TranscriptRowKind::Message | TranscriptRowKind::Thinking => true,
         TranscriptRowKind::ToolStart => in_window_parent(row, starts).is_none(),
         _ => false,
     }
@@ -2690,8 +2741,7 @@ fn transcript_lines(
                     out.push(Line::default());
                 }
             }
-            TranscriptRowKind::EmptyOutput
-            | TranscriptRowKind::ContextReset
+            TranscriptRowKind::ContextReset
             | TranscriptRowKind::SessionCleared
             | TranscriptRowKind::Compacted
             | TranscriptRowKind::Summary
@@ -3545,15 +3595,22 @@ fn help_hint(
     focus: Focus,
     approval_is_choice: bool,
     has_notices: bool,
+    native_available: bool,
+    prompt_eligible: bool,
     prompt_above: bool,
 ) -> &'static str {
     match focus {
+        Focus::Composer if !prompt_eligible => " Agent not ready, draft kept · Ctrl+Q to exit ",
+        Focus::Composer if !native_available => {
+            " Enter to wake the agent and send · Ctrl+Q to exit "
+        }
         Focus::Composer => " Enter to send · Ctrl+Q to exit ",
         // `render_status` drops the hint unless it has `len + 24` spare columns,
         // so keep these short.
         Focus::Transcript if has_notices => " x dismiss · scroll · p pane · Ctrl+Q exit ",
         Focus::Transcript if prompt_above => " u prompt · p pane · Ctrl+Q exit ",
         Focus::Transcript => " scroll · p pane · Ctrl+Q exit ",
+        Focus::Approval if !native_available => " Cannot answer · Ctrl+Q exit ",
         Focus::Approval if approval_is_choice => " a answer · d deny · Esc stop ",
         Focus::Approval => " a allow · A always · d deny · Esc stop ",
         Focus::Pane => " scroll to read · Esc to close ",
@@ -3618,13 +3675,45 @@ mod tests {
         geometry.expect("geometry")
     }
 
-    /// Server transcript rows folded from events, as the daemon ships them.
     fn server_rows(events: &[Event]) -> Vec<TranscriptRow> {
-        let mut m = crate::acp::transcript::TranscriptModel::new();
-        for (i, e) in events.iter().enumerate() {
-            m.apply_event(i as u64 + 1, e);
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        let metadata = crate::acp::event_sender::EventMetadata::history();
+        for (index, event) in events.iter().enumerate() {
+            model.apply_scoped_event(index as u64 + 1, event, &metadata);
         }
-        m.rows().to_vec()
+        model.rows().to_vec()
+    }
+
+    #[test]
+    fn certified_clear_keeps_new_prefix_after_marker_without_hiding_history() {
+        let message = |text: &str| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: Some(text.into()),
+        };
+        for cut in [Some(1), None] {
+            let mut rows = server_rows(&[
+                message("old history"),
+                message("new handshake prefix"),
+                Event::SessionCleared,
+                message("new followup"),
+            ]);
+            rows[2].clear_after_seq = cut;
+            let prefix_id = rows[1].id.clone();
+            let mut state = test_state();
+            state.transcript.merge_server_rows(rows.clone());
+            state.transcript.merge_server_rows(rows);
+            let out = render_dump(&state, 100, 30);
+            let clear = out.find("Conversation cleared").unwrap();
+            let prefix = out.find("new handshake prefix").unwrap();
+            assert!(out.find("old history").unwrap() < clear, "{out}");
+            assert_eq!(clear < prefix, cut.is_some(), "{out}");
+            assert!(prefix < out.find("new followup").unwrap(), "{out}");
+            assert_eq!(out.matches("new handshake prefix").count(), 1);
+            assert_eq!(
+                state.transcript.rows()[if cut.is_some() { 2 } else { 1 }].id,
+                prefix_id
+            );
+        }
     }
 
     #[test]
@@ -3811,7 +3900,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice, false);
+            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice, false, true);
             let text = line_text(&line);
             assert!(
                 !text.contains('[') && !text.contains(']'),
@@ -3839,16 +3928,17 @@ mod tests {
             (true, false, "A to respond"),
             (false, true, "Answer in the Web dashboard"),
         ] {
-            let (line, buttons) = approval_actions_line(&Theme::default(), false, choice, strict);
+            let (line, buttons) =
+                approval_actions_line(&Theme::default(), false, choice, strict, true);
             assert!(buttons.is_empty());
             assert!(
                 line_text(&line).contains(want),
                 "{strict} {choice}: {line:?}"
             );
         }
-        assert!(help_hint(Focus::Approval, true, false, false).contains("a answer"));
-        assert!(!help_hint(Focus::Approval, true, false, false).contains("always"));
-        assert!(help_hint(Focus::Approval, false, false, false).contains("A always"));
+        assert!(help_hint(Focus::Approval, true, false, true, true, false).contains("a answer"));
+        assert!(!help_hint(Focus::Approval, true, false, true, true, false).contains("always"));
+        assert!(help_hint(Focus::Approval, false, false, true, true, false).contains("A always"));
     }
 
     /// The wrapped transcript is cached across frames, so it must never serve
@@ -3900,6 +3990,7 @@ mod tests {
             cancel_capable: true,
             model: None,
             background: false,
+            provenance: None,
             runs: 0,
         };
         let mut state = test_state();
@@ -3996,9 +4087,10 @@ mod tests {
 
     /// The approval shelf has to show the request itself: the tool name and an
     /// elided target in the title are not enough to decide on a command.
-    #[test]
-    fn approval_shelf_shows_the_request_payload() {
+    #[tokio::test]
+    async fn approval_shelf_shows_the_request_payload() {
         let mut state = test_state();
+        state.mark_native_ready_for_test();
         state.transcript.pending_approvals = vec![PendingApproval {
             nonce: "n-1".into(),
             title: "Bash".into(),
@@ -4137,9 +4229,8 @@ mod tests {
         );
     }
 
-    /// A prompt, an answer to the agent's question, and each agent turn after them,
-    /// including one with no output and one the agent started, carry one time;
-    /// dates show when it isn't today.
+    /// Prompts, answers, and visible agent turns carry one time each.
+    /// A stop without output adds no label.
     #[test]
     fn message_times_label_each_prompt_and_turn_once() {
         use crate::acp::approvals::Nonce;
@@ -4171,7 +4262,12 @@ mod tests {
         {
             let at = format!("2001-02-03T04:{:02}:00Z", seq + 5);
             let at = crate::time::Timestamp::parse_rfc3339(&at).ok();
-            model.apply_recorded_event(seq as u64 + 1, event, at);
+            model.apply_recorded_event(
+                seq as u64 + 1,
+                event,
+                at,
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
         }
         let mut state = test_state();
         let mut imported = model.into_rows();
@@ -4184,7 +4280,7 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["04:05", "04:06", "04:09", "04:10", "04:12", "04:13", "04:14"],
+            ["04:05", "04:06", "04:09", "04:10", "04:12", "04:14"],
             "{rows:?}"
         );
 
@@ -4680,6 +4776,8 @@ mod tests {
     fn bench_row(id: usize, group: usize, kind: TranscriptRowKind, text: String) -> TranscriptRow {
         TranscriptRow {
             id: format!("r-{id}"),
+            seq: id as u64,
+            clear_after_seq: None,
             group_id: format!("g-{group}"),
             kind,
             at: crate::time::Timestamp::now(),
