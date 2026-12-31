@@ -2331,9 +2331,13 @@ pub struct QueuedPromptEntry {
     /// rows migrated from a pre-server-queue client localStorage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_device: Option<String>,
-    /// Plugin that queued this through `sessions.message.send`.
+    /// Plugin that queued this through `sessions.message.send` or `sessions.turn.send`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_plugin: Option<String>,
+    /// True when `origin_plugin` queued this via `sessions.turn.send` rather than
+    /// `sessions.message.send`. Omitted on older rows (which were always messages).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub origin_plugin_turn: bool,
     /// Session that queued this over MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_session: Option<String>,

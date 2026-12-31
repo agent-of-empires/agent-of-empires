@@ -205,7 +205,7 @@ pub(crate) enum ContinuationOutcome {
 pub(crate) struct PreparedContinuation {
     session_id: String,
     created_at: crate::time::Timestamp,
-    pub(crate) prompt: Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>,
+    pub(crate) prompt: Option<crate::acp::event_store::InterruptedPrompt>,
     limit_at_ms: Option<i64>,
 }
 
@@ -264,7 +264,11 @@ pub(crate) async fn resolve_continuation(
         )
         .await?
         {
-            Known(true) => Some((AGENT_TURN_CONTINUATION.to_owned(), Vec::new())),
+            Known(true) => Some(crate::acp::event_store::InterruptedPrompt {
+                text: AGENT_TURN_CONTINUATION.to_owned(),
+                attachments: Vec::new(),
+                sender: None,
+            }),
             Known(false) => None,
             Indeterminate => return Err(SupervisorError::ControlStateUnavailable),
         },
@@ -329,8 +333,17 @@ pub(crate) async fn prepare_restart_continuation(
     let Known((prompt, agent_turn)) = interruption else {
         return Err(SupervisorError::ControlStateUnavailable.into());
     };
-    let Some((mut text, mut attachments)) =
-        prompt.or_else(|| agent_turn.then(|| (AGENT_TURN_CONTINUATION.to_owned(), Vec::new())))
+    let Some(crate::acp::event_store::InterruptedPrompt {
+        mut text,
+        mut attachments,
+        sender,
+    }) = prompt.or_else(|| {
+        agent_turn.then(|| crate::acp::event_store::InterruptedPrompt {
+            text: AGENT_TURN_CONTINUATION.to_owned(),
+            attachments: Vec::new(),
+            sender: None,
+        })
+    })
     else {
         return Ok(());
     };
@@ -368,7 +381,8 @@ pub(crate) async fn prepare_restart_continuation(
                     std::mem::take(&mut text),
                     std::mem::take(&mut attachments),
                     limit_at_ms,
-                );
+                )
+                .with_sender(sender.clone());
                 turn_key = Some(turn.id.clone());
                 row.pending_initial_turn = Some(turn);
             }
@@ -434,12 +448,22 @@ pub(crate) async fn install_prepared_continuation(
             state.session_service.clear_pending_initial_turn(id).await;
         }
         ContinuationOutcome::Installed => {
-            let (text, attachments) = prepared
+            let crate::acp::event_store::InterruptedPrompt {
+                text,
+                attachments,
+                sender,
+            } = prepared
                 .prompt
                 .ok_or(SupervisorError::ControlStateUnavailable)?;
             state
                 .session_service
-                .set_pending_initial_turn(id, text, attachments, crate::daemon::PromptOrigin::Aoe)
+                .set_pending_initial_turn_with_sender(
+                    id,
+                    text,
+                    attachments,
+                    crate::daemon::PromptOrigin::Aoe,
+                    sender,
+                )
                 .await;
         }
         ContinuationOutcome::Stands => {}
@@ -2618,7 +2642,9 @@ mod tests {
                 .unwrap(),
             Known(true)
         );
-        let (text, attachments) = resolve_continuation(&state, id)
+        let crate::acp::event_store::InterruptedPrompt {
+            text, attachments, ..
+        } = resolve_continuation(&state, id)
             .await
             .unwrap()
             .prompt
@@ -3458,7 +3484,11 @@ mod tests {
             } else {
                 assert_eq!(
                     prepared.unwrap().prompt,
-                    Some(("run the nightly task".into(), Vec::new()))
+                    Some(crate::acp::event_store::InterruptedPrompt {
+                        text: "run the nightly task".into(),
+                        attachments: Vec::new(),
+                        sender: None,
+                    })
                 );
             }
             assert_eq!(auto_resumed_breadcrumbs(&state, id), 0);

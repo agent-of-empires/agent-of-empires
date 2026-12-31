@@ -439,6 +439,7 @@ async fn submit_prompt_locked(
         }
     }
     let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
+    let origin_plugin_turn = queued_row.as_ref().is_some_and(|r| r.origin_plugin_turn);
     let origin_session = match &queued_row {
         Some(row) => row.origin_session.clone(),
         None => caller.origin_session().map(str::to_string),
@@ -576,6 +577,7 @@ async fn submit_prompt_locked(
                     blobs: &attachments,
                     origin_device: None,
                     origin_plugin: origin_plugin.clone(),
+                    origin_plugin_turn,
                     origin_session: origin_session.clone(),
                     origin,
                     admission: QueueAdmission::Dispatch,
@@ -648,6 +650,12 @@ async fn submit_prompt_locked(
     };
     let row_caller;
     let caller = match &origin_plugin {
+        Some(plugin_id) if origin_plugin_turn => {
+            row_caller = SessionCaller::Plugin {
+                plugin_id: plugin_id.clone(),
+            };
+            &row_caller
+        }
         Some(plugin_id) => {
             row_caller = SessionCaller::PluginMessage {
                 plugin_id: plugin_id.clone(),
@@ -717,6 +725,7 @@ async fn submit_prompt_locked(
                 &attachments,
                 QueueSender {
                     plugin: origin_plugin,
+                    plugin_turn: origin_plugin_turn,
                     session: origin_session,
                     origin,
                 },
@@ -738,6 +747,7 @@ async fn submit_prompt_locked(
                 &attachments,
                 QueueSender {
                     plugin: origin_plugin,
+                    plugin_turn: origin_plugin_turn,
                     session: origin_session,
                     origin,
                 },
@@ -756,6 +766,7 @@ async fn submit_prompt_locked(
                 &attachments,
                 QueueSender {
                     plugin: origin_plugin,
+                    plugin_turn: origin_plugin_turn,
                     session: origin_session,
                     origin,
                 },
@@ -854,6 +865,7 @@ async fn keep_held_prompt(
             blobs: attachments,
             origin_device: None,
             origin_plugin: sender.plugin,
+            origin_plugin_turn: sender.plugin_turn,
             origin_session: sender.session,
             origin: sender.origin,
             admission: if supersede_pending_turn {

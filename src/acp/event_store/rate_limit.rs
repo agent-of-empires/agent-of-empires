@@ -8,7 +8,112 @@ use crate::acp::event_sender::{EventMetadata, EventScope};
 use crate::acp::state::{Event, NativeEventContext, RateLimitInfo, StartupCause};
 use crate::events;
 
-pub(crate) type InterruptedPrompt = (String, Vec<crate::daemon::PromptAttachmentRef>);
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterruptedPrompt {
+    pub text: String,
+    pub attachments: Vec<crate::daemon::PromptAttachmentRef>,
+    pub sender: Option<crate::session::PendingTurnSender>,
+}
+
+/// The input a limit interrupted. A continuation is recorded as AoE's, so its sender is
+/// the one of the prompt it repeats, or unknown when that prompt is gone. AoE's text for an
+/// agent's own turn can equal an older prompt, so only the turn the limit stopped counts.
+fn interrupted_prompt(
+    conn: &Connection,
+    session_id: &str,
+    seq: u64,
+) -> Result<ControlKnowledge<Option<InterruptedPrompt>>> {
+    let Some((mut prompt, mut continues)) = sent_prompt(control_event(conn, session_id, seq)?)?
+    else {
+        return Ok(ControlKnowledge::Indeterminate);
+    };
+    let mut before = i64::try_from(seq)?;
+    while continues {
+        let earlier: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM acp_events WHERE session_id=?1 AND seq<?2
+                 AND discriminant IN ('UserPromptSent','UserDiffCommentsPrompt')
+                 ORDER BY seq DESC LIMIT 1",
+                params![session_id, before],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(earlier) = earlier else { break };
+        // Restarting a parked worker stops it again without a new quota report.
+        let only_limited: bool = conn.query_row(
+            "SELECT COALESCE(MIN(reason IN ('rate_limited', ?4)), 0)
+                 AND COALESCE(MAX(quota) < MIN(stop), 1)
+             FROM (SELECT json_extract(event_json, '$.Stopped.reason') AS reason,
+                          IIF(discriminant='Stopped', seq, NULL) AS stop,
+                          IIF(discriminant='RateLimit', seq, NULL) AS quota
+                   FROM acp_events WHERE session_id=?1 AND seq>?2 AND seq<?3
+                     AND discriminant IN ('Stopped','RateLimit'))",
+            params![
+                session_id,
+                earlier,
+                before,
+                crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON
+            ],
+            |row| row.get(0),
+        )?;
+        if !only_limited {
+            break;
+        }
+        before = earlier;
+        match sent_prompt(control_event(conn, session_id, u64::try_from(earlier)?)?)? {
+            Some((sent, again)) if sent.text == prompt.text => {
+                (prompt.sender, continues) = (sent.sender, again);
+            }
+            _ => break,
+        }
+    }
+    Ok(ControlKnowledge::Known(Some(prompt)))
+}
+
+/// A recorded input, and whether AoE sent it without naming a sender.
+fn sent_prompt(event: Option<Event>) -> Result<Option<(InterruptedPrompt, bool)>> {
+    use crate::daemon::PromptOrigin;
+    use crate::session::PendingTurnSender;
+    Ok(match event {
+        Some(Event::UserPromptSent {
+            text,
+            attachments,
+            origin_plugin,
+            origin_session,
+            origin,
+            ..
+        }) => {
+            let sender = match (origin_plugin, origin_session, origin) {
+                (Some(plugin_id), ..) => Some(PendingTurnSender::PluginMessage { plugin_id }),
+                (None, _, PromptOrigin::Plugin) => Some(PendingTurnSender::Plugin),
+                (None, Some(session_id), _) => Some(PendingTurnSender::Session { session_id }),
+                (None, None, PromptOrigin::Dashboard | PromptOrigin::Tui | PromptOrigin::Cli) => {
+                    Some(PendingTurnSender::User)
+                }
+                _ => None,
+            };
+            let continues = sender.is_none() && origin == PromptOrigin::Aoe;
+            let prompt = InterruptedPrompt {
+                text,
+                attachments,
+                sender,
+            };
+            Some((prompt, continues))
+        }
+        Some(Event::UserDiffCommentsPrompt {
+            assembled_markdown, ..
+        }) => Some((
+            InterruptedPrompt {
+                text: assembled_markdown,
+                attachments: Vec::new(),
+                sender: Some(PendingTurnSender::User),
+            },
+            false,
+        )),
+        None => None,
+        _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
+    })
+}
 
 pub const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
 pub(crate) const LEGACY_QUOTA_RESTART_STOP: &str = "restart_legacy_quota";
@@ -206,22 +311,13 @@ impl EventStore {
     pub fn rate_limited_turn_prompt(
         &self,
         session_id: &str,
-    ) -> Result<ControlKnowledge<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>>> {
+    ) -> Result<ControlKnowledge<Option<InterruptedPrompt>>> {
         self.with_control_snapshot(session_id, |conn, cursor| {
-            Ok(match cursor.projection.interrupted_prompt {
-                ControlKnowledge::Known(Some(seq)) => match control_event(conn, session_id, seq)? {
-                    Some(Event::UserPromptSent {
-                        text, attachments, ..
-                    }) => ControlKnowledge::Known(Some((text, attachments))),
-                    Some(Event::UserDiffCommentsPrompt {
-                        assembled_markdown, ..
-                    }) => ControlKnowledge::Known(Some((assembled_markdown, Vec::new()))),
-                    None => ControlKnowledge::Indeterminate,
-                    _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
-                },
-                ControlKnowledge::Known(None) => ControlKnowledge::Known(None),
-                ControlKnowledge::Indeterminate => ControlKnowledge::Indeterminate,
-            })
+            match cursor.projection.interrupted_prompt {
+                ControlKnowledge::Known(Some(seq)) => interrupted_prompt(conn, session_id, seq),
+                ControlKnowledge::Known(None) => Ok(ControlKnowledge::Known(None)),
+                ControlKnowledge::Indeterminate => Ok(ControlKnowledge::Indeterminate),
+            }
         })
     }
 
@@ -310,15 +406,9 @@ impl EventStore {
                 return Ok(Known((None, false)));
             }
             let prompt = match prompt_seq {
-                Some(seq) => match control_event(conn, session_id, seq)? {
-                    Some(Event::UserPromptSent {
-                        text, attachments, ..
-                    }) => Some((text, attachments)),
-                    Some(Event::UserDiffCommentsPrompt {
-                        assembled_markdown, ..
-                    }) => Some((assembled_markdown, Vec::new())),
-                    None => return Ok(Indeterminate),
-                    _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
+                Some(seq) => match interrupted_prompt(conn, session_id, seq)? {
+                    Known(prompt) => prompt,
+                    Indeterminate => return Ok(Indeterminate),
                 },
                 None => None,
             };
@@ -571,7 +661,14 @@ mod tests {
         };
         assert_eq!(
             read(3, origin.generation),
-            Known((Some(("old".into(), vec![])), false))
+            Known((
+                Some(InterruptedPrompt {
+                    text: "old".into(),
+                    attachments: vec![],
+                    sender: None,
+                }),
+                false
+            ))
         );
         assert_eq!(read(4, origin.generation), Indeterminate);
         assert_eq!(read(3, origin.generation + 1), Indeterminate);
@@ -784,14 +881,64 @@ mod tests {
                     stopped("rate_limited"),
                 ],
             );
-            assert_eq!(
-                store.rate_limited_turn_prompt("s").unwrap(),
-                Known(Some((text.to_owned(), attachments)))
-            );
+            let Known(Some(got)) = store.rate_limited_turn_prompt("s").unwrap() else {
+                panic!("expected Known(Some(_))");
+            };
+            assert_eq!((got.text, got.attachments), (text.to_owned(), attachments));
             assert_eq!(
                 store.rate_limit_interrupted_agent_turn("s").unwrap(),
                 Known(false)
             );
+        }
+    }
+
+    #[test]
+    fn a_twice_limited_prompt_keeps_its_first_sender() {
+        use crate::daemon::PromptOrigin::{Aoe, Dashboard, Plugin, Unknown};
+        use crate::session::PendingTurnSender;
+        let sent = |text: &str, from| Event::UserPromptSent {
+            merged_prompt_ids: Vec::new(),
+            prompt_id: None,
+            text: text.into(),
+            attachments: Vec::new(),
+            synthesized: from == Aoe,
+            origin_plugin: None,
+            origin_session: None,
+            origin: from,
+        };
+        let limited = || vec![rate_limit_event(60), stopped("rate_limited")];
+        let twice = || [limited(), vec![Event::ThinkingStarted], limited()].concat();
+        let restarted = || [limited(), vec![stopped("rate_limited")]].concat();
+        let own_turn = || [vec![stopped("prompt_complete")], limited()].concat();
+        let user = Some(PendingTurnSender::User);
+        for (first, ending, second, expected) in [
+            (("go", Dashboard), limited(), ("go", Aoe), user.clone()),
+            (("go", Dashboard), restarted(), ("go", Aoe), user),
+            // The limit stopped the agent's own turn, not the prompt's.
+            (("go", Dashboard), own_turn(), ("go", Aoe), None),
+            (("go", Dashboard), twice(), ("go", Aoe), None),
+            (
+                ("go", Plugin),
+                limited(),
+                ("go", Aoe),
+                Some(PendingTurnSender::Plugin),
+            ),
+            (("go", Unknown), limited(), ("go", Aoe), None),
+            (("other", Dashboard), limited(), ("go", Aoe), None),
+            (("go", Dashboard), limited(), ("go", Unknown), None),
+        ] {
+            let (_tmp, store) = open_store(0);
+            let case = format!("{first:?}, {ending:?}, {second:?}");
+            let events = [(first, ending), (second, limited()), (second, limited())]
+                .into_iter()
+                .flat_map(|((text, from), ending)| {
+                    [vec![sent(text, from), Event::ThinkingStarted], ending].concat()
+                });
+            record_projection(&store, "s", 1, events);
+            let Known(Some(got)) = store.rate_limited_turn_prompt("s").unwrap() else {
+                panic!("{case}: no interrupted prompt");
+            };
+            assert_eq!(got.sender, expected, "{case}");
         }
     }
 

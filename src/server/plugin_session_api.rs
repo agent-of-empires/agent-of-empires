@@ -991,6 +991,7 @@ async fn sessions_turn_send(
                 &req.session_id,
                 &req.text,
                 Some(&plugin_id),
+                true,
             )
             .await;
             let queued_id = match kept {
@@ -1015,6 +1016,7 @@ async fn sessions_turn_send(
                 &req.session_id,
                 &req.text,
                 Some(&plugin_id),
+                true,
             )
             .await;
             if marked_pending {
@@ -1679,6 +1681,7 @@ async fn deliver_structured(
                     None,
                     crate::server::session_service::QueueSender {
                         plugin: Some(plugin_id.to_string()),
+                        plugin_turn: false,
                         session: None,
                         origin: crate::daemon::PromptOrigin::Plugin,
                     },
@@ -1728,13 +1731,13 @@ async fn deliver_structured(
     if let Err(SendTurnError::LoginRequired(blocked)) = &sent {
         // A pending turn (a rate-limit continuation) stays as for a `no_revive` refusal:
         // after the login it and the kept message are both delivered.
-        let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id), false).await?;
         *taken = true;
         return Err(login_required_queued(blocked, &queued_id));
     }
     if let Err(SendTurnError::HookFailed(message)) = &sent {
         // As for the login: the message is kept and the pending turn stays.
-        let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id), false).await?;
         *taken = true;
         return Err(hook_failed_queued(message, &queued_id));
     }
@@ -1792,6 +1795,7 @@ async fn keep_for_login(
     id: &str,
     text: &str,
     origin_plugin: Option<&str>,
+    plugin_turn: bool,
 ) -> Result<String, DispatchError> {
     let prompt_id = uuid::Uuid::new_v4().to_string();
     // Under the submission guard the caller holds, so the room found stays. A refusal is
@@ -1806,6 +1810,7 @@ async fn keep_for_login(
             None,
             crate::server::session_service::QueueSender {
                 plugin: origin_plugin.map(str::to_string),
+                plugin_turn,
                 session: None,
                 origin: crate::daemon::PromptOrigin::Plugin,
             },
@@ -3029,6 +3034,7 @@ mod tests {
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
             origin_session: None,
+            sender: None,
         };
         parked.pending_initial_turn = Some(seeded.clone());
         for held in [false, true] {
@@ -3866,6 +3872,7 @@ exit 1
             "sess-unsaved",
             "PR #7 was merged",
             Some("cron"),
+            false,
         )
         .await;
 
@@ -3879,77 +3886,61 @@ exit 1
             .is_empty());
     }
 
-    /// A `sessions.turn.send` kept for a sandbox login keeps its plugin id so that, if
-    /// `session.unattended` is dropped before the login finishes, draining the queue refuses
-    /// the stored unattended mode instead of delivering it.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn sandbox_login_kept_turn_is_refused_when_unattended_grant_is_dropped() {
-        use crate::acp::state::Event;
-        let home = crate::session::test_support::isolate_app_dir();
-        let _auth = crate::session::test_support::unset_claude_auth_routes();
-        let (_runtime, _calls) =
-            crate::session::test_support::failing_container_runtime(home.path());
-        let make_plugin = |caps: &[&str]| {
-            let caps_toml: Vec<String> = caps.iter().map(|c| format!("\"{c}\"")).collect();
-            let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
-                "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 36\n\
-                 capabilities = [{}]\n",
-                caps_toml.join(", ")
-            ))
-            .unwrap();
-            crate::plugin::registry::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            }
-        };
-        let id = "sess-login-turn-revoked";
-        let mut row = Instance::new("login", "/tmp/aoe-login-turn-revoked");
-        row.id = id.to_string();
-        row.view = crate::session::View::Structured;
-        row.created_by_plugin = Some("cron".into());
-        row.acp_mode_id = Some("acceptEdits".into());
-        crate::server::test_support::select_retained_for_test(&mut row);
-        let shared = crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
-        let (deps, state, _dir) = test_deps_native(vec![row]).await;
-        let service = &deps.session_service;
+    fn test_loaded_plugin(
+        manifest_toml: &str,
+        dir: Option<std::path::PathBuf>,
+    ) -> crate::plugin::registry::LoadedPlugin {
+        crate::plugin::registry::LoadedPlugin {
+            manifest: toml::from_str(manifest_toml).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir,
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    }
 
-        // 1. Plugin holds session.unattended when the turn is kept for sandbox login.
-        let _with_grant = crate::plugin::install_test_registry(vec![make_plugin(&[
-            "session.prompt",
-            "session.unattended",
-        ])]);
-        let err = dispatch(
-            &deps,
-            &ctx_with(&["session.prompt", "session.unattended"]),
-            "sessions.turn.send",
-            &serde_json::json!({ "session_id": id, "text": "nightly run" }),
-        )
-        .await
-        .expect_err("the login is missing");
-        assert_eq!(kind(&err), "sandbox_login_required");
-        drop(_with_grant);
+    #[cfg(unix)]
+    fn zeta_acp_plugin(
+        dir: &std::path::Path,
+        profile_extra: &str,
+    ) -> crate::plugin::registry::LoadedPlugin {
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "").unwrap();
+        test_loaded_plugin(&format!(
+            "id = \"acme.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n\
+             capabilities = [\"acp.agent.provide\"]\n[[agent_integrations]]\ntool = \"zeta\"\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\nfailure_policy = \"refuse\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 4\n\
+             [agent_integrations.acp.profile]\n{profile_extra}"
+        ), Some(dir.to_path_buf()))
+    }
 
-        // 2. Grant is dropped, sandbox login finishes, and the worker comes up live.
-        let _without_grant =
-            crate::plugin::install_test_registry(vec![make_plugin(&["session.prompt"])]);
-        crate::session::test_support::write_fake_shared_credential(&shared);
-        service.sandbox_login.release(id);
+    #[cfg(unix)]
+    async fn attach_kept_worker(
+        state: &Arc<crate::server::state::AppState>,
+        shared: &std::path::Path,
+        id: &str,
+        tool: &str,
+    ) -> (
+        Option<std::os::unix::net::UnixListener>,
+        Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
+        crate::session::test_support::write_fake_shared_credential(shared);
+        state.session_service.sandbox_login.release(id);
         let live_row = {
             let mut instances = state.instances.write().await;
+            // `sandbox_needing_login` made the row a Claude session.
+            instances[0].tool = tool.into();
             instances[0].status = crate::session::Status::Idle;
             crate::server::test_support::seed_applied_acp_selection_for_test(&mut instances[0]);
             instances[0].clone()
         };
-        crate::server::test_support::seed_native_rows_for_test(&state).await;
-        let _live = crate::acp::supervisor::test_support::save_agent_record(id, "claude", true);
+        crate::server::test_support::seed_native_rows_for_test(state).await;
+        let guard = crate::acp::supervisor::test_support::save_agent_record(id, tool, true);
         let mut record = crate::process::worker_registry::load_strict(id)
             .unwrap()
             .unwrap();
@@ -3962,30 +3953,126 @@ exit 1
             .test_insert_native_worker_cmd_recording(&live_row)
             .await;
         state.acp_supervisor.test_publish_worker_attached(id);
+        (guard, cmds)
+    }
 
-        // 3. Queue drain must refuse the kept turn instead of running unattended.
-        service.drain_queued_prompts_once(id).await;
-        let events = state.acp_event_store.replay_from(id, 0).unwrap();
-        let rejected = events.iter().any(|s| {
-            matches!(
-                s.event.as_ref(),
-                Event::PromptRejected { reason, .. } if reason == "mode_not_applied"
-            )
-        });
-        assert!(
-            rejected,
-            "kept turn must be rejected after session.unattended is dropped \
-             (sent={}, queued={}, cmds={:?})",
-            events
-                .iter()
-                .any(|s| matches!(s.event.as_ref(), Event::UserPromptSent { .. })),
-            service.queued_prompts_snapshot(id).await.len(),
-            *cmds.lock().unwrap(),
+    /// A plugin's kept turn resets with a declared alias, which its message sends as text. The
+    /// recording worker cannot finish a reset, so only the missing prompt shows here.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn kept_turn_keeps_plugin_reset_alias_at_drain() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _auth = crate::session::test_support::unset_claude_auth_routes();
+        let (_rt, _calls) = crate::session::test_support::failing_container_runtime(home.path());
+        let cron = test_loaded_plugin(
+            "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 36\n\
+             capabilities = [\"session.prompt\", \"session.message\"]\n",
+            None,
         );
-        assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        let _reg = crate::plugin::install_test_registry(vec![cron]);
+        let mut declared = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        declared.clear_aliases.push("/wipe".into());
+        for (id, method, cap, params, sent_as_text) in [
+            (
+                "kept-turn-reset",
+                "sessions.turn.send",
+                "session.prompt",
+                serde_json::json!({"session_id": "kept-turn-reset", "text": "/wipe"}),
+                false,
+            ),
+            (
+                "kept-msg-reset",
+                "sessions.message.send",
+                "session.message",
+                message_params("kept-msg-reset", "/wipe"),
+                true,
+            ),
+        ] {
+            let mut row = Instance::new("login", &format!("/tmp/aoe-{id}"));
+            row.id = id.into();
+            row.view = crate::session::View::Structured;
+            row.created_by_plugin = Some("cron".into());
+            crate::server::test_support::select_retained_for_test(&mut row);
+            let shared = crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+            let (deps, state, _dir) = test_deps_native(vec![row]).await;
+            let err = dispatch(&deps, &ctx_with(&[cap]), method, &params)
+                .await
+                .expect_err("needs login");
+            assert_eq!(kind(&err), "sandbox_login_required");
+            let (_guard, cmds) = attach_kept_worker(&state, &shared, id, "claude").await;
+            state
+                .acp_supervisor
+                .test_pin(id, "claude", declared.clone())
+                .await;
+            deps.session_service.drain_queued_prompts_once(id).await;
+            state.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(
+                cmds.lock().unwrap().contains(&"prompt"),
+                sent_as_text,
+                "{id}"
+            );
+            crate::process::worker_registry::delete(id).ok();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn kept_turn_checks_initial_mode_when_no_stored_mode() {
+        use crate::acp::state::Event;
+        let home = crate::session::test_support::isolate_app_dir();
+        let _auth = crate::session::test_support::unset_claude_auth_routes();
+        let (_rt, _calls) = crate::session::test_support::failing_container_runtime(home.path());
+        let pdir = tempfile::tempdir().unwrap();
+        let zeta = || {
+            zeta_acp_plugin(pdir.path(),
+            "initial_mode = \"start\"\n\
+             [[agent_integrations.acp.profile.modes]]\nid = \"start\"\napproval_class = \"unattended\"\n")
+        };
+        let cron = |caps: &str| {
+            test_loaded_plugin(&format!(
+            "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 36\ncapabilities = [{caps}]\n"
+        ), None)
+        };
+        let id = "kept-turn-no-mode";
+        let mut row = Instance::new("login", "/tmp/aoe-kept-turn-no-mode");
+        row.id = id.into();
+        row.tool = "zeta".into();
+        row.view = crate::session::View::Structured;
+        row.created_by_plugin = Some("cron".into());
+        row.acp_mode_id = None;
+        crate::server::test_support::select_retained_for_test(&mut row);
+        let shared = crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        let (deps, state, _dir) = test_deps_native(vec![row]).await;
+        let _with = crate::plugin::install_test_registry(vec![
+            cron("\"session.prompt\", \"session.unattended\""),
+            zeta(),
+        ]);
+        let err = dispatch(
+            &deps,
+            &ctx_with(&["session.prompt", "session.unattended"]),
+            "sessions.turn.send",
+            &serde_json::json!({"session_id": id, "text": "nightly"}),
+        )
+        .await
+        .expect_err("needs login");
+        assert_eq!(kind(&err), "sandbox_login_required");
+        drop(_with);
+        let _without =
+            crate::plugin::install_test_registry(vec![cron("\"session.prompt\""), zeta()]);
+        let (_guard, cmds) = attach_kept_worker(&state, &shared, id, "zeta").await;
+        deps.session_service.drain_queued_prompts_once(id).await;
+        state.acp_supervisor.test_flush_worker_commands(id).await;
+        let events = state.acp_event_store.replay_from(id, 0).unwrap();
+        assert!(events.iter().any(|s| matches!(s.event.as_ref(), Event::PromptRejected { reason, .. } if reason == "mode_not_applied")),
+            "expected mode_not_applied, cmds={:?}", *cmds.lock().unwrap());
         assert!(
             cmds.lock().unwrap().is_empty(),
-            "must not send prompt or set_mode: {cmds:?}"
+            "cmds={:?}",
+            *cmds.lock().unwrap()
         );
         crate::process::worker_registry::delete(id).ok();
     }
@@ -4157,6 +4244,7 @@ exit 1
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
                 origin_session: None,
+                sender: None,
             });
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
             let (deps, state, _dir) = test_deps_native(vec![row]).await;
@@ -4192,9 +4280,13 @@ exit 1
             assert_eq!(
                 queue
                     .iter()
-                    .map(|q| (q.text.as_str(), q.origin_plugin.as_deref()))
+                    .map(|q| (
+                        q.text.as_str(),
+                        q.origin_plugin.as_deref(),
+                        q.origin_plugin_turn,
+                    ))
                     .collect::<Vec<_>>(),
-                vec![("and then", origin_plugin)],
+                vec![("and then", origin_plugin, method == "sessions.turn.send")],
                 "{method}"
             );
             assert_eq!(

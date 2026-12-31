@@ -152,6 +152,7 @@ pub async fn queue_enqueue(
                 blobs: &blobs,
                 origin_device: req.origin_device,
                 origin_plugin: None,
+                origin_plugin_turn: false,
                 origin_session: None,
                 origin: super::prompt_origin(&headers),
                 admission: QueueAdmission::Explicit,
@@ -193,6 +194,7 @@ pub(super) struct QueuedPrompt<'a> {
     pub blobs: &'a [crate::acp::event_store::AttachmentBlob],
     pub origin_device: Option<String>,
     pub origin_plugin: Option<String>,
+    pub origin_plugin_turn: bool,
     pub origin_session: Option<String>,
     pub origin: crate::daemon::PromptOrigin,
     pub admission: QueueAdmission,
@@ -215,6 +217,7 @@ pub(super) async fn buffer_and_enqueue(
         blobs,
         origin_device,
         origin_plugin,
+        origin_plugin_turn,
         origin_session,
         origin,
         admission,
@@ -280,6 +283,7 @@ pub(super) async fn buffer_and_enqueue(
             origin_device,
             QueueSender {
                 plugin: origin_plugin,
+                plugin_turn: origin_plugin_turn,
                 session: origin_session,
                 origin,
             },
@@ -329,6 +333,7 @@ pub async fn queue_list(
 pub async fn queue_edit(
     State(state): State<Arc<AppState>>,
     Path((id, prompt_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     req: Result<Json<EditRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
@@ -355,7 +360,7 @@ pub async fn queue_edit(
     }
     match state
         .session_service
-        .edit_queued_prompt(&id, prompt_id, req.text)
+        .edit_queued_prompt(&id, prompt_id, req.text, super::prompt_origin(&headers))
         .await
     {
         EditQueuedOutcome::Updated => StatusCode::NO_CONTENT.into_response(),
@@ -842,6 +847,7 @@ mod tests {
             queue_edit(
                 State(state.clone()),
                 Path((id.clone(), "q1".into())),
+                axum::http::HeaderMap::new(),
                 Ok(Json(EditRequest {
                     text: "edited".into(),
                 })),
