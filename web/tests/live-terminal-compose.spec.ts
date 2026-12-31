@@ -44,6 +44,23 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
+  test("Compose opens with the Structured view's draft and keeps its edits there", async ({ page }) => {
+    await page.addInitScript(() => {
+      if (!sessionStorage.getItem("seeded")) localStorage.setItem("acp:draft:pinch-test", "typed in Structured");
+      sessionStorage.setItem("seeded", "1");
+    });
+    await openLiveTerminal(page, { mobile: true, settings: null });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await expect(message).toHaveValue("typed in Structured");
+    await page.keyboard.type(", then here");
+    await page.getByRole("button", { name: /^Minimize/ }).tap();
+    await expect
+      .poll(() => page.evaluate(() => localStorage.getItem("acp:draft:pinch-test")))
+      .toBe("typed in Structured, then here");
+    expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes("compose-draft")))).toEqual([]);
+  });
+
   test("the message box frame marks the field's focus", async ({ page }) => {
     await openLiveTerminal(page, { mobile: true });
     await page.getByRole("button", { name: "Compose" }).tap();

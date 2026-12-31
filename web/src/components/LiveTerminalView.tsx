@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
@@ -7,7 +7,9 @@ import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { visibleToolbarKeys } from "../lib/terminalToolbarKeys";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
-import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
+import { agentComposeDrafts } from "../lib/acpDrafts";
+import { useComposeDraftSaved } from "../lib/composeDrafts";
+import { composeDraftKey, shellComposeDrafts } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 
@@ -475,8 +477,15 @@ export function LiveTerminalView(props: Props) {
     if (active) invalidateRetainedImeContextWhenIdle(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
-  const draftKey = composeDraftKey(session.id, surface, terminalIndex);
-  const hasDraft = useComposeDraftSaved(draftKey);
+  // The agent terminal shares the Session's draft with the Structured view; a paired shell keeps its own.
+  const drafts = useMemo(
+    () =>
+      surface === "agent"
+        ? agentComposeDrafts(session.id)
+        : shellComposeDrafts(composeDraftKey(session.id, surface, terminalIndex)),
+    [session.id, surface, terminalIndex],
+  );
+  const hasDraft = useComposeDraftSaved(drafts);
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
@@ -845,7 +854,7 @@ export function LiveTerminalView(props: Props) {
 
       {composeOpen && (
         <TerminalComposeSheet
-          draftKey={draftKey}
+          drafts={drafts}
           title={session.title}
           bottomInset={keyboardHeight}
           readOnly={readOnly}

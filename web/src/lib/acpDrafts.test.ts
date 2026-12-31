@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetDraftPersistFailureNotifications,
+  agentComposeDrafts,
   clearDraft,
   clearSentAttachments,
   clearSentDraft,
@@ -13,6 +14,7 @@ import {
   getScheduleAttempt,
   hasDraft,
   hasDraftAttachments,
+  hasDraftText,
   loadDraft,
   saveOwnDraft,
   saveScheduleAttempt,
@@ -148,6 +150,20 @@ describe("text drafts", () => {
     expect(getScheduleAttempt("s-1")).toEqual(attempt);
     clearSessionDraft("s-1");
     expect(getScheduleAttempt("s-1")).toBeUndefined();
+  });
+
+  it("keeps a write storage refuses for this page, and never reports it as saved", () => {
+    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    expect(setDraft("r", "typed"), "refused").toBe(false);
+    expect(loadDraft("r"), "what a view opens with").toBe("typed");
+    expect(hasDraftText("r"), "the Draft button").toBe(true);
+    expect(saveOwnDraft("r", "typed"), "so leaving the page asks first").toBe(false);
+    expect(agentComposeDrafts("r").read()).toEqual({ text: "typed", stored: false });
+    refuse.mockRestore();
+    expect(setDraft("r", "typed")).toBe(true);
+    expect(agentComposeDrafts("r").read()).toEqual({ text: "typed", stored: true });
   });
 
   it("keeps dictated text across what another tab does to its own draft, until it is sent", () => {
