@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
+import { setupServer } from "msw/node";
 
+import type * as Api from "../../lib/api";
 import type { BrowseResponse } from "../../lib/types";
 
 const browseFilesystem = vi.fn();
@@ -109,5 +112,136 @@ describe("DirectoryBrowser", () => {
       expect(browseFilesystem).toHaveBeenLastCalledWith("/home/user", 100, "proj", true);
     });
     await expect(screen.findByRole("option", { name: /\.hidden-proj/ })).resolves.toBeTruthy();
+  });
+});
+
+describe("DirectoryBrowser HTTP navigation", () => {
+  const server = setupServer();
+  beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+  afterAll(() => server.close());
+  afterEach(() => server.resetHandlers());
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof Api>("../../lib/api");
+    browseFilesystem.mockImplementation(actual.browseFilesystem);
+    getHomePath.mockImplementation(actual.getHomePath);
+    server.use(http.get("*/api/filesystem/home", () => HttpResponse.json({ path: "/home/user" })));
+  });
+
+  it("loads the immediate parent when Up is clicked", async () => {
+    const paths: string[] = [];
+    server.use(
+      http.get("*/api/filesystem/browse", ({ request }) => {
+        const path = new URL(request.url).searchParams.get("path")!;
+        paths.push(path);
+        const name = path === "/home/user/workspaces" ? "sibling-project" : "nested-child";
+        return HttpResponse.json({ entries: [dir(name, `${path}/${name}`)], has_more: false });
+      }),
+    );
+    const onSelect = vi.fn();
+    render(<DirectoryBrowser initialPath="/home/user/workspaces/project" onSelect={onSelect} />);
+    await screen.findByRole("option", { name: "nested-child" });
+
+    fireEvent.click(screen.getByRole("option", { name: /parent directory/i }));
+
+    await screen.findByRole("option", { name: "sibling-project" });
+    expect(paths).toEqual(["/home/user/workspaces/project", "/home/user/workspaces"]);
+    fireEvent.click(screen.getByRole("button", { name: /use this folder/i }));
+    expect(onSelect).toHaveBeenCalledWith("/home/user/workspaces");
+  });
+
+  it.each([
+    ["team", "/home/user/workspaces/team"],
+    ["project", "/home/user/workspaces/team/project"],
+  ])("resolves the %s breadcrumb after collapsing a five-segment path", async (segment, target) => {
+    const initialPath = "/home/user/workspaces/team/project";
+    const paths: string[] = [];
+    server.use(
+      http.get("*/api/filesystem/browse", ({ request }) => {
+        const path = new URL(request.url).searchParams.get("path")!;
+        paths.push(path);
+        const name = paths.length === 1 ? "initial-child" : "destination-child";
+        return HttpResponse.json({ entries: [dir(name, `${path}/${name}`)], has_more: false });
+      }),
+    );
+    const onSelect = vi.fn();
+    render(<DirectoryBrowser initialPath={initialPath} onSelect={onSelect} />);
+    await screen.findByRole("option", { name: "initial-child" });
+    const breadcrumbs = within(screen.getByRole("navigation", { name: "Directory path" }));
+    expect(breadcrumbs.queryByRole("button", { name: "user" })).toBeNull();
+    expect(breadcrumbs.queryByRole("button", { name: "workspaces" })).toBeNull();
+
+    fireEvent.click(breadcrumbs.getByRole("button", { name: segment }));
+
+    await screen.findByRole("option", { name: "destination-child" });
+    expect(paths).toEqual([initialPath, target]);
+    fireEvent.click(screen.getByRole("button", { name: /use this folder/i }));
+    expect(onSelect).toHaveBeenCalledWith(target);
+  });
+
+  it("goes to the Daemon's home, not a folder guessed from the current path", async () => {
+    const paths: string[] = [];
+    server.use(
+      http.get("*/api/filesystem/browse", ({ request }) => {
+        paths.push(new URL(request.url).searchParams.get("path")!);
+        return HttpResponse.json({ entries: [dir(`child-${paths.length}`)], has_more: false });
+      }),
+    );
+    const onSelect = vi.fn();
+    render(<DirectoryBrowser initialPath="/home/user/workspaces/project" onSelect={onSelect} />);
+    await screen.findByRole("option", { name: "child-1" });
+
+    fireEvent.click(screen.getByRole("button", { name: "~" }));
+
+    await screen.findByRole("option", { name: "child-2" });
+    expect(paths).toEqual(["/home/user/workspaces/project", "/home/user"]);
+    fireEvent.click(screen.getByRole("button", { name: /use this folder/i }));
+    expect(onSelect).toHaveBeenCalledWith("/home/user");
+  });
+
+  it("keeps a folder picked while the home lookup is still out", async () => {
+    getHomePath.mockReset();
+    const home = Promise.withResolvers<string>();
+    getHomePath.mockReturnValue(home.promise);
+    const paths: string[] = [];
+    server.use(
+      http.get("*/api/filesystem/browse", ({ request }) => {
+        paths.push(new URL(request.url).searchParams.get("path")!);
+        return HttpResponse.json({ entries: [dir(`child-${paths.length}`, "/home/user/a/child")], has_more: false });
+      }),
+    );
+    render(<DirectoryBrowser initialPath="/home/user/a" onSelect={vi.fn()} />);
+    await screen.findByRole("option", { name: "child-1" });
+
+    fireEvent.click(screen.getByRole("button", { name: "~" }));
+    fireEvent.click(screen.getByRole("option", { name: "child-1" }));
+    await screen.findByRole("option", { name: "child-2" });
+    await act(async () => home.resolve("/home/user"));
+
+    expect(paths).toEqual(["/home/user/a", "/home/user/a/child"]);
+  });
+
+  it("retries the folder that failed to open, not the one still shown", async () => {
+    const parent = "/home/user/workspaces";
+    const child = `${parent}/project`;
+    const paths: string[] = [];
+    server.use(
+      http.get("*/api/filesystem/browse", ({ request }) => {
+        const path = new URL(request.url).searchParams.get("path")!;
+        paths.push(path);
+        if (paths.length === 2) return HttpResponse.json({ error: "Unavailable" }, { status: 503 });
+        const name = path === child ? "recovered-child" : "project";
+        return HttpResponse.json({ entries: [dir(name, `${path}/${name}`)], has_more: false });
+      }),
+    );
+    const onSelect = vi.fn();
+    render(<DirectoryBrowser initialPath={parent} onSelect={onSelect} />);
+
+    fireEvent.click(await screen.findByRole("option", { name: "project" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+
+    await screen.findByRole("option", { name: "recovered-child" });
+    expect(paths).toEqual([parent, child, child]);
+    fireEvent.click(screen.getByRole("button", { name: /use this folder/i }));
+    expect(onSelect).toHaveBeenCalledWith(child);
   });
 });

@@ -23,6 +23,8 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
   const [showHidden, setShowHidden] = useState(false);
   const initialized = useRef(false);
   const loadSeq = useRef(0);
+  // The folder last asked for. `currentPath` moves only on success, so Retry reads this.
+  const requestedPath = useRef("");
   const loadedFilter = useRef("");
   const filterDebounceHandle = useRef<number | null>(null);
 
@@ -40,6 +42,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
     ): Promise<boolean> => {
       const seq = loadSeq.current + 1;
       loadSeq.current = seq;
+      requestedPath.current = path;
       setLoading(true);
       setError(null);
       if (options.resetFilter) {
@@ -77,6 +80,13 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
     async (path: string): Promise<boolean> => loadPath(path, BROWSE_PAGE_SIZE, { resetFilter: true }),
     [loadPath],
   );
+
+  const goHome = async () => {
+    const seq = loadSeq.current;
+    const home = await getHomePath();
+    // A folder picked while the Daemon answered wins.
+    if (seq === loadSeq.current) await navigate(home || "/");
+  };
 
   // A toggle is a discrete action, unlike typing, so it reloads immediately instead of waiting out the filter
   // debounce.
@@ -194,7 +204,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
       {/* Breadcrumbs */}
       <nav aria-label="Directory path" className="flex items-center flex-wrap gap-0.5 mb-3 min-h-[28px]">
         <button
-          onClick={() => navigate(currentPath.split("/").slice(0, 2).join("/") || "/")}
+          onClick={() => void goHome()}
           className="text-text-dim hover:text-text-secondary cursor-pointer text-sm"
           title="Go to home"
         >
@@ -245,7 +255,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
           <div className="px-4 py-6 text-center">
             <p className="text-sm text-status-error mb-3">{error}</p>
             <button
-              onClick={() => navigate(currentPath || "/")}
+              onClick={() => navigate(requestedPath.current)}
               className="text-sm text-brand-600 hover:text-brand-500 cursor-pointer"
             >
               Retry
