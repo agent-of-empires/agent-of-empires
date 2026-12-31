@@ -1065,6 +1065,7 @@ async fn run_queued_command(
                 let failure = if matches!(
                     code,
                     crate::daemon::ApiErrorCode::PurgeFailed
+                        | crate::daemon::ApiErrorCode::UnpushedSubmoduleCommits
                         | crate::daemon::ApiErrorCode::ManagedResumeRefused(_)
                         | crate::daemon::ApiErrorCode::SandboxMigrationDeferred
                         | crate::daemon::ApiErrorCode::LaunchIndeterminate
@@ -3301,6 +3302,11 @@ mod tests {
                 true,
             ),
             (
+                SessionRequest::Purge(crate::daemon::DeleteSessionBody::default()),
+                "unpushed_submodule_commits",
+                true,
+            ),
+            (
                 SessionRequest::Mutation(SessionMutation::Start(StartSessionBody::default())),
                 "managed_resume_refused",
                 true,
@@ -3363,6 +3369,8 @@ mod tests {
             assert!(!feed.can_submit("partial"));
             let next = snapshot("test", 2);
             feed.publish_for_test(SessionFeedResult::Snapshot(next.clone()));
+            assert!(feed.drain_command_errors().is_empty());
+            assert!(!feed.can_submit("partial"));
             feed.mark_snapshot_applied(next);
             let errors = feed.drain_command_errors();
             assert_eq!(errors.len(), 1);

@@ -1023,15 +1023,14 @@ pub async fn delete_session(
                 if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
-                if let Some(refusal) =
-                    error.downcast_ref::<crate::session::deletion::UnpushedSubmodules>()
-                {
-                    return crate::server::api::api_error_with_code_header(
-                        crate::daemon::ApiErrorCode::UnpushedSubmoduleCommits,
-                        refusal.to_string(),
-                    );
-                }
-                if error.is::<PurgeCleanupFailed>() {
+                let code = if error.is::<crate::session::deletion::UnpushedSubmodules>() {
+                    Some(crate::daemon::ApiErrorCode::UnpushedSubmoduleCommits)
+                } else if error.is::<PurgeCleanupFailed>() {
+                    Some(crate::daemon::ApiErrorCode::PurgeFailed)
+                } else {
+                    None
+                };
+                if let Some(code) = code {
                     let snapshot = match state.runtime.publish(&state).await {
                         Ok(snapshot) => snapshot,
                         Err(publish_error) => {
@@ -1041,10 +1040,7 @@ pub async fn delete_session(
                     };
                     return crate::server::runtime::mutation_response(
                         &snapshot.value.cursor,
-                        crate::server::api::api_error_with_code_header(
-                            crate::daemon::ApiErrorCode::PurgeFailed,
-                            error.to_string(),
-                        ),
+                        crate::server::api::api_error_with_code_header(code, error.to_string()),
                     );
                 }
                 tracing::error!(target: "http.api.sessions", session = %id, %error, "purge failed");

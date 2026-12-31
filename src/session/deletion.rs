@@ -6406,15 +6406,66 @@ mod tests {
             assert!(!marker.exists());
         }
 
+        const INIT: &[&str] = &["submodule", "update", "-q", "--init", "--recursive"];
+        type Case<'a> = (&'a str, &'a [&'a str], fn(&Path), Option<&'a str>);
+
+        #[test]
+        fn delete_without_force_keeps_packed_tag_only_submodule_commit() {
+            check_deletion_cases(&[(
+                "packed tag only",
+                INIT,
+                |wt| {
+                    let sub = wt.join("sub");
+                    commit_on_side_branch(&sub);
+                    git(&sub, &["tag", "kept", "side"]);
+                    git(&sub, &["branch", "-qD", "side"]);
+                    git(&sub, &["reflog", "expire", "--expire=all", "--all"]);
+                    git(&sub, &["pack-refs", "--all", "--prune"]);
+                    let dir = run_git(&sub, &["rev-parse", "--absolute-git-dir"]);
+                    assert!(!Path::new(dir.trim()).join("refs/tags/kept").exists());
+                    assert!(run_git(&sub, &["reflog", "show", "--all"]).is_empty());
+                    let tagged = run_git(&sub, &["rev-parse", "refs/tags/kept"]);
+                    assert_eq!(
+                        run_git(&sub, &["rev-list", "--all", "--not", "--remotes"]),
+                        tagged
+                    );
+                    assert!(
+                        run_git(wt, &["status", "--porcelain", "--ignore-submodules=none"])
+                            .is_empty()
+                    );
+                },
+                Some("fixture"),
+            )]);
+        }
+
+        #[test]
+        fn delete_without_force_keeps_reflog_only_submodule_commit() {
+            check_deletion_cases(&[(
+                "detached HEAD reflog only",
+                INIT,
+                |wt| {
+                    let sub = wt.join("sub");
+                    git(&sub, &["commit", "-qm", "detached", "--allow-empty"]);
+                    let detached = run_git(&sub, &["rev-parse", "HEAD"]);
+                    git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+                    assert!(run_git(&sub, &["rev-list", "--all", "--not", "--remotes"]).is_empty());
+                    assert_eq!(
+                        run_git(&sub, &["rev-list", "--reflog", "--not", "--remotes"]),
+                        detached
+                    );
+                    assert!(
+                        run_git(wt, &["status", "--porcelain", "--ignore-submodules=none"])
+                            .is_empty()
+                    );
+                },
+                Some("fixture"),
+            )]);
+        }
+
         #[test]
         fn delete_without_force_keeps_submodule_work_that_is_on_no_remote() {
-            let _app_guard = crate::session::test_support::isolate_app_dir();
-            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
-                .unwrap();
-            let init: &[&str] = &["submodule", "update", "-q", "--init", "--recursive"];
-            type Prepare = fn(&Path);
-            // (case, clone the submodules, work to leave behind, what the refusal names)
-            let cases: [(&str, &[&str], Prepare, Option<&str>); 15] = [
+            let init = INIT;
+            check_deletion_cases(&[
                 ("pushed", init, |_| {}, None),
                 (
                     "pinned to an upstream tag",
@@ -6525,8 +6576,14 @@ mod tests {
                     },
                     Some("own"),
                 ),
-            ];
-            for (case, clone, prepare, names) in cases {
+            ]);
+        }
+
+        fn check_deletion_cases(cases: &[Case<'_>]) {
+            let _app_guard = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            for &(case, clone, prepare, names) in cases {
                 let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
                 let repo = dirs[0].path();
                 let tmp = tempfile::TempDir::new().unwrap();

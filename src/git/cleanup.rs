@@ -1,5 +1,6 @@
 //! Shared worktree cleanup utilities used by both CLI and TUI deletion paths.
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -294,8 +295,6 @@ pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
 
 /// Names the submodules whose git dir goes away with `worktree_path` and holds commits that are on
 /// no remote. A git dir that cannot be checked counts too.
-///
-/// A tag proves nothing about a submodule that was committed in.
 pub fn unpushed_submodule_message(main_repo: &Path, worktree_path: &Path) -> Option<String> {
     let mut found = Vec::new();
     if let Some(admin) = admin_dir(main_repo, worktree_path) {
@@ -461,30 +460,40 @@ fn check_embedded_submodules(checkout: &Path, prefix: &str, found: &mut Vec<Stri
     }
 }
 
-/// Tags made or fetched since the clone. The clone's own are packed, and upstream tags often sit
-/// on no branch, so counting those would keep nearly every submodule.
-fn loose_tags(dir: &Path, name: &str, tags: &mut Vec<String>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = format!("{name}/{}", entry.file_name().to_string_lossy());
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            loose_tags(&entry.path(), &name, tags);
-        } else {
-            tags.push(name);
-        }
+/// A submodule can start at an upstream tag or shallow pin. Exempt only the clone tip and
+/// the first detached checkout if the parent recorded it, not arbitrary tags or checkouts.
+fn initial_upstream_tips(git_dir: &Path, recorded: &[String]) -> Option<(String, Option<String>)> {
+    fn parse(entry: &str) -> Option<(&str, &str, &str)> {
+        let (fields, message) = entry.split_once('\t')?;
+        let mut fields = fields.split(' ');
+        let (old, new) = (fields.next()?, fields.next()?);
+        (old.len() == new.len()
+            && matches!(new.len(), 40 | 64)
+            && old
+                .bytes()
+                .chain(new.bytes())
+                .all(|byte| byte.is_ascii_hexdigit()))
+        .then_some((old, new, message))
     }
-}
 
-/// Whether only clone and checkout have moved HEAD since the clone, so nothing was committed here.
-fn never_committed_in(git_dir: &Path) -> bool {
-    std::fs::read_to_string(git_dir.join("logs/HEAD")).is_ok_and(|log| {
-        let mut messages = log
-            .lines()
-            .map(|line| line.split_once('\t').map_or("", |(_, message)| message));
-        messages
-            .next()
-            .is_some_and(|first| first.starts_with("clone:"))
-            && messages.all(|message| message.starts_with("checkout:"))
-    })
+    let log = std::fs::File::open(git_dir.join("logs/HEAD")).ok()?;
+    let mut entries = BufReader::new(log.take(16 * 1024)).lines();
+    let first = entries.next()?.ok()?;
+    let (old, clone, message) = parse(&first)?;
+    if !old.bytes().all(|byte| byte == b'0') || !message.starts_with("clone: ") {
+        return None;
+    }
+    let pin = entries.next().and_then(Result::ok).and_then(|entry| {
+        let (old, new, message) = parse(&entry)?;
+        let (_, target) = message
+            .strip_prefix("checkout: moving from ")?
+            .split_once(" to ")?;
+        (old == clone
+            && target == new
+            && recorded.binary_search_by(|id| id.as_str().cmp(new)).is_ok())
+        .then(|| new.to_owned())
+    });
+    Some((clone.to_owned(), pin))
 }
 
 fn check_submodule_git_dir(
@@ -497,30 +506,24 @@ fn check_submodule_git_dir(
         found.push(name.to_string());
         return;
     };
-    let mut tags = Vec::new();
-    loose_tags(&git_dir.join("refs/tags"), "refs/tags", &mut tags);
-    let head = [
-        "rev-list",
-        "--max-count=1",
-        "--ignore-missing",
-        "--exclude=refs/tags/*",
-        "--all",
-    ];
-    // Where nothing was committed, whatever was cloned or fetched came from upstream: a pin may be
-    // only under a tag there, or on no ref at all.
-    let untouched = never_committed_in(git_dir);
-    let upstream_tags = untouched.then_some("--tags");
-    // A shallow clone's fetched pin has no path to a remote branch; only `FETCH_HEAD` names it.
-    let fetched = (untouched || git_dir.join("shallow").is_file()).then_some("FETCH_HEAD");
-    // `--` because `FETCH_HEAD` is also a file name in the git dir.
+    let initial_tips = initial_upstream_tips(git_dir, recorded);
     let args = AS_GIT_DIR
         .iter()
         .copied()
-        .chain(head)
-        .chain(tags.iter().chain(recorded).map(String::as_str))
+        .chain([
+            "rev-list",
+            "--max-count=1",
+            "--ignore-missing",
+            "--all",
+            "--reflog",
+        ])
+        .chain(recorded.iter().map(String::as_str))
         .chain(["--not", "--remotes"])
-        .chain(upstream_tags)
-        .chain(fetched)
+        .chain(
+            initial_tips
+                .iter()
+                .flat_map(|(clone, pin)| std::iter::once(clone.as_str()).chain(pin.as_deref())),
+        )
         .chain(["--"]);
     if inspect_git(git_dir, args).is_none_or(|commits| !commits.is_empty()) {
         found.push(name.to_string());

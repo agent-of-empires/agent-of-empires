@@ -11196,10 +11196,10 @@ async fn list_sessions_applies_project_smart_rename_override_to_worktree_session
     assert_eq!(states, ["inactive", "inactive", "pending"]);
 }
 
-/// The refusal answers before the destroy hooks, which may tear down what the Session still uses.
 #[tokio::test]
 #[serial_test::serial]
 async fn delete_refusing_unpushed_submodule_commits_touches_nothing() {
+    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
     use crate::git::test_support::{repo_with_nested_submodules, run_git};
     let tmp = tempfile::tempdir().unwrap();
     let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
@@ -11229,8 +11229,22 @@ async fn delete_refusing_unpushed_submodule_commits_touches_nothing() {
         &[&identity[..], &["commit", "-qm", "local", "--allow-empty"]].concat(),
     );
 
+    let submodule_head = run_git(&wt.join("sub"), &["rev-parse", "HEAD"]);
+    let branch_head = run_git(main_repo, &["rev-parse", "refs/heads/feat"]);
+    let hooks_ran = tmp.path().join("destroy-hook-ran");
+    let hook = format!(
+        "touch {}",
+        crate::session::environment::shell_escape(&hooks_ran.to_string_lossy())
+    );
+    crate::session::config::update_config(|config| {
+        config.host_hooks.before_destroy = vec![hook.clone()];
+        config.hooks.on_destroy = vec![hook];
+    })
+    .unwrap();
+
     let mut instance = Instance::new("sub", wt.to_str().unwrap());
     instance.source_profile = "unpushed-submodule".into();
+    instance.trash();
     instance.worktree_info = Some(crate::session::WorktreeInfo {
         branch: "feat".into(),
         main_repo_path: main_repo.to_string_lossy().into_owned(),
@@ -11246,30 +11260,76 @@ async fn delete_refusing_unpushed_submodule_commits_touches_nothing() {
         })
         .unwrap();
     let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)
-            .unwrap()
-            .metadata;
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = state.runtime.publish(&state).await.unwrap();
 
     let body = DeleteSessionBody {
         delete_worktree: true,
         delete_branch: true,
+        expected_trash: true,
+        expected_trashed_at: instance.trashed_at,
+        expected_generation: Some(instance.lifecycle_generation),
+        expected_trash_lifecycle_id: instance.trash_lifecycle_id.clone(),
         ..Default::default()
     };
-    let response = delete_session(State(state), Path(instance.id.clone()), Some(Json(body)))
-        .await
-        .into_response();
-
+    let response = delete_session(
+        State(state.clone()),
+        Path(instance.id.clone()),
+        Some(Json(body)),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(
-        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        response.headers()[ERROR_CODE_HEADER],
         "unpushed_submodule_commits"
     );
+
+    // The baseline is already published: reading the snapshot cannot publish the failure for us.
+    let published = state.runtime.snapshot(&state).await.unwrap();
+    let cursor = &published.value.cursor;
+    assert!(cursor.revision > before.value.cursor.revision);
+    assert_eq!(
+        response.headers()[RUNTIME_EPOCH_HEADER],
+        cursor.epoch.as_str()
+    );
+    assert_eq!(
+        response.headers()[RUNTIME_REVISION_HEADER],
+        cursor.revision.to_string().as_str()
+    );
+    let row = &published.value.contents.sessions[0];
+    assert_eq!(row.id, instance.id);
+    assert_eq!(row.lifecycle_generation, instance.lifecycle_generation + 1);
+    assert_eq!(row.trash_lifecycle_id, instance.trash_lifecycle_id);
+    assert_eq!(row.failed_purge_forced, Some(false));
+    assert!(row.lifecycle_reservation.is_none());
+
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("fixture"));
-    assert_eq!(storage.load().unwrap().len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("fixture") && message.contains("--force"));
+
+    let stored = storage.load().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, row.id);
+    assert_eq!(stored[0].lifecycle_generation, row.lifecycle_generation);
+    assert_eq!(stored[0].trashed_at, instance.trashed_at);
+    assert_eq!(stored[0].trash_lifecycle_id, instance.trash_lifecycle_id);
+    assert_eq!(stored[0].failed_purge_forced(), Some(false));
+    assert_eq!(stored[0].status, Status::Error);
+    assert!(stored[0].lifecycle_reservation.is_none());
+    assert!(!hooks_ran.exists());
     assert!(wt.join("sub/mid.md").exists());
+    assert_eq!(
+        run_git(&wt.join("sub"), &["rev-parse", "HEAD"]),
+        submodule_head
+    );
+    assert_eq!(
+        run_git(main_repo, &["rev-parse", "refs/heads/feat"]),
+        branch_head
+    );
 }
 
 /// A Session elsewhere in a workspace keeps its own repo, so the others are still checked first.

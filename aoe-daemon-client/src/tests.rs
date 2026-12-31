@@ -711,6 +711,14 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
             false,
         ),
         (409, "purge_failed", "epoch-1", "3", true, false),
+        (
+            409,
+            "unpushed_submodule_commits",
+            "epoch-1",
+            "3",
+            true,
+            false,
+        ),
         (409, "managed_resume_refused", "epoch-1", "3", true, false),
         (
             409,
@@ -786,6 +794,38 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
         (409, "purge_failed", "epoch-1", "0", false, true),
         (409, "purge_failed", "absent", "absent", false, true),
         (500, "purge_failed", "epoch-1", "3", false, false),
+        (
+            409,
+            "unpushed_submodule_commits",
+            "foreign",
+            "3",
+            false,
+            true,
+        ),
+        (
+            409,
+            "unpushed_submodule_commits",
+            "epoch-1",
+            "0",
+            false,
+            true,
+        ),
+        (
+            409,
+            "unpushed_submodule_commits",
+            "absent",
+            "absent",
+            false,
+            true,
+        ),
+        (
+            500,
+            "unpushed_submodule_commits",
+            "epoch-1",
+            "3",
+            false,
+            false,
+        ),
         (409, "resume_failed", "foreign", "3", false, true),
         (409, "resume_failed", "epoch-1", "0", false, true),
         (409, "resume_failed", "epoch-1", "3, 4", false, true),
@@ -828,6 +868,51 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn committed_submodule_refusal_keeps_only_allowed_bounded_details() {
+    let local = unix_client("/tmp/aoe-test.sock").unwrap();
+    let anonymous = DaemonClient::new("http://localhost", None).unwrap();
+    let authenticated = DaemonClient::new("http://localhost", Some("token")).unwrap();
+    let detail = "submodule fixture: push or force";
+    let oversized = "x".repeat(MAX_ERROR_BODY_BYTES);
+    for (client, body, expected) in [
+        (&local, detail, Some(detail)),
+        (&anonymous, detail, Some(detail)),
+        (&authenticated, detail, None),
+        (&local, oversized.as_str(), None),
+    ] {
+        let response = Response::builder()
+            .status(409)
+            .header(ERROR_CODE_HEADER, "unpushed_submodule_commits")
+            .header(RUNTIME_EPOCH_HEADER, "epoch-1")
+            .header(RUNTIME_REVISION_HEADER, "3")
+            .body(serde_json::json!({"message": body}).to_string())
+            .unwrap();
+        let error = client
+            .check_response(
+                reqwest::Response::from(response),
+                false,
+                Some(&HeaderValue::from_static("epoch-1")),
+                ErrorDetails::Default,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DaemonClientError::Committed {
+                    code: ApiErrorCode::UnpushedSubmoduleCommits,
+                    message,
+                    ..
+                } if message.as_deref() == expected
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("force"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn only_requests_that_carry_an_epoch_adopt_a_committed_error() {
     for (action, method, path, status, code) in [
         (
@@ -851,6 +936,13 @@ async fn only_requests_that_carry_an_epoch_adopt_a_committed_error() {
             409,
             "resume_failed",
         ),
+        (
+            "plain-submodule",
+            "DELETE",
+            "/api/sessions/sess-1",
+            409,
+            "unpushed_submodule_commits",
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("api.sock");
@@ -858,7 +950,8 @@ async fn only_requests_that_carry_an_epoch_adopt_a_committed_error() {
             assert_eq!(request.method(), method);
             assert_eq!(request.uri().path(), path);
             let sent = request.headers().get(RUNTIME_EPOCH_HEADER);
-            let expected = (action != "plain").then(|| HeaderValue::from_static("epoch-1"));
+            let expected =
+                (!action.starts_with("plain")).then(|| HeaderValue::from_static("epoch-1"));
             assert_eq!(sent, expected.as_ref());
             request.into_body().collect().await.unwrap();
             reply(
@@ -886,13 +979,17 @@ async fn only_requests_that_carry_an_epoch_adopt_a_committed_error() {
                 .purge_session("sess-1", &DeleteSessionBody::default(), "epoch-1")
                 .await
                 .unwrap_err(),
-            _ => client
-                .request_response(client.http.post(format!("http://localhost{path}")))
-                .await
-                .unwrap_err(),
+            _ => {
+                let request = client
+                    .http
+                    .request(method.parse().unwrap(), format!("http://localhost{path}"));
+                client.request_response(request).await.unwrap_err()
+            }
         };
         let expected = if action == "plain" {
             matches!(error, DaemonClientError::Status { .. })
+        } else if action == "plain-submodule" {
+            matches!(error, DaemonClientError::InvalidMutationReceipt)
         } else {
             matches!(&error, DaemonClientError::Committed { cursor, .. } if cursor.epoch == "epoch-1" && cursor.revision == 3)
         };
