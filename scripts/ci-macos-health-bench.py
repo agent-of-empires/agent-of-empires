@@ -13,6 +13,7 @@ import signal
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 
 RUST = r'''
@@ -100,6 +101,34 @@ def identity(pid):
     return fields if result.returncode == 0 and len(fields) == 2 else None
 
 
+def running(pid, born):
+    # A zombie keeps its identity until reaped but can no longer act.
+    if identity(pid) != born:
+        return False
+    state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+def stop_controller(pid, born):
+    if pid == os.getpid() or not running(pid, born):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 30
+    while running(pid, born):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("previous proof controller did not exit")
+        time.sleep(0.1)
+
+
+def build_dir():
+    """Outside the per-mode scratch: built once, then removed by `cleanup` mode."""
+    return Path(os.environ["RUNNER_TEMP"]).resolve() / "w111-native-health-build"
+
+
 class Workspace:
     def __init__(self, out):
         self.out = out
@@ -111,7 +140,8 @@ class Workspace:
             raise RuntimeError("proof output must stay outside scratch")
         self.state_path = out / "cleanup-state.json"
         if self.state_path.exists():
-            raise RuntimeError("previous cleanup state exists; run cleanup first")
+            # A step the runner timed out can leave its controller running.
+            cleanup(out)
         # The workflow prepares TMPDIR before installing the toolchain. Adopt
         # only that exact, dedicated root with its single tmp directory; never
         # adopt arbitrary pre-existing builds.
@@ -119,7 +149,8 @@ class Workspace:
                                       for p in self.root.iterdir()):
             raise RuntimeError("refusing an existing unowned scratch directory")
         self.state = {"version": 1, "scratch": str(self.root), "out": str(out),
-                      "repo": str(Path.cwd().resolve()), "worktrees": [], "groups": {}}
+                      "repo": str(Path.cwd().resolve()), "worktrees": [], "groups": {},
+                      "controller": [os.getpid(), identity(os.getpid())]}
         # Journal intent before any private worktree or child is created.
         self.persist()
         self.root.mkdir(mode=0o700, exist_ok=True)
@@ -133,9 +164,9 @@ class Workspace:
         self.persist()
         run(GIT + ["worktree", "add", "--detach", str(path), sha])
 
-    def environment(self, target):
+    def environment(self):
         env = os.environ.copy()
-        env.update(CARGO_TARGET_DIR=str(self.root / target), TMPDIR=str(self.root / "tmp"))
+        env.update(CARGO_TARGET_DIR=str(build_dir() / "target"), TMPDIR=str(self.root / "tmp"))
         env.pop("RUSTC_WRAPPER", None)
         env.pop("RUSTC_WORKSPACE_WRAPPER", None)
         env.pop("DYLD_INSERT_LIBRARIES", None)
@@ -214,6 +245,16 @@ def cleanup(out):
     if (expected.parent != runner or expected.name != "w111-native-health-work"
             or out == expected or expected in out.parents):
         raise RuntimeError("invalid cleanup scratch/output paths")
+
+    def manifest():
+        state = json.loads(state_path.read_text())
+        if state["version"] != 1 or state["out"] != str(out) or Path(state["scratch"]) != expected:
+            raise RuntimeError("invalid cleanup ownership manifest")
+        return state
+
+    if state_path.exists():
+        # Stop it first, so it cannot start more work or delete under us.
+        stop_controller(*manifest()["controller"])
     if not state_path.exists():
         # Toolchain setup can be terminated before the first proof mode starts.
         # Only the workflow's prepared tmp directory is adoptable without a
@@ -224,10 +265,8 @@ def cleanup(out):
             shutil.rmtree(expected)
         save(out / "cleanup.json", {"owned_scratch_removed": True, "worktrees_removed": []})
         return
-    state = json.loads(state_path.read_text())
-    root = Path(state["scratch"])
-    if state["version"] != 1 or state["out"] != str(out) or root != expected:
-        raise RuntimeError("invalid cleanup ownership manifest")
+    state = manifest()
+    root = expected
     for pid, born in state["groups"].items():
         # A stale lease must never kill a PID that another session now owns.
         if identity(int(pid)) == born and born[0] == pid:
@@ -265,46 +304,106 @@ def require_native_ci():
         raise RuntimeError("native runtime proof requires GitHub-hosted macOS CI")
 
 
+# Both tests live in aoe-core; the root crate's lib tests are not needed.
+NATIVE_TESTS = ["cargo", "nextest", "run", "--locked", "-p", "aoe-core", "--features", "vendored",
+                "--lib", "--no-tests=fail"]
+KERNEL_TEST = "test(the_sampler_reads_the_kernel_in_its_own_units)"
+ROSETTA = "x86_64-apple-darwin"
+NOT_BUILT = 125
+# The sampler needs only aoe-core; the root crate would double the build.
+EXAMPLE = ["--locked", "-p", "aoe-core", "--features", "vendored", "--example", "w111_health"]
+
+
+def write_example(tree):
+    example = tree / "aoe-core" / "examples" / "w111_health.rs"
+    example.parent.mkdir(exist_ok=True)
+    example.write_text(RUST)
+
+
+def pinned_commits():
+    shas = {name: os.environ[f"W111_{name.upper()}"] for name in ("base", "head")}
+    for sha in shas.values():
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("full SHA required")
+        try:
+            run(GIT + ["cat-file", "-e", sha + "^{commit}"])
+        except subprocess.CalledProcessError:
+            run(GIT + ["fetch", "--no-tags", "--depth=1", "origin", sha], timeout=120)
+    return shas
+
+
+def rosetta_available():
+    try:
+        # A first translation can be slow; a timeout must not pass as "unavailable".
+        run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], timeout=120)
+    except subprocess.CalledProcessError:
+        return False
+    return platform.machine() == "arm64"
+
+
+def build(out):
+    """Compile everything once; later modes only run what this produced."""
+    require_native_ci()
+    shas = pinned_commits()
+    # Ends before the step limit, so this controller records what did build.
+    deadline = time.monotonic() + 72 * 60
+    record = {"commits": shas, "rosetta_available": rosetta_available(), "built": {}}
+    save(out / "build.json", record)
+    env = RUNTIME.environment()
+
+    def attempt(name, *commands, cwd=None):
+        try:
+            for command in commands:
+                run(command, cwd=cwd, env=env, timeout=max(1, deadline - time.monotonic()),
+                    log=out / (name + "-build.log"))
+            record["built"][name] = True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            record["built"][name] = False
+        save(out / "build.json", record)
+
+    attempt("native", NATIVE_TESTS + ["--no-run"])
+    for name, sha in shas.items():
+        tree = RUNTIME.root / name
+        RUNTIME.add_tree(tree, sha)
+        write_example(tree)
+        attempt(name, ["cargo", "build", *EXAMPLE, "--profile", "dev-release"], cwd=tree)
+        if record["built"][name]:
+            shutil.copy2(build_dir() / "target" / "dev-release" / "examples" / "w111_health",
+                         build_dir() / (name + "-sampler"))
+    if record["rosetta_available"]:
+        attempt("rosetta", ["rustup", "target", "add", ROSETTA],
+                NATIVE_TESTS + ["--target", ROSETTA, "--no-run"])
+    return int(not all(record["built"].values()))
+
+
 def native(out):
     require_native_ci()
-    env = RUNTIME.environment("native-target")
+    env = RUNTIME.environment()
+    record = json.loads((out / "build.json").read_text())
     results = {"provenance": {"checkout": run(GIT + ["rev-parse", "HEAD"]),
                               "tree": run(GIT + ["rev-parse", "HEAD^{tree}"]),
                               "compiler": run(["rustc", "-Vv"]),
                               "machine": platform.uname()._asdict()}}
-    for name, term in [("kernel", "the_sampler_reads_the_kernel_in_its_own_units"),
-                       ("metrics", "process::metrics::")]:
+
+    def test(args, expression):
         try:
-            run(["cargo", "nextest", "run", "--workspace", "--lib", "--no-tests=fail",
-                 "--no-capture", "-E", f"test({term})"], env=env,
-                timeout=600, log=out / "native-tests.log")
-            results[name] = 0
+            run(NATIVE_TESTS + args + ["--no-capture", "-E", expression], env=env,
+                timeout=240, log=out / "native-tests.log")
+            return 0
         except subprocess.CalledProcessError as error:
-            results[name] = error.returncode
+            return error.returncode
         except subprocess.TimeoutExpired:
-            results[name] = 124
-    try:
-        run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], timeout=10)
-        translated = platform.machine() == "arm64"
-    except subprocess.CalledProcessError:
-        translated = False
-    results["rosetta"] = {"available": translated, "tested": False,
+            return 124
+
+    for name, expression in [("kernel", KERNEL_TEST), ("metrics", "test(process::metrics::)")]:
+        results[name] = test([], expression) if record["built"].get("native") else NOT_BUILT
+    results["rosetta"] = {"available": False, "tested": False,
                           "reason": "Rosetta unavailable or runner is not ARM64"}
-    if translated:
-        target = "x86_64-apple-darwin"
-        env = RUNTIME.environment("rosetta-target")
+    if record["rosetta_available"]:
         env["CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER"] = "/usr/bin/arch -x86_64"
-        try:
-            run(["rustup", "target", "add", target], timeout=180, log=out / "native-tests.log")
-            run(["cargo", "nextest", "run", "--locked", "--workspace", "--lib",
-                 "--target", target, "--no-tests=fail", "--no-capture", "-E",
-                 "test(the_sampler_reads_the_kernel_in_its_own_units)"],
-                env=env, timeout=1500, log=out / "native-tests.log")
-            results["rosetta"] = {"available": True, "tested": True, "exit_code": 0}
-        except subprocess.CalledProcessError as error:
-            results["rosetta"] = {"available": True, "tested": False, "exit_code": error.returncode}
-        except subprocess.TimeoutExpired:
-            results["rosetta"] = {"available": True, "tested": False, "exit_code": 124}
+        code = (test(["--target", ROSETTA], KERNEL_TEST)
+                if record["built"].get("rosetta") else NOT_BUILT)
+        results["rosetta"] = {"available": True, "tested": code == 0, "exit_code": code}
     save(out / "native-results.json", results)
     return int(any(results[name] != 0 for name in ("kernel", "metrics"))
                or results["rosetta"].get("exit_code", 0) != 0)
@@ -445,14 +544,11 @@ def build_observer(out):
 
 def benchmark(out):
     require_native_ci()
-    shas = {name: os.environ[f"W111_{name.upper()}"] for name in ("base", "head")}
-    for sha in shas.values():
-        if not re.fullmatch(r"[0-9a-f]{40}", sha):
-            raise ValueError("full SHA required")
-        try:
-            run(GIT + ["cat-file", "-e", sha + "^{commit}"])
-        except subprocess.CalledProcessError:
-            run(GIT + ["fetch", "--no-tags", "origin", sha], timeout=120)
+    shas = pinned_commits()
+    record = json.loads((out / "build.json").read_text())
+    if record["commits"] != shas or not all(record["built"].get(name) for name in shas):
+        raise RuntimeError("samplers for these commits were not built")
+    binaries = {name: build_dir() / (name + "-sampler") for name in shas}
     provenance = {"commits": shas, "trees": {k: run(GIT + ["rev-parse", v + "^{tree}"])
                   for k, v in shas.items()}, "compiler": run(["rustc", "-Vv"]),
                   "runner": {k: os.environ.get(k) for k in ("RUNNER_NAME", "RUNNER_OS", "RUNNER_ARCH",
@@ -477,28 +573,14 @@ def benchmark(out):
     socket = scratch / "s"
     if len(os.fsencode(socket)) >= 104:
         raise RuntimeError("RUNNER_TEMP socket path exceeds macOS sockaddr_un bound")
-    env = RUNTIME.environment("target")
+    env = RUNTIME.environment()
     env.update(HOME=str(scratch / "home"), XDG_CONFIG_HOME=str(scratch / "config"),
                XDG_DATA_HOME=str(scratch / "data"), AOE_TMUX_SOCKET=str(socket))
     for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
         Path(env[key]).mkdir()
     env.pop("TMUX", None)
-    binaries = {}
     samplers = []
     try:
-        for name, sha in shas.items():
-            tree = scratch / name
-            RUNTIME.add_tree(tree, sha)
-            example = tree / "examples" / "w111_health.rs"
-            example.parent.mkdir(exist_ok=True)
-            example.write_text(RUST)
-            build_env = RUNTIME.environment("target")
-            run(["cargo", "build", "--locked", "-p", "agent-of-empires", "--profile", "dev-release",
-                 "--example", "w111_health"], cwd=tree, env=build_env, timeout=1500,
-                log=out / (name + "-build.log"))
-            binaries[name] = scratch / (name + "-sampler")
-            shutil.copy2(Path(build_env["CARGO_TARGET_DIR"]) / "dev-release" / "examples" / "w111_health",
-                         binaries[name])
         names = run([str(binaries["head"]), "names"], env=env).splitlines()
         assert len(names) == 20 and len(set(names)) == 20
         assert names == run([str(binaries["base"]), "names"], env=env).splitlines()
@@ -574,20 +656,24 @@ def api_check(out):
     # The actual native benchmark always uses detached, hook-isolated worktrees.
     source = Path.cwd().resolve()
     tree = RUNTIME.root / "api"
-    tree.mkdir()
-    for entry in source.iterdir():
-        if (entry.name in {".git", "target", "examples"} or entry == out
-                or entry == RUNTIME.root or entry in RUNTIME.root.parents):
-            continue
-        if entry.name in {"Cargo.toml", "Cargo.lock"}:
-            shutil.copy2(entry, tree / entry.name)
-        else:
-            (tree / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
-    example = tree / "examples" / "w111_health.rs"
-    example.parent.mkdir()
-    example.write_text(RUST)
-    run(["cargo", "check", "--locked", "-p", "agent-of-empires", "--example", "w111_health"],
-        cwd=tree, env=RUNTIME.environment("api-target"), timeout=600, log=out / "api-check.log")
+    core = tree / "aoe-core"
+    core.mkdir(parents=True)
+
+    def mirror(entries, target):
+        for entry in entries:
+            if (entry.name in {".git", "target", "examples", "aoe-core"} or entry == out
+                    or entry == RUNTIME.root or entry in RUNTIME.root.parents):
+                continue
+            if entry.name in {"Cargo.toml", "Cargo.lock"}:
+                shutil.copy2(entry, target / entry.name)
+            else:
+                (target / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+
+    mirror(source.iterdir(), tree)
+    mirror((source / "aoe-core").iterdir(), core)
+    write_example(tree)
+    run(["cargo", "check", *EXAMPLE], cwd=tree, env=RUNTIME.environment(), timeout=600,
+        log=out / "api-check.log")
     return 0
 
 
@@ -653,7 +739,7 @@ def observer_check(out):
     run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(driver)])
     event_log = out / "probe-launches.tsv"
     event_log.write_text("")
-    env = RUNTIME.environment("unused-target")
+    env = RUNTIME.environment()
     env.update(LD_PRELOAD=str(library), W111_LOG=str(event_log))
     ready = json.loads(run([str(driver)], env=env, timeout=10))
     events = parse_events(event_log)
@@ -753,20 +839,22 @@ def terminated(signum, _frame):
 def main():
     global RUNTIME
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["native", "bench", "api-check", "observer-check", "cleanup"])
+    parser.add_argument("mode", choices=["build", "native", "bench", "api-check", "observer-check", "cleanup"])
     parser.add_argument("--out", type=Path, default=Path("w111-proof"))
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.mode == "cleanup":
         cleanup(args.out)
+        if build_dir().exists():
+            shutil.rmtree(build_dir())
         return 0
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, terminated)
     code = 1
     try:
         RUNTIME = Workspace(args.out)
-        code = {"native": native, "bench": benchmark, "api-check": api_check,
+        code = {"build": build, "native": native, "bench": benchmark, "api-check": api_check,
                 "observer-check": observer_check}[args.mode](args.out) or 0
     except BaseException as error:
         save(args.out / (args.mode + "-error.json"), {"error": repr(error)})
