@@ -14,6 +14,7 @@ final class AppModel: ObservableObject {
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
     private var timer: Timer?
+    private var monitoringWindows = 0
     private var didAutoStart = false
     private var refreshing = false
 
@@ -54,6 +55,7 @@ final class AppModel: ObservableObject {
     }
 
     func startMonitoring() {
+        monitoringWindows += 1
         guard timer == nil else { return }
         refresh()
         // Start or attach once on launch. Later timer ticks only read status,
@@ -70,6 +72,8 @@ final class AppModel: ObservableObject {
     }
 
     func stopMonitoring() {
+        monitoringWindows = max(0, monitoringWindows - 1)
+        guard monitoringWindows == 0 else { return }
         timer?.invalidate()
         timer = nil
     }

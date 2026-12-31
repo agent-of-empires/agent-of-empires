@@ -26,10 +26,14 @@ paths (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
 ## Sign and notarize
 
 ```sh
+AOE_BINARY=target/release/aoe \
 MACOS_SIGN_IDENTITY="Developer ID Application: ..." \
 MACOS_NOTARY_PROFILE=my-profile \
 macos/scripts/package.sh
 ```
+
+`package.sh` requires `AOE_BINARY`, checks that the built app bundles it, and
+rebuilds the ZIP after stapling.
 
 ## What it does
 
