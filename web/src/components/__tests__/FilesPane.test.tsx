@@ -130,6 +130,33 @@ describe("FilesPane", () => {
     setFileDraft(key, null);
   });
 
+  it("sends a tree change only once the one before it was answered and followed", async () => {
+    editingOn();
+    const first = Promise.withResolvers<{ ok: boolean }>();
+    const move = vi.spyOn(api, "moveSessionEntry").mockReturnValueOnce(first.promise).mockResolvedValue({ ok: true });
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s16" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    const rename = (row: string, to: string) => {
+      fireEvent.keyDown(screen.getByRole("button", { name: row }), { key: "F2" });
+      fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: to } });
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    };
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    await screen.findByRole("button", { name: "main.rs" });
+    rename("main.rs", "lib.rs");
+    await waitFor(() => expect(move).toHaveBeenCalledTimes(1));
+    rename("src", "lib");
+    // Sent at once, its answer could reach App first and leave the open file at lib/main.rs.
+    expect(move).toHaveBeenCalledTimes(1);
+    first.resolve({ ok: true });
+    await waitFor(() => expect(move).toHaveBeenLastCalledWith("s16", "src", "lib"));
+    await waitFor(() => expect(onEntryMoved).toHaveBeenCalledTimes(2));
+    expect(onEntryMoved.mock.calls).toEqual([
+      ["src/main.rs", "src/lib.rs"],
+      ["src", "lib"],
+    ]);
+  });
+
   it.each([
     ["a file opens", { ok: false, status: 400, error: "Not a folder" }, null],
     ["a folder is refused in plain words", { ok: true, status: 200 }, "links to a folder"],

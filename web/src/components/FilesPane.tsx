@@ -76,6 +76,16 @@ const MAX_MATCHES = 500;
 const filterBySession = new Map<string, string>();
 /** The mounted panes' project index reloads per session: a move or delete can land after its pane remounted. */
 const indexReloads = new Map<string, Set<() => void>>();
+/** Per session, the last tree change: each runs from its request to its last callback before the next is sent, so
+ * App follows the open file in the Daemon's order. */
+const treeChanges = new Map<string, Promise<unknown>>();
+function oneAtATime<T>(sessionId: string, change: () => Promise<T>): Promise<T> {
+  const run = (treeChanges.get(sessionId) ?? Promise.resolve()).then(change);
+  const settled = run.catch(() => {});
+  treeChanges.set(sessionId, settled);
+  void settled.then(() => treeChanges.get(sessionId) === settled && treeChanges.delete(sessionId));
+  return run;
+}
 
 /**
  * Whether `path`'s row may still appear: a folder on its way down is open and loading, or, while filtering, the
@@ -240,18 +250,20 @@ function ProjectTree({
     const edits = unsavedEdits(from);
     if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
     const consent = fileEditsConsent(sessionId, from);
-    const result = await moveSessionEntry(sessionId, from, to);
-    if (!result.ok) {
-      // A lost response may hide a move that happened.
-      refresh();
+    return oneAtATime(sessionId, async () => {
+      const result = await moveSessionEntry(sessionId, from, to);
+      if (!result.ok) {
+        // A lost response may hide a move that happened.
+        refresh();
+        reloadIndexes();
+        return fail("move", "moved", from, result);
+      }
       reloadIndexes();
-      return fail("move", "moved", from, result);
-    }
-    reloadIndexes();
-    relocate(from, to);
-    load(parentOf(from));
-    load(parentOf(to));
-    if (await settleEdits(from, consent)) onEntryMoved?.(from, to);
+      relocate(from, to);
+      load(parentOf(from));
+      load(parentOf(to));
+      if (await settleEdits(from, consent)) onEntryMoved?.(from, to);
+    });
   };
 
   const commit = async (value: string) => {
@@ -266,10 +278,12 @@ function ProjectTree({
     }
     const path = joinPath(edit.parent, name);
     const open = edit.kind === "file" ? (deferOpen?.() ?? onOpenFile) : undefined;
-    const result = await createSessionEntry(sessionId, path, edit.kind);
-    load(parentOf(path));
-    if (!result.ok) return fail("create", "created", path, result);
-    open?.(path);
+    return oneAtATime(sessionId, async () => {
+      const result = await createSessionEntry(sessionId, path, edit.kind);
+      load(parentOf(path));
+      if (!result.ok) return fail("create", "created", path, result);
+      open?.(path);
+    });
   };
 
   const askDelete = (row: TreeRow) => {
@@ -284,17 +298,19 @@ function ProjectTree({
     const late = unsavedEdits(row.path, asked);
     if (late === "saving" || (late && !window.confirm(`Discard unsaved file changes in ${row.path}?`))) return;
     const consent = fileEditsConsent(sessionId, row.path);
-    const result = await deleteSessionEntry(sessionId, row.path, row.kind);
-    if (!result.ok) {
-      // A folder may be partly removed before the failure.
-      refresh();
+    return oneAtATime(sessionId, async () => {
+      const result = await deleteSessionEntry(sessionId, row.path, row.kind);
+      if (!result.ok) {
+        // A folder may be partly removed before the failure.
+        refresh();
+        reloadIndexes();
+        return fail("delete", "deleted", row.path, result);
+      }
       reloadIndexes();
-      return fail("delete", "deleted", row.path, result);
-    }
-    reloadIndexes();
-    relocate(row.path, null);
-    load(parentOf(row.path));
-    if (await settleEdits(row.path, consent)) onEntryDeleted?.(row.path);
+      relocate(row.path, null);
+      load(parentOf(row.path));
+      if (await settleEdits(row.path, consent)) onEntryDeleted?.(row.path);
+    });
   };
 
   // A link's listing says only that it is a link; the Daemon lists one that leads to a folder (#7969).
