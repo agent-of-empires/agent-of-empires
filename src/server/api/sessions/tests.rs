@@ -11272,6 +11272,56 @@ async fn delete_refusing_unpushed_submodule_commits_touches_nothing() {
     assert!(wt.join("sub/mid.md").exists());
 }
 
+/// A Session elsewhere in a workspace keeps its own repo, so the others are still checked first.
+#[tokio::test]
+#[serial_test::serial]
+async fn workspace_preflight_checks_the_repos_another_session_does_not_keep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _home = crate::session::test_support::isolate_app_dir_at(&tmp.path().join("home"));
+    let workspace = tmp.path().join("ws");
+    let repos = ["a", "b"].map(|name| {
+        let path = workspace.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        crate::git::test_support::run_git(&path, &["init", "-q"]);
+        crate::session::WorkspaceRepo {
+            name: name.into(),
+            source_path: path.to_string_lossy().into_owned(),
+            branch: "feat".into(),
+            worktree_path: path.to_string_lossy().into_owned(),
+            main_repo_path: path.to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            branch_preexisting: false,
+            base_branch: None,
+            base_branch_override: None,
+            diff_base_generation: 0,
+        }
+    });
+    std::fs::write(workspace.join("b/wip.txt"), "unsaved").unwrap();
+    let mut instance = Instance::new("ws", workspace.to_str().unwrap());
+    instance.workspace_info = Some(crate::session::WorkspaceInfo {
+        branch: "feat".into(),
+        workspace_dir: workspace.to_string_lossy().into_owned(),
+        repos: repos.into(),
+        created_at: crate::time::Timestamp::now(),
+        cleanup_on_delete: true,
+    });
+    let other = Instance::new("other", workspace.join("a").to_str().unwrap());
+    Storage::new_unwatched("workspace-preflight")
+        .unwrap()
+        .update(|rows, _| {
+            rows.push(other);
+            Ok(())
+        })
+        .unwrap();
+
+    let ids = vec![instance.id.clone()];
+    let message = super::delete::workspace_dirty_message(instance, ids).await;
+    assert!(
+        message.as_deref().is_some_and(|m| m.starts_with("b: ")),
+        "{message:?}"
+    );
+}
+
 /// #4084 review: deleting one session of a shared managed worktree, through
 /// either delete endpoint, removes that record but keeps the worktree and
 /// branch a surviving session still works in. A dirty worktree kept this way

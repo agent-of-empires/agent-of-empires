@@ -1447,7 +1447,10 @@ pub(super) fn order_workspace_deletion(
 /// per-session gate in `perform_deletion` so dirty plus non-force stays
 /// all-or-nothing. A worktree kept for a session outside `session_ids` is not
 /// removed, so its dirtiness does not block. Returns the first dirty message.
-async fn workspace_dirty_message(instance: Instance, session_ids: Vec<String>) -> Option<String> {
+pub(super) async fn workspace_dirty_message(
+    instance: Instance,
+    session_ids: Vec<String>,
+) -> Option<String> {
     tokio::task::spawn_blocking(move || {
         let ids: Vec<&str> = session_ids.iter().map(String::as_str).collect();
         let kept = crate::session::deletion::paths_in_use_except(&ids);
@@ -1464,17 +1467,22 @@ fn workspace_dirty_message_blocking(
     if let Some(wt) = &instance.worktree_info {
         let path = std::path::PathBuf::from(&instance.project_path);
         if wt.managed_by_aoe && !kept.covers(&path) {
-            if let Some(msg) = crate::git::cleanup::unsaved_work_message(&path) {
+            let main_repo = std::path::Path::new(&wt.main_repo_path);
+            if let Some(msg) = crate::git::cleanup::unsaved_work_message(main_repo, &path) {
                 return Some(msg);
             }
         }
     }
     if let Some(ws) = &instance.workspace_info {
-        if ws.cleanup_on_delete && !kept.covers(std::path::Path::new(&ws.workspace_dir)) {
+        // A Session at the root keeps every repo; one inside a repo keeps only that repo.
+        if ws.cleanup_on_delete
+            && !kept.contains_exact_path(std::path::Path::new(&ws.workspace_dir))
+        {
             for repo in &ws.repos {
-                if repo.managed_by_aoe {
-                    let path = std::path::PathBuf::from(&repo.worktree_path);
-                    if let Some(msg) = crate::git::cleanup::unsaved_work_message(&path) {
+                let path = std::path::PathBuf::from(&repo.worktree_path);
+                if repo.managed_by_aoe && !kept.covers(&path) {
+                    let main_repo = std::path::Path::new(&repo.main_repo_path);
+                    if let Some(msg) = crate::git::cleanup::unsaved_work_message(main_repo, &path) {
                         return Some(format!("{}: {}", repo.name, msg));
                     }
                 }

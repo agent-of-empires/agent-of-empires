@@ -89,7 +89,7 @@ Bare repos are auto-detected and use `bare_repo_path_template` instead, so workt
 
 After `git worktree add`, a checkout with a `.gitmodules` file gets `git submodule update --init --recursive`. Set `init_submodules = false` (or pass `--no-submodules`) for repos vendoring deep submodule trees, where every new session would otherwise sit in `Creating…` for minutes. On delete, AoE runs `git worktree remove`. If Git refuses because of submodules, AoE removes `<main>/.git/worktrees/<name>/modules/` and the checkout, then prunes the stale entry.
 
-That removes each submodule's own repository, so a delete without force keeps the worktree when a submodule holds commits or stashes that are on no remote, and names it. A tag does not count as a push, so a submodule checked out at a commit that upstream has only under a tag is kept too. Push the work, or force delete to discard it.
+That removes each submodule's own repository, so a delete without force keeps the worktree when a submodule holds commits or stashes that are on no remote, and names it. Once you commit in a submodule, a tag no longer counts as a push, so its worktree is also kept while it is checked out at a commit that upstream has only under a tag. Push the work, or force delete to discard it.
 
 ## Cleanup
 
@@ -100,8 +100,8 @@ Deleting a session prompts to remove an AoE-managed worktree, or pass
 and unused checkouts in the repository at the current directory. Full cleanup
 requires the local Unix socket. Use `--sessions-only` to clean up eligible Session
 records on a remote Daemon without touching checkouts. Use `--force` to confirm removal.
-Cleanup keeps checkouts with uncommitted changes or unreadable status and prints the Git
-command to remove them manually. Ignored files do not count as changes.
+Cleanup keeps checkouts with uncommitted changes, unpushed submodule work or unreadable status,
+and prints the Git command to remove them manually. Ignored files do not count as changes.
 
 ### Trashing relocates the worktree
 

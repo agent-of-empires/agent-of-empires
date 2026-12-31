@@ -225,7 +225,8 @@ fn preview_cleanup(
                     .into_iter()
                     .map(|entry| {
                         let purging = GitWorktree::is_purging(&entry.path);
-                        let changed = !purging && may_hold_unsaved_work(&entry.path);
+                        let changed =
+                            !purging && may_hold_unsaved_work(&git.repo_path, &entry.path);
                         preview.worktrees.push(CleanupCheckout {
                             path: entry.path.to_string_lossy().into_owned(),
                             branch: entry.branch.clone(),
@@ -271,8 +272,8 @@ fn preview_cleanup(
     ))
 }
 
-fn may_hold_unsaved_work(path: &Path) -> bool {
-    may_have_uncommitted_changes(path) || unpushed_submodule_message(path).is_some()
+fn may_hold_unsaved_work(main_repo: &Path, path: &Path) -> bool {
+    may_have_uncommitted_changes(path) || unpushed_submodule_message(main_repo, path).is_some()
 }
 
 fn remove_checkout(git: &GitWorktree, target: &CheckoutTarget) -> CheckoutStatus {
@@ -284,7 +285,7 @@ fn remove_checkout(git: &GitWorktree, target: &CheckoutTarget) -> CheckoutStatus
         Some(claim)
     } else if GitWorktree::is_purging(path) {
         return CheckoutStatus::PurgeInProgress;
-    } else if target.changed || may_hold_unsaved_work(path) {
+    } else if target.changed || may_hold_unsaved_work(&git.repo_path, path) {
         return CheckoutStatus::Changed {
             repo: git.repo_path.to_string_lossy().into_owned(),
         };
