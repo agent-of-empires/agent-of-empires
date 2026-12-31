@@ -34,6 +34,7 @@ export function bestSession(ws: Workspace, idleDecayWindowMs: number) {
   const running = ws.sessions.find((s) => isSessionActive(s, idleDecayWindowMs));
   if (running) {
     return {
+      sessionId: running.id,
       status: running.status,
       createdAt: running.created_at,
       idleEnteredAt: running.idle_entered_at ?? null,
@@ -42,9 +43,16 @@ export function bestSession(ws: Workspace, idleDecayWindowMs: number) {
   }
   const error = ws.sessions.find((s) => s.status === "Error");
   if (error)
-    return { status: "Error" as SessionStatus, createdAt: error.created_at, idleEnteredAt: null, dormant: false };
+    return {
+      sessionId: error.id,
+      status: "Error" as SessionStatus,
+      createdAt: error.created_at,
+      idleEnteredAt: null,
+      dormant: false,
+    };
   const first = ws.sessions[0];
   return {
+    sessionId: first?.id,
     status: first?.status ?? ("Unknown" as SessionStatus),
     createdAt: first?.created_at ?? null,
     idleEnteredAt: first?.idle_entered_at ?? null,
@@ -170,7 +178,9 @@ export function deriveRowModel(
     effectiveUnread,
     // The unread dot sits in its own gutter; the glyph and status word still show.
     isUnread,
-    activity: ((sessions.find((s) => s.id === (best as any).sessionId) ?? runningSession ?? firstSession)?.activity ?? "").trim() || null,
+    activity:
+      ((sessions.find((s) => s.id === best.sessionId) ?? runningSession ?? firstSession)?.activity ?? "").trim() ||
+      null,
     needsAttention,
     // Any of its Sessions, as the group's waiting count has it; `status` names only one.
     hasWaiting: workspaceWaitingCount(workspace) > 0,

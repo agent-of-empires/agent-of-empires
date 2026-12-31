@@ -422,12 +422,21 @@ impl EventStore {
             .flatten()
             .and_then(|(seq, title)| title.map(|title| (seq, title)))
         };
+        let reset_seq = conn
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(MAX(seq), 0) FROM {table}
+                     WHERE session_id = ?1 AND discriminant IN ('SessionCleared', 'AgentSwitched')"
+                ),
+                params![session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
         let started = one(&format!(
             "SELECT seq, json_extract(event_json, '$.ToolCallStarted.tool_call.name')
              FROM {table}
              WHERE session_id = ?1 AND discriminant = 'ToolCallStarted'
-               AND seq > COALESCE((SELECT MAX(seq) FROM {table}
-                                   WHERE session_id = ?1 AND discriminant IN ('SessionCleared', 'AgentSwitched')), 0)
+               AND seq > {reset_seq}
              ORDER BY seq DESC LIMIT 1"
         ));
         // An update can only win if it follows the latest start.
@@ -438,13 +447,13 @@ impl EventStore {
                     "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
                      FROM {table}
                      WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
-                       AND seq > ?2
+                       AND seq > {reset_seq} AND seq > ?2
                        AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
                        AND json_extract(event_json, '$.ToolCallUpdated.tool_call_id') =
                            COALESCE((
                                SELECT json_extract(event_json, '$.ToolCallStarted.tool_call.id')
                                FROM {table}
-                               WHERE session_id = ?1 AND discriminant = 'ToolCallStarted' AND seq <= ?2
+                               WHERE session_id = ?1 AND discriminant = 'ToolCallStarted' AND seq <= ?2 AND seq > {reset_seq}
                                ORDER BY seq DESC LIMIT 1
                            ), json_extract(event_json, '$.ToolCallUpdated.tool_call_id'))
                      ORDER BY seq DESC LIMIT 1"

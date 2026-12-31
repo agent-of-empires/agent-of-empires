@@ -276,6 +276,7 @@ export function triageMenuShape(state: TriageState): TriageMenuShape {
 export function showsUnread(s: SessionResponse): boolean {
   return (
     s.unread === true &&
+    (s.status === "Idle" || s.status === "Unknown") &&
     s.archived_at == null &&
     s.snoozed_until == null
   );
