@@ -744,11 +744,11 @@ pub(crate) async fn spawn_structured_session(
         let settled_fork = |instance: &Instance| {
             possible_parents
                 .iter()
-                .map(|parent| (parent, as_fork_of(instance, parent, own_workspace)))
-                .find(|(parent, fork)| {
-                    structured_fork_profile_compatible(parent, fork) == ForkFit::Fits
+                .find_map(|parent| {
+                    let fork = as_fork_of(instance, parent, own_workspace);
+                    let fit = structured_fork_profile_compatible(parent, &fork);
+                    (fit == ForkFit::Fits).then_some(fork)
                 })
-                .map(|(_, fork)| fork)
                 .ok_or(ForkProfileMismatch)
         };
         // The checkout exists now, and only a hook can still change the answer.
