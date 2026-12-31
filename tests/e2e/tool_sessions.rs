@@ -805,7 +805,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
     );
     assert_eq!(
         revived_host.trim().rsplit('\t').next(),
-        Some(row.project_path.as_str())
+        physical_cwd.to_str()
     );
     websocket.close(None).await.unwrap();
     let mut stored: Vec<Instance> = serde_json::from_slice(&fs::read(&rows_path).unwrap()).unwrap();
