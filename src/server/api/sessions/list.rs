@@ -1341,7 +1341,7 @@ mod queue_projection_tests {
             .map(|id| {
                 let mut row = Instance::new(id, project.to_str().unwrap());
                 row.id = id.into();
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.status = crate::session::Status::Idle;
                 row.mark_idle_dormant();
                 test_support::seed_applied_acp_selection_for_test(&mut row);
@@ -1630,7 +1630,7 @@ mod context_resume_tests {
     #[test]
     fn context_resume_projects_structured_and_terminal_states() {
         let mut structured = Instance::new("structured", "/tmp/structured");
-        structured.view = crate::session::View::Structured;
+        structured.runtime = crate::session::View::Structured;
         assert_eq!(
             context_resume_for(&structured),
             ContextResumeAvailability::Unavailable {
@@ -1872,7 +1872,7 @@ mod workspace_ordering_tests {
             let project = tempdir().unwrap();
             let mut row = Instance::new("quota metadata", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = if shelf == "terminal" {
+            row.runtime = if shelf == "terminal" {
                 crate::session::View::Terminal
             } else {
                 crate::session::View::Structured
@@ -2038,8 +2038,8 @@ mod workspace_ordering_tests {
         let project = tempdir().unwrap();
         let mut broken = Instance::new("broken", project.path().to_str().unwrap());
         let mut healthy = Instance::new("healthy", project.path().to_str().unwrap());
-        broken.view = crate::session::View::Structured;
-        healthy.view = crate::session::View::Structured;
+        broken.runtime = crate::session::View::Structured;
+        healthy.runtime = crate::session::View::Structured;
         let state = crate::server::test_support::build_test_app_state(vec![
             broken.clone(),
             healthy.clone(),

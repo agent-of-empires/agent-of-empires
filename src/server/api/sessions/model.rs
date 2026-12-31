@@ -208,7 +208,7 @@ pub(super) fn session_response_from_instance_with_plan(
         notify_on_waiting: inst.notify_on_waiting,
         notify_on_idle: inst.notify_on_idle,
         notify_on_error: inst.notify_on_error,
-        view: inst.view,
+        view: inst.runtime,
         // Overlaid by callers, which resolve each profile's config once.
         context_resume: None,
         acp_worker_state,

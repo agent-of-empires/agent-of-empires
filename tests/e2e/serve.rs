@@ -4503,3 +4503,92 @@ fn an_invalid_lock_file_leaves_the_daemon_running() {
     }
     h.run_cli_ok(&["serve", "--stop"]);
 }
+
+/// Stale `serve.pid` matching the starting `aoe daemon start` process's own PID
+/// (e.g. PID reuse after an unclean container restart) must succeed both for a
+/// schema-current detached handoff and for a pending pre-v044 migration with a
+/// malformed launch record.
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn daemon_start_recovers_from_stale_self_pid_across_handoff_and_v044_recovery() {
+    for pending_v044 in [false, true] {
+        let mut h = TuiTestHarness::new(if pending_v044 {
+            "daemon_start_stale_self_v044"
+        } else {
+            "daemon_start_stale_self_handoff"
+        });
+        h.stop_daemon_on_drop();
+        let app = app_dir_in(h.home_path());
+        std::fs::create_dir_all(&app).expect("create app dir");
+        if pending_v044 {
+            std::fs::write(app.join(".schema_version"), "43").expect("write pre-v044 schema");
+            std::fs::write(app.join("serve.launch"), b"{").expect("write malformed launch");
+        } else {
+            std::fs::write(
+                app.join(".schema_version"),
+                agent_of_empires::migrations::current_schema_version().to_string(),
+            )
+            .expect("write current schema");
+        }
+
+        let port = pick_free_port();
+        let pid_path = daemon_pid_path(&h);
+        let launcher_pid_path = h.home_path().join("launcher.pid");
+        let base = h.cli_command(&[]);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"printf '%s' "$$" > "$1"; printf '%s' "$$" > "$2"; shift 2; exec "$@""#)
+            .arg("_")
+            .arg(&pid_path)
+            .arg(&launcher_pid_path)
+            .arg(base.get_program())
+            .args(["daemon", "start"]);
+        for (key, value) in base.get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        cmd.env("AOE_SERVE_PORT", port.to_string());
+
+        let out = cmd.output().expect("run sh exec aoe daemon start");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "pending_v044={pending_v044}: aoe daemon start failed.\nstdout: {stdout}\nstderr: {stderr}"
+        );
+
+        let launcher_pid: u32 = std::fs::read_to_string(&launcher_pid_path)
+            .expect("read launcher pid")
+            .trim()
+            .parse()
+            .expect("parse launcher pid");
+        let child_pid = daemon_pid(&h).expect("detached child published serve.pid");
+        assert_ne!(child_pid, launcher_pid, "child must publish its own PID");
+        assert!(pid_alive(child_pid as i32), "detached child must be alive");
+
+        if pending_v044 {
+            assert_eq!(
+                std::fs::read_to_string(app.join(".schema_version"))
+                    .expect("read migrated schema")
+                    .trim(),
+                agent_of_empires::migrations::current_schema_version().to_string()
+            );
+            let quarantined = std::fs::read_dir(&app)
+                .expect("read app dir")
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("serve.launch.quarantine-")
+                        && std::fs::read(entry.path()).ok().as_deref() == Some(b"{".as_slice())
+                });
+            assert!(quarantined, "malformed serve.launch must be quarantined");
+        }
+
+        h.run_cli_ok(&["serve", "--stop"]);
+    }
+}
