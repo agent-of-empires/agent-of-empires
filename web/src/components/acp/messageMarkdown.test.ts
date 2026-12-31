@@ -7,6 +7,18 @@ const tool = (toolName: string, argsText: string, content?: string): MessagePart
   result: content === undefined ? undefined : { content },
 });
 
+it("names media the Daemon stores instead of linking to its uri", () => {
+  const stored = { seq: 1, index: 0, hash: "0" };
+  const output = [
+    { kind: "image", mime_type: "image/png", uri: "file:///shot.png", stored },
+    { kind: "resource", uri: "file:///a.bin", stored },
+  ];
+  const part = { ...tool("Shot", "{}"), result: { content: "", output } };
+  const md = messageToMarkdown([part], { includeTools: true });
+  expect(md).toContain("[image: image/png]");
+  expect(md).toContain("[resource: file:///a.bin]");
+});
+
 describe("carried structured diffs", () => {
   const diff = (path: string, old_text: string | null, new_text: string | null) => ({
     path,

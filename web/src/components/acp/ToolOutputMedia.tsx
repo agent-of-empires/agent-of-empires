@@ -61,14 +61,16 @@ function StoredMediaView({
   mimeType,
   icon,
   label,
-  reserve,
+  className,
+  size,
   children,
 }: {
   url: string;
   mimeType: string;
   icon: ReactNode;
   label: string;
-  reserve: string;
+  className: string;
+  size?: [width: number, height: number];
   children: (src: string) => ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
@@ -109,7 +111,6 @@ function StoredMediaView({
     };
   }, [near, loaded, url, mimeType]);
 
-  if (typeof loaded === "object" && loaded) return children(loaded.src);
   if (loaded === "failed") {
     return (
       <button type="button" onClick={() => setLoaded(null)} className="block min-h-11 cursor-pointer md:min-h-8">
@@ -124,12 +125,19 @@ function StoredMediaView({
       </button>
     );
   }
+  if (loaded === "missing") return <MediaPlaceholder icon={icon} label={label} />;
   return (
-    <div ref={box} className={loaded === null ? reserve : undefined}>
-      <MediaPlaceholder icon={icon} label={label} />
+    <div ref={box} className={className} style={size && boxStyle(size)}>
+      {loaded ? children(loaded.src) : <MediaPlaceholder icon={icon} label={label} />}
     </div>
   );
 }
+
+/** The space `max-h-80 max-w-full` leaves an image of this size, held before and after it loads. */
+const boxStyle = ([width, height]: [number, number]) => ({
+  width: `min(100%, ${width}px, ${(20 * width) / height}rem)`,
+  aspectRatio: `${width} / ${height}`,
+});
 
 function StoredFile({ url, name }: { url: string; name: string }) {
   const [failure, setFailure] = useState<string | null>(null);
@@ -168,15 +176,17 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
       return <TextPre text={block.text} />;
     case "image": {
       const label = `image (${block.mime_type})`;
+      const alt = `tool output ${label}`;
       const icon = <ImageIcon className={ICON} />;
       const image = (src: string) => (
         <ExpandableImage
           src={src}
-          alt={`tool output image (${block.mime_type})`}
+          alt={alt}
           className="max-h-80 max-w-full rounded border border-surface-700 object-contain"
         />
       );
       if (!block.data && block.url) {
+        const size = block.stored?.size;
         return (
           <StoredMediaView
             key={block.url}
@@ -184,9 +194,21 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
             mimeType={block.mime_type}
             icon={icon}
             label={label}
-            reserve="min-h-40"
+            size={size}
+            className={size ? "overflow-hidden rounded border border-surface-700" : "min-h-40"}
           >
-            {image}
+            {(src) =>
+              size ? (
+                <ExpandableImage
+                  src={src}
+                  alt={alt}
+                  wrapperClassName="h-full w-full"
+                  className="h-full w-full object-contain"
+                />
+              ) : (
+                image(src)
+              )
+            }
           </StoredMediaView>
         );
       }
@@ -210,7 +232,7 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
           mimeType={block.mime_type}
           icon={icon}
           label={label}
-          reserve="min-h-14"
+          className="min-h-14"
         >
           {audio}
         </StoredMediaView>

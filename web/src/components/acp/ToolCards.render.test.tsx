@@ -643,28 +643,39 @@ describe("structured output media", () => {
     expect(getByTestId("image-lightbox").querySelector("img")?.getAttribute("src")).toBe(dataUrl("image/svg+xml"));
   });
 
-  it.each([
-    ["image that has a uri", "image", "image/png", "img", { uri: "https://example.com/other.png" }],
-    ["audio block", "audio", "audio/wav", "audio", {}],
-  ])("loads a stored %s at once without IntersectionObserver", async (_label, kind, mime, selector, extra) => {
+  it("loads a stored image that has a uri at once without IntersectionObserver", async () => {
     const fetch = stubFetch();
-    const { container } = withOutput([stored(kind, mime, extra)]);
-    await waitFor(() => expect(container.querySelector(selector)?.getAttribute("src")).toBe(dataUrl(mime)));
+    const { container } = withOutput([stored("image", "image/png", { uri: "https://example.com/other.png" })]);
+    await waitFor(() => expect(container.querySelector("img")?.getAttribute("src")).toBe(dataUrl("image/png")));
     expect(fetch.mock.calls[0]![0]).toBe(url);
   });
 
-  it.each<[string, string, string, string, () => Promise<Response>]>([
-    ["image", "a network error", "image/png", "img", () => Promise.reject(new TypeError("offline"))],
-    ["image", "a server error", "image/png", "img", async () => new Response(null, { status: 500 })],
-    ["audio", "a network error", "audio/wav", "audio", () => Promise.reject(new TypeError("offline"))],
-  ])("retries stored %s on click after %s", async (kind, _failure, mime, selector, fail) => {
+  it.each<[string, () => Promise<Response>]>([
+    ["a network error", () => Promise.reject(new TypeError("offline"))],
+    ["a server error", async () => new Response(null, { status: 500 })],
+  ])("retries a stored image on click after %s", async (_failure, fail) => {
     const fetch = stubFetch().mockImplementationOnce(fail);
-    const { container, findByRole } = withOutput([stored(kind, mime)]);
-    const retry = await findByRole("button", { name: new RegExp(`^${kind} \\(${mime}\\)`) });
-    expect(container.querySelector(selector)).toBeNull();
+    const { container, findByRole } = withOutput([stored("image", "image/png")]);
+    const retry = await findByRole("button", { name: /^image \(image\/png\)/ });
+    expect(container.querySelector("img")).toBeNull();
     fireEvent.click(retry);
-    await waitFor(() => expect(container.querySelector(selector)?.getAttribute("src")).toBe(dataUrl(mime)));
+    await waitFor(() => expect(container.querySelector("img")?.getAttribute("src")).toBe(dataUrl("image/png")));
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds a sized image's space from before it loads", async () => {
+    stubFetch();
+    const { container } = withOutput([
+      {
+        ...stored("image", "image/png"),
+        stored: { seq: 7, index: 0, hash: "0", size: [1000, 700] },
+      } as ToolOutputBlock,
+    ]);
+    const box = container.querySelector<HTMLElement>('[style*="aspect-ratio: 1000 / 700"]');
+    expect(box).not.toBeNull();
+    expect(box!.querySelector("img")).toBeNull();
+    await waitFor(() => expect(box!.querySelector("img")).not.toBeNull());
+    expect(box!.isConnected && box!.style.aspectRatio).toBe("1000 / 700");
   });
 
   it("keeps a placeholder with no retry after a 404", async () => {

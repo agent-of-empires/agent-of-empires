@@ -78,7 +78,7 @@ export interface DiffPreview {
 
 /** Media left out of a row, and the address the dashboard reads it from. */
 type StoredMedia = {
-  stored?: { seq: number; index: number; hash: string };
+  stored?: { seq: number; index: number; hash: string; size?: [width: number, height: number] };
   url?: string;
 };
 
