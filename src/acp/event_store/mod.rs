@@ -1595,23 +1595,6 @@ pub mod test_support {
         (tmp, store)
     }
 
-    /// Set when a session's rows were recorded.
-    pub fn stamp(
-        store: &EventStore,
-        session_id: &str,
-        rows: std::ops::RangeInclusive<u64>,
-        at: i64,
-    ) {
-        store
-            .hold_writer()
-            .execute(
-                "UPDATE acp_events SET created_at = ?1
-                 WHERE session_id = ?2 AND seq BETWEEN ?3 AND ?4",
-                rusqlite::params![at, session_id, *rows.start() as i64, *rows.end() as i64],
-            )
-            .unwrap();
-    }
-
     /// Record `events` at consecutive seqs starting from `first_seq`.
     pub fn record_from(
         store: &EventStore,

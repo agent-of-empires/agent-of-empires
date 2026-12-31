@@ -152,15 +152,8 @@ impl EventStore {
             let Some(cutoff) = prune_cutoff(&conn, &self.schema, session_id, before_ms)? else {
                 return Ok(());
             };
-            let first: i64 = conn.query_row(
-                &format!(
-                    "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
-                    self.schema.events_table()
-                ),
-                [session_id],
-                |row| row.get(0),
-            )?;
-            (first - 1, cutoff)
+            let first = events::try_lowest_seq(&conn, &self.schema, session_id)?.unwrap_or(1);
+            (first as i64 - 1, cutoff)
         };
         while after < cutoff {
             let through = cutoff.min(after + BATCH);
@@ -237,6 +230,17 @@ mod tests {
 
     const BEFORE: i64 = 5_000;
     const OLD: i64 = BEFORE - 1;
+
+    fn stamp(store: &EventStore, session_id: &str, rows: std::ops::RangeInclusive<u64>, at: i64) {
+        store
+            .hold_writer()
+            .execute(
+                "UPDATE acp_events SET created_at = ?1
+                 WHERE session_id = ?2 AND seq BETWEEN ?3 AND ?4",
+                rusqlite::params![at, session_id, *rows.start() as i64, *rows.end() as i64],
+            )
+            .unwrap();
+    }
 
     fn prune(store: &EventStore, session: &str) -> u64 {
         let mut deleted = 0;
