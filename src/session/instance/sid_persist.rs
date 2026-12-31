@@ -168,7 +168,9 @@ impl Instance {
             ) {
                 return Ok(SidWrite::Skipped);
             }
-            if !expected.matches(&instances[index]) {
+            if instances[index].has_unresolved_acp_establishment()
+                || !expected.matches(&instances[index])
+            {
                 return Ok(SidWrite::Skipped);
             }
             if let Some(sid) = new_sid_for_closure.as_deref() {
@@ -397,7 +399,9 @@ impl Instance {
             else {
                 return Ok(None);
             };
-            if !expected.matches(&instances[index]) {
+            if instances[index].has_unresolved_acp_establishment()
+                || !expected.matches(&instances[index])
+            {
                 return Ok(None);
             }
             instances[index].set_agent_conversation(Some(sid), binding, pi_session_path);
@@ -471,7 +475,10 @@ pub fn persist_session_guarded(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if !expected.matches(instance) || !guard(instance) {
+        if instance.has_unresolved_acp_establishment()
+            || !expected.matches(instance)
+            || !guard(instance)
+        {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
         let Some(completes_fork) = fork_capture_gate(&instance.resume_intent, expected, session_id)
