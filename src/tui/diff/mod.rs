@@ -975,6 +975,7 @@ mod tests {
         let cached = view.diff_cache.get_mut(Path::new("a.md")).unwrap();
         cached.placeholder = Some("cached".into());
         view.load_selected();
+        assert!(view.loading.is_none(), "a cached failure starts no read");
         let kept = view.diff_cache[Path::new("a.md")].placeholder.as_deref();
         assert_eq!(kept, Some("cached"), "a cached failure is not read again");
 

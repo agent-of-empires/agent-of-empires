@@ -2179,6 +2179,64 @@ fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
     (env, id, temporary)
 }
 
+/// The working file is a FIFO, so its read outlasts the inline wait until the test writes it.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn an_uncached_selection_lands_through_render_and_poll() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let (mut env, _id, repo) = diff_admission_fixture();
+    let notes = repo.path().join("notes.md");
+    std::fs::write(&notes, "# Title\n").unwrap();
+    let diff = env.view.diff_view.as_mut().unwrap();
+    diff.refresh_files();
+    diff.land_scan(std::time::Duration::from_secs(10));
+    std::fs::remove_file(&notes).unwrap();
+    nix::unistd::mkfifo(&notes, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), None);
+    let shown = render_home_to_string(&mut env.view, 120, 40);
+    assert!(shown.contains("Loading diff..."), "{shown}");
+    assert!(env.view.diff_view.as_ref().unwrap().loading.is_some());
+
+    // A non-blocking open succeeds once the worker is reading. Its later Markdown read gets
+    // a plain file.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut writer = loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&notes);
+        if let Ok(writer) = opened {
+            break writer;
+        }
+        assert!(std::time::Instant::now() < deadline, "no read: {opened:?}");
+        std::thread::yield_now();
+    };
+    let plain = repo.path().join("plain");
+    std::fs::write(&plain, "# Landed heading\n").unwrap();
+    std::fs::rename(&plain, &notes).unwrap();
+    writer.write_all(b"# Landed heading\n").unwrap();
+    drop(writer);
+
+    while !env.view.poll_diff() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read never landed"
+        );
+        std::thread::yield_now();
+    }
+    let diff = env.view.diff_view.as_ref().unwrap();
+    let path = std::path::Path::new("notes.md");
+    assert!(!diff.diff_cache[path].hunks.is_empty());
+    assert!(diff.file_contents_cache.contains_key(path));
+    let shown = render_home_to_string(&mut env.view, 120, 40);
+    assert!(shown.contains("Landed heading"), "{shown}");
+}
+
 #[test]
 #[serial]
 fn trash_transition_discards_diff_and_delayed_base_save() {
