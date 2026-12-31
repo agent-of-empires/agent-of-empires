@@ -458,9 +458,39 @@ pub(crate) fn frozen_environment_value(
 #[cfg(any(test, debug_assertions))]
 pub mod test_support {
     thread_local! { static EXECUTABLE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) }; }
-    #[cfg(test)]
+
+    pub fn prepare_prime(runtime: &super::prime::PrimeRuntime) -> anyhow::Result<()> {
+        runtime.prepare()
+    }
+
+    pub struct RunnerProcessGuard(super::RunnerProcessGuard);
+
+    impl RunnerProcessGuard {
+        pub fn capture(
+            pid: u32,
+            fingerprint: Option<super::ProcessBirthFingerprint>,
+        ) -> anyhow::Result<Self> {
+            super::RunnerProcessGuard::capture(pid, fingerprint).map(Self)
+        }
+
+        pub fn executing(&self) -> anyhow::Result<bool> {
+            self.0.executing()
+        }
+
+        pub fn kill(&self) -> anyhow::Result<()> {
+            self.0.signal(libc::SIGKILL)
+        }
+
+        pub fn suspend(&self) -> anyhow::Result<()> {
+            self.0.signal(libc::SIGSTOP)
+        }
+
+        pub fn resume(&self) -> anyhow::Result<()> {
+            self.0.signal(libc::SIGCONT)
+        }
+    }
+
     pub(crate) struct NativeLaunchExecutable;
-    #[cfg(test)]
     impl NativeLaunchExecutable {
         pub(crate) fn install(path: std::path::PathBuf) -> Self {
             EXECUTABLE.with(|slot| {
@@ -470,7 +500,6 @@ pub mod test_support {
             Self
         }
     }
-    #[cfg(test)]
     impl Drop for NativeLaunchExecutable {
         fn drop(&mut self) {
             EXECUTABLE.with(|slot| {
@@ -478,7 +507,6 @@ pub mod test_support {
             });
         }
     }
-    #[cfg(test)]
     pub(super) fn executable() -> Option<std::path::PathBuf> {
         EXECUTABLE.with(|slot| slot.borrow().clone())
     }
@@ -572,7 +600,7 @@ pub mod test_support {
 }
 
 pub fn executable_for_native_launch() -> std::io::Result<std::path::PathBuf> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(executable) = test_support::executable() {
         return Ok(executable);
     }
@@ -2144,11 +2172,11 @@ pub(crate) struct RunnerProcessGuard {
 struct StopState {
     descendants: Vec<Descendant>,
     reservation: Option<HandleReservation<'static>>,
-    term_sent: bool,
     killed_at: Option<Instant>,
+    kill_warned: bool,
 }
 
-/// How long a captured descendant may outlive SIGKILL before teardown gives up on it.
+/// Delay after SIGKILL before logging that a captured descendant is still alive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const DESCENDANT_KILL_GRACE: Duration = Duration::from_secs(5);
 
@@ -2164,6 +2192,7 @@ const DESCENDANT_CAPTURE_BUDGET: Duration = Duration::from_secs(2);
 struct Descendant {
     pid: u32,
     handle: platform::ProcessHandle,
+    term_sent: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2459,31 +2488,29 @@ impl RunnerProcessGuard {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(state) = self.stop.lock().as_mut() {
-            let up = state
+            let pids: Vec<u32> = state
                 .descendants
                 .iter()
-                .any(|descendant| !descendant.handle.physically_exited().unwrap_or(false));
-            if up {
+                .filter(|d| !d.handle.physically_exited().unwrap_or(false))
+                .map(|d| d.pid)
+                .collect();
+            if !pids.is_empty() {
                 if state
                     .killed_at
-                    .is_none_or(|at| at.elapsed() < DESCENDANT_KILL_GRACE)
+                    .is_some_and(|at| at.elapsed() >= DESCENDANT_KILL_GRACE)
+                    && !state.kill_warned
                 {
-                    return Ok(true);
+                    state.kill_warned = true;
+                    tracing::warn!(
+                        target: "process.reap",
+                        pid = self.pid,
+                        descendants = ?pids,
+                        "captured descendant outlived SIGKILL"
+                    );
                 }
-                let pids: Vec<u32> = state
-                    .descendants
-                    .iter()
-                    .filter(|d| !d.handle.physically_exited().unwrap_or(false))
-                    .map(|d| d.pid)
-                    .collect();
-                tracing::warn!(
-                    target: "process.reap",
-                    pid = self.pid,
-                    descendants = ?pids,
-                    "captured descendant outlived SIGKILL"
-                );
+                return Ok(true);
             }
-            // Keep the `Some` so a retry does not rescan.
+            // Keep `Some` so a retry does not rescan.
             state.descendants.clear();
             state.reservation = None;
         }
@@ -2516,8 +2543,8 @@ impl RunnerProcessGuard {
             *stop = Some(StopState {
                 reservation: (!descendants.is_empty()).then_some(reservation),
                 descendants,
-                term_sent: false,
                 killed_at: None,
+                kill_warned: false,
             });
         }
     }
@@ -2532,29 +2559,38 @@ impl RunnerProcessGuard {
             let state = stop.as_mut().expect("initialized above");
             let mut delivered = Vec::new();
             let result = self.signal_reporting(signal, &mut delivered);
+            let runner_delivered = result.is_ok() || !delivered.is_empty();
             let deadline = Instant::now() + Duration::from_secs(2);
-            for descendant in &state.descendants {
+            for descendant in &mut state.descendants {
                 // A second TERM can cut short a shutdown the first one started.
-                if signal == libc::SIGTERM
-                    && (state.term_sent || self.signal_covers(descendant.pid, &delivered))
-                {
-                    continue;
+                if signal == libc::SIGTERM {
+                    if descendant.term_sent {
+                        continue;
+                    }
+                    if runner_delivered && self.signal_covers(descendant.pid, &delivered) {
+                        descendant.term_sent = true;
+                        continue;
+                    }
                 }
-                if let Err(error) = descendant.handle.signal_owned(signal, deadline) {
-                    tracing::warn!(
-                        target: "process.reap",
-                        pid = descendant.pid,
-                        signal,
-                        %error,
-                        "could not signal captured descendant"
-                    );
+                match descendant.handle.signal_owned(signal, deadline) {
+                    Ok(()) => {
+                        if signal == libc::SIGTERM {
+                            descendant.term_sent = true;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "process.reap",
+                            pid = descendant.pid,
+                            signal,
+                            %error,
+                            "could not signal captured descendant"
+                        );
+                    }
                 }
             }
             if signal == libc::SIGKILL && state.killed_at.is_none() {
                 state.killed_at = Some(Instant::now());
-            }
-            if signal == libc::SIGTERM {
-                state.term_sent = true;
             }
             result
         }
@@ -2691,7 +2727,11 @@ impl RunnerProcessGuard {
             match parent_alive {
                 Ok(true) => {
                     owned.insert(pid, Some(handles.len()));
-                    handles.push(Descendant { pid, handle });
+                    handles.push(Descendant {
+                        pid,
+                        handle,
+                        term_sent: false,
+                    });
                 }
                 _ => unproven = true,
             }
@@ -2810,6 +2850,12 @@ impl RunnerProcessGuard {
         }
         Ok(())
     }
+}
+
+/// Observe an owned child without reaping it or releasing its process group ID.
+#[cfg(unix)]
+pub(crate) fn child_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    unix::child_exited_unreaped(pid)
 }
 
 /// False once `pid` has exited, including while it waits unreaped as a zombie, which
@@ -3960,6 +4006,122 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn signal_stop_delivers_direct_term_when_group_term_fails() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+
+        let mut runner = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 600 & echo $!; exec cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(runner.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let child_pid: u32 = line.trim().parse().unwrap();
+        let _cleanup = KillPids(vec![runner.id(), child_pid]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let comm = Command::new("ps")
+                .args(["-o", "comm=", "-p", &runner.id().to_string()])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&comm.stdout)
+                .trim()
+                .ends_with("cat")
+                && process_executing(child_pid).unwrap()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "runner or child did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let birth = runner_birth_identity(runner.id()).unwrap().unwrap();
+        let guard =
+            RunnerProcessGuard::capture(runner.id(), Some(process_birth_fingerprint(&birth)))
+                .unwrap();
+
+        FAIL_SETTLE_GROUP_TERM.set(true);
+        let err = guard.signal_stop(libc::SIGTERM).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "injected runner settlement group TERM failure"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_executing(child_pid).unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "in-group captured descendant missed direct SIGTERM after group TERM failed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            guard.stop.lock().as_ref().unwrap().descendants[0].term_sent,
+            "delivered direct SIGTERM must record term_sent on the descendant"
+        );
+        let _ = runner.kill();
+        let _ = runner.wait();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn stop_executing_stays_true_when_captured_descendant_outlives_kill_grace() {
+        let survived =
+            escapee_survives_settle(r#"$SIG{TERM} = "IGNORE";"#, "sleep 600", |guard, child| {
+                guard.capture_stop();
+                unsafe { libc::kill(guard.pid as i32, libc::SIGKILL) };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while guard.executing().unwrap() {
+                    assert!(Instant::now() < deadline, "runner did not exit on SIGKILL");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                {
+                    let mut stop = guard.stop.lock();
+                    let state = stop.as_mut().unwrap();
+                    state.killed_at =
+                        Some(Instant::now() - DESCENDANT_KILL_GRACE - Duration::from_secs(1));
+                }
+
+                assert!(
+                    guard.stop_executing().unwrap(),
+                    "stop_executing must remain true while a captured descendant outlives SIGKILL"
+                );
+                assert!(
+                    guard.stop.lock().as_ref().unwrap().kill_warned,
+                    "stop_executing must record the warning once past DESCENDANT_KILL_GRACE"
+                );
+                assert!(
+                    !guard.stop.lock().as_ref().unwrap().descendants.is_empty(),
+                    "descendant handles must remain retained while still executing"
+                );
+
+                guard.signal_stop(libc::SIGKILL).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while process_executing(child).unwrap() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "descendant did not exit on SIGKILL"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    !guard.stop_executing().unwrap(),
+                    "stop_executing must return false once the captured descendant exits"
+                );
+                assert!(guard.stop.lock().as_ref().unwrap().descendants.is_empty());
+            });
+        assert!(!survived);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

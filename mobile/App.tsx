@@ -110,6 +110,8 @@ function Home() {
   const [servers, setServers] = useState<Server[] | null>(null);
   const [states, setStates] = useState<Record<string, ServerState>>({});
   const [shells, setShells] = useState<Record<string, Shell>>({});
+  /** The servers whose page leads to the settings of the app. */
+  const [leads, setLeads] = useState<Record<string, boolean>>({});
   const [away, setAway] = useState<Record<string, boolean>>({});
   // Servers whose dashboard has its own button for the list. Kept for the next start.
   const [switchers, setSwitchers] = useState<string[]>([]);
@@ -242,8 +244,10 @@ function Home() {
   );
   const onShell = useCallback((origin: string, shell: Shell) => {
     setShells((all) => ({ ...all, [origin]: shell }));
+    if (shell === "loading" || shell === "started") setLeads((all) => ({ ...all, [origin]: false }));
     if (shell === "switcher") hadSwitcher(origin, true);
   }, []);
+  const onSettings = useCallback((origin: string, has: boolean) => setLeads((all) => ({ ...all, [origin]: has })), []);
   const onAway = useCallback((origin: string, is: boolean) => setAway((all) => ({ ...all, [origin]: is })), []);
   const onLook = useCallback((origin: string, look: Look) => setLooks((all) => ({ ...all, [origin]: look })), []);
   // Neither before the stored ones are read.
@@ -298,6 +302,7 @@ function Home() {
           desk.forget(server.origin);
           setStates(({ [server.origin]: _, ...rest }) => rest);
           setShells(({ [server.origin]: _, ...rest }) => rest);
+          setLeads(({ [server.origin]: _, ...rest }) => rest);
           setAway(({ [server.origin]: _, ...rest }) => rest);
           hadSwitcher(server.origin, false);
           setLooks(({ [server.origin]: _, ...rest }) => rest);
@@ -458,10 +463,11 @@ function Home() {
 
   const scan = () => startAdding({ by: "camera" });
 
-  const openServers = () => {
+  const openPanel = (next: Panel) => {
     Keyboard.dismiss();
-    setPanel("list");
+    setPanel(next);
   };
+  const openServers = () => openPanel("list");
 
   const current = servers?.find((s) => s.origin === last) ?? servers?.[0];
   useLayoutEffect(() => {
@@ -590,6 +596,8 @@ function Home() {
               theme={themeFor(theming, server.origin, phoneIsLight)}
               onLook={onLook}
               onOpenServers={openServers}
+              onOpenSettings={() => openPanel("settings")}
+              onSettings={onSettings}
               onSwitch={show}
               onStart={(origin) => desk.pageIs(origin, "loading")}
               onSpeech={(origin, request) => desk.handle(origin, request)}
@@ -647,6 +655,8 @@ function Home() {
       <ServerSheet
         panel={panel}
         onPanel={setPanel}
+        // Not while the page in front can't be used: under the app's own row, or cut off from its server.
+        settingsOnPage={!!current && !row && state !== "unreachable" && !!leads[current.origin]}
         servers={servers}
         states={states}
         open={current?.origin ?? null}
