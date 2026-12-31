@@ -19,6 +19,7 @@ final class AppModel: ObservableObject {
     private let loginItem: LoginItemControlling
     private let probe = OnboardingProbe()
     private var timer: Timer?
+    private var monitoringWindows = 0
     private var didAutoStart = false
     private var refreshing = false
     private var onboardingRefreshing = false
@@ -61,6 +62,7 @@ final class AppModel: ObservableObject {
     }
 
     func startMonitoring() {
+        monitoringWindows += 1
         guard timer == nil else { return }
         refresh()
         refreshOnboarding()
@@ -78,6 +80,8 @@ final class AppModel: ObservableObject {
     }
 
     func stopMonitoring() {
+        monitoringWindows = max(0, monitoringWindows - 1)
+        guard monitoringWindows == 0 else { return }
         timer?.invalidate()
         timer = nil
     }
