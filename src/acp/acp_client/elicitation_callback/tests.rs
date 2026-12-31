@@ -87,9 +87,20 @@ fn callback_requires_exact_redirect_state_and_unambiguous_queries() {
             ElicitationCallbackError::Invalid
         );
     }
+    for (suffix, valid) in [
+        ("&resource=one&resource=two", true),
+        ("&resource=one&resource=two&state=expected", false),
+        ("&resource=one&resource=two&redirect_uri=x", false),
+        ("&state=expected", false),
+        ("&redirect_uri=x", false),
+    ] {
+        assert_eq!(
+            validate_callback(&format!("{auth}{suffix}"), &good, &[]).is_ok(),
+            valid,
+            "{suffix}"
+        );
+    }
     for bad in [
-        format!("{auth}&state=expected"),
-        format!("{auth}&redirect_uri=x"),
         authorization("https://localhost:43210/callback"),
         authorization("http://example.com/callback"),
         authorization("http://localhost:43210/callback?a=1&a=2"),
@@ -179,6 +190,36 @@ async fn callback_delivery_bypasses_proxy_refuses_redirects_and_retries_pending_
             .await,
         Err(AcpError::UnknownNonce)
     ));
+}
+
+#[tokio::test]
+async fn callback_localhost_reaches_an_ipv6_only_listener_once() {
+    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let redirect = format!("http://localhost:{port}/callback");
+    let (client, nonce, answer) = parked(&redirect).await;
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await;
+        assert!(request.starts_with("GET /callback?state=expected&code=secret HTTP/1.1\r\n"));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains(&format!("\r\nhost: localhost:{port}\r\n")));
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let callback_url = callback(&redirect);
+    let delivery = client.forward_elicitation_callback(nonce, &callback_url, &[]);
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(delivery, server)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(answer.await.unwrap().outcome, ElicitationOutcome::Accepted);
+    assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
 }
 
 #[tokio::test]

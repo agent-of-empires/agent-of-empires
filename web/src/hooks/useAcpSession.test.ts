@@ -108,6 +108,8 @@ describe("remote sign-in address", () => {
     [403, "cityhall_mode"],
     [403, "read_only"],
     [500, "elicitation_callback_invalid"],
+    [400, ""],
+    [422, ""],
   ])("keeps a refused address pending (%s %s), then settles on a retry", async (status, code) => {
     const sid = "sess-callback";
     cacheSet(sid, {
@@ -135,16 +137,21 @@ describe("remote sign-in address", () => {
         : undefined,
     );
     const { result } = await openSession(sid);
-    const resolution = { action: "open" as const, callback_url: "http://127.0.0.1:49152/callback?code=secret&state=s" };
+    const resolution = {
+      action: "open_callback" as const,
+      callback_url: "http://127.0.0.1:49152/callback?code=synthetic-code&state=s",
+    };
     await act(async () => {
       await expect(result.current.resolveElicitation("link-1", resolution)).rejects.toThrow(
-        code === "elevation_required"
-          ? "Confirm your passphrase"
-          : code === "cityhall_mode" || code === "read_only"
-            ? "This dashboard cannot forward"
-            : status === 500
-              ? "The address was not confirmed"
-              : "The address was refused",
+        status === 400 || (status === 422 && !code)
+          ? "Check that the dashboard and Daemon are up to date"
+          : code === "elevation_required"
+            ? "Confirm your passphrase"
+            : code === "cityhall_mode" || code === "read_only"
+              ? "This dashboard cannot forward"
+              : status === 500
+                ? "The address was not confirmed"
+                : "The address was refused",
       );
     });
     expect(result.current.state.pendingElicitations.map((e) => e.nonce)).toContain("link-1");

@@ -1070,7 +1070,7 @@ export function useAcpSession(
       }
       const detail = res.ok ? "" : await safeText(res);
       const outcome = classifyResolveResponse("elicitation", res.ok, res.status, detail, nonce);
-      if (outcome.kind === "error" && resolution.action === "open" && resolution.callback_url !== undefined) {
+      if (outcome.kind === "error" && resolution.action === "open_callback") {
         const statuses: Record<string, number> = {
           elicitation_callback_invalid: 422,
           elicitation_callback_refused: 403,
@@ -1080,7 +1080,10 @@ export function useAcpSession(
         const code = res.headers.get("AoE-Error-Code") ?? "";
         outcome.message =
           "The address was not confirmed. The question is still open. Check the connection and try again.";
-        if (res.status === 403 && code === "elevation_required") {
+        if (res.status === 400 || (res.status === 422 && !code)) {
+          outcome.message =
+            "The server refused this sign-in address. The question is still open. Check that the dashboard and Daemon are up to date, then try again.";
+        } else if (res.status === 403 && code === "elevation_required") {
           outcome.message = "Confirm your passphrase, then send the address again.";
         } else if (res.status === 403 && (code === "cityhall_mode" || code === "read_only")) {
           outcome.message =

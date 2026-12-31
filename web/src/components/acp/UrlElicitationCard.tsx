@@ -64,8 +64,8 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const [invalid, setInvalid] = useState(false);
   const nativeSameOrigin = !!url && isNativeApp() && url.origin === window.location.origin;
   const manualConfirmation = nativeSameOrigin || blocked;
-  const remote = !isLoopback(window.location.hostname);
-  const pasteBack = remote && hasLoopbackCallback(url);
+  const remote = !["localhost", "127.0.0.1", "[::1]", "::1"].includes(window.location.hostname);
+  const pasteBack = !isLoopback(window.location.hostname) && hasLoopbackCallback(url);
 
   const run = useCallback(
     async (resolution: ElicitationResolution, trigger: HTMLElement) => {
@@ -77,7 +77,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
         flushSync(() => {
           setPhase("rolled-back");
           setError(
-            resolution.action === "open" && resolution.callback_url && e instanceof Error
+            resolution.action === "open_callback" && e instanceof Error
               ? e.message
               : "Could not reach the server. Try again.",
           );
@@ -119,7 +119,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const submitCallback = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (disabled || stale || !callbackRef.current) return;
-    void run({ action: "open", callback_url: callbackUrl.trim() }, callbackRef.current);
+    void run({ action: "open_callback", callback_url: callbackUrl.trim() }, callbackRef.current);
   };
 
   return (

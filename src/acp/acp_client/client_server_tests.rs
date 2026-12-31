@@ -686,7 +686,7 @@ mod permission_handlers {
                             // session exists, and the worker is still constructing it.
                             let delivery = crate::server::api::resolve_elicitation(
                                 State(state.clone()), Path((client.id.clone(), nonce.0.clone())), None, None,
-                                Ok(Json(serde_json::from_value(json!({"action":"open", "callback_url":callback_url})).unwrap())),
+                                Ok(Json(serde_json::from_value(json!({"action":"open_callback", "callback_url":callback_url})).unwrap())),
                             );
                             let listener = async {
                                 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -3797,7 +3797,7 @@ mod test_helpers {
                                 let denied = crate::server::api::resolve_elicitation(
                                     State(scope.state.clone()), Path((client.id.clone(), nonce.0.clone())), None, None,
                                     Ok(axum::Json(serde_json::from_value(serde_json::json!({
-                                        "action":"open", "callback_url":callback_url,
+                                        "action":"open_callback", "callback_url":callback_url,
                                     })).unwrap())),
                                 ).await.into_response();
                                 assert!(matches!(denied.status(), axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::CONFLICT));

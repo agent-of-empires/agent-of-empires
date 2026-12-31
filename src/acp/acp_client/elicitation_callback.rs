@@ -1,7 +1,7 @@
 //! Explicit paste-back delivery for a pending URL elicitation.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,12 +99,23 @@ fn validate_callback(
     {
         return Err(Unsupported);
     }
-    let query = unique_query(&authorization).ok_or(Unsupported)?;
-    let state = query
-        .get("state")
+    let mut state = None;
+    let mut redirect = None;
+    for (key, value) in authorization.query_pairs() {
+        let binding = match key.as_ref() {
+            "state" => &mut state,
+            "redirect_uri" => &mut redirect,
+            _ => continue,
+        };
+        if binding.replace(value).is_some() {
+            return Err(Unsupported);
+        }
+    }
+    let state = state
+        .as_deref()
         .filter(|state| !state.is_empty())
         .ok_or(Unsupported)?;
-    let redirect = parse_url(query.get("redirect_uri").ok_or(Unsupported)?).ok_or(Unsupported)?;
+    let redirect = parse_url(redirect.as_deref().ok_or(Unsupported)?).ok_or(Unsupported)?;
     let address = loopback_address(&redirect).ok_or(Unsupported)?;
     if blocked_ports.contains(&address.port()) {
         return Err(ElicitationCallbackError::DaemonPort);
@@ -127,7 +138,7 @@ fn validate_callback(
         return Err(Invalid);
     }
     let response = unique_query(&callback).ok_or(Invalid)?;
-    if response.get("state") != Some(state)
+    if response.get("state").map(String::as_str) != Some(state)
         || !response.get("code").is_some_and(|code| !code.is_empty())
         || response.contains_key("error")
         || fixed
@@ -149,7 +160,13 @@ async fn deliver_callback(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .resolve("localhost", address)
+        .resolve_to_addrs(
+            "localhost",
+            &[
+                SocketAddr::new(Ipv6Addr::LOCALHOST.into(), address.port()),
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), address.port()),
+            ],
+        )
         .timeout(timeout)
         .build()
         .map_err(|_| ElicitationCallbackError::Failed)?;

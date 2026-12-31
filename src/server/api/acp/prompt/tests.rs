@@ -6,24 +6,27 @@ use crate::acp::state::Event;
 fn elicitation_req(
     value: serde_json::Value,
 ) -> Result<Json<ResolveElicitationRequest>, axum::extract::rejection::JsonRejection> {
-    Ok(Json(serde_json::from_value(value).unwrap()))
+    Json::from_bytes(&serde_json::to_vec(&value).unwrap())
 }
 
 #[tokio::test]
-async fn callback_is_rejected_for_non_open_actions_without_echoing_secrets() {
+async fn callback_requires_distinct_action_and_url_without_echoing_secrets() {
     let _home = crate::session::test_support::isolate_app_dir();
     let state = crate::server::test_support::build_test_app_state(Vec::new());
-    for action in ["accept", "decline", "cancel"] {
+    for action in ["open", "accept", "decline", "cancel"] {
         let response = resolve_elicitation(
             State(state.clone()), Path(("missing".into(), "stale".into())), None, None,
             elicitation_req(serde_json::json!({"action": action, "callback_url": "http://localhost/cb?code=secret&state=secret"})),
         ).await.into_response();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            response.headers()["aoe-error-code"],
-            "elicitation_callback_invalid"
-        );
         assert!(!body_text(response).await.contains("secret"));
+    }
+    for value in [
+        serde_json::json!({"action": "open_callback"}),
+        serde_json::json!({"action": "open_callback", "callback_url": null}),
+        serde_json::json!({"action": "open", "callback_url": null}),
+    ] {
+        assert!(serde_json::from_value::<ResolveElicitationRequest>(value).is_err());
     }
 }
 
@@ -37,11 +40,22 @@ async fn callback_requires_elevation_but_plain_open_does_not() {
         .login_manager
         .create_session(b"bind", "127.0.0.1", "test")
         .await;
+    let callback = serde_json::json!({
+        "action": "open_callback", "callback_url": "http://localhost/cb?code=secret&state=secret"
+    });
+    // The pre-feature wire enum must refuse rather than silently settle this request.
+    assert!(serde_json::from_value::<ElicitationResolution>(callback.clone()).is_err());
     let response = resolve_elicitation(
-        State(state.clone()), Path(("missing".into(), "stale".into())),
-        Some(axum::Extension(crate::server::auth::AuthenticatedBrowserSession(login.clone()))), None,
-        elicitation_req(serde_json::json!({"action": "open", "callback_url": "http://localhost/cb?code=secret&state=secret"})),
-    ).await.into_response();
+        State(state.clone()),
+        Path(("missing".into(), "stale".into())),
+        Some(axum::Extension(
+            crate::server::auth::AuthenticatedBrowserSession(login.clone()),
+        )),
+        None,
+        elicitation_req(callback),
+    )
+    .await
+    .into_response();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(response.headers()["aoe-error-code"], "elevation_required");
     let response = resolve_elicitation(

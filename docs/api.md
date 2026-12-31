@@ -1941,8 +1941,10 @@ curl -sS \
 ## POST /api/sessions/{id}/acp/elicitations/{nonce}
 
 Answers a pending question. URL requests take `{"action":"open"}` for consent
-that the user opened the link, not proof of completed sign-in. An optional
-`callback_url` on that action returns a pasted OAuth address to the agent host.
+that the user opened the link, not proof of completed sign-in. The distinct
+`{"action":"open_callback","callback_url":"..."}` action returns a pasted
+OAuth address to the agent host. Older Daemons reject this action rather than
+silently accepting without delivery.
 This requires elevation and an HTTP loopback `redirect_uri` and matching `state`
 in the original pending request. It cannot reach sandbox listeners or the
 Daemon's listening ports, and follows neither redirects nor environment proxies.

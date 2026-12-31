@@ -1416,10 +1416,18 @@ pub async fn resolve_approval(
 }
 
 #[derive(serde::Deserialize)]
-pub struct ResolveElicitationRequest {
-    #[serde(flatten)]
-    pub resolution: ElicitationResolution,
-    pub callback_url: Option<String>,
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResolveElicitationRequest {
+    Accept {
+        #[serde(default)]
+        answers: std::collections::BTreeMap<String, crate::acp::elicitations::AnswerValue>,
+    },
+    Open {},
+    OpenCallback {
+        callback_url: String,
+    },
+    Decline {},
+    Cancel {},
 }
 
 fn callback_error_response(error: crate::acp::acp_client::ElicitationCallbackError) -> Response {
@@ -1457,12 +1465,18 @@ pub async fn resolve_elicitation(
         Err(rej) => return rej.into_response(),
     };
     let nonce = Nonce(nonce_str.clone());
-    let result = if let Some(callback_url) = req.callback_url {
-        if !matches!(req.resolution, ElicitationResolution::Open) {
-            return callback_error_response(
-                crate::acp::acp_client::ElicitationCallbackError::Invalid,
-            );
+    let (resolution, callback_url) = match req {
+        ResolveElicitationRequest::Accept { answers } => {
+            (ElicitationResolution::Accept { answers }, None)
         }
+        ResolveElicitationRequest::Open {} => (ElicitationResolution::Open, None),
+        ResolveElicitationRequest::OpenCallback { callback_url } => {
+            (ElicitationResolution::Open, Some(callback_url))
+        }
+        ResolveElicitationRequest::Decline {} => (ElicitationResolution::Decline, None),
+        ResolveElicitationRequest::Cancel {} => (ElicitationResolution::Cancel, None),
+    };
+    let result = if let Some(callback_url) = callback_url {
         let local_owner = crate::server::principal::authorize(
             principal.as_deref(),
             crate::server::principal::Capability::SkipElevation,
@@ -1515,13 +1529,13 @@ pub async fn resolve_elicitation(
         .acp_control_cache
         .original_responders(&id)
     {
-        crate::acp::acp_client::pending::resolve_elicitation(&pending, &nonce, req.resolution)
+        crate::acp::acp_client::pending::resolve_elicitation(&pending, &nonce, resolution)
             .await
             .map_err(SupervisorError::Acp)
     } else {
         state
             .acp_supervisor
-            .resolve_elicitation(&id, nonce, req.resolution)
+            .resolve_elicitation(&id, nonce, resolution)
             .await
     };
     match result {

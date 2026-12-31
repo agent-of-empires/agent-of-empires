@@ -152,7 +152,7 @@ describe("UrlElicitationCard", () => {
     fireEvent.submit(screen.getByRole("form", { name: "Return sign-in address" }));
     await screen.findByText(/That address belongs to another sign-in/);
     expect(input.value).toBe(CALLBACK);
-    expect(onResolve).toHaveBeenCalledWith({ action: "open", callback_url: CALLBACK });
+    expect(onResolve).toHaveBeenCalledWith({ action: "open_callback", callback_url: CALLBACK });
     fireEvent.submit(screen.getByRole("form", { name: "Return sign-in address" }));
     await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
     expect(openSpy).toHaveBeenCalledTimes(1);
@@ -182,6 +182,12 @@ describe("UrlElicitationCard", () => {
     fireEvent.click(button("Open link"));
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
     expect(screen.queryByLabelText("Address the browser ended up on")).toBeNull();
+  });
+
+  it("keeps the existing remote warning for other loopback dashboard addresses", () => {
+    locationSpy.mockReturnValue({ ...location, hostname: "127.0.0.2" });
+    renderCard();
+    expect(screen.getByText(/This opens in your browser here/)).toBeTruthy();
   });
 
   it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {
