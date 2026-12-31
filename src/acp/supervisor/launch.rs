@@ -1154,11 +1154,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             let mut constructing = false;
             let mut reservation = Some(reservation);
             let mut incompatible_command = None;
+            let mut retire_after_report = None;
             let result = Box::pin(self.poll_spawn(
                 &mut req,
                 &mut reservation,
                 &mut constructing,
                 &mut incompatible_command,
+                &mut retire_after_report,
             ))
             .await;
             let mut report = Ok(());
@@ -1177,9 +1179,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                         )
                         .await;
                 }
-                if constructing
-                    && (error.is_final_startup_failure()
-                        || matches!(error, SupervisorError::Acp(AcpError::RateLimited(_))))
+                let retire_constructed = if let Some((client, identity)) = retire_after_report {
+                    super::teardown::retire_client(&self.lifecycle, &lease, &client, identity)
+                        .await;
+                    true
+                } else {
+                    false
+                };
+                if retire_constructed
+                    || (constructing
+                        && (error.is_final_startup_failure()
+                            || matches!(error, SupervisorError::Acp(AcpError::RateLimited(_)))))
                 {
                     self.reap_failed_launch(&lease).await;
                 }
@@ -1328,6 +1338,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         reservation_slot: &mut Option<ResumeReservation>,
         constructing: &mut bool,
         incompatible_command: &mut Option<String>,
+        retire_after_report: &mut Option<(Arc<AcpClient>, Option<RunnerIdentity>)>,
     ) -> Result<(), SupervisorError> {
         let reservation = reservation_slot
             .as_mut()
@@ -1668,16 +1679,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 })
                 .unwrap_or_else(|| RunnerIdentity::unattested(pid, lease.epoch()))
         });
-        // A peer that archived or trashed the row during the handshake wins: retire the runner.
-        match admit_durable_launch(req.launch_admission.as_ref(), &req.session_id).await {
-            Ok(()) => {}
-            Err(refused) => {
-                super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
-                drop(client);
-                drop(warmup_guard);
-                self.reap_failed_launch(&lease).await;
-                return Err(refused);
-            }
+        if let Err(refused) = admit_durable_launch(req.launch_admission.as_ref(), session_id).await
+        {
+            // Reaping revokes the construction lease that a real failure needs to report.
+            *retire_after_report = Some((client, identity));
+            return Err(refused);
         }
 
         if warmup_guard.is_some() {
@@ -6647,88 +6653,122 @@ time.sleep(60)
         assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
-    /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its
-    /// input thread) commits without waiting; the post-handshake recheck retires the runner.
     #[tokio::test]
     #[serial_test::serial]
-    async fn spawn_retires_a_runner_whose_row_was_archived_during_the_handshake() {
-        let _home = isolate_home();
-        let control = Arc::new(FakeProcessControl::default());
-        control.alive(4545);
-        let gate = Gate::default();
-        let sup = Arc::new(
-            Supervisor::new(VecSink::new())
-                .with_process_control(control.clone())
-                .with_launcher(gated_launcher(&gate, 4545)),
-        );
-        let mut inst = crate::session::Instance::new("s-archived", "/tmp");
-        inst.id = "s-archived".into();
-        inst.runtime = crate::session::View::Structured;
-        inst.acp_session_id = Some("native-archived-handshake".into());
-        inst.resume_intent = crate::session::ResumeIntent::Use("native-archived-handshake".into());
-        let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
-        storage
-            .update(|rows, _| {
-                *rows = vec![inst.clone()];
-                Ok(())
-            })
-            .unwrap();
-        let mut req = spawn_request("s-archived");
-        req.source_profile = Some(inst.source_profile.clone());
-        let spawner = {
-            let sup = Arc::clone(&sup);
-            tokio::spawn(async move {
-                sup.spawn(
-                    req,
-                    crate::process::worker_registry::ResumeAuthority::Explicit,
-                )
-                .await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
-            .await
-            .expect("structured launcher must reach its handshake");
-        let original = sup
-            .capture_retirement("s-archived")
-            .unwrap()
-            .identity
-            .expect("the producer records proof before the handshake gate");
-        assert_eq!(original, attested_test_identity(4545, original.generation));
-        assert!(
-            worker_registry::load_strict("s-archived")
-                .unwrap()
-                .is_none(),
-            "producer proof must not come from a later registry record"
-        );
+    async fn post_handshake_readmission_reports_io_failure_but_not_archive_or_trash() {
+        use crate::session::StartBlocked;
 
-        assert!(
-            !storage.instance_lifecycle_lock_is_held_for_test("s-archived"),
-            "the handshake must not hold the lifecycle lock"
-        );
-        {
-            let _lock = storage
-                .acquire_instance_lifecycle_lock("s-archived")
-                .unwrap();
+        for blocked in [
+            None,
+            Some(StartBlocked::Archived),
+            Some(StartBlocked::Trashed),
+        ] {
+            let _home = isolate_home();
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4545);
+            let gate = Gate::default();
+            let sink = VecSink::new();
+            let sup = Arc::new(
+                Supervisor::new(sink.clone())
+                    .with_process_control(control.clone())
+                    .with_launcher(gated_launcher(&gate, 4545)),
+            );
+            let mut inst = crate::session::Instance::new("s-archived", "/tmp");
+            inst.id = "s-archived".into();
+            inst.runtime = crate::session::View::Structured;
+            inst.acp_session_id = Some("native-archived-handshake".into());
+            inst.resume_intent =
+                crate::session::ResumeIntent::Use("native-archived-handshake".into());
+            let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
             storage
                 .update(|rows, _| {
-                    rows[0].archive();
+                    *rows = vec![inst.clone()];
                     Ok(())
                 })
                 .unwrap();
-        }
-        gate.open.notify_one();
+            let mut req = spawn_request("s-archived");
+            req.source_profile = Some(inst.source_profile.clone());
+            let spawner = {
+                let sup = Arc::clone(&sup);
+                tokio::spawn(async move {
+                    sup.spawn(
+                        req,
+                        crate::process::worker_registry::ResumeAuthority::Explicit,
+                    )
+                    .await
+                })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+                .await
+                .expect("structured launcher must reach its handshake");
+            let original = sup
+                .capture_retirement("s-archived")
+                .unwrap()
+                .identity
+                .expect("the producer records proof before the handshake gate");
+            assert_eq!(original, attested_test_identity(4545, original.generation));
+            assert!(
+                worker_registry::load_strict("s-archived")
+                    .unwrap()
+                    .is_none(),
+                "producer proof must not come from a later registry record"
+            );
 
-        assert!(matches!(
-            spawner.await.unwrap(),
-            Err(SupervisorError::Blocked(
-                crate::session::StartBlocked::Archived
-            ))
-        ));
-        assert_eq!(sup.worker_state("s-archived").await, AcpWorkerState::Absent);
-        assert!(
-            control.signals().iter().any(|(pid, _)| *pid == 4545),
-            "the runner launched for the archived row must be torn down"
-        );
+            assert!(
+                !storage.instance_lifecycle_lock_is_held_for_test("s-archived"),
+                "the handshake must not hold the lifecycle lock"
+            );
+            {
+                let _lock = storage
+                    .acquire_instance_lifecycle_lock("s-archived")
+                    .unwrap();
+                if let Some(blocked) = blocked {
+                    storage
+                        .update(|rows, _| {
+                            match blocked {
+                                StartBlocked::Archived => rows[0].archive(),
+                                StartBlocked::Trashed => rows[0].trash(),
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                } else {
+                    let path = storage.sessions_path();
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+            }
+            gate.open.notify_one();
+
+            let result = spawner.await.unwrap();
+            let frames = sink.frames.lock().unwrap();
+            let errors: Vec<_> = frames
+                .iter()
+                .filter_map(|(_, _, event)| match event {
+                    Event::AgentStartupError { message, .. } => Some(message.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(expected) = blocked {
+                assert!(
+                    matches!(result, Err(SupervisorError::Blocked(actual)) if actual == expected)
+                );
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                let Err(SupervisorError::Acp(AcpError::Spawn(message))) = result else {
+                    panic!("expected the admission I/O error, got {result:?}");
+                };
+                assert!(message.starts_with("launch admission:"), "{message}");
+                assert_eq!(errors.len(), 1);
+                assert!(errors[0].ends_with(&message), "{errors:?}");
+            }
+            drop(frames);
+            assert_eq!(sup.worker_state("s-archived").await, AcpWorkerState::Absent);
+            assert!(
+                control.signals().iter().any(|(pid, _)| *pid == 4545),
+                "the refused runner must be torn down"
+            );
+        }
     }
 
     #[tokio::test]
