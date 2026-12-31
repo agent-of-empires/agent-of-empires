@@ -88,6 +88,7 @@ mod tests {
     fn a_pruned_session_keeps_nothing_summarised_from_deleted_rows() {
         let store = EventStore::temporary_for_test(0).unwrap();
         let cache = store.control_cache();
+        record_turns(&store, "earlier", 1_100);
         record_turns(&store, "pruned", 2_100);
         record_turns(&store, "kept", 1_000);
         stamp_all_old(&store);
@@ -103,6 +104,11 @@ mod tests {
             let build = scope.spawn(|| cache.ensure_transcript_rung(&store, "pruned").unwrap());
             let reading = store.wait_rows_read_above(read + 999, Duration::from_secs(10));
             let prune = scope.spawn(|| run(&store, BEFORE));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while store.lowest_seq("earlier") == Some(1) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let reached = store.lowest_seq("earlier") != Some(1);
             // A prune outside the build flight deletes now, under the held build.
             let deadline = Instant::now() + Duration::from_millis(500);
             while store.lowest_seq("pruned") == Some(1) && Instant::now() < deadline {
@@ -110,6 +116,7 @@ mod tests {
             }
             drop(release);
             assert!(reading, "the build never read the log");
+            assert!(reached, "the prune never got past the session before");
             build.join().unwrap();
             prune.join().unwrap();
         });
