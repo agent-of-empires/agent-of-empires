@@ -2237,6 +2237,7 @@ impl SessionService {
             agent_key,
             profile,
             project_path,
+            created_by_plugin,
             initial_candidate,
             unresolved,
         ) = {
@@ -2285,6 +2286,7 @@ impl SessionService {
                 inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone()),
                 inst.source_profile.clone(),
                 inst.project_path.clone(),
+                inst.created_by_plugin.clone(),
                 initial_candidate,
                 unresolved,
             )
@@ -2530,44 +2532,52 @@ impl SessionService {
                 };
             }
         }
-        // Classified last, so every other refusal keeps its precedence. Only a turn the plugin
-        // sent (the initial turn, `sessions.turn.send`) without a stored mode, as after an agent
-        // switch, is admitted on the current agent's initial mode as `sessions.create` admits an
-        // omitted mode. A queued row is delivered as a direct prompt is, and a message's admission
-        // is the `session.message` grant, not a mode.
-        let acp_mode_id = match (caller, acp_mode_id) {
-            (SessionCaller::Plugin { plugin_id }, None) if reclassify_plugin_turn => {
-                let plugin_id = plugin_id.clone();
-                let admitted = tokio::task::spawn_blocking(move || {
-                    let config =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            &profile,
-                            std::path::Path::new(&project_path),
-                        );
-                    let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
-                        p.active()
-                            && p.manifest.capabilities.iter().any(|c| {
-                                c.as_str()
-                                    == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
-                            })
-                    });
-                    crate::plugin::automation_policy::plugin_turn_mode(
-                        &agent_key,
-                        unattended,
-                        &crate::acp::AgentRegistry::with_defaults(),
-                        &config.session,
-                        config.acp.resolved_default_agent(),
-                    )
-                })
-                .await
-                .map_err(|_| SendTurnError::WorkerNotReady)?;
-                admitted.map_err(|reason| {
-                    SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::ModeNotApplied(reason),
-                    ))
-                })?
+        // Classified last, so every other refusal keeps its precedence. A plugin turn (and a
+        // plugin message into a session that same plugin created) re-checks `session.unattended`
+        // on a stored mode at delivery time; a plugin turn without a stored mode (as after an
+        // agent switch) is admitted on the agent's initial mode. A message into a person's or
+        // another plugin's session runs under that session's own mode. A queued row the plugin
+        // did not send is the user's.
+        let plugin_mode_check = match (caller, &acp_mode_id) {
+            (SessionCaller::Plugin { plugin_id }, _) if reclassify_plugin_turn => Some(plugin_id),
+            (SessionCaller::PluginMessage { plugin_id }, Some(_))
+                if created_by_plugin.as_deref() == Some(plugin_id.as_str()) =>
+            {
+                Some(plugin_id)
             }
-            (_, mode) => mode,
+            _ => None,
+        };
+        let acp_mode_id = if let Some(plugin_id) = plugin_mode_check {
+            let plugin_id = plugin_id.clone();
+            let admitted = tokio::task::spawn_blocking(move || {
+                let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                    &profile,
+                    std::path::Path::new(&project_path),
+                );
+                let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
+                    p.active()
+                        && p.manifest.capabilities.iter().any(|c| {
+                            c.as_str() == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
+                        })
+                });
+                crate::plugin::automation_policy::plugin_turn_mode(
+                    &agent_key,
+                    acp_mode_id.as_deref(),
+                    unattended,
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    &config.session,
+                    config.acp.resolved_default_agent(),
+                )
+            })
+            .await
+            .map_err(|_| SendTurnError::WorkerNotReady)?;
+            admitted.map_err(|reason| {
+                SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+                    crate::acp::acp_client::AcpError::ModeNotApplied(reason),
+                ))
+            })?
+        } else {
+            acp_mode_id
         };
         // A plugin-delivered turn must run under the session's persisted explicit mode. A queued
         // row the plugin did not send (`Plugin` without `reclassify_plugin_turn`) is the user's.
@@ -12412,6 +12422,216 @@ ready_markers = ["ask anything"]
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn stored_unattended_mode_requires_current_unattended_grant_for_plugin_delivery() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let make_plugin = |caps: &[&str]| {
+            let caps_toml: Vec<String> = caps.iter().map(|c| format!("\"{c}\"")).collect();
+            let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
+                "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 36\n\
+                 capabilities = [{}]\n",
+                caps_toml.join(", ")
+            ))
+            .unwrap();
+            crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }
+        };
+        let setup = |id: &str, owner: Option<&str>, mode: &str| {
+            let mut row = structured_idle_row(id, "claude");
+            row.created_by_plugin = owner.map(str::to_string);
+            row.acp_mode_id = Some(mode.into());
+            persisted_queue_service(row)
+        };
+        let plugin = || SessionCaller::Plugin {
+            plugin_id: "cron".into(),
+        };
+        let msg = || SessionCaller::PluginMessage {
+            plugin_id: "cron".into(),
+        };
+
+        async fn check_direct(
+            service: Arc<SessionService>,
+            id: &str,
+            caller: &SessionCaller,
+            expect_ok: bool,
+            expect_set_mode: bool,
+        ) {
+            let cmds = service
+                .acp_supervisor
+                .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
+                .await;
+            let _live = save_agent_record(id, "claude", true);
+            let req = SendTurnRequest {
+                resume_reservation: None,
+                resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                text: "hello",
+                attachments: &[],
+                woke_idle_dormant: false,
+                prompt_ids: Vec::new(),
+                synthesized: false,
+                origin_session: None,
+                no_revive: false,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            };
+            let outcome = service.send_turn(caller, id, req).await;
+            if expect_ok {
+                outcome
+                    .map_err(|e| e.to_string())
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+                if expect_set_mode {
+                    assert!(cmds.lock().unwrap().contains(&"set_mode"), "{id}");
+                }
+            } else {
+                let err = outcome.expect_err(&format!("{id} must be refused"));
+                assert!(err.mode_refusal().is_some(), "{id}: {err}");
+                assert!(cmds.lock().unwrap().is_empty(), "{id}: {cmds:?}");
+            }
+            crate::process::worker_registry::delete(id).ok();
+        }
+
+        async fn check_queued(service: Arc<SessionService>, id: &str, expect_sent: bool) {
+            let cmds = service
+                .acp_supervisor
+                .test_insert_native_worker_cmd_recording(&service.instances.read().await[0])
+                .await;
+            let _live = save_agent_record(id, "claude", true);
+            service
+                .enqueue_prompt(
+                    id,
+                    format!("q-{id}"),
+                    "queued".into(),
+                    vec![],
+                    None,
+                    QueueSender {
+                        plugin: Some("cron".into()),
+                        ..QueueSender::default()
+                    },
+                )
+                .await
+                .unwrap();
+            service.drain_queued_prompts_once(id).await;
+            let events = service.acp_event_store.replay_from(id, 0).unwrap();
+            if expect_sent {
+                assert!(cmds.lock().unwrap().contains(&"set_mode"), "{id}");
+                assert!(
+                    events.iter().any(|s| matches!(
+                        s.event.as_ref(),
+                        crate::acp::Event::UserPromptSent { .. }
+                    )),
+                    "{id}: expected UserPromptSent"
+                );
+            } else {
+                assert!(
+                    events.iter().any(|s| matches!(
+                        s.event.as_ref(),
+                        crate::acp::Event::PromptRejected { reason, .. } if reason == MODE_NOT_APPLIED
+                    )),
+                    "{id}: expected PromptRejected(mode_not_applied)"
+                );
+                assert!(cmds.lock().unwrap().is_empty(), "{id}: {cmds:?}");
+            }
+            crate::process::worker_registry::delete(id).ok();
+        }
+
+        // 1. Without session.unattended: own session's unattended mode is refused (direct turn,
+        //    direct message, queued message), while attended mode, User turns, and messages into
+        //    a person's or another plugin's unattended session still succeed.
+        let _without_grant = crate::plugin::install_test_registry(vec![make_plugin(&[
+            "session.prompt",
+            "session.message",
+        ])]);
+        for (id, owner, caller, mode, ok, set_mode) in [
+            (
+                "own-turn-denied",
+                Some("cron"),
+                plugin(),
+                "acceptEdits",
+                false,
+                false,
+            ),
+            (
+                "own-msg-denied",
+                Some("cron"),
+                msg(),
+                "acceptEdits",
+                false,
+                false,
+            ),
+            (
+                "own-attended-ok",
+                Some("cron"),
+                plugin(),
+                "plan",
+                true,
+                true,
+            ),
+            (
+                "user-unattended-ok",
+                Some("cron"),
+                SessionCaller::User,
+                "acceptEdits",
+                true,
+                false,
+            ),
+            ("person-msg-ok", None, msg(), "acceptEdits", true, true),
+            (
+                "other-plugin-msg-ok",
+                Some("other"),
+                msg(),
+                "acceptEdits",
+                true,
+                true,
+            ),
+        ] {
+            check_direct(setup(id, owner, mode), id, &caller, ok, set_mode).await;
+        }
+        check_queued(
+            setup("own-queued-denied", Some("cron"), "acceptEdits"),
+            "own-queued-denied",
+            false,
+        )
+        .await;
+        check_queued(
+            setup("person-queued-ok", None, "acceptEdits"),
+            "person-queued-ok",
+            true,
+        )
+        .await;
+        drop(_without_grant);
+
+        // 2. With session.unattended currently held, direct and queued deliveries to own session succeed.
+        let _with_grant = crate::plugin::install_test_registry(vec![make_plugin(&[
+            "session.prompt",
+            "session.message",
+            "session.unattended",
+        ])]);
+        for (id, caller) in [("own-turn-granted", plugin()), ("own-msg-granted", msg())] {
+            check_direct(
+                setup(id, Some("cron"), "acceptEdits"),
+                id,
+                &caller,
+                true,
+                true,
+            )
+            .await;
+        }
+        check_queued(
+            setup("own-queued-granted", Some("cron"), "acceptEdits"),
+            "own-queued-granted",
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn an_expired_queue_attachment_rejects_only_its_prompt_and_drains_the_next() {
         let _home = crate::session::test_support::isolate_app_dir();
         let id = "expired-queue-attachment";
@@ -12477,6 +12697,22 @@ ready_markers = ["ask anything"]
     #[serial_test::serial]
     async fn a_mode_refused_queued_prompt_keeps_its_attachment() {
         let _home = crate::session::test_support::isolate_app_dir();
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 36\n\
+             capabilities = [\"session.unattended\"]\n",
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
         let id = "session-mode-refused-attachment";
         let mut row = structured_idle_row(id, "claude");
         row.created_by_plugin = Some("cron".into());

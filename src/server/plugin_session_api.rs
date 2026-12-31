@@ -986,8 +986,13 @@ async fn sessions_turn_send(
             // The kept turn revives the session after the login, so its cap reservation
             // stays: the resume's first status report clears it (`apply_status_intent`), as
             // do a user stop and a daemon restart (the mark is not persisted).
-            let kept =
-                keep_for_login(&deps.session_service, &req.session_id, &req.text, None).await;
+            let kept = keep_for_login(
+                &deps.session_service,
+                &req.session_id,
+                &req.text,
+                Some(&plugin_id),
+            )
+            .await;
             let queued_id = match kept {
                 Ok(queued_id) => queued_id,
                 // Nothing was kept, so there is no resume to hold the reservation for.
@@ -1005,8 +1010,13 @@ async fn sessions_turn_send(
             // stays. No hold is registered (a failing hook is not a login that arrives by
             // itself), so nothing would clear the cap reservation the revival attempt made:
             // clear it here.
-            let kept =
-                keep_for_login(&deps.session_service, &req.session_id, &req.text, None).await;
+            let kept = keep_for_login(
+                &deps.session_service,
+                &req.session_id,
+                &req.text,
+                Some(&plugin_id),
+            )
+            .await;
             if marked_pending {
                 clear_revival_pending(&deps.session_service, &req.session_id).await;
             }
@@ -3869,6 +3879,117 @@ exit 1
             .is_empty());
     }
 
+    /// A `sessions.turn.send` kept for a sandbox login keeps its plugin id so that, if
+    /// `session.unattended` is dropped before the login finishes, draining the queue refuses
+    /// the stored unattended mode instead of delivering it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_login_kept_turn_is_refused_when_unattended_grant_is_dropped() {
+        use crate::acp::state::Event;
+        let home = crate::session::test_support::isolate_app_dir();
+        let _auth = crate::session::test_support::unset_claude_auth_routes();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let make_plugin = |caps: &[&str]| {
+            let caps_toml: Vec<String> = caps.iter().map(|c| format!("\"{c}\"")).collect();
+            let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
+                "id = \"cron\"\nname = \"Cron\"\nversion = \"1.0.0\"\napi_version = 36\n\
+                 capabilities = [{}]\n",
+                caps_toml.join(", ")
+            ))
+            .unwrap();
+            crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }
+        };
+        let id = "sess-login-turn-revoked";
+        let mut row = Instance::new("login", "/tmp/aoe-login-turn-revoked");
+        row.id = id.to_string();
+        row.view = crate::session::View::Structured;
+        row.created_by_plugin = Some("cron".into());
+        row.acp_mode_id = Some("acceptEdits".into());
+        crate::server::test_support::select_retained_for_test(&mut row);
+        let shared = crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        let (deps, state, _dir) = test_deps_native(vec![row]).await;
+        let service = &deps.session_service;
+
+        // 1. Plugin holds session.unattended when the turn is kept for sandbox login.
+        let _with_grant = crate::plugin::install_test_registry(vec![make_plugin(&[
+            "session.prompt",
+            "session.unattended",
+        ])]);
+        let err = dispatch(
+            &deps,
+            &ctx_with(&["session.prompt", "session.unattended"]),
+            "sessions.turn.send",
+            &serde_json::json!({ "session_id": id, "text": "nightly run" }),
+        )
+        .await
+        .expect_err("the login is missing");
+        assert_eq!(kind(&err), "sandbox_login_required");
+        drop(_with_grant);
+
+        // 2. Grant is dropped, sandbox login finishes, and the worker comes up live.
+        let _without_grant =
+            crate::plugin::install_test_registry(vec![make_plugin(&["session.prompt"])]);
+        crate::session::test_support::write_fake_shared_credential(&shared);
+        service.sandbox_login.release(id);
+        let live_row = {
+            let mut instances = state.instances.write().await;
+            instances[0].status = crate::session::Status::Idle;
+            crate::server::test_support::seed_applied_acp_selection_for_test(&mut instances[0]);
+            instances[0].clone()
+        };
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        let _live = crate::acp::supervisor::test_support::save_agent_record(id, "claude", true);
+        let mut record = crate::process::worker_registry::load_strict(id)
+            .unwrap()
+            .unwrap();
+        record.control_protocol_version =
+            Some(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION);
+        record.runner_identity = crate::process::process_birth_identity(record.pid).unwrap();
+        crate::process::worker_registry::save(&record).unwrap();
+        let cmds = state
+            .acp_supervisor
+            .test_insert_native_worker_cmd_recording(&live_row)
+            .await;
+        state.acp_supervisor.test_publish_worker_attached(id);
+
+        // 3. Queue drain must refuse the kept turn instead of running unattended.
+        service.drain_queued_prompts_once(id).await;
+        let events = state.acp_event_store.replay_from(id, 0).unwrap();
+        let rejected = events.iter().any(|s| {
+            matches!(
+                s.event.as_ref(),
+                Event::PromptRejected { reason, .. } if reason == "mode_not_applied"
+            )
+        });
+        assert!(
+            rejected,
+            "kept turn must be rejected after session.unattended is dropped \
+             (sent={}, queued={}, cmds={:?})",
+            events
+                .iter()
+                .any(|s| matches!(s.event.as_ref(), Event::UserPromptSent { .. })),
+            service.queued_prompts_snapshot(id).await.len(),
+            *cmds.lock().unwrap(),
+        );
+        assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        assert!(
+            cmds.lock().unwrap().is_empty(),
+            "must not send prompt or set_mode: {cmds:?}"
+        );
+        crate::process::worker_registry::delete(id).ok();
+    }
+
     /// Fills `id`'s queue to the depth cap.
     async fn fill_queue(service: &Arc<SessionService>, id: &str) {
         for n in 0..crate::server::session_service::MAX_QUEUED_PROMPTS_PER_SESSION {
@@ -4018,7 +4139,7 @@ exit 1
             crate::session::test_support::failing_container_runtime(home.path());
         let cases = [
             ("sessions.message.send", "session.message", Some("cron")),
-            ("sessions.turn.send", "session.prompt", None),
+            ("sessions.turn.send", "session.prompt", Some("cron")),
         ];
         for (n, (method, capability, origin_plugin)) in cases.into_iter().enumerate() {
             let id = format!("sess-login-pending-{n}");
