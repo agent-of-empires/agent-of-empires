@@ -6,11 +6,11 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use fs2::FileExt;
 use regex::Regex;
-use tracing_subscriber::filter::EnvFilter;
+use tracing_subscriber::filter::{filter_fn, EnvFilter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::Registry;
+use tracing_subscriber::{Layer, Registry};
 
 use crate::session::config::{LoggingConfig, RotationKind};
 
@@ -495,7 +495,20 @@ impl std::error::Error for LogFilterError {}
 pub type TeeLayer = crate::acp::session_tee::SessionTeeLayer;
 
 pub fn init_subscriber(target: SubscriberTarget, filter: String) -> InitResult {
-    init_subscriber_with_options(target, filter, false, None, true)
+    init_subscriber_with_options(target, filter, false, None, true, false)
+}
+
+/// Where every start logs the same debug lines. One-shot commands leave them out,
+/// or they would bury the rest of the shared `debug.log`.
+const START_TARGETS: &[&str] = &["migrations.version", "session.config", "update.cache"];
+
+pub fn log_started() {
+    tracing::info!(
+        target: "log.runtime",
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "aoe started"
+    );
 }
 
 /// Default Full output without the span chain prefix. The enclosing
@@ -564,6 +577,7 @@ pub fn init_subscriber_with_options(
     show_spans: bool,
     session_tee: Option<TeeLayer>,
     start_marker: bool,
+    hide_start_lines: bool,
 ) -> InitResult {
     let parsed = match EnvFilter::builder().with_regex(false).parse(&filter) {
         Ok(f) => f,
@@ -575,6 +589,11 @@ pub fn init_subscriber_with_options(
         }
     };
     let (reload_layer, handle) = reload::Layer::new(parsed);
+    let reload_layer = reload_layer.and_then(filter_fn(move |event| {
+        !hide_start_lines
+            || *event.level() <= tracing::Level::INFO
+            || !START_TARGETS.contains(&event.target())
+    }));
     let sink = match &target {
         SubscriberTarget::File(path, _) => ActiveSink::File(path.clone()),
         SubscriberTarget::Stdout => ActiveSink::Stdout,
@@ -647,12 +666,6 @@ pub fn init_subscriber_with_options(
                 inner: handle,
                 current: Mutex::new(filter),
             });
-            tracing::info!(
-                target: "log.runtime",
-                version = env!("CARGO_PKG_VERSION"),
-                pid = std::process::id(),
-                "aoe started"
-            );
             InitResult {
                 controller: Some(controller),
                 warning: None,

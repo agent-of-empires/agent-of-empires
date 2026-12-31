@@ -161,6 +161,10 @@ async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource
         ProcessContext::OneShotCli
     };
 
+    // `__acp-runner` lives as long as its session.
+    let is_one_shot =
+        ctx == ProcessContext::OneShotCli && !matches!(cli.command, Some(Commands::AcpRunner(_)));
+
     // `should_init` also decides which config warnings stay on stderr (see `run`).
     let should_init = matches!(
         ctx,
@@ -211,7 +215,11 @@ async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource
                     log_cfg.show_spans,
                     session_tee,
                     ctx != ProcessContext::OneShotCli,
+                    is_one_shot && env_filter.is_none(),
                 );
+                if res.controller.is_some() && !is_one_shot {
+                    logging::log_started();
+                }
                 if let Some(w) = resolution.warning {
                     tracing::warn!(target: "log.runtime", "{}", w);
                 }
