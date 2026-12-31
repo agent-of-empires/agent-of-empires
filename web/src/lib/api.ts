@@ -776,8 +776,7 @@ async function treeWrite(
   init: RequestInit,
 ): Promise<{ ok: boolean; error?: string; unanswered?: boolean }> {
   try {
-    // Tree changes run one at a time, so one left unanswered must not hold back the rest.
-    const response = await send(url, { ...init, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) });
+    const response = await send(url, init);
     const error = stringField(response.payload, "message");
     return { ok: response.ok, error, unanswered: !error && response.status >= 500 };
   } catch {

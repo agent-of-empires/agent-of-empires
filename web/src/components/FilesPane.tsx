@@ -26,6 +26,7 @@ import {
 } from "../lib/fileEditGuard";
 import { isImeComposing } from "../lib/ime";
 import { toastBus } from "../lib/toastBus";
+import { oneAtATime } from "../lib/treeChanges";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
 import { useFilesIndex } from "./acp/useFilesIndex";
 import { Chevron } from "./diff/DiffFileRows";
@@ -76,16 +77,6 @@ const MAX_MATCHES = 500;
 const filterBySession = new Map<string, string>();
 /** The mounted panes' project index reloads per session: a move or delete can land after its pane remounted. */
 const indexReloads = new Map<string, Set<() => void>>();
-/** Per session, the last tree change: each runs from its request to its last callback before the next is sent, so
- * App follows the open file in the Daemon's order. */
-const treeChanges = new Map<string, Promise<unknown>>();
-function oneAtATime<T>(sessionId: string, change: () => Promise<T>): Promise<T> {
-  const run = (treeChanges.get(sessionId) ?? Promise.resolve()).then(change);
-  const settled = run.catch(() => {});
-  treeChanges.set(sessionId, settled);
-  void settled.then(() => treeChanges.get(sessionId) === settled && treeChanges.delete(sessionId));
-  return run;
-}
 
 /**
  * Whether `path`'s row may still appear: a folder on its way down is open and loading, or, while filtering, the
