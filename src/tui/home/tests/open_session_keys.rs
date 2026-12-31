@@ -287,14 +287,24 @@ fn a_whitespace_only_enter_freezes_no_segment() {
     );
 }
 
-/// A paste captured for another structured session gets its own entry, so the earlier
-/// target's unsent draft survives and neither session's draft leaks into the other.
+/// With no TUI structured view to deliver a per-Session draft, `m` on a
+/// Structured row keeps the buffered paste in the home buffer instead of
+/// moving it into a draft that nothing can drain.
 #[test]
 #[serial]
 fn send_message_keeps_buffered_paste_per_session() {
     let (mut env, id_a) = structured_session_env();
     env.view.pending_paste = Some("session a draft".to_string());
     env.view.handle_key(key(KeyCode::Char('m')), None);
+    assert_eq!(
+        env.view.pending_paste.as_deref(),
+        Some("session a draft"),
+        "the buffered paste stays in the home buffer"
+    );
+    assert!(
+        env.view.pending_paste_for_structured_view.is_empty(),
+        "no per-Session draft is created for {id_a}"
+    );
     let other = add_session(&mut env.view, "acp-two");
     env.view.mutate_instance(&other, |inst| {
         inst.runtime = crate::session::View::Structured;
@@ -305,19 +315,12 @@ fn send_message_keeps_buffered_paste_per_session() {
     env.view.select_session_by_id(&other);
     env.view.handle_key(key(KeyCode::Char('m')), None);
     assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&other)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("session b draft".to_string()),
-        "the new target owns its own draft"
+        env.view.pending_paste.as_deref(),
+        Some("session b draft"),
+        "the new target's paste stays in the home buffer"
     );
-    assert_eq!(
-        env.view
-            .pending_paste_for_structured_view
-            .get(&id_a)
-            .map(crate::tui::home::PendingStructuredInput::text),
-        Some("session a draft".to_string()),
-        "the previous target's unsent draft must survive the switch"
+    assert!(
+        env.view.pending_paste_for_structured_view.is_empty(),
+        "no per-Session draft is created for {other}"
     );
 }
