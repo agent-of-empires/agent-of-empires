@@ -11063,7 +11063,7 @@ async fn list_sessions_projects_the_latest_tool_activity() {
     use crate::acp::state::{Event, ToolCall};
 
     let mut inst = Instance::new("activity", "/tmp/activity");
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     let id = inst.id.clone();
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
     let started = Event::ToolCallStarted {

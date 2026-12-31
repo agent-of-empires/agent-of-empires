@@ -452,7 +452,7 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
         const response = await restarted;
         expect(response.status(), await response.text()).toBe(200);
         await expect.poll(() => agentPrompts(serve)).toEqual(["start", "after the reset"]);
-      } else if (fault === "conflicting" && stillBlocked.headers.get("content-type")?.includes("application/json")) {
+      } else if (stillBlocked.headers.get("content-type")?.includes("application/json")) {
         // The restarted Daemon checks retained runner authority before durable conversation selection.
         expect(await stillBlocked.json()).toEqual({
           error: "acp_connection_unavailable",

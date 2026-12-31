@@ -425,13 +425,30 @@ impl EventStore {
              WHERE session_id = ?1 AND discriminant = 'ToolCallStarted'
              ORDER BY seq DESC LIMIT 1"
         ));
-        let updated = one(&format!(
-            "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
-             FROM {table}
-             WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
-               AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
-             ORDER BY seq DESC LIMIT 1"
-        ));
+        // An update can only win if it follows the latest start.
+        let after = started.as_ref().map_or(0, |(seq, _)| *seq as i64);
+        let updated = conn
+            .query_row(
+                &format!(
+                    "SELECT seq, json_extract(event_json, '$.ToolCallUpdated.title')
+                     FROM {table}
+                     WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
+                       AND seq > ?2
+                       AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
+                     ORDER BY seq DESC LIMIT 1"
+                ),
+                params![session_id, after],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|(seq, title)| title.map(|title| (seq, title)));
         let (_, title) = match (started, updated) {
             (Some(started), Some(updated)) if updated.0 > started.0 => updated,
             (Some(started), _) => started,
