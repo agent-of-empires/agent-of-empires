@@ -529,6 +529,9 @@ pub struct TerminalHandoffIntent {
     pub unborn_fence: Option<TerminalHandoffUnbornFence>,
     pub terminal: Option<ConversationState>,
     pub outcome: TerminalHandoffOutcome,
+    /// Explicit Fresh abandoned a failed resume target without authorizing native deletion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_native_history: bool,
     pub launch_required: bool,
     pub launch_started: bool,
     pub launch: Option<TerminalHandoffLaunch>,

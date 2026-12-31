@@ -1444,6 +1444,18 @@ fn check_continuing_handoff(
     }
 }
 
+/// The failed target can be the Structured worker's conversation or an earlier Terminal one.
+fn has_failed_terminal_target(row: &Instance) -> bool {
+    row.resume_probe_failed_sid
+        .as_deref()
+        .is_some_and(|failed| {
+            row.acp_session_id.as_deref() == Some(failed)
+                || row
+                    .conversation_target()
+                    .is_some_and(|(target, _, _)| target == failed)
+        })
+}
+
 fn reserve_handoff_in(
     native: NativeHandoffStore,
     expected: &Instance,
@@ -1591,6 +1603,8 @@ fn reserve_handoff_in(
             unborn_fence,
             terminal,
             outcome,
+            preserve_native_history: recorded == Some(TerminalConversation::Fresh)
+                && has_failed_terminal_target(row),
             launch_required,
             launch_started: false,
             selector_ended: false,
@@ -2407,20 +2421,21 @@ fn drive_terminal_handoff(
                     }
                     intent.ensure_retirement_target(&id, &mut target)?;
                     let deadline = std::time::Duration::from_secs(5);
-                    // A continuing worker may hold the conversation's id, so only a fresh one deletes it.
-                    match handoff_outcome(intent.outcome) {
-                        TerminalConversation::Continue => {
-                            state
-                                .acp_supervisor
-                                .shutdown_captured_and_wait(&id, &target, deadline)
-                                .await?
-                        }
-                        TerminalConversation::Fresh => {
-                            state
-                                .acp_supervisor
-                                .shutdown_captured_and_delete_and_wait(&id, &target, deadline)
-                                .await?
-                        }
+                    // Continue and failed-resume recovery both retain native history. Check
+                    // the row too, for pending handoffs written before the intent recorded this.
+                    if handoff_outcome(intent.outcome) == TerminalConversation::Fresh
+                        && !intent.preserve_native_history
+                        && !has_failed_terminal_target(&row)
+                    {
+                        state
+                            .acp_supervisor
+                            .shutdown_captured_and_delete_and_wait(&id, &target, deadline)
+                            .await?;
+                    } else {
+                        state
+                            .acp_supervisor
+                            .shutdown_captured_and_wait(&id, &target, deadline)
+                            .await?;
                     }
                     let completed = intent.completed_runner(&id, &target)?;
                     if intent.unborn_fence.is_some() && target.lease.is_none() {
@@ -7631,11 +7646,13 @@ mod tests {
     #[cfg(unix)]
     const EARLIER_SID: &str = "11111111-2222-4333-8444-555555555555";
 
-    /// Switches a row whose captured worker was seeded from its earlier conversation, as enable
-    /// seeds it, and returns whether the adapter was sent `session/delete`, plus the stored row.
+    /// Switches a worker seeded from the earlier Terminal conversation. Returns whether the
+    /// adapter got `session/delete` and the stored row.
     #[cfg(unix)]
     async fn switch_with_a_captured_earlier_worker(
         body: &'static [u8],
+        failed_kept_target: bool,
+        recover_persisted: bool,
     ) -> anyhow::Result<(bool, Instance)> {
         use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
         use crate::acp::supervisor::test_support::{recording_gated_launcher, Gate};
@@ -7666,11 +7683,20 @@ mod tests {
         let control = Arc::new(FakeProcessControl::default());
         control.immortal(pid);
         let project = tempfile::tempdir()?;
-        let mut row =
-            structured_claude_row("earlier captured", project.path().to_str().unwrap(), None);
+        let mut row = structured_claude_row(
+            "earlier captured",
+            project.path().to_str().unwrap(),
+            failed_kept_target.then_some(EARLIER_SID),
+        );
         crate::session::seed_claude_transcript(&mut row, EARLIER_SID);
-        row.resume_intent = crate::session::ResumeIntent::Use(EARLIER_SID.into());
-        row.resume_binding = row.agent_session_binding.clone();
+        if failed_kept_target {
+            row.agent_session_binding.as_mut().unwrap().provenance =
+                ConversationProvenance::Observed;
+            row.resume_probe_failed_sid = Some(EARLIER_SID.into());
+        } else {
+            row.resume_intent = ResumeIntent::Use(EARLIER_SID.into());
+            row.resume_binding = row.agent_session_binding.clone();
+        }
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
             crate::tmux::Session::generate_name(&row.id, &row.title),
         );
@@ -7683,16 +7709,67 @@ mod tests {
         let record = crate::process::worker_registry::load_strict(&row.id)?.unwrap();
         assert_eq!(record.stored_acp_session_id.as_deref(), Some(EARLIER_SID));
 
-        let disabling = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            axum::body::Bytes::from_static(body),
-        );
+        if failed_kept_target {
+            let refusal = acp_disable(
+                State(state.clone()),
+                Path(row.id.clone()),
+                axum::body::Bytes::from_static(br#"{"conversation":"continue"}"#),
+            )
+            .await
+            .into_response();
+            assert_eq!(refusal.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                refusal.headers()[crate::daemon::MANAGED_RESUME_CAUSE_HEADER],
+                "previous_probe_failed"
+            );
+            assert!(!state.acp_supervisor.test_cancel_requested(&lease));
+        }
+
+        if recover_persisted {
+            let (native, expected) = load_handoff_row(&state, "default", &row.id).await?;
+            let driver =
+                Arc::new(crate::session::try_acquire_terminal_handoff_driver(&row.id)?.unwrap());
+            let capture = capture_handoff_reservation(&state, &native, &expected).await?;
+            let floor = state.acp_event_store.highest_seq(&row.id)?;
+            drop(
+                tokio::task::spawn_blocking(move || {
+                    reserve_handoff_in(
+                        native,
+                        &expected,
+                        HandoffContext::Discard,
+                        Some(TerminalConversation::Fresh),
+                        floor,
+                        capture,
+                        driver,
+                    )
+                })
+                .await??,
+            );
+            let (_, pending) = load_handoff_row(&state, "default", &row.id).await?;
+            assert!(pending.terminal_handoff.unwrap().preserve_native_history);
+        }
+
+        let disabling = async {
+            if recover_persisted {
+                recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
+                None
+            } else {
+                Some(
+                    acp_disable(
+                        State(state.clone()),
+                        Path(row.id.clone()),
+                        axum::body::Bytes::from_static(body),
+                    )
+                    .await
+                    .into_response(),
+                )
+            }
+        };
         tokio::pin!(disabling);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::select! {
-                    response = &mut disabling => panic!("disable answered before retirement: {}", response.into_response().status()),
+                    response = &mut disabling => panic!("handoff ended before retirement: {:?}", response.map(|r| r.status())),
                     _ = tokio::task::yield_now() => {
                         if state.acp_supervisor.test_cancel_requested(&lease) { break; }
                     }
@@ -7704,8 +7781,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 response = &mut disabling => panic!(
-                    "disable answered before physical retirement: {}",
-                    response.into_response().status(),
+                    "handoff ended before physical retirement: {:?}",
+                    response.map(|r| r.status()),
                 ),
                 _ = control.terminated() => {}
             }
@@ -7714,11 +7791,10 @@ mod tests {
         child.start_kill()?;
         child.wait().await?;
         control.exit(pid);
-        let response = tokio::time::timeout(Duration::from_secs(10), disabling)
-            .await?
-            .into_response();
-        let (status, json) = response_json(response).await?;
-        assert_eq!(status, StatusCode::OK, "{json}");
+        if let Some(response) = tokio::time::timeout(Duration::from_secs(10), disabling).await? {
+            let (status, json) = response_json(response).await?;
+            assert_eq!(status, StatusCode::OK, "{json}");
+        }
         let _ = spawner.await?;
         tokio::time::timeout(Duration::from_secs(10), state.runtime.work.drain()).await?;
         let stored = crate::session::Storage::open_unwatched("default")?
@@ -7740,7 +7816,8 @@ mod tests {
             (br#"{"conversation":"fresh"}"#, true, false),
         ] {
             let name = String::from_utf8_lossy(body);
-            let (deleted, stored) = switch_with_a_captured_earlier_worker(body).await?;
+            let (deleted, stored) =
+                switch_with_a_captured_earlier_worker(body, false, false).await?;
             assert_eq!(deleted, deletes, "{name}");
             assert_eq!(stored.runtime, View::Terminal, "{name}");
             assert_eq!(
@@ -7749,6 +7826,27 @@ mod tests {
                 "{name}: {:?}",
                 stored.agent_session_id
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn fresh_after_failed_kept_terminal_target_preserves_native_history() -> anyhow::Result<()>
+    {
+        for recover_persisted in [false, true] {
+            let (deleted, stored) = switch_with_a_captured_earlier_worker(
+                br#"{"conversation":"fresh"}"#,
+                true,
+                recover_persisted,
+            )
+            .await?;
+            assert!(!deleted, "Fresh must not delete the failed native target");
+            assert_eq!(stored.runtime, View::Terminal);
+            assert!(stored.terminal_handoff.is_none());
+            assert!(stored.lifecycle_reservation.is_none());
+            assert_ne!(stored.agent_session_id.as_deref(), Some(EARLIER_SID));
         }
         Ok(())
     }
