@@ -296,12 +296,11 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
         let override_ = args.cmd_override.as_deref().unwrap_or("");
         let worker_only = override_.trim().is_empty()
             && config.session.launch_command_for(tool).trim().is_empty();
-        let structured = config.acp.structured_view.is_offered()
+        // Only a worker-only tool needs the shortcut: a terminal fallback has no program to type into.
+        let structured = worker_only
+            && config.acp.structured_view.is_offered()
             && crate::session::builder::structured::tool_acp_capable(tool, config)
-            && (worker_only
-                || config
-                    .acp
-                    .starts_structured_for(tool, crate::session::config::AutoView::Terminal));
+            && crate::acp::agent_policy::AgentPolicy::load().allows(tool);
         if structured {
             return true;
         }

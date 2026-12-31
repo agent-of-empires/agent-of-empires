@@ -170,7 +170,10 @@ describe("acp.structured_view_agents", () => {
   it("opens a worker-only Agent structured until a command override", () => {
     const listed = [{ name: "worker", kind: "custom", installed: true, worker_only: true } as AgentInfo];
     const state = run(
-      makeState({ tool: "worker", profileStructuredDefault: false, structuredViewOffered: true }, "p"),
+      makeState(
+        { tool: "worker", profileStructuredDefault: false, structuredViewOffered: true, useStructuredView: false },
+        "p",
+      ),
       { type: "SET_AGENTS", agents: listed, agentsFor: "p", agentsProject: "" },
     );
     expect(state.data.useStructuredView).toBe(true);

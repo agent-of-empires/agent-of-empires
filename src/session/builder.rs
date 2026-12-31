@@ -108,6 +108,8 @@ pub struct InstanceParams {
     pub worktree_path_id: Option<String>,
     /// Id to give the new instance instead of a fresh one.
     pub session_id: Option<String>,
+    /// The runtime the create asked for. A blank launch command is allowed only for Structured.
+    pub view: crate::session::View,
 }
 
 /// Result of building an instance, tracking what was created for cleanup purposes.
@@ -1133,7 +1135,8 @@ pub fn plan_instance(
     );
     if instance.command.trim().is_empty()
         && crate::agents::get_agent(&params.tool).is_none()
-        && !structured::tool_acp_capable(&params.tool, &config)
+        && (params.view != crate::session::View::Structured
+            || !structured::tool_acp_capable(&params.tool, &config))
     {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
@@ -2577,6 +2580,7 @@ mod tests {
             tie_workdir_to_name: false,
             worktree_path_id: None,
             session_id: None,
+            view: crate::session::View::Terminal,
         }
     }
 
@@ -2938,6 +2942,7 @@ mod tests {
             tie_workdir_to_name: false,
             worktree_path_id: None,
             session_id: None,
+            view: crate::session::View::Terminal,
         };
         let inst = build_instance(params, &[], &[], "default")
             .unwrap()
@@ -3021,6 +3026,7 @@ mod tests {
             tie_workdir_to_name: false,
             worktree_path_id: None,
             session_id: None,
+            view: crate::session::View::Terminal,
         };
         let inst = build_instance(params, &[], &[], "default")
             .unwrap()

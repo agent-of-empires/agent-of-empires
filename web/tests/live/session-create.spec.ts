@@ -1,11 +1,11 @@
 // Creating sessions against a real server: Yolo mode and scratch sessions, plus content search.
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Locator, Page } from "@playwright/test";
 import { test, expect, type ServeHandle } from "../helpers/liveTest";
-import { listSessions, resolveAoeBinary, waitForSessions } from "../helpers/aoeServe";
+import { appDirFor, listSessions, resolveAoeBinary, waitForSessions } from "../helpers/aoeServe";
 import { postPrompt, startAcpSession, waitForReplayContains, waitForStructuredView } from "../helpers/acp";
 import { showMoreOptions } from "../helpers/wizard";
 
@@ -24,9 +24,20 @@ async function pickScratch(wizard: Locator) {
   await wizard.getByRole("button", { name: "Scratch", exact: true }).click();
 }
 
+function structuredViewConfig() {
+  return ({ home, xdg }: { home: string; xdg: string }) => {
+    const config = join(appDirFor(home, xdg, resolveAoeBinary()), "config.toml");
+    writeFileSync(config, `${readFileSync(config, "utf8")}\n[acp]\nstructured_view = "structured"\n`);
+  };
+}
+
 test.describe("wizard", () => {
   test("wizard Yolo mode starts Codex in full-access mode", async ({ page, spawnServe }) => {
-    const serve = await spawnServe({ acp: true, extraEnv: { FAKE_ACP_MODE_VIA_CONFIG_OPTION: "codex" } });
+    const serve = await spawnServe({
+      acp: true,
+      extraEnv: { FAKE_ACP_MODE_VIA_CONFIG_OPTION: "codex" },
+      seedFn: structuredViewConfig(),
+    });
     const wizard = await openWizard(page, serve);
     await pickScratch(wizard);
     await wizard.getByTestId("wizard-agent-row").click();
@@ -54,7 +65,7 @@ test.describe("scratch sessions", () => {
     const serve = await spawnServe({
       acp: true,
       extraEnv: (home) => ({ FAKE_ACP_STALL_NEW: (stallMarker = join(home, "stall-new")) }),
-      seedFn: ({ env }) => {
+      seedFn: ({ home, xdg, env }) => {
         for (const args of [
           ["profile", "create", profile],
           ["profile", "default", profile],
@@ -62,6 +73,7 @@ test.describe("scratch sessions", () => {
           const result = spawnSync(resolveAoeBinary(), args, { env, encoding: "utf8" });
           expect(result.status, result.stderr).toBe(0);
         }
+        structuredViewConfig()({ home, xdg });
       },
     });
     const wizard = await openWizard(page, serve);

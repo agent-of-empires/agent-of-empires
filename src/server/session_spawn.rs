@@ -392,6 +392,7 @@ pub(crate) async fn spawn_structured_session(
             tie_workdir_to_name: cli.is_some(),
             worktree_path_id: cli.as_ref().and_then(|options| options.worktree_path_id.clone()),
             session_id,
+            view,
         };
 
         let namespace = runtime.block_on(worker_state.profile_namespace.read());
@@ -664,6 +665,17 @@ pub(crate) async fn spawn_structured_session(
             } else {
                 instance.runtime = crate::session::View::Terminal;
                 }
+            }
+
+            if !instance.is_structured()
+                && instance.command.trim().is_empty()
+                && crate::agents::get_agent(&instance.tool).is_none()
+                && validation_error.is_none()
+            {
+                validation_error = Some(anyhow::anyhow!(
+                    "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
+                    instance.tool
+                ));
             }
 
             // An always-Yolo agent skips permission prompts whatever the client asked, so record

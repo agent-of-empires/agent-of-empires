@@ -1562,6 +1562,7 @@ export function SessionWizard({
         if (
           state.data.useStructuredView &&
           state.data.initialPrompt.trim() !== "" &&
+          (!showPrompt || agent?.kind === "custom") &&
           structuredAvailable(agent, state.data) &&
           !structuredAvailable(agent, withoutSandbox)
         ) {

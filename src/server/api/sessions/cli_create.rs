@@ -804,6 +804,7 @@ fn resolve_host_creation(
             !super::names_a_fork_source(&body)
                 && config.acp.structured_view.is_offered()
                 && crate::session::builder::structured::tool_acp_capable(agent, &config)
+                && crate::acp::agent_policy::AgentPolicy::load().allows(agent)
                 && (body.command_override.trim().is_empty()
                     && config
                         .session

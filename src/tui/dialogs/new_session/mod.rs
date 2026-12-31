@@ -209,6 +209,11 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
             tie_workdir_to_name: false,
             worktree_path_id: None,
             session_id: None,
+            view: if data.structured {
+                crate::session::View::Structured
+            } else {
+                crate::session::View::Terminal
+            },
         }
     }
 }
