@@ -514,49 +514,42 @@ fn stop_configured_container(session_id: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Stop, but retain, the container this row pinned, and one under the session's name that the
-/// row does not name or that an unsaved agent or provider switch created. A recorded
-/// container without a pin is left running rather than guessed from the current runtime
-/// configuration.
+/// Stop, but retain, the container this row pinned. Never guess a recorded target from
+/// configuration. An independently identified unsaved container may also be stopped.
 pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
     }
+    let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
     let recorded = row
         .sandbox_info
         .as_ref()
         .and_then(|s| s.container_id.as_deref());
-    let unsaved = crate::containers::DockerContainer::from_session_id(&row.id);
-    let left = unsaved.is_unrecorded(recorded).and_then(|unrecorded| {
-        Ok(unrecorded || unsaved.is_unsaved(row.unsaved_container.as_deref())?)
-    });
-    match left {
-        Ok(true) => {
-            // Logs its own failure. The next start removes it.
-            let _ = unsaved.stop();
-        }
-        Ok(false) => {}
-        Err(error) => tracing::warn!(target: "containers.runtime", session = %row.id, %error,
-            "could not check for the sandbox container of an unsaved switch"),
-    }
-    match &row.sandbox_pin {
-        Some(pin) if recorded == Some(pin.container_id.as_str()) => {
-            let deadline = std::time::Instant::now() + RECORDED_STOP_BUDGET;
-            let (elsewhere, runtime) = pin.resolve();
-            if elsewhere {
-                runtime
-                    .stop_container_elsewhere(&pin.container_id, deadline)
-                    .map(drop)
-            } else {
-                runtime.stop_container(&pin.container_id)
-            }
-        }
-        _ => {
-            tracing::warn!(target: "containers.runtime", session = %row.id,
-                "sandbox container target is not pinned; leaving it running");
-            Ok(())
+    let pin = row
+        .sandbox_pin
+        .as_ref()
+        .filter(|pin| recorded == Some(pin.container_id.as_str()));
+    let stopped = if let Some(pin) = pin {
+        pin.stop_recorded(deadline)
+    } else {
+        tracing::warn!(target: "containers.runtime", session = %row.id,
+            "recorded sandbox container target is not pinned; leaving it running");
+        Ok(())
+    };
+    let switch = row.unsaved_container.as_deref();
+    if (pin.is_none() || switch.is_some()) && std::time::Instant::now() < deadline {
+        // Without a verified pin, keep the legacy unrecorded-slot cleanup. With a verified
+        // pin, a different ID on the configured engine proves nothing about an unsaved switch.
+        let runtime = crate::containers::get_container_runtime();
+        let name = DockerContainer::generate_name(&row.id);
+        if let Err(error) = runtime.stop_configured_slot(&name, deadline, |id, label| {
+            (pin.is_none() && recorded != Some(id)) || switch.is_some_and(|s| label == Some(s))
+        }) {
+            tracing::warn!(target: "containers.runtime", session = %row.id, %error,
+                "could not stop the unrecorded sandbox container");
         }
     }
+    stopped
 }
 
 /// Inputs for an in-place worktree workdir edit.
@@ -1195,8 +1188,134 @@ mod tests {
         }
     }
 
+    fn pinned_stop_row(sandboxed: bool, recorded: Option<&str>) -> crate::session::Instance {
+        let mut row = crate::session::Instance::new("pinned stop", "/tmp/p");
+        row.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: sandboxed,
+            container_id: recorded.map(Into::into),
+            image: "img".into(),
+            container_name: "aoe-pinned".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        row
+    }
+
+    #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
+    fn structured_stop_reaches_pinned_docker_without_preparing_slow_configured_podman() {
+        use crate::session::test_support::{
+            fake_sandbox_pin, isolate_app_dir, path_prepended, write_script,
+        };
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman;
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let podman_calls = root.path().join("podman-calls");
+        write_script(
+            &root.path().join("podman"),
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\nexec /bin/sleep 2",
+                podman_calls.display()
+            ),
+        );
+        let _path = path_prepended(root.path());
+        let (pin, docker_calls) = fake_sandbox_pin(root.path(), "recorded-id", 0, "");
+        let mut row = pinned_stop_row(true, Some("recorded-id"));
+        row.sandbox_pin = Some(pin);
+
+        stop_pinned_sandbox_container(&row).unwrap();
+        let docker_calls = std::fs::read_to_string(docker_calls).unwrap();
+        assert_eq!(docker_calls.lines().last(), Some("stop -t 5 recorded-id"));
+        assert!(
+            !podman_calls.exists(),
+            "configured Podman must not be probed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn structured_stop_only_cleans_up_a_labelled_unsaved_switch_after_the_pin() {
+        use crate::session::test_support::{
+            fake_sandbox_pin, isolate_app_dir, path_prepended, write_script,
+        };
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Podman;
+        })
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (pin, docker_calls) = fake_sandbox_pin(root.path(), "recorded-id", 0, "");
+        let podman_calls = root.path().join("podman-calls");
+        write_script(
+            &root.path().join("podman"),
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  'container inspect '*com.agent-of-empires.switch*)
+    grep -qx 'stop -t 5 recorded-id' '{}' || exit 1
+    printf '%s\n' 'switch-container-id|"actual-switch"';;
+  inspect\ *|stop\ *) ;;
+  *) exit 1;;
+esac"#,
+                podman_calls.display(),
+                docker_calls.display(),
+            ),
+        );
+        let _path = path_prepended(root.path());
+        let mut row = pinned_stop_row(true, Some("recorded-id"));
+        row.sandbox_pin = Some(pin);
+
+        row.unsaved_container = Some("stale-switch".into());
+        stop_pinned_sandbox_container(&row).unwrap();
+        let log = std::fs::read_to_string(&podman_calls).unwrap();
+        assert!(!log.lines().any(|line| line.starts_with("stop ")), "{log}");
+        std::fs::remove_file(&podman_calls).unwrap();
+        std::fs::remove_file(&docker_calls).unwrap();
+
+        row.unsaved_container = Some("actual-switch".into());
+        stop_pinned_sandbox_container(&row).unwrap();
+        let log = std::fs::read_to_string(&podman_calls).unwrap();
+        assert_eq!(log.lines().last(), Some("stop -t 5 switch-container-id"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
     fn pinned_stop_targets_only_the_recorded_container() {
+        use crate::session::test_support::{isolate_app_dir, path_prepended, write_script};
+
+        let _app = isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let configured = tempfile::tempdir().unwrap();
+        let configured_calls = configured.path().join("configured-calls");
+        write_script(
+            &configured.path().join("docker"),
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  'container inspect '*) printf '%s\n' 'configured-id|null';;
+  inspect\ *|stop\ *) ;;
+  *) exit 1;;
+esac"#,
+                configured_calls.display()
+            ),
+        );
+        let _path = path_prepended(configured.path());
         // (sandboxed, pin id, recorded id, runtime exit, runtime stderr, expect call, expect ok)
         let cases = [
             (true, Some("c1"), Some("c1"), 0, "", true, true),
@@ -1218,11 +1337,13 @@ mod tests {
                 true,
                 false,
             ),
-            (true, None, Some("c1"), 0, "", false, true),
+            (true, None, Some("configured-id"), 0, "", false, true),
+            (true, None, None, 0, "", false, true),
             (true, Some("c1"), Some("c2"), 0, "", false, true),
             (false, Some("c1"), Some("c1"), 0, "", false, true),
         ];
         for (sandboxed, pinned, recorded, code, stderr, called, ok) in cases {
+            let _ = std::fs::remove_file(&configured_calls);
             let dir = tempfile::tempdir().unwrap();
             let (pin, calls) = crate::session::test_support::fake_sandbox_pin(
                 dir.path(),
@@ -1230,20 +1351,7 @@ mod tests {
                 code,
                 stderr,
             );
-            let mut row = crate::session::Instance::new("pinned stop", "/tmp/p");
-            row.sandbox_info = Some(crate::session::SandboxInfo {
-                provider: None,
-                enabled: sandboxed,
-                container_id: recorded.map(Into::into),
-                image: "img".into(),
-                container_name: "aoe-pinned".into(),
-                extra_env: None,
-                custom_instruction: None,
-                before_start_env: Vec::new(),
-                before_start_hook_env: Vec::new(),
-                container_workdir: None,
-                workspace_root_identity: None,
-            });
+            let mut row = pinned_stop_row(sandboxed, recorded);
             row.sandbox_pin = pinned.map(|_| pin);
             let result = stop_pinned_sandbox_container(&row);
             let label = format!("{sandboxed} {pinned:?} {recorded:?} {code} {stderr}");
@@ -1257,6 +1365,12 @@ mod tests {
                     ""
                 },
                 "{label}"
+            );
+            let configured_log = std::fs::read_to_string(&configured_calls).unwrap_or_default();
+            assert_eq!(
+                configured_log.lines().last() == Some("stop -t 5 configured-id"),
+                sandboxed && !called && recorded != Some("configured-id"),
+                "{label}: {configured_log}"
             );
         }
     }

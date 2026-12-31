@@ -344,8 +344,7 @@ impl RecoveredWorktree {
 #[error("Cannot verify the original sandbox runtime. Start the session on its original runtime to refresh the binding, then stop it before renaming")]
 struct RecoveredSandboxUnverified;
 
-const SANDBOX_REMOVED_NOTICE: &str =
-    " The session's sandbox container had already been removed; the next start creates a new one.";
+const SANDBOX_REMOVED_NOTICE: &str = " The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container.";
 
 fn release_recovered_sandbox(row: &Instance, release: bool, remove: bool) -> anyhow::Result<bool> {
     use crate::containers::{error::DockerError, DockerContainer};
@@ -1424,6 +1423,23 @@ fn session_edit_error(
             RenameRefusal::ContainerLeaveRequired(_) => ApiErrorCode::ContainerLeaveRequired,
             RenameRefusal::Tied => ApiErrorCode::WorktreeTied,
         };
+        // A refused edit may still have removed the container on the first endpoint.
+        // Do not send an endpoint diagnostic along with that public notice.
+        if sandbox_notice.is_some() {
+            let reason = match refusal {
+                RenameRefusal::ContainerRemovalRequired(_) => {
+                    "The sandbox container that still holds the worktree must be removed before its folder can move. Removal deletes files written outside the mounted folders."
+                }
+                RenameRefusal::ContainerLeaveRequired(_) => {
+                    "The runtime with the remaining sandbox container did not answer. Its files outside mounted folders stay in that container, and its processes may still change the checkout."
+                }
+                RenameRefusal::SandboxUnreachable(_) => {
+                    "AoE could not reach the runtime with the remaining sandbox container."
+                }
+                _ => return api_error_with_code_header(code, describe(&refusal.to_string())),
+            };
+            return api_error_with_code_header(code, describe(reason));
+        }
         // Clients read the message only under a code they know.
         let carries_message = matches!(
             code,

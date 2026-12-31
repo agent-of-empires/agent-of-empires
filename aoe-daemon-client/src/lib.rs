@@ -48,6 +48,9 @@ pub mod deadlines {
 
 use deadlines::{PURGE_DEADLINE, RENAME_DEADLINE, SANDBOX_PREPARATION_WINDOW};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+// An edit can serialize sandbox probes, a stop, removals on two runtimes, and a Git move.
+const WORKTREE_EDIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const SANDBOX_REMOVED_NOTICE: &str = " The session's sandbox container had already been removed, including files it wrote outside its mounted folders. The next start creates a new container.";
 
 /// A destroy hook may run for minutes per row, so the bulk purge outlives `DEFAULT_TIMEOUT`.
 const EMPTY_TRASH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -86,6 +89,7 @@ enum ErrorDetails {
     SetBase,
     GuardedTerminalRestart,
     TerminalAttach,
+    WorktreeEdit,
 }
 
 /// Failure from constructing or calling a [`DaemonClient`].
@@ -113,7 +117,7 @@ pub enum DaemonClientError {
     ClientBuild,
     #[error("daemon transport error")]
     Transport,
-    /// Authenticated responses never reflect credential-bearing bodies.
+    /// Authenticated responses never reflect raw diagnostic bodies.
     #[error("{}", daemon_status_message(*status, *code, body))]
     Status {
         status: StatusCode,
@@ -178,7 +182,26 @@ fn rejection_message(body: &str) -> Option<String> {
         .map(|refusal| refusal.message)
 }
 
+fn consent_message(body: &str) -> Option<String> {
+    rejection_message(body).filter(|message| {
+        message
+            .chars()
+            .any(|ch| !ch.is_whitespace() && !ch.is_control())
+    })
+}
+
 fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &str) -> String {
+    if body == SANDBOX_REMOVED_NOTICE {
+        let reason = match code {
+            Some(ApiErrorCode::SandboxUnreachable) => {
+                "AoE could not reach the runtime with the remaining sandbox container.".into()
+            }
+            None => format!("daemon returned HTTP {status}."),
+            _ => daemon_status_message(status, code, ""),
+        };
+        let punctuation = if reason.ends_with('.') { "" } else { "." };
+        return reason + punctuation + SANDBOX_REMOVED_NOTICE;
+    }
     if let Some(message) = code.and_then(ApiErrorCode::sandbox_migration_message) {
         return message.into();
     }
@@ -261,10 +284,13 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
-        Some(ApiErrorCode::ContainerLeaveRequired) => rejection_message(body).unwrap_or_else(|| {
-            "The runtime this session's sandbox container was built on does not answer".into()
+        Some(ApiErrorCode::ContainerLeaveRequired) => consent_message(body).unwrap_or_else(|| {
+            "The sandbox runtime did not answer. If you continue, the next start creates a new \
+             container. The old container stays behind with the files written outside its mounted \
+             folders. If it is still running, its programs can keep changing the session's folder."
+                .into()
         }),
-        Some(ApiErrorCode::ContainerRemovalRequired) => rejection_message(body).unwrap_or_else(|| {
+        Some(ApiErrorCode::ContainerRemovalRequired) => consent_message(body).unwrap_or_else(|| {
             "The session's folder can only move once AoE stops and removes its sandbox container. \
              That deletes the files the session wrote outside its mounted folders."
                 .into()
@@ -1148,7 +1174,14 @@ impl DaemonClient {
             outcome: RenameOutcome,
         }
         let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(self.http.patch(url).json(body), epoch)
+            .request_mutation_with_outcome_details(
+                self.http
+                    .patch(url)
+                    .json(body)
+                    .timeout(WORKTREE_EDIT_TIMEOUT),
+                epoch,
+                ErrorDetails::WorktreeEdit,
+            )
             .await?;
         Ok(MutationReceipt {
             cursor: receipt.cursor,
@@ -1172,7 +1205,14 @@ impl DaemonClient {
             outcome: WorktreeEditOutcome,
         }
         let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(self.http.patch(url).json(body), epoch)
+            .request_mutation_with_outcome_details(
+                self.http
+                    .patch(url)
+                    .json(body)
+                    .timeout(WORKTREE_EDIT_TIMEOUT),
+                epoch,
+                ErrorDetails::WorktreeEdit,
+            )
             .await?;
         Ok(MutationReceipt {
             cursor: receipt.cursor,
@@ -1630,8 +1670,18 @@ impl DaemonClient {
         request: reqwest::RequestBuilder,
         epoch: &str,
     ) -> Result<MutationReceipt<T>, DaemonClientError> {
+        self.request_mutation_with_outcome_details(request, epoch, ErrorDetails::Default)
+            .await
+    }
+
+    async fn request_mutation_with_outcome_details<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        epoch: &str,
+        details: ErrorDetails,
+    ) -> Result<MutationReceipt<T>, DaemonClientError> {
         let response = self
-            .request_response(request.header(RUNTIME_EPOCH_HEADER, epoch))
+            .request_response_with_peer(request.header(RUNTIME_EPOCH_HEADER, epoch), None, details)
             .await?;
         let cursor = mutation_cursor(response.headers(), epoch)?;
         let outcome = decode_json(response).await?;
@@ -1720,6 +1770,15 @@ impl DaemonClient {
         let status = response.status();
         if !status.is_success() {
             let code = ApiErrorCode::from_headers(status, response.headers(), false);
+            if details == ErrorDetails::WorktreeEdit {
+                let (body, truncated) = self.worktree_edit_error_body(&mut response, code).await;
+                return Err(DaemonClientError::Status {
+                    status,
+                    code,
+                    body,
+                    truncated,
+                });
+            }
             if details == ErrorDetails::TerminalAttach {
                 let (body, truncated) = if self.is_unix()
                     && !self.authenticated()
@@ -1924,6 +1983,73 @@ impl DaemonClient {
                 DaemonClientError::Decode(error)
             }
         })
+    }
+
+    async fn worktree_edit_error_body(
+        &self,
+        response: &mut reqwest::Response,
+        code: Option<ApiErrorCode>,
+    ) -> (String, bool) {
+        use ApiErrorCode::*;
+
+        let eligible = match code {
+            Some(code) => matches!(
+                code,
+                ContainerRemovalRequired
+                    | ContainerLeaveRequired
+                    | SandboxUnreachable
+                    | SessionRunning
+                    | DuplicateSession
+                    | WorktreeTied
+                    | WorktreeEditConflict
+                    | WorktreeNotManaged
+                    | WorktreeNameUnchanged
+                    | RenameBranchExists
+                    | RenameBranchShared
+                    | RenameBranchInvalid
+                    | RenameBranchProtected
+                    | RenameBranchNotManaged
+                    | RenameBranchNotTied
+                    | OutcomeUnconfirmed
+            ),
+            None => {
+                !response.headers().contains_key(ERROR_CODE_HEADER)
+                    && matches!(
+                        response.status(),
+                        StatusCode::BAD_REQUEST
+                            | StatusCode::CONFLICT
+                            | StatusCode::INTERNAL_SERVER_ERROR
+                            | StatusCode::SERVICE_UNAVAILABLE
+                    )
+            }
+        };
+        if !eligible {
+            return (String::new(), false);
+        }
+
+        let Ok(bytes) = read_bounded_body(response, MAX_ERROR_BODY_BYTES).await else {
+            return (String::new(), true);
+        };
+        let Ok(body) = String::from_utf8(bytes) else {
+            return (String::new(), false);
+        };
+        let Some(message) = rejection_message(&body) else {
+            return (String::new(), false);
+        };
+        // Never keep the prefix: earlier Daemons can include paths or endpoints there.
+        if message.ends_with(SANDBOX_REMOVED_NOTICE) {
+            return (SANDBOX_REMOVED_NOTICE.into(), false);
+        }
+        if self.is_unix()
+            && !self.authenticated()
+            && matches!(
+                code,
+                Some(ContainerRemovalRequired | ContainerLeaveRequired | SandboxUnreachable)
+            )
+        {
+            return (body, false);
+        }
+        (String::new(), false)
     }
 
     async fn read_error_body(

@@ -19,9 +19,9 @@ const reply = (body: unknown, status = 200, headers = {}) =>
   });
 
 /** The dialog ignores an answer right after it opens. */
-async function answer(button: string) {
+async function answer(button: string, reason = REASON) {
   const target = await screen.findByRole("button", { name: button });
-  expect(screen.getByRole("dialog").textContent).toContain(REASON);
+  expect(screen.getByRole("dialog").textContent).toContain(reason);
   const now = performance.now();
   vi.spyOn(performance, "now").mockReturnValue(now + 2 * ANSWER_DELAY_MS);
   act(() => void fireEvent.click(target));
@@ -63,6 +63,49 @@ it.each([
   expect((await removed).ok).toBe(true);
   expect(bodies()[2]).toEqual({ ...bodies()[1], remove_container: true });
 });
+
+it.each([
+  {
+    code: "container_removal_required",
+    button: "Remove container",
+    consent: { remove_container: true },
+    reason: "Removing the container deletes the files the session wrote outside its mounted folders.",
+  },
+  {
+    code: "container_leave_required",
+    button: "Leave container",
+    consent: { leave_container: true },
+    reason:
+      "Files written outside mounted folders stay in the old container. If it is still running, its programs can keep changing the checkout.",
+  },
+])("warns before retrying a typed 409 for $code with an unusable body", async ({ code, button, consent, reason }) => {
+  for (const body of [null, "not JSON", '{"message":', "{}", '{"message":42}', '{"message":""}', '{"message":"  "}']) {
+    fetchSpy.mockClear();
+    fetchSpy
+      .mockResolvedValueOnce(new Response(body, { status: 409, headers: { "AoE-Error-Code": code } }))
+      .mockResolvedValueOnce(reply({ ...makeSession({ id: "s1" }), outcome: { warnings: [] } }));
+    const renamed = renameSession("s1", "T");
+    await screen.findByText(reason);
+    expect(bodies()).toEqual([{ title: "T" }]);
+
+    await answer(button, reason);
+    expect((await renamed).ok).toBe(true);
+    expect(bodies()).toEqual([{ title: "T" }, { title: "T", ...consent }]);
+    vi.restoreAllMocks();
+  }
+});
+
+it.each(["container_removal_required", "container_leave_required"])(
+  "does not ask for consent on a non-409 response tagged %s",
+  async (code) => {
+    fetchSpy.mockResolvedValueOnce(reply({ message: REASON }, 500, { "AoE-Error-Code": code }));
+    const renamed = renameSession("s1", "T");
+    await act(async () => {});
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(await renamed).toMatchObject({ ok: false, message: REASON });
+    expect(bodies()).toEqual([{ title: "T" }]);
+  },
+);
 
 it("says once, as information, that worktrees stay for their containers", async () => {
   const relocation = { status: "skipped", reason: "The worktree stays." };

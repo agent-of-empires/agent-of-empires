@@ -139,6 +139,31 @@ impl crate::session::SandboxPin {
         }
         (elsewhere, runtime)
     }
+
+    /// Structured Stop already knows the target. Comparing with the configured runtime is
+    /// unnecessary, and its probes could spend the budget before the saved runtime gets a turn.
+    pub(crate) fn stop_recorded(&self, deadline: std::time::Instant) -> anyhow::Result<()> {
+        let mut recorded;
+        let runtime = if self.runtime.kind == crate::session::ContainerRuntimeName::Podman
+            && self.runtime.endpoint == "local://podman"
+        {
+            let store = self.store.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot stop pinned Podman container: its local store was not recorded"
+                )
+            })?;
+            recorded = self.runtime.clone();
+            // Do not let changed Podman configuration select a remote or a different store.
+            recorded.global_arguments.push("--remote=false".into());
+            recorded.global_arguments.extend(store.arguments());
+            &recorded
+        } else {
+            &self.runtime
+        };
+        runtime
+            .stop_container_elsewhere(&self.container_id, deadline)
+            .map(drop)
+    }
 }
 
 /// The routing keys that pick which store a local Podman uses.
@@ -349,59 +374,22 @@ impl RuntimeExecutionSnapshot {
     }
 
     /// Stops container `id` on this endpoint; an absent container is already stopped.
+    #[cfg(test)]
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
-        self.stop(id, None).map(drop)
+        self.runtime()
+            .stop_using(id, None, |args| self.command(args))
+            .map(drop)
     }
 
-    /// [`Self::stop_container`] for an endpoint the configured runtime does not reach, which may
-    /// be gone: all of it ends by `deadline`, and one that does not answer the first question in
-    /// time is not asked to stop.
+    /// Stops a container on a recorded endpoint within `deadline`. An endpoint that does not
+    /// answer the first question in time is not asked to stop. `false` if the container is gone.
     pub(crate) fn stop_container_elsewhere(
         &self,
         id: &str,
         deadline: std::time::Instant,
     ) -> anyhow::Result<bool> {
-        self.stop(id, Some(deadline))
-    }
-
-    /// `false` when there is no such container.
-    fn stop(&self, id: &str, deadline: Option<std::time::Instant>) -> anyhow::Result<bool> {
-        let runtime = self.runtime();
-        // Absolute, so that preparing a command cannot start it after `deadline`.
-        let until = |limit: std::time::Duration| {
-            let own = std::time::Instant::now() + limit;
-            deadline.map_or(own, |deadline| own.min(deadline))
-        };
-        let mut answered = None;
-        let mut args = super::runtime_base::stop_args_for(id, |args, timeout| {
-            let timeout = match answered {
-                None if deadline.is_some() => RECORDED_PROBE_LIMIT,
-                _ => timeout,
-            };
-            let output = runtime
-                .base
-                .probe_output_until(&mut self.command(args), until(timeout));
-            answered.get_or_insert(output.is_ok());
-            output.ok()
-        });
-        anyhow::ensure!(
-            deadline.is_none() || answered != Some(false),
-            "stop not sent: the runtime did not answer"
-        );
-        if deadline.is_some() && !args.iter().any(|arg| arg == "-t") {
-            args.splice(1..1, ["-t", RECORDED_STOP_GRACE].map(str::to_owned));
-        }
-        let until = until(runtime.base.probe_limit);
-        let output = runtime
-            .base
-            .probe_output_until(&mut self.command(&args), until)?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::ensure!(
-            output.status.success() || runtime.base.is_not_found(&stderr),
-            "stop failed: {}",
-            stderr.trim()
-        );
-        Ok(output.status.success())
+        self.runtime()
+            .stop_using(id, Some(deadline), |args| self.command(args))
     }
 
     /// Checks that the recorded container is stopped, and with `release` deletes it: its folder
@@ -880,6 +868,113 @@ exit 3"#;
     }
 }
 
+impl ContainerRuntime {
+    /// `false` when there is no such container.
+    fn stop_using(
+        &self,
+        id: &str,
+        deadline: Option<std::time::Instant>,
+        command: impl Fn(&[String]) -> std::process::Command,
+    ) -> anyhow::Result<bool> {
+        // Absolute, so that preparing a command cannot start it after `deadline`.
+        let until = |limit: std::time::Duration| {
+            let own = std::time::Instant::now() + limit;
+            deadline.map_or(own, |deadline| own.min(deadline))
+        };
+        let mut answered = None;
+        let mut args = super::runtime_base::stop_args_for(id, |args, timeout| {
+            let timeout = match answered {
+                None if deadline.is_some() => RECORDED_PROBE_LIMIT,
+                _ => timeout,
+            };
+            let output = self
+                .base
+                .probe_output_until(&mut command(args), until(timeout));
+            answered.get_or_insert(output.is_ok());
+            output.ok()
+        });
+        anyhow::ensure!(
+            deadline.is_none() || answered != Some(false),
+            "stop not sent: the runtime did not answer"
+        );
+        if deadline.is_some() && !args.iter().any(|arg| arg == "-t") {
+            args.splice(1..1, ["-t", RECORDED_STOP_GRACE].map(str::to_owned));
+        }
+        let output = self
+            .base
+            .probe_output_until(&mut command(&args), until(self.base.probe_limit))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::ensure!(
+            output.status.success() || self.base.is_not_found(&stderr),
+            "stop failed: {}",
+            stderr.trim()
+        );
+        Ok(output.status.success())
+    }
+
+    /// Structured Stop's best-effort configured slot. Check the ID and switch label from the
+    /// same observation, and use that ID so a later name rebind cannot redirect Docker/Podman.
+    pub(crate) fn stop_configured_slot(
+        &self,
+        name: &str,
+        deadline: std::time::Instant,
+        selects: impl FnOnce(&str, Option<&str>) -> bool,
+    ) -> anyhow::Result<()> {
+        use super::container_interface::SWITCH_LABEL;
+
+        let mut inspect = self.base.command();
+        let apple = self.kind == RuntimeKind::AppleContainer;
+        if apple {
+            inspect.args(["inspect", name]);
+        } else {
+            let format =
+                format!(r#"{{{{.Id}}}}|{{{{json (index .Config.Labels "{SWITCH_LABEL}")}}}}"#);
+            inspect.args(["container", "inspect", "-f", &format, name]);
+        }
+        let probe_deadline = deadline.min(std::time::Instant::now() + RECORDED_PROBE_LIMIT);
+        let output = self.base.probe_output_until(&mut inspect, probe_deadline)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            self.base.classify_probe_failure(&stderr)?;
+            return Ok(());
+        }
+
+        let stop_if_selected = |id: &str, label: Option<&str>| {
+            anyhow::ensure!(!id.is_empty(), "configured sandbox container has no ID");
+            if !selects(id, label) {
+                return Ok(());
+            }
+            self.stop_using(id, Some(deadline), |args| {
+                let mut command = self.base.command();
+                command.args(args);
+                command
+            })
+            .map(drop)
+        };
+        if apple {
+            let inspected: Value = serde_json::from_slice(&output.stdout)?;
+            let id = inspected
+                .pointer("/0/id")
+                .or_else(|| inspected.pointer("/0/configuration/id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let label = inspected
+                .pointer("/0/configuration/labels")
+                .and_then(|labels| labels.get(SWITCH_LABEL))
+                .and_then(Value::as_str);
+            stop_if_selected(id.trim(), label)
+        } else {
+            let inspected = std::str::from_utf8(&output.stdout)?;
+            let (id, label) = inspected
+                .trim()
+                .split_once('|')
+                .ok_or_else(|| anyhow::anyhow!("could not inspect the configured sandbox slot"))?;
+            let label: Option<String> = serde_json::from_str(label)?;
+            stop_if_selected(id, label.as_deref().filter(|label| !label.is_empty()))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContainerExecutionSnapshot {
     pub(crate) runtime: RuntimeExecutionSnapshot,
@@ -1032,6 +1127,62 @@ mod tests {
     use super::*;
     use crate::session::ContainerRuntimeName;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    #[test]
+    fn structured_podman_stop_uses_only_the_saved_store_and_budget() {
+        use crate::session::test_support::{fake_sandbox_pin, write_script};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pin, calls) = fake_sandbox_pin(dir.path(), "recorded-id", 0, "");
+        pin.runtime.kind = ContainerRuntimeName::Podman;
+        pin.runtime.endpoint = "local://podman".into();
+        let running = dir.path().join("running");
+        std::fs::write(&running, "true").unwrap();
+        let store_args = "--remote=false --root /saved --runroot /run/saved --storage-driver overlay --storage-opt overlay.mount_program=/bin/fuse";
+        write_script(
+            &pin.runtime.program,
+            &format!(
+                r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+  '{store_args} stop -t 5 recorded-id') printf false > '{}';;
+  '{store_args} inspect --format '*) ;;
+  *) exit 1;;
+esac"#,
+                calls.display(),
+                running.display(),
+            ),
+        );
+
+        // The ambient store is not authority for a legacy local pin with no saved store.
+        assert!(pin
+            .stop_recorded(Instant::now() + RECORDED_STOP_BUDGET)
+            .is_err());
+        assert!(!calls.exists());
+        pin.store = Some(PodmanStore {
+            graph_root: "/saved".into(),
+            run_root: "/run/saved".into(),
+            driver: "overlay".into(),
+            options: vec!["overlay.mount_program=/bin/fuse".into()],
+        });
+
+        assert!(pin.stop_recorded(Instant::now()).is_err());
+        assert!(
+            !calls.exists(),
+            "an expired budget must not start a command"
+        );
+        assert_eq!(std::fs::read_to_string(&running).unwrap(), "true");
+
+        pin.stop_recorded(Instant::now() + RECORDED_STOP_BUDGET)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(running).unwrap(), "false");
+        let log = std::fs::read_to_string(calls).unwrap();
+        assert!(
+            log.lines().all(|line| line.starts_with(store_args)),
+            "{log}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

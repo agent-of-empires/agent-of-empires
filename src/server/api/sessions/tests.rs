@@ -10278,6 +10278,98 @@ async fn a_folder_change_removes_the_container_only_on_consent() -> anyhow::Resu
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn both_name_edits_report_the_first_removal_when_the_second_engine_refuses(
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, fake_sandbox_pin,
+    };
+
+    for tied in [true, false] {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(tied);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })?;
+        let root = tempfile::tempdir()?;
+        let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+        let original = row.project_path.clone();
+        let (_, recorded) = container_files_runtime(&root.path().join("recorded"), ":");
+        let (_path, configured) = container_files_runtime(root.path(), "exit 1");
+        let name = crate::containers::DockerContainer::generate_name(&row.id);
+        let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+        pin.runtime.program = root.path().join("recorded/runtime-bin/docker");
+        row.sandbox_pin = Some(pin);
+        row.status = Status::Stopped;
+        row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": name,
+        }))?);
+        std::fs::write(recorded.join(&name), "false")?;
+        std::fs::write(configured.join(&name), "false")?;
+        let id = row.id.clone();
+        let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let response = if tied {
+            rename_session(
+                State(state),
+                Path(id),
+                Default::default(),
+                Ok(Json(RenameSessionBody {
+                    title: Some("Next".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            set_worktree_name(
+                State(state),
+                Path(id),
+                Ok(Json(SetWorktreeNameBody {
+                    name: "next".into(),
+                    rename_branch: false,
+                    expected_profile: None,
+                    remove_container: true,
+                    leave_container: false,
+                })),
+            )
+            .await
+            .into_response()
+        };
+
+        let response =
+            assert_response_status(response, StatusCode::CONFLICT, "second removal refused").await;
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::daemon::ERROR_CODE_HEADER)
+                .and_then(|code| code.to_str().ok()),
+            Some("session_running")
+        );
+        let body = start_response_json(response).await;
+        assert_eq!(body["error"], "session_running", "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("outside its mounted folders") && !message.contains('/'),
+            "{body}"
+        );
+        assert!(container_file_names(&recorded).is_empty());
+        assert_eq!(container_file_names(&configured), [name.as_str()]);
+        let row = &storage.load()?[0];
+        assert_eq!(row.project_path, original);
+        assert!(row.sandbox_pin.is_none());
+        assert_eq!(checkout.head()?.shorthand()?, "old");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn explicit_rename_rolls_back_git_when_registry_write_fails() -> anyhow::Result<()> {

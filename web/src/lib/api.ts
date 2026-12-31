@@ -3673,8 +3673,13 @@ async function sendAskingAboutContainer(send: (consent: Payload) => Promise<Resp
     const response = await send(consent);
     const code = response.headers.get("AoE-Error-Code");
     const leave = code === "container_leave_required";
-    if (response.ok || (!leave && code !== "container_removal_required")) return response;
-    const reason = stringField((await response.json().catch(() => null)) as Payload | null, "message") ?? "";
+    if (response.status !== 409 || (!leave && code !== "container_removal_required")) return response;
+    const message = stringField(await readPayload(response), "message")?.trim();
+    const reason =
+      message ||
+      (leave
+        ? "Files written outside mounted folders stay in the old container. If it is still running, its programs can keep changing the checkout."
+        : "Removing the container deletes the files the session wrote outside its mounted folders.");
     if (!(await confirmContainerRemoval(reason, leave))) {
       return Response.json({ message: CONTAINER_KEPT, kept: true }, { status: 409 });
     }
