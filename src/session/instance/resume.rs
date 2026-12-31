@@ -1472,7 +1472,8 @@ impl Instance {
         self.current_target_selects_fresh(policy).map(|_| ())
     }
 
-    pub(crate) fn check_kept_terminal_resume(
+    /// Check the kept conversation before the daemon retires its Structured worker.
+    pub fn check_kept_terminal_resume(
         &self,
         native_store: &ExecutionBinding,
         policy: ResumeAttemptPolicy,
