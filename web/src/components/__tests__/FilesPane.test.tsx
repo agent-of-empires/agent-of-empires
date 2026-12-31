@@ -209,13 +209,9 @@ describe("FilesPane", () => {
   });
 
   it.each([
-    ["a file opens", { ok: false, status: 400, error: "Not a folder" }, null],
+    ["a file opens", { ok: false, status: 400 }, null],
     ["a folder is refused in plain words", { ok: true, status: 200 }, "links to a folder"],
-    [
-      "one leaving the project says why",
-      { ok: false, status: 403, error: "Path escapes project" },
-      "Path escapes project",
-    ],
+    ["one the listing refuses opens, for the viewer to read or explain", { ok: false, status: 403 }, null],
     ["an unanswered check says so", { ok: false }, "no answer came back"],
   ])("checks what a link leads to before opening it: %s", async (_, probe, toast) => {
     const base = vi.mocked(api.listSessionDir).getMockImplementation()!;

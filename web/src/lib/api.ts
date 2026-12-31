@@ -754,14 +754,11 @@ export function listSessionDir(id: string, path: string): Promise<DirListing | n
   return fetchJson<DirListing>(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
 }
 
-/** Lists a tree path only to learn what it is: listed, refused with a status and the Daemon's reason, or unanswered. */
-export async function probeSessionDir(
-  id: string,
-  path: string,
-): Promise<{ ok: boolean; status?: number; error?: string }> {
+/** Lists a tree path only to learn what it is: listed, refused with a status, or unanswered. */
+export async function probeSessionDir(id: string, path: string): Promise<{ ok: boolean; status?: number }> {
   try {
     const response = await send(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
-    return { ok: response.ok, status: response.status, error: stringField(response.payload, "message") };
+    return { ok: response.ok, status: response.status };
   } catch {
     return { ok: false };
   }
