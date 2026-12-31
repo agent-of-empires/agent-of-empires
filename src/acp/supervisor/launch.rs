@@ -6437,6 +6437,7 @@ time.sleep(60)
                         result: serde_json::json!({}),
                         adapter_frames: 0,
                         turn_signals_kept: true,
+                        wakeup_leases: None,
                     },
                     frame => panic!("unexpected attach handshake frame: {frame:?}"),
                 };

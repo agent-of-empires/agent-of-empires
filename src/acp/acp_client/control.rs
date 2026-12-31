@@ -557,10 +557,15 @@ pub(super) async fn connect_runner_control_v3(
                         if let ControlBody::SessionReady {
                             acp_session_id,
                             adapter_frames,
+                            wakeup_leases,
                             ..
                         } = &frame
                         {
                             reader_ingress.resolve(None, acp_session_id.clone().into());
+                            *reader_ingress
+                                .wakeup_leases
+                                .lock()
+                                .expect("wakeup snapshot mutex poisoned") = wakeup_leases.clone();
                             reader_ingress.skip_adapter_frames(*adapter_frames);
                         }
                         if hs_tx.send(frame).await.is_err() {
@@ -1630,6 +1635,7 @@ mod tests {
                             result: serde_json::json!({}),
                             adapter_frames: 0,
                             turn_signals_kept: true,
+                            wakeup_leases: None,
                         },
                         ControlBody::Prompt { request } => {
                             assert_eq!(request["sessionId"], "sid-stored");
@@ -1806,6 +1812,7 @@ mod tests {
                                 result: serde_json::json!({}),
                                 adapter_frames: 0,
                                 turn_signals_kept: true,
+                                wakeup_leases: None,
                             },
                         )
                         .await
@@ -2029,6 +2036,7 @@ mod tests {
                                 result: serde_json::json!({}),
                                 adapter_frames: 0,
                                 turn_signals_kept: true,
+                                wakeup_leases: None,
                             },
                             ControlBody::Notify {
                                 method: "session/update".into(),

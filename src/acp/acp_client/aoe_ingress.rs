@@ -89,6 +89,8 @@ pub(super) struct AoeIngress {
     claims: Arc<Claims>,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
+    /// A surviving runner supplies classification in notification order.
+    runner_classification: AtomicBool,
     arrival_turn: AtomicU64,
     order: Mutex<ArrivalOrder<Frame>>,
     /// Orders lifecycle events with the lapse that closes them, so a stale
@@ -108,6 +110,7 @@ impl AoeIngress {
     /// Returns the events finishing the tasks and runs the last one left open.
     pub(super) fn begin_connection(&self, proxied: bool, handled: Handled) -> Vec<Event> {
         self.proxied.store(proxied, Ordering::Relaxed);
+        self.runner_classification.store(false, Ordering::Relaxed);
         self.claims
             .handled
             .store(handled.to_bits(), Ordering::Relaxed);
@@ -130,6 +133,15 @@ impl AoeIngress {
     /// Whether the hello claims `primitive`, so core skips its own agent-specific reading.
     pub(super) fn handles(&self, primitive: Primitive) -> bool {
         self.claims.handles(primitive)
+    }
+
+    pub(super) fn restore_wakeup_classification(&self, ids: &[String]) {
+        self.leases.restore_wakeup_only(ids);
+        self.runner_classification.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn has_runner_classification(&self) -> bool {
+        self.runner_classification.load(Ordering::Relaxed)
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -338,7 +350,10 @@ impl AoeIngress {
         let was_open = self.leases.apply_all(&ops, now_ms)?;
         if let (Some(lease), Some(_)) = (&envelope.lease, &envelope.wakeup) {
             // The explicit op is first; a lease already open keeps what it covers.
-            if lease.op != aoe_meta::LeaseVerb::Release && !was_open[0] {
+            if !self.has_runner_classification()
+                && lease.op != aoe_meta::LeaseVerb::Release
+                && !was_open[0]
+            {
                 self.leases.mark_wakeup_only(&lease.id);
             }
         }
@@ -402,6 +417,7 @@ mod tests {
         Admitted {
             notification: SessionNotification::new("s", SessionUpdate::ToolCall(tc)),
             from_child: false,
+            classification_only: false,
             announced: false,
             delegation: None,
         }

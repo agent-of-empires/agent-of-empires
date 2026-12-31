@@ -238,6 +238,7 @@ pub(super) async fn handle_control_connection(
                                 // Filled in by `enqueue` under the queue lock.
                                 adapter_frames: 0,
                                 turn_signals_kept: true,
+                                wakeup_leases: None,
                             },
                             Err(error) => ControlBody::HandshakeFailed { error },
                         }
@@ -260,6 +261,7 @@ pub(super) async fn handle_control_connection(
                                     result,
                                     adapter_frames: 0,
                                     turn_signals_kept: true,
+                                    wakeup_leases: None,
                                 }
                             }
                             Err(error) => {

@@ -64,6 +64,7 @@ impl Runner {
                             result: serde_json::json!({}),
                             adapter_frames: 0,
                             turn_signals_kept: true,
+                            wakeup_leases: None,
                         }),
                         ControlBody::Prompt { .. } => {
                             Some(ControlBody::PromptStarted { prompt_req_id: 7 })

@@ -310,6 +310,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                         result: serde_json::json!({}),
                         adapter_frames: 0,
                         turn_signals_kept: true,
+                        wakeup_leases: None,
                     },
                     ControlBody::Prompt { request } => {
                         let text = request["prompt"][0]["text"].as_str().unwrap().to_owned();

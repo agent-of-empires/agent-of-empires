@@ -4799,6 +4799,7 @@ exit 0
                         result: serde_json::json!({}),
                         adapter_frames: 0,
                         turn_signals_kept: true,
+                        wakeup_leases: None,
                     },
                     ControlBody::Prompt { .. } => ControlBody::PromptStarted { prompt_req_id: 77 },
                     _ => continue,
@@ -5182,6 +5183,7 @@ exit 0
                     result: serde_json::json!({}),
                     adapter_frames: 0,
                     turn_signals_kept: true,
+                    wakeup_leases: None,
                 };
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();

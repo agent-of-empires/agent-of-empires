@@ -1146,6 +1146,7 @@ impl HeldAttachRunner {
                                     result: serde_json::json!({}),
                                     adapter_frames: 0,
                                     turn_signals_kept: true,
+                                    wakeup_leases: None,
                                 },
                             )
                             .await

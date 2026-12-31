@@ -40,6 +40,17 @@ pub struct SessionReplayed {}
 #[notification(method = "_aoe/prompt_completed")]
 pub(crate) struct PromptCompletedMarker {}
 
+/// Classification retained by one runner, scoped to its committed native conversation.
+/// No live lease or deadline is transferred.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeupLeaseSnapshot {
+    pub session_id: String,
+    pub ids: Vec<String>,
+}
+
+/// Private notification metadata, overwritten by the runner before forwarding.
+pub(crate) const WAKEUP_LEASE_SNAPSHOT_META: &str = "__aoe_wakeup_leases";
+
 /// A single control frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -64,6 +75,9 @@ pub enum ControlBody {
         /// frames to a daemon that adopts it. Absent from an older runner.
         #[serde(default)]
         turn_signals_kept: bool,
+        /// The delivered boundary before the queued notifications that follow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wakeup_leases: Option<WakeupLeaseSnapshot>,
     },
     /// Adapter frames the runner shed from a full queue. They stay numbered by
     /// the proxy, so the daemon counts them in the position they held.

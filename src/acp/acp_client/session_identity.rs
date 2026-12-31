@@ -168,6 +168,7 @@ impl SessionIngressNotification {
 #[derive(Default)]
 pub(super) struct SessionIngress {
     state: StateMutex<IdentityState>,
+    pub(super) wakeup_leases: StateMutex<Option<crate::acp::control_protocol::WakeupLeaseSnapshot>>,
     pub(super) fence: RwLock<()>,
     /// Requests awaiting the human with the fence released.
     parked: AtomicUsize,
@@ -193,6 +194,21 @@ struct IdentityState {
     route_limit_hit: bool,
     /// Monotonic stamp source for `ChildRoute::idle_since`.
     idle_clock: u64,
+}
+
+fn carries_classification_for(
+    notification: &SessionNotification,
+    root: Option<&SessionId>,
+) -> bool {
+    root.is_some_and(|root| {
+        notification
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(crate::acp::control_protocol::WAKEUP_LEASE_SNAPSHOT_META))
+            .and_then(|snapshot| snapshot.get("session_id"))
+            .and_then(serde_json::Value::as_str)
+            == Some(root.0.as_ref())
+    })
 }
 
 fn is_adapter_frame(notification: &SessionNotification) -> bool {
@@ -233,6 +249,8 @@ impl Tombstones {
 pub(super) struct Admitted {
     pub(super) notification: SessionNotification,
     pub(super) from_child: bool,
+    /// Only runner classification is admitted; the foreign update remains discarded.
+    pub(super) classification_only: bool,
     /// A `subagent_update` whose child is routed under this frame's session.
     pub(super) announced: bool,
     pub(super) delegation: Option<Delegation>,
@@ -247,6 +265,16 @@ pub(super) enum Delegation {
 }
 
 impl Admitted {
+    fn classification_only(notification: SessionNotification) -> Self {
+        Self {
+            notification,
+            from_child: true,
+            classification_only: true,
+            announced: false,
+            delegation: None,
+        }
+    }
+
     /// Call right after `register_child` saw `notification`.
     fn new(
         notification: SessionNotification,
@@ -284,6 +312,7 @@ impl Admitted {
         };
         Self {
             from_child: root != Some(session),
+            classification_only: false,
             announced,
             delegation,
             notification,
@@ -529,6 +558,7 @@ impl SessionIngress {
         // A refusal from the session being replaced is not this session's.
         let mut limit_hit = state.current == id && state.route_limit_hit;
         for notification in pending {
+            let classification_only = carries_classification_for(&notification, id.as_ref());
             if Some(&notification.session_id) == id.as_ref()
                 || children.contains_key(&notification.session_id)
             {
@@ -540,6 +570,8 @@ impl SessionIngress {
                     false,
                 );
                 updates.push(Admitted::new(notification, id.as_ref(), &children));
+            } else if classification_only {
+                updates.push(Admitted::classification_only(notification));
             } else if is_adapter_frame(&notification) {
                 discarded += 1;
             }
@@ -610,6 +642,9 @@ impl SessionIngress {
         if state.current.as_ref() != Some(&notification.session_id)
             && !state.children.contains_key(&notification.session_id)
         {
+            if carries_classification_for(&notification, state.current.as_ref()) {
+                return Ok(Some(Admitted::classification_only(notification)));
+            }
             if is_adapter_frame(&notification) {
                 state.discarded_adapter_frames = state.discarded_adapter_frames.saturating_add(1);
             }

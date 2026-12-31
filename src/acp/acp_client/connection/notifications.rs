@@ -392,6 +392,16 @@ impl Shared {
     ) -> Result<(), agent_client_protocol::Error> {
         let _guard = self.ingress.fence.write().await;
         let replay = self.ingress.finish(Some(id.clone()))?;
+        if let Some(snapshot) = self
+            .ingress
+            .wakeup_leases
+            .lock()
+            .expect("wakeup snapshot mutex poisoned")
+            .take()
+            .filter(|snapshot| snapshot.session_id == id.0.as_ref())
+        {
+            self.aoe.restore_wakeup_classification(&snapshot.ids);
+        }
         self.pre_assignment.mark_assigned();
         self.emit(Event::AcpSessionAssigned {
             acp_session_id: id.0.to_string(),
@@ -446,19 +456,51 @@ impl Shared {
     /// `local_prompt_signals` is false for a replayed update committed with
     /// the session: it belongs to no local prompt, so it must not reach the
     /// per-prompt watchdog.
-    pub(super) async fn handle_notification(&self, admitted: Admitted, local_prompt_signals: bool) {
+    pub(super) async fn handle_notification(
+        &self,
+        mut admitted: Admitted,
+        local_prompt_signals: bool,
+    ) {
         // A frame the contract consumes without delivering (a lease renewal)
         // still proves the agent is alive.
         self.last_event_at.store(now_ms(), Ordering::Relaxed);
         self.settle_discarded().await;
         let _gate = self.aoe.lifecycle_gate.lock().await;
+        let snapshot =
+            admitted.notification.meta.as_mut().and_then(|meta| {
+                meta.remove(crate::acp::control_protocol::WAKEUP_LEASE_SNAPSHOT_META)
+            });
+        let mut snapshot = snapshot
+            .filter(|_| self.aoe.has_runner_classification())
+            .and_then(|value| {
+                serde_json::from_value::<crate::acp::control_protocol::WakeupLeaseSnapshot>(value)
+                    .ok()
+            })
+            .filter(|snapshot| {
+                self.ingress
+                    .current()
+                    .is_some_and(|id| id.0.as_ref() == snapshot.session_id)
+            });
+        if let Some(snapshot) = &mut snapshot {
+            self.aoe
+                .leases
+                .protect_live_work(&mut snapshot.ids, now_ms());
+        }
         let epoch = self.prompt_epoch.load(Ordering::Relaxed);
         let next = u64::from(!self.turn_open());
         self.aoe
             .note_arrival_turn(self.turns_opened.load(Ordering::Relaxed) + next);
-        let ingested = self
-            .aoe
-            .ingest(admitted, local_prompt_signals, epoch, now_ms());
+        let ingested = if admitted.classification_only {
+            let adapter_frame = !serde_json::to_value(&admitted.notification.update)
+                .is_ok_and(|update| crate::acp::aoe_meta::is_anchored(&update));
+            self.aoe.skip_frames(u64::from(adapter_frame), now_ms())
+        } else {
+            self.aoe
+                .ingest(admitted, local_prompt_signals, epoch, now_ms())
+        };
+        if let Some(snapshot) = snapshot {
+            self.aoe.restore_wakeup_classification(&snapshot.ids);
+        }
         self.handle_ingested(ingested).await;
     }
 
@@ -570,6 +612,7 @@ impl Shared {
             from_child,
             announced,
             delegation,
+            classification_only: _,
         } = admitted;
         let received_ms = received_ms(received_at(&notification.meta), now_ms());
         // Before the replay drop below, so a loaded child can still be evicted.
@@ -1281,6 +1324,7 @@ mod tests {
                         SessionUpdate::UserMessageChunk(chunk),
                     ),
                     from_child: false,
+                    classification_only: false,
                     announced: false,
                     delegation: None,
                 },
@@ -1319,6 +1363,7 @@ mod tests {
             let admitted = Admitted {
                 notification: SessionNotification::new("native", update),
                 from_child: false,
+                classification_only: false,
                 announced: false,
                 delegation: None,
             };
@@ -1348,6 +1393,7 @@ mod tests {
                     serde_json::from_value::<SessionUpdate>(update).unwrap(),
                 ),
                 from_child: false,
+                classification_only: false,
                 announced: false,
                 delegation: None,
             };
@@ -1395,6 +1441,7 @@ mod tests {
             let admitted = Admitted {
                 notification: SessionNotification::new("native", update),
                 from_child: false,
+                classification_only: false,
                 announced: false,
                 delegation: None,
             };
@@ -1479,6 +1526,7 @@ mod tests {
                 let admitted = Admitted {
                     notification,
                     from_child: false,
+                    classification_only: false,
                     announced: false,
                     delegation: None,
                 };
@@ -1547,6 +1595,7 @@ mod tests {
         let admitted = Admitted {
             notification,
             from_child: false,
+            classification_only: false,
             announced: false,
             delegation: None,
         };
@@ -1643,6 +1692,7 @@ mod tests {
             .apply_replay(vec![Admitted {
                 notification: SessionNotification::new("native", update),
                 from_child: false,
+                classification_only: false,
                 announced: false,
                 delegation: None,
             }])
@@ -1869,6 +1919,7 @@ mod tests {
             let admitted = Admitted {
                 notification: SessionNotification::new("native", update),
                 from_child: false,
+                classification_only: false,
                 announced: false,
                 delegation: None,
             };
@@ -1917,6 +1968,7 @@ mod tests {
                         serde_json::from_value(update).unwrap(),
                     ),
                     from_child: false,
+                    classification_only: false,
                     announced: false,
                     delegation: None,
                 }
@@ -2149,6 +2201,7 @@ mod tests {
                             SessionUpdate::ToolCallUpdate(update),
                         ),
                         from_child: false,
+                        classification_only: false,
                         announced: false,
                         delegation: None,
                     },
@@ -2239,6 +2292,7 @@ mod tests {
                 Admitted {
                     notification: SessionNotification::new("native", update),
                     from_child: false,
+                    classification_only: false,
                     announced: false,
                     delegation: None,
                 },

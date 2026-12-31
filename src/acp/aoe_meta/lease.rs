@@ -2,6 +2,7 @@
 
 use super::{LeaseKind, LeaseOp, LeaseVerb, RunState};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// More simultaneous leases than any real agent holds; a larger table is a
@@ -34,6 +35,7 @@ pub struct LeaseTable {
     /// Explicit leases that cover only a pending wakeup. Kept past expiry, so a
     /// late renewal is not taken for work. Always locked after `held`.
     wakeup_only: Mutex<HashSet<String>>,
+    wakeup_revision: AtomicU64,
 }
 
 /// The lease op a `started` or `ended` frame derives: `started` acquires or
@@ -90,7 +92,9 @@ impl LeaseTable {
             match op.op {
                 LeaseVerb::Release => {
                     if *ns == LeaseNamespace::Explicit {
-                        wakeup_only.remove(&op.id);
+                        if wakeup_only.remove(&op.id) {
+                            self.wakeup_revision.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     lapsed.retain(|k| *k != key);
                     held.remove(&key);
@@ -129,10 +133,11 @@ impl LeaseTable {
     pub fn clear(&self) -> Vec<(LeaseNamespace, String)> {
         let mut held = self.held.lock().expect("lease table mutex poisoned");
         let mut lapsed = self.lapsed.lock().expect("lease table mutex poisoned");
-        self.wakeup_only
-            .lock()
-            .expect("lease table mutex poisoned")
-            .clear();
+        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        if !wakeup_only.is_empty() {
+            wakeup_only.clear();
+            self.wakeup_revision.fetch_add(1, Ordering::Relaxed);
+        }
         let mut open = std::mem::take(&mut *lapsed);
         open.extend(held.drain().map(|(key, _)| key));
         open.retain(|(ns, _)| *ns != LeaseNamespace::Explicit);
@@ -153,7 +158,45 @@ impl LeaseTable {
                 wakeup_only.remove(&stale);
             }
         }
-        wakeup_only.insert(id.to_string());
+        if wakeup_only.insert(id.to_string()) {
+            self.wakeup_revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Classification only: importing these ids acquires no lease or deadline.
+    pub(crate) fn restore_wakeup_only(&self, ids: &[String]) {
+        let mut marks = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        marks.clear();
+        marks.extend(ids.iter().take(MAX_LEASES).cloned());
+        self.wakeup_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A delayed runner frame cannot reclassify work already live in this daemon.
+    pub(crate) fn protect_live_work(&self, ids: &mut Vec<String>, now_ms: i64) {
+        let held = self.held.lock().expect("lease table mutex poisoned");
+        let marks = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        ids.retain(|id| {
+            marks.contains(id)
+                || held
+                    .get(&(LeaseNamespace::Explicit, id.clone()))
+                    .is_none_or(|(_, deadline)| *deadline <= now_ms)
+        });
+    }
+
+    pub(crate) fn wakeup_revision(&self) -> u64 {
+        self.wakeup_revision.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn wakeup_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .wakeup_only
+            .lock()
+            .expect("lease table mutex poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn live_besides_wakeups(&self, now_ms: i64, counts: impl Fn(LeaseKind) -> bool) -> bool {
@@ -306,6 +349,43 @@ mod tests {
         }
         acquire("new", 200);
         assert!(!t.holds_reset(200));
+    }
+
+    #[test]
+    fn restoring_classification_acquires_nothing_and_preserves_live_work() {
+        let t = LeaseTable::default();
+        t.restore_wakeup_only(&["w".into()]);
+        assert!(!t.working(0), "handoff restores no hold");
+        apply(
+            &t,
+            &op("w", LeaseKind::Task, LeaseVerb::Renew, Some(100)),
+            10,
+        )
+        .unwrap();
+        assert!(t.working(109));
+        assert!(!t.holds_reset(109));
+        assert!(!t.working(110), "handoff does not extend expiry");
+        apply(
+            &t,
+            &op("w", LeaseKind::Task, LeaseVerb::Renew, Some(100)),
+            200,
+        )
+        .unwrap();
+        assert!(!t.holds_reset(200), "expiry does not forget classification");
+        apply(&t, &op("w", LeaseKind::Task, LeaseVerb::Release, None), 210).unwrap();
+        apply(
+            &t,
+            &op("w", LeaseKind::Task, LeaseVerb::Acquire, Some(100)),
+            220,
+        )
+        .unwrap();
+        let mut delayed = vec!["w".into()];
+        t.protect_live_work(&mut delayed, 220);
+        t.restore_wakeup_only(&delayed);
+        assert!(
+            t.holds_reset(220),
+            "a delayed snapshot cannot exempt live ordinary work"
+        );
     }
 
     #[test]

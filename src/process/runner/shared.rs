@@ -5,9 +5,11 @@ use super::jsonrpc::{
     parse_agent_call_outcome, parse_notification, parse_request_value_id, parse_response,
     parse_response_id,
 };
+use crate::acp::acp_client::RunnerLeaseTracker;
 use crate::acp::aoe_meta;
 use crate::acp::control_protocol::{
     self, AgentErrorOrigin, ControlBody, PromptCompletedMarker, SessionReplayed,
+    WakeupLeaseSnapshot, WAKEUP_LEASE_SNAPSHOT_META,
 };
 use crate::process::worker_registry;
 use agent_client_protocol::JsonRpcMessage;
@@ -27,6 +29,7 @@ pub(super) struct RunnerShared {
     /// Connection-bound frames and correlations are purged by this id on disconnect.
     pub(super) next_attachment_id: AtomicU64,
     pub(super) handshake: Mutex<RunnerHandshake>,
+    lease_tracker: Mutex<RunnerLeaseTracker>,
     /// Serializes handshake round trips without blocking stdout fanout.
     pub(super) handshake_gate: Mutex<()>,
     pub(super) next_req_id: AtomicI64,
@@ -86,6 +89,8 @@ pub(super) enum QueuedKind {
     SessionReplayed,
     /// Stands for adapter frames shed from the queue; never itself shed.
     AdapterFramesShed,
+    /// Carries an ordered classification change; shedding it could exempt later work.
+    LeaseClassification,
     /// An open prompt's `turn_error` or `rate_limit` update; never shed, since the
     /// completion is classified by it.
     TurnSignal,
@@ -227,6 +232,7 @@ pub(super) struct QueuedControl {
     /// unanchored `session/update`, the shed count for a marker.
     pub(super) adapter_frames: u64,
     pub(super) turn_signals: Option<TurnSignals>,
+    lease_classification: Option<WakeupLeaseSnapshot>,
 }
 
 /// The open prompt's delivered turn-signal frames that no newer one supersedes.
@@ -294,6 +300,7 @@ pub(super) struct ControlChannel {
     /// Every adapter frame the agent sent, including shed ones, so the count
     /// matches the proxy's numbering.
     pub(super) adapter_frames: u64,
+    delivered_wakeup_leases: Option<WakeupLeaseSnapshot>,
 }
 
 impl ControlChannel {
@@ -356,6 +363,7 @@ impl ControlChannel {
                     wire,
                     adapter_frames: count,
                     turn_signals: None,
+                    lease_classification: None,
                 },
             );
             return;
@@ -397,6 +405,7 @@ impl ControlChannel {
             wire,
             adapter_frames,
             turn_signals,
+            lease_classification: None,
         });
     }
 
@@ -551,6 +560,7 @@ impl RunnerShared {
             control_space: tokio::sync::Notify::new(),
             next_attachment_id: AtomicU64::new(1),
             handshake: Mutex::new(RunnerHandshake::default()),
+            lease_tracker: Mutex::new(RunnerLeaseTracker::default()),
             handshake_gate: Mutex::new(()),
             next_req_id: AtomicI64::new(RUNNER_REQUEST_ID_BASE),
             pending_client_responses: Mutex::new(HashMap::new()),
@@ -981,6 +991,52 @@ impl RunnerShared {
         mut body: ControlBody,
     ) -> bool {
         let announces_session = matches!(&body, ControlBody::SessionReady { .. });
+        let classification = match &mut body {
+            ControlBody::Notify { method, params } if method == "session/update" => {
+                // The adapter cannot mint transport classification metadata.
+                if let Some(meta) = params.get_mut("_meta") {
+                    if let Some(meta) = meta.as_object_mut() {
+                        meta.remove(WAKEUP_LEASE_SNAPSHOT_META);
+                    }
+                }
+                if let Some(meta) = params.get_mut(2).and_then(serde_json::Value::as_object_mut) {
+                    meta.remove(WAKEUP_LEASE_SNAPSHOT_META);
+                }
+                let received_ms = params
+                    .get("_meta")
+                    .or_else(|| params.get(2))
+                    .and_then(|meta| meta.get(aoe_meta::RECEIVED_AT_META))
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_else(|| crate::time::Timestamp::now().as_millis());
+                let classification = self
+                    .lease_tracker
+                    .lock()
+                    .await
+                    .update(params, received_ms)
+                    .await;
+                if let Some(snapshot) = &classification {
+                    let meta = match params {
+                        serde_json::Value::Array(fields) => {
+                            fields.resize(3, serde_json::Value::Null);
+                            &mut fields[2]
+                        }
+                        fields => &mut fields["_meta"],
+                    };
+                    if !meta.is_object() {
+                        *meta = serde_json::json!({});
+                    }
+                    meta[WAKEUP_LEASE_SNAPSHOT_META] =
+                        serde_json::to_value(snapshot).expect("wakeup classification serializes");
+                }
+                classification
+            }
+            _ => None,
+        };
+        let kind = if classification.is_some() {
+            QueuedKind::LeaseClassification
+        } else {
+            kind
+        };
         let update = match &body {
             ControlBody::Notify { method, params } if method == "session/update" => {
                 aoe_meta::session_update_of(params).map(|update| (params, update))
@@ -1061,8 +1117,13 @@ impl RunnerShared {
                     // Read under the lock, after shedding, so it matches the
                     // backlog this reply is queued ahead of.
                     let wire = match &mut body {
-                        ControlBody::SessionReady { adapter_frames, .. } => {
+                        ControlBody::SessionReady {
+                            adapter_frames,
+                            wakeup_leases,
+                            ..
+                        } => {
                             *adapter_frames = channel.unreplayed_adapter_frames();
+                            *wakeup_leases = channel.delivered_wakeup_leases.clone();
                             control_protocol::encode_frame(&body)
                                 .expect("frame encoded above")
                                 .into()
@@ -1070,6 +1131,11 @@ impl RunnerShared {
                         _ => Arc::clone(&wire),
                     };
                     channel.push(scope, kind, wire, u64::from(adapter_frame), turn_signals);
+                    channel
+                        .queue
+                        .back_mut()
+                        .expect("frame just queued")
+                        .lease_classification = classification.clone();
                     if announces_session {
                         channel.session_announced = true;
                     }
@@ -1143,6 +1209,7 @@ impl RunnerShared {
                     wire,
                     adapter_frames,
                     turn_signals: None,
+                    lease_classification: None,
                 });
             }
         }
@@ -1220,7 +1287,33 @@ impl RunnerShared {
         let mut channel = self.control.lock().await;
         if channel.active_attachment == Some(attachment_id) && channel.in_flight == Some(entry_id) {
             if let Some(index) = channel.queue.iter().position(|frame| frame.id == entry_id) {
-                let frame = channel.remove_at(index);
+                let mut frame = channel.remove_at(index);
+                if let Some(snapshot) = frame.lease_classification.take() {
+                    if channel
+                        .delivered_wakeup_leases
+                        .as_ref()
+                        .is_some_and(|current| current.session_id == snapshot.session_id)
+                    {
+                        channel.delivered_wakeup_leases = Some(snapshot);
+                    }
+                    // Kept signals must not replay an old classification.
+                    if frame.turn_signals.is_some() {
+                        let mut body: ControlBody = serde_json::from_slice(&frame.wire[4..])
+                            .expect("queued control frame decodes");
+                        if let ControlBody::Notify { params, .. } = &mut body {
+                            let meta = match params {
+                                serde_json::Value::Array(fields) => fields.get_mut(2),
+                                fields => fields.get_mut("_meta"),
+                            };
+                            if let Some(meta) = meta.and_then(serde_json::Value::as_object_mut) {
+                                meta.remove(WAKEUP_LEASE_SNAPSHOT_META);
+                            }
+                        }
+                        frame.wire = control_protocol::encode_frame(&body)
+                            .expect("queued frame fits")
+                            .into();
+                    }
+                }
                 if frame.kind == QueuedKind::PromptCompleted {
                     channel.last_prompt_completion = Some(frame.wire);
                 } else if channel.last_prompt_completion.is_none() {
@@ -1347,6 +1440,7 @@ impl RunnerShared {
             .await
             .ok_or_else(|| transport_error("agent closed before answering initialize"))?;
         let result = handshake_result(&response)?;
+        self.lease_tracker.lock().await.initialize(&result);
         self.handshake.lock().await.initialized = Some(result.clone());
         Ok(result)
     }
@@ -1362,6 +1456,7 @@ impl RunnerShared {
         if let Some(cached) = self.handshake.lock().await.session.clone() {
             return Ok(cached);
         }
+        self.lease_tracker.lock().await.begin_session(method);
         let response = self
             .agent_request(agent_stdin, method, request.clone(), dispatch_release)
             .await
@@ -1370,9 +1465,18 @@ impl RunnerShared {
         let acp_session_id = established_session_id(method, &request, &result)?;
         self.persist_acp_session_id(&acp_session_id)
             .map_err(|error| serde_json::to_value(error).expect("JSON-RPC error serializes"))?;
+        self.commit_classification_session(&acp_session_id).await;
         let cached = (acp_session_id, result);
         self.handshake.lock().await.session = Some(cached.clone());
         Ok(cached)
+    }
+
+    async fn commit_classification_session(&self, id: &str) {
+        self.lease_tracker.lock().await.commit_session(id);
+        self.control.lock().await.delivered_wakeup_leases = Some(WakeupLeaseSnapshot {
+            session_id: id.to_owned(),
+            ids: Vec::new(),
+        });
     }
 
     pub(super) fn finish_reset(&self) {
@@ -1488,6 +1592,7 @@ impl RunnerShared {
             new_acp_session_id = %sid,
             "daemon-driven session/new observed; refreshing handshake cache"
         );
+        self.commit_classification_session(sid).await;
         self.handshake.lock().await.session = Some((sid.to_string(), result.clone()));
         Ok(())
     }
@@ -1608,6 +1713,245 @@ mod tests {
         })
         .await
         .expect("agent echo did not reach the stream fence")
+    }
+
+    #[tokio::test]
+    async fn wakeup_classification_survives_daemon_replacement_without_reviving_work() {
+        use crate::acp::acp_client::{AcpClient, ResetSessionOutcome};
+        use crate::acp::runner_lifecycle::{LifecycleTable, ResumeKind};
+        use crate::acp::state::{AcpSessionId, Event};
+        use tokio::io::AsyncBufReadExt;
+
+        async fn assigned(client: &mut AcpClient) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !matches!(
+                    client.next_event().await,
+                    Some(Event::AcpSessionAssigned { .. })
+                ) {}
+            })
+            .await
+            .expect("daemon assigns the runner conversation");
+            client.test_flush_commands().await;
+        }
+
+        async fn attach(dir: &std::path::Path) -> AcpClient {
+            let mut client = AcpClient::attach(
+                dir.join("runner.sock"),
+                dir.into(),
+                vec![],
+                "native".into(),
+                false,
+                AcpSessionId("lease-handoff".into()),
+                None,
+                "test-agent".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assigned(&mut client).await;
+            client
+        }
+
+        async fn send(shared: &RunnerShared, params: serde_json::Value) {
+            assert!(
+                shared
+                    .enqueue(
+                        DeliveryScope::Persistent,
+                        QueuedKind::Notify,
+                        ControlBody::Notify {
+                            method: "session/update".into(),
+                            params
+                        }
+                    )
+                    .await
+            );
+        }
+
+        async fn fence(
+            shared: &RunnerShared,
+            stdin: &Mutex<tokio::process::ChildStdin>,
+            replies: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+            dir: &std::path::Path,
+        ) {
+            let request = serde_json::json!({"jsonrpc":"2.0", "id":"fence",
+                "method":"fs/read_text_file", "params":{"sessionId":"native",
+                "path":dir.join("missing")}});
+            shared
+                .deliver_line(request.to_string().as_bytes(), stdin)
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), replies.recv())
+                .await
+                .expect("ordered callback fence")
+                .expect("agent remains alive");
+        }
+
+        // The last two cases put the release/reuse and the anchor across the replay boundary.
+        for (case, expected_reset) in [
+            ("reattach", true),
+            ("expired", true),
+            ("released", false),
+            ("real-work-wakeup", false),
+            ("queued-release", false),
+            ("held-anchor", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (shared, stdin, mut child) = shared_with_stdin().await;
+            let stdin = Arc::new(stdin);
+            let initialize = serde_json::json!({"protocolVersion":1, "agentCapabilities":{},
+                "_meta":{"aoe":{"proxy":{"plugin_id":"p", "protocol_version":2,
+                "primitive_schema_version":4, "handles":["wakeup","ephemeral"]}}}});
+            shared.lease_tracker.lock().await.initialize(&initialize);
+            shared.handshake.lock().await.initialized = Some(initialize);
+            shared.handshake.lock().await.session = Some(("native".into(), serde_json::json!({})));
+            shared.commit_classification_session("native").await;
+            let listener = tokio::net::UnixListener::bind(
+                crate::process::worker::control_socket_sibling(&dir.path().join("runner.sock")),
+            )
+            .unwrap();
+            let (connections_tx, mut connections) = tokio::sync::mpsc::unbounded_channel();
+            let server = tokio::spawn({
+                let (shared, stdin) = (shared.clone(), stdin.clone());
+                async move {
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let stream = stream.into_std().unwrap();
+                        connections_tx.send(stream.try_clone().unwrap()).unwrap();
+                        let stream = tokio::net::UnixStream::from_std(stream).unwrap();
+                        super::super::connection::handle_control_connection(
+                            stream,
+                            shared.clone(),
+                            stdin.clone(),
+                            "lease-handoff".into(),
+                        )
+                        .await;
+                    }
+                }
+            });
+            let (replies_tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+            let responder = tokio::spawn({
+                let (shared, stdin) = (shared.clone(), stdin.clone());
+                let stdout = child.stdout.take().unwrap();
+                async move {
+                    let mut lines = tokio::io::BufReader::new(stdout).lines();
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        if request["method"] == "session/new" {
+                            let reply = serde_json::json!({"jsonrpc":"2.0", "id":request["id"],
+                                "result":{"sessionId":"reset-native"}});
+                            shared
+                                .deliver_line(reply.to_string().as_bytes(), &stdin)
+                                .await;
+                        } else if request["id"] == "fence" {
+                            replies_tx.send(()).unwrap();
+                        }
+                    }
+                }
+            });
+            let lease = |key: &str, verb: &str, wakeup: bool, old: bool, anchor: Option<u64>| {
+                let mut aoe = serde_json::json!({"v":4, "key":key, "ephemeral":true,
+                    "lease":{"id":"w", "kind":"task", "op":verb}});
+                if verb != "release" {
+                    aoe["lease"]["ttl_ms"] = 60_000.into();
+                }
+                if wakeup {
+                    aoe["wakeup"] = serde_json::json!({});
+                }
+                if let Some(anchor) = anchor {
+                    aoe["after_adapter_sequence"] = anchor.into();
+                }
+                serde_json::json!({"sessionId":"native", "update":{
+                    "sessionUpdate":"tool_call_update", "toolCallId":"lease", "_meta":{"aoe":aoe}},
+                    "_meta":{aoe_meta::RECEIVED_AT_META:crate::time::Timestamp::now().as_millis()
+                        - if old { 120_000 } else { 0 }}})
+            };
+            let mut client = attach(dir.path()).await;
+            let connection = connections.recv().await.unwrap();
+            send(
+                &shared,
+                lease(
+                    "initial",
+                    "acquire",
+                    case != "real-work-wakeup",
+                    case == "expired",
+                    (case == "held-anchor").then_some(2),
+                ),
+            )
+            .await;
+            fence(&shared, &stdin, &mut replies, dir.path()).await;
+            if case == "released" {
+                send(&shared, lease("release", "release", false, false, None)).await;
+                fence(&shared, &stdin, &mut replies, dir.path()).await;
+            }
+            connection.shutdown(std::net::Shutdown::Both).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while client.next_event().await.is_some() {}
+            })
+            .await
+            .expect("old daemon disconnects");
+            if case == "queued-release" {
+                send(&shared, lease("release", "release", false, false, None)).await;
+                send(&shared, lease("reuse", "acquire", false, false, None)).await;
+            }
+            let mut next = if case == "reattach" {
+                let launch = LifecycleTable::new(1)
+                    .admit("lease-handoff", ResumeKind::Attach)
+                    .unwrap();
+                let mut next = client
+                    .reattach(
+                        "native".into(),
+                        false,
+                        tokio::time::Instant::now() + Duration::from_secs(5),
+                        launch,
+                    )
+                    .await
+                    .unwrap();
+                assigned(&mut next).await;
+                next
+            } else {
+                drop(client);
+                attach(dir.path()).await
+            };
+            let _connection = connections.recv().await.unwrap();
+            if case == "held-anchor" {
+                // A foreign adapter frame releases the old root intent, but is itself discarded.
+                send(&shared, serde_json::json!({"sessionId":"foreign", "update":{
+                    "sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"ignored"}}})).await;
+                fence(&shared, &stdin, &mut replies, dir.path()).await;
+            }
+            send(
+                &shared,
+                lease("renew", "renew", case == "real-work-wakeup", false, None),
+            )
+            .await;
+            fence(&shared, &stdin, &mut replies, dir.path()).await;
+            let result = tokio::time::timeout(Duration::from_secs(5), next.reset_session("/new"))
+                .await
+                .expect("reset gate answers promptly")
+                .unwrap();
+            assert_eq!(
+                matches!(result, ResetSessionOutcome::Reset { .. }),
+                expected_reset,
+                "{case}: {result:?}"
+            );
+            if !expected_reset {
+                assert!(
+                    matches!(result, ResetSessionOutcome::Failed { ref message }
+                    if message.contains("work is still in flight")),
+                    "{case}: {result:?}"
+                );
+            }
+            drop(next);
+            server.abort();
+            responder.abort();
+            let _ = tokio::join!(server, responder);
+        }
     }
 
     #[test]
@@ -2100,6 +2444,7 @@ mod tests {
             result: serde_json::json!({}),
             adapter_frames: 0,
             turn_signals_kept: true,
+            wakeup_leases: None,
         };
         shared
             .enqueue_handshake(attachment, ready.clone(), true)
