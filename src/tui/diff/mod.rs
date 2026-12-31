@@ -56,7 +56,7 @@ pub(crate) struct ScanResult {
     pub(crate) base: String,
     pub(crate) warning: Option<String>,
     pub(crate) files: Vec<DiffFile>,
-    pub(crate) selected: Option<(PathBuf, LoadedFile)>,
+    selected: usize,
 }
 
 /// One file's diff and, for Markdown, its bodies, read together off the UI thread.
@@ -78,7 +78,6 @@ fn scan_changes(
     check_base: bool,
     selected_path: Option<PathBuf>,
     selected: usize,
-    context_lines: usize,
 ) -> Result<ScanResult, String> {
     let base = base
         .or_else(|| get_default_base_ref(repo_path).ok())
@@ -90,12 +89,7 @@ fn scan_changes(
         tracing::warn!(target: "tui.diff", %error, base, "could not list changes");
         format!("Could not compare with {base}. Press r to try again, or b to pick another base.")
     })?;
-    let selected = files
-        .get(reselect(&files, selected_path.as_deref(), selected))
-        .map(|file| {
-            let loaded = load_file(repo_path, file, &base, context_lines);
-            (file.path.clone(), loaded)
-        });
+    let selected = reselect(&files, selected_path.as_deref(), selected);
     Ok(ScanResult {
         base,
         warning,
@@ -299,7 +293,7 @@ impl DiffView {
         };
 
         view.start_scan(true);
-        view.land_scan(LOAD_WAIT);
+        view.wait_for_initial_selection();
         view
     }
 
@@ -318,19 +312,18 @@ impl DiffView {
         let base = (!self.base_branch.is_empty()).then(|| self.base_branch.clone());
         let selected_path = self.selected_file().map(|file| file.path.clone());
         let selected = self.selected_file;
-        let context_lines = self.context_lines;
         self.error_message = None;
         self.scan_failed = false;
         self.scan = Some(spawn_once("aoe-diff-scan", move || {
-            scan_changes(
-                &repo_path,
-                base,
-                check_base,
-                selected_path,
-                selected,
-                context_lines,
-            )
+            scan_changes(&repo_path, base, check_base, selected_path, selected)
         }));
+    }
+
+    fn wait_for_initial_selection(&mut self) {
+        let started = std::time::Instant::now();
+        if self.land_scan(LOAD_WAIT) && self.list_ready() {
+            self.load_selected_with_wait(LOAD_WAIT.saturating_sub(started.elapsed()));
+        }
     }
 
     /// Applies a finished scan, waiting at most `wait`. True means redraw.
@@ -364,26 +357,22 @@ impl DiffView {
             self.base_branch = scan.base.clone();
             self.saved_base_branch = scan.base;
         }
-        let scanned = scan.selected.as_ref().map(|(path, _)| path);
-        let previous = self
-            .selected_file()
-            .map(|file| &file.path)
-            .or(scanned)
-            .cloned();
-        self.files = scan.files;
-        self.selected_file = reselect(&self.files, previous.as_deref(), self.selected_file);
-        if self.selected_file().map(|file| &file.path) != previous.as_ref() {
+        let selected = self.selected_file().map_or(scan.selected, |file| {
+            reselect(&scan.files, Some(&file.path), self.selected_file)
+        });
+        if self.selected_file().map(|file| &file.path)
+            != scan.files.get(selected).map(|file| &file.path)
+        {
             self.scroll_offset = 0;
         }
+        self.files = scan.files;
+        self.selected_file = selected;
         self.file_list_scroll_offset = self
             .file_list_scroll_offset
             .min(self.files.len().saturating_sub(1));
         self.supersede_load();
         self.diff_cache.clear();
         self.file_contents_cache.clear();
-        if let Some((path, loaded)) = scan.selected {
-            self.store(path, loaded);
-        }
         if self.warning_dialog.is_none() {
             self.warning_dialog = scan.warning.map(|msg| InfoDialog::new("Warning", &msg));
         }
@@ -415,7 +404,12 @@ impl DiffView {
     /// Starts reading the selected file on a worker if it isn't cached. Only
     /// one read runs at a time, so passing over files doesn't pile up threads.
     pub(crate) fn load_selected(&mut self) {
-        if self.loading.is_some() {
+        self.load_selected_with_wait(LOAD_WAIT);
+    }
+
+    fn load_selected_with_wait(&mut self, wait: Duration) {
+        // Refresh can list files while a read finishes, but all content reads share this slot.
+        if self.scan.is_some() || self.loading.is_some() {
             return;
         }
         let Some(file) = self.selected_file() else {
@@ -437,7 +431,7 @@ impl DiffView {
             stale: false,
             result,
         });
-        self.land_file(LOAD_WAIT);
+        self.land_file(wait);
     }
 
     /// Applies a finished read, waiting at most `wait`. True means redraw.
@@ -567,7 +561,7 @@ impl DiffView {
         if let Err(e) = self.stage_base_override() {
             self.error_message = Some(format!("Failed to stage base branch: {e}"));
         }
-        self.land_scan(LOAD_WAIT);
+        self.wait_for_initial_selection();
     }
 
     /// Stage a base branch for HomeView; this view never writes session storage.
@@ -821,7 +815,7 @@ mod tests {
             base: base.to_string(),
             warning: None,
             files: paths.iter().map(|path| test_file(path)).collect(),
-            selected: None,
+            selected: 0,
         }
     }
 
@@ -922,15 +916,52 @@ mod tests {
         assert!(view.scan.is_none(), "the old base's scan is still pending");
         assert_eq!(paths(&view), ["another.txt", "real.md"]);
         assert_eq!(view.selected_path_string().as_deref(), Some("real.md"));
-        assert!(view.diff_cache.contains_key(Path::new("real.md")));
-        assert!(view.file_contents_cache.contains_key(Path::new("real.md")));
         assert_eq!(view.base_branch, "review");
 
         let mut old_base = loaded("real.md", None);
         old_base.diff.placeholder = Some("old base".into());
         read.send(Ok(old_base)).unwrap();
-        view.land_file(Duration::ZERO);
+        assert!(view.land_file(Duration::ZERO));
+        assert!(!view.diff_cache.contains_key(Path::new("real.md")));
+
+        view.load_selected_with_wait(Duration::from_secs(10));
         assert_eq!(view.diff_cache[Path::new("real.md")].placeholder, None);
+        assert!(view.file_contents_cache.contains_key(Path::new("real.md")));
+    }
+
+    #[test]
+    fn refresh_lists_changes_before_the_previous_read_releases_the_slot() {
+        let (dir, repo) = crate::git::test_support::init_repo();
+        let base = repo.head().unwrap().shorthand().unwrap().to_owned();
+        std::fs::write(dir.path().join("notes.md"), "# Fresh\n").unwrap();
+        let mut view = DiffView::test_default();
+        view.repo_path = dir.path().to_path_buf();
+        view.base_branch = base;
+        view.files = vec![test_file("notes.md")];
+        let path = Path::new("notes.md");
+        let old_read = pending_load(&mut view, "notes.md");
+
+        view.refresh_files();
+        assert!(view.land_scan(Duration::from_secs(10)));
+        assert!(view.list_ready());
+        assert_eq!(view.selected_path_string().as_deref(), Some("notes.md"));
+        view.load_selected();
+        assert!(view.loading.is_some());
+        assert!(
+            !view.diff_cache.contains_key(path),
+            "refresh prefetched into an occupied slot"
+        );
+
+        old_read.send(Ok(loaded("notes.md", None))).unwrap();
+        assert!(view.land_file(Duration::ZERO));
+        assert!(
+            !view.diff_cache.contains_key(path),
+            "refresh accepted a stale read"
+        );
+        view.load_selected();
+        view.land_file(Duration::from_secs(10));
+        assert!(!view.diff_cache[path].hunks.is_empty());
+        assert_eq!(view.file_contents_cache[path].new_content, "# Fresh\n");
     }
 
     #[test]
