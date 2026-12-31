@@ -3464,9 +3464,6 @@ async fn archived_session_cannot_be_started_or_ensured() -> anyhow::Result<()> {
 #[serial_test::serial]
 async fn structured_stop_start_receipts_include_the_committed_peer_bundle() -> anyhow::Result<()> {
     let _guard = crate::session::test_support::isolate_app_dir();
-    // The real runner goes through CLI bootstrap. Migrate before seeding the row
-    // so legacy provenance backfill cannot change the pending load's checkpoint.
-    crate::migrations::run_migrations()?;
     let project = tempfile::tempdir()?;
     let agent = crate::acp::supervisor::test_support::ScriptedAcpAgent::new();
     let mut row = Instance::new("lifecycle receipt", project.path().to_str().unwrap());

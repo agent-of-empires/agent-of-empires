@@ -1537,7 +1537,13 @@ for line in sys.stdin:
         }
     }
 
+    /// With `owned_runner`, build it in an isolated app dir, before seeding stored rows.
     pub fn launcher(&self, owned_runner: bool) -> Launcher {
+        if owned_runner {
+            // The real runner boots through the CLI, which would otherwise migrate the fresh
+            // app dir (`docker info` probe included) inside the caller's launch deadline.
+            crate::migrations::run_migrations().expect("migrate the fixture app dir");
+        }
         self.launcher_with_runner(owned_runner.then(|| cargo_runner_executable().into()))
     }
 
